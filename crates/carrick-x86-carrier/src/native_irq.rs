@@ -157,6 +157,18 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
         // SAFETY: the IRQ assembly owns this aligned early XSAVE area.
         let mut personality = P::default();
         personality.on_irq_return(frame, unsafe { &mut *xsave });
+        // A return to user is a host boundary: work this CPU's handlers
+        // published (a timer expiry a host claim overtook hands its thread
+        // over through the completion chain, #3191) crosses to the host now,
+        // as ARM's `finish_interrupt` does, not at the thread's next exit.
+        let binding = carrick_el1::isa::x86::context::current_cpu_binding()
+            .unwrap_or_else(|| crate::entry::halt());
+        // SAFETY: the binding names this CPU's issued current task, which
+        // bootstrap retains until the VM retires.
+        let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+        if personality.has_pending_host_work(task) {
+            crate::entry::notify_work(&crate::entry::NativeFrame::default());
+        }
     }
     // An interrupt is a delivery point for the reschedule IPIs this CPU
     // owes after a busy ICR (#3083), including any its handler just owed;
