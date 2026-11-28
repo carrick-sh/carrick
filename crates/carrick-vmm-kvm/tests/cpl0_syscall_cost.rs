@@ -29,10 +29,14 @@ struct Point {
 }
 
 fn run_point(rounds: u32) -> Point {
-    let elf = kvm_pool_fixture::assemble_fixture(
-        "native_root_syscall_exits.S",
-        &[&format!("-DLOOP_COUNT={rounds}")],
-    );
+    run_point_with(rounds, &[])
+}
+
+fn run_point_with(rounds: u32, flags: &[&str]) -> Point {
+    let count = format!("-DLOOP_COUNT={rounds}");
+    let mut all = vec![count.as_str()];
+    all.extend_from_slice(flags);
+    let elf = kvm_pool_fixture::assemble_fixture("native_root_syscall_exits.S", &all);
     let outcome = kvm_pool_fixture::run_pool_fixture(&elf, 128);
     assert_eq!(
         outcome.run.exit_code, 0,
@@ -144,14 +148,12 @@ fn run_window(flag: &str) -> WindowRun {
 fn native_window_oracle() {
     let elf =
         kvm_pool_fixture::assemble_fixture("native_return_window_signal.S", &["-DNATIVE_ORACLE=1"]);
-    let path = std::env::temp_dir().join(format!("carrick-return-window-{}", std::process::id()));
-    std::fs::write(&path, &elf).expect("write the native oracle");
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("make the native oracle executable");
+    let directory = tempfile::tempdir().expect("oracle directory");
+    let path = directory.path().join("native_oracle");
+    carrick_test_support::executable::write_executable_mode(&path, &elf, 0o700);
     let status = std::process::Command::new(&path)
         .status()
         .expect("run the native oracle");
-    let _ = std::fs::remove_file(&path);
     assert_eq!(
         status.code(),
         Some(0),
@@ -200,9 +202,14 @@ fn serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return() {
 
 /// #3229 race witness 2: a signal is admitted to the member's owner after
 /// its syscall's dispatch, with the ingress queue empty, as a sibling's
-/// `kill` lands between the two. The return-work word owes `SIGNAL_OWNER`
-/// and the handler runs at this return. A gate that skipped the owner
-/// delivers it one syscall late (exit 61).
+/// `kill` lands between the two. The return-work word owes `SIGNAL_OWNER`,
+/// so the syscall return enters the process and the handler runs at this
+/// return (exit 0, as native). A gate that skipped the owner takes no
+/// syscall-return entry; the guest still sees the handler in time because
+/// the admission's reschedule request delivers it at the IRQ-return
+/// checkpoint, so that mutant fails the census assertion, not the exit code.
+/// The injection models the owner state after admission; a sibling's
+/// recipient selection and publication are outside this witness.
 #[test]
 fn serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return() {
     const TEST: &str = "serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return";
@@ -213,4 +220,42 @@ fn serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return() {
     native_window_oracle();
     let run = run_window("-DWINDOW_OWNER=1");
     assert_window_delivered(&run, "owner admission after dispatch");
+}
+
+/// #3229: a default-action stop signal pending on the thread is not return
+/// work. The lane has no stop owner yet, so the checkpoint leaves it pending
+/// and entering for it would consume nothing: with SIGTSTP pending, the
+/// rounds' returns take no process entry (the scale points' syscall-return
+/// entries are equal; the `tgkill` that queued it cancels between them).
+#[test]
+fn serial_host_pending_default_stop_owes_no_return_entry() {
+    const TEST: &str = "serial_host_pending_default_stop_owes_no_return_entry";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(120))
+    {
+        return;
+    }
+    let base = run_point_with(256, &["-DPENDING_STOP=1"]);
+    let point = run_point_with(2048, &["-DPENDING_STOP=1"]);
+    eprintln!(
+        "pending stop: rounds {} vs {}: syscall_return_entries {} vs {}, dispatch {} vs {}",
+        base.rounds,
+        point.rounds,
+        base.syscall_return,
+        point.syscall_return,
+        base.dispatch,
+        point.dispatch
+    );
+    assert!(
+        point.dispatch - base.dispatch
+            >= u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND,
+        "IncompleteMeasurement: the census did not observe the served calls"
+    );
+    assert_eq!(
+        point.syscall_return,
+        base.syscall_return,
+        "WorkBudgetExceeded: a pending default stop made {} more syscall returns enter the \
+         process over {} more ring syscalls; the checkpoint cannot consume it",
+        point.syscall_return.saturating_sub(base.syscall_return),
+        u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND
+    );
 }
