@@ -9,8 +9,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 mod interleaving_tests;
 mod pause;
+mod reservation;
 mod transfer;
 use pause::Point;
+use reservation::Reservation;
 pub use transfer::{
     FrameGrantResidencyTransfer, ResidencyTransferRefusal, TransferRange, TransferReceipt,
 };
@@ -158,16 +160,6 @@ impl FrameGrantResidencyRecord {
     }
 }
 
-/// One claimed slot: its index and the exact `GRANT_WRITING` state the
-/// claim wrote, whose generation no other claim of the slot ever repeats.
-/// Only [`FrameGrantResidencyTable::reserve_slot`] makes one, and it is
-/// neither `Copy` nor `Clone`: it is spent once, by value, by
-/// [`FrameGrantResidencyTable::publish_reservation`] or
-/// [`FrameGrantResidencyTable::release_reservation`], and each checks the
-/// slot still holds this exact claim before it changes anything. A stale or
-/// replayed spend therefore cannot touch another owner's reservation. Every
-/// holder (a replacement, a retirement, a transfer) releases the ones it
-/// still holds when it is dropped.
 /// Whether a retired row's pages keep their custody in rows already
 /// published (a re-split: a replacement, a split retirement, a transfer), or
 /// leave the table.
@@ -175,13 +167,6 @@ impl FrameGrantResidencyRecord {
 enum Retired {
     KeepsCustody,
     Ends,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-#[must_use = "a reservation is published into or released"]
-pub(crate) struct Reservation {
-    slot: usize,
-    claimed_state: u64,
 }
 
 impl Default for FrameGrantResidencyRecord {
@@ -1085,14 +1070,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         for page in (identity.semantic_base..identity.semantic_base + identity.len)
             .step_by(GRANT_PAGE_SIZE as usize)
         {
-            if self.lookup(identity.mm_key, page).is_some() {
+            if self.lookup_held(identity.mm_key, page).is_some() {
                 return Err(FrameGrantResidencyRefusal::Overlap);
             }
         }
         let reservation = self
             .reserve_slot(identity.mm_key, identity.semantic_base, identity.len)
             .ok_or(FrameGrantResidencyRefusal::Capacity)?;
-        let slot = reservation.slot;
+        let slot = reservation.slot();
         if !self.publish_reservation(reservation, identity, [0; 8]) {
             return Err(FrameGrantResidencyRefusal::Capacity);
         }
@@ -1111,22 +1096,15 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                 let slot = Self::probe(mm_key, bucket, class, probe);
                 let record = &segment.slots[slot];
                 let state = record.state.load(Ordering::Acquire);
-                if !matches!(state & GRANT_STATE_MASK, GRANT_EMPTY | GRANT_RETIRED) {
-                    continue;
-                }
                 // Claim the exact reusable epoch we observed, with a fresh
                 // generation. Another MM can take this slot even while this
                 // MM's editor is held.
-                let claimed_state = (state & !GRANT_STATE_MASK).wrapping_add(4) | GRANT_WRITING;
-                if record
-                    .state
-                    .compare_exchange(state, claimed_state, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Some(Reservation {
-                        slot: segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
-                        claimed_state,
-                    });
+                if let Some(reservation) = Reservation::claim(
+                    record,
+                    segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                    state,
+                ) {
+                    return Some(reservation);
                 }
             }
         }
@@ -1137,10 +1115,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// tombstone so no probe chain through it is cut. False, changing
     /// nothing, if the slot no longer holds this exact claim.
     fn release_reservation(&self, reservation: Reservation) -> bool {
-        let Some(record) = self.slot(reservation.slot) else {
+        let Some(record) = self.slot(reservation.slot()) else {
             return false;
         };
-        if record.state.load(Ordering::Acquire) != reservation.claimed_state {
+        if record.state.load(Ordering::Acquire) != reservation.claimed_state() {
             return false;
         }
         // A transfer's tag on the slot goes before the slot is reusable, so
@@ -1153,8 +1131,8 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         let released = record
             .state
             .compare_exchange(
-                reservation.claimed_state,
-                (reservation.claimed_state & !GRANT_STATE_MASK) | GRANT_RETIRED,
+                reservation.claimed_state(),
+                (reservation.claimed_state() & !GRANT_STATE_MASK) | GRANT_RETIRED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -1184,10 +1162,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         identity: FrameGrantResidencyIdentity,
         committed: [u64; 8],
     ) -> bool {
-        let Some((record, dirty)) = self.slot_entry(reservation.slot) else {
+        let Some((record, dirty)) = self.slot_entry(reservation.slot()) else {
             return false;
         };
-        if record.state.load(Ordering::Acquire) != reservation.claimed_state {
+        if record.state.load(Ordering::Acquire) != reservation.claimed_state() {
             return false;
         }
         record.write_identity(identity);
@@ -1198,8 +1176,8 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         if record
             .state
             .compare_exchange(
-                reservation.claimed_state,
-                (reservation.claimed_state & !GRANT_STATE_MASK) | GRANT_LIVE,
+                reservation.claimed_state(),
+                (reservation.claimed_state() & !GRANT_STATE_MASK) | GRANT_LIVE,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -1208,10 +1186,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             return false;
         }
         if committed.iter().any(|word| *word != 0) {
-            dirty.fetch_or(1 << (reservation.slot % 64), Ordering::Release);
+            dirty.fetch_or(1 << (reservation.slot() % 64), Ordering::Release);
         }
         pause::at(Point::Published {
-            slot: reservation.slot,
+            slot: reservation.slot(),
         });
         true
     }
@@ -1312,14 +1290,16 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         // Rows of one MM never overlap: only the row holding the span's
         // first page can reach below it, and only the row holding its last
         // page can reach above it.
-        let below = self.lookup(mm_key, start).and_then(|row| {
+        let below = self.lookup_held(mm_key, start).and_then(|row| {
             let base = row.identity.semantic_base;
             (base < start).then(|| (base, start - base))
         });
-        let above = self.lookup(mm_key, end - GRANT_PAGE_SIZE).and_then(|row| {
-            let row_end = row.identity.semantic_base + row.identity.len;
-            (row_end > end).then(|| (end, row_end - end))
-        });
+        let above = self
+            .lookup_held(mm_key, end - GRANT_PAGE_SIZE)
+            .and_then(|row| {
+                let row_end = row.identity.semantic_base + row.identity.len;
+                (row_end > end).then(|| (end, row_end - end))
+            });
         let refuse = |held: [Option<Reservation>; 3]| {
             for reservation in held.into_iter().flatten() {
                 self.release_reservation(reservation);
@@ -1360,7 +1340,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// grant-window lease holds one.
     fn close_replaced_rows(&self, mm_key: u64, start: u64, end: u64) -> bool {
         for page in (start..end).step_by(GRANT_PAGE_SIZE as usize) {
-            let Some(row) = self.lookup(mm_key, page) else {
+            let Some(row) = self.lookup_held(mm_key, page) else {
                 continue;
             };
             // A row that began on an earlier page of the span is closed.
@@ -1389,7 +1369,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     fn reopen_replaced_rows(&self, mm_key: u64, start: u64, end: u64) {
         for page in (start..end).step_by(GRANT_PAGE_SIZE as usize) {
             if let Some(record) = self
-                .lookup(mm_key, page)
+                .lookup_held(mm_key, page)
                 .and_then(|row| self.slot(row.slot))
             {
                 let _ = record.transfer_pins.compare_exchange(
@@ -1430,7 +1410,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             // Only a row this replacement closed: the replacement row, live
             // over the same pages, is open. A row retired on an earlier page
             // is no longer found.
-            let Some(row) = self.find_row(mm_key, page, |record| {
+            let Some(row) = self.scan_row(mm_key, page, &|record| {
                 record.transfer_pins.load(Ordering::Acquire) == TRANSFER_PIN_RETIRING
             }) else {
                 continue;
@@ -1574,6 +1554,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// old and new frames of a replacement), never in none.
     pub fn lookup(&self, mm_key: u64, va: u64) -> Option<FrameGrantResidencyPage> {
         self.find_row(mm_key, va, |_| true)
+    }
+
+    /// [`Self::lookup`] for a caller holding `mm_key`'s exact-MM editor:
+    /// one pass. No re-split of this MM runs while the editor is held, and
+    /// another MM's re-split never moves this MM's rows, so a miss is an
+    /// answer, and a peer MM's re-splits cost this caller nothing.
+    fn lookup_held(&self, mm_key: u64, va: u64) -> Option<FrameGrantResidencyPage> {
+        self.scan_row(mm_key, va, &|_| true)
     }
 
     /// [`Self::lookup`], limited to rows `accept` takes.
@@ -2075,7 +2063,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             return false;
         };
         for page in (start..end).step_by(GRANT_PAGE_SIZE as usize) {
-            if let Some(found) = self.lookup(mm_key, page)
+            if let Some(found) = self.lookup_held(mm_key, page)
                 && !self.retire_fragment(found.slot, found.identity, start, end)
             {
                 return false;

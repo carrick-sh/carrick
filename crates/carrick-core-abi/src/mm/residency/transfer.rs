@@ -41,7 +41,7 @@ use core::sync::atomic::Ordering;
 use super::{
     EL1_FRAME_GRANT_TARGET_SIZE, FRAME_GRANT_RESIDENCY_SLOTS, FrameGrantResidencyIdentity,
     FrameGrantResidencyTable, GRANT_LIVE, GRANT_PAGE_SIZE, GRANT_PROBES, GRANT_STATE_MASK,
-    GRANT_WRITING, LeaseRelease, Point, Reservation, ResidencyRows, Retired, TRANSFER_PIN_RETIRED,
+    LeaseRelease, Point, Reservation, ResidencyRows, Retired, TRANSFER_PIN_RETIRED,
     TRANSFER_PIN_RETIRING, pause, sealed,
 };
 
@@ -177,12 +177,13 @@ impl FrameGrantResidencyTransfer<'_> {
     /// mismatch as a broken invariant. The rows change only under the
     /// exact-MM editor the caller holds.
     pub fn for_each_source(&self, mut visit: impl FnMut(FrameGrantResidencyIdentity, [u64; 8])) {
-        self.table.for_each_transfer_row(self.range, |slot, row| {
-            let bits = self.table.slot(slot).map_or([0; 8], |record| {
-                core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire))
+        self.table
+            .for_each_transfer_row(self.range, |slot, _, row| {
+                let bits = self.table.slot(slot).map_or([0; 8], |record| {
+                    core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire))
+                });
+                visit(row, bits);
             });
-            visit(row, bits);
-        });
     }
 
     /// Publish every source row's parts, with their committed bits, in the
@@ -300,7 +301,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         let tag = self.next_transfer_tag();
         // T7: reserve every slot the commit publishes into.
         let mut short = false;
-        self.for_each_transfer_row(range, |_, row| {
+        self.for_each_transfer_row(range, |_, _, row| {
             for part in Parts::of(range, row).all() {
                 match self.reserve_slot(
                     part.identity.mm_key,
@@ -317,7 +318,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             return Err(ResidencyTransferRefusal::Capacity);
         }
         if mutant::active() == mutant::Mutant::ExposesEarly {
-            self.for_each_transfer_row(range, |_, row| {
+            self.for_each_transfer_row(range, |_, _, row| {
                 for part in Parts::of(range, row).moved.into_iter().flatten() {
                     if let Some(reservation) = self.find_reserved(tag, part.identity) {
                         self.publish_reservation(reservation, part.identity, [0; 8]);
@@ -353,11 +354,12 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             && range.src() < identity.semantic_base + identity.len
     }
 
-    /// Visit every source row this transfer closed, with its slot.
+    /// Visit every source row this transfer closed, with its slot and the
+    /// live state the scan validated it at.
     fn for_each_transfer_row(
         &self,
         range: TransferRange,
-        mut visit: impl FnMut(usize, FrameGrantResidencyIdentity),
+        mut visit: impl FnMut(usize, u64, FrameGrantResidencyIdentity),
     ) {
         for (slot, record) in self.slots().enumerate() {
             let state = record.state.load(Ordering::Acquire);
@@ -371,7 +373,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                 && Self::overlaps_src(range, identity)
                 && record.state.load(Ordering::Acquire) == state
             {
-                visit(slot, identity);
+                visit(slot, state, identity);
             }
         }
     }
@@ -456,17 +458,17 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         tag: u64,
         identity: FrameGrantResidencyIdentity,
     ) {
-        let Some(record) = self.slot(reservation.slot) else {
+        let Some(record) = self.slot(reservation.slot()) else {
             return;
         };
         record.write_identity(identity);
         record.transfer_pins.store(tag, Ordering::Release);
         pause::at(Point::Tagged {
-            slot: reservation.slot,
+            slot: reservation.slot(),
         });
         // The slot now records the reservation; the commit or the cancel
         // takes it back by the tag.
-        let Reservation { .. } = reservation;
+        reservation.recorded_in_slot();
     }
 
     /// Take back this transfer's reservation for `identity`, on the probe
@@ -485,17 +487,13 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         for (segment_index, segment) in self.segments().enumerate() {
             for probe in 0..GRANT_PROBES {
                 let slot = Self::probe(identity.mm_key, bucket, class, probe);
-                let record = &segment.slots[slot];
-                let state = record.state.load(Ordering::Acquire);
-                if state & GRANT_STATE_MASK == GRANT_WRITING
-                    && record.transfer_pins.load(Ordering::Acquire) == tag
-                    && record.identity() == identity
-                    && record.state.load(Ordering::Acquire) == state
-                {
-                    return Some(Reservation {
-                        slot: segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
-                        claimed_state: state,
-                    });
+                if let Some(reservation) = Reservation::retake(
+                    &segment.slots[slot],
+                    segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                    tag,
+                    Some(identity),
+                ) {
+                    return Some(reservation);
                 }
             }
         }
@@ -505,14 +503,8 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// Release every reservation still carrying `tag`.
     fn release_tagged(&self, tag: u64) {
         for (slot, record) in self.slots().enumerate() {
-            let state = record.state.load(Ordering::Acquire);
-            if state & GRANT_STATE_MASK == GRANT_WRITING
-                && record.transfer_pins.load(Ordering::Acquire) == tag
-            {
-                self.release_reservation(Reservation {
-                    slot,
-                    claimed_state: state,
-                });
+            if let Some(reservation) = Reservation::retake(record, slot, tag, None) {
+                self.release_reservation(reservation);
             }
         }
     }
@@ -523,11 +515,11 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         // The parts this scan publishes never overlap `src` (the ranges are
         // disjoint, and outside parts lie outside it), so the scan never
         // revisits one.
-        self.for_each_transfer_row(range, |slot, row| {
+        self.for_each_transfer_row(range, |slot, state, row| {
             if broken {
                 return;
             }
-            if !self.move_row(range, tag, slot, row, &mut receipt) {
+            if !self.move_row(range, tag, slot, state, row, &mut receipt) {
                 broken = true;
             }
         });
@@ -538,11 +530,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
 
     /// Publish every part of one source row, then retire the row: each of
     /// its pages is found, at its old or its new address, at every step.
+    /// `epoch` is the live state the scan validated the row at: the bits
+    /// and the retirement are that generation's, or nothing changes.
     fn move_row(
         &self,
         range: TransferRange,
         tag: u64,
         slot: usize,
+        epoch: u64,
         row: FrameGrantResidencyIdentity,
         receipt: &mut TransferReceipt,
     ) -> bool {
@@ -550,9 +545,11 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         let Some(record) = self.slot(slot) else {
             return false;
         };
-        let epoch = record.state.load(Ordering::Acquire);
         let bits: [u64; 8] =
             core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire));
+        if record.state.load(Ordering::Acquire) != epoch {
+            return false;
+        }
         if mutant::active() == mutant::Mutant::ReusesEpoch
             && parts.lower.is_none()
             && parts.upper.is_none()
