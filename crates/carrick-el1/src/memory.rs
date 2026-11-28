@@ -1726,8 +1726,11 @@ impl SettlementNeed {
 }
 
 /// One reprobe of a parked anonymous call, shared by the ARM and x86
-/// venues: reread the exact MM's reservation root and the call's decision,
-/// then its page-table editor admission. `Some(None)` reruns the call,
+/// venues, in the call's own lock order (#3225): its page-table editor
+/// admission, then, under that editor, the exact MM's reservation root and
+/// the call's decision. A held editor parks the call without touching the
+/// root, so the decoder (which may commit a same-page `brk`) never runs
+/// while the call can't proceed. `Some(None)` reruns the call,
 /// `Some(Some(cause))` parks it on that release source, and `None` refuses
 /// it (nothing a release could change). The caller has taken any owed
 /// settlement doorbell first.
@@ -1748,7 +1751,17 @@ pub fn probe_parked_anonymous_edit<
 ) -> Option<Option<SpaceWaitCause>> {
     // The editor word names the executing slot, as every admission does.
     let owner = NonZeroU64::new(u64::from(slot) + 1)?;
-    let mut root = match table.lock_in(spaces, index.index(), mm, slot) {
+    let editor = match spaces
+        .table()
+        .try_begin_edit_cause(index, mm.raw(), owner, spaces.venue())
+    {
+        Ok(editor) => editor,
+        Err(refusal) => return refusal.wait_cause().map(Some),
+    };
+    if editor.key() != mm.raw() {
+        return None;
+    }
+    let mut root = match table.lock_root(spaces, &editor, slot) {
         Ok(root) => root,
         Err(reservations::Refusal::Busy) => return Some(Some(SpaceWaitCause::Reservations)),
         Err(_) => return None,
@@ -1790,6 +1803,9 @@ pub fn probe_parked_anonymous_edit<
             }
         }
         ReservationDisposition::Unavailable(reservations::Refusal::MetadataRequired) => {
+            // Provisioning releases the root itself before it allocates,
+            // and must hold no editor while it does.
+            drop(editor);
             if root.provision_metadata(metadata).is_err() {
                 return None;
             }
@@ -1804,16 +1820,8 @@ pub fn probe_parked_anonymous_edit<
         ReservationDisposition::Return(_) | ReservationDisposition::Forward => {}
     }
     drop(root);
-    match spaces
-        .table()
-        .try_begin_edit_cause(index, mm.raw(), owner, spaces.venue())
-    {
-        Ok(editor) => {
-            drop(editor);
-            Some(None)
-        }
-        Err(refusal) => refusal.wait_cause().map(Some),
-    }
+    drop(editor);
+    Some(None)
 }
 
 /// How a parked anonymous call's reprobe reads a `Busy` root: a pending edit
@@ -2185,22 +2193,25 @@ fn serve_delegated_anonymous_attempt<
     // (or another editor) is "not now" and parks on its release; a closed
     // (retiring) space is refused like a missing grant. The admitted editor
     // supplies the grant it holds for these edits.
-    let editor_guard =
-        match spaces
-            .table()
-            .try_begin_edit_cause(index, mm_key, owner, spaces.venue())
-        {
-            Ok(editor_guard) => editor_guard,
-            Err(refusal) => {
-                if let Some(cause) = refusal.wait_cause() {
-                    return DelegatedAnonymous::Contended(cause);
-                }
-                return forward(match refusal {
-                    EditAdmissionRefusal::Closed => Leave::NoGrant,
-                    _ => Leave::RootUnavailableStale,
-                });
-            }
-        };
+    let admit = || match spaces
+        .table()
+        .try_begin_edit_cause(index, mm_key, owner, spaces.venue())
+    {
+        Ok(editor_guard) => Ok(editor_guard),
+        Err(refusal) => Err(match refusal.wait_cause() {
+            Some(cause) => DelegatedAnonymous::Contended(cause),
+            None => forward(match refusal {
+                EditAdmissionRefusal::Closed => Leave::NoGrant,
+                _ => Leave::RootUnavailableStale,
+            }),
+        }),
+    };
+    // Reassigned only on the EL1 image's metadata path.
+    #[cfg_attr(not(target_os = "none"), allow(unused_mut))]
+    let mut editor_guard = match admit() {
+        Ok(editor_guard) => editor_guard,
+        Err(refused) => return refused,
+    };
     // A competing owner holds the root. Retain the syscall for this MM's
     // release notification; a native child has no host venue to forward to.
     let mut model = match table.lock_root(spaces, &editor_guard, slot) {
@@ -2232,6 +2243,10 @@ fn serve_delegated_anonymous_attempt<
         // A root pending edit has a per-MM release. Global bank publication
         // currently has no Metadata producer on that source; do not park it.
         let pending_edit = model.pending().is_some();
+        // Provisioning releases the root itself before it allocates, and
+        // must hold no editor while it does: release the editor, then
+        // admit it again and retake the root under it, in the one order.
+        drop(editor_guard);
         if let Err(refusal) = model.provision_metadata(&crate::alloc::GLOBAL_ALLOCATOR) {
             return match refusal {
                 reservations::Refusal::Busy if pending_edit => {
@@ -2244,6 +2259,10 @@ fn serve_delegated_anonymous_attempt<
                 _ => forward(Leave::RootUnavailableStale),
             };
         }
+        editor_guard = match admit() {
+            Ok(editor_guard) => editor_guard,
+            Err(refused) => return refused,
+        };
         model = match table.lock_root(spaces, &editor_guard, slot) {
             Ok(model) => model,
             Err(reservations::Refusal::Busy) => {
@@ -3828,6 +3847,42 @@ mod tests {
                             None,
                         )
                     };
+                    // The parked call's reprobe, in the same order: it names
+                    // the release the call waits on, and touches no root
+                    // while the editor is held.
+                    let reprobe = || {
+                        let args = mmap_fixed(ARENA, 0x1000);
+                        let native = AnonymousCall::new(
+                            carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                            args,
+                            0,
+                            SlotId::from_index(7).unwrap(),
+                            UserVa::new(0x40004),
+                        );
+                        let mut arm = TrapFrame {
+                            elr: 0x40004,
+                            ..TrapFrame::default()
+                        };
+                        arm.x[8] = SYS_MMAP;
+                        arm.x[..6].copy_from_slice(&args);
+                        let call: &dyn AnonymousCallView = match isa {
+                            GuestIsa::Aarch64 => &arm,
+                            GuestIsa::X86_64 => &native,
+                        };
+                        probe_parked_anonymous_edit(
+                            call,
+                            &task.task,
+                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
+                                spaces,
+                            ),
+                            table,
+                            spaces.find(key).unwrap(),
+                            ReservationMm::new(key).unwrap(),
+                            7,
+                            ServiceOrigin::Initial,
+                            &crate::alloc::GLOBAL_ALLOCATOR,
+                        )
+                    };
                     let held = || held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                     assert_eq!(held(), "both");
                     assert_eq!(
@@ -3835,8 +3890,18 @@ mod tests {
                         DelegatedAnonymous::Contended(SpaceWaitCause::Editor),
                         "{isa:?}: the editor is the first lock in the order"
                     );
+                    assert_eq!(
+                        reprobe(),
+                        Some(Some(SpaceWaitCause::Editor)),
+                        "{isa:?}: the reprobe parks on the editor, as the call did"
+                    );
                     go_tx.send(()).unwrap();
                     assert_eq!(held(), "root");
+                    assert_eq!(
+                        reprobe(),
+                        Some(Some(SpaceWaitCause::Reservations)),
+                        "{isa:?}: the editor's release reruns the probe onto the held root"
+                    );
                     assert_eq!(
                         invoke(),
                         DelegatedAnonymous::Contended(SpaceWaitCause::Reservations),
@@ -3844,6 +3909,7 @@ mod tests {
                     );
                     go_tx.send(()).unwrap();
                     assert_eq!(held(), "none");
+                    assert_eq!(reprobe(), Some(None), "{isa:?}: both free: rerun");
                     assert_eq!(invoke(), DelegatedAnonymous::Served, "{isa:?}");
                 });
             }
