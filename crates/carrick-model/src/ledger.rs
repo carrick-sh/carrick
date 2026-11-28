@@ -59,6 +59,8 @@ pub struct WaitLedger {
     advanced: BTreeSet<WaitId>,
     /// The waits the running step's wakes woke someone on.
     woke: BTreeSet<WaitId>,
+    /// Whether the running step called [`Self::wake`], even on an empty queue.
+    called_wake: bool,
 }
 
 /// A harness invariant the ledger found broken.
@@ -90,7 +92,8 @@ impl WaitLedger {
     }
 
     /// The production wake of `wait`'s queue ran: every actor parked on it
-    /// is woken, by the step running now.
+    /// is woken, by the step running now (or between steps, for adapters
+    /// whose vector send is split from its publication).
     pub fn wake(&mut self, wait: WaitId) {
         let waker = self.stepping.unwrap_or(Waker {
             actor: usize::MAX,
@@ -99,8 +102,13 @@ impl WaitLedger {
         for park in self.parked.values_mut() {
             if park.wait == wait && park.woken.is_none() {
                 park.woken = Some(waker);
-                self.woke.insert(wait);
+                if self.stepping.is_some() {
+                    self.woke.insert(wait);
+                }
             }
+        }
+        if self.stepping.is_some() {
+            self.called_wake = true;
         }
     }
 
@@ -141,6 +149,9 @@ impl WaitLedger {
     /// The step about to run, so a wake inside it records its waker.
     pub(crate) fn begin_step(&mut self, actor: usize, kind: OpKind) {
         self.stepping = Some(Waker { actor, kind });
+        self.advanced.clear();
+        self.woke.clear();
+        self.called_wake = false;
     }
 
     /// Account one step and check the step-local invariants. `before` is
@@ -157,6 +168,7 @@ impl WaitLedger {
         self.stepping = None;
         let woke = core::mem::take(&mut self.woke);
         let advanced = core::mem::take(&mut self.advanced);
+        let called_wake = core::mem::take(&mut self.called_wake);
         // I5: broken is fatal, contention is not, per object.
         let broken = class == Class::Broken;
         if reads_corruption && !broken {
@@ -235,12 +247,22 @@ impl WaitLedger {
                 );
             }
             Class::Rerun(enrolment @ Enrolment { wait, observed }) => {
-                if before.epoch(wait) == observed {
+                if !advanced.is_empty() || !woke.is_empty() || called_wake {
                     return Err((
                         InvariantId::I4,
                         format!(
-                            "actor {actor} reran on {wait:?} observed at epoch {observed}, and the \
-                             wait is still there: nothing moved under the observation"
+                            "actor {actor}'s {kind:?} reran on {wait:?} while advancing or waking \
+                             a wait: a self-funding rerun"
+                        ),
+                    ));
+                }
+                let now = before.epoch(wait);
+                if observed >= now {
+                    return Err((
+                        InvariantId::I4,
+                        format!(
+                            "actor {actor} reran on {wait:?} observed at epoch {observed}, while \
+                             the wait was at epoch {now}: an observation must be strictly older"
                         ),
                     ));
                 }
