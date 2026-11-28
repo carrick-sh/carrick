@@ -2914,15 +2914,11 @@ where
 /// requested group exit.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub(super) fn arm_signal_return_admission(
-    zone: &ZoneTables,
     page: &carrick_el1_abi::ThreadLifecyclePage,
-    control: &carrick_el1_abi::ThreadControlSlot,
+    work: super::signal_delivery::ReturnWork,
     fatal_owner_cancel: bool,
 ) -> Option<bool> {
-    let needed = control.terminal_requested(page)
-        || control.zone_record().is_some_and(|record| {
-            super::aarch64_process::registry().signal_checkpoint_needed(zone, record)
-        });
+    let needed = work.owes_owner_checkpoint();
     (fatal_owner_cancel || carrick_el1_abi::Lifecycle::gate(page).serves_ring() || needed)
         .then_some(needed)
 }
@@ -2940,7 +2936,22 @@ pub(super) fn arm_signal_return_gate(
     x0: u64,
     ingress_empty: bool,
 ) -> Option<bool> {
+    use super::signal_delivery::ReturnWork;
     let fatal_owner_cancel = esr == 0xfffc;
+    // The host's synthetic owner-cancel entry and a forwarded `EINTR` to
+    // restart are ARM's own return mechanics; the rest is the shared word.
+    let work = ReturnWork::read(
+        super::aarch64_process::registry(),
+        source.zone,
+        page,
+        control,
+        ingress_empty,
+        ReturnWork::NONE.with_if(
+            ReturnWork::ISA,
+            fatal_owner_cancel
+                || (esr == 0xfffe && x0 == carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64),
+        ),
+    );
     let venue = carrick_el1::substrate::sched::NativeEntryVenue::select_with_lifecycle(
         source.zone,
         source.slot,
@@ -2951,21 +2962,14 @@ pub(super) fn arm_signal_return_gate(
     // An already closing member retains terminal execution authority even if
     // the ordinary entry venue has fallen back to Host after admission closed,
     // but only where the ring can hand its exact record to the host.
-    let terminal_checkpoint =
-        arm_signal_return_admission(source.zone, page, control, fatal_owner_cancel)?;
+    let terminal_checkpoint = arm_signal_return_admission(page, work, fatal_owner_cancel)?;
     if venue == carrick_el1::substrate::sched::NativeEntryVenue::Host
         && !(fatal_owner_cancel && control.native_signal_owner())
         && !(terminal_checkpoint && closing_member_record_on_cpu(source, task, page, control))
     {
         return None;
     }
-    let checkpoint_work = fatal_owner_cancel
-        || (esr == 0xfffe && x0 == carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64)
-        || control.has_in_zone_standard_signal()
-        || !ingress_empty
-        || control.zone_record().is_none()
-        || terminal_checkpoint;
-    if !checkpoint_work {
+    if work.is_empty() {
         return None;
     }
     Some(terminal_checkpoint)

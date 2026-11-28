@@ -569,6 +569,25 @@ pub fn signal_user_return(
     let source = carrick_x86_carrier::native_execution::source(slot);
     // SAFETY: return validation runs on the CPU that owns this task binding.
     let task = unsafe { &*(binding.task_address as *const CurrentTask) };
+    // The shared return-work word, read here at the return boundary after
+    // every doorbell this syscall rang, as ARM's return gate reads it: an
+    // empty word means the checkpoint would find nothing, so the return
+    // takes no second process entry (#3229). x86 has no ISA return work on
+    // a syscall return; a forced fault signal always enters.
+    if forced.is_none()
+        && let Some((page, control)) = task.lifecycle_refs()
+        && carrick_el1_linux::signal_delivery::ReturnWork::read(
+            native_process::registry(),
+            source.zone,
+            page,
+            control,
+            carrick_el1::isa::signal_ingress_guest().is_empty(),
+            carrick_el1_linux::signal_delivery::ReturnWork::NONE,
+        )
+        .is_empty()
+    {
+        return true;
+    }
     let mut suspended = false;
     let root_exit;
     {
