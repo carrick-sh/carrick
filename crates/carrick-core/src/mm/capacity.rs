@@ -7,6 +7,8 @@ pub const HEADER_SIZE: usize = 32;
 /// above a request's class fits it: the two-head search below never misses
 /// a fitting block because a smaller one in a catch-all class was freed
 /// last (#1715: with 28 classes, everything from 768 KiB up shared one).
+/// Blocks in the request's own class (and the one below) may not fit; when
+/// no larger class holds a block, those classes are walked in full (#3257).
 pub const NUM_BINS: usize = 64;
 pub const MAX_EXTENTS: usize = 128;
 pub const BLOCK_MAGIC: u16 = 0xCA77;
@@ -236,6 +238,39 @@ impl MetadataAllocatorCore {
         }
     }
 
+    /// The first free block that fits `size` at `align`, in every class from
+    /// the smallest a fitting block can be in through `last_bin`. A block
+    /// fits only if it holds a header and the payload, so no smaller class
+    /// can hold one.
+    fn first_fit_up_to(
+        &self,
+        size: usize,
+        align: usize,
+        last_bin: usize,
+        metrics: &mut AllocMetrics,
+    ) -> *mut BlockHeader {
+        let Some(smallest) = size.checked_add(HEADER_SIZE) else {
+            return core::ptr::null_mut();
+        };
+        for bin in Self::bin_for_size(smallest)..=last_bin {
+            if self.active_bins & (1u64 << bin) == 0 {
+                continue;
+            }
+            metrics.bins_checked += 1;
+            let mut block = self.bins[bin];
+            while !block.is_null() {
+                metrics.blocks_inspected += 1;
+                if self.can_fit(block, size, align) {
+                    return block;
+                }
+                // SAFETY: free-list links point at free blocks in admitted
+                // extents; the caller holds the allocator exclusively.
+                block = unsafe { (*block).next_free };
+            }
+        }
+        core::ptr::null_mut()
+    }
+
     /// Calculate required host grant size to satisfy layout requirements.
     pub fn needed_grant_size(&self, size: usize, align: usize) -> Option<usize> {
         let max_block_req = size
@@ -363,6 +398,16 @@ impl MetadataAllocatorCore {
                     }
                 }
             }
+        }
+
+        // 3. No larger class holds a block. A fitting one can still sit
+        //    behind the head of the request's class, or in the class below
+        //    it (the class above is chosen for the worst-case alignment
+        //    slack). Walk those classes in full, so a fitting block is never
+        //    missed (#3257). Only what would otherwise be a miss pays for the
+        //    walk: every hit above is unchanged.
+        if chosen_block.is_null() {
+            chosen_block = self.first_fit_up_to(aligned_size, align, target_bin, &mut metrics);
         }
 
         if chosen_block.is_null() {
