@@ -2891,6 +2891,7 @@ fn relink_refuses_before_the_first_store() {
 /// The neutral intent lowers to the op, and its receipt verifies.
 #[test]
 fn neutral_relink_intent_lowers_and_its_receipt_verifies() {
+    let dst = RELINK_SRC + 16 * PAGE;
     let (words, _) = relink_source();
     let n = NonZeroU64::new(1).unwrap();
     // SAFETY: the test is the only editor of this table image.
@@ -2904,14 +2905,31 @@ fn neutral_relink_intent_lowers_and_its_receipt_verifies() {
         owner,
         range,
         EditOperation::Relink {
-            destination: UserVa::new(RELINK_SRC + 16 * PAGE),
+            destination: UserVa::new(dst),
         },
         &[],
     )
     .unwrap();
     let txn = DescriptorTxn::from_intent(&intent).unwrap();
-    assert_eq!(txn.op, relink(RELINK_SRC + 16 * PAGE));
+    assert_eq!(txn.op, relink(dst));
     let receipt = execute_descriptor_txn(&words, &txn, root(0x1000), &mut InlineJournal::new());
+    assert_eq!(txn.verify_receipt(&receipt), Ok(()));
+
+    let destination =
+        carrick_guest_arch::UserRange::checked(UserVa::new(dst), range.len()).unwrap();
+    // SAFETY: the relink finished, and this test still owns the table image.
+    let owner = unsafe {
+        carrick_guest_arch::EditOwner::issue(root(0x1000), n, NonZeroU64::new(2).unwrap())
+    };
+    let intent =
+        EditIntent::checked(owner, destination, EditOperation::ExposeRelinked, &[]).unwrap();
+    let txn = DescriptorTxn::from_intent(&intent).unwrap();
+    assert_eq!(
+        txn.op,
+        DescriptorOp::ExposeRelink(PageSpan::new(dst, range.len().raw()))
+    );
+    let receipt = execute_descriptor_txn(&words, &txn, root(0x1000), &mut InlineJournal::new());
+    assert!(matches!(receipt.outcome, DescriptorOutcome::Applied { .. }));
     assert_eq!(txn.verify_receipt(&receipt), Ok(()));
 }
 
