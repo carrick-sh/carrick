@@ -37,6 +37,13 @@ const MAX_BLOCKS: u64 = 4_000_000;
 /// Carrier exits the root lease may take before the run is a hang.
 const MAX_EXITS: usize = 256;
 
+std::thread_local! {
+    /// `WORK_PORT` doorbells this thread's run loop has served. A run's
+    /// lease, its soft vCPU and its step observer all run on the test's
+    /// thread, so a witness reads its own run's crossings here.
+    static WORK_DOORBELLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `write(1, "hello\n", 6); exit_group(0); ud2`, as the KVM M0/M1 hello.
 const HELLO: &[u8] = &[
     0xbf, 1, 0, 0, 0, // mov edi, 1
@@ -329,6 +336,9 @@ fn drive(
                 run.exits.push(format!("forward {number:#x}={value}"));
             }
             CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                if port == carrick_x86::cpl0_entry::WORK_PORT {
+                    WORK_DOORBELLS.with(|count| count.set(count.get() + 1));
+                }
                 let kernel = root.kernel();
                 let status = lease
                     .service_physical_doorbell_with_host_file(
@@ -699,7 +709,8 @@ fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
 /// spinner may never take. The busy-once hold forces the non-rotating
 /// `signal_irq_return` branch; the observer publishes CPU 0's host work at
 /// that interrupt's entry, as the expiry does, and reads it at the `iretq`
-/// to CPL3: the host must have taken it (`WORK_PORT`) by then.
+/// to CPL3: the run loop must have served one `WORK_PORT` doorbell in
+/// between, and the work must be gone.
 #[test]
 fn production_irq_return_crosses_to_the_host_for_owed_work() {
     let busy = run_busy_once_irq_return(true);
@@ -715,6 +726,13 @@ fn production_irq_return_crosses_to_the_host_for_owed_work() {
         "the interrupt returned to user with the host work it owed: {}",
         run.summary()
     );
+    assert_eq!(
+        busy.work_doorbells_before_user_return,
+        Some(1),
+        "the interrupt must cross to the host (`WORK_PORT`) once before its \
+         return to user: {}",
+        run.summary()
+    );
     assert!(run.failure.is_none(), "{}", run.summary());
     assert_eq!(run.exit, Some(0), "{}", run.summary());
 }
@@ -728,6 +746,9 @@ struct BusyOnce {
     /// With `owe_host_work`: whether CPU 0 still owed the host work
     /// published at the held interrupt when that interrupt returned to user.
     host_work_left_at_user_return: Option<bool>,
+    /// With `owe_host_work`: the `WORK_PORT` doorbells the host served
+    /// between the held interrupt's entry and its return to user.
+    work_doorbells_before_user_return: Option<u64>,
 }
 
 /// The busy-once run both witnesses above share; with `owe_host_work`, CPU
@@ -766,6 +787,8 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
     let setup_user_blocks = Arc::clone(&user_blocks_before_rearmed_irq);
     let host_work_left = Arc::new(std::sync::Mutex::new(None::<bool>));
     let setup_host_work_left = Arc::clone(&host_work_left);
+    let work_doorbells = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let setup_doorbells = Arc::clone(&work_doorbells);
 
     let run = run_with_options(
         &elf,
@@ -793,6 +816,7 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
             let slot0 = SlotId::new(0);
             let thief = SlotId::new(1);
             let mut held: Option<(RecordId, u32)> = None;
+            let mut doorbells_at_hold = 0;
 
             carrier.set_step_observer(Box::new(move |before_cpl, after_cpl, highest_isr| {
                 let _keep_ram_alive = &ram;
@@ -850,6 +874,7 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
                             let task =
                                 unsafe { &*(task_addr as *const carrick_el1_abi::CurrentTask) };
                             task.linux.mark_pending_host_work();
+                            doorbells_at_hold = WORK_DOORBELLS.with(std::cell::Cell::get);
                         }
                     }
                 } else if !owe_host_work && before_cpl == 0 && after_cpl == 0 && held.is_some() {
@@ -878,6 +903,8 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
                         let task = unsafe { &*(task_addr as *const carrick_el1_abi::CurrentTask) };
                         *setup_host_work_left.lock().expect("host work sample") =
                             Some(task.linux.has_pending_host_work());
+                        *setup_doorbells.lock().expect("doorbell sample") =
+                            Some(WORK_DOORBELLS.with(std::cell::Cell::get) - doorbells_at_hold);
                     }
                     setup_released.store(true, Ordering::Release);
                 }
@@ -885,7 +912,9 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
         })),
     );
     let host_work_left_at_user_return = *host_work_left.lock().expect("host work sample");
+    let work_doorbells_before_user_return = *work_doorbells.lock().expect("doorbell sample");
     BusyOnce {
+        work_doorbells_before_user_return,
         run,
         released_once: released_once.load(Ordering::Acquire),
         timer_irqs_after_hold: timer_irqs_after_hold.load(Ordering::Acquire),
