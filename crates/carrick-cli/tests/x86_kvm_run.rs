@@ -2385,9 +2385,11 @@ fn mounted_static_x86_timed_futex_bitset_matches_native_in_root_and_fork_child()
 /// bucket every round, while 16 more threads stay blocked in untimed
 /// waits; in a fork child, then in the run root. Linux answers every wait 0
 /// or EAGAIN, and the final wake's count equals the pool waits that
-/// answered 0 (`park=1`), however many had parked by then. On main a
-/// fork-child wait that found the bucket held past 1024 spins declined into
-/// a counted ENOSYS, which reads as `wrong`.
+/// answered 0 (`park=1`), however many had parked by then. This is a
+/// population check against the native oracle, not a red witness: the
+/// production adapter already waited for a held bucket on main (the
+/// 1024-spin decline was the fixture lane's), and `park=1` holds whether
+/// or not any pool waiter parked.
 #[test]
 fn mounted_static_x86_futex_bucket_hammer_matches_native_in_root_and_fork_child() {
     if skip_without_kvm() {
