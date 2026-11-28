@@ -925,12 +925,16 @@ pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     object: object_wait::ObjectRecord,
     affinity_source: AtomicU64,
     ctx: UnsafeCell<C>,
+    /// The futex wake holding this record's `Transferring` custody chains it
+    /// here, between collection and delivery ([`WakeLink`]).
+    wake: WakeLink,
 }
 
 #[cfg(not(all(test, feature = "loom")))]
 const _: () = {
     assert!(core::mem::offset_of!(ZoneRecord, ctx) == 192);
-    assert!(core::mem::size_of::<ZoneRecord>() == 1024);
+    assert!(core::mem::offset_of!(ZoneRecord, wake) == 1024);
+    assert!(core::mem::size_of::<ZoneRecord>() == 1088);
     assert!(core::mem::align_of::<ZoneRecord>() == 64);
 };
 
@@ -2405,14 +2409,52 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> WakeRecord<'_, C> {
     }
 }
 
-/// Most EL1 wakes one futex-bucket hold collects before the bucket is
-/// released (#3191). A larger wake re-takes the bucket for each batch
-/// ([`ZoneTables::wake_placed`]); EL1 and CPL0 stacks hold the batch by
-/// value, so it stays small and never allocates.
-pub const WAKE_BATCH: usize = 8;
+/// The intrusive link a futex wake chains its collected records through
+/// (#3191). `FUTEX_WAKE(n)` is one atomic operation (futex(2)): a wake
+/// collects every waiter it wakes under one bucket hold, with no batch limit
+/// and no allocation, so a racing waker can never split its count. Only the
+/// wake holding the record's `Transferring` custody writes it, between
+/// collection and delivery; nothing else reads it.
+#[repr(C)]
+#[cfg_attr(all(test, feature = "loom"), derive(Default))]
+struct WakeLink {
+    /// The next collected record ([`WakeChain::key`]): 0 at the tail.
+    next: AtomicU64,
+    /// This record's park, the `Transferring { seq }` custody it was
+    /// collected into.
+    seq: AtomicU32,
+    /// This record's waitv index, with [`WAKE_LINK_WAITV`] for a
+    /// `futex_waitv` park.
+    index: AtomicU32,
+}
 
-/// One wake [`ZoneTables::collect_wakes`] took under a bucket: the record,
-/// now in `Transferring { seq }` custody and off the bucket queue.
+/// [`WakeLink::index`]: the record is a `futex_waitv` park.
+const WAKE_LINK_WAITV: u32 = 1 << 31;
+
+/// The wakes one futex wake collected under one bucket hold, chained
+/// through their records' [`WakeLink`]s in queue order.
+#[derive(Clone, Copy, Default)]
+struct WakeChain {
+    /// The first record's key ([`Self::key`]): 0 when empty.
+    head: u64,
+    tail: Option<RecordId>,
+    len: u32,
+}
+
+impl WakeChain {
+    /// A link names one use of one record: its index and the low half of
+    /// its incarnation, so a link can never alias a reused record.
+    fn key(record: RecordId, incarnation: u64) -> u64 {
+        (incarnation << 32) | u64::from(record.0)
+    }
+
+    fn decode(key: u64) -> Option<(RecordId, u32)> {
+        Some((RecordId::from_raw(key as u32)?, (key >> 32) as u32))
+    }
+}
+
+/// One wake a futex wake took under a bucket: the record, now in
+/// `Transferring { seq }` custody and off the bucket queue.
 #[derive(Clone, Copy)]
 struct CollectedWake {
     record: RecordId,
@@ -2420,15 +2462,6 @@ struct CollectedWake {
     index: u64,
     /// A `futex_waitv` park: its thread resumes through its host continuation.
     waitv: bool,
-}
-
-impl CollectedWake {
-    const EMPTY: Self = Self {
-        record: RecordId(0),
-        seq: 0,
-        index: 0,
-        waitv: false,
-    };
 }
 
 /// EL1 wakes collected under one futex bucket, owed placement. The only way
@@ -2449,21 +2482,30 @@ pub struct WakeList<'a, C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx>
     zone: &'a ZoneTables<C>,
     bucket: usize,
     waker: SlotId,
-    entries: [CollectedWake; WAKE_BATCH],
-    len: usize,
-    /// The batch filled while more eligible waiters remained.
-    more: bool,
+    chain: WakeChain,
 }
 
 impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> WakeList<'a, C> {
     /// Wakes collected.
     pub fn len(&self) -> usize {
-        self.len
+        self.chain.len as usize
     }
 
     /// Whether nothing was collected.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.chain.len == 0
+    }
+
+    /// The collected records, in queue order.
+    #[cfg(test)]
+    fn records(&self) -> std::vec::Vec<RecordId> {
+        let mut records = std::vec::Vec::new();
+        let mut key = self.chain.head;
+        while let Some((record, _)) = WakeChain::decode(key) {
+            records.push(record);
+            key = self.zone.record(record).wake.next.load(Ordering::Relaxed);
+        }
+        records
     }
 
     /// Drop the bucket's `guard`, the one this list was collected under,
@@ -2485,7 +2527,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for WakeList<'_, C> {
             return;
         }
         assert!(
-            self.len == 0,
+            self.chain.len == 0,
             "a futex wake list was dropped with wakes still owed"
         );
     }
@@ -2504,10 +2546,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ReleasedWakes<'_, C> {
         let list = &mut self.0;
         let (zone, waker) = (list.zone, list.waker);
         // Queue order: the first collected is placed first.
-        for woken in list.entries[..list.len].iter().copied() {
+        while let Some(woken) = zone.unchain(&mut list.chain) {
             zone.deliver_collected(woken, waker, effects);
         }
-        list.len = 0;
     }
 }
 
@@ -3915,9 +3956,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         done as u32
     }
 
-    /// Collect, under `guard`, up to `limit` (and at most [`WAKE_BATCH`])
-    /// EL1 wakes of waiters on `(mm, uaddr)` whose bitset intersects
-    /// `bitset`, in queue order. Each collected record moves from its park
+    /// Collect, under `guard`, up to `limit` EL1 wakes of waiters on
+    /// `(mm, uaddr)` whose bitset intersects `bitset`, in queue order, all
+    /// in this one bucket hold. Each collected record moves from its park
     /// to exclusive `Transferring` custody and leaves the bucket queue; a
     /// host claimant that comes meanwhile records its request on that
     /// custody, which delivery honours. Nothing here takes another lock:
@@ -3932,46 +3973,36 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         limit: u32,
         waker: SlotId,
     ) -> WakeList<'_, C> {
-        let mut list = WakeList {
+        WakeList {
             zone: self,
             bucket: guard.bucket,
             waker,
-            entries: [CollectedWake::EMPTY; WAKE_BATCH],
-            len: 0,
-            more: false,
-        };
-        (list.len, list.more) =
-            self.collect_batch(guard, mm, uaddr, bitset, limit, &mut list.entries);
-        list
+            chain: self.collect_chain(guard, mm, uaddr, bitset, limit),
+        }
     }
 
     /// The collection [`Self::collect_wakes`] and [`Self::wake_host`] share:
-    /// under `guard`, move up to `limit` (and at most [`WAKE_BATCH`])
-    /// eligible parks to `Transferring` custody, off the bucket queue, into
-    /// `entries`. Returns how many, and whether the batch filled while more
-    /// eligible waiters remained. It takes no other lock.
-    fn collect_batch(
+    /// under `guard`, move up to `limit` eligible parks to `Transferring`
+    /// custody, off the bucket queue, onto one chain through their records
+    /// ([`WakeLink`]). The whole wake is collected in this one hold, so a
+    /// racing waker can't split its count (#3191). It takes no other lock.
+    fn collect_chain(
         &self,
         guard: &BucketGuard<'_, C>,
         mm: u64,
         uaddr: u64,
         bitset: u32,
         limit: u32,
-        entries: &mut [CollectedWake; WAKE_BATCH],
-    ) -> (usize, bool) {
-        let limit = limit as usize;
-        let mut len = 0;
+    ) -> WakeChain {
+        let mut chain = WakeChain::default();
         let bucket = &self.buckets[guard.bucket];
         let mut cursor = bucket.head.load(Ordering::Relaxed);
-        while cursor != NIL && len < limit {
+        while cursor != NIL && chain.len < limit {
             let entry = self.entry(cursor);
             let next = entry.next.load(Ordering::Relaxed);
             if let Some(record) = self.eligible(entry, mm, uaddr, bitset) {
-                if len == WAKE_BATCH {
-                    return (len, true);
-                }
                 let seq = entry.seq.load(Ordering::Relaxed);
-                let index = u64::from(entry.index.load(Ordering::Relaxed));
+                let index = entry.index.load(Ordering::Relaxed);
                 let rec = self.record(record);
                 if rec.cas(Claim::Parked { seq }, Claim::transfer(seq)) {
                     let waitv = rec.entry_count() != 1;
@@ -3980,28 +4011,78 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     // is released: the `Transferring` custody keeps the
                     // thread from running (and re-arming) until then.
                     let _ = self.free_sibling_entry(rec, cursor);
-                    entries[len] = CollectedWake {
-                        record,
-                        seq,
-                        index,
-                        waitv,
-                    };
-                    len += 1;
+                    self.chain_wake(&mut chain, record, seq, index, waitv);
                 }
             }
             cursor = next;
         }
-        (len, false)
+        chain
+    }
+
+    /// Append `record`, just collected into `Transferring { seq }` custody,
+    /// to `chain`.
+    fn chain_wake(
+        &self,
+        chain: &mut WakeChain,
+        record: RecordId,
+        seq: u32,
+        index: u32,
+        waitv: bool,
+    ) {
+        let rec = self.record(record);
+        assert!(
+            index & WAKE_LINK_WAITV == 0,
+            "a futex_waitv index fits below the waitv flag"
+        );
+        rec.wake.seq.store(seq, Ordering::Relaxed);
+        rec.wake.index.store(
+            index | if waitv { WAKE_LINK_WAITV } else { 0 },
+            Ordering::Relaxed,
+        );
+        rec.wake.next.store(0, Ordering::Relaxed);
+        let key = WakeChain::key(record, rec.incarnation());
+        match chain.tail {
+            Some(tail) => self.record(tail).wake.next.store(key, Ordering::Relaxed),
+            None => chain.head = key,
+        }
+        chain.tail = Some(record);
+        chain.len += 1;
+    }
+
+    /// Take the first wake off `chain`, before delivering it: once
+    /// delivered, its thread may run, park again and be collected by
+    /// another wake, which rewrites its link.
+    fn unchain(&self, chain: &mut WakeChain) -> Option<CollectedWake> {
+        let (record, incarnation) = WakeChain::decode(chain.head)?;
+        let rec = self.record(record);
+        let seq = rec.wake.seq.load(Ordering::Relaxed);
+        // The chain names one use of a record in this wake's own custody;
+        // anything else is a broken ownership invariant.
+        assert!(
+            rec.incarnation() as u32 == incarnation
+                && matches!(rec.claim(), Claim::Transferring { seq: held, .. } if held == seq),
+            "a futex wake chain names a record outside its custody"
+        );
+        let index = rec.wake.index.load(Ordering::Relaxed);
+        chain.head = rec.wake.next.swap(0, Ordering::Relaxed);
+        if chain.head == 0 {
+            chain.tail = None;
+        }
+        chain.len -= 1;
+        Some(CollectedWake {
+            record,
+            seq,
+            index: u64::from(index & !WAKE_LINK_WAITV),
+            waitv: index & WAKE_LINK_WAITV != 0,
+        })
     }
 
     /// An EL1 futex wake: up to `count` waiters on `(mm, uaddr)` whose
     /// bitset intersects `bitset`, in queue order. It consumes the bucket's
-    /// `guard`: each batch is collected under the bucket
-    /// ([`Self::collect_wakes`]) and placed only after the guard is dropped,
-    /// so no run-queue, timer or completion lock is ever taken while the
-    /// bucket is held (#3191). A wake larger than [`WAKE_BATCH`] re-takes
-    /// the bucket by `wait` for the next batch; the queue is FIFO, so a
-    /// woken thread that waits again queues behind the waiters still owed.
+    /// `guard`: the whole wake is collected under that one hold
+    /// ([`Self::collect_wakes`]), so a racing waker can't split its count,
+    /// and placed only after the guard is dropped, so no run-queue, timer or
+    /// completion lock is ever taken while the bucket is held (#3191).
     /// Returns the number woken; `effects` reports what the waker owes.
     ///
     /// EL1 places each woken thread ([`Self::placement`]): a home record on
@@ -4034,25 +4115,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         bitset: u32,
         count: u32,
         waker: SlotId,
-        wait: &impl ShortLockWait,
         effects: &mut WakeEffects,
     ) -> u32 {
-        let bucket = guard.bucket;
-        let mut guard = Some(guard);
-        let mut done = 0u32;
-        loop {
-            let held = match guard.take() {
-                Some(held) => held,
-                None => self.short_lock(bucket, wait),
-            };
-            let list = self.collect_wakes(&held, mm, uaddr, bitset, count - done, waker);
-            let (collected, more) = (list.len as u32, list.more);
-            list.release(held).deliver(effects);
-            done += collected;
-            if !more || done >= count {
-                return done;
-            }
-        }
+        let list = self.collect_wakes(&guard, mm, uaddr, bitset, count, waker);
+        let woken = list.chain.len;
+        list.release(guard).deliver(effects);
+        woken
     }
 
     /// Place one wake [`Self::collect_wakes`] collected, after its bucket
@@ -4685,7 +4753,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             // Requeue may have moved it between reading and locking.
             if self.entry(entry_id).bucket.load(Ordering::Relaxed) as usize == guard.bucket {
                 self.unlink(&guard, entry_id);
-                self.drop_entry(rec, entry_id);
+                let last = self.free_sibling_entry(rec, entry_id);
+                // The last entry's timer goes after its bucket is released:
+                // the timer index is never taken under a bucket (#3191).
+                drop(guard);
+                if let Some(record) = last {
+                    self.timers.cancel_record(record);
+                }
             }
         }
     }
@@ -6826,12 +6900,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     }
 
     /// A host futex wake of up to `count` waiters of `(mm, uaddr)` matching
-    /// `bitset`. It consumes the bucket's `guard`: each batch of waiters is
-    /// collected under the bucket into `Transferring` custody
-    /// ([`Self::collect_batch`]) and delivered only after the guard is
-    /// dropped, so no run-queue, timer or completion lock, and none of the
-    /// callbacks, runs while the bucket is held (#3191). A wake larger than
-    /// [`WAKE_BATCH`] re-takes the bucket by `wait` for the next batch.
+    /// `bitset`. It consumes the bucket's `guard`: the whole wake is
+    /// collected under that one hold into `Transferring` custody
+    /// ([`Self::collect_chain`]), so a racing waker can't split its count,
+    /// and delivered only after the guard is dropped, so no run-queue, timer
+    /// or completion lock, and none of the callbacks, runs while the bucket
+    /// is held (#3191).
     ///
     /// With `place`, each woken thread that waits on this one futex is
     /// queued in the guest where a vCPU of its address space runs it
@@ -6849,34 +6923,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         bitset: u32,
         count: u32,
         place: bool,
-        wait: &impl LockWait<C>,
         handed: &mut impl FnMut(HostTransfer<'a, C>),
         placed: &mut impl FnMut(HostPlacement),
         passes: &OwedPasses,
     ) -> u32 {
-        let bucket = guard.bucket;
-        let mut guard = Some(guard);
-        let mut done = 0u32;
-        loop {
-            let held = match guard.take() {
-                Some(held) => held,
-                None => match self.lock(bucket, wait) {
-                    Some(held) => held,
-                    None => return done,
-                },
-            };
-            let mut batch = [CollectedWake::EMPTY; WAKE_BATCH];
-            let (len, more) =
-                self.collect_batch(&held, mm, uaddr, bitset, count - done, &mut batch);
-            drop(held);
-            for woken in batch[..len].iter().copied() {
-                self.deliver_host_wake(woken, place, handed, placed, passes);
-            }
-            done += len as u32;
-            if !more || done >= count {
-                return done;
-            }
+        let mut chain = self.collect_chain(&guard, mm, uaddr, bitset, count);
+        drop(guard);
+        let woken = chain.len;
+        while let Some(collected) = self.unchain(&mut chain) {
+            self.deliver_host_wake(collected, place, handed, placed, passes);
         }
+        woken
     }
 
     /// Deliver one wake [`Self::wake_host`] collected, after its bucket was
@@ -7646,7 +7703,7 @@ mod layout_manifest {
     fn zone_record() {
         assert_eq!(
             (size_of::<ZoneRecord>(), align_of::<ZoneRecord>()),
-            (1024, 64)
+            (1088, 64)
         );
         // Exhaustive pattern makes newly added fields require a manifest entry.
         let _ = |ZoneRecord {
@@ -7675,6 +7732,7 @@ mod layout_manifest {
                      affinity_source: _,
                      native_owned: _,
                      ctx: _,
+                     wake: _,
                  }: ZoneRecord| {};
         field!(ZoneRecord, claim, AtomicU64, 0, 8, 8);
         field!(ZoneRecord, incarnation, AtomicU64, 8, 8, 8);
@@ -7701,5 +7759,6 @@ mod layout_manifest {
         field!(ZoneRecord, affinity_source, AtomicU64, 184, 8, 8);
         field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
         field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
+        field!(ZoneRecord, wake, WakeLink, 1024, 16, 8);
     }
 }

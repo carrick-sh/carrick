@@ -804,7 +804,6 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
                 u32::MAX,
                 1,
                 fixture.slot,
-                &carrick_sched_core::ShortLockSpin,
                 &mut effects,
             ),
             1

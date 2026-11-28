@@ -5248,7 +5248,6 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                             u32::MAX,
                             u32::MAX,
                             true,
-                            &carrick_sched_core::BoundedSpin(u32::MAX),
                             &mut |_| panic!("exec leader must be placed in guest"),
                             &mut |_| {},
                             &carrick_sched_core::OwedPasses::new()

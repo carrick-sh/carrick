@@ -102,6 +102,7 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
                 object: core::mem::zeroed(),
                 native_owned: AtomicU32::new(0),
                 ctx: UnsafeCell::new(zerocopy::FromZeros::new_zeroed()),
+                wake: WakeLink::default(),
             })
         );
         Arc::from(Box::from_raw(ptr))

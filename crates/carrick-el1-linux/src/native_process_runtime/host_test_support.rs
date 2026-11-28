@@ -13452,7 +13452,6 @@ fn native_futex_atomic_owner_retry_keeps_deadline_and_key_scope() {
             u32::MAX,
             1,
             fixture.slot,
-            &carrick_sched_core::ShortLockSpin,
             &mut effects
         ),
         0,

@@ -237,11 +237,6 @@ fn publish_signal_channel<'a, C: ProcessContext, S: NativeProcessService<'a, C>>
         u32::MAX,
         u32::MAX,
         slot,
-        &NativeBucketWait {
-            lifetime: core::marker::PhantomData,
-            #[cfg(test)]
-            probe,
-        },
         &mut effects,
     );
     service.wake_effects(effects);
@@ -9382,11 +9377,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     carrick_personality_linux::thread::CHILD_TID_WAKE_MASK,
                     carrick_personality_linux::thread::CHILD_TID_WAKE_COUNT,
                     self.source.slot,
-                    &NativeBucketWait {
-                        lifetime: core::marker::PhantomData,
-                        #[cfg(test)]
-                        probe: self.publication_wait_probe,
-                    },
                     &mut effects,
                 );
                 self.service.wake_effects(effects);

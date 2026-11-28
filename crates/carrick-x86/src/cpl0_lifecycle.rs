@@ -897,7 +897,6 @@ impl NativeLane<'_> {
             mask,
             limit,
             self.lane.slot,
-            &carrick_sched_core::ShortLockSpin,
             &mut effects,
         );
         effects.apply(zone, slot, before, &mut self.wake_cpu());

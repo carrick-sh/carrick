@@ -9662,7 +9662,6 @@ mod tests {
                                 u32::MAX,
                                 1,
                                 slot,
-                                &carrick_sched_core::ShortLockSpin,
                                 &mut effects
                             ),
                             1

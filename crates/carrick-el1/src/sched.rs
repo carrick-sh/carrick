@@ -360,16 +360,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         let before = WakerQueue::observe(zone, slot);
         let guard = zone.futex_bucket(mm, uaddr);
         let mut effects = WakeEffects::default();
-        let n = zone.wake_placed(
-            guard,
-            mm,
-            uaddr,
-            bitset,
-            count,
-            slot,
-            &carrick_sched_core::ShortLockSpin,
-            &mut effects,
-        );
+        let n = zone.wake_placed(guard, mm, uaddr, bitset, count, slot, &mut effects);
         effects.apply(zone, slot, before, self);
         frame.x[0] = u64::from(n);
         Served::Returned { switched: false }
