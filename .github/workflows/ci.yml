@@ -2954,10 +2954,12 @@ jobs:
       - cross-check-macos
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Reads this workflow's runs to recognize supersession (#1283).
+    # Reads this workflow's runs to recognize supersession (#1283), and the
+    # pull request's files and reviews for owner-approved files (#2818).
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -2999,6 +3001,23 @@ jobs:
           gh api "repos/$CI_REPOSITORY/actions/runs/$CI_RUN_ID/attempts/$CI_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
           chmod +x "$RUNNER_TEMP/xtask/carrick-xtask"
           "$RUNNER_TEMP/xtask/carrick-xtask" ci-starved-jobs --jobs "$RUNNER_TEMP/ci-jobs.json" >> "$GITHUB_STEP_SUMMARY"
+      # An accepted carried failure stops it blocking main (#2818), so
+      # `.github/accepted-failures.toml` changes only with the CODEOWNERS
+      # owner's approval on the PR head. An approval given after this run
+      # needs a re-run of ci-ok to count.
+      - name: Require the owner's approval for owner-approved files
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_PR: ${{ github.event.pull_request.number }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$CI_REPOSITORY/pulls/$CI_PR/files?per_page=100" --jq '.[].filename' > "$RUNNER_TEMP/pr-files.txt"
+          gh api --paginate "repos/$CI_REPOSITORY/pulls/$CI_PR/reviews?per_page=100" > "$RUNNER_TEMP/pr-reviews.json"
+          just xtask ci-owner-approval --files "$RUNNER_TEMP/pr-files.txt" \
+            --reviews "$RUNNER_TEMP/pr-reviews.json" --head-sha "$CI_HEAD_SHA"
       - name: Require every applicable job to succeed
         env:
           CI_SUPERSEDED: ${{ steps.superseded.outputs.superseded }}
