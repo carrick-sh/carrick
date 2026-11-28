@@ -573,9 +573,18 @@ pub enum EditOperation {
     /// Move the intent range's private leaves, verbatim and with their COW
     /// state, to the equal-length, disjoint range at `destination`, and leave
     /// the source empty. No frame is granted, copied or returned (#2611).
+    /// The destination leaves are written staged: not present, so no
+    /// translation reaches them and a sibling's touch takes the fault path,
+    /// which waits on the exact-MM editor holding the move. Only
+    /// [`EditOperation::ExposeRelinked`], after the custody commit, makes them
+    /// reachable: under Linux the destination is valid when `mremap` returns.
     Relink {
         destination: UserVa,
     },
+    /// Make the intent range's staged relink leaves the exact words their
+    /// source held, present where the source was (#2611). A lazy page stays
+    /// lazy; any other leaf is refused before the first store.
+    ExposeRelinked,
 }
 
 /// ISA-neutral transaction input. The native backend validates unsupported

@@ -122,6 +122,7 @@ pub fn lower_edit_intent(intent: EditIntent<'_, RootGpa>) -> Result<DescriptorTx
             src: span,
             dst: destination.raw(),
         },
+        EditOperation::ExposeRelinked => DescriptorOp::ExposeRelink(span),
         _ => return Err(ArchError::Unbound),
     };
     let grants = intent.table_grants();
