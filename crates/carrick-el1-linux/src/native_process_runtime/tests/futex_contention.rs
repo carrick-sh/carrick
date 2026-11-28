@@ -1034,6 +1034,7 @@ fn clear_tid_stopped_join_driver<C, B>(
                     crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
                 },
                 &carrick_sched_core::OwedPasses::new(),
+                &mut carrick_sched_core::WakeEffects::default()
             ),
             Ok(false),
             "the old timed wait must not complete a second time",

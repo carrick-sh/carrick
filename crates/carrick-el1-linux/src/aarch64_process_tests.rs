@@ -655,17 +655,17 @@ impl ForkStockCrossing for TestStockCrossing {
             )
             .unwrap();
         let count = zone.wake_host(
-            &guard,
+            guard,
             channel.mm.raw(),
             channel.address.get(),
             u32::MAX,
             u32::MAX,
             false,
+            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |transfer| transfers.push(transfer),
             &mut |_| panic!("must hand back to host"),
             &carrick_sched_core::OwedPasses::new(),
         );
-        drop(guard);
         for transfer in transfers {
             assert!(
                 transfer
@@ -5221,19 +5221,19 @@ pub fn with_native_terminal_host_handback(
     let mut transfers = Vec::new();
     assert_eq!(
         fixture.zone.wake_host(
-            &guard,
+            guard,
             mm.raw(),
             address,
             u32::MAX,
             1,
             false,
+            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |transfer| transfers.push(transfer),
             &mut |_| panic!("host handback requested"),
-            &carrick_sched_core::OwedPasses::new(),
+            &carrick_sched_core::OwedPasses::new()
         ),
         1
     );
-    drop(guard);
     let record = transfers
         .pop()
         .unwrap()
@@ -10986,17 +10986,17 @@ fn wake_closing_root(
         .unwrap();
     let mut transfers = Vec::new();
     let count = fixture.zone.wake_host(
-        &guard,
+        guard,
         mm.raw(),
         address,
         u32::MAX,
         u32::MAX,
         true,
+        &carrick_sched_core::BoundedSpin(u32::MAX),
         &mut |transfer| transfers.push(transfer),
         &mut |_| {},
         &carrick_sched_core::OwedPasses::new(),
     );
-    drop(guard);
     assert_eq!(count, 1);
     assert!(transfers.is_empty());
     resume_closing_root(fixture, service)

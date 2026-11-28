@@ -1034,28 +1034,29 @@ fn wake(zone: &ZoneTables, mm: u64, uaddr: u64, bitset: u32, count: u32) -> Zone
     let mut wake = ZoneWake::default();
     let mut placements = Vec::new();
     let mut transfers = Vec::new();
-    {
-        let Some(guard) = zone.lock(ZoneTables::bucket_of_with_context(mm, uaddr), &HostLockWait)
-        else {
-            return wake;
-        };
-        wake.count = {
-            let passes = carrick_sched_core::OwedPasses::new();
-            let owed = zone.wake_host(
-                &guard,
-                mm,
-                uaddr,
-                bitset,
-                count,
-                schedules_in_guest(),
-                &mut |transfer| transfers.push(transfer),
-                &mut |placement| placements.push(placement),
-                &passes,
-            );
-            passes.deliver(crate::el1_zone::resched_slot);
-            owed
-        };
-    }
+    let Some(guard) = zone.lock(ZoneTables::bucket_of_with_context(mm, uaddr), &HostLockWait)
+    else {
+        return wake;
+    };
+    // The wake consumes the bucket's guard and runs these callbacks (and
+    // every placement) only after releasing it (#3191).
+    wake.count = {
+        let passes = carrick_sched_core::OwedPasses::new();
+        let owed = zone.wake_host(
+            guard,
+            mm,
+            uaddr,
+            bitset,
+            count,
+            schedules_in_guest(),
+            &HostLockWait,
+            &mut |transfer| transfers.push(transfer),
+            &mut |placement| placements.push(placement),
+            &passes,
+        );
+        passes.deliver(crate::el1_zone::resched_slot);
+        owed
+    };
     for placement in placements {
         deliver_placement(Some(placement));
     }

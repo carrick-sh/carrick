@@ -13466,6 +13466,7 @@ fn native_futex_atomic_owner_retry_keeps_deadline_and_key_scope() {
             ETIMEDOUT_RESULT,
             &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
             &carrick_sched_core::OwedPasses::new(),
+            &mut carrick_sched_core::WakeEffects::default()
         ),
         Ok(true)
     );

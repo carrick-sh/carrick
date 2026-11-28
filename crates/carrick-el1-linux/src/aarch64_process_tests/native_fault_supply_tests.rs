@@ -5242,19 +5242,19 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                         .unwrap();
                     assert_eq!(
                         fixture.zone.wake_host(
-                            &guard,
+                            guard,
                             mm.raw(),
                             address,
                             u32::MAX,
                             u32::MAX,
                             true,
+                            &carrick_sched_core::BoundedSpin(u32::MAX),
                             &mut |_| panic!("exec leader must be placed in guest"),
                             &mut |_| {},
-                            &carrick_sched_core::OwedPasses::new(),
+                            &carrick_sched_core::OwedPasses::new()
                         ),
                         1
                     );
-                    drop(guard);
                     let _ = fixture.task.linux.take_host_work_doorbell();
                     let mut exec_frame = carrick_el1_abi::TrapFrame::default();
                     let mut handoff = None;

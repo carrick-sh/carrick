@@ -1827,7 +1827,8 @@ fn the_slot_timer_ends_a_timed_park_once() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(false)
     );
@@ -1839,7 +1840,8 @@ fn the_slot_timer_ends_a_timed_park_once() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(true)
     );
@@ -1854,7 +1856,8 @@ fn the_slot_timer_ends_a_timed_park_once() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(false)
     );
@@ -1888,7 +1891,8 @@ fn the_slot_timer_ends_a_timed_park_once() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(false)
     );
@@ -1912,7 +1916,8 @@ fn arbitrary_non_linux_caller_result_propagates_on_timer_expiration() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(true)
     );
@@ -2759,17 +2764,17 @@ fn host_wake(
     let mut handed = Vec::new();
     let mut placed = Vec::new();
     let n = zone.wake_host(
-        &guard,
+        guard,
         MM,
         uaddr,
         u32::MAX,
         count,
         place,
+        &HostWait,
         &mut |record| handed.push(record),
         &mut |placement| placed.push(placement),
         &OwedPasses::new(),
     );
-    drop(guard);
     let handed = handed
         .into_iter()
         .filter_map(|transfer| {
@@ -3353,12 +3358,13 @@ fn guest_wake_publication_has_no_remaining_futex_entry() {
         let mut remaining_entries = Vec::new();
         let mut unexpected_handbacks = Vec::new();
         let count = zone.wake_host(
-            &guard,
+            guard,
             MM,
             0x1000,
             u32::MAX,
             population as u32,
             true,
+            &HostWait,
             &mut |record| unexpected_handbacks.push(record),
             &mut |placement| {
                 // This is the real consumer boundary, after the target's
@@ -3368,7 +3374,6 @@ fn guest_wake_publication_has_no_remaining_futex_entry() {
             },
             &OwedPasses::new(),
         );
-        drop(guard);
         assert_eq!(count, population as u32);
         assert!(unexpected_handbacks.is_empty());
         assert_eq!(
@@ -3568,19 +3573,19 @@ fn host_wake_transfer_owns_waitv_cleanup_until_completion() {
             .unwrap();
         assert_eq!(
             zone.wake_host(
-                &guard,
+                guard,
                 MM,
                 addresses[1],
                 u32::MAX,
                 1,
                 false,
+                &HostWait,
                 &mut |transfer| pending.push(transfer),
                 &mut |_| panic!("host-only wake placed in guest"),
                 &OwedPasses::new()
             ),
             1
         );
-        drop(guard);
         assert_eq!(zone.record(record).entry_count(), 1);
         assert!(matches!(
             zone.record(record).claim(),
@@ -4630,7 +4635,8 @@ fn contended_timer_expiry_rearms_without_consuming_the_park() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Some(510)
     );
@@ -4646,7 +4652,8 @@ fn contended_timer_expiry_rearms_without_consuming_the_park() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         None
     );
@@ -5221,7 +5228,8 @@ fn interrupt_parked_futex_preserves_a_resumed_waiters_new_timer() {
             &|owned| {
                 let _ = owned.into_parts();
             },
-            &OwedPasses::new()
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
         ),
         Ok(true)
     );
@@ -6035,6 +6043,7 @@ fn an_el1_timer_expiry_takes_no_slot_or_timer_lock_under_its_bucket() {
             let _ = owned.into_parts();
         },
         &OwedPasses::new(),
+        &mut WakeEffects::default(),
     );
     let taken = crate::lock_order::taken();
     assert_eq!(expired, Ok(true));
@@ -6185,7 +6194,7 @@ fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
                     }
                 }));
             });
-            let effects = WakeEffects::default();
+            let mut effects = WakeEffects::default();
             let expired = zone.expire_timer(
                 SLOT,
                 500,
@@ -6194,6 +6203,7 @@ fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
                     let _ = owned.into_parts();
                 },
                 &OwedPasses::new(),
+                &mut effects,
             );
             SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| *observer = None);
             (expired, effects)
@@ -6610,6 +6620,7 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                 let mut held: Vec<RecordId> = Vec::new();
                 for _ in 0..STEPS {
                     let tick = now.fetch_add(1, Ordering::SeqCst);
+                    let mut expiry = WakeEffects::default();
                     let _ = zone.expire_timer_and_rearm(
                         slot,
                         tick,
@@ -6619,7 +6630,13 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                             let _ = owned.into_parts();
                         },
                         &SpinningPasses::default(),
+                        &mut expiry,
                     );
+                    // An expiry a host claim overtook handed its thread to
+                    // the completion chain: settle the boundary it owes.
+                    if expiry.handed_to_host {
+                        zone.take_completion_handbacks(&HostWait, &mut |r| held.push(r.id));
+                    }
                     held.retain(|record| {
                         zone.place_from_host(*record, &SpinningPasses::default())
                             .is_none()
@@ -6671,8 +6688,13 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         // A wake the host flagged between collection and
                         // delivery went to the completion chain: the waker
                         // owes the host boundary that publishes it.
+                        // The chain may also hold an expiry's handoff.
                         if effects.handed_to_host {
-                            zone.take_completion_handbacks(&HostWait, &mut |_| {});
+                            zone.take_completion_handbacks(&HostWait, &mut |r| {
+                                if !ids.contains(&r.id) {
+                                    held.push(r.id);
+                                }
+                            });
                         }
                         for id in ids {
                             if matches!(zone.record(id).claim(), Claim::Host { .. })
@@ -6758,17 +6780,17 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         .unwrap();
                     let mut handed = Vec::new();
                     zone.wake_host(
-                        &guard,
+                        guard,
                         MM,
                         uaddr,
                         u32::MAX,
                         1,
                         true,
+                        &HostWait,
                         &mut |transfer| handed.push(transfer),
                         &mut |_| {},
                         &SpinningPasses::default(),
                     );
-                    drop(guard);
                     for transfer in handed {
                         if let Some(ready) = transfer.finish(&HostWait, &|owned| {
                             let _ = owned.into_parts();

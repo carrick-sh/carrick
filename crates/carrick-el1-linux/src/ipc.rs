@@ -3701,12 +3701,13 @@ mod tests {
             self.zone.publish_park(record, seq);
             let mut placed = 0;
             let woken = self.zone.wake_host(
-                &guard,
+                guard,
                 mm,
                 uaddr,
                 u32::MAX,
                 1,
                 true,
+                &carrick_sched_core::BoundedSpin(u32::MAX),
                 &mut |_| panic!("the slot runs it"),
                 &mut |_| placed += 1,
                 &carrick_sched_core::OwedPasses::new(),

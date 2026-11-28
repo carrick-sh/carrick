@@ -1894,17 +1894,17 @@ fn queue_foreign_binding(
     zone.publish_park(record, seq);
     let mut placed = 0;
     let woken = zone.wake_host(
-        &guard,
+        guard,
         mm,
         uaddr,
         u32::MAX,
         1,
         true,
+        &carrick_sched_core::BoundedSpin(u32::MAX),
         &mut |_| panic!("no slot could run the woken thread"),
         &mut |_| placed += 1,
         &carrick_sched_core::OwedPasses::new(),
     );
-    drop(guard);
     assert_eq!((woken, placed), (1, 1));
     record
 }
@@ -1966,12 +1966,13 @@ fn a_futex_wait_switches_the_vcpu_to_another_process_in_guest() {
             .lock(ZoneTables::bucket_of_with_context(MM, a_addr), &HostWait)
             .unwrap();
         let woken = zone.wake_host(
-            &guard,
+            guard,
             MM,
             a_addr,
             u32::MAX,
             1,
             true,
+            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |_| panic!("A's home slot is in the guest"),
             &mut |_| {},
             &carrick_sched_core::OwedPasses::new(),
@@ -2189,12 +2190,13 @@ fn round_trip_then_switch_in(
             .lock(ZoneTables::bucket_of_with_context(MM, a_addr), &HostWait)
             .unwrap();
         let woken = zone.wake_host(
-            &guard,
+            guard,
             MM,
             a_addr,
             u32::MAX,
             1,
             true,
+            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |_| panic!("A's home slot is in the guest"),
             &mut |_| {},
             &carrick_sched_core::OwedPasses::new(),
@@ -2516,17 +2518,17 @@ fn the_idle_entry_runs_no_thread_itself() {
     zone.publish_park(record, seq);
     let (mut handed, mut placed) = (0, 0);
     let woken = zone.wake_host(
-        &guard,
+        guard,
         OTHER_MM,
         b_addr,
         u32::MAX,
         1,
         true,
+        &carrick_sched_core::BoundedSpin(u32::MAX),
         &mut |_| handed += 1,
         &mut |_| placed += 1,
         &carrick_sched_core::OwedPasses::new(),
     );
-    drop(guard);
     assert_eq!((woken, handed, placed), (1, 1, 0), "handed to the host");
     assert_eq!(zone.installed_space(idle), 0);
     assert!(!zone.executor_has_task(idle));
@@ -2937,7 +2939,8 @@ fn concurrent_timer_park_and_guard_refusal_preserve_record_ownership() {
             5000,
             0,
             &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
-            &carrick_sched_core::OwedPasses::new()
+            &carrick_sched_core::OwedPasses::new(),
+            &mut carrick_sched_core::WakeEffects::default()
         ),
         Ok(true)
     );
