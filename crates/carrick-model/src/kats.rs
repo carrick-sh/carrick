@@ -20,7 +20,7 @@ use crate::{Answer, Class, Effect, Effects, EffectsFull, InvariantId, ObjectId, 
 const W1: WaitId = WaitId::software(1);
 const W2: WaitId = WaitId::software(2);
 
-fn killed_by<P: Protocol>(protocol: &P, bound: Bound, expected: InvariantId) -> usize {
+pub(super) fn killed_by<P: Protocol>(protocol: &P, bound: Bound, expected: InvariantId) -> usize {
     match explore(protocol, bound) {
         Ok(report) => panic!(
             "{} passed {} states; {expected:?} should have failed it",
@@ -36,12 +36,12 @@ fn killed_by<P: Protocol>(protocol: &P, bound: Bound, expected: InvariantId) -> 
 }
 
 #[derive(Debug)]
-enum Never {}
+pub(super) enum Never {}
 
 #[derive(Debug)]
-struct CounterOverflow;
+pub(super) struct CounterOverflow;
 
-fn bump(revision: &mut u64) -> Result<u64, CounterOverflow> {
+pub(super) fn bump(revision: &mut u64) -> Result<u64, CounterOverflow> {
     let next = revision.checked_add(1).ok_or(CounterOverflow)?;
     *revision = next;
     Ok(next)
@@ -52,7 +52,7 @@ fn bump(revision: &mut u64) -> Result<u64, CounterOverflow> {
 /// observation. The first checker stamped the park with the epoch after the
 /// put, so it saw nothing wrong.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Slot {
+pub(super) struct Slot {
     observed: Option<u64>,
     revision: u64,
     full: bool,
@@ -62,7 +62,7 @@ struct Slot {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum SlotOp {
+pub(super) enum SlotOp {
     Observe,
     Settle,
     Put,
@@ -70,11 +70,11 @@ enum SlotOp {
     Bump,
 }
 
-struct StaleObservation {
-    fixed: bool,
+pub(super) struct StaleObservation {
+    pub(super) fixed: bool,
     /// The waiter enters the model mid-operation, holding an observation
     /// of epoch 0 (a continuation).
-    start_observed: bool,
+    pub(super) start_observed: bool,
 }
 
 impl Protocol for StaleObservation {
@@ -215,7 +215,7 @@ fn a_continuations_rerun_on_a_moved_observation_is_paid() {
 /// once at the end; `eb4cacbdf`'s order witness would also have passed a
 /// list-order drain that retried after every prefix. This one wouldn't.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Race {
+pub(super) struct Race {
     free: u8,
     revision: u64,
     release_in_flight: bool,
@@ -225,16 +225,16 @@ struct Race {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum RaceOp {
+pub(super) enum RaceOp {
     Take,
     FinishDivert,
     FinishRelease,
 }
 
-struct Race2 {
+pub(super) struct Race2 {
     /// The take is non-blocking: its answer is Linux's EAGAIN, legal with
     /// a release in flight.
-    nonblocking: bool,
+    pub(super) nonblocking: bool,
 }
 
 impl Protocol for Race2 {
@@ -581,15 +581,15 @@ fn a_rerun_paid_by_an_unrelated_publication_is_unpaid() {
 /// checker asked only whether a publisher existed, not whether it could
 /// run, so the deadlock passed.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-struct Pair;
+pub(super) struct Pair;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PairOp {
+pub(super) enum PairOp {
     WaitForOne,
     WaitForZero,
 }
 
-struct Deadlock;
+pub(super) struct Deadlock;
 
 impl Protocol for Deadlock {
     type State = Pair;
@@ -639,17 +639,17 @@ fn a_wait_whose_only_publisher_is_parked_is_stranded() {
 /// parked while the publisher could run, so `eb4cacbdf`, which checked
 /// liveness only at the park, passed it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Leaving {
+pub(super) struct Leaving {
     gone: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum LeavingOp {
+pub(super) enum LeavingOp {
     Wait,
     Leave,
 }
 
-struct VanishedPublisher;
+pub(super) struct VanishedPublisher;
 
 impl Protocol for VanishedPublisher {
     type State = Leaving;
@@ -790,13 +790,13 @@ fn a_wake_without_a_publication_is_polling() {
 /// answers Broken. The first checker allowed Broken anywhere once anything
 /// was corrupted.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Objects {
+pub(super) struct Objects {
     a_corrupt: bool,
     b_reads: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum ObjectsOp {
+pub(super) enum ObjectsOp {
     CorruptA,
     ReadB,
     Panic,
@@ -805,8 +805,8 @@ enum ObjectsOp {
 const A: ObjectId = ObjectId(1);
 const B: ObjectId = ObjectId(2);
 
-struct WrongObject {
-    panics: bool,
+pub(super) struct WrongObject {
+    pub(super) panics: bool,
 }
 
 impl Protocol for WrongObject {
