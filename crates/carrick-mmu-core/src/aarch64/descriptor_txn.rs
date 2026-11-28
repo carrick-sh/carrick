@@ -6142,10 +6142,11 @@ mod tests {
             page(table) + indices(va)[3] as u64 * 8
         }
 
-        /// A four-page source row at `VA`: page 0 resident and fork-COW
+        /// A five-page source row at `VA`: page 0 resident and fork-COW
         /// armed with write intent, page 1 resident and writable, page 2
-        /// prepared with deferred fork COW, page 3 lazy (no leaf).
-        fn relink_source() -> (TestWords, [u64; 4]) {
+        /// prepared with deferred fork COW, page 3 lazy (no leaf), and
+        /// page 4 resident and executable.
+        fn relink_source() -> (TestWords, [u64; 5]) {
             let words = fixture(3);
             applied(run(
                 &words,
@@ -6163,6 +6164,22 @@ mod tests {
                     &TableGrants::NONE,
                 ));
             }
+            let executable_va = VA + 4 * PT_PAGE;
+            applied(run(
+                &words,
+                DescriptorOp::Prepare {
+                    publication: GuestLeafPublication {
+                        va: executable_va,
+                        ipa: IPA + 4 * PT_PAGE,
+                        len: PT_PAGE,
+                        writable: false,
+                        executable: true,
+                    },
+                    resident: PageSpan::new(executable_va, PT_PAGE),
+                    backing: backing(40),
+                },
+                &TableGrants::NONE,
+            ));
             let source =
                 core::array::from_fn(|page| words.get(leaf_pa(VA + page as u64 * PT_PAGE)));
             assert!(el1_cow(source[0]) && source[0] & SW_EL1_MAY_WRITE != 0);
@@ -6173,19 +6190,23 @@ mod tests {
             );
             assert_ne!(source[2] & SW_FORK_COW_DEFERRED, 0);
             assert_eq!(source[3], 0);
+            assert_eq!(
+                source[4] & (VALID | UXN | SW_EL1_MAY_EXEC),
+                VALID | SW_EL1_MAY_EXEC
+            );
             (words, source)
         }
 
         fn relink(dst: u64) -> DescriptorOp {
             DescriptorOp::Relink {
-                src: PageSpan::new(VA, 4 * PT_PAGE),
+                src: PageSpan::new(VA, 5 * PT_PAGE),
                 dst,
             }
         }
 
         /// Check that the relinked row at `dst` is staged (no page valid),
         /// then expose it, as the move does after its custody commit.
-        fn expose_staged(words: &TestWords, dst: u64, at: impl Fn(u64) -> u64, source: [u64; 4]) {
+        fn expose_staged(words: &TestWords, dst: u64, at: impl Fn(u64) -> u64, source: [u64; 5]) {
             for (page, &word) in source.iter().enumerate() {
                 let staged = words.get(at(dst + page as u64 * PT_PAGE));
                 assert_eq!(
@@ -6201,10 +6222,10 @@ mod tests {
             }
             let exposed = applied(run(
                 words,
-                DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PT_PAGE)),
+                DescriptorOp::ExposeRelink(PageSpan::new(dst, 5 * PT_PAGE)),
                 &TableGrants::NONE,
             ));
-            assert_eq!(exposed.live_stores, 3, "the three staged pages");
+            assert_eq!(exposed.live_stores, 4, "the four staged pages");
             assert_eq!(exposed.resident, PageSpan::EMPTY);
             assert!(!exposed.flush_required, "invalid -> valid needs no flush");
         }
@@ -6217,11 +6238,11 @@ mod tests {
             let (words, source) = relink_source();
             let dst = VA + 16 * PT_PAGE;
             let moved = applied(run(&words, relink(dst), &TableGrants::NONE));
-            assert_eq!(moved.pages, 4);
+            assert_eq!(moved.pages, 5);
             assert_eq!(moved.resident, PageSpan::EMPTY, "no page becomes resident");
             assert!(moved.reclaimed.is_empty(), "no table is returned");
             assert_eq!(moved.tables_linked, 0);
-            assert_eq!(moved.live_stores, 6, "three installs and three clears");
+            assert_eq!(moved.live_stores, 8, "four installs and four clears");
             assert!(moved.flush_required, "resident source leaves were removed");
             expose_staged(&words, dst, leaf_pa, source);
             for (page, &word) in source.iter().enumerate() {
@@ -6252,7 +6273,7 @@ mod tests {
                 plan_descriptor_op(&words, SubstrateGpa(ROOT), relink(dst)),
                 Ok(DescriptorPlan {
                     table_grants: 1,
-                    live_stores: 4,
+                    live_stores: 5,
                     reclaimed_tables: 0,
                 })
             );
@@ -6283,7 +6304,7 @@ mod tests {
             let (words, _) = relink_source();
             let before = words.image();
             let first = words.forward_cas.get();
-            words.fail_cas_at.set(Some(first + 5));
+            words.fail_cas_at.set(Some(first + 7));
             assert_eq!(
                 run(&words, relink(VA + 16 * PT_PAGE), &TableGrants::NONE),
                 DescriptorOutcome::RolledBack(DescriptorRefusal::Contended)
@@ -6306,8 +6327,8 @@ mod tests {
             };
             let before = words.image();
             let first = words.forward_cas.get();
-            // The table link, then three clears: fail the last clear.
-            words.fail_cas_at.set(Some(first + 3));
+            // The table link, then four clears: fail the last clear.
+            words.fail_cas_at.set(Some(first + 4));
             assert_eq!(
                 run(&words, relink(VA + (1 << 21)), &grants(&[4])),
                 DescriptorOutcome::RolledBack(DescriptorRefusal::Contended)
@@ -6504,7 +6525,7 @@ mod tests {
         #[test]
         fn expose_refuses_any_leaf_the_move_did_not_stage() {
             let (words, source) = relink_source();
-            let row = PageSpan::new(VA, 4 * PT_PAGE);
+            let row = PageSpan::new(VA, 5 * PT_PAGE);
             let before = words.image();
             assert_eq!(
                 run(&words, DescriptorOp::ExposeRelink(row), &TableGrants::NONE),
@@ -6518,7 +6539,7 @@ mod tests {
                 run(
                     &words,
                     DescriptorOp::Relink {
-                        src: PageSpan::new(dst, 4 * PT_PAGE),
+                        src: PageSpan::new(dst, 5 * PT_PAGE),
                         dst: VA + 32 * PT_PAGE,
                     },
                     &TableGrants::NONE
@@ -6532,7 +6553,7 @@ mod tests {
             assert_eq!(
                 run(
                     &words,
-                    DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PT_PAGE)),
+                    DescriptorOp::ExposeRelink(PageSpan::new(dst, 5 * PT_PAGE)),
                     &TableGrants::NONE
                 ),
                 DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
@@ -6703,7 +6724,7 @@ mod tests {
                     let fault_found_the_editor_held = loop {
                         gate.wait();
                         let finished = done.load(Ordering::Acquire);
-                        for page in 0..4u64 {
+                        for page in 0..5u64 {
                             let va = dst + page * PT_PAGE;
                             if words.translation(va).is_some() {
                                 reached.lock().unwrap().push((turns, page));
@@ -6724,7 +6745,7 @@ mod tests {
                     // The fault path waits on the editor, then the row is
                     // there: the words the source held.
                     let _editor = editor.lock().unwrap_or_else(PoisonError::into_inner);
-                    let seen: [u64; 4] =
+                    let seen: [u64; 5] =
                         core::array::from_fn(|page| words.leaf(dst + page as u64 * PT_PAGE));
                     let reachable = [0u64, 1].map(|page| words.translation(dst + page * PT_PAGE));
                     (turns, fault_found_the_editor_held, seen, reachable)
@@ -6749,7 +6770,7 @@ mod tests {
                 // exposed, and the editor released.
                 let exposed = applied(run_shared(DescriptorOp::ExposeRelink(PageSpan::new(
                     dst,
-                    4 * PT_PAGE,
+                    5 * PT_PAGE,
                 ))));
                 assert!(!exposed.flush_required, "invalid -> valid needs no flush");
                 drop(held);
@@ -6759,7 +6780,7 @@ mod tests {
                 assert_eq!(seen, source, "the moved row, word for word");
                 assert_eq!(reachable, [Some(source[0]), Some(source[1])]);
             });
-            for page in 0..4u64 {
+            for page in 0..5u64 {
                 assert_eq!(words.leaf(VA + page * PT_PAGE), 0, "source page {page}");
             }
         }
