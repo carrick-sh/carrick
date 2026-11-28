@@ -13,9 +13,11 @@
  * before `sti; hlt`. Every scan the peer ran meanwhile found the lock
  * busy. The syscall then releases the lock through its production guard,
  * checks that the release owes the peer its pass, sends that pass through
- * the CPU's production venue, lets the peer HLT, and returns only once an
- * idle scan has stolen from this CPU, resending meanwhile an IPI the busy
- * ICR left owed. Past its recheck the peer reads no durable word again, so
+ * the CPU's production venue, lets the peer HLT, and returns only once the
+ * worker it found queued here, by record and queued claim, has left this
+ * CPU's queue, resending meanwhile an IPI the busy ICR left owed. The
+ * stopped peer leaves the idle map before it reports itself stopped, so
+ * the clone queues the worker here, never on the stopped peer. Past its recheck the peer reads no durable word again, so
  * only the release's vector can wake it. This CPU stays in that syscall,
  * so no slice, rotation or yield here can hand the worker over. A release
  * that owes the scan nothing, or sends it no vector, leaves the peer
@@ -28,7 +30,8 @@
  * or its reap failed. 81: arming the
  * stop failed; 150 + n: clone failed with errno n; 83: the hold failed; 92: the worker ran
  * on this CPU; 95: the peer's scans never enrolled on the busy lock, so
- * nothing was proven; 96: the release owed the peer no pass.
+ * nothing was proven; 96: the release owed the peer no pass; 97: the
+ * worker was not queued on this CPU at the hold, so nothing was proven.
  */
 #define INJECT_CURRENT_CPU                    0xfffffffffffffe26
 #define INJECT_PEER_SCAN_HELD                 0xfffffffffffffe2b
@@ -121,6 +124,8 @@ stopped:
     je fail_not_enrolled
     cmp $2, %rax
     je fail_not_owed
+    cmp $3, %rax
+    je fail_not_queued
     test %rax, %rax
     jnz fail_hold
 
@@ -174,6 +179,9 @@ fail_not_enrolled:
     jmp die
 fail_not_owed:
     mov $96, %edi
+    jmp die
+fail_not_queued:
+    mov $97, %edi
 die:
     mov $231, %eax
     syscall
