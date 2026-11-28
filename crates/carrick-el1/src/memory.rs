@@ -1718,8 +1718,9 @@ pub struct SettlementNeed {
 }
 impl SettlementNeed {
     fn after_release<R, E>(root: R, editor: E) -> Self {
-        drop(editor);
+        // The reverse of the one lock order (#3225): root, then editor.
         drop(root);
+        drop(editor);
         Self { _released: () }
     }
 }
@@ -2169,14 +2170,40 @@ fn serve_delegated_anonymous_attempt<
     };
     use carrick_el1_abi::AnonymousLeave as Leave;
     use carrick_sched_core::spaces::EditAdmissionRefusal;
+    // The editor word names the executing slot, as every admission does. A
+    // call with no slot can hold no editor, so it takes no root either.
+    let Some(slot) = frame.slot() else {
+        return forward(Leave::NoGrant);
+    };
+    let Some(owner) = NonZeroU64::new(slot.index() as u64 + 1) else {
+        return forward(Leave::NoGrant);
+    };
+    let slot = slot.index() as u32;
+    // One lock order (#3225): the exact-MM editor, then its reservation
+    // root, as fault supply, transfer and maintenance take them. The editor
+    // admission is the one classifier of the space's gate: a counted pause
+    // (or another editor) is "not now" and parks on its release; a closed
+    // (retiring) space is refused like a missing grant. The admitted editor
+    // supplies the grant it holds for these edits.
+    let editor_guard =
+        match spaces
+            .table()
+            .try_begin_edit_cause(index, mm_key, owner, spaces.venue())
+        {
+            Ok(editor_guard) => editor_guard,
+            Err(refusal) => {
+                if let Some(cause) = refusal.wait_cause() {
+                    return DelegatedAnonymous::Contended(cause);
+                }
+                return forward(match refusal {
+                    EditAdmissionRefusal::Closed => Leave::NoGrant,
+                    _ => Leave::RootUnavailableStale,
+                });
+            }
+        };
     // A competing owner holds the root. Retain the syscall for this MM's
     // release notification; a native child has no host venue to forward to.
-    let mut model = match table.lock_in(
-        spaces,
-        index.index(),
-        mm,
-        frame.slot().map_or(u32::MAX, |slot| slot.index() as u32),
-    ) {
+    let mut model = match table.lock_root(spaces, &editor_guard, slot) {
         Ok(model) => model,
         Err(reservations::Refusal::Busy) => {
             return DelegatedAnonymous::Contended(SpaceWaitCause::Reservations);
@@ -2217,12 +2244,7 @@ fn serve_delegated_anonymous_attempt<
                 _ => forward(Leave::RootUnavailableStale),
             };
         }
-        model = match table.lock_in(
-            spaces,
-            index.index(),
-            mm,
-            frame.slot().map_or(u32::MAX, |slot| slot.index() as u32),
-        ) {
+        model = match table.lock_root(spaces, &editor_guard, slot) {
             Ok(model) => model,
             Err(reservations::Refusal::Busy) => {
                 return DelegatedAnonymous::Contended(SpaceWaitCause::Reservations);
@@ -2279,40 +2301,10 @@ fn serve_delegated_anonymous_attempt<
             let _ = pending.cancel(model);
             forward(why)
         };
-    let Some(owner) = frame
-        .slot()
-        .and_then(|slot| NonZeroU64::new(slot.index() as u64 + 1))
-    else {
-        return refuse(pending, &mut model, Leave::NoGrant);
-    };
-    // The editor admission is the one classifier of the space's gate: a
-    // counted pause (or another editor) is "not now" and parks on its
-    // release; a closed (retiring) space is refused like a missing grant.
-    // The admitted editor supplies the grant it holds for these edits.
-    let editor_guard =
-        match spaces
-            .table()
-            .try_begin_edit_cause(index, mm_key, owner, spaces.venue())
-        {
-            Ok(editor_guard) => editor_guard,
-            Err(refusal) => {
-                if let Some(cause) = refusal.wait_cause() {
-                    let _ = pending.cancel(&mut model);
-                    return DelegatedAnonymous::Contended(cause);
-                }
-                let why = match refusal {
-                    EditAdmissionRefusal::Closed => Leave::NoGrant,
-                    _ => Leave::RootUnavailableStale,
-                };
-                return refuse(pending, &mut model, why);
-            }
-        };
     let grant = editor_guard.grant();
     if grant.ttbr0 == 0 {
-        drop(editor_guard);
         return refuse(pending, &mut model, Leave::NoGrant);
     }
-    let _editor_guard = editor_guard;
     editor.bind_operation(request.sequence);
     let (va, len) = (request.range.start(), request.range.len());
     use carrick_el1_abi::ReservationOperation::{
@@ -2441,7 +2433,7 @@ fn serve_delegated_anonymous_attempt<
         // allows): settle it first, then rerun.
         (_, RangeBacking::Retired, _) => {
             let _ = pending.cancel(&mut model);
-            return DelegatedAnonymous::Settle(SettlementNeed::after_release(model, _editor_guard));
+            return DelegatedAnonymous::Settle(SettlementNeed::after_release(model, editor_guard));
         }
         (_, RangeBacking::Empty, _) | (_, _, None) => None,
         // Shared file window pages (#1338): unlink the leaves now and owe
@@ -2453,7 +2445,7 @@ fn serve_delegated_anonymous_attempt<
                 let _ = pending.cancel(&mut model);
                 return DelegatedAnonymous::Settle(SettlementNeed::after_release(
                     model,
-                    _editor_guard,
+                    editor_guard,
                 ));
             };
             match editor.unmap_window_and_invalidate(
@@ -2558,7 +2550,7 @@ fn serve_delegated_anonymous_attempt<
                 let _ = pending.cancel(&mut model);
                 return DelegatedAnonymous::Settle(SettlementNeed::after_release(
                     model,
-                    _editor_guard,
+                    editor_guard,
                 ));
             };
             match editor.retire_and_invalidate(
@@ -2578,8 +2570,8 @@ fn serve_delegated_anonymous_attempt<
                 {
                     model.release_return(slot);
                     let _ = pending.cancel(&mut model);
-                    drop(_editor_guard);
                     drop(model);
+                    drop(editor_guard);
                     *growth = ResidencyGrowth::Needed;
                     return DelegatedAnonymous::Forward;
                 }

@@ -302,6 +302,17 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'a, C> {
         }
     }
 
+    /// The exact address space (the host MM id) this editor was admitted
+    /// for, so a lock taken under it derives its MM from the guard.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The slot of that address space in the table.
+    pub fn index(&self) -> SpaceIndex {
+        self.index
+    }
+
     pub fn mmap_next(&self) -> u64 {
         self.entry.mmap_next.load(Ordering::Acquire)
     }

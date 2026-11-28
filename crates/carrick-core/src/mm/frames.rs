@@ -657,37 +657,6 @@ pub fn grant_target<
     authenticate_target(window, grant, editor, &mut root)
 }
 
-/// Admit a grant through an already borrowed owner root and its typed
-/// scheduler source. The root and editor retain the same parked-context ABI;
-/// publication uses the same authentication as the portal owner below.
-pub fn grant_target_in<
-    'a,
-    Policy: ReservationPolicy,
-    Geometry: ReservationGeometry,
-    C: Copy + Send + Sync + zerocopy::FromZeros,
->(
-    carrier: core::num::NonZeroU64,
-    window: &'a PortalGrantWindow,
-    spaces: carrick_sched_core::spaces::notification::SpaceAccess<'a, C>,
-    worker: u32,
-    root: &mut crate::mm::reservation::Reservations<'_, Policy, Geometry, C>,
-) -> Result<GrantTarget<'a, C>, MmError> {
-    if carrier != window.operation.carrier || root.mm() != window.operation.mm {
-        return Err(MmError::Stale);
-    }
-    let index = spaces
-        .find(window.operation.mm.raw())
-        .ok_or(MmError::Stale)?;
-    let owner = core::num::NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
-    let editor = spaces
-        .try_begin_edit(index, window.operation.mm.raw(), owner)
-        .ok_or(MmError::Busy)?;
-    let grant = spaces
-        .grant(index, window.operation.mm.raw())
-        .ok_or(MmError::Busy)?;
-    authenticate_target(window, grant, editor, root)
-}
-
 fn authenticate_target<
     'a,
     Policy: ReservationPolicy,
