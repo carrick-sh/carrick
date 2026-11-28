@@ -1,11 +1,13 @@
 # Owner-reviewed failures the main-side receipt gate stops carrying (#2818).
+# CODEOWNERS names the owner for this file, and `ci-ok` fails a pull request
+# that changes it without the owner's approval at its head.
 #
 # A main-side gate (`ci-receipt gate --carry-record-dir`) keeps every NEW key
 # blocking on later pushes, re-checked against the base it first failed on,
-# until that comparison no longer shows it. An entry here removes one carried
-# key; it never forgives a fresh NEW key. An entry naming no carried key is
-# reported as inert: remove it. This file's presence also marks the commits
-# whose gates write a record (`gate-<lane>-<sha>-<attempt>`).
+# until the candidate positively shows it fixed (the test ran and passed, or
+# its retirement was verified). An entry here removes one carried key before
+# any re-check; it never forgives a fresh NEW key. An entry naming no carried
+# key is reported as inert: remove it.
 #
 # [[accepted]]
 # key = "test:kvm-tests:<binary>::<test path>"
