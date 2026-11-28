@@ -3186,8 +3186,15 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
     let (misplaced_before, _) = factory.fixture_native_wake_debt(cpu1).expect("debt");
     // The host holds CPU 0's run queue while CPU 1 resumes the waker. It
     // lets go once the waker has waited on that lock far longer than a
-    // bounded spin (the waker holds the futex bucket throughout), or once
-    // the waiter left its park without it.
+    // bounded spin, holding the collected waiter in `Transferring` custody
+    // with its futex bucket already released (#3191), or once the waiter
+    // left its park without it.
+    #[derive(Debug, PartialEq)]
+    enum Waited {
+        No,
+        UnderBucket,
+        BucketReleased,
+    }
     let (locked, held) = std::sync::mpsc::channel();
     let waited = std::thread::scope(|scope| {
         let holder = scope.spawn(|| {
@@ -3198,25 +3205,29 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
                     let mut held_since = None;
                     loop {
                         let now = std::time::Instant::now();
-                        if factory.fixture_futex_bucket_held(bucket).expect("bucket") {
-                            let since = *held_since.get_or_insert(now);
-                            if now - since >= std::time::Duration::from_millis(50) {
-                                return true;
+                        let claim = factory
+                            .fixture_native_wait_state(child_tid)
+                            .expect("waiter")
+                            .0;
+                        match claim {
+                            // Collected: the waker owns the waiter and is
+                            // placing it, which waits for this lock.
+                            Claim::Transferring { .. } => {
+                                if factory.fixture_futex_bucket_held(bucket).expect("bucket") {
+                                    // #3191: placement never runs under the
+                                    // waiter's futex bucket.
+                                    return Waited::UnderBucket;
+                                }
+                                let since = *held_since.get_or_insert(now);
+                                if now - since >= std::time::Duration::from_millis(50) {
+                                    return Waited::BucketReleased;
+                                }
                             }
-                        } else {
-                            held_since = None;
-                            if !matches!(
-                                factory
-                                    .fixture_native_wait_state(child_tid)
-                                    .expect("waiter")
-                                    .0,
-                                Claim::Parked { .. }
-                            ) {
-                                return false;
-                            }
+                            Claim::Parked { .. } => held_since = None,
+                            _ => return Waited::No,
                         }
                         if now >= deadline {
-                            return false;
+                            return Waited::No;
                         }
                         std::thread::yield_now();
                     }
@@ -3264,7 +3275,11 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
          misplaced {misplaced_before} -> {misplaced}"
     );
     assert_eq!(misplaced, misplaced_before, "nothing left to relocate");
-    assert!(waited, "the waker waited for CPU 0's run queue");
+    assert_eq!(
+        waited,
+        Waited::BucketReleased,
+        "the waker waited for CPU 0's run queue, with the waiter's futex bucket released"
+    );
     // CPU 0 runs the waiter: it exits the child with 19 and stops at the
     // child's exit crossing. The exit reaches the waker thread's remains,
     // which CPU 1 retires; then the root reaps the child and exits 7.
