@@ -1421,15 +1421,47 @@ struct TidOutput {
     preimage: [u8; 4],
 }
 
+/// Why a clone tid output's preimage could not be read yet.
+enum TidCaptureRefusal {
+    /// "Not now" (#2997): the word's page is not yet backed (a never-touched
+    /// anonymous page), or its memory owner is busy. Nothing is claimed, so
+    /// the clone waits for the owner to make the word readable and reruns.
+    NotYet(GuestCopyRequest),
+    /// The word is not readable guest memory.
+    Fault,
+}
+
 impl TidOutput {
-    fn capture(address: u64, user: &mut (impl UserCopy + ?Sized)) -> Option<Option<Self>> {
+    fn capture(
+        address: u64,
+        user: &mut (impl UserCopy + ?Sized),
+    ) -> Result<Option<Self>, TidCaptureRefusal> {
         if address == 0 {
-            return Some(None);
+            return Ok(None);
         }
         let mut preimage = [0u8; 4];
-        user.copy_in(&mut preimage, UserVa::new(address))
-            .is_done()
-            .then_some(Some(Self { address, preimage }))
+        match user.copy_in(&mut preimage, UserVa::new(address)) {
+            CopyOutcome::Done => Ok(Some(Self { address, preimage })),
+            CopyOutcome::NotYet(request) => Err(TidCaptureRefusal::NotYet(request)),
+            CopyOutcome::Fault => Err(TidCaptureRefusal::Fault),
+        }
+    }
+}
+
+impl TidCaptureRefusal {
+    /// The clone's answer to a refused capture, made before anything is
+    /// claimed. A not-yet word keeps the call: the owner prepares it, or
+    /// parks this thread on its holder's release, and the clone reruns in
+    /// ring. Before, it was left unrouted, a counted ENOSYS from a clone
+    /// Linux serves (#2997). A real fault stays unrouted, as before.
+    fn answer<'a>(self, native: &mut dyn LifecycleNative<'a>) -> Option<LifecycleOutcome> {
+        let TidCaptureRefusal::NotYet(request) = self else {
+            return None;
+        };
+        match native.wait_guest_copy(request) {
+            LifecycleOutcome::Returned { .. } => None,
+            waiting => Some(waiting),
+        }
     }
 }
 
@@ -1511,9 +1543,14 @@ fn serve_clone<'a>(
     }
     let flag = |bit: u64, address: u64| if flags & bit != 0 { address } else { 0 };
     let clear_child_tid = flag(CLONE_CHILD_CLEARTID, child_tid);
-    let outputs = TidOutputs {
-        parent: TidOutput::capture(flag(CLONE_PARENT_SETTID, parent_tid), native)?,
-        child: TidOutput::capture(flag(CLONE_CHILD_SETTID, child_tid), native)?,
+    let captured =
+        TidOutput::capture(flag(CLONE_PARENT_SETTID, parent_tid), native).and_then(|parent| {
+            TidOutput::capture(flag(CLONE_CHILD_SETTID, child_tid), native)
+                .map(|child| TidOutputs { parent, child })
+        });
+    let outputs = match captured {
+        Ok(outputs) => outputs,
+        Err(refused) => return refused.answer(native),
     };
 
     let state = native.task_state()?;

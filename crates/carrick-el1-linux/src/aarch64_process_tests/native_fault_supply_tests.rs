@@ -5359,15 +5359,22 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
     clone_frame.x[8] = 220; // SYS_clone
 
     // 1. Before the 2 MiB stack block page `VA + 4096` is resident in Stage-1,
-    // EL1 `serve_clone` faults in `TidOutput::capture` and forwards `clone` to
-    // the host.
+    // EL1 `serve_clone` finds the tid word's preimage "not yet" readable in
+    // `TidOutput::capture`. Ring-first (#2997): the clone keeps its call in
+    // ring, waits on the word's owner through `wait_guest_copy` before
+    // anything is claimed, and reruns; it is never forwarded to the host.
     crate::file::SIMULATE_COPY_FAULT.with(|fault| fault.store(true, Ordering::Relaxed));
-    let forwarded = arm_call(fixture, fixture.control, &mut service, &mut clone_frame);
+    let waited = arm_call(fixture, fixture.control, &mut service, &mut clone_frame);
     crate::file::SIMULATE_COPY_FAULT.with(|fault| fault.store(false, Ordering::Relaxed));
     assert_eq!(
-        forwarded.unwrap(),
-        carrick_personality_linux::dispatch::CompletionRoute::Forward,
-        "non-resident clone TID output in a valid VMA must forward to the host owner path"
+        waited.unwrap(),
+        carrick_personality_linux::dispatch::CompletionRoute::Served,
+        "a not-yet clone tid output in a valid VMA waits and reruns in ring, never forwards"
+    );
+    assert_eq!(
+        (clone_frame.x[8], clone_frame.x[0]),
+        (220, clone_flags),
+        "the waiting clone keeps its call for the rerun: nothing was claimed or answered"
     );
 
     // 2. On the host, `CloneTidOutputTransaction::capture` reads the TID output
