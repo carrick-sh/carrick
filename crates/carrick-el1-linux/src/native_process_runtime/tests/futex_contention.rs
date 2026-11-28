@@ -492,6 +492,122 @@ fn busy_once_episode<C: ProcessContext + 'static, B: carrick_mmu_core::owner_mmu
     FUTEX_MAPPING.with(|slot| slot.set(None));
 }
 
+/// #3191: the futex word's bucket is a short section, so a wait that finds
+/// it held waits for the holder and then decides, never declining. Another
+/// thread holds the exact bucket while the production adapter serves an
+/// untimed FUTEX_WAIT on an unchanged word: the call must not return while
+/// the bucket is held, and after the release it reads the word once, under
+/// the bucket, and parks on it, with no run failure.
+fn held_bucket_episode<
+    C: ProcessContext + carrick_sched_core::CensusContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make: impl Fn(AddressContext<RootGpa>) -> C,
+) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fixture = Fixture::<C>::new::<B>(&make);
+    let zone = fixture.zone;
+    assert!(zone.mark_native_owned(fixture.record.id));
+    let mut service = Physical {
+        zone,
+        page: fixture.page,
+        controls: core::slice::from_ref(fixture.control),
+        copies: Vec::new(),
+        tid_words: BTreeMap::new(),
+        tid_wakes: 0,
+        tid_writes: Vec::new(),
+        child_copy_error: None,
+        prepare_copy_error: None,
+        child_copy_error_at: None,
+        on_copy_complete: None,
+        native_ipc: None,
+        refuse_copy: false,
+        waker_slot: carrick_sched_core::SlotId::new(0),
+        on_signal_clock: None,
+    };
+    FUTEX_MAPPING.with(|slot| slot.set(Some(Ok(true))));
+    let source = BornInZoneSource {
+        zone,
+        slot: fixture.slot,
+    };
+    let saved = make(fixture.address);
+    let mut copy = Copy {
+        refuse_word: false,
+        loads: 0,
+        word: 0,
+    };
+    let call = FutexCall {
+        args: [0x1000, 0, 0, 0, 0, 0],
+    };
+    let key = carrick_personality_linux::sched::MmFutexKey::private(UserVa::new(0x1000))
+        .expect("aligned private key");
+    // The fixture's process MM is 1.
+    let bucket = ZoneTables::<C>::bucket_of_with_context(1, key.scheduler_address());
+    let entering = AtomicBool::new(false);
+    let returned = AtomicBool::new(false);
+    let (held_tx, held_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let (entering, returned) = (&entering, &returned);
+        let holder = scope.spawn(move || {
+            let guard = zone.short_lock(bucket, &ShortLockSpin);
+            held_tx.send(()).expect("held");
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let early = returned.load(Ordering::Acquire);
+            drop(guard);
+            early
+        });
+        held_rx.recv().expect("the holder took the bucket");
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        entering.store(true, Ordering::Release);
+        let outcome = entry.native_futex(call, &mut copy);
+        returned.store(true, Ordering::Release);
+        assert!(
+            !holder.join().expect("holder"),
+            "the wait answered while its bucket was held"
+        );
+        assert!(matches!(
+            outcome,
+            Some(LifecycleOutcome::Transferred { .. })
+        ));
+        assert!(entry.take_run_failure().is_none());
+        assert!(
+            entry.take_handoff_receipt().is_some(),
+            "the wait parked and released execution capacity"
+        );
+    });
+    assert_eq!(copy.loads, 1, "the word is read once, under the bucket");
+    let park = zone.parked_futex_snapshot(fixture.record).unwrap();
+    assert_eq!(park.enrollment.unwrap().address, UserVa::new(0x1000));
+    FUTEX_MAPPING.with(|slot| slot.set(None));
+}
+
+#[test]
+fn native_futex_held_bucket_waits_then_parks_x86() {
+    held_bucket_episode::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(words);
+}
+#[test]
+fn native_futex_held_bucket_waits_then_parks_aarch64() {
+    held_bucket_episode::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
 #[test]
 fn native_futex_mapping_busy_once_then_waits_x86() {
     busy_once_episode::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(words);
