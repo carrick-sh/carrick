@@ -429,3 +429,67 @@ fn an_admitted_transfer_names_each_source_row_and_its_commits() {
     assert_eq!(seen, [(straddling, 0b10)]);
     drop(transfer);
 }
+
+/// Gemini pre-review of `c4c4768fc`, P0 1, construction A: one lookup is
+/// not a snapshot. It pauses after scanning size class 0; the whole
+/// replacement of the middle page of `A`'s three-page row (class 2) runs
+/// there, publishing the kept lower page as a class-0 row (already
+/// scanned) and retiring the class-2 row (not yet scanned). The lookup
+/// must still find the kept page.
+#[test]
+fn a_lookup_paused_mid_scan_still_finds_a_kept_page() {
+    let table = table();
+    publish_committed(table, row(A, X, 3, 1));
+    let ran = Rc::new(RefCell::new(false));
+    let found = pause::with(
+        {
+            let ran = Rc::clone(&ran);
+            move |point| {
+                if point == (Point::Scanned { class: 0 }) && !*ran.borrow() {
+                    *ran.borrow_mut() = true;
+                    assert!(
+                        table
+                            .begin_replacement(row(A, X + P, 1, 9))
+                            .is_ok_and(|replacement| replacement.commit()),
+                        "the replacement commits at the pause"
+                    );
+                }
+            }
+        },
+        || table.lookup(A, X),
+    );
+    assert!(*ran.borrow(), "the lookup paused after class 0");
+    let found = found.expect("the kept page is found");
+    assert_eq!(found.identity.len, P, "in its new one-page row");
+    assert_eq!(found.identity.frame_id, 1, "with its frame");
+}
+
+/// Gemini pre-review of `c4c4768fc`, P0 1, construction B:
+/// `is_guest_committed` finds the kept page's row and pauses before reading
+/// its bit; the replacement retires that row there. The answer must come
+/// from the row the page is in now: committed.
+#[test]
+fn a_commit_query_paused_after_its_lookup_still_sees_a_kept_commit() {
+    let table = table();
+    let old_slot = publish_committed(table, row(A, X, 3, 1));
+    let ran = Rc::new(RefCell::new(false));
+    let committed = pause::with(
+        {
+            let ran = Rc::clone(&ran);
+            move |point| {
+                if point == (Point::Found { slot: old_slot }) && !*ran.borrow() {
+                    *ran.borrow_mut() = true;
+                    assert!(
+                        table
+                            .begin_replacement(row(A, X + P, 1, 9))
+                            .is_ok_and(|replacement| replacement.commit()),
+                        "the replacement commits at the pause"
+                    );
+                }
+            }
+        },
+        || table.is_guest_committed(A, X),
+    );
+    assert!(*ran.borrow(), "the query paused on the old row");
+    assert!(committed, "the kept page is still committed");
+}

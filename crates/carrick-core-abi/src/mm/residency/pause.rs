@@ -21,6 +21,11 @@ pub(super) enum Point {
     /// A transfer's admission has read a live source row and not yet
     /// closed it.
     SourceRead { slot: usize },
+    /// A lookup has scanned one size class and not yet the next.
+    Scanned { class: u32 },
+    /// `is_guest_committed` has found the page's row and not yet read its
+    /// bit.
+    Found { slot: usize },
 }
 
 #[cfg(test)]

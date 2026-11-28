@@ -25,13 +25,13 @@
 //!   bits, then retires the row, and returns a [`TransferReceipt`]. A
 //!   lock-free reader finds every page at its old or its new address at
 //!   every step.
+//! - Dropping the token instead restores the table exactly: the reserved
+//!   slots are released and the source rows reopen.
 //!
 //! The reservations are the table's owned [`super::Reservation`]s, recorded
 //! in their slots under a tag only this transfer ever writes, so neither a
 //! stale identity nor another MM's in-flight reservation can be taken for
 //! one of them.
-//! - Dropping the token instead restores the table exactly: the reserved
-//!   slots are released and the source rows reopen.
 //!
 //! The invariants T1 to T9 of #2611 are checked by the explorer in
 //! `transfer/explore_tests.rs`, which also kills one seeded mutant per invariant.
@@ -41,7 +41,7 @@ use core::sync::atomic::Ordering;
 use super::{
     EL1_FRAME_GRANT_TARGET_SIZE, FRAME_GRANT_RESIDENCY_SLOTS, FrameGrantResidencyIdentity,
     FrameGrantResidencyTable, GRANT_LIVE, GRANT_PAGE_SIZE, GRANT_PROBES, GRANT_STATE_MASK,
-    GRANT_WRITING, LeaseRelease, Point, Reservation, ResidencyRows, TRANSFER_PIN_RETIRED,
+    GRANT_WRITING, LeaseRelease, Point, Reservation, ResidencyRows, Retired, TRANSFER_PIN_RETIRED,
     TRANSFER_PIN_RETIRING, pause, sealed,
 };
 
@@ -612,7 +612,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     .sum::<u64>();
             }
         }
-        if mutant::active() != mutant::Mutant::KeepsSource && self.retire_row(slot, epoch).is_none()
+        if mutant::active() != mutant::Mutant::KeepsSource
+            && self
+                .retire_row(slot, epoch, Retired::KeepsCustody)
+                .is_none()
         {
             return false;
         }
