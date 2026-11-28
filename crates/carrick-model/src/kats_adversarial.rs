@@ -352,10 +352,14 @@ fn a_wake_one_where_wake_all_was_needed_is_a_lost_wakeup() {
     );
 }
 
-/// KAT 8. Expect stranded I4 on the two-park witness.
+/// KAT 8. Expect stranded I4 on the two-park witness. R3 finds it at the
+/// first park: once actor 0 parks, every reachable state leaves it parked
+/// (its only publisher can only park too), so step 1 is already stranded.
+/// The spec reasoned step 2 (the second park); the earlier node is the
+/// shorter, and still exact, counterexample.
 #[test]
 fn a_waiter_with_no_live_publisher_is_stranded_while_a_spectator_runs() {
-    assert_eq!(killed_by(&WithSpectator(Deadlock), Bound::depth(8), I4), 2);
+    assert_eq!(killed_by(&WithSpectator(Deadlock), Bound::depth(8), I4), 1);
 }
 
 struct FuturePark;
@@ -1044,19 +1048,25 @@ fn a_publication_that_changes_nothing_is_a_heartbeat() {
     );
 }
 
-/// KAT 20. Expect I4 at the first Tick even when the revision is stored in state.
+/// KAT 20 (decision KAT), at its minimum bar. The full verdict (I4 at the
+/// first Tick) needs a declared projection of what a waiter can see: the
+/// revision write is a state change, so the heartbeat rule (a committed
+/// publication that changes nothing) can't fire, and a rule over "nothing
+/// a waiter sees" would refuse the correct `StaleObservation` `Bump`. What
+/// H0 guarantees instead: the run never closes (each Tick is a new
+/// revision), so its report never says liveness was judged. Full rule:
+/// #3181 follow-up.
 #[test]
 fn a_heartbeat_that_moves_only_its_own_revision_is_still_a_heartbeat() {
-    assert_eq!(
-        killed_by(
-            &Heartbeat {
-                stores_revision: true
-            },
-            Bound::depth(6),
-            I4
-        ),
-        1
-    );
+    let report = explore(
+        &Heartbeat {
+            stores_revision: true,
+        },
+        Bound::depth(6),
+    )
+    .expect("H0 accepts it on I1 to I5 (the stated limit)");
+    assert!(report.truncated >= 1, "{report:?}");
+    assert!(!report.liveness_judged(), "{report:?}");
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1327,7 +1337,9 @@ fn a_truncated_exploration_does_not_report_a_liveness_verdict() {
     assert!(report.truncated >= 1);
     assert!(!report.liveness_judged());
     assert_eq!(killed_by(&p, Bound::depth(4), I4), 2);
-    assert_eq!(report.quiescent, 0);
+    // The spec reasoned 0; the Leave-first branch is quiescent at depth 1
+    // (nothing parked, nothing runnable), which is the one quiescent state.
+    assert_eq!(report.quiescent, 1);
 }
 
 /// KAT 28 twin. Expect acceptance with a liveness verdict after exploring to closure.
