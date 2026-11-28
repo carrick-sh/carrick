@@ -6459,6 +6459,46 @@ mod tests {
             assert_eq!(words.image(), exposed);
         }
 
+        /// A copyout preflight that does not hold the exact-MM editor reads a
+        /// staged leaf as the word its expose restores: a move in flight is
+        /// never an EFAULT (or a retired lease) to a sibling's syscall. And a
+        /// source whose bits 61:60 are set is refused, since staging would
+        /// overwrite them.
+        #[test]
+        fn a_staged_leaf_admits_host_buffers_as_its_source_and_is_not_retired() {
+            use crate::aarch64::{
+                LeafAccess, terminal_descriptor_is_retired, terminal_descriptor_permits_host_buffer,
+            };
+            let (words, source) = relink_source();
+            let dst = VA + 16 * PT_PAGE;
+            applied(run(&words, relink(dst), &TableGrants::NONE));
+            for (page, &word) in source.iter().enumerate().take(3) {
+                let staged = words.get(leaf_pa(dst + page as u64 * PT_PAGE));
+                for access in [LeafAccess::Read, LeafAccess::Write] {
+                    assert_eq!(
+                        terminal_descriptor_permits_host_buffer(staged, access),
+                        terminal_descriptor_permits_host_buffer(word, access),
+                        "page {page} {access:?}"
+                    );
+                }
+                assert!(!terminal_descriptor_is_retired(staged), "page {page}");
+            }
+            assert!(terminal_descriptor_permits_host_buffer(
+                words.get(leaf_pa(dst + PT_PAGE)),
+                LeafAccess::Write
+            ));
+
+            let (words, _) = relink_source();
+            let pa = leaf_pa(VA + PT_PAGE);
+            words.set(pa, words.get(pa) | (1 << 60));
+            let before = words.image();
+            assert_eq!(
+                run(&words, relink(dst), &TableGrants::NONE),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+            );
+            assert_eq!(words.image(), before);
+        }
+
         /// The live arena of a [`TestWords`] image, shared by two threads: a
         /// mover that runs the edit and a sibling vCPU that walks it. After
         /// each live store the mover runs `after_store`, the sibling's turn.
