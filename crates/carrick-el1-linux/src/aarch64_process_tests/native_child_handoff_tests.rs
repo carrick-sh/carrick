@@ -2496,6 +2496,77 @@ fn forked_child_futex_wake_reaches_a_waiter_pinned_to_a_busy_vcpu() {
     );
 }
 
+/// #3191: the production `FUTEX_WAKE` (`dispatch_syscall_with_native`)
+/// takes no run-queue lock while it holds the futex bucket. The waiter is
+/// pinned to a busy peer vCPU, so its placement must take that vCPU's run
+/// queue lock; before #3191 the wake took it under the bucket, where a
+/// preempted slot-lock holder on the host stalled every CPU spinning on
+/// the bucket with IRQs masked.
+#[test]
+fn forked_child_futex_wake_takes_no_run_queue_lock_under_its_bucket() {
+    use carrick_sched_core::{Claim, ShortLockSpin};
+    let word = 0x2d9e18u64;
+    let other = SlotId::new(1);
+    let ForkedChildFutex {
+        fixture,
+        frame,
+        prepared: (waiter, seq),
+        ..
+    } = forked_child_futex(|fixture, identity| {
+        let child_mm = identity.mm;
+        assert!(fixture.zone.reset_slot(other));
+        fixture.zone.drive(other, 2);
+        fixture.zone.publish_slot(other, child_mm, Some(1), 1 << 1);
+        fixture.zone.enter_guest(other);
+        fixture.zone.install_space(other, child_mm).unwrap();
+        fixture.zone.slot(other).set_sgi_target(0x77);
+        let waiter = fixture
+            .zone
+            .alloc_record(carrick_sched_core::ThreadIdentity {
+                tid: identity.tid + 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1 << 1,
+                ..identity
+            })
+            .unwrap();
+        assert!(fixture.zone.mark_native_owned(waiter));
+        let guard = fixture.zone.short_lock(
+            ZoneTables::<Aarch64ParkedContext>::bucket_of_with_context(child_mm, word),
+            &ShortLockSpin,
+        );
+        let seq = fixture.zone.next_seq(waiter);
+        fixture
+            .zone
+            .enqueue(&guard, waiter, seq, child_mm, word, u32::MAX, 0)
+            .unwrap();
+        fixture.zone.publish_park(waiter, seq);
+        drop(guard);
+        // From here: only the dispatched wake.
+        carrick_sched_core::lock_order::begin();
+        let wake = [
+            word,
+            carrick_personality_linux::sched::FUTEX_WAKE_PRIVATE,
+            1,
+            0,
+            0,
+            0,
+        ];
+        (wake, (waiter, seq))
+    });
+    let taken = carrick_sched_core::lock_order::taken();
+    assert_eq!(frame.x[0], 1, "one waiter woken");
+    assert_eq!(
+        fixture.zone.record(waiter).claim(),
+        Claim::Queued { slot: other, seq },
+        "queued on the busy vCPU its affinity allows"
+    );
+    assert!(taken.slot >= 1, "the placement took a run queue: {taken:?}");
+    assert_eq!(
+        taken.slot_under_bucket, 0,
+        "a run-queue lock was taken under the futex bucket: {taken:?}"
+    );
+}
+
 /// A fork child's timed `FUTEX_WAIT_PRIVATE` is served in ring on its own
 /// timer lease (#1894). A timespec out of range (`tv_nsec` of one second)
 /// is Linux's EINVAL, answered in ring with no refusal (#3174: the policy
