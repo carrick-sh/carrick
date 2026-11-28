@@ -192,7 +192,20 @@ enum RetirePath {
     Preclaimed,
     /// A transfer of the row.
     Transfer,
+    /// The host's unclaimed retirement by scan (`retire_overlapping`).
+    Unclaimed,
+    /// The host's unclaimed retirement by lookups (`retire_small_span`).
+    UnclaimedSmall,
 }
+
+const RETIRE_PATHS: [RetirePath; 6] = [
+    RetirePath::Retire,
+    RetirePath::Replacement,
+    RetirePath::Preclaimed,
+    RetirePath::Transfer,
+    RetirePath::Unclaimed,
+    RetirePath::UnclaimedSmall,
+];
 
 fn retire_b(table: &FrameGrantResidencyTable, path: RetirePath, slot: usize) -> bool {
     let b_row = row(B, X, 1, 2);
@@ -209,6 +222,8 @@ fn retire_b(table: &FrameGrantResidencyTable, path: RetirePath, slot: usize) -> 
             .ok()
             .and_then(|transfer| transfer.commit())
             .is_some(),
+        RetirePath::Unclaimed => table.retire_overlapping(B, X, P),
+        RetirePath::UnclaimedSmall => table.retire_small_span(B, X, P),
     }
 }
 
@@ -219,12 +234,7 @@ fn retire_b(table: &FrameGrantResidencyTable, path: RetirePath, slot: usize) -> 
 #[test]
 fn a_retirement_never_erases_the_next_owners_dirty_bit() {
     let mut failures = Vec::<String>::new();
-    for path in [
-        RetirePath::Retire,
-        RetirePath::Replacement,
-        RetirePath::Preclaimed,
-        RetirePath::Transfer,
-    ] {
+    for path in RETIRE_PATHS {
         let table = table();
         let b_slot = table.publish(row(B, X, 1, 2)).expect("B's row");
         let a_slot = Rc::new(RefCell::new(None));
@@ -260,6 +270,41 @@ enum ResplitPath {
     Replacement,
     Preclaimed,
     Transfer,
+    /// The host's unclaimed retirement by scan (`retire_overlapping`), its
+    /// main production path.
+    Unclaimed,
+    /// The host's unclaimed retirement by lookups (`retire_small_span`).
+    UnclaimedSmall,
+}
+
+const RESPLIT_PATHS: [ResplitPath; 5] = [
+    ResplitPath::Replacement,
+    ResplitPath::Preclaimed,
+    ResplitPath::Transfer,
+    ResplitPath::Unclaimed,
+    ResplitPath::UnclaimedSmall,
+];
+
+/// Where a transfer re-split moves the middle page.
+const MOVED: u64 = X + W;
+
+/// Run `path`'s re-split of the middle page of `A`'s row at `X`.
+fn resplit(table: &FrameGrantResidencyTable, path: ResplitPath) -> bool {
+    match path {
+        ResplitPath::Replacement => table
+            .begin_replacement(row(A, X + P, 1, 9))
+            .is_ok_and(|replacement| replacement.commit()),
+        ResplitPath::Preclaimed => table
+            .begin_retire_overlapping(A, X + P, P, SplitRowCustody::Reserved)
+            .is_ok_and(|retirement| retirement.commit()),
+        ResplitPath::Transfer => table
+            .begin_transfer(TransferRange::new(A, X + P, MOVED, P).unwrap())
+            .ok()
+            .and_then(|transfer| transfer.commit())
+            .is_some(),
+        ResplitPath::Unclaimed => table.retire_overlapping(A, X + P, P),
+        ResplitPath::UnclaimedSmall => table.retire_small_span(A, X + P, P),
+    }
 }
 
 /// Pre-review of `7dd713aad`, P0 2 (pre-existing on main for the
@@ -270,14 +315,10 @@ enum ResplitPath {
 #[test]
 fn a_lock_free_reader_never_misses_a_kept_page_mid_resplit() {
     let mut failures = Vec::<String>::new();
-    for path in [
-        ResplitPath::Replacement,
-        ResplitPath::Preclaimed,
-        ResplitPath::Transfer,
-    ] {
+    for path in RESPLIT_PATHS {
         let table = table();
         publish_committed(table, row(A, X, 3, 1));
-        let dst = X + W;
+        let dst = MOVED;
         let points = Rc::new(RefCell::new(0usize));
         let seen = Rc::new(RefCell::new(Vec::<String>::new()));
         let committed = pause::with(
@@ -305,19 +346,7 @@ fn a_lock_free_reader_never_misses_a_kept_page_mid_resplit() {
                     }
                 }
             },
-            || match path {
-                ResplitPath::Replacement => table
-                    .begin_replacement(row(A, X + P, 1, 9))
-                    .is_ok_and(|replacement| replacement.commit()),
-                ResplitPath::Preclaimed => table
-                    .begin_retire_overlapping(A, X + P, P, SplitRowCustody::Reserved)
-                    .is_ok_and(|retirement| retirement.commit()),
-                ResplitPath::Transfer => table
-                    .begin_transfer(TransferRange::new(A, X + P, dst, P).unwrap())
-                    .ok()
-                    .and_then(|transfer| transfer.commit())
-                    .is_some(),
-            },
+            || resplit(table, path),
         );
         assert!(committed, "{path:?}: the edit commits");
         assert!(
@@ -366,49 +395,64 @@ fn a_leased_transfer_is_admitted_once_the_lease_drops() {
 
 /// Pre-review of `7dd713aad`, P0 4: `A`'s admission reads its live source
 /// row and pauses before closing it. The row is retired (by a path that
-/// ignores `A`'s editor) and `B` reuses the slot and leases its own row.
-/// `A` must not report `B`'s lease as its contention, must not close `B`'s
-/// row, and moves nothing: a source that disappeared was retired, not
+/// ignores `A`'s editor) and `B` reuses the slot, leased or not. `A` must
+/// not report `B`'s lease as its contention, must leave `B`'s row open
+/// (undoing its close on the newcomer when the close landed, the unleased
+/// case), and moves nothing: a source that disappeared was retired, not
 /// moved.
 #[test]
 fn a_recycled_source_slot_is_neither_closed_nor_contention() {
-    let table = table();
-    let a_row = row(A, X, 1, 1);
-    let a_slot = table.publish(a_row).expect("A's row");
-    let b_row = row(B, X, 1, 2);
-    let b_pin = Rc::new(RefCell::new(None));
-    let admitted = pause::with(
-        {
-            let b_pin = Rc::clone(&b_pin);
-            move |point| {
-                if point == (Point::SourceRead { slot: a_slot }) && b_pin.borrow().is_none() {
-                    assert!(table.retire(a_slot, a_row), "A's row retires");
-                    let b_slot = table.publish(b_row).expect("B's row");
-                    assert_eq!(b_slot, a_slot, "B reuses A's slot");
-                    let pin = table
-                        .pin_transfer(table.lookup(B, X).unwrap())
-                        .expect("B's lease");
-                    *b_pin.borrow_mut() = Some(pin);
+    for leased in [true, false] {
+        let table = table();
+        let a_row = row(A, X, 1, 1);
+        let a_slot = table.publish(a_row).expect("A's row");
+        let b_row = row(B, X, 1, 2);
+        let ran = Rc::new(RefCell::new(false));
+        let b_pin = Rc::new(RefCell::new(None));
+        let admitted = pause::with(
+            {
+                let ran = Rc::clone(&ran);
+                let b_pin = Rc::clone(&b_pin);
+                move |point| {
+                    if point == (Point::SourceRead { slot: a_slot }) && !*ran.borrow() {
+                        *ran.borrow_mut() = true;
+                        assert!(table.retire(a_slot, a_row), "A's row retires");
+                        let b_slot = table.publish(b_row).expect("B's row");
+                        assert_eq!(b_slot, a_slot, "B reuses A's slot");
+                        if leased {
+                            let pin = table
+                                .pin_transfer(table.lookup(B, X).unwrap())
+                                .expect("B's lease");
+                            *b_pin.borrow_mut() = Some(pin);
+                        }
+                    }
                 }
-            }
-        },
-        || {
+            },
+            || {
+                table
+                    .begin_transfer(TransferRange::new(A, X, X + W, P).unwrap())
+                    .map(|transfer| transfer.commit())
+            },
+        );
+        assert!(
+            *ran.borrow(),
+            "leased {leased}: A paused at its source read"
+        );
+        let receipt = admitted.expect("B's row is not A's contention");
+        assert_eq!(
+            receipt.map(|r| r.rows_rekeyed),
+            Some(0),
+            "leased {leased}: nothing moved"
+        );
+        drop(b_pin.borrow_mut().take());
+        assert!(
             table
-                .begin_transfer(TransferRange::new(A, X, X + W, P).unwrap())
-                .map(|transfer| transfer.commit())
-        },
-    );
-    assert!(b_pin.borrow().is_some(), "A paused at its source read");
-    let receipt = admitted.expect("B's lease is not A's contention");
-    assert_eq!(receipt.map(|r| r.rows_rekeyed), Some(0), "nothing moved");
-    drop(b_pin.borrow_mut().take());
-    assert!(
-        table
-            .begin_retire_overlapping(B, X, P, SplitRowCustody::Reserved)
-            .is_ok(),
-        "B's row is open: A never closed it"
-    );
-    assert_eq!(pages(table, B).get(&X).map(|p| p.0), Some(2));
+                .begin_retire_overlapping(B, X, P, SplitRowCustody::Reserved)
+                .is_ok(),
+            "leased {leased}: B's row is open: A never closed it"
+        );
+        assert_eq!(pages(table, B).get(&X).map(|p| p.0), Some(2));
+    }
 }
 
 /// The admitted transfer names its source rows and their committed bits,
@@ -430,66 +474,77 @@ fn an_admitted_transfer_names_each_source_row_and_its_commits() {
     drop(transfer);
 }
 
-/// Gemini pre-review of `c4c4768fc`, P0 1, construction A: one lookup is
-/// not a snapshot. It pauses after scanning size class 0; the whole
-/// replacement of the middle page of `A`'s three-page row (class 2) runs
-/// there, publishing the kept lower page as a class-0 row (already
-/// scanned) and retiring the class-2 row (not yet scanned). The lookup
-/// must still find the kept page.
+/// Gemini pre-review of `c4c4768fc`, P0 1, construction A, on every
+/// re-split path (Fable review of `e5c0cad5a`, P0 1): one lookup is not a
+/// snapshot. It pauses after scanning size class 0; the whole re-split of
+/// the middle page of `A`'s three-page row (class 2) runs there,
+/// publishing the kept lower page as a class-0 row (already scanned) and
+/// retiring the class-2 row (not yet scanned). The lookup must still find
+/// the kept page.
 #[test]
 fn a_lookup_paused_mid_scan_still_finds_a_kept_page() {
-    let table = table();
-    publish_committed(table, row(A, X, 3, 1));
-    let ran = Rc::new(RefCell::new(false));
-    let found = pause::with(
-        {
-            let ran = Rc::clone(&ran);
-            move |point| {
-                if point == (Point::Scanned { class: 0 }) && !*ran.borrow() {
-                    *ran.borrow_mut() = true;
-                    assert!(
-                        table
-                            .begin_replacement(row(A, X + P, 1, 9))
-                            .is_ok_and(|replacement| replacement.commit()),
-                        "the replacement commits at the pause"
-                    );
+    let mut failures = Vec::<String>::new();
+    for path in RESPLIT_PATHS {
+        let table = table();
+        publish_committed(table, row(A, X, 3, 1));
+        let ran = Rc::new(RefCell::new(false));
+        let found = pause::with(
+            {
+                let ran = Rc::clone(&ran);
+                move |point| {
+                    if point == (Point::Scanned { class: 0 }) && !*ran.borrow() {
+                        *ran.borrow_mut() = true;
+                        assert!(
+                            resplit(table, path),
+                            "{path:?}: the re-split commits at the pause"
+                        );
+                    }
                 }
-            }
-        },
-        || table.lookup(A, X),
-    );
-    assert!(*ran.borrow(), "the lookup paused after class 0");
-    let found = found.expect("the kept page is found");
-    assert_eq!(found.identity.len, P, "in its new one-page row");
-    assert_eq!(found.identity.frame_id, 1, "with its frame");
+            },
+            || table.lookup(A, X),
+        );
+        assert!(*ran.borrow(), "{path:?}: the lookup paused after class 0");
+        match found {
+            Some(found) if found.identity.len == P && found.identity.frame_id == 1 => {}
+            other => failures.push(format!(
+                "{path:?}: the kept page is not found in its new one-page row: {other:?}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Gemini pre-review of `c4c4768fc`, P0 1, construction B:
-/// `is_guest_committed` finds the kept page's row and pauses before reading
-/// its bit; the replacement retires that row there. The answer must come
-/// from the row the page is in now: committed.
+/// Gemini pre-review of `c4c4768fc`, P0 1, construction B, on every
+/// re-split path (Fable review of `e5c0cad5a`, P0 1): `is_guest_committed`
+/// finds the kept page's row and pauses before reading its bit; the
+/// re-split retires that row there. The answer must come from the row the
+/// page is in now: committed.
 #[test]
 fn a_commit_query_paused_after_its_lookup_still_sees_a_kept_commit() {
-    let table = table();
-    let old_slot = publish_committed(table, row(A, X, 3, 1));
-    let ran = Rc::new(RefCell::new(false));
-    let committed = pause::with(
-        {
-            let ran = Rc::clone(&ran);
-            move |point| {
-                if point == (Point::Found { slot: old_slot }) && !*ran.borrow() {
-                    *ran.borrow_mut() = true;
-                    assert!(
-                        table
-                            .begin_replacement(row(A, X + P, 1, 9))
-                            .is_ok_and(|replacement| replacement.commit()),
-                        "the replacement commits at the pause"
-                    );
+    let mut failures = Vec::<String>::new();
+    for path in RESPLIT_PATHS {
+        let table = table();
+        let old_slot = publish_committed(table, row(A, X, 3, 1));
+        let ran = Rc::new(RefCell::new(false));
+        let committed = pause::with(
+            {
+                let ran = Rc::clone(&ran);
+                move |point| {
+                    if point == (Point::Found { slot: old_slot }) && !*ran.borrow() {
+                        *ran.borrow_mut() = true;
+                        assert!(
+                            resplit(table, path),
+                            "{path:?}: the re-split commits at the pause"
+                        );
+                    }
                 }
-            }
-        },
-        || table.is_guest_committed(A, X),
-    );
-    assert!(*ran.borrow(), "the query paused on the old row");
-    assert!(committed, "the kept page is still committed");
+            },
+            || table.is_guest_committed(A, X),
+        );
+        assert!(*ran.borrow(), "{path:?}: the query paused on the old row");
+        if !committed {
+            failures.push(format!("{path:?}: the kept page reads uncommitted"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
