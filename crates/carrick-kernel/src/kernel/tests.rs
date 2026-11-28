@@ -1643,9 +1643,7 @@ mod futex_queue_authority {
     use crate::dispatch::{LinearMemory, SyscallArgs, SyscallRequest};
     use crate::el1_zone::{FutexQueueAuthority, HostLockWait, ZoneFutexQueue};
     use carrick_abi::{LINUX_FUTEX_WAIT, LINUX_FUTEX_WAKE, LinuxCloneFlags, LinuxFutexFlags};
-    use carrick_el1_abi::{
-        Claim, RecordId, SlotId, ThreadIdentity, WakeEffects, Waker, ZoneTables,
-    };
+    use carrick_el1_abi::{Claim, RecordId, SlotId, ThreadIdentity, WakeEffects, ZoneTables};
     use carrick_guest_mem::GuestMemory;
 
     pub(super) const WORD: u64 = 0x10800;
