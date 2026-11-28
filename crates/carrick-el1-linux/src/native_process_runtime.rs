@@ -2404,7 +2404,30 @@ pub struct NativeProcessRuntime<'a, M: Clone, C: ProcessContext> {
     raw_exit_after_commit_hook: SpinLock<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     yield_receipt_race_hook: SpinLock<Option<Box<dyn FnOnce() + Send + 'a>>>,
-    registry: SpinLock<Option<&'a NativeProcessRegistry<'a, M, C>>>,
+    registry: RegistryPointer<'a, M, C>,
+}
+
+/// The runtime's registry pointer (#3224). Its lock is held only to copy
+/// the pointer in or out, never across a body: a holder that went on to take
+/// the registry's state lock under it would close a cycle with
+/// `register_root`, which publishes this pointer under that state lock.
+struct RegistryPointer<'a, M: Clone, C: ProcessContext>(
+    SpinLock<Option<&'a NativeProcessRegistry<'a, M, C>>>,
+);
+
+impl<'a, M: Clone, C: ProcessContext> RegistryPointer<'a, M, C> {
+    fn new() -> Self {
+        Self(SpinLock::new(None))
+    }
+
+    /// The registry, copied out: the pointer's lock is already released.
+    fn get(&self) -> Option<&'a NativeProcessRegistry<'a, M, C>> {
+        *self.0.lock()
+    }
+
+    fn set(&self, registry: Option<&'a NativeProcessRegistry<'a, M, C>>) {
+        *self.0.lock() = registry;
+    }
 }
 
 /// An exact execution incarnation within one carrier. A task or MM number
@@ -2790,7 +2813,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             .by_process
             .insert((key.carrier, process), (group_key, vec![key]));
         state.records.insert(record_key, key);
-        *runtime.registry.lock() = Some(self);
+        runtime.registry.set(Some(self));
         state
             .members
             .get(&key)
@@ -4994,7 +5017,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             raw_exit_after_commit_hook: SpinLock::new(None),
             #[cfg(test)]
             yield_receipt_race_hook: SpinLock::new(None),
-            registry: SpinLock::new(None),
+            registry: RegistryPointer::new(),
             host_call_serials: core::sync::atomic::AtomicU64::new(1),
         })
     }
@@ -7106,7 +7129,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &self,
         record: RecordRef,
     ) -> Result<bool, NativeProcessError> {
-        let registry = (*self.runtime.registry.lock()).ok_or(NativeProcessError::Stale)?;
+        let registry = self
+            .runtime
+            .registry
+            .get()
+            .ok_or(NativeProcessError::Stale)?;
         registry.register_native_birth(self.runtime, self.key, self.source, record)
     }
     // Keep parking scratch out of the status-copy branch of wait_query.
@@ -8856,7 +8883,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 carrick_sched_core::process::TerminationStatus::signaled(9, false)
             }
         };
-        let registry = *self.runtime.registry.lock();
+        let registry = self.runtime.registry.get();
         let address = self
             .runtime
             .task_binding(self.key)
@@ -9555,7 +9582,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // (`window.clear(lifecycle)`), so a later `MemberControlCustody::drop`
         // (`fetch_sub(GRAPH_REFERENCE)`) would dirty the zeroed stock window
         // or underflow the next child's control word into `RESETTING`.
-        if let Some(registry) = *self.runtime.registry.lock() {
+        if let Some(registry) = self.runtime.registry.get() {
             registry.unregister_process(self.runtime, self.key);
         }
         drop(published.retiring);
@@ -10422,7 +10449,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 runtime.graph.lock().vfork_parents.remove(&child_key);
             }
         };
-        if let Some(registry) = *self.runtime.registry.lock()
+        if let Some(registry) = self.runtime.registry.get()
             && registry
                 .register_child(
                     self.runtime,
@@ -10907,7 +10934,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         {
             return BornEnqueue::Refused;
         }
-        let Some(registry) = *self.runtime.registry.lock() else {
+        let Some(registry) = self.runtime.registry.get() else {
             return BornEnqueue::Refused;
         };
         match registry.register_native_birth(self.runtime, self.key, self.source, record) {
@@ -11648,7 +11675,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
         }
         drop(graph);
-        if let Some(registry) = *self.runtime.registry.lock() {
+        if let Some(registry) = self.runtime.registry.get() {
             for record in retired {
                 registry.unregister_member(self.runtime, self.key, record);
             }
