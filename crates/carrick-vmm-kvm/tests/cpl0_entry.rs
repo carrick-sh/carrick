@@ -155,14 +155,16 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
     for initial_bytes in [0x20_000, 0x40_000, 0x80_000] {
         let carrier = Cpl0Carrier::boot_production(physical_inventory(), initial_bytes, None)
             .expect("production image on one KVM carrier VM");
-        // Bootstrap RAM, dynamic metadata, allocator, supervisor region,
-        // and the exact requested initial MM extent each retain one slot.
-        assert_eq!(carrier.physical_slot_count(), 5);
+        // Bootstrap RAM, dynamic metadata, allocator, the fork lifecycle
+        // reserve (#3012), supervisor region, and the exact requested
+        // initial MM extent each retain one slot.
+        assert_eq!(carrier.physical_slot_count(), 6);
         assert_eq!(
             carrier.retained_bytes(),
             0xc0_0000
                 + metadata_bytes
                 + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize
+                + carrick_vmm_kvm::cpl0_boot::FORK_LIFECYCLE_RESERVE_LEN as usize
                 + carrick_el1_abi::EL1_REGION_SIZE as usize
                 + initial_bytes
         );
