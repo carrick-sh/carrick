@@ -4084,7 +4084,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         validated: Box<ValidatedExecSuccessor<'a>>,
     ) -> Result<carrick_el1_abi::ExecCommitEffects, NativeFailure> {
         use carrick_el1_abi::ExecCommitEffects;
-        let registry = self.runtime.registry.lock().ok_or(NativeFailure::Stale)?;
+        let registry = self.runtime.registry.get().ok_or(NativeFailure::Stale)?;
         let mut state = registry.state.lock();
         let record = self.source.zone.record(self.record.id);
         let old_key = *state
@@ -4259,7 +4259,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &self,
         address: AddressContext<RootGpa>,
     ) -> Result<Box<ValidatedExecSuccessor<'a>>, NativeFailure> {
-        let registry = self.runtime.registry.lock().ok_or(NativeFailure::Stale)?;
+        let registry = self.runtime.registry.get().ok_or(NativeFailure::Stale)?;
         let state = registry.state.lock();
         let record_key = NativeProcessRegistry::<M, C>::record_key(self.source.zone, self.record);
         let old_key = *state.records.get(&record_key).ok_or(NativeFailure::Stale)?;
