@@ -4537,7 +4537,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 return false;
             }
             let claimed = self.claim_for_el1_owing(
-                (record.id, seq, result),
+                (record.id, Claim::Parked { seq }, result),
                 waker,
                 effects,
                 || {

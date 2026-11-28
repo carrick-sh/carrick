@@ -2515,8 +2515,16 @@ fn forked_child_futex_wake_takes_no_run_queue_lock_under_its_bucket() {
     } = forked_child_futex(|fixture, identity| {
         let child_mm = identity.mm;
         assert!(fixture.zone.reset_slot(other));
-        fixture.zone.drive(other, 2);
-        fixture.zone.publish_slot(other, child_mm, Some(1), 1 << 1);
+        fixture
+            .zone
+            .drive(other, 2, &carrick_sched_core::OwedPasses::new());
+        fixture.zone.publish_slot(
+            other,
+            child_mm,
+            Some(1),
+            1 << 1,
+            &carrick_sched_core::OwedPasses::new(),
+        );
         fixture.zone.enter_guest(other);
         fixture.zone.install_space(other, child_mm).unwrap();
         fixture.zone.slot(other).set_sgi_target(0x77);
