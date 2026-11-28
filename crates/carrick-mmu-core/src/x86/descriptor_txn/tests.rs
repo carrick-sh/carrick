@@ -2972,15 +2972,11 @@ fn relink_refuses_the_cow_copy_window() {
 }
 
 #[test]
-#[ignore = "F2: x86 retire accepts a staged prepared leaf, see #3232"]
 fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
     let dst = RELINK_SRC + 16 * PAGE;
     let span = PageSpan::new(dst, PAGE);
     let edits = [
-        (
-            DescriptorOp::Retire(span),
-            DescriptorRefusal::NotPrivateAnonymous,
-        ),
+        (DescriptorOp::Retire(span), DescriptorRefusal::RelinkStaged),
         (
             DescriptorOp::Protect {
                 span,
@@ -2993,7 +2989,7 @@ fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
                 cow_ceiling: None,
                 absent: carrick_guest_arch::AbsentLeaves::Refuse,
             },
-            DescriptorRefusal::NotPrivateAnonymous,
+            DescriptorRefusal::RelinkStaged,
         ),
         (
             DescriptorOp::Publish {
@@ -3001,12 +2997,9 @@ fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
                 expected: FrameGpa::new(0x802000),
                 access: Access::Read,
             },
-            DescriptorRefusal::NotPrepared,
+            DescriptorRefusal::RelinkStaged,
         ),
-        (
-            DescriptorOp::ArmCow(span),
-            DescriptorRefusal::NotPrivateAnonymous,
-        ),
+        (DescriptorOp::ArmCow(span), DescriptorRefusal::RelinkStaged),
     ];
     let observed = edits.map(|(op, _)| {
         let (words, _) = relink_source();
@@ -3060,7 +3053,7 @@ fn expose_refuses_any_leaf_the_move_did_not_stage() {
             },
             &[]
         ),
-        DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+        DescriptorOutcome::Refused(DescriptorRefusal::RelinkStaged)
     );
     assert_eq!(*words.words.borrow(), staged, "a staged row is not movable");
     expose_staged(&words, dst, source);
