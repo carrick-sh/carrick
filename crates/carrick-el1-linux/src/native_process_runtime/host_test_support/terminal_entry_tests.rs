@@ -2993,3 +2993,185 @@ fn x86_closing_before_fault_service_publication_withdraws_selection() {
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
     >(words);
 }
+
+/// #3247: the arm64 shell row's fatal. A running member still holds the
+/// IPC operation of a pipe read it yielded (an adapter token, not a native
+/// service token: `op:0x5/0x1c` on record 8), with no pending service row.
+/// The exception's own CarrierWork bridge then begins a native service on
+/// that member, as `arm_native_service_exit` does. The service must park
+/// under the installed operation it adopts (one operation slot, one owner),
+/// never mint a second token the scheduler refuses as `Occupied`. Two live
+/// tasks; the completed work wakes the parked member (from the leader's
+/// slot), and its resume leaves the pipe read's exact operation on its
+/// record for the IPC owner.
+fn carrier_work_bridge_adopts_the_installed_ipc_operation_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    use carrick_core_abi::service::ServiceOperation;
+
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_signal_sibling(&fixture, None, false);
+    assert!(fixture.zone.mark_native_owned(sibling.record.id));
+    assert_eq!(fixture.page.live(), 2);
+    let (region, _object, _pin, token) =
+        retained_pipe_read(fixture.zone, sibling.slot, sibling.task);
+    let installed = (token.index(), token.generation());
+
+    let mut sibling_service = fixture.service();
+    sibling_service.waker_slot = sibling.slot;
+    sibling_service.native_ipc = Some(region);
+    let mut member = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling.slot,
+            },
+            sibling.task,
+            fixture.address,
+            &(fixture.make_words)(fixture.address),
+            &mut sibling_service,
+        )
+        .unwrap();
+    // The yielded pipe read leaves its operation on the running record.
+    carrick_core::wait::restore_object_operation(
+        fixture.zone,
+        sibling.slot,
+        fixture.zone.record(sibling.record.id).identity(),
+        token,
+    )
+    .unwrap();
+    assert!(
+        !fixture
+            .runtime
+            .graph
+            .lock()
+            .has_member_wait(&sibling.record)
+    );
+
+    let result = member.begin_service(
+        ServiceOperation::CarrierWork {
+            entry: OwnerEntry::Exception,
+            demand: carrick_core_abi::service::CarrierDemand::Work,
+        },
+        None,
+    );
+    let phase = member.native_service_phase();
+    let settled = member.settle_service_exit(result);
+    let parked = crate::dispatch::native_service_completion(settled, phase)
+        .unwrap_or_else(|fatal| panic!("the CarrierWork bridge became {fatal:?}"));
+    assert!(matches!(parked, NativeResume::Left(None)));
+    assert!(member.take_run_failure().is_none());
+    drop(member);
+
+    // Parked under its service queue with the adopted operation, not a
+    // second token.
+    let census = fixture
+        .zone
+        .record(sibling.record.id)
+        .object_wait_census()
+        .expect("the bridge parks its member");
+    let service_key =
+        carrick_sched_core::object_wait::ObjectWaitKey::native_service(sibling.record).unwrap();
+    assert_eq!(census.queue, service_key.index());
+    assert_eq!((census.operation, census.operation_generation), installed);
+
+    // The carrier completes the work, and the leader's slot wakes the member.
+    let notice = sibling.task.service_notice.take().unwrap().unwrap();
+    {
+        let queue = fixture
+            .zone
+            .object_wait(service_key, &carrick_sched_core::ShortLockSpin, &|owned| {
+                crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+            })
+            .unwrap();
+        // SAFETY: the fixture retains this exact member and its service queue.
+        let ticket = unsafe {
+            carrick_core_abi::service::ServiceCell::claim_notice(
+                &sibling.control.service,
+                notice,
+                NonZeroU64::MIN,
+                fixture.zone.record(sibling.record.id).identity(),
+            )
+        }
+        .unwrap();
+        assert!(ticket.complete(true).is_ok());
+        queue
+            .notify_object(fixture.slot, &mut WakeEffects::default())
+            .unwrap();
+    }
+    let slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+        .expect("the completed service wakes its exact member");
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap()
+            .record,
+        sibling.record.id
+    );
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    let mut resumed_service = fixture.service();
+    resumed_service.waker_slot = slot;
+    resumed_service.native_ipc = Some(region);
+    let mut resumed = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot,
+            },
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut resumed_service,
+        )
+        .unwrap();
+    let outcome = resumed.resume_checkpoint(|_| Ok(None));
+    assert!(
+        outcome.is_ok(),
+        "the adopted service's resume on slot {slot:?} failed: {:?}",
+        outcome.err()
+    );
+    assert!(resumed.take_run_failure().is_none());
+    drop(resumed);
+    // The service row is gone and the pipe read's exact operation is back on
+    // the record, unparked, for its IPC owner's rerun.
+    assert!(
+        !fixture
+            .runtime
+            .graph
+            .lock()
+            .has_member_wait(&sibling.record)
+    );
+    let record = fixture.zone.record(sibling.record.id);
+    assert!(record.has_adapter_operation());
+    let census = record.object_wait_census().expect("the retained operation");
+    assert_eq!(census.queue, 0);
+    assert_eq!((census.operation, census.operation_generation), installed);
+}
+
+#[test]
+fn arm_carrier_work_bridge_adopts_the_installed_ipc_operation() {
+    carrier_work_bridge_adopts_the_installed_ipc_operation_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
+#[test]
+fn x86_carrier_work_bridge_adopts_the_installed_ipc_operation() {
+    carrier_work_bridge_adopts_the_installed_ipc_operation_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
