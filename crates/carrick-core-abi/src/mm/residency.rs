@@ -168,6 +168,15 @@ impl FrameGrantResidencyRecord {
 /// replayed spend therefore cannot touch another owner's reservation. Every
 /// holder (a replacement, a retirement, a transfer) releases the ones it
 /// still holds when it is dropped.
+/// Whether a retired row's pages keep their custody in rows already
+/// published (a re-split: a replacement, a split retirement, a transfer), or
+/// leave the table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Retired {
+    KeepsCustody,
+    Ends,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "a reservation is published into or released"]
 pub(crate) struct Reservation {
@@ -457,7 +466,11 @@ struct ResidencyDirectory {
     transfer_ids: AtomicU64,
     /// Grant-window lease releases, the event a `Leased` refusal enrols on.
     lease_releases: AtomicU64,
-    reserved: [u64; 3],
+    /// Re-splits that reached their retire step: every row keeping custody
+    /// of the retired row's pages is already live. A lock-free lookup that
+    /// misses while this moved rescans (see `find_row`).
+    resplits: AtomicU64,
+    reserved: [u64; 2],
 }
 
 impl ResidencyDirectory {
@@ -469,7 +482,8 @@ impl ResidencyDirectory {
             retirement_epoch: AtomicU64::new(0),
             transfer_ids: AtomicU64::new(0),
             lease_releases: AtomicU64::new(0),
-            reserved: [0; 3],
+            resplits: AtomicU64::new(0),
+            reserved: [0; 2],
         }
     }
 
@@ -482,7 +496,8 @@ impl ResidencyDirectory {
             core::ptr::addr_of_mut!((*ptr).retirement_epoch).write(AtomicU64::new(0));
             core::ptr::addr_of_mut!((*ptr).transfer_ids).write(AtomicU64::new(0));
             core::ptr::addr_of_mut!((*ptr).lease_releases).write(AtomicU64::new(0));
-            core::ptr::addr_of_mut!((*ptr).reserved).write([0; 3]);
+            core::ptr::addr_of_mut!((*ptr).resplits).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).reserved).write([0; 2]);
             let entries = core::ptr::addr_of_mut!((*ptr).entries).cast::<SegmentLocationWire>();
             for index in 0..MAX_RESIDENCY_EXTENSIONS {
                 entries.add(index).write(SegmentLocationWire::new());
@@ -1150,6 +1165,9 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         let Some(record) = self.slot(reservation.slot) else {
             return false;
         };
+        if record.state.load(Ordering::Acquire) != reservation.claimed_state {
+            return false;
+        }
         // A transfer's tag on the slot goes before the slot is reusable, so
         // its next claimant never carries it.
         if record.transfer_pins.load(Ordering::Acquire) >= TRANSFER_PIN_RETIRED {
@@ -1232,9 +1250,24 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// claim the slot yet, so the bit is still this row's, and the slot's
     /// next owner's bit can never be erased. `None`, changing nothing, if
     /// the row is no longer that generation.
-    fn retire_row(&self, slot: usize, state: u64) -> Option<[u64; 8]> {
+    ///
+    /// A re-split ([`Retired::KeepsCustody`]) moves the table's re-split
+    /// count first: a lock-free lookup that misses the retired row, and
+    /// started before the new rows went live, sees the count move and
+    /// rescans, so it finds the new row (see `find_row`).
+    fn retire_row(&self, slot: usize, state: u64, retired: Retired) -> Option<[u64; 8]> {
         let (record, dirty) = self.slot_entry(slot)?;
+        if state & GRANT_STATE_MASK != GRANT_LIVE {
+            return None;
+        }
         let bits = core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire));
+        if retired == Retired::KeepsCustody {
+            self.storage
+                .rows()
+                .directory
+                .resplits
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let bit = 1 << (slot % 64);
         let was_dirty = dirty.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
         if record
@@ -1444,7 +1477,9 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     self.publish_part(reservation, row.identity, bits, from, to)
                 });
             }
-            committed &= self.retire_row(row.slot, row.epoch).is_some();
+            committed &= self
+                .retire_row(row.slot, row.epoch, Retired::KeepsCustody)
+                .is_some();
         }
         for reservation in [lower, upper].into_iter().flatten() {
             self.release_reservation(reservation);
@@ -1573,6 +1608,30 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         va: u64,
         accept: impl Fn(&FrameGrantResidencyRecord) -> bool,
     ) -> Option<FrameGrantResidencyPage> {
+        // One scan is not a snapshot: a re-split can publish its new row
+        // where the scan has been and retire the old one where it has not
+        // yet looked. A re-split moves `resplits` between those two steps,
+        // so a miss is an answer only if the count held across the scan.
+        // A rescan happens only because a re-split made progress.
+        let resplits = &self.storage.rows().directory.resplits;
+        loop {
+            let seen = resplits.load(Ordering::Acquire);
+            if let Some(found) = self.scan_row(mm_key, va, &accept) {
+                return Some(found);
+            }
+            if resplits.load(Ordering::Acquire) == seen {
+                return None;
+            }
+        }
+    }
+
+    /// One pass of [`Self::find_row`].
+    fn scan_row(
+        &self,
+        mm_key: u64,
+        va: u64,
+        accept: &impl Fn(&FrameGrantResidencyRecord) -> bool,
+    ) -> Option<FrameGrantResidencyPage> {
         let page = va & !(GRANT_PAGE_SIZE - 1);
         for (segment_index, segment) in self.segments().enumerate() {
             for class in 0..=EL1_FRAME_GRANT_TARGET_SIZE
@@ -1614,6 +1673,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                         }
                     }
                 }
+                pause::at(Point::Scanned { class });
             }
         }
         None
@@ -1665,17 +1725,28 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
 
     /// Host mincore view. The slot must still be live for this exact MM and
     /// grant; retirement removes visibility before backing can be reused.
+    ///
+    /// A row found and then retired before its bit is read was replaced by a
+    /// re-split or retired outright: look again, and answer from the row the
+    /// page is in now. Each retry follows a retirement.
     pub fn is_guest_committed(&self, mm_key: u64, va: u64) -> bool {
-        let Some(page) = self.lookup(mm_key, va) else {
-            return false;
-        };
-        let Some(record) = self.slot(page.slot) else {
-            return false;
-        };
-        record.state.load(Ordering::Acquire) == page.epoch
-            && record.identity() == page.identity
-            && record.committed[page.bit / 64].load(Ordering::Acquire) & (1 << (page.bit % 64)) != 0
-            && record.state.load(Ordering::Acquire) == page.epoch
+        loop {
+            let Some(page) = self.lookup(mm_key, va) else {
+                return false;
+            };
+            let Some(record) = self.slot(page.slot) else {
+                return false;
+            };
+            pause::at(Point::Found { slot: page.slot });
+            let committed = record.committed[page.bit / 64].load(Ordering::Acquire)
+                & (1 << (page.bit % 64))
+                != 0;
+            if record.state.load(Ordering::Acquire) == page.epoch
+                && record.identity() == page.identity
+            {
+                return committed;
+            }
+        }
     }
 
     /// Host: visit only records changed since their last reconciliation. The
@@ -1762,7 +1833,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         {
             return false;
         }
-        if self.retire_row(slot, epoch).is_none() {
+        if self.retire_row(slot, epoch, Retired::Ends).is_none() {
             record.transfer_pins.store(0, Ordering::Release);
             return false;
         }
@@ -1868,7 +1939,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             {
                 continue;
             }
-            if record
+            let same = |record: &FrameGrantResidencyRecord| {
+                record.state.load(Ordering::Acquire) == state && record.identity() == identity
+            };
+            let closed = record
                 .transfer_pins
                 .compare_exchange(
                     0,
@@ -1876,13 +1950,22 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
-                .is_err()
-            {
-                self.cancel_retirement(preclaim);
-                return Err(ResidencyRetirementRefusal::Leased(leases));
+                .is_ok();
+            // Contention counts only against the generation this scan read:
+            // a row retired and its slot reused in between is not one of
+            // this retirement's rows.
+            if !same(record) {
+                if closed {
+                    let _ = record.transfer_pins.compare_exchange(
+                        TRANSFER_PIN_RETIRING,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                continue;
             }
-            if record.state.load(Ordering::Acquire) != state || record.identity() != identity {
-                record.transfer_pins.store(0, Ordering::Release);
+            if !closed {
                 self.cancel_retirement(preclaim);
                 return Err(ResidencyRetirementRefusal::Leased(leases));
             }
@@ -2096,6 +2179,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         let base = identity.semantic_base;
         let grant_end = base + identity.len;
         let (cut_start, cut_end) = Self::retirement_cut(start, end);
+        let mut retired = Retired::Ends;
         for (from, to, reserved) in [
             (base, cut_start.min(grant_end), lower),
             (cut_end.max(base), grant_end, upper),
@@ -2106,12 +2190,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             if let Some(reservation) = reserved
                 .take()
                 .or_else(|| self.reserve_slot(identity.mm_key, from, to - from))
-                && !self.publish_part(reservation, identity, bits, from, to)
             {
-                return false;
+                if !self.publish_part(reservation, identity, bits, from, to) {
+                    return false;
+                }
+                retired = Retired::KeepsCustody;
             }
         }
-        self.retire_row(slot, state).is_some()
+        self.retire_row(slot, state, retired).is_some()
     }
 }
 
