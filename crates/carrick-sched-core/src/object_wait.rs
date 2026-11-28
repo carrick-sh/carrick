@@ -1762,14 +1762,14 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         {
             return None;
         }
-        let from @ Claim::Parked { seq } = rec.claim() else {
+        let from @ Claim::Parked { .. } = rec.claim() else {
             return None;
         };
         let mut effects = WakeEffects::default();
         let handed = match kind {
             Handback::Resumed => {
                 if !self.zone.claim_for_el1_owing(
-                    (record.id, seq, 0),
+                    (record.id, from, 0),
                     waker,
                     &mut effects,
                     || self.unlink(record.id),
