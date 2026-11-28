@@ -251,6 +251,34 @@ pub fn terminal_descriptor_is_relink_staged(descriptor: u64) -> bool {
     descriptor & (VALID | SW_RELINK_STAGED) == SW_RELINK_STAGED
 }
 
+/// An aarch64 terminal leaf word that no move holds staged (#3232). Only
+/// [`StableLeaf::read`] mints one outside this crate, so a reader holding a
+/// `LeafWord` holds a settled leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafWord(u64);
+
+impl LeafWord {
+    /// The raw descriptor bits.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// The read of an aarch64 terminal leaf for code outside the exact-MM
+/// editor (#3232).
+pub struct StableLeaf;
+
+impl StableLeaf {
+    /// `InFlight` for a relink-staged leaf, else the settled word.
+    pub fn read(descriptor: u64) -> crate::LeafRead<LeafWord> {
+        if terminal_descriptor_is_relink_staged(descriptor) {
+            crate::LeafRead::InFlight
+        } else {
+            crate::LeafRead::Settled(LeafWord(descriptor))
+        }
+    }
+}
+
 /// Whether a private source leaf can be staged and exposed back exactly: it
 /// must carry neither staged bit (on a valid leaf they are PBHA bits 61:60,
 /// which Carrick's private constructors never set).
@@ -6936,6 +6964,27 @@ impl PageTableManager {
 mod tests {
     #![allow(clippy::panic)]
     use super::*;
+
+    /// #3232: a staged leaf reads as in flight; every other word, staged
+    /// and exposed again included, reads as itself.
+    #[test]
+    fn a_stable_read_sees_a_staged_leaf_as_in_flight_and_any_other_as_settled() {
+        let resident = VALID | ACCESS_FLAG | AP_RW | SW_EL1_PRIVATE | 0x4000_0000;
+        let prepared = resident & !VALID;
+        for word in [0, resident, prepared, prepared | SW_RETIRED] {
+            assert_eq!(
+                StableLeaf::read(word),
+                crate::LeafRead::Settled(LeafWord(word))
+            );
+            let staged = stage_relink_word(word);
+            assert_eq!(StableLeaf::read(staged), crate::LeafRead::InFlight);
+            let exposed = expose_relink_word(staged).unwrap();
+            assert_eq!(
+                StableLeaf::read(exposed).settled().map(LeafWord::raw),
+                Some(word)
+            );
+        }
+    }
 
     /// Page-table arenas for a VM-free test whose images carry executable
     /// leaves: a raw `(base, host)` set refuses executable publication in
