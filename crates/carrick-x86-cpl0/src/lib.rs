@@ -85,6 +85,63 @@ mod test_support {
     /// enumerates recipients and ineligible by the time it reaches its
     /// checkpoint: the interleaving the guest cannot order deterministically.
     pub const INJECT_BLOCK_SIGUSR1_AT_SECOND_CHECKPOINT: u64 = 0xffff_ffff_ffff_fe1e;
+    /// This call's completion owes host work, so the carrier rings its
+    /// post-dispatch `WORK_PORT` doorbell; after that doorbell, before the
+    /// return reads the return-work word, a caught SIGUSR1 for the calling
+    /// member is admitted to the shared signal ingress queue, the transport
+    /// the host publishes into, with the owner's pending set left empty
+    /// (#3229).
+    pub const INJECT_INGRESS_AFTER_DOORBELL: u64 = 0xffff_ffff_ffff_fe68;
+    /// After this call's dispatch has finished, and before its return reads
+    /// the return-work word, admit a caught SIGUSR1 to the calling member's
+    /// owner through the production admission, with the ingress queue left
+    /// empty: as a sibling's `kill` lands between the two (#3229).
+    pub const INJECT_OWNER_SIGNAL_AFTER_DISPATCH: u64 = 0xffff_ffff_ffff_fe69;
+    /// Control-slot addresses armed by the two injections above, or 0.
+    static INGRESS_SIGNAL_CONTROL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static OWNER_SIGNAL_CONTROL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    fn arm_for(
+        armed: &core::sync::atomic::AtomicUsize,
+        binding: &carrick_el1::isa::x86::context::native::CpuBinding,
+    ) -> Option<&'static carrick_el1_abi::CurrentTask> {
+        // SAFETY: dispatch runs on the CPU that owns this task binding.
+        let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+        let (_, control) = task.lifecycle_refs()?;
+        armed
+            .compare_exchange(
+                0,
+                control as *const carrick_el1_abi::ThreadControlSlot as usize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            .then_some(task)
+    }
+
+    fn take_for(
+        armed: &core::sync::atomic::AtomicUsize,
+        control: &carrick_el1_abi::ThreadControlSlot,
+    ) -> bool {
+        let address = control as *const carrick_el1_abi::ThreadControlSlot as usize;
+        armed
+            .compare_exchange(address, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Consume an armed `INJECT_INGRESS_AFTER_DOORBELL` for `control`.
+    pub fn take_ingress_signal_after_doorbell(
+        control: &carrick_el1_abi::ThreadControlSlot,
+    ) -> bool {
+        take_for(&INGRESS_SIGNAL_CONTROL, control)
+    }
+
+    /// Consume an armed `INJECT_OWNER_SIGNAL_AFTER_DISPATCH` for `control`.
+    pub fn take_owner_signal_after_dispatch(control: &carrick_el1_abi::ThreadControlSlot) -> bool {
+        take_for(&OWNER_SIGNAL_CONTROL, control)
+    }
     const SIGUSR1_BIT: u64 = 1 << 9;
     /// Address of the armed member's control slot, or 0.
     static BLOCK_CONTROL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1520,6 +1577,14 @@ mod test_support {
                     Ordering::Release,
                 );
                 Some(0)
+            }
+            INJECT_INGRESS_AFTER_DOORBELL => {
+                let task = arm_for(&INGRESS_SIGNAL_CONTROL, binding)?;
+                task.linux.mark_pending_host_work();
+                Some(0)
+            }
+            INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
+                arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
             INJECT_ROOT_BUSY_ONCE => {
                 carrick_core::mm::reservation::inject_root_busy_once().then_some(0)

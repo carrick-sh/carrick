@@ -582,6 +582,15 @@ pub fn signal_user_return(
     let source = carrick_x86_carrier::native_execution::source(slot);
     // SAFETY: return validation runs on the CPU that owns this task binding.
     let task = unsafe { &*(binding.task_address as *const CurrentTask) };
+    #[cfg(feature = "test-support")]
+    if let Some((_, control)) = task.lifecycle_refs() {
+        if crate::test_support::take_owner_signal_after_dispatch(control) {
+            native_process::inject_caught_signal_on_park(source, task);
+        }
+        if crate::test_support::take_ingress_signal_after_doorbell(control) {
+            native_process::inject_caught_signal_ingress(source, task);
+        }
+    }
     // The shared return-work word, read here at the return boundary after
     // every doorbell this syscall rang, as ARM's return gate reads it: an
     // empty word means the checkpoint would find nothing, so the return

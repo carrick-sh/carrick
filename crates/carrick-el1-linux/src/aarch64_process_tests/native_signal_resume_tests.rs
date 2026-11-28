@@ -3121,3 +3121,196 @@ fn arm_sigreturn_deferred_signal_copy_keeps_resume_label() {
     let saved_pc = { sigframe.rt.ucontext.uc_mcontext.pc };
     assert_eq!(saved_pc, RESTORED_PC);
 }
+
+/// Serve one ARM syscall through the production native dispatch
+/// (`dispatch_arm_syscall_with_native_process`, which runs
+/// `dispatch_syscall_with_native`) and its EL0 return gate, as the vector
+/// does; return x0.
+fn arm_served_syscall_and_return(
+    env: &mut LivePositionFixture,
+    cpu: &mut crate::sched::FakeCpu,
+    nr: u64,
+    args: [u64; 4],
+) -> u64 {
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: 0x40_0004,
+        slot: u64::from(env.fixture.slot.raw()),
+        ..Default::default()
+    };
+    frame.x[..4].copy_from_slice(&args);
+    frame.x[8] = nr;
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(cpu, &frame, &mut saved);
+    let route = {
+        let completed = crate::dispatch::dispatch_arm_syscall_with_native_process(
+            &mut frame,
+            &counters,
+            core::slice::from_ref(&env.fixture.task),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cache,
+            Some(crate::dispatch::Zone {
+                tables: env.fixture.zone,
+                cpu: &mut *cpu,
+                user: &crate::sched::HardwareUserWord,
+            }),
+            None,
+            Some(env.fixture),
+            env.fixture.page,
+            env.fixture.control,
+            Aarch64EntryContext::saved(&saved),
+            env.ttbr0,
+            &mut env.service,
+            |_| core::ptr::null_mut(),
+        );
+        crate::dispatch::run_owed_entry_result(
+            &mut frame,
+            &counters,
+            core::slice::from_ref(&env.fixture.task),
+            crate::dispatch::Zone {
+                tables: env.fixture.zone,
+                cpu: &mut *cpu,
+                user: &crate::sched::HardwareUserWord,
+            },
+            completed,
+        )
+    }
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        core::slice::from_ref(&env.fixture.task),
+        || false,
+    );
+    // A served call returns to EL0 through the checkpoint, with or without
+    // committed host work for the capture boundary.
+    let served = |action| {
+        matches!(
+            action,
+            carrick_el1_abi::Action::Served | carrick_el1_abi::Action::ServedWithWork
+        )
+    };
+    assert!(served(action), "syscall {nr}: {action:?}");
+    let returned = crate::dispatch::final_user_return(&mut frame, action, |frame| {
+        crate::dispatch::arm_signal_user_return_with_cpu(
+            frame,
+            &env.fixture.task,
+            env.fixture.page,
+            env.fixture.control,
+            env.fixture.zone,
+            &mut *cpu,
+            env.ttbr0,
+            true,
+            &mut env.service,
+        )
+    });
+    assert!(served(returned), "syscall {nr} return: {returned:?}");
+    frame.x[0]
+}
+
+/// #3229 on ARM: a blocked SIGUSR1 whose action is SIG_IGN stays pending
+/// (Linux keeps it, `rt_sigpending` reports it). Unblocking it owes the
+/// return its checkpoint, which discards the ignored signal there, so
+/// blocking it again shows nothing pending: the native oracle prints
+/// `pending_before=1 pending_after=0`. The return gate once asked the wait
+/// predicate, which skips ignored signals, so the return took no checkpoint
+/// and the stale signal resurfaced in `rt_sigpending` (and would reach a
+/// handler installed later).
+#[test]
+fn arm_ignored_signal_unblocked_by_a_served_call_is_discarded_at_its_return() {
+    const RT_SIGPROCMASK: u64 = 135;
+    const RT_SIGPENDING: u64 = 136;
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    let mut env = new_live_position_fixture();
+    let usr1 = Signal::from_number(10).unwrap();
+    let usr1_bit = carrick_signal_core::SignalSet::EMPTY.with(usr1).bits();
+    env.fixture
+        .control
+        .init_blocked(carrick_el1_abi::BlockedMask(usr1_bit));
+    {
+        let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
+        with_process_entry(
+            env.source,
+            &env.fixture.task,
+            Aarch64EntryContext::saved(&words),
+            env.ttbr0,
+            env.fixture.page,
+            env.fixture.control,
+            &mut env.service,
+            |entry| {
+                entry
+                    .rt_sigaction(
+                        usr1,
+                        Some(Action {
+                            disposition: Disposition::Ignore,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                entry
+                    .tgkill(
+                        SignalThreadSelector::from_abi(41),
+                        SignalThreadSelector::from_abi(41),
+                        SignalRequest::from_abi(10).unwrap(),
+                        SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    }
+    let stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    cpu.regs.sp_el0 = stack.va_at(stack.len()).raw();
+    let mask = carrick_test_support::GuestUserBuffer::from_value(usr1_bit);
+    let before = carrick_test_support::GuestUserBuffer::from_value(0_u64);
+    assert_eq!(
+        arm_served_syscall_and_return(&mut env, &mut cpu, RT_SIGPENDING, [before.arg(), 8, 0, 0]),
+        0
+    );
+    assert_eq!(
+        before.as_bytes(),
+        usr1_bit.to_ne_bytes(),
+        "setup: the blocked, ignored SIGUSR1 is pending, as on Linux"
+    );
+    assert_eq!(
+        arm_served_syscall_and_return(
+            &mut env,
+            &mut cpu,
+            RT_SIGPROCMASK,
+            [SIG_UNBLOCK, mask.arg(), 0, 8]
+        ),
+        0
+    );
+    assert_eq!(
+        arm_served_syscall_and_return(
+            &mut env,
+            &mut cpu,
+            RT_SIGPROCMASK,
+            [SIG_BLOCK, mask.arg(), 0, 8]
+        ),
+        0
+    );
+    let after = carrick_test_support::GuestUserBuffer::from_value(0xdead_beef_u64);
+    assert_eq!(
+        arm_served_syscall_and_return(&mut env, &mut cpu, RT_SIGPENDING, [after.arg(), 8, 0, 0]),
+        0
+    );
+    assert_eq!(
+        after.as_bytes(),
+        0_u64.to_ne_bytes(),
+        "an ignored signal unblocked by a served call is discarded at that call's return \
+         (native: pending_before=1 pending_after=0); a stale pending entry means the return \
+         took no checkpoint"
+    );
+}
