@@ -853,6 +853,7 @@ _test-unit-hvf *ARGS:
 # else, and exports CARRICK_REQUIRE_KVM=1 so a test that would skip on a
 # missing device or fixture fails instead. Run by `just accept --profile
 # kvm` and the KVM job in kernel-runtime.yml (merge queue).
+[positional-arguments]
 test-kvm *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -871,20 +872,29 @@ test-kvm *ARGS:
         {{_cargo}} build --release \
         --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
         --target x86_64-unknown-linux-musl
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --lib {{ARGS}}
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --test soft_hello {{ARGS}} -- \
+    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --lib "$@"
+    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --test soft_hello "$@" -- \
         production_ring_runs_musl_hello_to_exit_on_soft_cpu --exact --ignored
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-kvm --lib --bins {{ARGS}}
+    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-kvm --lib --bins "$@"
     # The x86 CPL0 host coordinator is Linux-only and its CPU/coordinator
     # modules are x86_64-only, so its VM-free lib tests run here, not in macOS
     # `just test` where the crate compiles empty (`test-lanes check` enforces it).
-    {{_admit}} {{_cargo}} test --locked -p carrick-x86-cpl0-host --lib {{ARGS}}
+    {{_admit}} {{_cargo}} test --locked -p carrick-x86-cpl0-host --lib "$@"
     selections="$({{_admit}} {{_xtask}} test-lanes args --lane kvm --platform-features "{{_platform_features}}")"
     red=()
+    # A test-name filter, when supplied, precedes any Cargo flags.
+    serial_filter=""
+    serial_args=("$@")
+    if [[ -n "${1:-}" && "$1" != -* ]]; then
+        serial_filter=$1
+        serial_args=("${@:2}")
+    fi
     while IFS= read -r selection; do
         [ -n "$selection" ] || continue
-        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection {{ARGS}} -- --skip serial_host </dev/null || red+=("$selection")
-        env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection {{ARGS}} serial_host </dev/null || red+=("$selection (serial_host)")
+        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection "$@" -- --skip serial_host </dev/null || red+=("$selection")
+        bash scripts/ci/run-kvm-serial.sh "$serial_filter" \
+            env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection "${serial_args[@]}" \
+            </dev/null || red+=("$selection (serial_host)")
     done <<< "$selections"
     if [ "${#red[@]}" -ne 0 ]; then
         printf 'test-kvm: red kvm-lane selection: %s\n' "${red[@]}" >&2
