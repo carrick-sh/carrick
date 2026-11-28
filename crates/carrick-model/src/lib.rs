@@ -45,20 +45,42 @@
 //!
 //! ## Checker contracts and bounds
 //!
-//! - **Liveness at quiescence and its depth bound (I1/I4).** In `explore`, a
-//!   non-ended state where no operation is runnable (`Protocol::enabled`
-//!   filtered to runnable actors is empty) and some actor is parked with no
-//!   pending wake fails I4 as a lost wakeup or deadlock. Beside it,
+//! - **I1 by the wait's condition (R1).** After every step, `explore`
+//!   re-runs each parked, unwoken actor's op on a clone (no accounting,
+//!   panics caught): anything but "not now" on the wait it parked on means
+//!   its condition changed with no wake for it, I1. It skips an actor whose
+//!   wait's epoch moved (`WaitLedger::check_wakes` judges that wake as
+//!   owed), one with a runnable peer `OpKind::Finish` on its wait in flight
+//!   (the states after that finish are judged), an op no longer enabled, an
+//!   op reading a corrupted object (I5 owns it), and a re-run that is
+//!   `Broken`, panics or breaks a protocol invariant (judged when the op
+//!   really runs). An op that reads two waits and parks on one is flagged
+//!   when the other moves: it should have enrolled on both.
+//! - **Stranded waiters by reachability (R3, I4), and truncation.** In a
+//!   closed exploration (`Report::truncated == 0`, so
+//!   `Report::liveness_judged()`), an actor parked and unwoken in a state
+//!   from which no reachable state wakes or unparks it fails I4, whatever
+//!   else keeps running; a non-ended quiescent state (no runnable op) is the
+//!   special case, checked on every step even in a truncated run. A run the
+//!   depth bound cut off decides nothing past the bound: it certifies safety
+//!   to its depth and reports `liveness_judged() == false`. A protocol whose
+//!   epochs grow without bound (any publishing cycle, a livelock, a
+//!   heartbeat that moves only its own revision) never closes, so its
+//!   liveness is never certified; a protocol that needs a progress bound
+//!   states it in its own `Protocol::check`. Beside both,
 //!   `WaitLedger::check_wakes` checks I1 (no parked actor's wait moved past
-//!   its observed epoch without a wake) without needing `enabled`, for
-//!   adapters such as loom that have no operation list. Quiescence is an
-//!   ordinary bounded-model check: a waiter stranded only past `Bound::depth`
-//!   is not seen. It is a check on quiescent states, not eventual wakeup
-//!   under fairness: a waiter stranded while an unrelated actor loops
-//!   forever (so the state never quiesces) is not seen either, and a woken
-//!   actor whose continuation is never enabled is outside I4. Once a step
-//!   ends the world (`Class::Broken`, or a caught panic),
-//!   `Protocol::enabled` is never called on that state again.
+//!   its observed epoch without a wake) with no op list, for adapters such
+//!   as loom. Once a step ends the world (`Class::Broken`, or a caught
+//!   panic), `Protocol::enabled` is never called on that state again.
+//! - **Observation timing: a stated limit.** The ledger cannot tell when an
+//!   adapter took the observation a "not now" cites. A waiter that probes,
+//!   lets a publication pass, and then enrols citing the new epoch without
+//!   re-probing sleeps past available work until an unrelated publication
+//!   wakes it, and the checker accepts that when such a wake is reachable
+//!   (R1's re-run of the enrolling op answers "not now" again; R3 finds a
+//!   wake). Adapters must observe in the step that reads the condition,
+//!   before the read. Making the ledger the only issuer of observations
+//!   (`ledger.observe(actor, w)`) closes this; it is a #3181 follow-up.
 //! - **The I2 retry contract.** When an operation returns
 //!   `Class::Answer(Answer::Settled)`, the I2 drain explores every ordering
 //!   of peers' runnable `OpKind::Finish` steps (up to `Bound::drain`) and
@@ -71,7 +93,9 @@
 //! - **Observation identity.** An observation is `(actor, wait, epoch)` for
 //!   the whole trace: `Class::Rerun(w.at(e))` is admitted only if
 //!   `e < ledger.epoch(w)` before the step, pays at most once per
-//!   `(actor, w, e)` in a trace, and may neither advance nor wake any wait.
+//!   `(actor, w, e)` in a trace, may neither advance nor wake any wait, and
+//!   is paid only by an advance of `w` past `e` by another actor (or
+//!   between steps), never by the actor's own publication.
 //!   An adapter with two outstanding observations of one wait at the same
 //!   epoch under one actor must give them separate actor identities.
 //!   Provenance is the adapter's: the ledger keeps only each wait's current
@@ -147,8 +171,10 @@ pub enum Answer {
 }
 
 /// A "not now"'s enrolment: the wait, and the epoch of it the actor
-/// observed before it decided to park. In production, the
-/// `ObjectWaitSnapshot` the probe compares against.
+/// observed before it decided to park: the epoch read in the step that
+/// reads the wait's condition, before that read (in production, the
+/// `ObjectWaitSnapshot` taken before the probe, never one taken at
+/// enrolment after it).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Enrolment {
     pub wait: WaitId,
@@ -216,8 +242,10 @@ pub struct ObjectId(pub u64);
 /// are [`InvariantId::Protocol`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum InvariantId {
-    /// No lost wakeup: an actor parks only on the epoch it observed, and
-    /// one parked on `(w, e)` sees `e(w) = e`, or a wake for it is pending;
+    /// No lost wakeup: one parked on `(w, e)` sees `e(w) = e`, or a wake
+    /// for it is pending; while it sees `e(w) = e` with no wake pending and
+    /// no peer finish on `w` in flight, its op still answers "not now" on
+    /// `w` (R1);
     /// every committed publication advances its wait's epoch to a strictly
     /// greater production revision.
     I1,
@@ -230,13 +258,16 @@ pub enum InvariantId {
     /// before the close, and no later enrolment on the closed wait parks.
     I3,
     /// "Not now" never polls: it changes no protocol state and touches no
-    /// wait; no live quiescent state (no runnable operation in a non-ended
-    /// world) leaves an actor parked and unwoken; inside an accounted step,
+    /// wait; no reachable state (in a closed exploration; a quiescent one
+    /// in any run) leaves an actor parked and unwoken with no reachable
+    /// wake; a committed publication changes protocol state (otherwise it
+    /// is a heartbeat); inside an accounted step,
     /// only a committed step's declared [`Effects`] may advance a wait or
     /// call its wake, empty queue or not (so no wake is spurious, and a
     /// fatal step touches nothing); a `Rerun` neither advances nor wakes
-    /// any wait, acts only on a strictly older observation, and each
-    /// `(actor, wait, epoch)` pays at most one rerun per trace.
+    /// any wait, acts only on a strictly older observation that another
+    /// actor's advance made stale, and each `(actor, wait, epoch)` pays at
+    /// most one rerun per trace.
     I4,
     /// Broken is fatal and contention is not: a step is `Broken` (or
     /// panics) exactly when it reads a corrupted object.

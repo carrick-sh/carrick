@@ -11,13 +11,13 @@
 
 use core::fmt;
 use std::boxed::Box;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::format;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use crate::ledger::{Facts, WaitLedger};
+use crate::ledger::{Facts, Park, WaitLedger};
 use crate::{Answer, Class, InvariantId, Mutant, ObjectId, OpKind, Step, mutant};
 
 /// A protocol the explorer can run. Generic over its state and operations;
@@ -188,16 +188,118 @@ pub const REPLAY_VAR: &str = "CARRICK_MODEL_REPLAY";
 /// (`None` when the step itself failed or panicked).
 type Fail = (InvariantId, String, Option<Class>);
 
+/// The operation each parked actor parked with, sorted by actor. It lives
+/// in the explorer's node beside the ledger (which stays non-generic, for
+/// adapters with no `Op`), so R1 can re-run the parked op.
+type ParkedOps<Op> = Vec<(usize, Op)>;
+
+/// How an explored node was first reached: the node before it, the step,
+/// and that step's index into the earlier node's runnable list.
+type Edge<Op> = Option<(usize, Step<Op>, usize)>;
+
+/// One explored node: the protocol state, the ledger, the parked ops.
+type Node<P> = (
+    <P as Protocol>::State,
+    WaitLedger,
+    ParkedOps<<P as Protocol>::Op>,
+);
+
+/// `parked` after `actor`'s `op` returned `class`: the actor's old entry
+/// goes (it ran), a "not now" records the op it parked with, and an actor
+/// the ledger no longer holds parked (an ended world) is dropped.
+fn repark<Op: Copy>(
+    parked: &ParkedOps<Op>,
+    actor: usize,
+    op: Op,
+    class: Class,
+    ledger: &WaitLedger,
+) -> ParkedOps<Op> {
+    let mut next: ParkedOps<Op> = parked
+        .iter()
+        .copied()
+        .filter(|&(parked_actor, _)| parked_actor != actor && ledger.parked(parked_actor).is_some())
+        .collect();
+    if matches!(class, Class::NotNow(_)) && ledger.parked(actor).is_some() {
+        next.push((actor, op));
+        next.sort_by_key(|&(parked_actor, _)| parked_actor);
+    }
+    next
+}
+
+/// I1 by the wait's condition, in every state (R1): each parked, unwoken
+/// actor's op, re-run on a clone with no accounting, must still answer
+/// "not now" on the wait it parked on. Otherwise the condition it waits
+/// for changed and nothing will wake it. Not judged here:
+/// - a moved epoch: a publication was reported and its wake is owed, which
+///   `check_wakes` judges (at once in `explore`, at the end for an adapter);
+/// - an in-flight peer `Finish` touching the wait, runnable now: the
+///   exploration visits the states after it and judges them there;
+/// - an op no longer enabled, or one that reads a corrupted object (I5
+///   owns that step), or a re-run that is `Broken`, panics or breaks a
+///   protocol invariant (judged when the op really runs).
+fn probe_parked<P: Protocol>(
+    protocol: &P,
+    state: &P::State,
+    ledger: &WaitLedger,
+    parked: &ParkedOps<P::Op>,
+) -> Result<(), (InvariantId, String)> {
+    if ledger.ended() || parked.is_empty() {
+        return Ok(());
+    }
+    let live = runnable(protocol, state, ledger);
+    let mut enabled = Vec::new();
+    protocol.enabled(state, &mut enabled);
+    for &(actor, op) in parked {
+        let Some(park) = ledger.parked(actor) else {
+            continue;
+        };
+        if park.woken.is_some() || ledger.epoch(park.wait) != park.epoch {
+            continue;
+        }
+        let kick_in_flight = live.iter().any(|&peer| {
+            protocol.actor(peer) != actor
+                && matches!(protocol.kind(peer), OpKind::Finish(effects) if effects.touches(park.wait))
+        });
+        if kick_in_flight
+            || !enabled.contains(&op)
+            || ledger
+                .corruptions()
+                .any(|object| protocol.reads(state, op, object))
+        {
+            continue;
+        }
+        let mut probe_state = state.clone();
+        let mut probe_ledger = ledger.clone();
+        let rerun = catch_unwind(AssertUnwindSafe(|| {
+            protocol.step(&mut probe_state, op, &mut probe_ledger)
+        }));
+        match rerun {
+            Ok(Ok(Class::NotNow(enrolment))) if enrolment.wait == park.wait => {}
+            Ok(Ok(Class::Broken)) | Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(class)) => {
+                return Err((
+                    InvariantId::I1,
+                    format!(
+                        "actor {actor} is parked on {:?} at epoch {}, unwoken, but its {op:?} \
+                         would now answer {class:?}: its condition changed and nothing will wake it",
+                        park.wait, park.epoch
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One step from `(state, ledger)`, with every check. `judge` runs the I2
 /// drain for a settled answer (the drain's own peer steps don't recurse).
 fn advance<P: Protocol>(
     protocol: &P,
-    state: &P::State,
-    ledger: &WaitLedger,
+    (state, ledger, parked): (&P::State, &WaitLedger, &ParkedOps<P::Op>),
     op: P::Op,
     bound: Bound,
     judge: bool,
-) -> Result<(P::State, WaitLedger, Class), Fail> {
+) -> Result<(Node<P>, Class), Fail> {
     let mut next = state.clone();
     let mut next_ledger = ledger.clone();
     let actor = protocol.actor(op);
@@ -247,13 +349,15 @@ fn advance<P: Protocol>(
     };
     next_ledger.account(facts, ledger).map_err(with_class)?;
     next_ledger.check_wakes().map_err(with_class)?;
+    let next_parked = repark(parked, actor, op, class, &next_ledger);
+    probe_parked(protocol, &next, &next_ledger, &next_parked).map_err(with_class)?;
     if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
         next_ledger.check_quiescent().map_err(with_class)?;
     }
     if judge && class == Class::Answer(Answer::Settled) {
-        no_false_refusal(protocol, state, ledger, op, bound).map_err(with_class)?;
+        no_false_refusal(protocol, (state, ledger, parked), op, bound).map_err(with_class)?;
     }
-    Ok((next, next_ledger, class))
+    Ok(((next, next_ledger, next_parked), class))
 }
 
 /// The operations enabled in `state` for actors the ledger lets run.
@@ -275,33 +379,39 @@ fn runnable<P: Protocol>(protocol: &P, state: &P::State, ledger: &WaitLedger) ->
 /// fails: it proved nothing.
 fn no_false_refusal<P: Protocol>(
     protocol: &P,
-    state: &P::State,
-    ledger: &WaitLedger,
+    (state, ledger, parked): (&P::State, &WaitLedger, &ParkedOps<P::Op>),
     op: P::Op,
     bound: Bound,
 ) -> Result<(), (InvariantId, String)> {
     let actor = protocol.actor(op);
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
-    seen.insert((state.clone(), ledger.clone()));
-    queue.push_back((state.clone(), ledger.clone(), Vec::new()));
+    seen.insert((state.clone(), ledger.clone(), parked.clone()));
+    queue.push_back((state.clone(), ledger.clone(), parked.clone(), Vec::new()));
     let mut budget = bound.drain;
-    while let Some((drained, drained_ledger, finishes)) = queue.pop_front() {
+    while let Some((drained, drained_ledger, drained_parked, finishes)) = queue.pop_front() {
         if !finishes.is_empty()
             && drained_ledger.is_runnable(actor)
             && runnable(protocol, &drained, &drained_ledger).contains(&op)
         {
             // The retry is a step like any other: every check runs on it,
             // and a failure is a counterexample, not a pass.
-            let retried = advance(protocol, &drained, &drained_ledger, op, bound, false).map_err(
-                |(invariant, why, _)| {
-                    (
-                        invariant,
-                        format!("in the I2 drain, retrying {op:?} after the finishes {finishes:?}: {why}"),
-                    )
-                },
-            )?;
-            if retried.2 == Class::Done {
+            let retried = advance(
+                protocol,
+                (&drained, &drained_ledger, &drained_parked),
+                op,
+                bound,
+                false,
+            )
+            .map_err(|(invariant, why, _)| {
+                (
+                    invariant,
+                    format!(
+                        "in the I2 drain, retrying {op:?} after the finishes {finishes:?}: {why}"
+                    ),
+                )
+            })?;
+            if retried.1 == Class::Done {
                 return Err((
                     InvariantId::I2,
                     format!(
@@ -328,19 +438,21 @@ fn no_false_refusal<P: Protocol>(
             budget -= 1;
             let mut path = finishes.clone();
             path.push(peer);
-            let (next, next_ledger, _) =
-                advance(protocol, &drained, &drained_ledger, peer, bound, false).map_err(
-                    |(invariant, why, _)| {
-                        (
-                            invariant,
-                            format!(
-                                "in the I2 drain of {op:?}, after the finishes {path:?}: {why}"
-                            ),
-                        )
-                    },
-                )?;
-            if seen.insert((next.clone(), next_ledger.clone())) {
-                queue.push_back((next, next_ledger, path));
+            let (next, _) = advance(
+                protocol,
+                (&drained, &drained_ledger, &drained_parked),
+                peer,
+                bound,
+                false,
+            )
+            .map_err(|(invariant, why, _)| {
+                (
+                    invariant,
+                    format!("in the I2 drain of {op:?}, after the finishes {path:?}: {why}"),
+                )
+            })?;
+            if seen.insert(next.clone()) {
+                queue.push_back((next.0, next.1, next.2, path));
             }
         }
     }
@@ -373,60 +485,92 @@ pub fn explore<P: Protocol>(
     protocol: &P,
     bound: Bound,
 ) -> Result<Report, Box<Counterexample<P::Op>>> {
-    let root = (protocol.init(), WaitLedger::default());
+    let root: Node<P> = (protocol.init(), WaitLedger::default(), Vec::new());
     // The initial state is checked too: a protocol that starts broken has a
     // zero-step counterexample, the shortest there is.
     initial_check(protocol, &root.0, bound)?;
     let mut coverage = Coverage::default();
     protocol.reached(&root.0, &root.1, &mut coverage);
-    let mut seen = HashSet::new();
+    // Every distinct node, in breadth-first order, with the step that first
+    // reached it and its successors: the graph R3 judges once it is closed.
+    let mut index: HashMap<Node<P>, usize> = HashMap::new();
+    let mut nodes: Vec<Node<P>> = Vec::new();
+    let mut parent: Vec<Edge<P::Op>> = Vec::new();
+    let mut successors: Vec<Vec<usize>> = Vec::new();
+    let mut depth_of: Vec<usize> = Vec::new();
+    index.insert(root.clone(), 0);
+    nodes.push(root);
+    parent.push(None);
+    successors.push(Vec::new());
+    depth_of.push(0);
     let mut queue = VecDeque::new();
+    queue.push_back(0usize);
     let mut transitions = 0;
-    seen.insert(root.clone());
-    queue.push_back((root, Vec::new(), Vec::new()));
     let mut truncated = 0;
     let mut quiescent = 0;
-    while let Some(((state, ledger), trace, path)) = queue.pop_front() {
+    let trace_to = |parent: &[Edge<P::Op>], mut at: usize| {
+        let mut trace = Vec::new();
+        let mut path = Vec::new();
+        while let Some((from, step, op_index)) = parent[at] {
+            trace.push(step);
+            path.push(op_index);
+            at = from;
+        }
+        trace.reverse();
+        path.reverse();
+        (trace, path)
+    };
+    while let Some(at) = queue.pop_front() {
+        let (state, ledger, parked) = nodes[at].clone();
         let ops = runnable(protocol, &state, &ledger);
         if ops.is_empty() {
             quiescent += 1;
             continue;
         }
-        if trace.len() == bound.depth {
+        if depth_of[at] == bound.depth {
             truncated += 1;
             continue;
         }
-        for (index, op) in ops.into_iter().enumerate() {
+        for (op_index, op) in ops.into_iter().enumerate() {
             transitions += 1;
-            let mut next_trace: Vec<Step<P::Op>> = trace.clone();
-            let mut next_path: Vec<usize> = path.clone();
-            next_path.push(index);
-            match advance(protocol, &state, &ledger, op, bound, true) {
-                Ok((next, next_ledger, class)) => {
-                    next_trace.push(Step {
+            match advance(protocol, (&state, &ledger, &parked), op, bound, true) {
+                Ok((next, class)) => {
+                    protocol.reached(&next.0, &next.1, &mut coverage);
+                    let step = Step {
                         actor: protocol.actor(op),
                         op,
                         class,
-                    });
-                    protocol.reached(&next, &next_ledger, &mut coverage);
-                    let node = (next, next_ledger);
-                    if seen.insert(node.clone()) {
-                        queue.push_back((node, next_trace, next_path));
-                    }
+                    };
+                    let to = match index.get(&next) {
+                        Some(&to) => to,
+                        None => {
+                            let to = nodes.len();
+                            index.insert(next.clone(), to);
+                            nodes.push(next);
+                            parent.push(Some((at, step, op_index)));
+                            successors.push(Vec::new());
+                            depth_of.push(depth_of[at] + 1);
+                            queue.push_back(to);
+                            to
+                        }
+                    };
+                    successors[at].push(to);
                 }
                 Err((invariant, violation, class)) => {
-                    next_trace.push(Step {
+                    let (mut trace, mut path) = trace_to(&parent, at);
+                    trace.push(Step {
                         actor: protocol.actor(op),
                         op,
                         class: class.unwrap_or(Class::Broken),
                     });
+                    path.push(op_index);
                     return Err(Box::new(Counterexample {
                         protocol: P::NAME,
                         invariant,
                         violation,
-                        trace: next_trace,
-                        path: next_path,
-                        states: seen.len(),
+                        trace,
+                        path,
+                        states: nodes.len(),
                         mutant: mutant::active(),
                         drain: bound.drain,
                     }));
@@ -434,13 +578,87 @@ pub fn explore<P: Protocol>(
             }
         }
     }
+    // R3, I4 by reachability: in a closed exploration, an actor parked and
+    // unwoken in a node from which no reachable node wakes or unparks it is
+    // stranded, whatever else keeps running (quiescence is the case with no
+    // successors). A truncated run leaves it undecided, and says so.
+    if truncated == 0
+        && let Some((at, actor, park)) = stranded(&nodes, &successors)
+    {
+        let (trace, path) = trace_to(&parent, at);
+        return Err(Box::new(Counterexample {
+            protocol: P::NAME,
+            invariant: InvariantId::I4,
+            violation: format!(
+                "actor {actor} is parked on {:?} at epoch {} with no wake pending, and no \
+                 reachable state wakes it: stranded (a lost wakeup or deadlock)",
+                park.wait, park.epoch
+            ),
+            trace,
+            path,
+            states: nodes.len(),
+            mutant: mutant::active(),
+            drain: bound.drain,
+        }));
+    }
     Ok(Report {
-        states: seen.len(),
+        states: nodes.len(),
         transitions,
         coverage,
         truncated,
         quiescent,
     })
+}
+
+/// R3 over a closed graph: the first node, in breadth-first order (so the
+/// trace to it is a shortest one), holding an actor parked and unwoken that
+/// no reachable node wakes or unparks, and that actor. An ended world owes
+/// no one a wake.
+fn stranded<S, Op>(
+    nodes: &[(S, WaitLedger, ParkedOps<Op>)],
+    successors: &[Vec<usize>],
+) -> Option<(usize, usize, Park)> {
+    let stuck = |at: usize, actor: usize| {
+        let ledger = &nodes[at].1;
+        !ledger.ended()
+            && ledger
+                .parked(actor)
+                .is_some_and(|park| park.woken.is_none())
+    };
+    let actors: BTreeSet<usize> = nodes
+        .iter()
+        .flat_map(|(_, _, parked)| parked.iter().map(|&(actor, _)| actor))
+        .collect();
+    let mut predecessors = std::vec![Vec::new(); nodes.len()];
+    for (from, tos) in successors.iter().enumerate() {
+        for &to in tos {
+            predecessors[to].push(from);
+        }
+    }
+    let mut first: Option<(usize, usize, Park)> = None;
+    for actor in actors {
+        // Backward reachability from every node where `actor` is free.
+        let mut frees = std::vec![false; nodes.len()];
+        let mut queue: VecDeque<usize> = (0..nodes.len()).filter(|&at| !stuck(at, actor)).collect();
+        for &at in &queue {
+            frees[at] = true;
+        }
+        while let Some(at) = queue.pop_front() {
+            for &from in &predecessors[at] {
+                if !frees[from] {
+                    frees[from] = true;
+                    queue.push_back(from);
+                }
+            }
+        }
+        if let Some(at) = (0..nodes.len()).find(|&at| !frees[at])
+            && let Some(park) = nodes[at].1.parked(actor)
+            && first.is_none_or(|(best, _, _)| at < best)
+        {
+            first = Some((at, actor, park));
+        }
+    }
+    first
 }
 
 /// A replayed trace, or the counterexample it reproduces.
@@ -469,6 +687,7 @@ pub fn replay_to<P: Protocol>(
     let mut state = protocol.init();
     initial_check(protocol, &state, bound)?;
     let mut ledger = WaitLedger::default();
+    let mut parked: ParkedOps<P::Op> = Vec::new();
     let mut trace = Vec::new();
     let failed = |invariant, violation, trace, depth: usize| {
         Box::new(Counterexample {
@@ -491,8 +710,8 @@ pub fn replay_to<P: Protocol>(
                 depth,
             ));
         };
-        match advance(protocol, &state, &ledger, op, bound, true) {
-            Ok((next, next_ledger, class)) => {
+        match advance(protocol, (&state, &ledger, &parked), op, bound, true) {
+            Ok(((next, next_ledger, next_parked), class)) => {
                 trace.push(Step {
                     actor: protocol.actor(op),
                     op,
@@ -500,6 +719,7 @@ pub fn replay_to<P: Protocol>(
                 });
                 state = next;
                 ledger = next_ledger;
+                parked = next_parked;
             }
             Err((invariant, violation, class)) => {
                 trace.push(Step {
