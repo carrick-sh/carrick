@@ -7455,6 +7455,85 @@ fn arm_declined_first_touch_write_forwards_its_access_cause_to_the_native_resume
     );
 }
 
+/// #3231 (the `0x1209` reason): an owner fault whose selection fails at an
+/// untyped step names that step in its verdict and counts it in the capacity
+/// census. Here the owner's portal is bound to no carrier, so a first-touch
+/// write to a writable page finds the window's carrier missing.
+#[test]
+fn an_unavailable_fault_selection_names_and_counts_its_step() {
+    use carrick_el1::fault::{
+        FaultVerdict, GrantMailboxes, NoopCowResolver, NoopPreparedResolver, OwnerFaultSupply,
+        OwnerFaultSupplyOutcome, PreparedFaultPath,
+    };
+    use carrick_el1_abi::FaultSelectionStep;
+    let fixture = arm_declined_fault_signal_owner();
+    let portal = unsafe {
+        &*fixture
+            .region
+            .ptr
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<carrick_el1_abi::MmPortalSlots>()
+    };
+    let residency = unsafe {
+        &*fixture
+            .region
+            .ptr
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+            .cast::<carrick_el1_abi::FrameGrantResidencyTable>()
+    };
+    let handle = crate::cow_resolver::admitted_fault_mm_handle(
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        fixture.slot,
+        &fixture.task,
+    )
+    .unwrap();
+    let mailbox = carrick_el1_abi::FrameGrantMailbox::new();
+    let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    assert_eq!(portal.carrier(), None, "the fixture binds no carrier");
+    let supply = OwnerFaultSupply::new(portal).with_handle(handle);
+    let mut frame = carrick_el1_abi::TrapFrame {
+        slot: u64::from(fixture.slot.raw()),
+        esr: 0x9200_0047,
+        far: crate::mm_portal::test_support::VA,
+        elr: 0x40_0200,
+        spsr: 0x3c0,
+        ..Default::default()
+    };
+    let action = carrick_el1::fault::dispatch_fault_with_prepared(
+        &mut frame,
+        counters,
+        core::slice::from_ref(&fixture.task),
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot),
+        crate::cow_resolver::native_fault_supply(true, GrantMailboxes::own(&mailbox), &supply),
+        Some(PreparedFaultPath {
+            residency,
+            resolver: &mut NoopPreparedResolver,
+            roots: Some(fixture.region.table()),
+            file_slots: Some(portal),
+        }),
+        &mut NoopCowResolver,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::Forward);
+    assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Unavailable);
+    assert_eq!(
+        supply.verdict(),
+        FaultVerdict::SelectionUnavailable(Some(FaultSelectionStep::Carrier))
+    );
+    // The x86 reason word puts this code above reason 9: 0x61209.
+    assert_eq!(supply.verdict().code(), 0x612);
+    for step in FaultSelectionStep::ALL {
+        assert_eq!(
+            counters.capacity.fault_selections(step),
+            u64::from(step == FaultSelectionStep::Carrier),
+            "{step:?}"
+        );
+    }
+}
+
 /// A unit check of the `SignalOwner` delivery, not a production path: the
 /// `si_code` comes from the cause it is handed, not a constant. Production
 /// hands it only access errors today (a mailbox supply never declines a hole,

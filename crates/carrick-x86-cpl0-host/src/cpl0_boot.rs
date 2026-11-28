@@ -439,7 +439,7 @@ pub const INITIAL_STACK_RESERVATION: u64 = carrick_mem::memory::LINUX_STACK_SIZE
 const _: () = assert!(INITIAL_STACK_RESERVATION > INITIAL_STACK_SIZE);
 // Place mmap at the next boundary after the image, preserving low-image space.
 pub const INITIAL_ARENA_ALIGNMENT: u64 = 1024 * 1024 * 1024;
-pub const COUNTERS_OFFSET: u64 = 0x1_0000;
+pub const COUNTERS_OFFSET: u64 = carrick_core_abi::X86_CPL0_COUNTERS_OFFSET;
 pub const BINDING_OFFSET: u64 = 0x8000;
 pub const TASK_OFFSET: u64 = 0x9000;
 pub const CONTROL_OFFSET: u64 = 0xa000;
@@ -472,6 +472,10 @@ const _: () = {
     assert!(ROUTES_OFFSET >= 0xc000 + 9 * size_of::<ThreadControlSlot>() as u64);
     assert!(ROUTES_OFFSET + size_of::<PublishedApicIds>() as u64 <= SHOOTDOWN_OFFSET);
     assert!(SHOOTDOWN_OFFSET + size_of::<ShootdownTable>() as u64 <= COUNTERS_OFFSET);
+    assert!(
+        COUNTERS_OFFSET + size_of::<Counters>() as u64
+            <= carrick_core_abi::X86_CPL0_RESERVATIONS_OFFSET
+    );
     assert!(
         carrick_core_abi::X86_CPL0_RESERVATIONS_OFFSET + size_of::<X86Cpl0Reservations>() as u64
             <= META_LEN

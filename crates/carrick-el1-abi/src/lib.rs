@@ -47,6 +47,8 @@ mod guest_mmu_publication;
 pub use guest_mmu_publication::*;
 mod fork_stock;
 pub use fork_stock::*;
+mod capacity_census;
+pub use capacity_census::*;
 mod delegated_notification;
 pub use delegated_notification::*;
 mod mm_portal;
@@ -1171,6 +1173,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         core::mem::offset_of!(Counters, ipc_leaves) as u64,
         core::mem::offset_of!(Counters, anonymous_leaves) as u64,
         core::mem::offset_of!(Counters, refused) as u64,
+        core::mem::offset_of!(Counters, capacity) as u64,
         core::mem::size_of::<CurrentTask>() as u64,
         core::mem::offset_of!(CurrentTask, linux.file_table) as u64,
         (core::mem::offset_of!(CurrentTask, linux) + LinuxTaskState::PENDING_HOST_WORK_OFFSET)
@@ -3384,6 +3387,9 @@ pub struct Counters {
     /// paid, by [`ProcessEntrySite`] (#3229): one served call owes at most
     /// one, the dispatch entry, when its return has no work.
     pub process_entries: [AtomicU64; ProcessEntrySite::COUNT],
+    /// Fork refusals, unavailable fault selections and the kernel heap
+    /// gauge (#3231 section 5).
+    pub capacity: CapacityCensus,
 }
 
 /// Where a ring syscall entered the shared Linux process runtime (#3229).
@@ -3442,6 +3448,7 @@ impl Counters {
             syscall_frame_slots: AtomicU64::new(0),
             fault_parks_on_probed_cause: AtomicU64::new(0),
             process_entries: [const { AtomicU64::new(0) }; ProcessEntrySite::COUNT],
+            capacity: CapacityCensus::new(),
         }
     }
 
@@ -3520,6 +3527,7 @@ impl Counters {
         for (target, source) in snapshot.process_entries.iter().zip(&self.process_entries) {
             target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        snapshot.capacity.copy_from(&self.capacity);
         snapshot
     }
 

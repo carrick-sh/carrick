@@ -194,7 +194,97 @@ pub struct Census {
     /// has no host fork stock (the soft CPU) and in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_refusals: Option<ForkRefusalCensus>,
+    /// The kernel's capacity census (#3231): fork refusals, unavailable
+    /// fault selections and the kernel heap gauge (absent in older files).
+    #[serde(default)]
+    pub capacity: CapacityCensus,
     pub rows: Vec<CensusRow>,
+}
+
+/// The capacity block of a census, read from the kernel counters page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapacityCensus {
+    /// Native fork refusals by `<stage>/<outcome>` (nonzero only).
+    #[serde(default)]
+    pub fork_refusals: std::collections::BTreeMap<String, u64>,
+    /// The first fork refusals that answered an errno, as rendered.
+    #[serde(default)]
+    pub fork_refusal_samples: Vec<String>,
+    /// Owner fault selections that ended with no supply, by step (nonzero
+    /// only).
+    #[serde(default)]
+    pub fault_selection_steps: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub kernel_heap: KernelHeapCensus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KernelHeapCensus {
+    pub capacity_bytes: u64,
+    pub live_bytes: u64,
+    pub high_water_bytes: u64,
+    /// Allocation misses by request size bucket (nonzero only).
+    #[serde(default)]
+    pub misses: std::collections::BTreeMap<String, u64>,
+    pub last_miss_bytes: u64,
+    pub last_miss_largest_free: u64,
+    pub least_largest_free_at_miss: Option<u64>,
+}
+
+impl CapacityCensus {
+    /// Read the counters page's capacity block.
+    pub fn read(counters: &carrick_el1_abi::Counters) -> Self {
+        use carrick_el1_abi::{FaultSelectionStep, ForkRefusalOutcome, NativeForkStage};
+        let capacity = &counters.capacity;
+        let forks = &capacity.fork_refusals;
+        let mut fork_refusals = std::collections::BTreeMap::new();
+        for (stage, name) in NativeForkStage::NAMES.iter().enumerate() {
+            for outcome in ForkRefusalOutcome::ALL {
+                let count = forks.counts[stage][outcome as usize].load(Ordering::Relaxed);
+                if count != 0 {
+                    fork_refusals.insert(format!("{name}/{}", outcome.name()), count);
+                }
+            }
+        }
+        let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
+        let fork_refusal_samples = (0..carrick_el1_abi::FORK_REFUSAL_SAMPLES)
+            .filter_map(|index| {
+                forks
+                    .sample(index, &mut sample)
+                    .map(|text| String::from_utf8_lossy(text).into_owned())
+            })
+            .collect();
+        let fault_selection_steps = FaultSelectionStep::ALL
+            .into_iter()
+            .filter_map(|step| {
+                let count = capacity.fault_selections(step);
+                (count != 0).then(|| (step.name().to_owned(), count))
+            })
+            .collect();
+        let heap = &capacity.kernel_heap;
+        let kernel_heap = KernelHeapCensus {
+            capacity_bytes: heap.capacity_bytes.load(Ordering::Relaxed),
+            live_bytes: heap.live_bytes.load(Ordering::Relaxed),
+            high_water_bytes: heap.high_water_bytes.load(Ordering::Relaxed),
+            misses: carrick_el1_abi::HEAP_MISS_BUCKET_NAMES
+                .iter()
+                .zip(&heap.misses)
+                .filter_map(|(name, count)| {
+                    let count = count.load(Ordering::Relaxed);
+                    (count != 0).then(|| ((*name).to_owned(), count))
+                })
+                .collect(),
+            last_miss_bytes: heap.last_miss_bytes.load(Ordering::Relaxed),
+            last_miss_largest_free: heap.last_miss_largest_free.load(Ordering::Relaxed),
+            least_largest_free_at_miss: heap.least_largest_free_at_miss(),
+        };
+        Self {
+            fork_refusals,
+            fork_refusal_samples,
+            fault_selection_steps,
+            kernel_heap,
+        }
+    }
 }
 
 /// One carrier's fork stock refusals (#3012): every nonzero refusal family
@@ -343,6 +433,7 @@ fn snapshot_counters(
                 .collect()
         }),
         fork_refusals: None,
+        capacity: counters.map_or_else(Default::default, CapacityCensus::read),
         rows,
     }
 }
@@ -975,6 +1066,7 @@ mod tests {
             ipc_leaves: Default::default(),
             anonymous_leaves: Default::default(),
             fork_refusals: None,
+            capacity: Default::default(),
             rows,
         }
     }
@@ -1367,6 +1459,63 @@ mod tests {
         let aggregate = aggregate(&[a, b]).unwrap();
         assert_eq!(aggregate.anonymous_leaves["root_unavailable_busy"], 18);
         assert!(render_table(&aggregate, 10).contains("root_unavailable_busy: 18"));
+    }
+
+    /// #3231: the terminal census carries the kernel's capacity block from
+    /// the mapped counters, names each row, and round-trips through JSON.
+    #[test]
+    fn census_json_carries_the_capacity_block() {
+        use carrick_el1_abi::{FaultSelectionStep, ForkRefusalOutcome, NativeForkStage};
+        let counters = carrick_el1_abi::Counters::new();
+        let capacity = &counters.capacity;
+        capacity.fork_refusals.record(
+            NativeForkStage::Publish,
+            ForkRefusalOutcome::NoMemory,
+            b"NativeForkRefusal { stage: Publish, cause: Mm(NoMemory) }",
+        );
+        capacity
+            .fork_refusals
+            .record(NativeForkStage::Prepare, ForkRefusalOutcome::NotNow, b"");
+        capacity.record_fault_selection(FaultSelectionStep::Root);
+        capacity.kernel_heap.publish(9 << 20, 3 << 20, 8 << 20);
+        capacity.kernel_heap.record_miss(4 << 20, 700 << 10);
+        let census = snapshot_counters(
+            None,
+            Some(&counters),
+            carrick_spec::syscall_census::CensusIsa::X86_64,
+        );
+        let capacity = &census.capacity;
+        assert_eq!(
+            capacity.fork_refusals,
+            [
+                ("prepare/not_now".to_owned(), 1),
+                ("publish/enomem".to_owned(), 1)
+            ]
+            .into()
+        );
+        assert_eq!(
+            capacity.fork_refusal_samples,
+            ["NativeForkRefusal { stage: Publish, cause: Mm(NoMemory) }"]
+        );
+        assert_eq!(
+            capacity.fault_selection_steps,
+            [("root".to_owned(), 1)].into()
+        );
+        let heap = &capacity.kernel_heap;
+        assert_eq!(
+            (heap.capacity_bytes, heap.live_bytes, heap.high_water_bytes),
+            (9 << 20, 3 << 20, 8 << 20)
+        );
+        assert_eq!(heap.misses, [("le_4m".to_owned(), 1)].into());
+        assert_eq!(heap.least_largest_free_at_miss, Some(700 << 10));
+        let json = serde_json::to_string(&census).unwrap();
+        let back: Census = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.capacity, census.capacity);
+        // An older file has no capacity block.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("capacity");
+        let old: Census = serde_json::from_value(old).unwrap();
+        assert_eq!(old.capacity, CapacityCensus::default());
     }
 
     #[test]
