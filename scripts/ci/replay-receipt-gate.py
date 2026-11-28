@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Replay a kernel-runtime receipt gate job's workflow steps for one real push.
+"""Replay kernel-runtime gate or seed steps against real receipts.
 
 Known-answer harness for #2818 (carried failures). It runs the *verbatim*
 `run:` bodies of the "Select the nearest trusted receipt baseline" and
-"Compare using the selected baseline's code" steps from
+"Compare using the selected baseline's code" steps, or the seed-record step, from
 `.github/workflows/kernel-runtime.yml`, for one lane, in a runner-shaped
 layout:
 
@@ -20,8 +20,8 @@ does with a pattern (one directory per artifact). Each tree's
 line, so a leg chooses whether the selector and the baseline run main's
 code or the head's.
 
-GitHub reads go to the real API with the caller's `gh` login. The only
-synthetic input is `--record SHA`: a gate record for that commit's newest
+GitHub reads go to the real API with the caller's `gh` login.
+`--record SHA` supplies a synthetic gate record for that commit's newest
 trusted receipt, served by a `gh` wrapper on PATH as if that commit's own
 gate had uploaded it (the artifact listing gains `gate-<lane>-<sha>-<n>`, and
 `gh run download --name` of it yields the record). That stands in for the
@@ -34,6 +34,7 @@ The harness checks the outcome against `--expect-*` and prints one
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -46,6 +47,10 @@ REPO = "carrick-sh/carrick"
 WORKFLOW = ".github/workflows/kernel-runtime.yml"
 SELECT_STEP = "Select the nearest trusted receipt baseline"
 GATE_STEP = "Compare using the selected baseline's code"
+GATE_UPLOAD = "Upload this gate's record for the next push"
+SEED_JOB = "seed-gate-records"
+SEED_STEP = "Write the seed record"
+SEED_UPLOAD = "Upload the seed record"
 
 
 def sh(*args, cwd=None, check=True, capture=False):
@@ -62,39 +67,72 @@ def gh_json(endpoint):
 
 def step_bodies(workflow, lane):
     """The selector and gate `run:` bodies of `lane`'s gate job, verbatim."""
-    doc = yaml.safe_load(Path(workflow).read_text())
     found = []
-    for job_id, job in doc["jobs"].items():
+    for job_id, job in workflow["jobs"].items():
         steps = {s.get("name"): s for s in job.get("steps", [])}
         sel, gate = steps.get(SELECT_STEP), steps.get(GATE_STEP)
         if sel and gate and f"select-baseline --lane {lane} " in sel["run"]:
-            found.append((job_id, sel, gate))
+            found.append((job_id, sel, gate, steps[GATE_UPLOAD]))
     if len(found) != 1:
         sys.exit(f"expected one gate job for lane {lane}, found {[f[0] for f in found]}")
     return found[0]
 
 
-def trusted_runs(sha):
-    """Trusted kernel-runtime runs of `sha` (push on main, or owner dispatch)."""
+def render(template, context):
+    return re.sub(r"\$\{\{\s*([\w.]+)\s*\}\}", lambda m: str(context[m[1]]), template)
+
+
+def condition(expression, context, workspace, success):
+    # The workflow uses a conjunction of explicit guards. Fail on syntax
+    # outside that subset so a changed policy cannot silently pass replay.
+    if expression is None:
+        return success
+    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    terms = []
+    for term in re.split(r"\s*&&\s*", expression):
+        match = re.fullmatch(r"([\w.]+) == '([^']*)'", term)
+        files = re.fullmatch(r"hashFiles\('([^']+)'\) != ''", term)
+        if term == "!cancelled()":
+            terms.append(not context["cancelled()"])
+        elif term in ("success()", "failure()", "always()"):
+            terms.append({"success()": success, "failure()": not success, "always()": True}[term])
+        elif match:
+            terms.append(context[match[1]] == match[2])
+        elif files:
+            terms.append(any(path.is_file() for path in workspace.glob(files[1])))
+        elif term in context and isinstance(context[term], bool):
+            terms.append(context[term])
+        else:
+            raise ValueError(f"unsupported replay condition {term!r}")
+    explicit_status = re.search(r"\b(cancelled|success|failure|always)\(\)", expression)
+    return all(terms) and bool(explicit_status or success)
+
+
+def upload_name(step, context, workspace, success, problems):
+    record_path = workspace / "gate-record" / "gate-record.json"
+    enabled = condition(step.get("if"), context, workspace, success)
+    if enabled != record_path.is_file():
+        problems.append(f"{step['name']}: upload enabled={enabled}, record exists={record_path.is_file()}")
+    if not enabled:
+        return None
+    name = render(step["with"]["name"], context)
+    expected = f"gate-{context['matrix.lane']}-{context['github.sha']}-{context['github.run_attempt']}"
+    if name != expected:
+        problems.append(f"{step['name']}: artifact name {name}, expected {expected}")
+    if workspace / step["with"]["path"] != record_path:
+        problems.append(f"{step['name']}: upload path does not name {record_path}")
+    return name
+
+
+def newest_push_receipt(lane, sha):
+    """Return the newest retained receipt from a trusted main push."""
+    prefix = f"receipt-{lane}-{sha}-"
     listing = gh_json(
         f"repos/{REPO}/actions/workflows/kernel-runtime.yml/runs?head_sha={sha}&per_page=100"
     )
-    runs = []
     for run in listing["workflow_runs"]:
-        ok_event = run["event"] == "push" or (
-            run["event"] == "workflow_dispatch"
-            and run["actor"]["login"] == "tjfontaine"
-            and run["triggering_actor"]["login"] == "tjfontaine"
-        )
-        if run["head_sha"] == sha and run["head_branch"] == "main" and ok_event:
-            runs.append(run)
-    return runs
-
-
-def newest_receipt(lane, sha):
-    """(run id, artifact name) of the newest trusted receipt, as the xtask picks it."""
-    prefix = f"receipt-{lane}-{sha}-"
-    for run in trusted_runs(sha):
+        if run["event"] != "push" or run["head_sha"] != sha or run["head_branch"] != "main":
+            continue
         arts = gh_json(f"repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")
         best = None
         for art in arts["artifacts"]:
@@ -106,7 +144,7 @@ def newest_receipt(lane, sha):
                 best = (int(tail), name)
         if best:
             return run["id"], best[1]
-    sys.exit(f"no trusted {lane} receipt for {sha}")
+    sys.exit(f"no trusted {lane} push receipt for {sha}")
 
 
 GH_WRAPPER = r'''#!/usr/bin/env python3
@@ -169,7 +207,7 @@ def main():
     ap.add_argument("--work", required=True, type=Path)
     ap.add_argument("--run-attempt", default="1")
     ap.add_argument("--record", action="append", default=[], metavar="SHA",
-                    help="serve a gate record judging SHA's newest receipt")
+                    help="serve a gate record judging SHA's newest push receipt")
     ap.add_argument("--record-file", action="append", default=[], metavar="SHA=PATH",
                     help="serve the gate record at PATH (an earlier leg's) as SHA's own upload")
     ap.add_argument("--expect-baseline", help="SHA the selector must choose")
@@ -177,13 +215,15 @@ def main():
                     help="whether the written record carries unresolved keys")
     ap.add_argument("--expect-select-exit", type=int, default=0)
     ap.add_argument("--expect-gate-exit", type=int, default=0)
-    ap.add_argument("--expect-record-origin", choices=["gate", "predates", "none"])
+    ap.add_argument("--expect-record-origin", choices=["gate", "predates", "seed", "none"])
     ap.add_argument("--expect-key", action="append", default=[], metavar="KEY=BASE",
                     help="the written record carries KEY, NEW against BASE")
     ap.add_argument("--expect-no-key", action="append", default=[], metavar="KEY",
                     help="the written record does not carry KEY")
     ap.add_argument("--expect-select-output", action="append", default=[],
                     help="a substring the selector's stdout must contain")
+    ap.add_argument("--seed-dispatch", choices=["explicit", "routine"])
+    ap.add_argument("--expect-gate-output", action="append", default=[])
     a = ap.parse_args()
 
     lane = a.lane
@@ -193,12 +233,36 @@ def main():
     ws, temp, bindir = work / "workspace", work / "temp", work / "bin"
     for d in (ws, temp, bindir):
         d.mkdir(parents=True)
-    job_id, select, gate = step_bodies(a.workflow, lane)
+    workflow = yaml.safe_load(Path(a.workflow).read_text())
+    job_id, select, gate, upload = step_bodies(workflow, lane)
+    context = {
+        "matrix.lane": lane,
+        "github.sha": a.tip,
+        "github.run_attempt": a.run_attempt,
+        "github.event_name": "workflow_dispatch" if a.seed_dispatch else "push",
+        "github.ref": "refs/heads/main",
+        "github.actor": "tjfontaine",
+        "github.triggering_actor": "tjfontaine",
+        "cancelled()": False,
+    }
+    if a.seed_dispatch:
+        # PyYAML's YAML 1.1 loader treats an unquoted `on` key as a boolean.
+        triggers = workflow.get("on", workflow.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        for field in ("scoreboard_branch", "fixtures_sha", "seed_gate_records"):
+            context[f"inputs.{field}"] = inputs[field]["default"]
+        if a.seed_dispatch == "explicit":
+            context["inputs.seed_gate_records"] = True
+
+    def fixture_name(sha, attempt):
+        return render(upload["with"]["name"], {
+            **context, "github.sha": sha, "github.run_attempt": attempt,
+        })
 
     # Synthetic records, keyed by the run whose listing they join.
     fixtures = {}
     for sha in a.record:
-        run, receipt = newest_receipt(lane, sha)
+        run, receipt = newest_push_receipt(lane, sha)
         attempt = receipt.rsplit("-", 1)[1]
         path = work / f"record-{sha}.json"
         path.write_text(json.dumps({
@@ -206,18 +270,18 @@ def main():
             "origin": "predates", "unresolved": {},
         }))
         fixtures.setdefault(str(run), []).append(
-            {"name": f"gate-{lane}-{sha}-{attempt}", "path": str(path)})
+            {"name": fixture_name(sha, attempt), "path": str(path)})
     for spec in a.record_file:
         sha, path = spec.split("=", 1)
-        run, receipt = newest_receipt(lane, sha)
+        run, receipt = newest_push_receipt(lane, sha)
         record = json.loads(Path(path).read_text())
         if record.get("candidate") != sha or record.get("receipt") != receipt:
-            sys.exit(f"{path} does not judge {sha}'s newest receipt {receipt}")
+            sys.exit(f"{path} does not judge {sha}'s newest push receipt {receipt}")
         copy = work / f"record-{sha}.json"
         shutil.copy(path, copy)
         attempt = receipt.rsplit("-", 1)[1]
         fixtures.setdefault(str(run), []).append(
-            {"name": f"gate-{lane}-{sha}-{attempt}", "path": str(copy)})
+            {"name": fixture_name(sha, attempt), "path": str(copy)})
     (work / "records.json").write_text(json.dumps(fixtures))
     real_gh = shutil.which("gh")
     wrapper = bindir / "gh"
@@ -225,16 +289,17 @@ def main():
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
 
     # Candidate receipts, one directory per artifact (download-artifact pattern).
-    tip_run, _ = newest_receipt(lane, a.tip)
+    tip_run, _ = newest_push_receipt(lane, a.tip)
     sh("gh", "run", "download", str(tip_run), "--repo", REPO,
        "--pattern", f"receipt-{lane}-{a.tip}-*", "--dir", str(temp / "candidate"))
 
     # The selector tree: event.before with full history.
     selector = ws / "selector"
-    sh("git", "clone", "-q", "--shared", "--no-checkout", str(a.source), str(selector))
-    sh("git", "-C", str(selector), "remote", "set-url", "origin", f"https://github.com/{REPO}.git")
-    sh("git", "-C", str(selector), "checkout", "-q", "--detach", a.before)
-    install_xtask(selector, a.selector_xtask)
+    if not a.seed_dispatch:
+        sh("git", "clone", "-q", "--shared", "--no-checkout", str(a.source), str(selector))
+        sh("git", "-C", str(selector), "remote", "set-url", "origin", f"https://github.com/{REPO}.git")
+        sh("git", "-C", str(selector), "checkout", "-q", "--detach", a.before)
+        install_xtask(selector, a.selector_xtask)
 
     env = dict(os.environ)
     env.update({
@@ -266,14 +331,25 @@ def main():
         return rc, log.read_text()
 
     problems = []
-    sel_rc, sel_log = run_step("select", select["run"], selector, {})
-    outputs = parse_outputs(work / "select-output")
-    if sel_rc != a.expect_select_exit:
-        problems.append(f"selector exit {sel_rc}, expected {a.expect_select_exit}")
-    for needle in a.expect_select_output:
-        if needle not in sel_log:
-            problems.append(f"selector output lacks {needle!r}")
-    gate_rc, record = None, None
+    gate_rc, record, uploaded = None, None, None
+    sel_rc, outputs = None, {}
+    if a.seed_dispatch:
+        job_id = SEED_JOB
+        seed = workflow["jobs"][job_id]
+        steps = {step["name"]: step for step in seed["steps"]}
+        if condition(seed.get("if"), context, ws, True):
+            write = steps[SEED_STEP]
+            extra = {key: render(value, context) for key, value in write["env"].items()}
+            gate_rc, gate_log = run_step("seed", write["run"], ws, extra)
+            uploaded = upload_name(steps[SEED_UPLOAD], context, ws, gate_rc == 0, problems)
+    else:
+        sel_rc, sel_log = run_step("select", select["run"], selector, {})
+        outputs = parse_outputs(work / "select-output")
+        if sel_rc != a.expect_select_exit:
+            problems.append(f"selector exit {sel_rc}, expected {a.expect_select_exit}")
+        for needle in a.expect_select_output:
+            if needle not in sel_log:
+                problems.append(f"selector output lacks {needle!r}")
     if sel_rc == 0:
         base = outputs.get("sha", "")
         if a.expect_baseline and base != a.expect_baseline:
@@ -292,23 +368,34 @@ def main():
             # reuse=true runs the selector tree's code, as the workflow does.
             print(f"note: reuse=true, the gate runs the selector's xtask {a.selector_xtask}")
         gate_rc, gate_log = run_step("gate", gate["run"], cwd, {"BASE_SHA": base})
+        uploaded = upload_name(upload, context, ws, gate_rc == 0, problems)
+    elif not a.seed_dispatch:
+        uploaded = upload_name(upload, context, ws, False, problems)
+    if gate_rc is not None:
+        for needle in a.expect_gate_output:
+            if needle not in gate_log:
+                problems.append(f"gate output lacks {needle!r}")
         if gate_rc != a.expect_gate_exit:
             problems.append(f"gate exit {gate_rc}, expected {a.expect_gate_exit}")
         rec_path = ws / "gate-record" / "gate-record.json"
         if rec_path.exists():
             record = json.loads(rec_path.read_text())
-            want_receipt = None
-            for d in sorted((temp / "candidate").iterdir()):
-                want_receipt = d.name  # attempt 1 replays have one
+            receipts = (temp / "candidate").glob(f"receipt-{lane}-{a.tip}-*")
+            eligible = [d.name for d in receipts if d.is_dir()
+                        and d.name.rsplit("-", 1)[1].isdigit()
+                        and int(d.name.rsplit("-", 1)[1]) <= int(a.run_attempt)]
+            want_receipt = max(eligible, key=lambda name: int(name.rsplit("-", 1)[1]), default=None)
             if record.get("candidate") != a.tip or record.get("lane") != lane:
                 problems.append(f"record names {record.get('lane')} {record.get('candidate')}")
             if record.get("receipt") != want_receipt:
                 problems.append(f"record judged {record.get('receipt')}, candidate is {want_receipt}")
-        if a.expect_unresolved and record is not None:
-            has = bool(record.get("unresolved"))
-            if has != (a.expect_unresolved == "nonempty"):
-                problems.append(f"record unresolved {record.get('unresolved')}, expected {a.expect_unresolved}")
-        unresolved = (record or {}).get("unresolved", {})
+        unresolved = (record or {}).get("unresolved")
+        if a.expect_unresolved and (
+            not isinstance(unresolved, dict)
+            or bool(unresolved) != (a.expect_unresolved == "nonempty")
+        ):
+            problems.append(f"record unresolved {unresolved}, expected {a.expect_unresolved}")
+        unresolved = unresolved or {}
         for spec in a.expect_key:
             key, base_sha = spec.rsplit("=", 1)
             if unresolved.get(key) != base_sha:
@@ -316,15 +403,15 @@ def main():
         for key in a.expect_no_key:
             if key in unresolved:
                 problems.append(f"record still carries {key}")
-        origin = record["origin"] if record else "none"
-        if a.expect_record_origin and origin != a.expect_record_origin:
-            problems.append(f"record origin {origin}, expected {a.expect_record_origin}")
+    origin = record["origin"] if record else "none"
+    if a.expect_record_origin and origin != a.expect_record_origin:
+        problems.append(f"record origin {origin}, expected {a.expect_record_origin}")
 
     verdict = "FAIL" if problems else "PASS"
     summary = (
         f"REPLAY {lane} {verdict} job={job_id} tip={a.tip[:10]} before={a.before[:10]} "
         f"select_exit={sel_rc} baseline={outputs.get('sha', '-')[:10]} reuse={outputs.get('reuse', '-')} "
-        f"gate_exit={gate_rc} record={json.dumps(record, sort_keys=True) if record else 'none'}"
+        f"gate_exit={gate_rc} upload={uploaded or 'none'} record={json.dumps(record, sort_keys=True) if record else 'none'}"
     )
     (work / "verdict.txt").write_text(summary + "\n" + "\n".join(problems) + "\n")
     print(summary)

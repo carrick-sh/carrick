@@ -15,12 +15,17 @@ main_xtask=${1:?main xtask}
 head_xtask=${2:?head xtask}
 work=${3:?work dir}
 root=$(git rev-parse --show-toplevel)
+workflow=${REPLAY_WORKFLOW:-.github/workflows/kernel-runtime.yml}
 pass=0 fail=0
 
 leg() {
   local name=$1
   shift
-  if python3 "$root/scripts/ci/replay-receipt-gate.py" --source "$root" --work "$work/$name" "$@"; then
+  if [[ -n ${REPLAY_LEGS:-} && " $REPLAY_LEGS " != *" $name "* ]]; then
+    return
+  fi
+  echo "LEG $name"
+  if python3 "$root/scripts/ci/replay-receipt-gate.py" --source "$root" --workflow "$workflow" --work "$work/$name" "$@"; then
     ((pass += 1))
   else
     ((fail += 1))
@@ -94,5 +99,37 @@ leg kvm-carry-2 --lane kvm \
   --expect-key "${kvm}mounted_static_x86_fault_death_leaves_the_cpu_to_faulting_siblings=b69a2754a0dff66a0dc9225ab7f17444de347c14" \
   --expect-no-key "${kvm}mounted_static_x86_thread_vfork_exec_matches_native"
 
+# The head selector consumes the actual predates record written by kvm-landing.
+leg kvm-predates-chain --lane kvm \
+  --tip 20a21a3e4c962206b22d1b21bb51dc48ba1158f7 --before 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --record-file "14edb7738415c0c19c36abbfd39f30f8c0cd5e86=$work/kvm-landing/workspace/gate-record/gate-record.json" \
+  --expect-baseline 14edb7738415c0c19c36abbfd39f30f8c0cd5e86 --expect-record-origin gate --expect-unresolved empty
+
+# The push at event.before has a receipt, but its gate did not judge it.
+leg kvm-walk-past-unjudged --lane kvm \
+  --tip 96b384dfeaf5da656518dff949c6d7722e89c1a1 --before 3d67a87f9686f51a8eca53c16cad89ca88810b11 \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --record b4ca9740e39f8350ccfba439f849dc58910539be \
+  --expect-baseline b4ca9740e39f8350ccfba439f849dc58910539be --expect-record-origin gate --expect-unresolved empty
+
+for lane in kvm el1-native; do
+  leg "$lane-seed-explicit" --lane "$lane" --seed-dispatch explicit "${green[@]}" \
+    --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+    --expect-record-origin seed --expect-unresolved empty
+done
+
+red_tip=3d67a87f9686f51a8eca53c16cad89ca88810b11
+red_base=b4ca9740e39f8350ccfba439f849dc58910539be
+leg kvm-seed-routine --lane kvm --seed-dispatch routine --tip "$red_tip" --before "$red_base" \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" --expect-record-origin none
+# Only the red push has a record. The root-select failure reappears at c5f987037.
+leg kvm-after-routine-dispatch --lane kvm \
+  --tip c5f987037974d463379000e52a6b53a8d40835a6 --before 96b384dfeaf5da656518dff949c6d7722e89c1a1 \
+  --selector-xtask "$head_xtask" --baseline-xtask "$head_xtask" \
+  --record-file "$red_tip=$work/kvm-red-carrying/workspace/gate-record/gate-record.json" \
+  --expect-baseline "$red_tip" --expect-gate-exit 1 --expect-record-origin gate \
+  --expect-key "${kvm}mounted_static_x86_root_select_host_descriptors_match_native=$red_base" \
+  --expect-gate-output "CARRIED  ${kvm}mounted_static_x86_root_select_host_descriptors_match_native"
+
 echo "REPLAY-SUMMARY pass=$pass fail=$fail"
-((fail == 0))
+((pass > 0 && fail == 0))
