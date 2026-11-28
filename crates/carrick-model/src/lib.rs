@@ -114,8 +114,10 @@ pub enum Class {
     Done,
     /// Contention: the operation keeps its request, enrols on the wait's
     /// release, probes once and parks. Never an errno, never fatal. The
-    /// [`Enrolment`] carries the epoch the actor actually observed, so a
-    /// park on a stale observation is a lost wakeup (I1).
+    /// [`Enrolment`] carries the epoch the actor actually observed, and the
+    /// park is recorded there: a park on a stale observation is a lost
+    /// wakeup (I1) unless a wake for it is still owed and delivered (a send
+    /// split from its publication).
     NotNow(Enrolment),
     /// The operation's observation of the wait went stale: rerun now. The
     /// [`Enrolment`] is the observation it acted on; it is paid only if its

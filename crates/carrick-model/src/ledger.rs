@@ -279,17 +279,12 @@ impl WaitLedger {
         }
         self.parked.remove(&actor);
         match class {
+            // The park is recorded at the epoch the actor observed, even one
+            // a peer has since moved: that peer's wake may still be owed (a
+            // send split from its publication). Whether it is delivered is
+            // I1 in every state, judged by `check_wakes`, which the explorer
+            // runs right after this step and an adapter runs at its end.
             Class::NotNow(Enrolment { wait, observed }) => {
-                let now = self.epoch(wait);
-                if now != observed {
-                    return Err((
-                        InvariantId::I1,
-                        format!(
-                            "actor {actor} parked on {wait:?} at the epoch {observed} it observed; \
-                             it is already at {now}, and nothing will wake it"
-                        ),
-                    ));
-                }
                 if !state_unchanged || !advanced.is_empty() {
                     return Err((
                         InvariantId::I4,
