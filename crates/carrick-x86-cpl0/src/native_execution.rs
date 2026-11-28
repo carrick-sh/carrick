@@ -51,46 +51,22 @@ pub fn schedule(slot: SlotId) -> ! {
     crate::test_support::release_fork_cow_editor_on_park(source);
     settle_current_work(current);
     'schedule: loop {
-        // Drain any APIC timer or reschedule vector latched while IF was masked
-        // on the outgoing thread before selecting and preparing the next one;
-        // xAPIC IA32_TSC_DEADLINE latches IRR on expiry and WRMSR(0) does not
-        // clear an already-pending IRR bit.
-        //
-        // The drain comes before every condition this pass reads (#3053), as
-        // ARM's idle pass takes its interrupts first. A reschedule vector
-        // carries no state of its own: its sender publishes the condition,
-        // then sends it. Read before the drain, a condition published after
-        // that read had its vector consumed here, and the HLT below slept
-        // past it. Read after, the condition is either visible to this pass
-        // or its vector is still pending at the `sti; hlt`, which then
-        // returns at once.
-        unsafe {
-            core::arch::asm!("sti", "nop", "cli", options(nomem, nostack));
-        }
-        // Each pass is a delivery point for the reschedule IPIs this CPU
-        // owes after a busy ICR (#3083); the HLT below never sleeps owing one.
-        let _ = carrick_el1::isa::x86::interrupt::deliver_owed_resched(
-            carrick_el1::isa::x86::interrupt::DeliveryPoint::Idle,
-        );
-        #[cfg(feature = "test-support")]
-        crate::test_support::hold_idle_scan(slot);
-        #[cfg(feature = "test-support")]
-        crate::test_support::hold_bank_window_on_peer(slot);
-        #[cfg(feature = "test-support")]
-        if crate::test_support::peer_release_pending(slot) {
-            crate::anonymous::release_injected_edit_wait(source, current);
-        }
-        #[cfg(feature = "test-support")]
-        crate::test_support::lower_injected_gate(source, slot);
-        expire_timers(slot);
-        #[cfg(feature = "test-support")]
-        crate::test_support::order_after_idle_read(slot, current);
-        // An idle scan's lock releases can owe other idle CPUs a pass (#3083).
-        let passes = carrick_sched_core::OwedPasses::new();
-        let selected = source.zone.take_idle_work(slot, &passes);
-        carrick_el1::substrate::sched::object_wait::deliver_owed_passes(source.zone, slot, passes);
+        // One neutral idle pass (#3061): drain, read, publish IdleWfi,
+        // recheck the durable words, halt. The switch-in tail below is this
+        // venue's own.
+        let mut venue = X86Idle {
+            source,
+            slot,
+            current,
+            deadline: None,
+        };
+        let selected = match carrick_sched_core::idle_pass(source.zone, slot, &mut venue) {
+            carrick_sched_core::IdlePass::Took(selected) => Some(selected),
+            carrick_sched_core::IdlePass::Again => None,
+            // This venue never leaves for a host: it has no executor.
+            carrick_sched_core::IdlePass::Leave(_) => fatal_boot!(),
+        };
         if let Some(selected) = selected {
-            source.zone.leave_idle(slot);
             let record = source.zone.record_ref(selected.record());
             if let Ok(now) = carrick_guest_arch::InterruptBackend::counter(&mut x86::X86Backend) {
                 source.zone.cpu_bind_record(slot, record, now);
@@ -381,52 +357,138 @@ pub fn schedule(slot: SlotId) -> ! {
                 Err(_) => fatal_boot!(),
             }
         }
+    }
+}
+
+/// The x86 CPL0 mechanics of one neutral idle pass
+/// ([`carrick_sched_core::idle_pass()`]).
+struct X86Idle {
+    source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
+    slot: SlotId,
+    current: &'static carrick_el1_abi::CurrentTask,
+    /// The timed-park deadline [`IdleVenue::prepare_sleep`] armed the timer
+    /// for; [`IdleVenue::end_pass`] disarms it.
+    ///
+    /// [`IdleVenue::prepare_sleep`]: carrick_sched_core::IdleVenue::prepare_sleep
+    /// [`IdleVenue::end_pass`]: carrick_sched_core::IdleVenue::end_pass
+    deadline: Option<u64>,
+}
+
+impl carrick_sched_core::IdleVenue for X86Idle {
+    fn drain(&mut self) {
+        // Drain any APIC timer or reschedule vector latched while IF was
+        // masked on the outgoing thread before selecting and preparing the
+        // next one; xAPIC IA32_TSC_DEADLINE latches IRR on expiry and
+        // WRMSR(0) does not clear an already-pending IRR bit.
+        unsafe {
+            core::arch::asm!("sti", "nop", "cli", options(nomem, nostack));
+        }
+        // Each pass is a delivery point for the reschedule IPIs this CPU
+        // owes after a busy ICR (#3083); the HLT never sleeps owing one.
+        let _ = carrick_el1::isa::x86::interrupt::deliver_owed_resched(
+            carrick_el1::isa::x86::interrupt::DeliveryPoint::Idle,
+        );
+    }
+
+    fn leaves_for_host(&mut self) -> bool {
+        false
+    }
+
+    fn expire_timers(&mut self) {
+        expire_timers(self.slot);
+    }
+
+    fn deliver(&mut self, passes: carrick_sched_core::OwedPasses) {
+        carrick_el1::substrate::sched::object_wait::deliver_owed_passes(
+            self.source.zone,
+            self.slot,
+            passes,
+        );
+    }
+
+    fn leaves_for_executor(&self) -> bool {
+        false
+    }
+
+    fn keep_polling(&mut self) -> bool {
+        false
+    }
+
+    fn prepare_sleep(&mut self) {
+        let (source, slot) = (self.source, self.slot);
         if let Ok(now) = carrick_guest_arch::InterruptBackend::counter(&mut x86::X86Backend) {
             source.zone.cpu_leave_slot(slot, now);
         }
-        settle_current_work(current);
+        settle_current_work(self.current);
         leave_space(source);
-        let dl = source.zone.timer_deadline(slot);
-        if let Some(dl) = dl {
+        self.deadline = source.zone.timer_deadline(slot);
+        if let Some(dl) = self.deadline {
             use carrick_guest_arch::{CounterTick, Deadline, InterruptBackend};
             let _ =
                 carrick_el1::isa::x86::X86Backend.arm_timer(Some(Deadline(CounterTick::new(dl))));
         }
-        // Send what the idle entry's lock release owes (#3083) before the
-        // pre-HLT recheck, as ARM sends it before its pre-WFI recheck.
-        let passes = carrick_sched_core::OwedPasses::new();
-        let idle = source.zone.enter_idle(slot, true, &passes);
-        carrick_el1::substrate::sched::object_wait::deliver_owed_passes(source.zone, slot, passes);
-        if idle {
-            #[cfg(feature = "test-support")]
-            crate::test_support::order_before_idle_hlt(slot, current);
-            // The slot is IdleWfi: a waker that queues here from now on sends
-            // a vector, which stays pending in the IRR. Work announced before
-            // it only by a durable word (host work published on this CPU while
-            // it was stopped in a crossing, an owed reschedule) has no such
-            // vector, so recheck those words before HLT (#3053), as ARM does
-            // before WFI. A pass that finds one runs again and settles it.
-            // A reschedule IPI this CPU still owes another (its ICR was
-            // busy, #3083) is resent here; one still busy keeps this CPU
-            // awake for another pass, so it never sleeps owing a wake.
-            if !carrick_el1::substrate::sched::idle_wake_owed(current, source.zone, slot)
-                && carrick_el1::isa::x86::interrupt::deliver_owed_resched(
-                    carrick_el1::isa::x86::interrupt::DeliveryPoint::Idle,
-                )
-            {
-                #[cfg(feature = "test-support")]
-                crate::test_support::park_after_idle_recheck(slot);
-                #[cfg(feature = "test-support")]
-                crate::test_support::order_after_idle_recheck(slot, current);
-                unsafe {
-                    core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
-                }
-            }
-            source.zone.leave_idle(slot);
+    }
+
+    fn sleep_published(&mut self) {}
+
+    fn recheck_refuses(&mut self) -> bool {
+        false
+    }
+
+    fn host_work_pending(&self) -> bool {
+        self.current.linux.has_pending_host_work()
+    }
+
+    fn owed_kicks_sent(&mut self) -> bool {
+        // A reschedule IPI this CPU still owes another (its ICR was busy,
+        // #3083) is resent here; one still busy keeps this CPU awake for
+        // another pass, so it never sleeps owing a wake.
+        carrick_el1::isa::x86::interrupt::deliver_owed_resched(
+            carrick_el1::isa::x86::interrupt::DeliveryPoint::Idle,
+        )
+    }
+
+    fn halt(&mut self) {
+        unsafe {
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
         }
-        if dl.is_some() {
+    }
+
+    fn rejoin(&mut self) {
+        self.source.zone.leave_idle(self.slot);
+    }
+
+    fn end_pass(&mut self) {
+        if self.deadline.take().is_some() {
             use carrick_guest_arch::InterruptBackend;
             let _ = carrick_el1::isa::x86::X86Backend.arm_timer(None);
+        }
+    }
+
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))]
+    fn stop(&mut self, point: carrick_sched_core::IdleStop) {
+        #[cfg(feature = "test-support")]
+        {
+            use carrick_sched_core::IdleStop;
+            let (source, slot, current) = (self.source, self.slot, self.current);
+            match point {
+                IdleStop::AfterDrain => {
+                    crate::test_support::hold_idle_scan(slot);
+                    crate::test_support::hold_bank_window_on_peer(slot);
+                    if crate::test_support::peer_release_pending(slot) {
+                        crate::anonymous::release_injected_edit_wait(source, current);
+                    }
+                    crate::test_support::lower_injected_gate(source, slot);
+                }
+                IdleStop::BeforeScan => crate::test_support::order_after_idle_read(slot, current),
+                IdleStop::IdlePublished => {
+                    crate::test_support::order_before_idle_hlt(slot, current)
+                }
+                IdleStop::AfterFinalRecheck => {
+                    crate::test_support::park_after_idle_recheck(slot);
+                    crate::test_support::order_after_idle_recheck(slot, current);
+                }
+            }
         }
     }
 }
