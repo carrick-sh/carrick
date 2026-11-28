@@ -1385,6 +1385,33 @@ pub enum El1PrivateLeafState {
     Malformed,
 }
 
+/// A terminal leaf as a reader outside the exact-MM editor may see it
+/// (#3232). A relink holds its destination leaves staged until its custody
+/// commit; to any other reader that leaf is a move in flight, never a state
+/// to decode. Each ISA's `StableLeaf::read` (`carrick-mmu-core`) is the one
+/// read that produces this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum LeafRead<W> {
+    /// No move holds this leaf: `W` is its settled word.
+    Settled(W),
+    /// A move holds this leaf staged under the exact-MM editor. This is
+    /// contention ("not now"), never an errno, an EFAULT or a COW
+    /// decision: keep the operation, enrol on the editor's release, probe
+    /// once, and rerun.
+    InFlight,
+}
+
+impl<W> LeafRead<W> {
+    /// The settled word, or `None` while a move holds the leaf.
+    pub fn settled(self) -> Option<W> {
+        match self {
+            LeafRead::Settled(word) => Some(word),
+            LeafRead::InFlight => None,
+        }
+    }
+}
+
 /// Architecture decoding for the shared anonymous backing walk.
 /// Decoding conveys custody only; it does not authorize descriptor writes.
 pub trait AnonymousDescriptorDecode {
