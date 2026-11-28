@@ -498,6 +498,7 @@ fn busy_once_episode<C: ProcessContext + 'static, B: carrick_mmu_core::owner_mmu
 /// untimed FUTEX_WAIT on an unchanged word: the call must not return while
 /// the bucket is held, and after the release it reads the word once, under
 /// the bucket, and parks on it, with no run failure.
+#[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
 fn held_bucket_episode<
     C: ProcessContext + carrick_sched_core::CensusContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
