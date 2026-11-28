@@ -6252,6 +6252,139 @@ fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
     );
 }
 
+/// An EL1 futex wake through the production entry ([`ZoneTables::wake_placed`],
+/// which ARM's `wake_word` and x86's CPL0 futex wake call), of up to `count`
+/// waiters on `0x4000`, by the thread on `waker`.
+fn el1_wake(zone: &ZoneTables, waker: SlotId, count: u32) -> u32 {
+    let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x4000), &crate::ShortLockSpin);
+    zone.wake_placed(
+        guard,
+        MM,
+        0x4000,
+        u32::MAX,
+        count,
+        waker,
+        &crate::ShortLockSpin,
+        &mut WakeEffects::default(),
+    )
+}
+
+/// The carrier's futex wake through its production entry
+/// ([`ZoneTables::wake_host`], under the kernel's `el1_zone` wake), placing
+/// in the guest; `waker` is unused (the host has no slot).
+fn carrier_wake(zone: &ZoneTables, _waker: SlotId, count: u32) -> u32 {
+    host_wake(zone, 0x4000, count, true).0
+}
+
+/// Two wakers race: the first (`wake(SLOT, first)`, on its own thread)
+/// stops at its first run-queue lock, which a wake takes only after it
+/// released the bucket, to place what it collected; the second
+/// (`wake(OTHER, second)`) runs to completion meanwhile, and then the first
+/// goes on. Returns both wakes' counts. A wake that collects its whole count
+/// under one bucket hold has nothing left to take after the second; one that
+/// re-takes the bucket for more has.
+fn racing_wakes(
+    zone: &ZoneTables,
+    (first, second): (u32, u32),
+    wake: fn(&ZoneTables, SlotId, u32) -> u32,
+) -> (u32, u32) {
+    let timeout = std::time::Duration::from_secs(5);
+    let (placing, first_placing) = std::sync::mpsc::sync_channel::<()>(1);
+    let (second_done, wait_second) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            let paused = std::cell::Cell::new(false);
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| {
+                *observer = Some(Box::new(move |_| {
+                    if !paused.replace(true) {
+                        placing.send(()).unwrap();
+                        wait_second
+                            .recv_timeout(timeout)
+                            .expect("the second waker finishes");
+                    }
+                }));
+            });
+            let woken = wake(zone, SLOT, first);
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| *observer = None);
+            woken
+        });
+        first_placing
+            .recv_timeout(timeout)
+            .expect("the first waker places what it collected");
+        let second = wake(zone, OTHER, second);
+        second_done.send(()).unwrap();
+        (first.join().unwrap(), second)
+    })
+}
+
+/// #3191, `FUTEX_WAKE(n)` is one atomic operation (futex(2)): a racing
+/// waker can't split one wake's count. Nine waiters on one word, and two
+/// EL1 wakers asking for nine each, the second running while the first
+/// places its wakes: in any serial order one waker wakes all nine and the
+/// other none. A wake that re-takes the bucket after a batch of eight
+/// answers 8 and 1, which no serial order gives.
+#[test]
+fn racing_el1_futex_wakes_never_split_one_wakes_count() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    let waiters: Vec<_> = (0..9).map(|tid| park(&zone, 100 + tid, 0x4000)).collect();
+    assert_eq!(
+        racing_wakes(&zone, (9, 9), el1_wake),
+        (9, 0),
+        "the first wake's count was split with the second's"
+    );
+    for record in waiters {
+        assert!(
+            matches!(zone.record(record).claim(), Claim::Queued { slot, .. } if slot == SLOT),
+            "the first waker woke every waiter: {:?}",
+            zone.record(record).claim()
+        );
+    }
+}
+
+/// #3191, the same with eighteen waiters and two wakes of nine: both wakes
+/// get nine either way, so the witness is which nine. In a serial order each
+/// waker wakes a FIFO run of nine (futex(2) wakes in queue order); each
+/// queues what it woke on its own slot. A wake re-taking the bucket after
+/// eight leaves the first waker waiters 1 to 8 and 18.
+#[test]
+fn racing_el1_futex_wakes_each_wake_a_fifo_run() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    let waiters: Vec<_> = (0..18).map(|tid| park(&zone, 100 + tid, 0x4000)).collect();
+    assert_eq!(racing_wakes(&zone, (9, 9), el1_wake), (9, 9));
+    let slots: Vec<_> = waiters
+        .iter()
+        .map(|&record| match zone.record(record).claim() {
+            Claim::Queued { slot, .. } => slot,
+            other => panic!("every waiter is woken: {other:?}"),
+        })
+        .collect();
+    let expected: Vec<_> = (0..18).map(|n| if n < 9 { SLOT } else { OTHER }).collect();
+    assert_eq!(
+        slots, expected,
+        "each waker woke a FIFO run of nine (SLOT first, then OTHER)"
+    );
+}
+
+/// #3191, the carrier's futex wake (`wake_host`) keeps its count whole too.
+#[test]
+fn racing_carrier_futex_wakes_never_split_one_wakes_count() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    for tid in 0..9 {
+        park(&zone, 100 + tid, 0x4000);
+    }
+    assert_eq!(
+        racing_wakes(&zone, (9, 9), carrier_wake),
+        (9, 0),
+        "the first wake's count was split with the second's"
+    );
+}
+
 type SlotLockObserver = Box<dyn Fn(SlotId)>;
 
 std::thread_local! {
