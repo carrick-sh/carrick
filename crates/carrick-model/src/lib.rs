@@ -59,19 +59,40 @@
 //!   have enrolled on both. Stated limit: a kick reached only through a
 //!   chain (an unmask step, then the `Finish`) is not in flight, so R1
 //!   rejects that correct protocol; model the chain's first step as the
-//!   `Finish`.
+//!   `Finish` (#3243).
+//! - **Fairness: weak fairness on an owed kick, and nothing stronger.** A
+//!   kick R1 counts as in flight is assumed to run if it stays enabled,
+//!   and the checker enforces the "stays enabled" half: after every step,
+//!   each kick that excused a parked actor before the step must still be
+//!   runnable and still wake it, unless the step was that kick or the
+//!   actor was woken, unparked or its wait's epoch moved. A kick withdrawn
+//!   before it runs is I1, even when its condition is withdrawn with it
+//!   (a steal-and-return cycle would otherwise starve the waiter with
+//!   every state passing R1). Stated limit: a perpetual `Finish` that
+//!   really wakes the waiter on every run excuses it in every state, so
+//!   it masks R1 for that waiter; such a protocol publishes forever and
+//!   never closes, so it is never certified live (#3243).
 //! - **Stranded waiters by reachability (R3, I4), and truncation.** In a
 //!   closed exploration (`Report::truncated == 0`, so
 //!   `Report::liveness_judged()`), an actor parked in a state from which no
-//!   reachable state runs it again fails I4, whatever else keeps running:
+//!   reachable state unparks it fails I4, whatever else keeps running:
 //!   unwoken (a lost wakeup or deadlock) or woken with its op never enabled
 //!   again (its answer never arrives); a non-ended quiescent state (no
-//!   runnable op) is the
-//!   special case, checked on every step even in a truncated run. A run the
+//!   runnable op) is the special case, checked on every step even in a
+//!   truncated run. R3 is judged on the corruption-free subgraph: a state
+//!   holding any corruption (an ended world included) is neither a seed,
+//!   a candidate nor traversed, so a reachable corruption excuses no
+//!   stranded waiter in the states before it. R3's counterexample is a
+//!   whole-graph verdict: its path replays to the stranded state, but
+//!   `replay` judges steps, not reachability, so replaying an R3 path
+//!   returns the trace, not the counterexample.
+//!   R1 also leaves a parked op whose re-run is `Broken`, panics or breaks
+//!   a protocol invariant to the step that really runs it, so in a
+//!   truncated run such an op the bound cut off is not judged. A run the
 //!   depth bound cut off decides nothing past the bound: it certifies safety
 //!   to its depth and reports `liveness_judged() == false`. A protocol whose
-//!   epochs grow without bound (any publishing cycle, a livelock, a
-//!   heartbeat that moves only its own revision) never closes, so its
+//!   epochs grow without bound (any publishing cycle, a livelock, an
+//!   unbounded heartbeat that moves only its own revision) never closes, so its
 //!   liveness is never certified; a protocol that needs a progress bound
 //!   states it in its own `Protocol::check`. Beside both,
 //!   `WaitLedger::check_wakes` checks I1 (no parked actor's wait moved past

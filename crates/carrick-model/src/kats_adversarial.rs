@@ -2265,3 +2265,84 @@ impl Protocol for CorruptibleDeadlock {
 fn a_stranded_waiter_is_not_excused_by_a_reachable_corruption() {
     assert_eq!(killed_by(&CorruptibleDeadlock, Bound::depth(8), I4), 1);
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TickOp {
+    Model(KickOp),
+    Tick,
+}
+
+/// KAT 15's twin with no kick (a lost wakeup on its own), beside a ticker
+/// whose `Finish` publishes `W` and really wakes the scan, forever.
+struct Ticking;
+
+impl Protocol for Ticking {
+    type State = (KickState, u64);
+    type Op = TickOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-ticking";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+    fn init(&self) -> Self::State {
+        (KickState::default(), 0)
+    }
+    fn enabled(&self, s: &Self::State, out: &mut Vec<TickOp>) {
+        let mut ops = Vec::new();
+        Requeue { owes_kick: false }.enabled(&s.0, &mut ops);
+        out.extend(ops.into_iter().map(TickOp::Model));
+        out.push(TickOp::Tick);
+    }
+    fn actor(&self, op: TickOp) -> usize {
+        match op {
+            TickOp::Model(op) => Requeue { owes_kick: false }.actor(op),
+            TickOp::Tick => 7,
+        }
+    }
+    fn kind(&self, op: TickOp) -> OpKind {
+        match op {
+            TickOp::Model(op) => Requeue { owes_kick: false }.kind(op),
+            TickOp::Tick => OpKind::Finish(Effects::publish(W)),
+        }
+    }
+    fn step(
+        &self,
+        s: &mut Self::State,
+        op: TickOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        match op {
+            TickOp::Model(op) => Requeue { owes_kick: false }.step(&mut s.0, op, ledger),
+            TickOp::Tick => {
+                s.1 += 1;
+                ledger.publish(W, s.1);
+                Ok(Class::Done)
+            }
+        }
+    }
+    fn check(&self, _: &Self::State) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &Self::State, _: TickOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Fable audit P1 1, a stated limit (#3243). Expect acceptance with
+/// liveness unjudged: a perpetual, really-waking `Finish` excuses the
+/// unkicked requeue in every state, so it masks R1, but it publishes
+/// forever and the run never closes.
+#[test]
+fn a_perpetual_waking_finish_masks_r1_but_is_never_certified_live() {
+    let report = explore(&Ticking, Bound::depth(6)).expect("the ticker excuses the lost kick");
+    assert!(!report.liveness_judged(), "{report:?}");
+    // Without the ticker the same protocol is I1 (KAT 15's twin).
+    assert_eq!(
+        killed_by(&Requeue { owes_kick: false }, Bound::depth(6), I1),
+        2
+    );
+}
