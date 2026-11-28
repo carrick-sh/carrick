@@ -2374,6 +2374,10 @@ enum Fairness {
     MootKickSteal,
     /// P1-2: the kick handed off once to an equivalent one.
     KickHandoff,
+    /// A spinner flips a bit forever while the scan waits on an empty
+    /// queue; the producer is enabled only on one side of the bit. The
+    /// scan's condition never holds on that cycle (mutant `m43c`).
+    IdleUntilProduced,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -2420,7 +2424,7 @@ impl Protocol for Fairness {
         if !s.taken {
             out.push(FairOp::Scan);
         }
-        if !s.requeued {
+        if !s.requeued && (*self != Self::IdleUntilProduced || s.phase == 0) {
             out.push(FairOp::Requeue);
         }
         if s.kick_a {
@@ -2457,6 +2461,11 @@ impl Protocol for Fairness {
             Self::KickHandoff => {
                 if s.kick_a && !s.once {
                     out.push(FairOp::Handoff);
+                }
+            }
+            Self::IdleUntilProduced => {
+                if !s.requeued {
+                    out.push(FairOp::Toggle);
                 }
             }
         }
@@ -2516,6 +2525,10 @@ impl Protocol for Fairness {
                 s.queued = true;
                 s.stolen = false;
                 s.kick_a = true;
+                Class::Done
+            }
+            FairOp::Toggle if *self == Self::IdleUntilProduced => {
+                s.phase ^= 1;
                 Class::Done
             }
             FairOp::Toggle => {
@@ -2581,6 +2594,16 @@ fn a_one_shot_steal_that_clears_a_moot_kick_is_live() {
 #[test]
 fn a_kick_handed_off_to_an_equivalent_kick_is_live() {
     let report = explore(&Fairness::KickHandoff, Bound::depth(12)).expect("live");
+    assert!(report.liveness_judged(), "{report:?}");
+}
+
+/// The fair-cycle rule's condition half (mutant `m43c`). Expect
+/// acceptance, closed: the spinner's cycle is weakly fair (the producer is
+/// not enabled throughout it), but the scan's queue is empty on all of it,
+/// so it waits for work no one has produced yet, which is no lost wake.
+#[test]
+fn a_fair_cycle_on_which_the_condition_never_holds_starves_no_one() {
+    let report = explore(&Fairness::IdleUntilProduced, Bound::depth(12)).expect("live");
     assert!(report.liveness_judged(), "{report:?}");
 }
 
