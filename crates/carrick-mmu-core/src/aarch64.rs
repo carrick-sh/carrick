@@ -264,14 +264,14 @@ pub(crate) fn stage_relink_word(word: u64) -> u64 {
 /// The word a staged leaf held at its source, or `None` if `staged` is not
 /// a staged leaf.
 pub(crate) fn expose_relink_word(staged: u64) -> Option<u64> {
-    terminal_descriptor_is_relink_staged(staged).then(|| {
+    terminal_descriptor_is_relink_staged(staged).then_some(
         (staged & !(SW_RELINK_STAGED | SW_RELINK_WAS_VALID))
             | if staged & SW_RELINK_WAS_VALID != 0 {
                 VALID
             } else {
                 0
-            }
-    })
+            },
+    )
 }
 
 /// Whether `descriptor` is an invalid prepared leaf carrying deferred fork COW.
