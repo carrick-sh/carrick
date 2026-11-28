@@ -3915,6 +3915,127 @@ mod tests {
             }
         }
 
+        /// #3225 pre-review 2's P0: a parked call's reprobe decides, and only
+        /// the replayed call commits. A live peer thread holds the editor, so
+        /// a same-page `brk` answers "not now" on it. The peer releases it,
+        /// and the reprobe (both locks free) must change nothing: a peer's
+        /// `brk(0)` still reads the old break. Only the replay sets it. Both
+        /// ISAs' call views.
+        #[test]
+        fn two_isa_parked_brk_reprobe_commits_nothing_before_its_replay() {
+            use carrick_guest_arch::{GuestIsa, UserVa};
+            use carrick_sched_core::SlotId;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            const GROWN: u64 = 0x1800;
+            const SAME_PAGE: u64 = 0x1900;
+            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+                let spaces = AddressSpaces::new();
+                let table = table();
+                let task = mm(&spaces, &table, 23, true);
+                let counters = Counters::new();
+                let frame = |args: [u64; 6]| {
+                    let native = AnonymousCall::new(
+                        carrick_core::CallOrdinal::from_raw(SYS_BRK),
+                        args,
+                        0,
+                        SlotId::from_index(7).unwrap(),
+                        UserVa::new(0x40004),
+                    );
+                    let mut arm = TrapFrame {
+                        elr: 0x40004,
+                        ..TrapFrame::default()
+                    };
+                    arm.x[8] = SYS_BRK;
+                    arm.x[..6].copy_from_slice(&args);
+                    (native, arm)
+                };
+                let invoke = |requested: u64| {
+                    let (mut native, mut arm) = frame([requested, 0, 0, 0, 0, 0]);
+                    let call: &mut dyn AnonymousCallView = match isa {
+                        GuestIsa::Aarch64 => &mut arm,
+                        GuestIsa::X86_64 => &mut native,
+                    };
+                    let served = serve_delegated_anonymous(
+                        call,
+                        &counters,
+                        &task.task,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                        &*table,
+                        &mut Editor::over(RangeBacking::Empty),
+                        None,
+                    );
+                    (served, call.result().0)
+                };
+                // The break leaves its page boundary, so the next request is
+                // a same-page change.
+                assert_eq!(
+                    invoke(GROWN),
+                    (DelegatedAnonymous::Served, GROWN),
+                    "{isa:?}"
+                );
+                let (held_tx, held_rx) = channel();
+                let (go_tx, go_rx) = channel::<()>();
+                std::thread::scope(|scope| {
+                    let spaces = &spaces;
+                    let key = task.key;
+                    scope.spawn(move || {
+                        let index = spaces.find(key).unwrap();
+                        let editor = spaces
+                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .expect("the peer admits its editor");
+                        held_tx.send(()).unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(editor);
+                        held_tx.send(()).unwrap();
+                    });
+                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(
+                        invoke(SAME_PAGE).0,
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Editor),
+                        "{isa:?}: the same-page brk parks on the held editor"
+                    );
+                    go_tx.send(()).unwrap();
+                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                let (native, arm) = frame([SAME_PAGE, 0, 0, 0, 0, 0]);
+                let call: &dyn AnonymousCallView = match isa {
+                    GuestIsa::Aarch64 => &arm,
+                    GuestIsa::X86_64 => &native,
+                };
+                assert_eq!(
+                    probe_parked_anonymous_edit(
+                        call,
+                        &task.task,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                        &*table,
+                        spaces.find(task.key).unwrap(),
+                        ReservationMm::new(task.key).unwrap(),
+                        7,
+                        ServiceOrigin::Initial,
+                        &crate::alloc::GLOBAL_ALLOCATOR,
+                    ),
+                    Some(None),
+                    "{isa:?}: both locks free: the reprobe reruns the call"
+                );
+                assert_eq!(
+                    invoke(0),
+                    (DelegatedAnonymous::Served, GROWN),
+                    "{isa:?}: the reprobe committed nothing: the break is still the old one"
+                );
+                assert_eq!(
+                    invoke(SAME_PAGE),
+                    (DelegatedAnonymous::Served, SAME_PAGE),
+                    "{isa:?}: the replay commits the change, once"
+                );
+                assert_eq!(
+                    invoke(0),
+                    (DelegatedAnonymous::Served, SAME_PAGE),
+                    "{isa:?}"
+                );
+            }
+        }
+
         /// Both native call views enter the same reservation transaction. The
         /// peer observes committed permissions/ranges, not a copied VMA model.
         #[test]
