@@ -142,21 +142,65 @@ mod test_support {
     pub fn take_owner_signal_after_dispatch(control: &carrick_el1_abi::ThreadControlSlot) -> bool {
         take_for(&OWNER_SIGNAL_CONTROL, control)
     }
+
+    /// Read what the return of the last armed window call (one of the two
+    /// injections above) did: a [`WindowReturn`] value. The fixture calls it
+    /// after its marker check, so the answer is the window's own return,
+    /// not any return over the run (#3229).
+    pub const INJECT_QUERY_WINDOW_RETURN: u64 = 0xffff_ffff_ffff_fe6a;
+
+    /// What the armed window call's return did, as the guest reads it back.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum WindowReturn {
+        /// No armed window call has returned.
+        Unseen = 0,
+        /// Its return found the return-work word empty and did not enter.
+        Skipped = 1,
+        /// Its return entered the process at the syscall-return site.
+        Entered = 2,
+        /// The fixture's precondition did not hold, so nothing was
+        /// injected: the WORK doorbell was not yet serviced, or the ingress
+        /// queue was not empty. A fixture failure, never a verdict.
+        PreconditionFailed = 3,
+    }
+
+    static WINDOW_RETURN: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(WindowReturn::Unseen as u8);
+
+    /// Record the window return's outcome; the first record wins, so a
+    /// precondition failure is never overwritten by the gate's decision.
+    pub fn record_window_return(outcome: WindowReturn) {
+        let _ = WINDOW_RETURN.compare_exchange(
+            WindowReturn::Unseen as u8,
+            outcome as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn query_window_return() -> u64 {
+        u64::from(WINDOW_RETURN.load(Ordering::Acquire))
+    }
     const SIGUSR1_BIT: u64 = 1 << 9;
     /// Address of the armed member's control slot, or 0.
     static BLOCK_CONTROL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     static BLOCK_CHECKPOINTS_LEFT: core::sync::atomic::AtomicU8 =
         core::sync::atomic::AtomicU8::new(0);
 
-    /// Whether the SIGUSR1 checkpoint countdown is armed for `control`: its
-    /// return then owes the checkpoint, so the countdown counts every
-    /// syscall return it did before the return-work gate (#3229).
+    /// Whether the SIGUSR1 checkpoint countdown is armed for `control`. The
+    /// return-work gate then owes the armed member its syscall-return
+    /// checkpoint, so the syscall returns the countdown sees are the ones it
+    /// saw before the gate existed (#3229). The countdown itself is not
+    /// syscall-return only: see [`block_sigusr1_at_checkpoint`].
     pub fn sigusr1_checkpoint_armed(control: &carrick_el1_abi::ThreadControlSlot) -> bool {
         BLOCK_CONTROL.load(Ordering::Acquire)
             == control as *const carrick_el1_abi::ThreadControlSlot as usize
     }
 
-    /// Run at every syscall-return signal checkpoint, before delivery.
+    /// Run at every delivery checkpoint that goes through
+    /// `deliver_signal_on_syscall_return`, before delivery: syscall returns,
+    /// IRQ returns and in-dispatch delivery each count one.
     pub fn block_sigusr1_at_checkpoint(control: &carrick_el1_abi::ThreadControlSlot) {
         let address = control as *const carrick_el1_abi::ThreadControlSlot as usize;
         if BLOCK_CONTROL.load(Ordering::Acquire) != address {
@@ -1586,6 +1630,7 @@ mod test_support {
             INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
+            INJECT_QUERY_WINDOW_RETURN => Some(query_window_return()),
             INJECT_ROOT_BUSY_ONCE => {
                 carrick_core::mm::reservation::inject_root_busy_once().then_some(0)
             }

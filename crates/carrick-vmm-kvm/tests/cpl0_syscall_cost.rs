@@ -167,27 +167,39 @@ fn assert_window_delivered(run: &WindowRun, what: &str) {
         "{what}: exit={} syscall_return_entries={}",
         run.exit_code, run.syscall_return_entries
     );
+    assert_ne!(
+        run.exit_code, 65,
+        "FixtureFailed: {what}: the injection's precondition did not hold (the window call's \
+         WORK doorbell was not serviced, or the ingress queue was not empty), so nothing was \
+         injected"
+    );
     assert_eq!(
         run.exit_code, 0,
-        "{what}: the caught SIGUSR1 must run its handler at this return, as native does \
-         (61 = delivered one syscall late, 62 = never, 63 = before the window, 91 = a syscall \
-         failed)"
+        "{what}: the caught SIGUSR1 must run its handler at the window call's own return, and \
+         that return must take its syscall-return process entry (61 = delivered one syscall \
+         late, 62 = never, 63 = before the window, 64 = in time but the window's return took \
+         no process entry, 91 = a syscall failed)"
     );
-    assert!(
-        run.syscall_return_entries >= 1,
-        "IncompleteMeasurement: {what}: the return checkpoint never entered the process \
-         ({} syscall-return entries)",
+    // Cross-check the guest's per-window answer against the run's census:
+    // the window's return is the only one that owes work.
+    assert_eq!(
+        run.syscall_return_entries, 1,
+        "IncompleteMeasurement: {what}: expected exactly the window's syscall-return entry \
+         over the run, saw {}",
         run.syscall_return_entries
     );
 }
 
 /// #3229 race witness 1: the window syscall rings its post-dispatch
-/// `WORK_PORT` doorbell, and after it a caught SIGUSR1 for the returning
-/// member enters the shared signal ingress queue, with the owner's pending
-/// set still empty. The return-work word, read after the doorbell, owes
-/// `INGRESS`, so the checkpoint drains it and the handler runs at this
-/// return. A gate that skipped the ingress queue delivers it one syscall
-/// late (exit 61).
+/// `WORK_PORT` doorbell; once the host has serviced it (checked: the task's
+/// host-work word is consumed), a guest-injected caught SIGUSR1 for the
+/// returning member enters the shared signal ingress queue, with the
+/// owner's pending set still empty and the queue checked empty first. The
+/// return-work word, read after the doorbell, owes `INGRESS`, so the
+/// checkpoint drains it and the handler runs at this return. A gate that
+/// skipped the ingress queue delivers it one syscall late (exit 61). The
+/// source is guest-injected queue ingress: host targeting and producer
+/// notification are outside this witness (#3258).
 #[test]
 fn serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return() {
     const TEST: &str = "serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return";
@@ -205,14 +217,17 @@ fn serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return() {
 /// `kill` lands between the two. The return-work word owes `SIGNAL_OWNER`,
 /// so the syscall return enters the process and the handler runs at this
 /// return (exit 0, as native). A gate that skipped the owner takes no
-/// syscall-return entry; the guest still sees the handler in time because
+/// entry at that return; the guest still sees the handler in time because
 /// the admission's reschedule request delivers it at the IRQ-return
-/// checkpoint, so that mutant fails the census assertion, not the exit code.
-/// The injection models the owner state after admission; a sibling's
-/// recipient selection and publication are outside this witness.
+/// checkpoint, so the guest asks what the window call's own return did and
+/// that mutant fails with exit 64 (no syscall-return entry at the window).
+/// The claim is structural: the window's return enters the process for an
+/// owner-admitted signal. The injection models the owner state after
+/// admission; a sibling's recipient selection and publication are outside
+/// this witness.
 #[test]
-fn serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return() {
-    const TEST: &str = "serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return";
+fn serial_host_owner_signal_admitted_after_dispatch_enters_at_that_return() {
+    const TEST: &str = "serial_host_owner_signal_admitted_after_dispatch_enters_at_that_return";
     if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(60))
     {
         return;
