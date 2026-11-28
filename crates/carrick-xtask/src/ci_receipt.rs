@@ -2171,7 +2171,7 @@ impl ReceiptWait {
                 }
                 Baseline::Pending => {
                     return Err(ReceiptError::NoBaseline(format!(
-                        "baseline commit {sha} remains in progress after the {}-minute wait budget for {}. No regression comparison was made. Seed the current main tip with an owner dispatch: `gh workflow run kernel-runtime.yml --repo {REPOSITORY} --ref main` for subsequent pushes",
+                        "baseline commit {sha} remains in progress after the {}-minute wait budget for {}. No regression comparison was made. Seed the current main tip with an owner dispatch: `gh workflow run kernel-runtime.yml --repo {REPOSITORY} --ref main -f seed_gate_records=true` for subsequent pushes",
                         self.limit.as_secs() / 60,
                         lane.name()
                     )));
@@ -2402,7 +2402,7 @@ fn select_baseline_waiting(
         }
         None => {
             return Err(ReceiptError::NoBaseline(format!(
-                "no trusted {} receipt from {} to the first-parent root. No regression comparison was made. Seed the current main tip with an owner dispatch for subsequent pushes",
+                "no trusted {} receipt from {} to the first-parent root. No regression comparison was made. Seed the current main tip with an owner dispatch (`-f seed_gate_records=true`) for subsequent pushes",
                 lane.name(),
                 main_commit.as_str()
             )));
@@ -2466,11 +2466,21 @@ fn download_baseline(
         Baseline::Found(run, name) => (run, name),
         _ => {
             return Err(ReceiptError::NoBaseline(format!(
-                "selected baseline commit {sha} has no trusted {} receipt. No regression comparison was made. Seed the current main tip with an owner dispatch: `gh workflow run kernel-runtime.yml --repo {REPOSITORY} --ref main`; subsequent pushes compare against that receipt.",
+                "selected baseline commit {sha} has no trusted {} receipt. No regression comparison was made. Seed the current main tip with an owner dispatch: `gh workflow run kernel-runtime.yml --repo {REPOSITORY} --ref main -f seed_gate_records=true`; subsequent pushes compare against that receipt.",
                 lane.name()
             )));
         }
     };
+    download_receipt(run_id, name, sha, dir)
+}
+
+/// Download one named receipt artifact of `sha` from run `run_id`.
+fn download_receipt(
+    run_id: u64,
+    name: String,
+    sha: &str,
+    dir: &Path,
+) -> Result<(PathBuf, String, String), ReceiptError> {
     // Persistent runner workspaces: never read a previous job's download.
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|source| ReceiptError::Io {
@@ -2673,58 +2683,68 @@ impl Judged {
 
 /// Decide whether `sha` is a judged base from its trusted runs (#2818).
 ///
-/// The receipt is chosen exactly as [`baseline_decision`] chooses it. The
-/// record must come from that receipt's run (the newest attempt of
-/// `gate-<lane>-<sha>-`), and `fetch` downloads it so its `receipt` can be
-/// checked against the chosen receipt: a gate-only re-run judges the same
-/// receipt, a tests re-run publishes a new one that an older record never
-/// judged. A record naming another commit or lane is a broken invariant.
+/// The base is the newest trusted run whose record (the newest attempt of
+/// `gate-<lane>-<sha>-`) names a receipt that run itself still publishes,
+/// and it is that named receipt, which the gate then downloads from that
+/// run (#3234). A run with a receipt but no record never hides an older
+/// run's record: a routine owner dispatch of a main commit publishes a
+/// receipt and nothing else, while the push run's gate judged its own. A
+/// record naming a receipt its run does not publish is skipped. `fetch`
+/// downloads one record by run and name. A record naming another commit or
+/// lane is a broken invariant. With no judged run, a trusted run still in
+/// progress may yet upload one (`Pending`); otherwise `Missing`.
 pub fn judged_decision(
     runs: &[(Value, Value)],
     lane: Lane,
     sha: &str,
-    fetch: impl FnOnce(u64, &str) -> Result<GateRecord, ReceiptError>,
+    mut fetch: impl FnMut(u64, &str) -> Result<GateRecord, ReceiptError>,
 ) -> Result<Judged, ReceiptError> {
-    let (run_id, receipt) = match baseline_decision(runs, lane, sha) {
-        Baseline::Found(run, receipt) => (run, receipt),
-        Baseline::Pending => return Ok(Judged::Pending),
-        Baseline::Missing => return Ok(Judged::Missing),
-    };
-    let Some((run, artifacts)) = runs
+    let mut trusted: Vec<&(Value, Value)> = runs
         .iter()
-        .find(|(run, _)| run["id"].as_u64() == Some(run_id))
-    else {
-        return Ok(Judged::Missing);
-    };
-    let not_yet = if run["status"] != "completed" {
-        Judged::Pending
+        .filter(|(run, _)| trusted_baseline_run(run, sha))
+        .collect();
+    trusted.sort_by_key(|(run, _)| std::cmp::Reverse(run["id"].as_u64().unwrap_or(0)));
+    let receipt_prefix = artifact_prefix(lane, sha);
+    for (run, artifacts) in &trusted {
+        let Some(run_id) = run["id"].as_u64() else {
+            continue;
+        };
+        let Some((_, name)) = newest_attempt(artifacts, &gate_record_prefix(lane, sha)) else {
+            continue;
+        };
+        let record = fetch(run_id, &name)?;
+        if record.lane != lane || record.candidate != sha {
+            return Err(ReceiptError::Carried(format!(
+                "gate record {name} from run {run_id} is for {} {}, not {} {sha}",
+                record.lane.name(),
+                record.candidate,
+                lane.name()
+            )));
+        }
+        let published = artifacts["artifacts"].as_array().is_some_and(|listed| {
+            listed.iter().any(|artifact| {
+                artifact["expired"] == false
+                    && artifact["name"].as_str() == Some(record.receipt.as_str())
+            })
+        });
+        if !record.receipt.starts_with(&receipt_prefix) || !published {
+            println!(
+                "gate record {name} from run {run_id} judged {}, which that run does not publish",
+                record.receipt
+            );
+            continue;
+        }
+        return Ok(Judged::Found {
+            run: run_id,
+            receipt: record.receipt.clone(),
+            record,
+        });
+    }
+    if trusted.iter().any(|(run, _)| run["status"] != "completed") {
+        Ok(Judged::Pending)
     } else {
-        Judged::Missing
-    };
-    let Some((_, name)) = newest_attempt(artifacts, &gate_record_prefix(lane, sha)) else {
-        return Ok(not_yet);
-    };
-    let record = fetch(run_id, &name)?;
-    if record.lane != lane || record.candidate != sha {
-        return Err(ReceiptError::Carried(format!(
-            "gate record {name} from run {run_id} is for {} {}, not {} {sha}",
-            record.lane.name(),
-            record.candidate,
-            lane.name()
-        )));
+        Ok(Judged::Missing)
     }
-    if record.receipt != receipt {
-        println!(
-            "gate record {name} judged {}, not the newest receipt {receipt}",
-            record.receipt
-        );
-        return Ok(not_yet);
-    }
-    Ok(Judged::Found {
-        run: run_id,
-        receipt,
-        record,
-    })
 }
 
 fn query_judged(lane: Lane, sha: &str, dir: &Path) -> Result<Judged, ReceiptError> {
@@ -3425,13 +3445,56 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                     ));
                 }
             };
-            let baseline = download_baseline(
-                lane,
-                &base_sha,
-                &download_dir,
-                Duration::from_secs(wait_minutes * 60),
-                Duration::from_secs(poll_seconds.max(1)),
-            );
+            // The base must be judged (#2818): its own gate's record, and the
+            // receipt that record names, from the same run (#3234). The
+            // selector offers only judged bases (`--require-gate-record`), so
+            // a miss here fails closed and this gate leaves no record; the
+            // next push then walks past it. The receipt compared is the one
+            // the record judged, never a newer one another run published.
+            let judged = match (&carry_record_dir, &prior_record) {
+                (Some(_), None) => {
+                    let judged_dir = download_dir.join("judged");
+                    let mut last = Judged::Missing;
+                    ReceiptWait::new(
+                        Duration::from_secs(record_wait_minutes * 60),
+                        Duration::from_secs(poll_seconds.max(1)),
+                    )
+                    .resolve(lane, &base_sha, &mut |lane, sha| {
+                        last = query_judged(lane, sha, &judged_dir)?;
+                        Ok(last.baseline())
+                    })
+                    .or_else(|error| match error {
+                        ReceiptError::NoBaseline(_) => Ok(Baseline::Pending),
+                        other => Err(other),
+                    })?;
+                    match last {
+                        Judged::Found {
+                            run,
+                            receipt,
+                            record,
+                        } => Some((run, receipt, record)),
+                        Judged::Pending | Judged::Missing => {
+                            return Err(ReceiptError::Carried(format!(
+                                "base {base_sha} has no {} gate record judging a receipt of its own run, so it is not a baseline. The selector must pass `--require-gate-record`",
+                                lane.name()
+                            )));
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let baseline = match &judged {
+                Some((run, receipt, _)) => {
+                    download_receipt(*run, receipt.clone(), &base_sha, &download_dir)
+                }
+                None => download_baseline(
+                    lane,
+                    &base_sha,
+                    &download_dir,
+                    Duration::from_secs(wait_minutes * 60),
+                    Duration::from_secs(poll_seconds.max(1)),
+                ),
+            };
             if let Err(error @ ReceiptError::NoBaseline(_)) = &baseline {
                 let label = format!("{} receipt gate: No baseline", lane.name().to_uppercase());
                 println!("::error title={label}::{error}");
@@ -3481,36 +3544,14 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                     })
                 };
             };
-            // The base must be judged (#2818): its own gate's record, bound to
-            // the receipt just compared. The selector offers only judged bases
-            // (`--require-gate-record`), so a miss here fails closed and this
-            // gate leaves no record; the next push then walks past it.
-            let prior = match prior_record {
-                Some(path) => load_gate_record(&path)?,
-                None => {
-                    let judged_dir = download_dir.join("judged");
-                    let mut last = Judged::Missing;
-                    ReceiptWait::new(
-                        Duration::from_secs(record_wait_minutes * 60),
-                        Duration::from_secs(poll_seconds.max(1)),
-                    )
-                    .resolve(lane, &selected_ancestor, &mut |lane, sha| {
-                        last = query_judged(lane, sha, &judged_dir)?;
-                        Ok(last.baseline())
-                    })
-                    .or_else(|error| match error {
-                        ReceiptError::NoBaseline(_) => Ok(Baseline::Pending),
-                        other => Err(other),
-                    })?;
-                    match last {
-                        Judged::Found { record, .. } => record,
-                        Judged::Pending | Judged::Missing => {
-                            return Err(ReceiptError::Carried(format!(
-                                "base {selected_ancestor} has no {} gate record judging its receipt {base_receipt}, so it is not a baseline. The selector must pass `--require-gate-record`",
-                                lane.name()
-                            )));
-                        }
-                    }
+            let prior = match (prior_record, judged) {
+                (Some(path), _) => load_gate_record(&path)?,
+                (None, Some((_, _, record))) => record,
+                (None, None) => {
+                    return Err(ReceiptError::Carried(format!(
+                        "base {selected_ancestor} has no {} gate record judging its receipt {base_receipt}",
+                        lane.name()
+                    )));
                 }
             };
             if prior.lane != lane

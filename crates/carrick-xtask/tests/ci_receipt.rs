@@ -2147,8 +2147,8 @@ mod ancestor_selection {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
     /// #2818: a carrying gate's selector offers only judged bases. A newer
-    /// receipt that no record judged (its gate was cancelled, errored, or
-    /// judged an older attempt) is walked past and covered as a range, so a
+    /// receipt that no record judged (its gate was cancelled or errored, or
+    /// its record names a receipt the run no longer publishes) is walked past and covered as a range, so a
     /// red, unjudged push can neither wedge the next gate nor become its
     /// baseline.
     #[test]
@@ -2188,8 +2188,9 @@ mod ancestor_selection {
                     // A receipt, and no record: the gate never finished.
                     vec![push(sha, &[&r1])]
                 } else if sha == stale {
-                    // A tests re-run's receipt that the record never judged.
-                    vec![push(sha, &[&r1, &r2, &g1])]
+                    // A record whose judged receipt its run no longer
+                    // publishes (#3234): only a tests re-run's is listed.
+                    vec![push(sha, &[&r2, &g1])]
                 } else {
                     vec![]
                 };
@@ -5195,7 +5196,7 @@ fn a_receipt_is_a_baseline_only_once_its_own_gate_judged_it() {
     let record_2 = gate_record_name(Lane::Kvm, &sha, 2);
     let judged = |receipt: &str| gate_record(&sha, receipt, RecordOrigin::Gate, &[]);
     let decide = |runs: &[(serde_json::Value, serde_json::Value)], record: GateRecord| {
-        judged_decision(runs, Lane::Kvm, &sha, |_, _| Ok(record))
+        judged_decision(runs, Lane::Kvm, &sha, |_, _| Ok(record.clone()))
     };
     let never =
         |_: u64, _: &str| -> Result<GateRecord, ReceiptError> { panic!("no record to fetch") };
@@ -5225,14 +5226,35 @@ fn a_receipt_is_a_baseline_only_once_its_own_gate_judged_it() {
         }
     );
     assert_eq!(found.baseline(), Baseline::Found(7, first.clone()));
-    // A tests re-run published a newer receipt the old record never judged.
+    // A tests re-run published a newer receipt the old record never judged:
+    // the base is the receipt the record judged, still published by its run
+    // (#3234), never the newer unjudged one.
     let rerun = |status| [main_push(&sha, 7, status, &[&first, &second, &record_1])];
+    for status in ["completed", "in_progress"] {
+        assert_eq!(
+            decide(&rerun(status), judged(&first)).unwrap(),
+            Judged::Found {
+                run: 7,
+                receipt: first.clone(),
+                record: judged(&first),
+            }
+        );
+    }
+    // A record naming a receipt its run does not publish judges nothing.
     assert_eq!(
-        decide(&rerun("completed"), judged(&first)).unwrap(),
+        decide(
+            &[main_push(&sha, 7, "completed", &[&first, &record_1])],
+            judged(&second)
+        )
+        .unwrap(),
         Judged::Missing
     );
     assert_eq!(
-        decide(&rerun("in_progress"), judged(&first)).unwrap(),
+        decide(
+            &[main_push(&sha, 7, "in_progress", &[&first, &record_1])],
+            judged(&second)
+        )
+        .unwrap(),
         Judged::Pending
     );
     // A gate-only re-run's newer record judges the same receipt.
@@ -5249,19 +5271,22 @@ fn a_receipt_is_a_baseline_only_once_its_own_gate_judged_it() {
         .unwrap(),
         Judged::Found { .. }
     ));
-    // A record in an older run never judges the newest run's receipt.
+    // A newer run with a receipt and no record never hides an older run's
+    // judged receipt (#3234); the base is the older run's own receipt.
     assert_eq!(
-        judged_decision(
+        decide(
             &[
                 main_push(&sha, 8, "completed", &[&first]),
                 main_push(&sha, 7, "completed", &[&first, &record_1]),
             ],
-            Lane::Kvm,
-            &sha,
-            never
+            judged(&first)
         )
         .unwrap(),
-        Judged::Missing
+        Judged::Found {
+            run: 7,
+            receipt: first.clone(),
+            record: judged(&first),
+        }
     );
     // An untrusted run's artifacts are never read.
     let mut pr = main_push(&sha, 9, "completed", &[&first, &record_1]);
@@ -5285,6 +5310,62 @@ fn a_receipt_is_a_baseline_only_once_its_own_gate_judged_it() {
             .is_err()
         );
     }
+}
+
+/// #3234 re-audit P0 `seed-gate-records`: an owner dispatch of a main commit
+/// publishes a newer receipt in a newer run. Unless that dispatch seeds on
+/// purpose, it must not hide the push run's record: the base stays the
+/// receipt the push's gate judged, with that record's carried keys. A
+/// deliberate seed record is the owner's reset point and wins.
+#[test]
+fn a_newer_dispatch_receipt_never_hides_the_push_runs_judged_record() {
+    use carrick_xtask::ci_receipt::{GateRecord, Judged, RecordOrigin, gate_record_name};
+    let sha = "d".repeat(40);
+    let base = "b".repeat(40);
+    let key = "test:kvm-tests:cpl0_fork_e2e::carried";
+    let receipt = artifact_name(Lane::Kvm, &sha, 1);
+    let record_1 = gate_record_name(Lane::Kvm, &sha, 1);
+    let carried = gate_record(&sha, &receipt, RecordOrigin::Gate, &[(key, &base)]);
+    let seed = gate_record(&sha, &receipt, RecordOrigin::Seed, &[]);
+    let push = main_push(&sha, 7, "completed", &[&receipt, &record_1]);
+    let dispatch = |status: &str, names: &[&str]| {
+        let mut run = listed(9, status, "workflow_dispatch", "main");
+        run["head_sha"] = sha.as_str().into();
+        (run, artifacts(names))
+    };
+    let decide = |runs: &[(serde_json::Value, serde_json::Value)]| {
+        carrick_xtask::ci_receipt::judged_decision(runs, Lane::Kvm, &sha, |run, name| {
+            assert_eq!(name, record_1);
+            Ok::<GateRecord, carrick_xtask::ci_receipt::ReceiptError>(match run {
+                7 => carried.clone(),
+                9 => seed.clone(),
+                other => panic!("no record in run {other}"),
+            })
+        })
+        .unwrap()
+    };
+    let from_push = Judged::Found {
+        run: 7,
+        receipt: receipt.clone(),
+        record: carried.clone(),
+    };
+    // A routine dispatch, finished or still going, publishes only a receipt:
+    // the push run's judged receipt and its carried key stay the base.
+    for status in ["completed", "in_progress"] {
+        let found = decide(&[dispatch(status, &[&receipt]), push.clone()]);
+        assert_eq!(found, from_push, "dispatch {status}");
+        // The gate downloads the receipt its record judged, from its run.
+        assert_eq!(found.baseline(), Baseline::Found(7, receipt.clone()));
+    }
+    // A deliberate seed is the owner's reset point.
+    assert_eq!(
+        decide(&[dispatch("completed", &[&receipt, &record_1]), push.clone()]),
+        Judged::Found {
+            run: 9,
+            receipt: receipt.clone(),
+            record: seed.clone(),
+        }
+    );
 }
 
 /// #2818: a key that vanished from its base's comparison resolves only on
