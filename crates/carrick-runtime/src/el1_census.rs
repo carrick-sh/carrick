@@ -246,7 +246,7 @@ pub struct KernelHeapCensus {
 
 impl CapacityCensus {
     /// Read the counters page's capacity block.
-    pub fn read(counters: &carrick_el1_abi::Counters) -> Self {
+    pub fn from_counters(counters: &carrick_el1_abi::Counters) -> Self {
         use carrick_el1_abi::{FaultSelectionStep, ForkRefusalOutcome, NativeForkStage};
         let capacity = &counters.capacity;
         let forks = &capacity.fork_refusals;
@@ -499,7 +499,10 @@ fn snapshot_counters(
                 .collect()
         }),
         fork_refusals: None,
-        capacity: counters.map_or_else(Default::default, CapacityCensus::read),
+        capacity: match counters {
+            Some(counters) => CapacityCensus::from_counters(counters),
+            None => CapacityCensus::default(),
+        },
         rows,
     }
 }
