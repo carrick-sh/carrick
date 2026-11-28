@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 
-use crate::{Class, Effect, Enrolment, InvariantId, ObjectId, OpKind, WaitId};
+use crate::{Class, Effect, Effects, Enrolment, InvariantId, ObjectId, OpKind, WaitId};
 
 /// The step that woke a parked actor.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -244,17 +244,32 @@ impl WaitLedger {
         }
         if broken {
             self.ended = true;
+            self.parked.remove(&actor);
+            return Ok(());
         }
+        if matches!(class, Class::Rerun(_))
+            && (!advanced.is_empty() || !woke.is_empty() || called_wake)
+        {
+            return Err((
+                InvariantId::I4,
+                format!(
+                    "actor {actor}'s {kind:?} reran while advancing or waking a wait: \
+                     a self-funding rerun"
+                ),
+            ));
+        }
+        // Only a committed (`Done`) step's declared effects are in force.
+        let effects = if class == Class::Done {
+            kind.effects()
+        } else {
+            Effects::NONE
+        };
         // I4: a wake is a publication's or a committed close's. A wake of a
         // wait the step didn't advance (and didn't close) is spurious: the
         // waiter re-probes an unmoved epoch, which is polling.
-        let closes = match (class, kind.effect()) {
-            (Class::Done, Effect::Close(wait)) => Some(wait),
-            _ => None,
-        };
         if let Some(&wait) = woke
             .iter()
-            .find(|&&wait| !advanced.contains(&wait) && closes != Some(wait))
+            .find(|&&wait| !advanced.contains(&wait) && !effects.closes(wait))
         {
             return Err((
                 InvariantId::I4,
@@ -302,15 +317,6 @@ impl WaitLedger {
                 );
             }
             Class::Rerun(enrolment @ Enrolment { wait, observed }) => {
-                if !advanced.is_empty() || !woke.is_empty() || called_wake {
-                    return Err((
-                        InvariantId::I4,
-                        format!(
-                            "actor {actor}'s {kind:?} reran on {wait:?} while advancing or waking \
-                             a wait: a self-funding rerun"
-                        ),
-                    ));
-                }
                 let now = before.epoch(wait);
                 if observed >= now {
                     return Err((
@@ -333,33 +339,49 @@ impl WaitLedger {
             }
             Class::Done | Class::Answer(_) | Class::Broken => {}
         }
+        // Rule 4: no undeclared wait advanced or woke inside this step.
+        if let Some(&wait) = advanced
+            .iter()
+            .chain(woke.iter())
+            .find(|&&wait| !effects.touches(wait))
+        {
+            return Err((
+                InvariantId::I4,
+                format!(
+                    "actor {actor}'s {kind:?} ({class:?}) touched undeclared wait {wait:?} \
+                     (declared {effects:?}): undeclared effect"
+                ),
+            ));
+        }
         // Only a committed step publishes or closes: a "not now" close
-        // closes nothing.
+        // closes nothing, and every declared effect must happen.
         if class == Class::Done {
-            match kind.effect() {
-                Effect::Publish(wait) if !advanced.contains(&wait) => {
-                    return Err((
-                        InvariantId::I1,
-                        format!(
-                            "actor {actor}'s committed {kind:?} left {wait:?} at epoch {}",
-                            self.epoch(wait)
-                        ),
-                    ));
-                }
-                Effect::Close(wait) => {
-                    self.closed.insert(wait);
-                    if let Some((&waiter, _)) = self
-                        .parked
-                        .iter()
-                        .find(|(_, park)| park.wait == wait && park.woken.is_none())
-                    {
+            for effect in effects.iter() {
+                match effect {
+                    Effect::Publish(wait) if !advanced.contains(&wait) => {
                         return Err((
-                            InvariantId::I3,
-                            format!("the close of {wait:?} left actor {waiter} parked"),
+                            InvariantId::I1,
+                            format!(
+                                "actor {actor}'s committed {kind:?} left {wait:?} at epoch {}",
+                                self.epoch(wait)
+                            ),
                         ));
                     }
+                    Effect::Close(wait) => {
+                        self.closed.insert(wait);
+                        if let Some((&waiter, _)) = self
+                            .parked
+                            .iter()
+                            .find(|(_, park)| park.wait == wait && park.woken.is_none())
+                        {
+                            return Err((
+                                InvariantId::I3,
+                                format!("the close of {wait:?} left actor {waiter} parked"),
+                            ));
+                        }
+                    }
+                    Effect::Publish(_) => {}
                 }
-                Effect::Publish(_) | Effect::None => {}
             }
         }
         Ok(())
