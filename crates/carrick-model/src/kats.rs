@@ -2345,3 +2345,73 @@ fn a_wake_of_an_undeclared_empty_queue_is_an_undeclared_effect() {
     )
     .expect("a declared publication alone is legal");
 }
+
+/// A split send, in the order S1's halt witnesses run it: actor 1 publishes
+/// `W1` (epoch 0 -> 1) with its vector send split off, actor 0 then parks on
+/// its older observation (epoch 0), and the send arrives as a bare wake. The
+/// waiter is owed that wake, so the park is legal; `check_wakes` judges I1
+/// once the wake is (or is not) delivered. `9332af953` refused the park
+/// itself ("already at 1, and nothing will wake it"), which rejected the
+/// correct protocol (#3181 Fable audit P0-2).
+fn park_on_an_older_observation_after_a_split_publication(deliver: bool) -> WaitLedger {
+    let mut ledger = WaitLedger::default();
+    // Actor 1 publishes W1 without sending the vector yet.
+    let before = ledger.clone();
+    let publish_kind = OpKind::Finish(Effects::publish(W1));
+    ledger.begin_step(1, publish_kind);
+    ledger.advance_to(W1, 1);
+    ledger
+        .account(
+            Facts {
+                actor: 1,
+                kind: publish_kind,
+                class: Class::Done,
+                state_unchanged: false,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect("declared Publish advanced W1");
+    // Actor 0 observed epoch 0 before the publication, and parks on it.
+    let before = ledger.clone();
+    ledger.begin_step(0, OpKind::Begin);
+    ledger
+        .account(
+            Facts {
+                actor: 0,
+                kind: OpKind::Begin,
+                class: Class::NotNow(W1.at(0)),
+                state_unchanged: true,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect("a park on an older observation is legal: the send is owed");
+    assert_eq!(ledger.parked(0).map(|park| park.epoch), Some(0));
+    if deliver {
+        // Between steps: the split send arrives.
+        ledger.wake(W1);
+    }
+    ledger
+}
+
+#[test]
+fn a_park_on_an_older_observation_is_woken_by_the_split_send() {
+    let ledger = park_on_an_older_observation_after_a_split_publication(true);
+    assert!(ledger.is_runnable(0));
+    ledger
+        .check_wakes()
+        .expect("the split send woke the waiter parked on its older observation");
+}
+
+#[test]
+fn a_park_on_an_older_observation_with_no_send_is_a_lost_wakeup() {
+    let ledger = park_on_an_older_observation_after_a_split_publication(false);
+    let (inv, why) = ledger
+        .check_wakes()
+        .expect_err("no send: the waiter on the older observation is lost");
+    assert_eq!(inv, InvariantId::I1, "{why}");
+    assert!(!ledger.is_runnable(0));
+}
