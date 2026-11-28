@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering;
 /// not be served (a busy lock, a full run queue) is retried after this.
 const TIMER_RETRY_NS: u64 = 50_000;
 
-/// The ARM mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass`]).
+/// The ARM mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass()`]).
 struct ArmIdle<'s, 'a, C: ThreadCpu, U: UserWord> {
     sched: &'s mut Sched<'a, C, U>,
     /// The counter value until which the idle CPU polls before WFI.

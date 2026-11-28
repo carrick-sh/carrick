@@ -340,7 +340,7 @@ fn settle_current_work(current: &carrick_el1_abi::CurrentTask) {
     );
 }
 
-/// The CPL0 mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass`]).
+/// The CPL0 mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass()`]).
 struct X86Idle {
     source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
     slot: SlotId,
