@@ -58,7 +58,10 @@ pub enum InitialMmError {
     PublicationRefused,
     /// The kernel heap could not hold one of the build's bounded records
     /// (its region, string or table lists, or a publication batch): real
-    /// carrier memory exhaustion, never a per-page cost (#3204).
+    /// carrier memory exhaustion, never a per-page cost (#3204). The
+    /// carrier survives it. An exec successor's build runs past the point
+    /// of no return, so the exec caller is terminated (SIGSEGV), not
+    /// answered ENOMEM, until the build moves before it (#3217).
     HeapExhausted,
 }
 
@@ -794,6 +797,8 @@ pub(crate) mod tests {
         data: BTreeMap<u64, Box<[u8; 4096]>>,
         staged: BTreeMap<u64, Vec<u8>>,
         publications: Vec<GuestMmuPublication>,
+        /// Data frames handed out in this order before `next_data`.
+        data_order: Vec<u64>,
     }
     impl TestFrames {
         fn new() -> Self {
@@ -805,6 +810,7 @@ pub(crate) mod tests {
                 data: BTreeMap::new(),
                 staged: BTreeMap::new(),
                 publications: Vec::new(),
+                data_order: Vec::new(),
             }
         }
         fn data_at(&self, pa: u64) -> &[u8; 4096] {
@@ -824,8 +830,13 @@ pub(crate) mod tests {
             RootGpa::page_aligned(FrameGpa::new(address))
         }
         fn take_zeroed_data(&mut self) -> Option<InitialDataGrant> {
-            let address = self.next_data;
-            self.next_data += PAGE;
+            let address = if self.data_order.is_empty() {
+                let address = self.next_data;
+                self.next_data += PAGE;
+                address
+            } else {
+                self.data_order.remove(0)
+            };
             self.data.insert(address, Box::new([0; 4096]));
             let identity = NonZeroU64::new(address)?;
             Some(InitialDataGrant {
@@ -1429,5 +1440,78 @@ pub(crate) mod tests {
             &[0x5a; 16]
         );
         assert_eq!(stack.auxv.last(), Some(&(0, 0)));
+    }
+
+    /// The editor's one build of `static_successor` and its stack over
+    /// `frames`, from a fresh predecessor root.
+    fn build_over(frames: &mut TestFrames) -> Result<InitialMmImage, InitialMmError> {
+        let words = TestWords::new();
+        let predecessor = RootGpa::page_aligned(FrameGpa::new(0x70_0000)).unwrap();
+        words
+            .store_unlinked(predecessor.address().raw() + 511 * 8, 0x20_0003)
+            .unwrap();
+        frames
+            .staged
+            .insert(0x10_000, b"\xb8\xe7\0\0\0\xbf\x07\0\0\0\x0f\x05".to_vec());
+        frames.staged.insert(0x11_000, b"ok\n".to_vec());
+        let regions = static_successor(0x40_0000);
+        // SAFETY: this isolated fixture owns the predecessor root and every
+        // table and data frame until the unpublished image is dropped.
+        unsafe {
+            install_initial_image(
+                &words,
+                frames,
+                predecessor,
+                NonZeroU64::new(91).unwrap(),
+                NonZeroU64::MIN,
+                &InitialImageSpec {
+                    regions: &regions,
+                    executable_region_count: 2,
+                    entry: UserVa::new(0x40_0000),
+                    stack: successor_stack(),
+                },
+            )
+        }
+    }
+
+    /// #3204: with no per-frame set, the editor still refuses every alias
+    /// the set refused: the data grants must be one ascending run of
+    /// consecutive frames, and a table may neither repeat nor lie in it.
+    /// The image takes 2 text/data pages and 4 stack pages.
+    #[test]
+    fn the_editor_refuses_aliased_or_gapped_frames_without_a_frame_set() {
+        assert_eq!(
+            build_over(&mut TestFrames::new()).map(|image| image.publication_count),
+            Ok(6)
+        );
+        let refused = |frames: &mut TestFrames| build_over(frames).err();
+        // A repeated data frame.
+        let mut frames = TestFrames::new();
+        frames.data_order = vec![0x90_0000, 0x90_0000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // A gap in the data run.
+        let mut frames = TestFrames::new();
+        frames.data_order = vec![0x90_0000, 0x90_2000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // A descending data frame.
+        let mut frames = TestFrames::new();
+        frames.data_order = vec![0x90_1000, 0x90_0000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // A table taken twice.
+        let mut frames = TestFrames::new();
+        frames.table_stock = vec![0xa0_0000, 0xa0_1000, 0xa0_1000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // A table inside the data run (the run's fourth frame).
+        let mut frames = TestFrames::new();
+        frames.table_stock = vec![0xa0_0000, 0x90_3000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // A data run over the root taken before it.
+        let mut frames = TestFrames::new();
+        frames.table_stock = vec![0x90_1000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
+        // The predecessor root as a table.
+        let mut frames = TestFrames::new();
+        frames.table_stock = vec![0xa0_0000, 0x70_0000];
+        assert_eq!(refused(&mut frames), Some(InitialMmError::FrameUnavailable));
     }
 }

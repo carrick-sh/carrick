@@ -1578,9 +1578,11 @@ fn mounted_static_x86_fork_children_exec_a_large_image_at_once() {
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (native.status.code(), native.stdout.as_slice()),
-        "125 is a carrier failure (#3204's heap panic), 112 an exec refused \
-         ENOMEM, 100 + errno another refusal, 95 a child that did not exit 0, \
-         97 a zero-fill page that was not zero. Stdout: {} Stderr: {}",
+        "125 is a carrier failure (#3204's heap panic), 100 + errno an exec \
+         refused before its point of no return, 95 a child that did not exit \
+         0 (a build refused past the point of no return kills it with \
+         SIGSEGV, #3217), 97 a zero-fill page that was not zero. Stdout: {} \
+         Stderr: {}",
         String::from_utf8_lossy(&guest.stdout),
         String::from_utf8_lossy(&guest.stderr)
     );

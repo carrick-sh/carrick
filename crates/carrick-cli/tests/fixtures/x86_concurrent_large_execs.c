@@ -10,9 +10,11 @@
 // is no argument). After every round the root reaps all children; after
 // the last it prints `ok=8` and exits 7.
 //
-// A refused exec exits 100 + errno (112 is ENOMEM), a refused fork 150 +
-// errno; 94 is a failed pipe or write, 95 a child that did not exit 0 or
-// 100 + errno, 97 a zero-fill page that was not zero.
+// An exec refused before its point of no return exits 100 + errno, a
+// refused fork 150 + errno; 94 is a failed pipe or write, 95 a child that
+// did not exit 0 or 100 + errno (a build that fails past the point of no
+// return kills the child with SIGSEGV: 95), 97 a zero-fill page that was
+// not zero. A carrier failure ends the whole run (rc 125).
 //
 // No libc.
 static long sc(long n, long a, long b, long c, long d, long e, long f) {

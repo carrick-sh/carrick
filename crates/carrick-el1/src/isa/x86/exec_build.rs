@@ -1240,12 +1240,22 @@ mod tests {
             static OPEN: Cell<bool> = const { Cell::new(false) };
             static LIVE: Cell<i64> = const { Cell::new(0) };
             static PEAK: Cell<i64> = const { Cell::new(0) };
+            static REFUSE_NEXT: Cell<bool> = const { Cell::new(false) };
         }
 
         struct Meter;
 
         #[global_allocator]
         static METER: Meter = Meter;
+
+        /// True when the open measurement refuses this allocation: the
+        /// heap is out of memory for it, as a full CPL0 heap answers null.
+        fn refused() -> bool {
+            OPEN.try_with(Cell::get).unwrap_or(false)
+                && REFUSE_NEXT
+                    .try_with(|next| next.replace(false))
+                    .unwrap_or(false)
+        }
 
         fn note(delta: i64) {
             let _ = OPEN.try_with(|open| {
@@ -1263,14 +1273,23 @@ mod tests {
         // thread-locals allocate nothing and observe only this thread.
         unsafe impl GlobalAlloc for Meter {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                if refused() {
+                    return std::ptr::null_mut();
+                }
                 note(layout.size() as i64);
                 unsafe { System.alloc(layout) }
             }
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                if refused() {
+                    return std::ptr::null_mut();
+                }
                 note(layout.size() as i64);
                 unsafe { System.alloc_zeroed(layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                if refused() {
+                    return std::ptr::null_mut();
+                }
                 note(new_size as i64 - layout.size() as i64);
                 unsafe { System.realloc(ptr, layout, new_size) }
             }
@@ -1278,6 +1297,16 @@ mod tests {
                 note(-(layout.size() as i64));
                 unsafe { System.dealloc(ptr, layout) }
             }
+        }
+
+        /// Run `run` with its first heap allocation refused.
+        pub(super) fn first_refused<R>(run: impl FnOnce() -> R) -> R {
+            REFUSE_NEXT.with(|next| next.set(true));
+            OPEN.with(|open| open.set(true));
+            let result = run();
+            OPEN.with(|open| open.set(false));
+            REFUSE_NEXT.with(|next| next.set(false));
+            result
         }
 
         /// The most heap `run` held on this thread at once, in bytes.
@@ -1454,6 +1483,53 @@ mod tests {
         assert!(
             large <= small + 4096 && large <= 64 * 1024,
             "peak build heap: {small} bytes for 16 pages, {large} bytes for 16 Ki pages"
+        );
+    }
+
+    /// #3204: a full CPL0 heap during an exec build is a typed refusal,
+    /// never a panic. The plan decodes, then the build's first reservation
+    /// is refused, through the production build and editor: the build
+    /// answers `HeapExhausted`, takes no grant and leaves the extent's
+    /// header pending, so the host reads no result. (Past the point of no
+    /// return the caller still terminates the process: #3217.)
+    #[test]
+    fn an_exec_build_refused_heap_answers_heap_exhausted_and_publishes_nothing() {
+        let words = TestWords::new();
+        let predecessor = RootGpa::page_aligned(FrameGpa::new(0x70_0000)).unwrap();
+        words
+            .store_unlinked(predecessor.address().raw() + 511 * 8, 0x20_0003)
+            .unwrap();
+        let data = grants(3 + 4, 0x90_0000);
+        let tables = stock(6 + 3);
+        let argv = [b"/bin/successor".to_vec()];
+        let encoded = encode(&argv, &tables, &data);
+        let mut ram = Ram::default();
+        ram.load(BASE, &encoded.bytes);
+        let mm = NonZeroU64::new(91).unwrap();
+        let generation = NonZeroU64::new(3).unwrap();
+        let plan = ExecBuildPlan::decode(&mut ram, encoded.source, mm, generation).unwrap();
+        let mut installed = false;
+        let built = heap_meter::first_refused(|| {
+            plan.build(&mut ram, |frames, spec| {
+                installed = true;
+                // SAFETY: the isolated fixture owns every table and frame.
+                unsafe { install_initial_image(&words, frames, predecessor, mm, generation, spec) }
+            })
+        });
+        assert!(matches!(built, Err(InitialMmError::HeapExhausted)));
+        assert!(!installed, "the refused build reached the editor");
+        let mut current = ram.dump(BASE, encoded.source.pages.get());
+        current.truncate(encoded.results_len);
+        assert_eq!(current, encoded.bytes[..encoded.results_len]);
+        assert!(
+            read_exec_build_results(
+                &encoded.bytes[..encoded.results_len],
+                &current,
+                encoded.source,
+                tables[0],
+                0,
+            )
+            .is_none()
         );
     }
 }
