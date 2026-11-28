@@ -2423,13 +2423,13 @@ struct WakeLink {
     /// This record's park, the `Transferring { seq }` custody it was
     /// collected into.
     seq: AtomicU32,
-    /// This record's waitv index, with [`WAKE_LINK_WAITV`] for a
-    /// `futex_waitv` park.
+    /// The waking entry's index, verbatim: a `futex_waitv` index, or any
+    /// word a caller parks with (an x86 child wait parks its wake result
+    /// there, so every bit is the caller's).
     index: AtomicU32,
+    /// Nonzero: the record is a `futex_waitv` park.
+    waitv: AtomicU32,
 }
-
-/// [`WakeLink::index`]: the record is a `futex_waitv` park.
-const WAKE_LINK_WAITV: u32 = 1 << 31;
 
 /// The wakes one futex wake collected under one bucket hold, chained
 /// through their records' [`WakeLink`]s in queue order.
@@ -4030,15 +4030,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         waitv: bool,
     ) {
         let rec = self.record(record);
-        assert!(
-            index & WAKE_LINK_WAITV == 0,
-            "a futex_waitv index fits below the waitv flag"
-        );
         rec.wake.seq.store(seq, Ordering::Relaxed);
-        rec.wake.index.store(
-            index | if waitv { WAKE_LINK_WAITV } else { 0 },
-            Ordering::Relaxed,
-        );
+        rec.wake.index.store(index, Ordering::Relaxed);
+        rec.wake.waitv.store(u32::from(waitv), Ordering::Relaxed);
         rec.wake.next.store(0, Ordering::Relaxed);
         let key = WakeChain::key(record, rec.incarnation());
         match chain.tail {
@@ -4064,6 +4058,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             "a futex wake chain names a record outside its custody"
         );
         let index = rec.wake.index.load(Ordering::Relaxed);
+        let waitv = rec.wake.waitv.load(Ordering::Relaxed) != 0;
         chain.head = rec.wake.next.swap(0, Ordering::Relaxed);
         if chain.head == 0 {
             chain.tail = None;
@@ -4072,8 +4067,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         Some(CollectedWake {
             record,
             seq,
-            index: u64::from(index & !WAKE_LINK_WAITV),
-            waitv: index & WAKE_LINK_WAITV != 0,
+            index: u64::from(index),
+            waitv,
         })
     }
 
@@ -7759,6 +7754,6 @@ mod layout_manifest {
         field!(ZoneRecord, affinity_source, AtomicU64, 184, 8, 8);
         field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
         field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
-        field!(ZoneRecord, wake, WakeLink, 1024, 16, 8);
+        field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
     }
 }
