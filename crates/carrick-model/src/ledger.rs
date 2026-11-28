@@ -10,9 +10,13 @@
 //! [`wake`](WaitLedger::wake) where it wakes the queue
 //! ([`publish`](WaitLedger::publish) does both). The ledger never
 //! wakes anyone on its own: a step that advances without waking leaves its
-//! waiter parked on a moved epoch (I1), and a wake without an advance (or a
-//! committed close) of the same wait in the same step is a spurious wake
-//! (I4). It is plain data, compared and hashed with the protocol's state.
+//! waiter parked on a moved epoch (I1, checked by
+//! [`WaitLedger::check_wakes`]), and inside an accounted step every declared
+//! [`Effects`] entry of a `Done` step must happen while no undeclared wait
+//! may advance or wake (I1/I3/I4). A bare [`WaitLedger::wake`] between steps
+//! stays legal for adapters (such as loom) whose vector send is split from
+//! its publication. It is plain data, compared and hashed with the protocol's
+//! state.
 //!
 //! The queue it models wakes everyone (wake-all). A wake-one queue, whose
 //! woken waiter passes the wake on, is outside it: I1 as stated would call

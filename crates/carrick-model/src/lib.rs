@@ -11,20 +11,71 @@
 //!
 //! - **Always compiled, `no_std`, no alloc:** [`Class`] (with its
 //!   [`Enrolment`] and [`Answer`]), [`Verdict`], [`WaitId`], [`ObjectId`],
-//!   [`InvariantId`], [`OpKind`] (with its [`Effect`]), [`Step`] and the named stop
-//!   points ([`StopPoint`], [`Stops`]). Production outcome types implement
-//!   [`Verdict`] in their own crates, with an exhaustive match, so a new
-//!   variant fails to compile until it is classified.
-//! - **`std` feature (dev-dependencies only):** the breadth-first
-//!   [`explore`](explore::explore) over a [`Protocol`](explore::Protocol),
-//!   the [`WaitLedger`](ledger::WaitLedger) that checks I1 to I5, the
-//!   shortest [`Counterexample`](explore::Counterexample) with a replay line
-//!   that names its mutant and drain bound
-//!   ([`replay_line`](explore::replay_line), `CARRICK_MODEL_REPLAY`), and
-//!   the seeded-[`mutant`] runner ([`mutants!`] declares the enum).
+//!   [`InvariantId`], [`OpKind`] (with [`Effects`], [`EffectsFull`] and
+//!   [`Effect`]), [`Step`] and the named stop points ([`StopPoint`],
+//!   [`Stops`]). Production outcome types implement [`Verdict`] in their own
+//!   crates, with an exhaustive match, so a new variant fails to compile
+//!   until it is classified.
+#![cfg_attr(
+    any(test, feature = "std"),
+    doc = " - **`std` feature (dev-dependencies only):** the breadth-first \
+           [`explore`](explore::explore) over a [`Protocol`](explore::Protocol), \
+           the [`WaitLedger`](ledger::WaitLedger) (with \
+           [`Violation::RevisionReused`](ledger::Violation::RevisionReused) and \
+           [`WaitLedger::check_wakes`](ledger::WaitLedger::check_wakes)) that \
+           checks I1 to I5, the shortest \
+           [`Counterexample`](explore::Counterexample) with a replay line that \
+           names its mutant and drain bound \
+           ([`replay_line`](explore::replay_line), `CARRICK_MODEL_REPLAY`), and \
+           the seeded-[`mutant`] runner ([`mutants!`] declares the enum)."
+)]
+#![cfg_attr(
+    not(any(test, feature = "std")),
+    doc = " - **`std` feature (dev-dependencies only):** the breadth-first \
+           `explore::explore` over a `Protocol`, the `ledger::WaitLedger` (with \
+           `Violation::RevisionReused` and `WaitLedger::check_wakes`) that \
+           checks I1 to I5, the shortest `Counterexample` with a replay line \
+           that names its mutant and drain bound (`replay_line`, \
+           `CARRICK_MODEL_REPLAY`), and the seeded-`mutant` runner (`mutants!` \
+           declares the enum)."
+)]
 //!
 //! Everything is generic: no `dyn`, so a venue that implements [`Stops`] in
 //! a small CPL0 or EL1 frame pays nothing for it.
+//!
+//! ## Checker contracts and bounds
+//!
+//! - **Liveness at quiescence and its depth bound (I1/I4).** In `explore`, a
+//!   non-ended state where no operation is runnable (`Protocol::enabled`
+//!   filtered to runnable actors is empty) and some actor is parked with no
+//!   pending wake fails I4 as a lost wakeup or deadlock. Beside it,
+//!   `WaitLedger::check_wakes` checks I1 (no parked actor's wait moved past
+//!   its observed epoch without a wake) without needing `enabled`, for
+//!   adapters such as loom that have no operation list. Quiescence is an
+//!   ordinary bounded-model check: a waiter stranded only past `Bound::depth`
+//!   is not seen. Once a step ends the world (`Class::Broken`, or a caught
+//!   panic), `Protocol::enabled` is never called on that state again.
+//! - **The I2 retry contract.** When an operation returns
+//!   `Class::Answer(Answer::Settled)`, the I2 drain explores every ordering
+//!   of peers' runnable `OpKind::Finish` steps (up to `Bound::drain`) and
+//!   retries the exact same `Op` wherever it stays enabled for that runnable
+//!   actor. It fails I2 when that single retry step is immediately
+//!   `Class::Done`. Adapters must keep `Op` identity stable across peer
+//!   finishes; a success that requires another retry step (for example,
+//!   `Class::Rerun` followed by a second step) is out of scope.
+//! - **Observation identity.** An observation is `(actor, wait, epoch)` for
+//!   the whole trace: `Class::Rerun(w.at(e))` is admitted only if
+//!   `e < ledger.epoch(w)` before the step, pays at most once per
+//!   `(actor, w, e)` in a trace, and may neither advance nor wake any wait.
+//!   An adapter with two outstanding observations of one wait at the same
+//!   epoch under one actor must give them separate actor identities.
+//! - **Bounded-model assumptions.** Exploration and replay assume
+//!   deterministic callbacks that terminate without side effects outside
+//!   their `&mut` arguments, finite `enabled` operation lists in a fixed
+//!   order per state (replay indexes into that list), and explicit
+//!   exploration bounds (`Bound::depth` on trace length and `Bound::drain`
+//!   on peer finishes per I2 check; exhausting `Bound::drain` fails I2
+//!   rather than certifying a partial drain).
 #![no_std]
 
 #[cfg(any(test, feature = "std"))]
@@ -52,8 +103,10 @@ pub enum Class {
     /// park on a stale observation is a lost wakeup (I1).
     NotNow(Enrolment),
     /// The operation's observation of the wait went stale: rerun now. The
-    /// [`Enrolment`] is the observation it acted on, and it is paid for only
-    /// if the wait had already moved past it before this step (I4).
+    /// [`Enrolment`] is the observation it acted on; it is paid only if its
+    /// epoch was strictly older than the wait's before this step, pays at
+    /// most once per `(actor, wait, epoch)` in a trace, and the rerun step
+    /// itself may neither advance nor wake any wait (I4).
     Rerun(Enrolment),
     /// A broken invariant (`Stale`, `Invalid`, `Quarantined`): fatal.
     Broken,
@@ -65,8 +118,9 @@ pub enum Class {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Answer {
     /// The answer claims no peer's finish could change it (end of file,
-    /// `ENOENT`). I2 judges it: if a drain of the peers' in-flight finishes
-    /// makes the retry `Done`, it refused contention.
+    /// `ENOENT`). I2 judges it: if some drain order of peers' in-flight
+    /// finishes leaves the same `Op` enabled and its immediate retry is
+    /// `Done`, it refused contention.
     Settled,
     /// Linux's own answer to contention the caller asked not to wait on
     /// (`EAGAIN` under `O_NONBLOCK`, `EBUSY` from a trylock). I2 leaves it.
@@ -145,21 +199,24 @@ pub struct ObjectId(pub u64);
 pub enum InvariantId {
     /// No lost wakeup: an actor parks only on the epoch it observed, and
     /// one parked on `(w, e)` sees `e(w) = e`, or a wake for it is pending;
-    /// a committed publication advances its wait's epoch.
+    /// every committed publication advances its wait's epoch to a strictly
+    /// greater production revision.
     I1,
-    /// No false refusal: a settled `Answer` that some order of the peers'
-    /// in-flight finishes would turn into `Done` was a refusal of
-    /// contention. A drain that runs out of budget proves nothing, and fails.
+    /// No false refusal: a settled `Answer` whose same `Op` stays enabled
+    /// across some order of the peers' in-flight finishes and immediately
+    /// retries as `Done` refused contention. A drain that runs out of budget
+    /// proves nothing, and fails.
     I2,
-    /// A close wakes every actor enrolled before it, and a later enrolment
-    /// on the closed wait doesn't park.
+    /// Every committed close of a wait wakes every actor enrolled on it
+    /// before the close, and no later enrolment on the closed wait parks.
     I3,
-    /// "Not now" never polls: it changes no protocol state; every parked
-    /// actor, in every state, waits on a wait with a live publisher
-    /// (runnable, or parked on a chain of waits that ends at a runnable
-    /// one); only a committed publication or close of a wait wakes its
-    /// waiters (so a re-probe always sees a moved epoch, by I1); and a
-    /// `Rerun` acts on an observation the wait had already moved past.
+    /// "Not now" never polls: it changes no protocol state and touches no
+    /// wait; no live quiescent state (no runnable operation in a non-ended
+    /// world) leaves an actor parked and unwoken; inside an accounted step,
+    /// only a committed step's declared [`Effects`] may advance or wake a
+    /// wait, and no wake is spurious; a `Rerun` neither advances nor wakes
+    /// any wait, acts only on a strictly older observation, and each
+    /// `(actor, wait, epoch)` pays at most one rerun per trace.
     I4,
     /// Broken is fatal and contention is not: a step is `Broken` (or
     /// panics) exactly when it reads a corrupted object.
@@ -358,8 +415,14 @@ pub struct Step<Op> {
     pub class: Class,
 }
 
-/// A crate's seeded mutants (see [`mutants!`]): an enum listing every
-/// mutant, each with its name.
+#[cfg_attr(
+    any(test, feature = "std"),
+    doc = "A crate's seeded mutants (see [`mutants!`]): an enum listing every mutant, each with its name."
+)]
+#[cfg_attr(
+    not(any(test, feature = "std")),
+    doc = "A crate's seeded mutants (see `mutants!`): an enum listing every mutant, each with its name."
+)]
 pub trait Mutant: Copy + Eq + core::fmt::Debug + 'static {
     const ALL: &'static [Self];
     fn name(self) -> &'static str;

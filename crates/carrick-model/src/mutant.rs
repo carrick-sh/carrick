@@ -104,7 +104,7 @@ impl Mutant for NoMutants {
     }
 }
 
-/// Implement [`Mutant`](crate::Mutant) for a crate's mutant enum, listing
+/// Implement [`Mutant`] for a crate's mutant enum, listing
 /// every variant once:
 ///
 /// ```ignore
