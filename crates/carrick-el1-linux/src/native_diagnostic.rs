@@ -29,7 +29,7 @@ pub(crate) fn count_into(counters: &'static carrick_el1_abi::Counters) {
 }
 
 /// The counters page census events count into: the image's own page, or in
-/// a test the one [`count_into`] named.
+/// a test the one `count_into` named.
 pub(crate) fn counters() -> Option<&'static carrick_el1_abi::Counters> {
     #[cfg(test)]
     {
