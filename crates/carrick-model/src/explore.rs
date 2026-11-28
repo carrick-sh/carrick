@@ -239,24 +239,22 @@ fn repark<Op: Copy>(
 ///   `check_wakes` judges (at once in `explore`, at the end for an adapter);
 /// - a kick in flight: a runnable peer `Finish` touching the wait that,
 ///   run on a clone, wakes this actor (a declared `Finish` that would not
-///   wake it excuses nothing). The kick is then owed, and [`kicks_kept`]
-///   holds it to weak fairness: it stays enabled until it runs;
+///   wake it excuses nothing). Whether the kick then runs is a question
+///   about infinite runs, not one state: [`starved`] judges it (R4);
 /// - an op that reads a corrupted object (I5 owns that step), or a re-run
 ///   that is `Broken`, panics or breaks a protocol invariant (judged when
 ///   the op really runs).
 ///
 /// A disabled op is re-run too: disabling a parked op doesn't discharge
-/// the wake it is owed. Returns the owed kicks: each actor excused only by
-/// kicks in flight, with those kicks.
+/// the wake it is owed.
 fn probe_parked<P: Protocol>(
     protocol: &P,
     state: &P::State,
     ledger: &WaitLedger,
     parked: &ParkedOps<P::Op>,
-) -> Result<OwedKicks<P::Op>, (InvariantId, String)> {
-    let mut owed = Vec::new();
+) -> Result<(), (InvariantId, String)> {
     if ledger.ended() || parked.is_empty() {
-        return Ok(owed);
+        return Ok(());
     }
     let live = runnable(protocol, state, ledger);
     for &(actor, op) in parked {
@@ -280,63 +278,15 @@ fn probe_parked<P: Protocol>(
             Ok(Ok(Class::NotNow(_))) | Ok(Ok(Class::Broken)) | Ok(Err(_)) | Err(_) => continue,
             Ok(Ok(class)) => class,
         };
-        let kicks: Vec<P::Op> = live
+        if !live
             .iter()
-            .copied()
-            .filter(|&peer| kick_wakes(protocol, state, ledger, peer, actor, park.wait))
-            .collect();
-        if kicks.is_empty() {
+            .any(|&peer| kick_wakes(protocol, state, ledger, peer, actor, park.wait))
+        {
             return Err((
                 InvariantId::I1,
                 format!(
                     "actor {actor} is parked on {:?} at epoch {}, unwoken, but its {op:?} \
                      would now answer {class:?}: its condition changed and nothing will wake it",
-                    park.wait, park.epoch
-                ),
-            ));
-        }
-        owed.push((actor, park, kicks));
-    }
-    Ok(owed)
-}
-
-/// Each actor R1 excused only by kicks in flight: its park and the kicks.
-type OwedKicks<Op> = Vec<(usize, Park, Vec<Op>)>;
-
-/// Weak fairness on an owed kick (I1): a kick R1 counted as delivering an
-/// actor's wake before `op` ran stays enabled, and still wakes it, until it
-/// runs. Discharged when `op` was one of the kicks, or once the actor is
-/// woken, unparked or re-parked, or its wait's epoch moved (`check_wakes`
-/// then owns the wake). A kick withdrawn before it runs is a lost wake,
-/// even when the condition is withdrawn with it: a steal-and-return cycle
-/// would otherwise starve the waiter with every state passing R1.
-fn kicks_kept<P: Protocol>(
-    protocol: &P,
-    owed: &OwedKicks<P::Op>,
-    op: P::Op,
-    (state, ledger): (&P::State, &WaitLedger),
-) -> Result<(), (InvariantId, String)> {
-    if ledger.ended() {
-        return Ok(());
-    }
-    let live = runnable(protocol, state, ledger);
-    for (actor, park, kicks) in owed {
-        if kicks.contains(&op)
-            || ledger.parked(*actor) != Some(*park)
-            || ledger.epoch(park.wait) != park.epoch
-        {
-            continue;
-        }
-        let kept = kicks.iter().any(|&kick| {
-            live.contains(&kick) && kick_wakes(protocol, state, ledger, kick, *actor, park.wait)
-        });
-        if !kept {
-            return Err((
-                InvariantId::I1,
-                format!(
-                    "actor {actor} is parked on {:?} at epoch {}, owed a wake by the kicks \
-                     in flight {kicks:?}, but {op:?} withdrew them before they ran: \
-                     nothing will wake it",
                     park.wait, park.epoch
                 ),
             ));
@@ -434,10 +384,6 @@ fn advance<P: Protocol>(
     next_ledger.account(facts, ledger).map_err(with_class)?;
     next_ledger.check_wakes().map_err(with_class)?;
     let next_parked = repark(parked, actor, op, class, &next_ledger);
-    // The kicks owed before this step (that state passed R1 when it was
-    // reached, so this only recovers its owed set).
-    let owed = probe_parked(protocol, state, ledger, parked).unwrap_or_default();
-    kicks_kept(protocol, &owed, op, (&next, &next_ledger)).map_err(with_class)?;
     probe_parked(protocol, &next, &next_ledger, &next_parked).map_err(with_class)?;
     if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
         next_ledger.check_quiescent().map_err(with_class)?;
@@ -596,7 +542,7 @@ pub fn explore<P: Protocol>(
     let mut index: HashMap<Node<P>, usize> = HashMap::new();
     let mut nodes: Vec<Node<P>> = Vec::new();
     let mut parent: Vec<Edge<P::Op>> = Vec::new();
-    let mut successors: Vec<Vec<usize>> = Vec::new();
+    let mut successors: Vec<Vec<(usize, P::Op)>> = Vec::new();
     let mut depth_of: Vec<usize> = Vec::new();
     index.insert(root.clone(), 0);
     nodes.push(root);
@@ -654,7 +600,7 @@ pub fn explore<P: Protocol>(
                             to
                         }
                     };
-                    successors[at].push(to);
+                    successors[at].push((to, op));
                 }
                 Err((invariant, violation, class)) => {
                     let (mut trace, mut path) = trace_to(&parent, at);
@@ -708,6 +654,28 @@ pub fn explore<P: Protocol>(
             drain: bound.drain,
         }));
     }
+    // R4, I4 under weak fairness: a reachable cycle that starves a parked
+    // actor. Judged in any run: a cycle among explored states is a real
+    // infinite run, whatever the depth bound cut off elsewhere.
+    if let Some(starving) = starved(protocol, &nodes, &successors) {
+        let (trace, path) = trace_to(&parent, starving.entry);
+        return Err(Box::new(Counterexample {
+            protocol: P::NAME,
+            invariant: InvariantId::I4,
+            violation: format!(
+                "actor {} is parked on {:?} at epoch {}, unwoken, on the weakly fair cycle \
+                 {:?} from this state: its op would answer on the cycle, and no kick (no op \
+                 at all) stays enabled across the cycle without running on it, so a fair \
+                 scheduler may run it forever: starved (a lost wakeup under weak fairness)",
+                starving.actor, starving.park.wait, starving.park.epoch, starving.lap
+            ),
+            trace,
+            path,
+            states: nodes.len(),
+            mutant: mutant::active(),
+            drain: bound.drain,
+        }));
+    }
     Ok(Report {
         states: nodes.len(),
         transitions,
@@ -728,19 +696,16 @@ pub fn explore<P: Protocol>(
 /// nothing (Fable audit P0-A, mutant `m42`).
 fn stranded<S, Op>(
     nodes: &[(S, WaitLedger, ParkedOps<Op>)],
-    successors: &[Vec<usize>],
+    successors: &[Vec<(usize, Op)>],
 ) -> Option<(usize, usize, Park)> {
-    let clean = |at: usize| {
-        let ledger = &nodes[at].1;
-        !ledger.ended() && ledger.corruptions().next().is_none()
-    };
+    let clean = |at: usize| clean(&nodes[at].1);
     let actors: BTreeSet<usize> = nodes
         .iter()
         .flat_map(|(_, _, parked)| parked.iter().map(|&(actor, _)| actor))
         .collect();
     let mut predecessors = std::vec![Vec::new(); nodes.len()];
     for (from, tos) in successors.iter().enumerate() {
-        for &to in tos {
+        for &(to, _) in tos {
             if clean(from) && clean(to) {
                 predecessors[to].push(from);
             }
@@ -775,6 +740,240 @@ fn stranded<S, Op>(
         }
     }
     first
+}
+
+/// R3 and R4 judge liveness on the corruption-free subgraph: a node holding
+/// a corruption (an ended world included) owes no one a wake and frees no
+/// one (Fable audit P0-A, mutants `m42` and `m42b`).
+fn clean(ledger: &WaitLedger) -> bool {
+    !ledger.ended() && ledger.corruptions().next().is_none()
+}
+
+/// A weakly fair cycle that starves a parked actor ([`starved`]).
+struct Starving<Op> {
+    /// The cycle's first node in breadth-first order (its trace is a
+    /// shortest prefix to the cycle).
+    entry: usize,
+    actor: usize,
+    park: Park,
+    /// One lap from `entry` through a node where the actor's op would
+    /// answer, back to `entry`.
+    lap: Vec<Op>,
+}
+
+/// R4, I4 under weak fairness (Fable re-check of `8091b1968`; director
+/// ruling, option 1). A counterexample is a cycle in the clean subgraph on
+/// which `actor` stays parked and unwoken, its op would answer (R1's
+/// re-run is not "not now") in some node of the cycle, and the cycle is
+/// weakly fair: every op enabled in every node of it also runs on it.
+///
+/// Such a cycle is one infinite run a weakly fair scheduler may take
+/// forever. A kick that would wake the actor and stays enabled across the
+/// cycle has to run on it, and running it wakes the actor, which leaves
+/// the cycle, so a kick continuously enabled rules the cycle out. A kick
+/// disabled anywhere on it (withdrawn in one step or in two, or handed
+/// between two kicks so neither is continuous) forces nothing. A cycle on
+/// which the actor's condition never holds starves no one: that waiter is
+/// waiting for work no one produced, which R3 judges.
+///
+/// Judged per strongly connected component of the actor's parked, unwoken,
+/// clean nodes: a component holds such a cycle exactly when the whole
+/// component is one (a lap through every node and every internal edge),
+/// because a sub-cycle has fewer nodes, so more ops enabled throughout and
+/// fewer nodes where the condition holds.
+fn starved<P: Protocol>(
+    protocol: &P,
+    nodes: &[Node<P>],
+    successors: &[Vec<(usize, P::Op)>],
+) -> Option<Starving<P::Op>> {
+    let actors: BTreeSet<usize> = nodes
+        .iter()
+        .flat_map(|(_, _, parked)| parked.iter().map(|&(actor, _)| actor))
+        .collect();
+    let mut first: Option<Starving<P::Op>> = None;
+    for actor in actors {
+        let inside: Vec<bool> = nodes
+            .iter()
+            .map(|(_, ledger, _)| {
+                clean(ledger)
+                    && ledger
+                        .parked(actor)
+                        .is_some_and(|park| park.woken.is_none())
+            })
+            .collect();
+        for component in components(successors, &inside) {
+            let Some(&entry) = component.iter().min() else {
+                continue;
+            };
+            let mut member = std::vec![false; nodes.len()];
+            for &at in &component {
+                member[at] = true;
+            }
+            let internal = |at: usize| successors[at].iter().filter(|&&(to, _)| member[to]);
+            if component.len() == 1 && internal(entry).next().is_none() {
+                continue;
+            }
+            // Weak fairness: an op enabled in every node must run on the
+            // cycle. A node's enabled ops are its out-edges (every runnable
+            // op of an explored node has one).
+            let mut throughout: HashSet<P::Op> =
+                successors[entry].iter().map(|&(_, op)| op).collect();
+            for &at in &component {
+                throughout.retain(|&op| successors[at].iter().any(|&(_, o)| o == op));
+            }
+            let fair = throughout.iter().all(|&op| {
+                component
+                    .iter()
+                    .any(|&at| internal(at).any(|&(_, o)| o == op))
+            });
+            if !fair {
+                continue;
+            }
+            let Some(&ready) = component
+                .iter()
+                .filter(|&&at| would_answer(protocol, &nodes[at], actor))
+                .min()
+            else {
+                continue;
+            };
+            if first.as_ref().is_some_and(|best| best.entry <= entry) {
+                continue;
+            }
+            let Some(park) = nodes[entry].1.parked(actor) else {
+                continue;
+            };
+            let lap = if ready == entry {
+                walk(successors, &member, entry, entry)
+            } else {
+                let mut lap = walk(successors, &member, entry, ready);
+                lap.extend(walk(successors, &member, ready, entry));
+                lap
+            };
+            first = Some(Starving {
+                entry,
+                actor,
+                park,
+                lap,
+            });
+        }
+    }
+    first
+}
+
+/// Whether `actor`'s parked op, re-run on a clone of `node` with no
+/// accounting, would answer: anything but "not now", `Broken`, a broken
+/// protocol invariant or a panic (R1's re-run).
+fn would_answer<P: Protocol>(protocol: &P, node: &Node<P>, actor: usize) -> bool {
+    let (state, ledger, parked) = node;
+    let Some(&(_, op)) = parked
+        .iter()
+        .find(|&&(parked_actor, _)| parked_actor == actor)
+    else {
+        return false;
+    };
+    let mut probe_state = state.clone();
+    let mut probe_ledger = ledger.clone();
+    let rerun = catch_unwind(AssertUnwindSafe(|| {
+        protocol.step(&mut probe_state, op, &mut probe_ledger)
+    }));
+    matches!(rerun, Ok(Ok(class)) if !matches!(class, Class::NotNow(_) | Class::Broken))
+}
+
+/// The strongly connected components of the subgraph of `inside` nodes
+/// (Tarjan's algorithm, iterative: a graph's depth is not the stack's).
+fn components<Op>(successors: &[Vec<(usize, Op)>], inside: &[bool]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let mut index = std::vec![UNSEEN; inside.len()];
+    let mut low = std::vec![0; inside.len()];
+    let mut on_stack = std::vec![false; inside.len()];
+    let mut stack = Vec::new();
+    let mut found = Vec::new();
+    let mut next = 0;
+    for root in 0..inside.len() {
+        if !inside[root] || index[root] != UNSEEN {
+            continue;
+        }
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        let mut calls: Vec<(usize, usize)> = std::vec![(root, 0)];
+        while let Some(&(at, edge)) = calls.last() {
+            if let Some(&(to, _)) = successors[at].get(edge) {
+                if let Some(top) = calls.last_mut() {
+                    top.1 += 1;
+                }
+                if !inside[to] {
+                    continue;
+                }
+                if index[to] == UNSEEN {
+                    index[to] = next;
+                    low[to] = next;
+                    next += 1;
+                    stack.push(to);
+                    on_stack[to] = true;
+                    calls.push((to, 0));
+                } else if on_stack[to] {
+                    low[at] = low[at].min(index[to]);
+                }
+                continue;
+            }
+            calls.pop();
+            if let Some(&(caller, _)) = calls.last() {
+                low[caller] = low[caller].min(low[at]);
+            }
+            if low[at] == index[at] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == at {
+                        break;
+                    }
+                }
+                found.push(component);
+            }
+        }
+    }
+    found
+}
+
+/// The ops of a shortest walk of at least one step from `from` to `to`
+/// through `member` nodes (breadth first). Both lie in one strongly
+/// connected component, so it exists.
+fn walk<Op: Copy>(
+    successors: &[Vec<(usize, Op)>],
+    member: &[bool],
+    from: usize,
+    to: usize,
+) -> Vec<Op> {
+    let mut reached: Vec<Option<(usize, Op)>> = std::vec![None; member.len()];
+    let mut queue = VecDeque::new();
+    queue.push_back(from);
+    while let Some(at) = queue.pop_front() {
+        for &(next, op) in &successors[at] {
+            if !member[next] || reached[next].is_some() {
+                continue;
+            }
+            reached[next] = Some((at, op));
+            if next == to {
+                let mut ops = Vec::new();
+                let mut cursor = to;
+                while let Some((before, op)) = reached[cursor] {
+                    ops.push(op);
+                    if before == from {
+                        break;
+                    }
+                    cursor = before;
+                }
+                ops.reverse();
+                return ops;
+            }
+            queue.push_back(next);
+        }
+    }
+    Vec::new()
 }
 
 /// A replayed trace, or the counterexample it reproduces.

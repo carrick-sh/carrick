@@ -285,10 +285,22 @@ fn the_toy_mailbox_closes_and_its_liveness_is_judged() {
         report.quiescent
     );
     assert!(report.liveness_judged(), "{report:?}");
+    assert_eq!(
+        (report.states, report.quiescent),
+        (TOY_CLOSED_STATES, TOY_CLOSED_QUIESCENT),
+        "the closed known answer moved"
+    );
     // The bound is not what closed it: one step less is still closed.
     let shorter = explore(&Toy, Bound::depth(CLOSED_DEPTH - 1)).expect("still live");
+    assert!(shorter.liveness_judged(), "{shorter:?}");
     assert_eq!(shorter.states, report.states);
 }
+
+/// The closed mailbox's distinct states and quiescent states (Fable
+/// re-check P2: pinned, not printed). A pin: a change that moves either
+/// must say why.
+const TOY_CLOSED_STATES: usize = 341;
+const TOY_CLOSED_QUIESCENT: usize = 85;
 
 /// A depth past the toy's longest trace.
 const CLOSED_DEPTH: usize = 40;

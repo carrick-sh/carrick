@@ -60,18 +60,32 @@
 //!   chain (an unmask step, then the `Finish`) is not in flight, so R1
 //!   rejects that correct protocol; model the chain's first step as the
 //!   `Finish` (#3243).
-//! - **Fairness: weak fairness on an owed kick, and nothing stronger.** A
-//!   kick R1 counts as in flight is assumed to run if it stays enabled,
-//!   and the checker enforces the "stays enabled" half: after every step,
-//!   each kick that excused a parked actor before the step must still be
-//!   runnable and still wake it, unless the step was that kick or the
-//!   actor was woken, unparked or its wait's epoch moved. A kick withdrawn
-//!   before it runs is I1, even when its condition is withdrawn with it
-//!   (a steal-and-return cycle would otherwise starve the waiter with
-//!   every state passing R1). Stated limit: a perpetual `Finish` that
-//!   really wakes the waiter on every run excuses it in every state, so
-//!   it masks R1 for that waiter; such a protocol publishes forever and
-//!   never closes, so it is never certified live (#3243).
+//! - **Starvation under weak fairness (R4, I4), by fair cycles.** The
+//!   checker assumes weak fairness of every op: in an infinite run, an op
+//!   enabled from some point on runs again and again. A kick R1 counts as
+//!   in flight excuses one state; whether it ever runs is a property of
+//!   infinite runs, so after exploring, `explore` checks the explored
+//!   graph's cycles. A counterexample is a cycle in the clean subgraph on
+//!   which an actor stays parked and unwoken, its op would answer (R1's
+//!   re-run is not "not now") in some node of the cycle, and the cycle is
+//!   weakly fair: every op enabled in every node of it also runs on it.
+//!   A waking kick enabled throughout rules a cycle out, because running
+//!   it wakes the actor. So a kick withdrawn on the cycle (in one step or
+//!   two), or two kicks of which one is always enabled but neither
+//!   continuously, starve the waiter; a one-shot withdrawal of a moot kick
+//!   and a hand-off to an equivalent kick do not, because neither is a
+//!   cycle. A cycle on which the condition never holds starves no one (R3
+//!   judges a waiter whose work never comes). Checked per strongly
+//!   connected component; a found cycle is a counterexample in a
+//!   truncated run too, since every explored node has all its edges. The
+//!   counterexample's trace is the shortest prefix to the cycle, and its
+//!   message names one lap; like R3's, it is a whole-graph verdict, so
+//!   `replay` of its path returns the prefix, not the counterexample.
+//!   Stated limits: fairness is weak, never strong (an op enabled only
+//!   intermittently need never run); a perpetual `Finish` that really
+//!   wakes the waiter on every run excuses it in every state, so it masks
+//!   R1 for that waiter, and such a protocol publishes forever and never
+//!   closes, so it is never certified live (#3243).
 //! - **Stranded waiters by reachability (R3, I4), and truncation.** In a
 //!   closed exploration (`Report::truncated == 0`, so
 //!   `Report::liveness_judged()`), an actor parked in a state from which no
@@ -85,7 +99,10 @@
 //!   stranded waiter in the states before it. R3's counterexample is a
 //!   whole-graph verdict: its path replays to the stranded state, but
 //!   `replay` judges steps, not reachability, so replaying an R3 path
-//!   returns the trace, not the counterexample.
+//!   returns the trace, not the counterexample. R3 can be vacuous:
+//!   `liveness_judged()` says the run closed, not that the clean subgraph
+//!   is large; a protocol that corrupts on every path has almost nothing
+//!   for R3 (or R4) to judge, so read it with the run's coverage.
 //!   R1 also leaves a parked op whose re-run is `Broken`, panics or breaks
 //!   a protocol invariant to the step that really runs it, so in a
 //!   truncated run such an op the bound cut off is not judged. A run the
@@ -304,7 +321,8 @@ pub enum InvariantId {
     /// "Not now" never polls: it changes no protocol state and touches no
     /// wait; no reachable state (in a closed exploration; a quiescent one
     /// in any run) leaves an actor parked and unwoken with no reachable
-    /// wake; a committed publication changes protocol state (otherwise it
+    /// wake, and no weakly fair cycle starves a parked actor whose op would
+    /// answer on it (R4); a committed publication changes protocol state (otherwise it
     /// is a heartbeat); inside an accounted step,
     /// only a committed step's declared [`Effects`] may advance a wait or
     /// call its wake, empty queue or not (so no wake is spurious, and a
