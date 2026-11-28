@@ -5,8 +5,7 @@ use carrick_el1_abi::{
     ZoneTables,
 };
 use carrick_sched_core::{
-    IDLE_SPIN_NS, PREEMPT_SLICE_NS, ShortLockSpin, SwitchedIn, WakeEffects, WakeMechanics,
-    WakerQueue, YieldTurn,
+    IDLE_SPIN_NS, PREEMPT_SLICE_NS, SwitchedIn, WakeEffects, WakeMechanics, WakerQueue, YieldTurn,
 };
 use core::sync::atomic::Ordering;
 
@@ -359,10 +358,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
     ) -> Served {
         let (zone, slot) = (self.zone, self.slot);
         let before = WakerQueue::observe(zone, slot);
-        let guard = zone.short_lock(
-            ZoneTables::bucket_of_with_context(mm, uaddr),
-            &ShortLockSpin,
-        );
+        let guard = zone.futex_bucket(mm, uaddr);
         let mut effects = WakeEffects::default();
         let n = zone.wake_placed(
             &guard,
@@ -438,10 +434,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         ) -> Result<u32, carrick_core::user_copy::CopyOutcome>,
     ) -> Result<Option<Served>, carrick_core::user_copy::CopyOutcome> {
         let (zone, slot) = (self.zone, self.slot);
-        let guard = zone.short_lock(
-            ZoneTables::bucket_of_with_context(mm, uaddr),
-            &ShortLockSpin,
-        );
+        let guard = zone.futex_bucket(mm, uaddr);
         let word = match read_word(self.user, self.task, uaddr) {
             Ok(word) => word,
             Err(refusal) => {

@@ -19,8 +19,7 @@ use carrick_personality_linux::{
     thread::LifecycleThread,
 };
 use carrick_sched_core::{
-    BoundedSpin, Claim, RecordRef, SlotId, ThreadIdentity, WakeEffects, Waker, WakerQueue,
-    ZoneTables,
+    Claim, RecordRef, SlotId, ThreadIdentity, WakeEffects, Waker, WakerQueue, ZoneTables,
 };
 use core::sync::atomic::{AtomicU16, Ordering};
 #[cfg(target_os = "none")]
@@ -117,16 +116,19 @@ pub struct ChildWaitGuard<'a> {
     exit: &'a ChildExitRecord,
 }
 impl<'a> ChildWaitGuard<'a> {
-    fn acquire(zone: &'a ZoneTables, exit: &'a ChildExitRecord) -> Option<Self> {
+    /// The bucket is a short section, like a futex word's: a held one waits
+    /// for its holder, so neither `wait4` nor an exit publication can see
+    /// contention (#3191).
+    fn acquire(zone: &'a ZoneTables, exit: &'a ChildExitRecord) -> Self {
         let parent_mm = exit.parent_mm;
-        Some(Self {
-            bucket: zone.lock(
+        Self {
+            bucket: zone.short_lock(
                 ZoneTables::bucket_of(parent_mm.raw(), CHILD_WAIT_KEY),
-                &BoundedSpin(1024),
-            )?,
+                &carrick_sched_core::ShortLockSpin,
+            ),
             parent_mm,
             exit,
-        })
+        }
     }
 
     #[cfg(target_os = "none")]
@@ -183,7 +185,7 @@ impl ChildExitRecord {
             parent_mm,
         }
     }
-    pub fn lock<'a>(&'a self, zone: &'a ZoneTables) -> Option<ChildWaitGuard<'a>> {
+    pub fn lock<'a>(&'a self, zone: &'a ZoneTables) -> ChildWaitGuard<'a> {
         ChildWaitGuard::acquire(zone, self)
     }
     pub fn publish_exit(&self, guard: &ChildWaitGuard<'_>, status: u8) -> bool {
@@ -355,7 +357,7 @@ mod process_exit_tests {
             assert!(!pointer.is_null());
             std::boxed::Box::from_raw(pointer)
         };
-        let guard = record.lock(&zone).expect("child wait guard");
+        let guard = record.lock(&zone);
         let other = ChildExitRecord::new(carrick_core_abi::EntryMmKey::from_raw(77));
         assert!(!other.publish_exit(&guard, 3));
         assert!(other.reap(&guard, 3).is_none());
@@ -371,6 +373,7 @@ mod process_exit_tests {
     /// waits for the holder and then takes it: main gave up after 1024 spins,
     /// so `wait4` answered EAGAIN and an exit publication went fatal.
     #[test]
+    #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
     fn child_wait_guard_on_a_held_bucket_waits_for_the_release() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
@@ -385,7 +388,7 @@ mod process_exit_tests {
             assert!(!pointer.is_null());
             std::boxed::Box::from_raw(pointer)
         };
-        let held = record.lock(&zone).expect("first child wait guard");
+        let held = record.lock(&zone);
         let entering = AtomicBool::new(false);
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -393,7 +396,7 @@ mod process_exit_tests {
             scope.spawn(move || {
                 entering.store(true, Ordering::Release);
                 let second = record.lock(zone);
-                let published = second.as_ref().map(|guard| record.publish_exit(guard, 5));
+                let published = Some(record.publish_exit(&second, 5));
                 done_tx.send(published).expect("report");
             });
             while !entering.load(Ordering::Acquire) {
@@ -501,6 +504,7 @@ mod process_exit_tests {
     /// same call reads the word under the bucket and answers EAGAIN, with
     /// nothing forwarded.
     #[test]
+    #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
     fn native_futex_wait_on_a_held_bucket_waits_for_the_release_then_decides() {
         use super::*;
         use std::sync::atomic::AtomicBool;
@@ -673,7 +677,10 @@ mod process_exit_tests {
             let seq = zone.next_seq(waiter);
             {
                 let guard = zone
-                    .lock(ZoneTables::bucket_of(Self::MM, key), &BoundedSpin(0))
+                    .lock(
+                        ZoneTables::bucket_of(Self::MM, key),
+                        &carrick_sched_core::BoundedSpin(0),
+                    )
                     .expect("bucket");
                 zone.enqueue(&guard, waiter, seq, Self::MM, key, u32::MAX, 0)
                     .expect("park");
@@ -1029,10 +1036,7 @@ impl NativeLane<'_> {
     fn wake_word(&mut self, mm: u64, address: u64, mask: u32, limit: u32) {
         let (zone, slot) = (self.zone, self.lane.slot);
         let before = WakerQueue::observe(zone, slot);
-        let guard = self.zone.short_lock(
-            ZoneTables::bucket_of(mm, address),
-            &carrick_sched_core::ShortLockSpin,
-        );
+        let guard = self.zone.futex_bucket(mm, address);
         let mut effects = WakeEffects::default();
         let count = self.zone.wake_placed(
             &guard,
@@ -1562,9 +1566,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
         {
             return returned(carrick_syscall_abi::LINUX_ECHILD.guest_retval()); // ECHILD
         }
-        let Some(guard) = crate::process::child_exit().lock(self.zone) else {
-            return returned(carrick_syscall_abi::LINUX_EAGAIN.guest_retval());
-        };
+        let guard = crate::process::child_exit().lock(self.zone);
         if crate::process::child_exit().reaped() {
             return returned(carrick_syscall_abi::LINUX_ECHILD.guest_retval());
         }
@@ -1649,10 +1651,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
             return None;
         }
         let before = WakerQueue::observe(self.zone, self.lane.slot);
-        let guard = committed(
-            crate::process::child_exit().lock(self.zone),
-            LifecycleInvariant::ExitPublication,
-        );
+        let guard = crate::process::child_exit().lock(self.zone);
         committed(
             crate::process::child_exit()
                 .publish_exit(&guard, status)
@@ -1781,11 +1780,11 @@ impl FutexVenue for NativeLane<'_> {
     }
     fn wait(&mut self, wait: FutexWait) -> Option<Self::Served> {
         let key = self.futex_key(wait.address)?;
-        let zone = self.zone;
-        let guard = zone.lock(
-            ZoneTables::bucket_of(wait.mm.raw(), key.scheduler_address()),
-            &BoundedSpin(1024),
-        )?;
+        // A held bucket is the holder's short section: wait for it, never
+        // decline (#3191).
+        let guard = self
+            .zone
+            .futex_bucket(wait.mm.raw(), key.scheduler_address());
         let mut word = 0;
         match UserCopy::atomic_load_u32(self, wait.address, &mut word) {
             carrick_core::user_copy::CopyOutcome::Done => {}
