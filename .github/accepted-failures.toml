@@ -1,0 +1,13 @@
+# Owner-reviewed failures the main-side receipt gate stops carrying (#2818).
+#
+# A main-side gate (`ci-receipt gate --carry-record-dir`) keeps every NEW key
+# blocking on later pushes, re-checked against the base it first failed on,
+# until that comparison no longer shows it. An entry here removes one carried
+# key; it never forgives a fresh NEW key. An entry naming no carried key is
+# reported as inert: remove it. This file's presence also marks the commits
+# whose gates write a record (`gate-<lane>-<sha>-<attempt>`).
+#
+# [[accepted]]
+# key = "test:kvm-tests:<binary>::<test path>"
+# issue = 1234
+# reason = "why this failure is accepted rather than fixed"
