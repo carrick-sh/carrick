@@ -266,13 +266,14 @@ only mechanics (address tags, grant ledger, physical page access).
   good and the fork is refused (`Inventory`, lowered to `EAGAIN`).
 - **Live-children limit.** Each live fork child holds one lifecycle record
   until it is reclaimed. AArch64 has 31 records (one 512 KiB metadata extent,
-  16 KiB per record, first slot unused). x86 CPL0 has **8 records** at
-  metadata offset `0x88000`. A fork beyond the limit while children are
-  alive is refused with a counted `Capacity` refusal (`EAGAIN`), never a
-  hang; this divergence from Linux is the conformance contract
-  `kernel.fork.live-children-limit`. Eight covers sequential fork/wait loops and small pipelines; it
-  should grow (the mapped x86 metadata window has room for about 30 records
-  above the reservations table) once a workload is measured to need it.
+  16 KiB per record, first slot unused). x86 CPL0 boots **8 records** at
+  metadata offset `0x88000`, then draws further records one at a time from a
+  `LifecycleReserve` mapped above the zone in the dynamic metadata aperture
+  (128 records, so 136 live fork children, #3012). A fork beyond the limit
+  while children are alive is refused with a counted `Capacity(Lifecycle)`
+  refusal (`EAGAIN`), never a hang; this divergence from Linux is the
+  conformance contract `kernel.fork.live-children-limit`. Records drawn from
+  carrier memory are #3207, and the AArch64 reserve is #3206.
 - **Not yet verified on KVM.** The x86 path type-checks for
   `x86_64-unknown-linux-gnu` and its shared logic is exercised by VM-free
   tests, but it has not run under KVM.
