@@ -31,6 +31,10 @@ impl<P: Protocol> Protocol for WithSpectator<P> {
     type Violation = P::Violation;
     const NAME: &'static str = P::NAME;
 
+    fn nonblocking(&self, op: Self::Op) -> bool {
+        matches!(op, SpectatorOp::Model(op) if self.0.nonblocking(op))
+    }
+
     fn init(&self) -> Self::State {
         self.0.init()
     }
@@ -129,6 +133,10 @@ impl Protocol for Gate {
     type Op = GateOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-gate";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> GateState {
         GateState::default()
@@ -233,6 +241,10 @@ impl Protocol for SplitProbe {
     type Op = SplitOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-split-probe";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> SplitState {
         SplitState::default()
@@ -369,6 +381,10 @@ impl Protocol for FuturePark {
     type Op = ();
     type Violation = Never;
     const NAME: &'static str = "adversarial-future-park";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) {}
     fn enabled(&self, _: &(), out: &mut Vec<()>) {
@@ -524,6 +540,10 @@ impl Protocol for Queue {
     type Op = QueueOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-wake-all";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> QueueState {
         QueueState::default()
@@ -686,6 +706,10 @@ impl Protocol for Requeue {
     type Violation = Never;
     const NAME: &'static str = "adversarial-requeue";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> KickState {
         KickState::default()
     }
@@ -819,6 +843,10 @@ impl Protocol for Resources {
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-shared-wait";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> ResourcesState {
         ResourcesState::default()
     }
@@ -910,6 +938,10 @@ impl Protocol for Lookup {
     type Violation = Never;
     const NAME: &'static str = "adversarial-lookup";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Self::State {
         (false, false)
     }
@@ -987,6 +1019,10 @@ impl Protocol for Heartbeat {
     type Op = HeartbeatOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-heartbeat";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> u64 {
         0
@@ -1095,6 +1131,10 @@ impl Protocol for Payment {
     type Op = RetryOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-rerun-payment";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> PaymentState {
         PaymentState::default()
@@ -1227,7 +1267,6 @@ fn a_close_that_leaves_a_waiter_on_a_second_queue_is_found_while_others_run() {
 
 /// KAT 25. Expect I2 at step 2 when a blocking Take answers Declined.
 #[test]
-#[ignore = "needs V6 (Protocol::nonblocking), #3181 follow-up"]
 fn a_blocking_refusal_labelled_declined_is_still_a_refusal() {
     mutant::with(AdversarialMutant::DeclinedWhileBlocking, || {
         assert_eq!(killed_by(&Toy, Bound::depth(9), I2), 2);
@@ -1260,6 +1299,10 @@ impl Protocol for BadRead {
     type Op = ReadOp;
     type Violation = Never;
     const NAME: &'static str = "adversarial-corrupt-read";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> bool {
         false
@@ -1365,6 +1408,10 @@ impl Protocol for Optimistic {
     type Op = usize;
     type Violation = CounterOverflow;
     const NAME: &'static str = "adversarial-optimistic-retry";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> OptimisticState {
         OptimisticState::default()
