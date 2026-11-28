@@ -2421,10 +2421,10 @@ impl Executor<'_> {
         }
         let source = self.leaf_at(source_va)?;
         if source != 0
-            && !matches!(
+            && (!matches!(
                 el1_private_leaf_state(source),
                 El1PrivateLeafState::Prepared | El1PrivateLeafState::Resident
-            )
+            ) || !super::relink_stageable(source))
         {
             return Err(DescriptorRefusal::NotPrivateAnonymous);
         }
