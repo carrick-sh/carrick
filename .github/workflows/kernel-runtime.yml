@@ -48,6 +48,14 @@ on:
         description: "Fixtures only: the exact 40-hex commit SHA to publish signed-fixtures-<sha> for (empty = normal dispatch)"
         type: string
         default: ''
+      # Carried failures (#2818, #3234): a full owner dispatch of main seeds
+      # the gate records only when asked. A seed record carries nothing, and
+      # the newest judged run wins, so a routine dispatch that seeded would
+      # silently drop every key the push's gate carried.
+      seed_gate_records:
+        description: "Reset the carried-failure gate: write empty gate records for this main commit (default: no)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -1575,9 +1583,11 @@ jobs:
           path: gate-record/gate-record.json
           if-no-files-found: error
 
-  # Carried failures (#2818): an owner dispatch of main seeds the gate. Its
-  # receipt becomes a baseline with nothing carried, the owner's reset point
-  # when no judged base is in reach (a `NoBaseline` gate says so).
+  # Carried failures (#2818): an owner dispatch of main with
+  # `seed_gate_records` seeds the gate. Its receipt becomes a baseline with
+  # nothing carried, the owner's reset point when no judged base is in reach
+  # (a `NoBaseline` gate says so). Without the input a dispatch writes no
+  # record, and the push run's record stays the base (#3234).
   seed-gate-records:
     name: Seed gate records (owner dispatch)
     permissions:
@@ -1588,7 +1598,7 @@ jobs:
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' && github.actor == 'tjfontaine' &&
           github.triggering_actor == 'tjfontaine' && inputs.scoreboard_branch == '' &&
-          inputs.fixtures_sha == '' }}
+          inputs.fixtures_sha == '' && inputs.seed_gate_records }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:

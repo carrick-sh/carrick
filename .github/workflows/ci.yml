@@ -2953,7 +2953,8 @@ jobs:
       - cross-check-netbsd
       - cross-check-macos
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A backstop only: every step here reuses this run's prebuilt xtask.
+    timeout-minutes: 10
     # Reads this workflow's runs to recognize supersession (#1283), and the
     # pull request's files and reviews for owner-approved files (#2818).
     permissions:
@@ -3005,6 +3006,16 @@ jobs:
       # `.github/accepted-failures.toml` changes only with the CODEOWNERS
       # owner's approval on the PR head. An approval given after this run
       # needs a re-run of ci-ok to count.
+      # This run's prebuilt xtask (`xtask-build`, which ci-ok needs): a cold
+      # `just xtask` build here took minutes of this job's budget (#3234).
+      - name: Download xtask for the owner-approval check
+        id: approval-xtask
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: xtask-linux-x64
+          path: ${{ runner.temp }}/approval-xtask
       - name: Require the owner's approval for owner-approved files
         if: github.event_name == 'pull_request'
         env:
@@ -3016,7 +3027,16 @@ jobs:
           set -euo pipefail
           gh api --paginate "repos/$CI_REPOSITORY/pulls/$CI_PR/files?per_page=100" --jq '.[].filename' > "$RUNNER_TEMP/pr-files.txt"
           gh api --paginate "repos/$CI_REPOSITORY/pulls/$CI_PR/reviews?per_page=100" > "$RUNNER_TEMP/pr-reviews.json"
-          just xtask ci-owner-approval --files "$RUNNER_TEMP/pr-files.txt" \
+          xtask="$RUNNER_TEMP/approval-xtask/carrick-xtask"
+          if [[ -f "$xtask" ]]; then
+            chmod +x "$xtask"
+          else
+            # No prebuilt xtask (its job did not run): ci-ok's verdict step
+            # judges that job; this check still runs, built here.
+            echo "::warning title=Owner approval::no xtask-linux-x64 artifact; building xtask"
+            xtask=(just xtask)
+          fi
+          "${xtask[@]}" ci-owner-approval --files "$RUNNER_TEMP/pr-files.txt" \
             --reviews "$RUNNER_TEMP/pr-reviews.json" --head-sha "$CI_HEAD_SHA"
       - name: Require every applicable job to succeed
         env:
