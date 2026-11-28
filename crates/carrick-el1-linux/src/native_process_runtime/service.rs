@@ -539,7 +539,13 @@ pub(super) struct PendingService<'a> {
 /// operation slot, and the scheduler refuses a park while it is occupied
 /// (`Occupied`), so a service never mints a second token beside an
 /// installed one (#3247).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub(super) enum ServiceOperationCustody {
     /// The slot was empty: the service mints its own token (record id,
     /// request sequence), and its resume consumes that exact token.
