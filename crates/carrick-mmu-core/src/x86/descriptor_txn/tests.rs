@@ -2875,3 +2875,169 @@ fn relink_refuses_the_cow_copy_window() {
     }
     assert_eq!(*words.words.borrow(), before);
 }
+
+/// The live entries of a [`Words`] image, shared by two threads: a mover
+/// that runs the edit and a sibling CPU that walks it. After each live store
+/// the mover runs `after_store`, the sibling's turn.
+struct SharedWords<'a> {
+    words: BTreeMap<u64, std::sync::atomic::AtomicU64>,
+    after_store: &'a (dyn Fn() + Sync),
+}
+impl SharedWords<'_> {
+    fn entry(&self, pa: u64) -> Result<&std::sync::atomic::AtomicU64, DescriptorRefusal> {
+        self.words.get(&pa).ok_or(DescriptorRefusal::MissingTable)
+    }
+}
+impl LiveDescriptorWords for SharedWords<'_> {
+    fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+        Ok(self.entry(pa)?.load(std::sync::atomic::Ordering::Acquire))
+    }
+    fn compare_exchange(
+        &self,
+        pa: u64,
+        before: u64,
+        after: u64,
+    ) -> Result<bool, DescriptorRefusal> {
+        use std::sync::atomic::Ordering;
+        let ok = self
+            .entry(pa)?
+            .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if ok {
+            (self.after_store)();
+        }
+        Ok(ok)
+    }
+    fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+        self.entry(pa)?
+            .store(value, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    fn publish_barrier(&self) {}
+    fn invalidate_range(&self, _: u64, _: u64) {}
+}
+
+/// #2611, T9: under Linux an `mremap` destination is valid only when the
+/// call returns, so a sibling thread must never reach a partly moved row.
+/// The mover holds the exact-MM editor across the relink, the custody commit
+/// and the expose. After every store of the relink, a sibling CPU walks the
+/// destination with the production translation: no page translates (each
+/// touch faults), and the fault path finds the editor held. It waits on the
+/// editor and then reaches the moved row, word for word.
+#[test]
+fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex, PoisonError, TryLockError};
+
+    let (source_words, source) = relink_source();
+    let dst = RELINK_SRC + 16 * PAGE;
+    let gate = Barrier::new(2);
+    let relinking = AtomicBool::new(true);
+    let done = AtomicBool::new(false);
+    let stores = AtomicUsize::new(0);
+    let turn = || {
+        if relinking.load(Ordering::Acquire) {
+            stores.fetch_add(1, Ordering::AcqRel);
+            gate.wait();
+            gate.wait();
+        }
+    };
+    let words = SharedWords {
+        words: source_words
+            .words
+            .borrow()
+            .iter()
+            .map(|(&pa, &word)| (pa, AtomicU64::new(word)))
+            .collect(),
+        after_store: &turn,
+    };
+    let reachable =
+        |va: u64| translate(&words, root(0x1000), UserVa::new(va), Access::Read, true).ok();
+    let leaf = |va: u64| {
+        read_terminal_descriptor(&words, root(0x1000), UserVa::new(va)).map_or(0, |(leaf, _)| leaf)
+    };
+    let editor = Mutex::new(());
+    // (store number, destination page) a sibling reached pre-commit.
+    let reached = Mutex::new(Vec::new());
+    let staged_seen = AtomicUsize::new(0);
+    let run_shared = |op| {
+        execute_descriptor_txn(
+            &words,
+            &txn(op, &[]),
+            root(0x1000),
+            &mut InlineJournal::new(),
+        )
+        .outcome
+    };
+    std::thread::scope(|scope| {
+        let held = editor.lock().unwrap();
+        let sibling = scope.spawn(|| {
+            let mut turns = 0;
+            let fault_found_the_editor_held = loop {
+                gate.wait();
+                let finished = done.load(Ordering::Acquire);
+                for page in 0..4u64 {
+                    let va = dst + page * PAGE;
+                    if reachable(va).is_some() {
+                        reached.lock().unwrap().push((turns, page));
+                    }
+                    if relink_staged(leaf(va)) {
+                        staged_seen.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                turns += 1;
+                if finished {
+                    let held = matches!(editor.try_lock(), Err(TryLockError::WouldBlock));
+                    gate.wait();
+                    break held;
+                }
+                gate.wait();
+            };
+            // The fault path waits on the editor, then the row is there:
+            // the words the source held.
+            let _editor = editor.lock().unwrap_or_else(PoisonError::into_inner);
+            let seen: [u64; 4] = core::array::from_fn(|page| leaf(dst + page as u64 * PAGE));
+            let translated = [0u64, 1].map(|page| reachable(dst + page * PAGE));
+            (turns, fault_found_the_editor_held, seen, translated)
+        });
+        let DescriptorOutcome::Applied { stores: moved, .. } = run_shared(relink(dst)) else {
+            panic!("the relink applies");
+        };
+        relinking.store(false, Ordering::Release);
+        done.store(true, Ordering::Release);
+        gate.wait();
+        gate.wait();
+        assert_eq!(
+            *reached.lock().unwrap(),
+            Vec::<(usize, u64)>::new(),
+            "a sibling reached a destination page before the commit"
+        );
+        assert_eq!(stores.load(Ordering::Acquire), moved);
+        assert!(
+            staged_seen.load(Ordering::Acquire) > 0,
+            "the sibling saw the staged row"
+        );
+        // Here the move's custody commit (`TransferRange::commit`) runs
+        // under the same editor; then the destination is exposed, and the
+        // editor released.
+        assert!(matches!(
+            run_shared(DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE))),
+            DescriptorOutcome::Applied {
+                drain: TranslationDrain::NotRequired,
+                ..
+            }
+        ));
+        drop(held);
+        let (turns, held, seen, translated) = sibling.join().unwrap();
+        assert_eq!(turns, moved + 1);
+        assert!(held, "the sibling's fault found the move's editor held");
+        assert_eq!(seen, source.map(relinked), "the moved row, word for word");
+        assert_eq!(
+            translated,
+            [Some(FrameGpa::new(0x800000)), Some(FrameGpa::new(0x801000))]
+        );
+    });
+    for page in 0..4u64 {
+        assert_eq!(leaf(RELINK_SRC + page * PAGE), 0, "source page {page}");
+    }
+}
