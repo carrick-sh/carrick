@@ -3032,9 +3032,9 @@ pub fn positively_resolved(key: &str, candidate: &AcceptReceipt, retired: &[Stri
 /// with this candidate, the same `diff_trees` rule as the fresh one. A key
 /// still NEW there stays carried and keeps its first base; a key gone from
 /// it resolves only on [`positively_resolved`] evidence. A base that can't
-/// be re-checked, or more than [`MAX_CARRIED_BASES`] of them, keeps its keys
-/// carried, so the gate stays red and still leaves a record: the way out is
-/// a fix or an owner-reviewed acceptance, never a lost key.
+/// be re-checked keeps its keys carried. Each gate checks up to
+/// [`MAX_CARRIED_BASES`] bases in SHA order and defers the rest, so resolving
+/// bases makes room for the deferred checks on later gates.
 pub fn carry_unresolved(
     fresh: &ReceiptDiff,
     base_sha: &str,
@@ -3068,20 +3068,26 @@ pub fn carry_unresolved(
             ));
         }
     }
+    // Records map keys to base SHAs without recording base chronology.
+    // The map's SHA order gives the same bounded selection on every run.
     if by_base.len() > MAX_CARRIED_BASES {
+        let mut bases = by_base.keys().copied();
+        let rechecked = bases.by_ref().take(MAX_CARRIED_BASES).collect::<Vec<_>>();
+        let deferred = bases.collect::<Vec<_>>();
         verdict.notes.push(format!(
-            "{} distinct unresolved bases exceed the bound of {MAX_CARRIED_BASES} ({}); every carried key stays unresolved without a re-check. Fix them or accept them in {ACCEPTED_FAILURES_PATH}",
+            "{} distinct unresolved bases exceed the bound of {MAX_CARRIED_BASES}; re-checking {}; carrying {} without a re-check",
             by_base.len(),
-            by_base.keys().copied().collect::<Vec<_>>().join(", ")
+            rechecked.join(", "),
+            deferred.join(", "),
         ));
-        for (base, keys) in by_base {
+    }
+    for (index, (base, keys)) in by_base.into_iter().enumerate() {
+        if index >= MAX_CARRIED_BASES {
             for key in keys {
                 verdict.carry(key, base);
             }
+            continue;
         }
-        return verdict;
-    }
-    for (base, keys) in by_base {
         let check = if base == base_sha {
             Ok(fresh.clone())
         } else {
