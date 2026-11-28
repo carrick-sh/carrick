@@ -505,7 +505,6 @@ pub fn plan_descriptor_txn<W: LiveDescriptorWords + ?Sized>(
             size: LeafSize::Page,
             ..
         } => return Err(DescriptorRefusal::BadRange),
-        DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
         DescriptorOp::Relink { src, dst } => {
             let target = PageSpan::new(dst, src.len);
             // The COW copy window is Carrick's, never a guest range: no move
@@ -628,6 +627,8 @@ const FLAGS: u64 = PRESENT
     | PRIVATE
     | MAY_EXEC
     | NO_ACCESS
+    | RELINK_STAGED
+    | RELINK_WAS_PRESENT
     | NX;
 fn validate_entry(entry: u64, level: usize) -> Result<(), DescriptorRefusal> {
     if entry & !(ADDRESS | FLAGS) != 0 || (level == 0 && entry & HUGE != 0) {
@@ -647,6 +648,12 @@ fn validate_entry(entry: u64, level: usize) -> Result<(), DescriptorRefusal> {
     }
     // A no-access leaf is private custody that no CPL can reach.
     if entry & NO_ACCESS != 0 && entry & (PRESENT | PRIVATE | RETIRED | COW) != PRIVATE {
+        return Err(DescriptorRefusal::Malformed);
+    }
+    // A staged relink leaf is a not-present private PT word.
+    if entry & (RELINK_STAGED | RELINK_WAS_PRESENT) != 0
+        && (level != 3 || entry & (RELINK_STAGED | PRIVATE | PRESENT) != RELINK_STAGED | PRIVATE)
+    {
         return Err(DescriptorRefusal::Malformed);
     }
     Ok(())
@@ -684,6 +691,10 @@ pub fn private_leaf_state(entry: u64) -> carrick_guest_arch::El1PrivateLeafState
     use carrick_guest_arch::El1PrivateLeafState;
     if entry & PRIVATE == 0 {
         El1PrivateLeafState::Unowned
+    } else if relink_staged(entry) {
+        // In flight under the exact-MM editor: no other edit or decode may
+        // act on its custody until the move exposes it.
+        El1PrivateLeafState::Malformed
     } else if entry & PRESENT != 0
         || entry & (NO_ACCESS | PREPARED | RETIRED) == NO_ACCESS && entry & ADDRESS != 0
     {
@@ -700,6 +711,31 @@ pub fn private_leaf_state(entry: u64) -> carrick_guest_arch::El1PrivateLeafState
 /// Whether `entry` is a relinked destination leaf not yet exposed.
 pub fn relink_staged(entry: u64) -> bool {
     entry & (PRESENT | RELINK_STAGED) == RELINK_STAGED
+}
+
+/// The staged form of a private source PT word: every bit kept, `PRESENT`
+/// moved into [`RELINK_WAS_PRESENT`], and the staged tag set.
+fn stage_relink(entry: u64) -> u64 {
+    (entry & !PRESENT)
+        | RELINK_STAGED
+        | if entry & PRESENT != 0 {
+            RELINK_WAS_PRESENT
+        } else {
+            0
+        }
+}
+
+/// The word a staged leaf held at its source, or `None` if `entry` is not
+/// a staged leaf.
+fn expose_relink(entry: u64) -> Option<u64> {
+    relink_staged(entry).then_some(
+        (entry & !(RELINK_STAGED | RELINK_WAS_PRESENT))
+            | if entry & RELINK_WAS_PRESENT != 0 {
+                PRESENT
+            } else {
+                0
+            },
+    )
 }
 
 /// Arm fork COW on one terminal. Every leaf that is writable now, or that
@@ -839,13 +875,19 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
                             ..
                         }
                         | DescriptorOp::ProtectWindow { .. }
+                        | DescriptorOp::ExposeRelink(_)
                 ))
         {
             return Ok(remaining.min(bytes - (va & (bytes - 1))));
         }
-        if self.walk != Walk::Span && level > 0 && level < 3 && entry & HUGE != 0 {
+        if (self.walk != Walk::Span || matches!(self.txn.op, DescriptorOp::ExposeRelink(_)))
+            && level > 0
+            && level < 3
+            && entry & HUGE != 0
+        {
             // A move never splits a block: a destination block is occupied,
-            // and a source block is no private page.
+            // and a source block (or one met by the expose) is no private
+            // page.
             return Err(match self.walk {
                 Walk::RelinkInstall { .. } => DescriptorRefusal::Occupied,
                 _ => DescriptorRefusal::NotPrivateAnonymous,
@@ -1079,7 +1121,11 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
                 Walk::RelinkClear => relink_clear(entry)?,
                 Walk::Span => return Err(DescriptorRefusal::Malformed),
             },
-            DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
+            // Only a staged leaf is exposed, to the exact word its source
+            // held; any other leaf was never this move's.
+            DescriptorOp::ExposeRelink(_) => {
+                expose_relink(entry).ok_or(DescriptorRefusal::NotPrivateAnonymous)?
+            }
         };
         check_leaf_privilege_matches_range(UserVa::new(self.base + offset), new)?;
         self.set(slot, new)
@@ -1106,8 +1152,9 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
 
     /// The word a relink installs at an empty destination page: the source
     /// page's word, verbatim (frame, permissions, ceilings and `COW`), with
-    /// the walker bits a present source may still gain until its clear. A
-    /// lazy source page installs nothing.
+    /// the walker bits a present source may still gain until its clear, in
+    /// its staged form, so no walk reaches it before the expose. A lazy
+    /// source page installs nothing.
     fn relink_install(&mut self, entry: u64, source_va: u64) -> Result<u64, DescriptorRefusal> {
         if entry != 0 {
             return Err(DescriptorRefusal::Occupied);
@@ -1117,11 +1164,11 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
             return Ok(0);
         }
         relink_clear(source)?;
-        Ok(if source & PRESENT != 0 {
+        Ok(stage_relink(if source & PRESENT != 0 {
             source | WALKER_SET
         } else {
             source
-        })
+        }))
     }
     fn coalesced(&mut self, entry: u64, level: usize) -> Result<u64, DescriptorRefusal> {
         if entry & PRESENT == 0 || entry & HUGE != 0 {
