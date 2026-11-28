@@ -259,7 +259,17 @@ pub enum DescriptorOp {
     /// empty, and every source terminal must be a private page (prepared or
     /// resident, COW-armed or not), never a block or a foreign leaf. Both
     /// walks share one journal, so a failure restores both spans.
+    ///
+    /// The destination words are written staged (#2611): not valid, so no
+    /// translation reaches a partly moved row. A sibling's touch faults and
+    /// waits on the exact-MM editor that holds the move; only
+    /// [`DescriptorOp::ExposeRelink`], after the custody commit, makes them
+    /// valid. Before that, the journal undoes both spans as for any edit.
     Relink { src: PageSpan, dst: u64 },
+    /// Make each staged relink leaf in the span the exact word its source
+    /// held, valid where the source was. An empty page is a lazy page and
+    /// stays empty; any other leaf is refused before the first store.
+    ExposeRelink(PageSpan),
 }
 
 /// Permissions of a populated alias. Deferred backing retains its output
@@ -543,6 +553,7 @@ impl DescriptorOp {
     const KIND_TERMINAL: u64 = 6;
     const KIND_MAP_ALIAS: u64 = 7;
     const KIND_RELINK: u64 = 8;
+    const KIND_EXPOSE_RELINK: u64 = 9;
 
     /// The complete semantic span this operation may edit.
     #[must_use]
@@ -551,6 +562,7 @@ impl DescriptorOp {
             Self::Prepare { publication, .. } => PageSpan::new(publication.va, publication.len),
             Self::Publish { span, .. }
             | Self::Retire(span)
+            | Self::ExposeRelink(span)
             | Self::Terminal { span, .. }
             | Self::MapAlias { span, .. } => span,
             Self::Protect(edit) => PageSpan::new(edit.va, edit.len),
@@ -590,6 +602,7 @@ impl DescriptorOp {
             Self::Terminal { .. } => Self::KIND_TERMINAL,
             Self::MapAlias { .. } => Self::KIND_MAP_ALIAS,
             Self::Relink { .. } => Self::KIND_RELINK,
+            Self::ExposeRelink(_) => Self::KIND_EXPOSE_RELINK,
         }
     }
 
@@ -652,6 +665,7 @@ impl DescriptorOp {
                 0,
             ],
             Self::Relink { src, dst } => [src.va, src.len, dst, 0, 0, 0],
+            Self::ExposeRelink(span) => [span.va, span.len, 0, 0, 0, 0],
         };
         (self.kind(), payload)
     }
@@ -725,6 +739,9 @@ impl DescriptorOp {
                 src: PageSpan::new(payload[0], payload[1]),
                 dst: payload[2],
             }),
+            Self::KIND_EXPOSE_RELINK if payload[2..] == [0; 4] => {
+                Some(Self::ExposeRelink(PageSpan::new(payload[0], payload[1])))
+            }
             _ => None,
         }
     }
@@ -2668,6 +2685,7 @@ impl Executor<'_> {
             DescriptorOp::Terminal { .. } => Err(DescriptorRefusal::Malformed),
             // A relink takes its own two walks, above.
             DescriptorOp::Relink { .. } => Err(DescriptorRefusal::Malformed),
+            DescriptorOp::ExposeRelink(_) => Err(DescriptorRefusal::BadEncoding),
         }
     }
 }
@@ -2728,6 +2746,7 @@ fn validate_op(op: &DescriptorOp) -> Result<(), DescriptorRefusal> {
                     .is_some_and(|end| end <= PA_MASK_4KIB + PT_PAGE)
         }
         DescriptorOp::Protect(_) | DescriptorOp::Retire(_) => true,
+        DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
         DescriptorOp::Relink { src, dst } => {
             let target = PageSpan::new(dst, src.len);
             if copy_window::overlaps_cow_copy_window(target.va, target.len) {
@@ -6356,6 +6375,189 @@ mod tests {
             assert!(verified.unused_table_grants().is_empty());
             assert_eq!(verified.prepared_backing(), None);
             assert_eq!(verified.cow_repoint(), None);
+        }
+
+        /// The live arena of a [`TestWords`] image, shared by two threads: a
+        /// mover that runs the edit and a sibling vCPU that walks it. After
+        /// each live store the mover runs `after_store`, the sibling's turn.
+        struct SharedWords<'a> {
+            words: Vec<AtomicU64>,
+            after_store: &'a (dyn Fn() + Sync),
+        }
+
+        impl SharedWords<'_> {
+            fn word(&self, pa: u64) -> u64 {
+                self.words[TestWords::index(pa)].load(Ordering::Acquire)
+            }
+
+            /// What a sibling's hardware walk of `va` reaches: the valid L3
+            /// leaf, or `None` where the walk faults (no valid descriptor).
+            fn translation(&self, va: u64) -> Option<u64> {
+                let idx = indices(va);
+                let mut table = ROOT;
+                for (level, index) in idx.iter().take(3).enumerate() {
+                    let descriptor = self.word(table + *index as u64 * 8);
+                    if !crate::aarch64::descriptor_is_valid(descriptor)
+                        || !is_table(descriptor, level)
+                    {
+                        return None;
+                    }
+                    table = descriptor & PA_MASK_TABLE;
+                }
+                let leaf = self.word(table + idx[3] as u64 * 8);
+                crate::aarch64::descriptor_is_valid(leaf).then_some(leaf)
+            }
+
+            /// The raw L3 word at `va` under the fixture's L3 table.
+            fn leaf(&self, va: u64) -> u64 {
+                self.word(leaf_pa(va))
+            }
+        }
+
+        impl LiveDescriptorWords for SharedWords<'_> {
+            fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+                if pa < ROOT || pa >= ROOT + (PAGES as u64) * PT_PAGE || !pa.is_multiple_of(8) {
+                    return Err(DescriptorRefusal::TableOutsidePrimary);
+                }
+                Ok(self.word(pa))
+            }
+            fn compare_exchange(
+                &self,
+                pa: u64,
+                current: u64,
+                new: u64,
+            ) -> Result<bool, DescriptorRefusal> {
+                self.load(pa)?;
+                let ok = self.words[TestWords::index(pa)]
+                    .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                if ok {
+                    (self.after_store)();
+                }
+                Ok(ok)
+            }
+            fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+                self.load(pa)?;
+                self.words[TestWords::index(pa)].store(value, Ordering::Release);
+                Ok(())
+            }
+            fn publish_barrier(&self) {}
+            fn invalidate_range(&self, _: u64, _: u64) {}
+        }
+
+        /// #2611, T9: under Linux an `mremap` destination is valid only when
+        /// the call returns, so a sibling thread must never reach a partly
+        /// moved row. The mover holds the exact-MM editor across the relink,
+        /// the custody commit and the expose. After every store of the
+        /// relink, a sibling vCPU walks the destination: no page translates
+        /// (each touch faults), and the fault path finds the editor held. It
+        /// waits on the editor and then reaches the moved row, word for word.
+        #[test]
+        fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
+            use std::sync::{Barrier, Mutex, PoisonError, TryLockError};
+
+            let (source_words, source) = relink_source();
+            let dst = VA + 16 * PT_PAGE;
+            let gate = Barrier::new(2);
+            let relinking = AtomicBool::new(true);
+            let done = AtomicBool::new(false);
+            let stores = AtomicUsize::new(0);
+            let turn = || {
+                if relinking.load(Ordering::Acquire) {
+                    stores.fetch_add(1, Ordering::AcqRel);
+                    gate.wait();
+                    gate.wait();
+                }
+            };
+            let words = SharedWords {
+                words: source_words
+                    .image()
+                    .into_iter()
+                    .map(AtomicU64::new)
+                    .collect(),
+                after_store: &turn,
+            };
+            let editor = Mutex::new(());
+            // (store number, destination page) a sibling reached pre-commit.
+            let reached = Mutex::new(Vec::new());
+            let staged_seen = AtomicUsize::new(0);
+            let run_shared = |op| {
+                let mut journal = InlineJournal::new();
+                execute_descriptor_op(
+                    &words,
+                    SubstrateGpa(ROOT),
+                    op,
+                    &TableGrants::NONE,
+                    &mut journal,
+                )
+            };
+            std::thread::scope(|scope| {
+                let held = editor.lock().unwrap();
+                let sibling = scope.spawn(|| {
+                    let mut turns = 0;
+                    let fault_found_the_editor_held = loop {
+                        gate.wait();
+                        let finished = done.load(Ordering::Acquire);
+                        for page in 0..4u64 {
+                            let va = dst + page * PT_PAGE;
+                            if words.translation(va).is_some() {
+                                reached.lock().unwrap().push((turns, page));
+                            }
+                            if crate::aarch64::terminal_descriptor_is_relink_staged(words.leaf(va))
+                            {
+                                staged_seen.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        turns += 1;
+                        if finished {
+                            let held = matches!(editor.try_lock(), Err(TryLockError::WouldBlock));
+                            gate.wait();
+                            break held;
+                        }
+                        gate.wait();
+                    };
+                    // The fault path waits on the editor, then the row is
+                    // there: the words the source held.
+                    let _editor = editor.lock().unwrap_or_else(PoisonError::into_inner);
+                    let seen: [u64; 4] =
+                        core::array::from_fn(|page| words.leaf(dst + page as u64 * PT_PAGE));
+                    let reachable = [0u64, 1].map(|page| words.translation(dst + page * PT_PAGE));
+                    (turns, fault_found_the_editor_held, seen, reachable)
+                });
+                let moved = applied(run_shared(relink(dst)));
+                relinking.store(false, Ordering::Release);
+                done.store(true, Ordering::Release);
+                gate.wait();
+                gate.wait();
+                assert_eq!(
+                    *reached.lock().unwrap(),
+                    Vec::<(usize, u64)>::new(),
+                    "a sibling reached a destination page before the commit"
+                );
+                assert_eq!(stores.load(Ordering::Acquire), moved.live_stores as usize);
+                assert!(
+                    staged_seen.load(Ordering::Acquire) > 0,
+                    "the sibling saw the staged row"
+                );
+                // Here the move's custody commit (`TransferRange::commit`)
+                // runs under the same editor; then the destination is
+                // exposed, and the editor released.
+                let exposed = applied(run_shared(DescriptorOp::ExposeRelink(PageSpan::new(
+                    dst,
+                    4 * PT_PAGE,
+                ))));
+                assert!(!exposed.flush_required, "invalid -> valid needs no flush");
+                drop(held);
+                let (turns, held, seen, reachable) = sibling.join().unwrap();
+                assert_eq!(turns, moved.live_stores as usize + 1);
+                assert!(held, "the sibling's fault found the move's editor held");
+                assert_eq!(seen, source, "the moved row, word for word");
+                assert_eq!(reachable, [Some(source[0]), Some(source[1])]);
+            });
+            for page in 0..4u64 {
+                assert_eq!(words.leaf(VA + page * PT_PAGE), 0, "source page {page}");
+            }
         }
     }
 }
