@@ -5708,10 +5708,17 @@ fn run_crossing_fixture(
             .timeout(Duration::from_secs(5))
             .output()
             .expect("run native x86 Linux oracle");
-        assert_eq!(
-            std::fs::read_dir(&work).unwrap().count(),
-            0,
-            "{fixture} must remove what it creates"
+        // Name what was left and how the oracle ended: its exit code is the
+        // first step whose result differed, which says why it never reached
+        // its cleanup.
+        let left: Vec<String> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{fixture} must remove what it creates: left {left:?} in {}; native oracle {output:?}",
+            work.display()
         );
         output
     }
