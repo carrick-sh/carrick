@@ -6537,3 +6537,336 @@ fn a_lock_release_owing_a_scan_pass_cannot_be_dropped_undelivered() {
     assert!(passes.owes(OTHER), "the release owes the enrolled scan");
     drop(passes);
 }
+
+/// A durable wake a [`ScriptedIdle`] publishes once its slot is IdleWfi,
+/// between the publication and the final recheck.
+#[derive(Clone, Copy)]
+enum LateWake {
+    Resched,
+    HostWork,
+    OwedKick,
+    /// The venue's own reason to stay awake (ARM: an affinity that now
+    /// excludes this CPU), read by [`IdleVenue::recheck_refuses`].
+    VenueRefusal,
+}
+
+/// A scripted [`IdleVenue`] that records each step of an [`idle_pass`] and
+/// the slot's state when it halts.
+struct ScriptedIdle<'z> {
+    zone: &'z ZoneTables,
+    slot: SlotId,
+    log: Vec<&'static str>,
+    leave: bool,
+    executor: bool,
+    poll: bool,
+    host_work: bool,
+    kicks_sent: bool,
+    refuses: bool,
+    halted_in: Option<SlotState>,
+    /// Queued on the slot by the drain: work whose vector the drain takes.
+    queue_at_drain: Option<RecordId>,
+    /// Queued on the slot while it gets ready to sleep: work that makes the
+    /// IdleWfi publication refuse.
+    queue_at_sleep: Option<RecordId>,
+    /// Published at the `IdlePublished` stop, with the slot IdleWfi.
+    late_wake: Option<LateWake>,
+    /// The slot's state when the final recheck read the host-work word.
+    host_work_read_in: core::cell::Cell<Option<SlotState>>,
+}
+
+impl<'z> ScriptedIdle<'z> {
+    fn new(zone: &'z ZoneTables, slot: SlotId) -> Self {
+        Self {
+            zone,
+            slot,
+            log: Vec::new(),
+            leave: false,
+            executor: false,
+            poll: false,
+            host_work: false,
+            kicks_sent: true,
+            refuses: false,
+            halted_in: None,
+            queue_at_drain: None,
+            queue_at_sleep: None,
+            late_wake: None,
+            host_work_read_in: core::cell::Cell::new(None),
+        }
+    }
+}
+
+impl IdleVenue for ScriptedIdle<'_> {
+    fn drain(&mut self) {
+        self.log.push("drain");
+        if let Some(record) = self.queue_at_drain.take() {
+            assert!(
+                self.zone
+                    .requeue_preempted(self.slot, record, &OwedPasses::new())
+                    .is_queued()
+            );
+        }
+    }
+    fn leaves_for_host(&mut self) -> bool {
+        self.log.push("leaves_for_host");
+        self.leave
+    }
+    fn expire_timers(&mut self) {
+        self.log.push("expire_timers");
+    }
+    fn deliver(&mut self, passes: OwedPasses) {
+        // Logged, so the exact order pins the publication's passes as sent
+        // before the slot sleeps (#3117).
+        self.log.push("deliver");
+        passes.fold_into(&mut WakeEffects::default());
+    }
+    fn leaves_for_executor(&self) -> bool {
+        self.executor
+    }
+    fn keep_polling(&mut self) -> bool {
+        self.log.push("keep_polling");
+        self.poll
+    }
+    fn prepare_sleep(&mut self) {
+        self.log.push("prepare_sleep");
+        if let Some(record) = self.queue_at_sleep.take() {
+            assert!(
+                self.zone
+                    .requeue_preempted(self.slot, record, &OwedPasses::new())
+                    .is_queued()
+            );
+        }
+    }
+    fn sleep_published(&mut self) {
+        self.log.push("sleep_published");
+    }
+    fn recheck_refuses(&mut self) -> bool {
+        self.log.push("recheck_refuses");
+        self.refuses
+    }
+    fn host_work_pending(&self) -> bool {
+        self.host_work_read_in
+            .set(Some(self.zone.slot(self.slot).state()));
+        self.host_work
+    }
+
+    fn owed_kicks_sent(&mut self) -> bool {
+        self.log.push("owed_kicks_sent");
+        self.kicks_sent
+    }
+    fn halt(&mut self) {
+        self.log.push("halt");
+        self.halted_in = Some(self.zone.slot(self.slot).state());
+    }
+    fn rejoin(&mut self) {
+        self.log.push("rejoin");
+        self.zone.leave_idle(self.slot);
+    }
+    fn end_pass(&mut self) {
+        self.log.push("end_pass");
+    }
+    fn stop(&mut self, point: IdleStop) {
+        if point == IdleStop::IdlePublished
+            && let Some(wake) = self.late_wake.take()
+        {
+            assert_eq!(self.zone.slot(self.slot).state(), SlotState::IdleWfi);
+            match wake {
+                LateWake::Resched => self
+                    .zone
+                    .slot(self.slot)
+                    .resched_owed
+                    .store(1, Ordering::Release),
+                LateWake::HostWork => self.host_work = true,
+                LateWake::OwedKick => self.kicks_sent = false,
+                LateWake::VenueRefusal => self.refuses = true,
+            }
+        }
+        self.log.push(match point {
+            IdleStop::AfterDrain => "stop:after_drain",
+            IdleStop::BeforeScan => "stop:before_scan",
+            IdleStop::IdlePublished => "stop:idle_published",
+            IdleStop::AfterFinalRecheck => "stop:after_final_recheck",
+        });
+    }
+}
+
+/// #3061 S2a: the neutral pass drains before it reads anything, publishes
+/// IdleWfi before its final recheck, and halts only past the stop after
+/// that recheck, in IdleWfi.
+#[test]
+fn an_idle_pass_drains_first_and_halts_only_past_its_final_recheck() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert_eq!(
+        venue.log,
+        [
+            "drain",
+            "stop:after_drain",
+            "leaves_for_host",
+            "expire_timers",
+            "stop:before_scan",
+            "deliver",
+            "keep_polling",
+            "prepare_sleep",
+            "deliver",
+            "sleep_published",
+            "stop:idle_published",
+            "recheck_refuses",
+            "owed_kicks_sent",
+            "stop:after_final_recheck",
+            "halt",
+            "rejoin",
+            "end_pass",
+        ]
+    );
+    assert_eq!(venue.halted_in, Some(SlotState::IdleWfi));
+    assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+}
+
+/// The final recheck reads each durable wake word: an owed reschedule (and
+/// consumes it), pending host work, or a kick still owed after a busy ICR
+/// keeps the CPU awake for another pass.
+#[test]
+fn an_idle_pass_never_halts_owing_a_durable_wake() {
+    // Each wake is published after the slot is IdleWfi (the venue asserts
+    // it), with no vector: only the final recheck, read after the
+    // publication, can see it. A read cached before the publication misses
+    // it and halts.
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.late_wake = Some(LateWake::Resched);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+    assert!(venue.log.contains(&"rejoin"));
+    assert!(!zone.take_resched(SLOT), "the recheck consumed it");
+
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.late_wake = Some(LateWake::HostWork);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+    assert_eq!(
+        venue.host_work_read_in.get(),
+        Some(SlotState::IdleWfi),
+        "the host-work word is read after the publication"
+    );
+
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.late_wake = Some(LateWake::OwedKick);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+    assert!(venue.log.contains(&"owed_kicks_sent"));
+
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.late_wake = Some(LateWake::VenueRefusal);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+    assert!(venue.log.contains(&"rejoin"), "{:?}", venue.log);
+    assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+}
+
+/// Work queued while the slot gets ready to sleep makes its IdleWfi
+/// publication refuse: the pass never sleeps, never rechecks or rejoins a
+/// state it did not enter, and ends (x86 disarms the timer it armed).
+#[test]
+fn an_idle_pass_whose_publication_is_refused_never_halts() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let record = zone.alloc_record(identity(62)).unwrap();
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.queue_at_sleep = Some(record);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    for step in ["sleep_published", "recheck_refuses", "halt", "rejoin"] {
+        assert!(!venue.log.contains(&step), "{step}: {:?}", venue.log);
+    }
+    assert_eq!(venue.log.last(), Some(&"end_pass"));
+    assert_eq!(zone.slot(SLOT).queued(), 1, "the work stays queued");
+}
+
+/// A run-queue head that needs the host executor ends the pass where an
+/// executor can take it, and is left queued (no sleep with it queued)
+/// where none can.
+#[test]
+fn an_idle_pass_leaves_for_a_head_that_needs_the_host() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let service = service_record(&zone, 1);
+    assert_eq!(
+        zone.place_from_host(service, &OwedPasses::new())
+            .unwrap()
+            .slot,
+        SLOT
+    );
+    assert!(zone.head_needs_host(SLOT));
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.executor = true;
+    assert_eq!(
+        idle_pass(&zone, SLOT, &mut venue),
+        IdlePass::Leave(IdleLeave::HeadNeedsHost)
+    );
+    assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+    assert!(!venue.log.contains(&"prepare_sleep"), "{:?}", venue.log);
+
+    enter(&zone, SLOT, 0);
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+    assert_eq!(zone.slot(SLOT).queued(), 1);
+}
+
+/// Work queued while the vectors are drained (its vector is the one the
+/// drain takes) is taken by the same pass: every condition is read after
+/// the drain. A scan moved before the drain would miss it and sleep with
+/// its vector consumed.
+#[test]
+fn an_idle_pass_takes_work_queued_as_it_drains() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let record = zone.alloc_record(identity(61)).unwrap();
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.queue_at_drain = Some(record);
+    match idle_pass(&zone, SLOT, &mut venue) {
+        IdlePass::Took(taken) => assert_eq!(taken.record, record),
+        other => panic!("the pass missed work queued at its drain: {other:?}"),
+    }
+    assert!(!venue.log.contains(&"halt"), "{:?}", venue.log);
+}
+
+/// A queued thread is taken before any sleep, and the slot stops idling;
+/// a polling venue never sleeps; a venue's own reason to leave ends the
+/// pass before it reads a timer.
+#[test]
+fn an_idle_pass_takes_queued_work_polls_or_leaves_before_sleeping() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let record = zone.alloc_record(identity(60)).unwrap();
+    assert!(
+        zone.requeue_preempted(SLOT, record, &OwedPasses::new())
+            .is_queued()
+    );
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    match idle_pass(&zone, SLOT, &mut venue) {
+        IdlePass::Took(taken) => assert_eq!(taken.record, record),
+        other => panic!("{other:?}"),
+    }
+    assert!(!venue.log.contains(&"prepare_sleep"), "{:?}", venue.log);
+    assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+
+    let zone = self::zone();
+    enter(&zone, SLOT, 0);
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.poll = true;
+    assert_eq!(idle_pass(&zone, SLOT, &mut venue), IdlePass::Again);
+    assert_eq!(venue.log.last(), Some(&"keep_polling"));
+    assert_eq!(zone.slot(SLOT).state(), SlotState::IdleSpin);
+
+    let mut venue = ScriptedIdle::new(&zone, SLOT);
+    venue.leave = true;
+    assert_eq!(
+        idle_pass(&zone, SLOT, &mut venue),
+        IdlePass::Leave(IdleLeave::Venue)
+    );
+    assert_eq!(venue.log, ["drain", "stop:after_drain", "leaves_for_host"]);
+    assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+}
