@@ -982,7 +982,6 @@ surfaces = [
   { path = "crates/carrick-mmu-core/src/aarch64/stage1_walk.rs", contracts = [] },
   { path = "crates/carrick-mmu-core/src/aarch64/stage1_walk/tests.rs", contracts = [] },
   { path = "crates/carrick-mmu-core/src/live_descriptor_words.rs", contract = "kernel.el1.mm-exclusive-owner" },
-  { path = "crates/carrick-mmu-core/src/stable_leaf.rs", contract = "kernel.el1.mm-exclusive-owner" },
   { path = "crates/carrick-mmu-core/src/stage1.rs", contract = "kernel.el1.fault-entry" },
   { path = "crates/carrick-mmu-core/src/stage1.rs", contract = "kernel.mm.image-page-permissions" },
   { path = "crates/carrick-mmu-core/src/stage1.rs", contract = "softmmu.x86.tlb-walker" },
