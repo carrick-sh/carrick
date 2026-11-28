@@ -93,7 +93,7 @@ use super::{
 };
 
 /// Wire protocol revision of [`DescriptorTxnSlot`]. Both venues must agree.
-pub const DESCRIPTOR_TXN_PROTOCOL_VERSION: u64 = 12;
+pub const DESCRIPTOR_TXN_PROTOCOL_VERSION: u64 = 13;
 
 /// Maximum host-reserved table pages carried by one transaction. A 2 MiB
 /// grant needs at most one L1, one L2 and two L3 tables when it straddles a
@@ -2131,6 +2131,7 @@ impl Executor<'_> {
                 DescriptorOp::Protect(edit) => edit.absent == crate::aarch64::AbsentLeaves::Lazy,
                 // A lazy source page moves as a lazy destination page.
                 DescriptorOp::Relink { .. } => matches!(self.walk, Walk::RelinkClear { .. }),
+                DescriptorOp::ExposeRelink(_) => true,
                 _ => false,
             }
         {
@@ -2152,13 +2153,14 @@ impl Executor<'_> {
             };
         }
         let covers_entry = self.start <= base && base + span <= self.end;
-        if let DescriptorOp::Relink { .. } = self.op
+        if let DescriptorOp::Relink { .. } | DescriptorOp::ExposeRelink(_) = self.op
             && level > 0
             && level < 3
             && descriptor != 0
         {
             // A move never splits a block: a destination block is occupied,
-            // and a source block is no private page.
+            // and a source block (or one met by the expose) is no private
+            // page.
             return Err(match self.walk {
                 Walk::RelinkInstall { .. } => DescriptorRefusal::Occupied,
                 _ => DescriptorRefusal::NotPrivateAnonymous,
@@ -2410,7 +2412,8 @@ impl Executor<'_> {
     }
 
     /// The word a relink installs at an empty destination page: the source
-    /// page's word, verbatim (output, permissions and COW state alike). A
+    /// page's word, verbatim (output, permissions and COW state alike), in
+    /// its staged form, so no translation reaches it before the expose. A
     /// lazy source page installs nothing.
     fn relink_install(&self, descriptor: u64, source_va: u64) -> Result<u64, DescriptorRefusal> {
         if descriptor != 0 {
@@ -2425,12 +2428,16 @@ impl Executor<'_> {
         {
             return Err(DescriptorRefusal::NotPrivateAnonymous);
         }
-        Ok(source)
+        Ok(if source == 0 {
+            0
+        } else {
+            super::stage_relink_word(source)
+        })
     }
 
     /// Clear one source page to empty, with no retired lease: its frame now
     /// belongs to the destination leaf. Applying, that leaf must already
-    /// hold this exact word, so the move copies and never rebuilds.
+    /// hold this exact word, staged, so the move copies and never rebuilds.
     fn relink_clear(&self, descriptor: u64, destination_va: u64) -> Result<u64, DescriptorRefusal> {
         if !matches!(
             el1_private_leaf_state(descriptor),
@@ -2438,7 +2445,7 @@ impl Executor<'_> {
         ) {
             return Err(DescriptorRefusal::NotPrivateAnonymous);
         }
-        if self.apply && self.leaf_at(destination_va)? != descriptor {
+        if self.apply && self.leaf_at(destination_va)? != super::stage_relink_word(descriptor) {
             return Err(DescriptorRefusal::Contended);
         }
         Ok(0)
@@ -2685,7 +2692,11 @@ impl Executor<'_> {
             DescriptorOp::Terminal { .. } => Err(DescriptorRefusal::Malformed),
             // A relink takes its own two walks, above.
             DescriptorOp::Relink { .. } => Err(DescriptorRefusal::Malformed),
-            DescriptorOp::ExposeRelink(_) => Err(DescriptorRefusal::BadEncoding),
+            // Only a staged leaf is exposed, to the exact word its source
+            // held; any other leaf was never this move's.
+            DescriptorOp::ExposeRelink(_) => {
+                super::expose_relink_word(descriptor).ok_or(DescriptorRefusal::NotPrivateAnonymous)
+            }
         }
     }
 }
@@ -2746,7 +2757,7 @@ fn validate_op(op: &DescriptorOp) -> Result<(), DescriptorRefusal> {
                     .is_some_and(|end| end <= PA_MASK_4KIB + PT_PAGE)
         }
         DescriptorOp::Protect(_) | DescriptorOp::Retire(_) => true,
-        DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
+        DescriptorOp::ExposeRelink(_) => true,
         DescriptorOp::Relink { src, dst } => {
             let target = PageSpan::new(dst, src.len);
             if copy_window::overlaps_cow_copy_window(target.va, target.len) {
@@ -6172,6 +6183,32 @@ mod tests {
             }
         }
 
+        /// Check that the relinked row at `dst` is staged (no page valid),
+        /// then expose it, as the move does after its custody commit.
+        fn expose_staged(words: &TestWords, dst: u64, at: impl Fn(u64) -> u64, source: [u64; 4]) {
+            for (page, &word) in source.iter().enumerate() {
+                let staged = words.get(at(dst + page as u64 * PT_PAGE));
+                assert_eq!(
+                    staged,
+                    if word == 0 {
+                        0
+                    } else {
+                        super::super::super::stage_relink_word(word)
+                    },
+                    "page {page} staged"
+                );
+                assert_eq!(staged & VALID, 0, "page {page} unreachable");
+            }
+            let exposed = applied(run(
+                words,
+                DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PT_PAGE)),
+                &TableGrants::NONE,
+            ));
+            assert_eq!(exposed.live_stores, 3, "the three staged pages");
+            assert_eq!(exposed.resident, PageSpan::EMPTY);
+            assert!(!exposed.flush_required, "invalid -> valid needs no flush");
+        }
+
         /// #2611: a relinked leaf keeps its frame, permission and COW bits
         /// word for word, the source is left empty with no retired lease, no
         /// frame is named for return, and nothing is made newly resident.
@@ -6186,6 +6223,7 @@ mod tests {
             assert_eq!(moved.tables_linked, 0);
             assert_eq!(moved.live_stores, 6, "three installs and three clears");
             assert!(moved.flush_required, "resident source leaves were removed");
+            expose_staged(&words, dst, leaf_pa, source);
             for (page, &word) in source.iter().enumerate() {
                 let offset = page as u64 * PT_PAGE;
                 assert_eq!(
@@ -6225,6 +6263,7 @@ mod tests {
             let moved = applied(run(&words, relink(dst), &grants(&[4])));
             assert_eq!(moved.tables_linked, 1);
             assert!(moved.reclaimed.is_empty());
+            expose_staged(&words, dst, |va| leaf_in(4, va), source);
             for (page, &word) in source.iter().enumerate() {
                 let offset = page as u64 * PT_PAGE;
                 assert_eq!(words.get(leaf_in(4, dst + offset)), word);
@@ -6375,6 +6414,49 @@ mod tests {
             assert!(verified.unused_table_grants().is_empty());
             assert_eq!(verified.prepared_backing(), None);
             assert_eq!(verified.cow_repoint(), None);
+        }
+
+        /// The expose touches only staged leaves: a span holding a live
+        /// private row is refused before the first store, and a staged row
+        /// is neither moved again nor exposed twice.
+        #[test]
+        fn expose_refuses_any_leaf_the_move_did_not_stage() {
+            let (words, source) = relink_source();
+            let row = PageSpan::new(VA, 4 * PT_PAGE);
+            let before = words.image();
+            assert_eq!(
+                run(&words, DescriptorOp::ExposeRelink(row), &TableGrants::NONE),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+            );
+            assert_eq!(words.image(), before);
+            let dst = VA + 16 * PT_PAGE;
+            applied(run(&words, relink(dst), &TableGrants::NONE));
+            let staged = words.image();
+            assert_eq!(
+                run(
+                    &words,
+                    DescriptorOp::Relink {
+                        src: PageSpan::new(dst, 4 * PT_PAGE),
+                        dst: VA + 32 * PT_PAGE,
+                    },
+                    &TableGrants::NONE
+                ),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
+                "a staged row is in flight, not movable"
+            );
+            assert_eq!(words.image(), staged);
+            expose_staged(&words, dst, leaf_pa, source);
+            let exposed = words.image();
+            assert_eq!(
+                run(
+                    &words,
+                    DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PT_PAGE)),
+                    &TableGrants::NONE
+                ),
+                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
+                "exposed once"
+            );
+            assert_eq!(words.image(), exposed);
         }
 
         /// The live arena of a [`TestWords`] image, shared by two threads: a
