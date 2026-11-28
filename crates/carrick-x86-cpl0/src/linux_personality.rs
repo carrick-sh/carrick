@@ -527,6 +527,19 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
     }
 }
 
+/// The test-support image's armed checkpoint countdown owes its member every
+/// return checkpoint; production owes none here.
+fn test_support_return_work(
+    _control: &carrick_el1_abi::ThreadControlSlot,
+) -> carrick_el1_linux::signal_delivery::ReturnWork {
+    use carrick_el1_linux::signal_delivery::ReturnWork;
+    #[cfg(feature = "test-support")]
+    if crate::test_support::sigusr1_checkpoint_armed(_control) {
+        return ReturnWork::ISA;
+    }
+    ReturnWork::NONE
+}
+
 /// The counter region the admitted CPU binding retains for its whole run.
 fn binding_counters(binding: &CpuBinding) -> &'static Counters {
     // SAFETY: the admitted CPU binding retains the initialized counter
@@ -576,13 +589,13 @@ pub fn signal_user_return(
     // a syscall return; a forced fault signal always enters.
     if forced.is_none()
         && let Some((page, control)) = task.lifecycle_refs()
-        && carrick_el1_linux::signal_delivery::ReturnWork::read(
+        && carrick_el1_linux::signal_delivery::ReturnWork::owed(
             native_process::registry(),
             source.zone,
             page,
             control,
             carrick_el1::isa::signal_ingress_guest().is_empty(),
-            carrick_el1_linux::signal_delivery::ReturnWork::NONE,
+            test_support_return_work(control),
         )
         .is_empty()
     {

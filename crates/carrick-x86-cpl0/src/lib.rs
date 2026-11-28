@@ -91,6 +91,14 @@ mod test_support {
     static BLOCK_CHECKPOINTS_LEFT: core::sync::atomic::AtomicU8 =
         core::sync::atomic::AtomicU8::new(0);
 
+    /// Whether the SIGUSR1 checkpoint countdown is armed for `control`: its
+    /// return then owes the checkpoint, so the countdown counts every
+    /// syscall return it did before the return-work gate (#3229).
+    pub fn sigusr1_checkpoint_armed(control: &carrick_el1_abi::ThreadControlSlot) -> bool {
+        BLOCK_CONTROL.load(Ordering::Acquire)
+            == control as *const carrick_el1_abi::ThreadControlSlot as usize
+    }
+
     /// Run at every syscall-return signal checkpoint, before delivery.
     pub fn block_sigusr1_at_checkpoint(control: &carrick_el1_abi::ThreadControlSlot) {
         let address = control as *const carrick_el1_abi::ThreadControlSlot as usize;

@@ -3140,7 +3140,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         row.native()
             .resources()
             .signals()
-            .has_deliverable(record, blocked)
+            .has_return_work(record, blocked)
     }
 
     fn external_member<'s>(
@@ -5701,7 +5701,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         row.native()
             .resources()
             .signals()
-            .has_deliverable(self.record, blocked)
+            .has_return_work(self.record, blocked)
     }
 }
 // Enrollment and committed settlement wait only for another party's short

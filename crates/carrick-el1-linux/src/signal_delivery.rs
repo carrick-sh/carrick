@@ -212,7 +212,8 @@ impl ReturnWork {
     /// The thread has no zone record yet: the owner cannot answer for it.
     pub const UNREGISTERED: Self = Self(1 << 4);
     /// An ISA mechanic owes the checkpoint (ARM: the host's synthetic
-    /// owner-cancel entry, or a forwarded `EINTR` to restart).
+    /// owner-cancel entry, or a forwarded `EINTR` to restart; the x86
+    /// test-support image: an armed checkpoint countdown).
     pub const ISA: Self = Self(1 << 5);
 
     pub const fn is_empty(self) -> bool {
@@ -238,10 +239,10 @@ impl ReturnWork {
         self.0 & (Self::TERMINAL.0 | Self::SIGNAL_OWNER.0) != 0
     }
 
-    /// Read the return work owed to `control`'s thread, on top of the ISA's
+    /// The return work owed to `control`'s thread, on top of the ISA's
     /// own `isa` bits. `ingress_empty` is the shared signal ingress queue's
     /// state at this boundary.
-    pub fn read<M: Clone, C: ProcessContext>(
+    pub fn owed<M: Clone, C: ProcessContext>(
         registry: &super::native_process_runtime::NativeProcessRegistry<'_, M, C>,
         zone: &carrick_sched_core::ZoneTables<C>,
         page: &carrick_el1_abi::ThreadLifecyclePage,
@@ -250,10 +251,14 @@ impl ReturnWork {
         isa: Self,
     ) -> Self {
         let record = control.zone_record();
-        isa.with_if(Self::TERMINAL, control.terminal_requested(page))
+        let terminal = control.terminal_requested(page);
+        // A closing group already owes the owner checkpoint: the registry's
+        // locks are not taken for it, as ARM's gate never took them.
+        isa.with_if(Self::TERMINAL, terminal)
             .with_if(
                 Self::SIGNAL_OWNER,
-                record.is_some_and(|record| registry.signal_checkpoint_needed(zone, record)),
+                !terminal
+                    && record.is_some_and(|record| registry.signal_checkpoint_needed(zone, record)),
             )
             .with_if(Self::IN_ZONE_SIGNAL, control.has_in_zone_standard_signal())
             .with_if(Self::INGRESS, !ingress_empty)
