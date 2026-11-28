@@ -432,22 +432,31 @@ fn account(
     class: Class,
     effect: impl FnOnce(&mut WaitLedger),
 ) {
+    try_account(ledger, actor, kind, class, effect)
+        .expect("account accepts the step before check_wakes");
+}
+
+fn try_account(
+    ledger: &mut WaitLedger,
+    actor: usize,
+    kind: OpKind,
+    class: Class,
+    effect: impl FnOnce(&mut WaitLedger),
+) -> Result<(), crate::ledger::Broken> {
     let before = ledger.clone();
     ledger.begin_step(actor, kind);
     effect(ledger);
-    ledger
-        .account(
-            Facts {
-                actor,
-                kind,
-                class,
-                state_unchanged: matches!(class, Class::NotNow(_)),
-                reads_corruption: false,
-                panic: None,
-            },
-            &before,
-        )
-        .expect("account accepts the step before check_wakes");
+    ledger.account(
+        Facts {
+            actor,
+            kind,
+            class,
+            state_unchanged: matches!(class, Class::NotNow(_)),
+            reads_corruption: false,
+            panic: None,
+        },
+        &before,
+    )
 }
 
 fn split_send(wait: WaitId, send_before_park: bool) -> WaitLedger {
@@ -1575,4 +1584,434 @@ fn a_parked_op_whose_rerun_panics_is_caught() {
         killed_by(&Poisoned { panics: true }, Bound::depth(4), I4),
         2
     );
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum WakeOp {
+    Take,
+    Open,
+    Kick,
+    Late,
+    Close,
+    Insert,
+    Ready,
+}
+
+enum WakeConstruction {
+    EmptyFinish,
+    DisabledByClose,
+    DisabledByInsert,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+struct WakeState {
+    open: bool,
+    late: bool,
+    closed: bool,
+    item: bool,
+    phase_ready: bool,
+    taken: bool,
+    rev: u64,
+}
+
+impl Protocol for WakeConstruction {
+    type State = WakeState;
+    type Op = WakeOp;
+    type Violation = CounterOverflow;
+    const NAME: &'static str = "pre-review-wake";
+
+    fn nonblocking(&self, _: WakeOp) -> bool {
+        false
+    }
+
+    fn init(&self) -> WakeState {
+        WakeState::default()
+    }
+
+    fn enabled(&self, s: &WakeState, out: &mut Vec<WakeOp>) {
+        if !s.taken && !s.closed && !s.phase_ready {
+            out.push(WakeOp::Take);
+        }
+        match self {
+            Self::EmptyFinish if !s.open => out.push(WakeOp::Open),
+            Self::EmptyFinish => {
+                out.push(WakeOp::Kick);
+                if !s.late {
+                    out.push(WakeOp::Late);
+                }
+            }
+            Self::DisabledByClose if !s.closed => out.push(WakeOp::Close),
+            Self::DisabledByInsert if !s.item => out.push(WakeOp::Insert),
+            Self::DisabledByInsert if s.phase_ready => out.push(WakeOp::Ready),
+            _ => {}
+        }
+    }
+
+    fn actor(&self, op: WakeOp) -> usize {
+        match op {
+            WakeOp::Take => 0,
+            WakeOp::Late => 2,
+            _ => 1,
+        }
+    }
+
+    fn kind(&self, op: WakeOp) -> OpKind {
+        match op {
+            WakeOp::Take => OpKind::Begin,
+            WakeOp::Open | WakeOp::Insert => OpKind::Commit(Effects::NONE),
+            WakeOp::Kick => OpKind::Finish(Effects::publish(W)),
+            WakeOp::Late | WakeOp::Ready => OpKind::Commit(Effects::publish(W)),
+            WakeOp::Close => OpKind::Commit(Effects::close(W)),
+        }
+    }
+
+    fn step(
+        &self,
+        s: &mut WakeState,
+        op: WakeOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
+        match op {
+            WakeOp::Take if s.open || s.item => s.taken = true,
+            WakeOp::Take => return Ok(Class::NotNow(W.at(ledger.epoch(W)))),
+            WakeOp::Open => s.open = true,
+            WakeOp::Kick => return Ok(Class::Answer(Answer::Settled)),
+            WakeOp::Late => {
+                s.late = true;
+                ledger.advance_to(W, bump(&mut s.rev)?);
+                ledger.wake(W);
+            }
+            WakeOp::Close => {
+                s.closed = true;
+                ledger.wake(W);
+            }
+            WakeOp::Insert => {
+                s.item = true;
+                s.phase_ready = true;
+            }
+            WakeOp::Ready => {
+                s.phase_ready = false;
+                ledger.publish(W, bump(&mut s.rev)?);
+            }
+        }
+        Ok(Class::Done)
+    }
+
+    fn check(&self, _: &WakeState) -> Result<(), CounterOverflow> {
+        Ok(())
+    }
+
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
+    }
+
+    fn reads(&self, _: &WakeState, _: WakeOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Finding 1. Expect I1 at Open, step 2 after Take parks.
+#[test]
+fn a_finish_that_never_wakes_does_not_excuse_a_lost_wake() {
+    rejects_schedule(
+        &WakeConstruction::EmptyFinish,
+        &[0, 0],
+        &[WakeOp::Take, WakeOp::Open],
+        I1,
+    );
+}
+
+/// Finding 2, second construction. Expect I4 for the stranded waiter.
+#[test]
+fn a_woken_waiter_whose_op_is_never_enabled_again_is_stranded() {
+    let p = WithSpectator(WakeConstruction::DisabledByClose);
+    let failure = explore(&p, Bound::depth(6)).expect_err("Close strands the woken waiter");
+    assert_eq!(failure.invariant, I4, "{failure:?}");
+}
+
+/// Finding 2, first construction. Expect I1 at Insert, step 2 after Take parks.
+#[test]
+fn a_silent_change_with_the_parked_op_disabled_is_a_lost_wakeup() {
+    rejects_schedule(
+        &WakeConstruction::DisabledByInsert,
+        &[0, 0],
+        &[WakeOp::Take, WakeOp::Insert],
+        I1,
+    );
+}
+
+const WA: WaitId = W;
+const WB: WaitId = W2;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AcquireBothOp {
+    Acquire,
+    LockB,
+    UnlockB,
+    ReleaseA,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct AcquireBothState {
+    a_busy: bool,
+    b_busy: bool,
+    has_a: bool,
+    done: bool,
+    locked_b_once: bool,
+}
+
+struct AcquireBoth;
+
+impl Protocol for AcquireBoth {
+    type State = AcquireBothState;
+    type Op = AcquireBothOp;
+    type Violation = Never;
+    const NAME: &'static str = "pre-review-acquire-both";
+
+    fn nonblocking(&self, _: AcquireBothOp) -> bool {
+        false
+    }
+
+    fn init(&self) -> AcquireBothState {
+        AcquireBothState {
+            a_busy: true,
+            b_busy: false,
+            has_a: false,
+            done: false,
+            locked_b_once: false,
+        }
+    }
+
+    fn enabled(&self, s: &AcquireBothState, out: &mut Vec<AcquireBothOp>) {
+        if !s.done {
+            out.push(AcquireBothOp::Acquire);
+        }
+        if !s.locked_b_once {
+            out.push(AcquireBothOp::LockB);
+        }
+        if s.b_busy {
+            out.push(AcquireBothOp::UnlockB);
+        }
+        if s.a_busy {
+            out.push(AcquireBothOp::ReleaseA);
+        }
+    }
+
+    fn actor(&self, op: AcquireBothOp) -> usize {
+        match op {
+            AcquireBothOp::Acquire => 0,
+            AcquireBothOp::LockB | AcquireBothOp::UnlockB => 1,
+            AcquireBothOp::ReleaseA => 2,
+        }
+    }
+
+    fn kind(&self, op: AcquireBothOp) -> OpKind {
+        match op {
+            AcquireBothOp::Acquire => OpKind::Begin,
+            AcquireBothOp::LockB => OpKind::Commit(Effects::NONE),
+            AcquireBothOp::UnlockB => OpKind::Commit(Effects::publish(WB)),
+            AcquireBothOp::ReleaseA => OpKind::Commit(Effects::publish(WA)),
+        }
+    }
+
+    fn step(
+        &self,
+        s: &mut AcquireBothState,
+        op: AcquireBothOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        match op {
+            AcquireBothOp::Acquire if s.b_busy => {
+                return Ok(Class::NotNow(WB.at(ledger.epoch(WB))));
+            }
+            AcquireBothOp::Acquire if s.a_busy => {
+                return Ok(Class::NotNow(WA.at(ledger.epoch(WA))));
+            }
+            AcquireBothOp::Acquire => {
+                s.has_a = true;
+                s.done = true;
+            }
+            AcquireBothOp::LockB => {
+                s.b_busy = true;
+                s.locked_b_once = true;
+            }
+            AcquireBothOp::UnlockB => {
+                s.b_busy = false;
+                ledger.publish(WB, 1);
+            }
+            AcquireBothOp::ReleaseA => {
+                s.a_busy = false;
+                ledger.publish(WA, 1);
+            }
+        }
+        Ok(Class::Done)
+    }
+
+    fn check(&self, _: &AcquireBothState) -> Result<(), Never> {
+        Ok(())
+    }
+
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+
+    fn reads(&self, _: &AcquireBothState, _: AcquireBothOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Finding 4. Expect acceptance with liveness judged on the closed graph.
+#[test]
+fn a_fresh_probe_of_another_wait_is_not_a_lost_wakeup() {
+    let report = explore(&AcquireBoth, Bound::depth(9)).expect("the waiter on A still owes only A");
+    assert!(report.liveness_judged(), "{report:?}");
+}
+
+/// Finding 7. Expect I1 at enrolment or after the bare wake of the future park.
+#[test]
+fn a_bare_wake_cannot_hide_a_park_on_a_future_epoch() {
+    let mut ledger = WaitLedger::default();
+    let park = try_account(
+        &mut ledger,
+        0,
+        OpKind::Begin,
+        Class::NotNow(V.at(7)),
+        |_| {},
+    );
+    ledger.wake(V);
+    let wakes = ledger.check_wakes();
+    assert!(
+        matches!(park, Err((I1, _))) || matches!(wakes, Err((I1, _))),
+        "future park must be refused: account={park:?}, check_wakes={wakes:?}"
+    );
+}
+
+/// Finding 7. Expect I4 or a recorded ledger violation for a bare software wake.
+#[test]
+fn a_bare_wake_with_no_publication_is_polling() {
+    let mut ledger = WaitLedger::default();
+    account(
+        &mut ledger,
+        0,
+        OpKind::Begin,
+        Class::NotNow(W.at(0)),
+        |_| {},
+    );
+    ledger.wake(W);
+    let wakes = ledger.check_wakes();
+    let violation = ledger.violation();
+    assert!(
+        matches!(wakes, Err((I4, _))) || violation.is_some(),
+        "bare wake must be refused: check_wakes={wakes:?}, violation={violation:?}"
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum BlockingLockOp {
+    Acquire,
+    Unlock,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BlockingLockState {
+    held: bool,
+    answered: bool,
+}
+
+struct BlockingLock;
+
+impl Protocol for BlockingLock {
+    type State = BlockingLockState;
+    type Op = BlockingLockOp;
+    type Violation = Never;
+    const NAME: &'static str = "pre-review-blocking-decline";
+
+    fn nonblocking(&self, _: BlockingLockOp) -> bool {
+        false
+    }
+
+    fn init(&self) -> BlockingLockState {
+        BlockingLockState {
+            held: true,
+            answered: false,
+        }
+    }
+
+    fn enabled(&self, s: &BlockingLockState, out: &mut Vec<BlockingLockOp>) {
+        if !s.answered {
+            out.push(BlockingLockOp::Acquire);
+        }
+        if s.held {
+            out.push(BlockingLockOp::Unlock);
+        }
+    }
+
+    fn actor(&self, op: BlockingLockOp) -> usize {
+        usize::from(op == BlockingLockOp::Unlock)
+    }
+
+    fn kind(&self, op: BlockingLockOp) -> OpKind {
+        match op {
+            BlockingLockOp::Acquire => OpKind::Begin,
+            BlockingLockOp::Unlock => OpKind::Commit(Effects::publish(W)),
+        }
+    }
+
+    fn step(
+        &self,
+        s: &mut BlockingLockState,
+        op: BlockingLockOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        match op {
+            BlockingLockOp::Acquire => {
+                s.answered = true;
+                if s.held {
+                    return Ok(Class::Answer(Answer::Declined));
+                }
+            }
+            BlockingLockOp::Unlock => {
+                s.held = false;
+                ledger.publish(W, 1);
+            }
+        }
+        Ok(Class::Done)
+    }
+
+    fn check(&self, _: &BlockingLockState) -> Result<(), Never> {
+        Ok(())
+    }
+
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+
+    fn reads(&self, _: &BlockingLockState, _: BlockingLockOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Finding 8. Expect I2 at the blocking Acquire, step 1.
+#[test]
+fn a_blocking_declined_with_no_finish_is_still_a_refusal() {
+    assert_eq!(killed_by(&BlockingLock, Bound::depth(4), I2), 1);
+}
+
+/// Finding 6. Expect I4 when the adapter advances on the retrying actor's behalf.
+#[test]
+#[ignore = "needs attributed between-step advances (V1, #3242)"]
+fn a_between_step_advance_cannot_fund_an_actors_own_rerun() {
+    let mut ledger = WaitLedger::default();
+    let observed = ledger.epoch(W);
+    // The adapter advances on behalf of actor 0, outside an accounted step.
+    ledger.advance_to(W, 1);
+    let (invariant, why) = try_account(
+        &mut ledger,
+        0,
+        OpKind::Begin,
+        Class::Rerun(W.at(observed)),
+        |_| {},
+    )
+    .expect_err("actor 0 cannot fund its own rerun through the adapter");
+    assert_eq!(invariant, I4, "{why}");
 }
