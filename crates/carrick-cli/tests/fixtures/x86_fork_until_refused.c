@@ -1,12 +1,12 @@
 // #3012: fork live children until a fork is refused, then name the refusal.
 //
 // Raw Linux x86_64 syscalls, no libc. The root opens a pipe and forks up to
-// CHILDREN children. Each child closes the write end and blocks reading the
+// CHILDREN children (64 unless the build defines it, `-DCHILDREN=<n>`). Each child closes the write end and blocks reading the
 // pipe, so every child stays live while the root forks the next. The root
 // stops at the first fork that fails and keeps its errno. It then closes the
 // write end, so every child reads EOF and exits 0, reaps them all (a child
 // that did not exit 0 exits 95), writes `forked=<n> errno=<e>\n` to stdout and
-// exits 7. Linux forks all of them: `forked=64 errno=0`.
+// exits 7. Linux forks all of them: `forked=<CHILDREN> errno=0`.
 static long sc(long n, long a, long b, long c, long d) {
     register long r10 __asm__("r10") = d;
     long ret;
@@ -26,7 +26,9 @@ static long sc(long n, long a, long b, long c, long d) {
 #define SYS_pipe2 293
 
 #define EINTR_NEG (-4)
+#ifndef CHILDREN
 #define CHILDREN 64
+#endif
 
 static void die(long code) {
     sc(SYS_exit, code, 0, 0, 0);

@@ -5869,20 +5869,23 @@ fn mounted_static_x86_xattr_crossings_in_a_fork_child_refuse_in_ring() {
     assert_eq!(ranking["rows"][0]["unrouted"], 2);
 }
 
-/// #3012: a fork the carrier refuses names the stage that refused it. The
-/// root forks live children until a fork fails (Linux forks all 64). Every
-/// EAGAIN the guest sees must be a fork stock capacity refusal in the
-/// terminal census, counted under the one resource that refused it
-/// (`capacity_refusal.<resource>`), with the last refusal's values, and
-/// `carrick debug el1-census --refusals` must print both. On main the census
-/// carries no fork refusals at all.
-#[test]
-fn mounted_static_x86_fork_refusal_names_its_resource() {
-    if skip_without_kvm() {
-        return;
-    }
+/// One run of `x86_fork_until_refused.c` built to fork up to `children`
+/// live children (after its native oracle, which forks them all): the
+/// guest's fork count and errno, its terminal census, and the census
+/// directory, kept alive by the returned temporary directory.
+struct ForkUntilRefused {
+    forked: u64,
+    errno: u64,
+    census: serde_json::Value,
+    census_dir: std::path::PathBuf,
+    cli: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn run_fork_until_refused(tag: &str, children: u64) -> ForkUntilRefused {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("fork-until-refused");
+    let define = format!("-DCHILDREN={children}");
     compile_assembly_with_flags(
         "x86_fork_until_refused.c",
         &elf,
@@ -5891,13 +5894,18 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
             "-fno-asynchronous-unwind-tables",
             "-fno-builtin",
             "-O1",
+            &define,
         ],
     );
     let native = Command::new(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native fork-until-refused oracle");
-    assert_eq!(native.stdout, b"forked=64 errno=0\n", "native oracle");
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout),
+        format!("forked={children} errno=0\n"),
+        "native oracle"
+    );
     assert_eq!(native.status.code(), Some(7), "native oracle");
 
     let archive = dir.path().join("image.tar");
@@ -5917,8 +5925,8 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
         String::from_utf8_lossy(&load.stderr)
     );
     let scoped_run_id = match std::env::var("CARRICK_RUN_ID") {
-        Ok(scope) => format!("{scope}-x86-kvm-fork-refusal-test"),
-        Err(_) => "x86-kvm-fork-refusal-test".to_owned(),
+        Ok(scope) => format!("{scope}-x86-kvm-{tag}"),
+        Err(_) => format!("x86-kvm-{tag}"),
     };
     let run = Command::new(&cli)
         .timeout(Duration::from_secs(60))
@@ -5964,12 +5972,54 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
     assert_eq!(census_files.len(), 1);
     let census: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&census_files[0]).unwrap()).unwrap();
+    ForkUntilRefused {
+        forked,
+        errno,
+        census,
+        census_dir,
+        cli,
+        _dir: dir,
+    }
+}
+
+/// #3012: a fork the carrier refuses past its live-children bound is
+/// EAGAIN and names the stage that refused it. The root forks up to 200 live
+/// children (Linux forks them all); x86 holds its 8 boot lifecycle records
+/// plus its lifecycle reserve, so a fork past that bound must be refused.
+/// The refusal must be EAGAIN, the fork live-children contract's errno for a
+/// system-imposed limit, and a fork stock capacity refusal in the terminal
+/// census, counted under the one resource that refused it
+/// (`capacity_refusal.<resource>`), with the last refusal's values, and
+/// `carrick debug el1-census --refusals` must print both. The children past
+/// 64 prove the reserve was drawn before the refusal. On main the census
+/// carries no fork refusals at all.
+#[test]
+fn mounted_static_x86_fork_refusal_names_its_resource() {
+    if skip_without_kvm() {
+        return;
+    }
+    let ForkUntilRefused {
+        forked,
+        errno,
+        census,
+        census_dir,
+        cli,
+        _dir,
+    } = run_fork_until_refused("fork-refusal-test", 200);
     let fork = &census["fork_refusals"];
     assert!(
         fork.is_object(),
         "the x86 census names its fork refusals: {census}"
     );
     eprintln!("fork-until-refused: forked={forked} errno={errno} fork_refusals={fork}");
+    assert_eq!(
+        errno, 11,
+        "a fork past the live-children bound is EAGAIN (forked={forked}): {fork}"
+    );
+    assert!(
+        forked > 64,
+        "the reserve keeps more than 64 children live before refusing: {fork}"
+    );
     let refusals = fork["refusals"].as_object().unwrap();
     let named: Vec<(&str, u64)> = refusals
         .iter()
@@ -5983,48 +6033,72 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
         .get("capacity_refusal")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    assert!(
+        capacity >= 1,
+        "an EAGAIN fork is a counted stock refusal: {fork}"
+    );
     assert_eq!(
         named.iter().map(|(_, count)| count).sum::<u64>(),
         capacity,
         "every capacity refusal names its resource: {fork}"
     );
-    match errno {
-        0 => {
-            // Linux's answer: nothing refused.
-            assert_eq!(forked, 64);
-            assert_eq!(capacity, 0, "{fork}");
-        }
-        11 => {
-            assert!(
-                capacity >= 1,
-                "an EAGAIN fork is a counted stock refusal: {fork}"
-            );
-            let resource = fork["last_refusal"]["resource"]
-                .as_str()
-                .unwrap_or_else(|| panic!("the last refusal is kept: {fork}"));
-            assert!(
-                named.iter().any(|(named, _)| *named == resource),
-                "the last refusal's resource {resource} is counted: {fork}"
-            );
-            let ranked = Command::new(&cli)
-                .timeout(Duration::from_secs(5))
-                .args(["debug", "el1-census", "--refusals"])
-                .arg(&census_dir)
-                .output()
-                .expect("rank census refusals");
-            let table = String::from_utf8_lossy(&ranked.stdout);
-            assert!(ranked.status.success(), "{table}");
-            assert!(
-                table.contains(&format!("  capacity_refusal.{resource}: ")),
-                "--refusals prints the resource's count: {table}"
-            );
-            assert!(
-                table.contains(&format!("resource {resource} on cpu")),
-                "--refusals prints the last refusal: {table}"
-            );
-        }
-        other => panic!("fork answered errno {other}, which names no stock stage: {fork}"),
+    let resource = fork["last_refusal"]["resource"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the last refusal is kept: {fork}"));
+    assert!(
+        named.iter().any(|(named, _)| *named == resource),
+        "the last refusal's resource {resource} is counted: {fork}"
+    );
+    let drawn = fork["reserve_lifecycles_drawn"].as_u64().unwrap_or(0);
+    assert!(
+        drawn >= forked - 8,
+        "the children past the boot records drew reserve lifecycle records: {fork}"
+    );
+    let ranked = Command::new(&cli)
+        .timeout(Duration::from_secs(5))
+        .args(["debug", "el1-census", "--refusals"])
+        .arg(&census_dir)
+        .output()
+        .expect("rank census refusals");
+    let table = String::from_utf8_lossy(&ranked.stdout);
+    assert!(ranked.status.success(), "{table}");
+    assert!(
+        table.contains(&format!("  capacity_refusal.{resource}: ")),
+        "--refusals prints the resource's count: {table}"
+    );
+    assert!(
+        table.contains(&format!("resource {resource} on cpu")),
+        "--refusals prints the last refusal: {table}"
+    );
+}
+
+/// #3012: a root keeps 64 children live at once, as on Linux. The carrier
+/// booted only `FORK_LIFECYCLE_SLOTS` (8) lifecycle records, so main's 9th
+/// fork answered EAGAIN (`forked=8 errno=11`). The fork stock now draws a
+/// never-issued record from its lifecycle reserve whenever none is free to
+/// reuse, and the census counts each draw: the witness requires the draws,
+/// not only the fork count.
+#[test]
+fn mounted_static_x86_keeps_64_forked_children_live_as_linux() {
+    if skip_without_kvm() {
+        return;
     }
+    let run = run_fork_until_refused("fork-64-live-test", 64);
+    let fork = &run.census["fork_refusals"];
+    eprintln!(
+        "fork-64-live: forked={} errno={} fork_refusals={fork}",
+        run.forked, run.errno
+    );
+    assert_eq!(
+        (run.forked, run.errno),
+        (64, 0),
+        "Linux forks all 64 live children: {fork}"
+    );
+    let drawn = fork["reserve_lifecycles_drawn"].as_u64().unwrap_or(0);
+    assert!(
+        drawn >= 64 - 8,
+        "the children past the boot records drew reserve lifecycle records: {fork}"
+    );
 }
 
 /// #2107: the mounted CLI root must share the host file authority, even

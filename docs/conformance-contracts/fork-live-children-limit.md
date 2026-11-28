@@ -5,11 +5,13 @@ path (HVPATCH), on both carriers. Linux authority: fork(2) fails with
 `EAGAIN` when a system-imposed limit is reached (`RLIMIT_NPROC`,
 `threads-max`, `pid_max`). Carrick adds a narrower limit, a candid
 divergence: each live fork child holds one carrier lifecycle record until
-its MM is retired and reclaimed, and the stock is fixed at boot. x86 CPL0
-has 8 records, AArch64 31 (see the
-[fork stock design](../design/arm-fork-stock-crossing.md)). A workload with
-more concurrently live children than that (`make -j16`, a long shell
-pipeline) sees `EAGAIN` from the extra forks where Linux would succeed.
+its MM is retired and reclaimed. x86 CPL0 boots 8 records and draws
+further never-issued records one at a time from a lifecycle reserve mapped
+above the zone (128 records today, so 136 live children, #3012; following
+carrier memory instead is #3207). AArch64 has a fixed 31 (see the
+[fork stock design](../design/arm-fork-stock-crossing.md); the on-demand
+extent is #3206). A workload with more concurrently live children than that
+sees `EAGAIN` from the extra forks where Linux would succeed.
 Zombies do not count: a child's record returns once it has exited and left
 every slot, whether or not it was reaped.
 
@@ -55,9 +57,14 @@ VM-free bindings:
   selection policy. Physical service separately authenticates the CPL0
   binding and context incarnation.
 - `fork_stock::tests::kvm_live_children_beyond_lifecycle_records_are_counted_refusals`
-  (carrick-hal): eight live children, the ninth loan is one counted
-  `Capacity` refusal, and after one child is retired and reclaimed the
-  ninth loan is granted.
+  (carrick-hal): eight live children and no reserve, the ninth loan is one
+  counted `Capacity(Lifecycle)` refusal, and after one child is retired and
+  reclaimed the ninth loan is granted.
+- `fork_stock::tests::kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve`
+  (carrick-hal): live children past the boot records each draw one reserve
+  record (`reserve_lifecycle_drawn`); a spent reserve is one counted
+  `Capacity(Lifecycle)` refusal, and a reclaimed reserve record is reused
+  without a further draw.
 - `aarch64_process_tests::capacity_refused_loan_is_eagain_with_nothing_to_settle`
   (carrick-el1): the guest lowers the carrier's typed refusal to
   `Exhausted`, errno -11, with no loan to settle. It was red (`EFAULT`)
@@ -147,8 +154,14 @@ not retire a live child, and a conflicting live-root registration refuses.
 `mounted_static_x86_fork_rounds_beyond_lifecycle_stock_reuse_retired_children`
 (12 sequential fork/exit rounds, each child first-touching fresh private
 pages that must read zero; native output and exit; `loan` 12,
-`returned_child` at least 4, no refusal family). The live-concurrency
-refusal itself has no mounted binding yet.
+`returned_child` at least 4, no refusal family).
+`mounted_static_x86_keeps_64_forked_children_live_as_linux` keeps 64
+children live at once, as native (`forked=64 errno=0`, at least 56 reserve
+draws); main refused the 9th. `mounted_static_x86_fork_refusal_names_its_resource`
+forks up to 200 live children: past the bound the fork is `EAGAIN` (-11),
+after more than 64 children, and the terminal census counts it under
+`capacity_refusal.<resource>` with the last refusal, which
+`carrick debug el1-census --refusals` prints.
 
 Budget: a refusal does one loan crossing and no reclaim retry; reclaim
 visits each quarantined child once per loan. Signed HVF execution and
