@@ -2152,6 +2152,14 @@ impl Executor<'_> {
                 Loc::Fresh(_) => Err(DescriptorRefusal::Malformed),
             };
         }
+        // A staged relink leaf belongs to its move until the expose (#3232):
+        // every other op, the editor's own included, refuses it before any
+        // store, whatever that op would make of the word.
+        if super::terminal_descriptor_is_relink_staged(descriptor)
+            && !matches!(self.op, DescriptorOp::ExposeRelink(_))
+        {
+            return Err(DescriptorRefusal::RelinkStaged);
+        }
         let covers_entry = self.start <= base && base + span <= self.end;
         if let DescriptorOp::Relink { .. } | DescriptorOp::ExposeRelink(_) = self.op
             && level > 0
@@ -2420,6 +2428,10 @@ impl Executor<'_> {
             return Err(DescriptorRefusal::Occupied);
         }
         let source = self.leaf_at(source_va)?;
+        // A staged source is another move's, in flight (#3232).
+        if super::terminal_descriptor_is_relink_staged(source) {
+            return Err(DescriptorRefusal::RelinkStaged);
+        }
         if source != 0
             && (!matches!(
                 el1_private_leaf_state(source),
@@ -6452,10 +6464,7 @@ mod tests {
             ));
             let before = words.image();
             for (op, refusal) in [
-                (
-                    DescriptorOp::Retire(span),
-                    DescriptorRefusal::NotPrivateAnonymous,
-                ),
+                (DescriptorOp::Retire(span), DescriptorRefusal::RelinkStaged),
                 (
                     DescriptorOp::Protect(GuestPermissionEdit {
                         va: dst,
@@ -6466,7 +6475,7 @@ mod tests {
                         cow_ceiling: None,
                         absent: crate::aarch64::AbsentLeaves::Refuse,
                     }),
-                    DescriptorRefusal::NotPrivateAnonymous,
+                    DescriptorRefusal::RelinkStaged,
                 ),
                 (
                     DescriptorOp::Publish {
@@ -6474,7 +6483,7 @@ mod tests {
                         expected_ipa: SubstrateGpa(IPA + 2 * PT_PAGE),
                         access: LeafAccess::Read,
                     },
-                    DescriptorRefusal::NotPrepared,
+                    DescriptorRefusal::RelinkStaged,
                 ),
             ] {
                 assert_eq!(
@@ -6487,7 +6496,6 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "F2: ARM fork-arm writes a staged prepared leaf, see #3232"]
         fn staged_prepared_relink_leaf_refuses_fork_arm() {
             let words = fixture(3);
             applied(run(
@@ -6514,7 +6522,7 @@ mod tests {
                     },
                     &TableGrants::NONE,
                 ),
-                DescriptorOutcome::Refused(DescriptorRefusal::Malformed)
+                DescriptorOutcome::Refused(DescriptorRefusal::RelinkStaged)
             );
             assert_eq!(words.image(), before);
         }
@@ -6544,7 +6552,7 @@ mod tests {
                     },
                     &TableGrants::NONE
                 ),
-                DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
+                DescriptorOutcome::Refused(DescriptorRefusal::RelinkStaged),
                 "a staged row is in flight, not movable"
             );
             assert_eq!(words.image(), staged);
@@ -6593,8 +6601,13 @@ mod tests {
         #[test]
         fn relink_refuses_arm_staging_bit_collisions() {
             let dst = VA + 16 * PT_PAGE;
-            // Page 1 is valid. Page 2 is invalid but has prepared backing.
-            for (page, bits) in [(1, 1 << 60), (1, 1 << 61), (2, 3 << 60)] {
+            // Page 1 is valid. Page 2 is invalid but has prepared backing;
+            // with the staged tag it reads as another move's staged leaf.
+            for (page, bits, refusal) in [
+                (1, 1 << 60, DescriptorRefusal::NotPrivateAnonymous),
+                (1, 1 << 61, DescriptorRefusal::NotPrivateAnonymous),
+                (2, 3 << 60, DescriptorRefusal::RelinkStaged),
+            ] {
                 let (words, _) = relink_source();
                 let pa = leaf_pa(VA + page * PT_PAGE);
                 words.set(pa, words.get(pa) | bits);
@@ -6602,7 +6615,7 @@ mod tests {
                 let stores = words.forward_cas.get();
                 assert_eq!(
                     run(&words, relink(dst), &TableGrants::NONE),
-                    DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
+                    DescriptorOutcome::Refused(refusal),
                     "page {page}, bits {bits:#x}"
                 );
                 assert_eq!(words.forward_cas.get(), stores);
