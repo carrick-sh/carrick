@@ -182,6 +182,85 @@ pub trait SignalMachine<C> {
     }
 }
 
+/// The work a return to user owes the native signal and terminal owner, read
+/// from those owners at the return boundary itself (#3229). Each bit names
+/// one input of [`deliver_signal_on_syscall_return`]; an empty word means the
+/// checkpoint would find nothing, so both ISAs return without entering the
+/// process. The word is read after every doorbell the syscall rang (the
+/// carrier's WORK and RETURN kicks, during which the host may publish signal
+/// ingress), so a signal that arrives in that window is delivered at this
+/// return, never one syscall late.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReturnWork(u8);
+
+impl ReturnWork {
+    /// Nothing is owed.
+    pub const NONE: Self = Self(0);
+    /// The thread group is closing: `resume_terminal_user_return` owes this
+    /// member its terminal transfer.
+    pub const TERMINAL: Self = Self(1 << 0);
+    /// The process owner holds return work for this member: a pending and
+    /// unblocked signal (thread or shared), a retained handler delivery, a
+    /// `rt_sigsuspend`/`ppoll` mask to restore, an interrupted child wait to
+    /// rerun, an armed forwarded-wait mask or a host exit request
+    /// (`NativeProcessRegistry::signal_checkpoint_needed`).
+    pub const SIGNAL_OWNER: Self = Self(1 << 1);
+    /// An in-zone standard signal is staged on this thread's control slot.
+    pub const IN_ZONE_SIGNAL: Self = Self(1 << 2);
+    /// The host published external signal ingress the checkpoint drains.
+    pub const INGRESS: Self = Self(1 << 3);
+    /// The thread has no zone record yet: the owner cannot answer for it.
+    pub const UNREGISTERED: Self = Self(1 << 4);
+    /// An ISA mechanic owes the checkpoint (ARM: the host's synthetic
+    /// owner-cancel entry, or a forwarded `EINTR` to restart).
+    pub const ISA: Self = Self(1 << 5);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn with_if(self, other: Self, owed: bool) -> Self {
+        if owed { self.with(other) } else { self }
+    }
+
+    /// The terminal or owner work an admission gate must never suppress.
+    pub const fn owes_owner_checkpoint(self) -> bool {
+        self.0 & (Self::TERMINAL.0 | Self::SIGNAL_OWNER.0) != 0
+    }
+
+    /// Read the return work owed to `control`'s thread, on top of the ISA's
+    /// own `isa` bits. `ingress_empty` is the shared signal ingress queue's
+    /// state at this boundary.
+    pub fn read<M: Clone, C: ProcessContext>(
+        registry: &super::native_process_runtime::NativeProcessRegistry<'_, M, C>,
+        zone: &carrick_sched_core::ZoneTables<C>,
+        page: &carrick_el1_abi::ThreadLifecyclePage,
+        control: &carrick_el1_abi::ThreadControlSlot,
+        ingress_empty: bool,
+        isa: Self,
+    ) -> Self {
+        let record = control.zone_record();
+        isa.with_if(Self::TERMINAL, control.terminal_requested(page))
+            .with_if(
+                Self::SIGNAL_OWNER,
+                record.is_some_and(|record| registry.signal_checkpoint_needed(zone, record)),
+            )
+            .with_if(Self::IN_ZONE_SIGNAL, control.has_in_zone_standard_signal())
+            .with_if(Self::INGRESS, !ingress_empty)
+            .with_if(Self::UNREGISTERED, record.is_none())
+    }
+}
+
 pub fn deliver_signal_on_syscall_return<'a, M, C, S, A>(
     task: &CurrentTask,
     slot: &carrick_el1_abi::ThreadControlSlot,
