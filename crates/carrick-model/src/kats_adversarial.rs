@@ -1480,3 +1480,99 @@ fn two_actors_that_publish_and_rerun_forever_are_never_certified_live() {
         replay_to(&Optimistic, &[0; 5], bound).expect("consecutive steps let each actor finish");
     assert_eq!(end.phase, [2, 2]);
 }
+
+/// A parked op whose re-run would be `Broken`, or panic, though it reads
+/// no corrupted object: R1 leaves it to the step that really runs it (I5
+/// judges that step), and a waiter nothing wakes is still stranded (I4).
+/// Kills `m17-rerun-counts-broken` (R1 would call the re-run I1) and
+/// `m18-rerun-not-unwind-caught` (the re-run's panic would escape the
+/// explorer).
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+struct Poison {
+    poisoned: bool,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PoisonOp {
+    Wait,
+    Poison,
+}
+
+struct Poisoned {
+    panics: bool,
+}
+
+impl Protocol for Poisoned {
+    type State = Poison;
+    type Op = PoisonOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-poisoned-rerun";
+
+    fn init(&self) -> Poison {
+        Poison::default()
+    }
+    fn enabled(&self, s: &Poison, out: &mut Vec<PoisonOp>) {
+        if !s.done {
+            out.push(PoisonOp::Wait);
+        }
+        if !s.poisoned {
+            out.push(PoisonOp::Poison);
+        }
+    }
+    fn actor(&self, op: PoisonOp) -> usize {
+        match op {
+            PoisonOp::Wait => 0,
+            PoisonOp::Poison => 1,
+        }
+    }
+    fn kind(&self, op: PoisonOp) -> OpKind {
+        match op {
+            PoisonOp::Wait => OpKind::Begin,
+            PoisonOp::Poison => OpKind::Commit(Effects::NONE),
+        }
+    }
+    fn nonblocking(&self, _: PoisonOp) -> bool {
+        false
+    }
+    fn step(&self, s: &mut Poison, op: PoisonOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+        Ok(match op {
+            PoisonOp::Wait if s.poisoned => {
+                assert!(!self.panics, "a poisoned wait");
+                Class::Broken
+            }
+            PoisonOp::Wait => Class::NotNow(W.at(ledger.epoch(W))),
+            PoisonOp::Poison => {
+                s.poisoned = true;
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &Poison) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &Poison, _: PoisonOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_parked_op_whose_rerun_is_broken_is_left_to_its_step() {
+    // `Wait` parks, `Poison` makes its re-run `Broken`: R1 skips it, and
+    // the waiter is stranded at quiescence.
+    assert_eq!(
+        killed_by(&Poisoned { panics: false }, Bound::depth(4), I4),
+        2
+    );
+}
+
+#[test]
+fn a_parked_op_whose_rerun_panics_is_caught() {
+    assert_eq!(
+        killed_by(&Poisoned { panics: true }, Bound::depth(4), I4),
+        2
+    );
+}
