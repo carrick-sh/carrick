@@ -243,3 +243,13 @@ impl sched::ThreadCpu for NoCpu {
         match *self {}
     }
 }
+
+/// #2818 seeded red-path known answer, step 1 of 3 (owner-approved on #231):
+/// this test fails on purpose, so the EL1-native main gate reports it as a
+/// fresh NEW key. Step 2 is an unrelated push that must stay red with the key
+/// carried; step 3 makes the test pass and the key resolves.
+#[test]
+fn carried_gate_known_answer_seeded_red() {
+    let step = 1;
+    assert_eq!(step, 3, "#2818 seeded red: fails until step 3 lands");
+}
