@@ -6130,11 +6130,12 @@ fn a_host_batch_wake_takes_no_timer_lock_under_its_bucket() {
     assert_placed_after_bucket(taken, 0, 1);
 }
 
-/// #3191, a `futex_waitv` park's last entry: the carrier's wake frees the
-/// woken entry under its own bucket, and the transfer's finish
-/// ([`HostTransfer::finish`], through `unlink_entries`) frees the sibling
-/// under the sibling's bucket. The record's timer goes only after that
-/// bucket is released.
+/// #3191, a `futex_waitv` park's last entry: the host's batch wake (`wake`,
+/// under the kernel's `el1_zone` requeue) takes the transfer with its timer
+/// still armed and frees the woken entry under its own bucket; the
+/// transfer's finish ([`HostTransfer::finish`], through `unlink_entries`)
+/// frees the sibling under the sibling's bucket. The record's timer goes
+/// only after that bucket is released.
 #[test]
 fn a_waitv_parks_last_entry_takes_no_timer_lock_under_its_bucket() {
     let zone = zone();
@@ -6159,12 +6160,20 @@ fn a_waitv_parks_last_entry_takes_no_timer_lock_under_its_bucket() {
     zone.publish_park(record, seq);
     assert_eq!(zone.timer_deadline(SLOT), Some(500));
     crate::lock_order::begin();
-    let (woken, handed, placed) = host_wake(&zone, addresses[0], 1, false);
-    let taken = crate::lock_order::taken();
+    let guard = zone
+        .lock(ZoneTables::bucket_of(MM, addresses[0]), &HostWait)
+        .unwrap();
+    let mut woken = [const { WakeRecord::Empty }; 1];
     assert_eq!(
-        (woken, handed.as_slice(), placed.len()),
-        (1, &[record][..], 0)
+        zone.wake(&guard, MM, addresses[0], u32::MAX, 1, &mut woken),
+        1
     );
+    drop(guard);
+    let ready = woken[0].take_ready(&HostWait, &|owned| {
+        let _ = owned.into_parts();
+    });
+    let taken = crate::lock_order::taken();
+    assert_eq!(ready.map(|r| r.id), Some(record));
     assert_eq!(zone.record(record).entry_count(), 0, "both entries freed");
     assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
     assert_placed_after_bucket(taken, 0, 1);
@@ -6347,9 +6356,10 @@ fn racing_el1_futex_wakes_never_split_one_wakes_count() {
 }
 
 /// #3191, the same with eighteen waiters and two wakes of nine: both wakes
-/// get nine either way, so the witness is which nine. In a serial order each
-/// waker wakes a FIFO run of nine (futex(2) wakes in queue order); each
-/// queues what it woke on its own slot. A wake re-taking the bucket after
+/// get nine either way, so the witness is which nine. Carrick's buckets wake
+/// in queue order (futex(2) leaves the choice of waiters unspecified), so in
+/// a serial order each waker wakes a FIFO run of nine; each queues what it
+/// woke on its own slot. A wake re-taking the bucket after
 /// eight leaves the first waker waiters 1 to 8 and 18.
 #[test]
 fn racing_el1_futex_wakes_each_wake_a_fifo_run() {

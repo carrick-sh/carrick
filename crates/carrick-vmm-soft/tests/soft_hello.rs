@@ -852,7 +852,7 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
                             task.linux.mark_pending_host_work();
                         }
                     }
-                } else if before_cpl == 0 && after_cpl == 0 && held.is_some() {
+                } else if !owe_host_work && before_cpl == 0 && after_cpl == 0 && held.is_some() {
                     // Simulate ~100 us/block host translation/scheduling latency
                     // across the contended IRQ return path (including rearm_slice -> iretq).
                     std::thread::sleep(Duration::from_micros(100));
@@ -876,7 +876,7 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
                     if owe_host_work {
                         // SAFETY: as at the held interrupt's entry.
                         let task = unsafe { &*(task_addr as *const carrick_el1_abi::CurrentTask) };
-                        *setup_host_work_left.lock().unwrap() =
+                        *setup_host_work_left.lock().expect("host work sample") =
                             Some(task.linux.has_pending_host_work());
                     }
                     setup_released.store(true, Ordering::Release);
@@ -884,7 +884,7 @@ fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
             }));
         })),
     );
-    let host_work_left_at_user_return = *host_work_left.lock().unwrap();
+    let host_work_left_at_user_return = *host_work_left.lock().expect("host work sample");
     BusyOnce {
         run,
         released_once: released_once.load(Ordering::Acquire),
