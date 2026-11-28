@@ -2346,3 +2346,329 @@ fn a_perpetual_waking_finish_masks_r1_but_is_never_certified_live() {
         2
     );
 }
+
+/// The four fairness shapes of the Fable re-check of `8091b1968`, on one
+/// scan parked for a requeued item and its kicks (`Finish` on `W`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fairness {
+    /// P0-1: the steal split into `Take` (the item) and `Cancel` (the
+    /// kick), then `Restore`, forever: the kick is disabled once per lap.
+    TwoStepSteal,
+    /// P0-2: two kicks, a toggler dropping and re-adding one at a time
+    /// (`{A,B}`, `{B}`, `{A,B}`, `{A}`), forever: one is always enabled,
+    /// neither continuously.
+    AlternatingKicks,
+    /// P1-1: a one-shot steal consumes the item and clears the moot kick,
+    /// and a later put brings its own.
+    MootKickSteal,
+    /// P1-2: the kick handed off once to an equivalent one.
+    KickHandoff,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+struct FairState {
+    queued: bool,
+    requeued: bool,
+    taken: bool,
+    stolen: bool,
+    kick_a: bool,
+    kick_b: bool,
+    phase: u8,
+    once: bool,
+    put: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FairOp {
+    Scan,
+    Requeue,
+    KickA,
+    KickB,
+    Take,
+    Cancel,
+    Restore,
+    Toggle,
+    Put,
+    Handoff,
+}
+
+impl Protocol for Fairness {
+    type State = FairState;
+    type Op = FairOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-fairness";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+    fn init(&self) -> FairState {
+        FairState::default()
+    }
+    fn enabled(&self, s: &FairState, out: &mut Vec<FairOp>) {
+        if !s.taken {
+            out.push(FairOp::Scan);
+        }
+        if !s.requeued {
+            out.push(FairOp::Requeue);
+        }
+        if s.kick_a {
+            out.push(FairOp::KickA);
+        }
+        if s.kick_b {
+            out.push(FairOp::KickB);
+        }
+        match self {
+            Self::TwoStepSteal => {
+                if s.queued && !s.taken && !s.stolen {
+                    out.push(FairOp::Take);
+                }
+                if s.stolen && s.kick_a {
+                    out.push(FairOp::Cancel);
+                }
+                if s.stolen {
+                    out.push(FairOp::Restore);
+                }
+            }
+            Self::AlternatingKicks => {
+                if s.kick_a || s.kick_b {
+                    out.push(FairOp::Toggle);
+                }
+            }
+            Self::MootKickSteal => {
+                if s.queued && !s.taken && !s.once {
+                    out.push(FairOp::Take);
+                }
+                if s.once && !s.put {
+                    out.push(FairOp::Put);
+                }
+            }
+            Self::KickHandoff => {
+                if s.kick_a && !s.once {
+                    out.push(FairOp::Handoff);
+                }
+            }
+        }
+    }
+    fn actor(&self, op: FairOp) -> usize {
+        match op {
+            FairOp::Scan => 0,
+            FairOp::Requeue | FairOp::KickA => 1,
+            FairOp::KickB => 2,
+            FairOp::Take | FairOp::Cancel | FairOp::Restore | FairOp::Toggle | FairOp::Handoff => 3,
+            FairOp::Put => 4,
+        }
+    }
+    fn kind(&self, op: FairOp) -> OpKind {
+        match op {
+            FairOp::KickA | FairOp::KickB => OpKind::Finish(Effects::publish(W)),
+            _ => OpKind::Begin,
+        }
+    }
+    fn step(&self, s: &mut FairState, op: FairOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+        Ok(match op {
+            FairOp::Scan if s.queued => {
+                s.queued = false;
+                s.taken = true;
+                Class::Done
+            }
+            FairOp::Scan => Class::NotNow(W.at(ledger.epoch(W))),
+            FairOp::Requeue => {
+                s.queued = true;
+                s.requeued = true;
+                s.kick_a = true;
+                s.kick_b = *self == Self::AlternatingKicks;
+                Class::Done
+            }
+            FairOp::KickA | FairOp::KickB => {
+                s.kick_a = false;
+                s.kick_b = false;
+                s.revision += 1;
+                ledger.publish(W, s.revision);
+                Class::Done
+            }
+            FairOp::Take => {
+                s.queued = false;
+                if *self == Self::MootKickSteal {
+                    s.kick_a = false;
+                    s.once = true;
+                } else {
+                    s.stolen = true;
+                }
+                Class::Done
+            }
+            FairOp::Cancel => {
+                s.kick_a = false;
+                Class::Done
+            }
+            FairOp::Restore => {
+                s.queued = true;
+                s.stolen = false;
+                s.kick_a = true;
+                Class::Done
+            }
+            FairOp::Toggle => {
+                s.phase = (s.phase + 1) % 4;
+                s.kick_a = s.phase != 1;
+                s.kick_b = s.phase != 3;
+                Class::Done
+            }
+            FairOp::Put => {
+                s.queued = true;
+                s.put = true;
+                s.kick_a = true;
+                Class::Done
+            }
+            FairOp::Handoff => {
+                s.kick_a = false;
+                s.kick_b = true;
+                s.once = true;
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &FairState) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &FairState, _: FairOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Fable re-check P0-1. Expect I4 by a fair cycle: `Take`, `Cancel`,
+/// `Restore` forever with the scan parked; its item is back once per lap,
+/// and the kick is disabled once per lap, so weak fairness forces nothing.
+#[test]
+fn a_two_step_steal_that_cancels_the_kick_starves_the_scan() {
+    assert_eq!(killed_by(&Fairness::TwoStepSteal, Bound::depth(12), I4), 2);
+}
+
+/// Fable re-check P0-2. Expect I4 by a fair cycle: one of two kicks is
+/// always enabled, neither continuously, and the scan's item stays queued.
+#[test]
+fn two_alternating_kicks_neither_continuously_enabled_starve_the_scan() {
+    assert_eq!(
+        killed_by(&Fairness::AlternatingKicks, Bound::depth(12), I4),
+        2
+    );
+}
+
+/// Fable re-check P1-1. Expect acceptance, closed: a one-shot steal takes
+/// the item and clears its moot kick, and the later put brings its own
+/// (the work-stealer clearing an idle CPU's pending IPI).
+#[test]
+fn a_one_shot_steal_that_clears_a_moot_kick_is_live() {
+    let report = explore(&Fairness::MootKickSteal, Bound::depth(12)).expect("live");
+    assert!(report.liveness_judged(), "{report:?}");
+}
+
+/// Fable re-check P1-2. Expect acceptance, closed: the kick handed off
+/// once to an equivalent kick still wakes the scan.
+#[test]
+fn a_kick_handed_off_to_an_equivalent_kick_is_live() {
+    let report = explore(&Fairness::KickHandoff, Bound::depth(12)).expect("live");
+    assert!(report.liveness_judged(), "{report:?}");
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+struct RecoverState {
+    corrupt: bool,
+    ready: bool,
+    done: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RecoverOp {
+    Wait,
+    Corrupt,
+    Recover,
+}
+
+/// A waiter only a recovery frees, and the recovery is enabled only once
+/// an unread object is corrupted (a world that is corrupted, not ended).
+struct CorruptRecovery;
+
+impl Protocol for CorruptRecovery {
+    type State = RecoverState;
+    type Op = RecoverOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-corrupt-recovery";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+    fn init(&self) -> RecoverState {
+        RecoverState::default()
+    }
+    fn enabled(&self, s: &RecoverState, out: &mut Vec<RecoverOp>) {
+        if !s.done {
+            out.push(RecoverOp::Wait);
+        }
+        if !s.corrupt {
+            out.push(RecoverOp::Corrupt);
+        }
+        if s.corrupt && !s.ready {
+            out.push(RecoverOp::Recover);
+        }
+    }
+    fn actor(&self, op: RecoverOp) -> usize {
+        match op {
+            RecoverOp::Wait => 0,
+            RecoverOp::Corrupt => 8,
+            RecoverOp::Recover => 7,
+        }
+    }
+    fn kind(&self, op: RecoverOp) -> OpKind {
+        match op {
+            RecoverOp::Wait => OpKind::Begin,
+            RecoverOp::Corrupt => OpKind::Corrupt(STATS),
+            RecoverOp::Recover => OpKind::Finish(Effects::publish(W)),
+        }
+    }
+    fn step(
+        &self,
+        s: &mut RecoverState,
+        op: RecoverOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        Ok(match op {
+            RecoverOp::Wait if s.ready => {
+                s.done = true;
+                Class::Done
+            }
+            RecoverOp::Wait => Class::NotNow(W.at(ledger.epoch(W))),
+            RecoverOp::Corrupt => {
+                s.corrupt = true;
+                Class::Done
+            }
+            RecoverOp::Recover => {
+                s.ready = true;
+                s.revision += 1;
+                ledger.publish(W, s.revision);
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &RecoverState) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &RecoverState, _: RecoverOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Fable re-check P2 (the corruption half of R3's clean subgraph, mutant
+/// `m42b`). Expect stranded I4 at the first park: a recovery reachable only
+/// through a corruption excuses no waiter in the clean states before it,
+/// even though that world never ends.
+#[test]
+fn a_recovery_reachable_only_through_a_corruption_frees_no_waiter() {
+    assert_eq!(killed_by(&CorruptRecovery, Bound::depth(8), I4), 1);
+}
