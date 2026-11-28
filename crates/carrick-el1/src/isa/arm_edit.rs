@@ -263,6 +263,30 @@ mod tests {
     }
 
     #[test]
+    fn relink_intent_preserves_arm_source_and_destination() {
+        let txn = lower_edit_intent(intent(EditOperation::Relink {
+            destination: UserVa::new(0x9000),
+        }))
+        .unwrap();
+        assert_eq!(
+            txn.op,
+            DescriptorOp::Relink {
+                src: PageSpan::new(0x4000, 4096),
+                dst: 0x9000,
+            }
+        );
+    }
+
+    #[test]
+    fn expose_relinked_intent_preserves_arm_span() {
+        let txn = lower_edit_intent(intent(EditOperation::ExposeRelinked)).unwrap();
+        assert_eq!(
+            txn.op,
+            DescriptorOp::ExposeRelink(PageSpan::new(0x4000, 4096))
+        );
+    }
+
+    #[test]
     fn unsupported_native_shape_does_not_mint_an_arm_receipt() {
         assert!(matches!(
             lower_edit_intent(intent(EditOperation::Coalesce {
