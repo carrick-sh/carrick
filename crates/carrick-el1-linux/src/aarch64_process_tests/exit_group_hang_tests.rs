@@ -7,7 +7,7 @@ use carrick_kernel::kernel::continuation::{
 use carrick_kernel::kernel::{
     ClonePlan, ExecutorBinding, ExecutorKick, ExecutorKickToken, KernelContext, Scheduler,
 };
-use carrick_sched_core::{Claim, CurrentHandback, Handback, ShortLockSpin, Waker};
+use carrick_sched_core::{Claim, CurrentHandback, Handback, ShortLockSpin};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 

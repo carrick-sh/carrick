@@ -2361,14 +2361,14 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> WakeList<'a, C> {
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for WakeList<'_, C> {
     fn drop(&mut self) {
-        if self.len == 0 {
-            return;
-        }
         #[cfg(not(target_os = "none"))]
         if std::thread::panicking() {
             return;
         }
-        panic!("a futex wake list was dropped with wakes still owed");
+        assert!(
+            self.len == 0,
+            "a futex wake list was dropped with wakes still owed"
+        );
     }
 }
 

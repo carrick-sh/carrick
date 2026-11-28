@@ -19,7 +19,7 @@ use carrick_personality_linux::{
     thread::LifecycleThread,
 };
 use carrick_sched_core::{
-    Claim, RecordRef, SlotId, ThreadIdentity, WakeEffects, Waker, WakerQueue, ZoneTables,
+    Claim, RecordRef, SlotId, ThreadIdentity, WakeEffects, WakerQueue, ZoneTables,
 };
 use core::sync::atomic::{AtomicU16, Ordering};
 #[cfg(target_os = "none")]

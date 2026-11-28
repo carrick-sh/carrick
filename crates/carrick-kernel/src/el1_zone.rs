@@ -19,9 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use carrick_el1_abi::{
-    Handback, HostClaim, LockWait, RecordRef, SlotId, Waker, ZoneTables, zone_tables,
-};
+use carrick_el1_abi::{Handback, HostClaim, LockWait, RecordRef, SlotId, ZoneTables, zone_tables};
 
 /// The host waits for a bucket lock by spinning, then yielding. A holder is
 /// either a host thread in a short critical section or a vCPU inside EL1,
@@ -2914,7 +2912,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            ticket.publish(Waker::Host, &completion);
+            ticket.publish(carrick_sched_core::Waker::Host, &completion);
             // The captured #641 state: deferred, unplaced, doorbell rung.
             assert!(matches!(
                 zone.record(record).claim(),
