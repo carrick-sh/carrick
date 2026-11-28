@@ -777,6 +777,7 @@ mod tests {
     use super::*;
     use crate::isa::x86_initial_mm::install_initial_image;
     use crate::isa::x86_initial_mm::tests::TestWords;
+    use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
     use carrick_mmu_core::x86::descriptor_txn::{Access, LiveDescriptorWords, translate_leaf};
     use std::collections::BTreeMap;
 
@@ -835,9 +836,10 @@ mod tests {
             len: usize,
         ) -> Result<(), WindowRefused> {
             self.accesses += 1;
-            let bytes = self.page(source)[source_offset..source_offset + len].to_vec();
+            let mut bytes = [0u8; 4096];
+            bytes[..len].copy_from_slice(&self.page(source)[source_offset..source_offset + len]);
             self.page(destination)[destination_offset..destination_offset + len]
-                .copy_from_slice(&bytes);
+                .copy_from_slice(&bytes[..len]);
             Ok(())
         }
     }
@@ -1066,5 +1068,232 @@ mod tests {
         let mut ram = Ram::default();
         ram.load(BASE, &encoded.bytes);
         assert!(ExecBuildPlan::decode(&mut ram, encoded.source, mm, generation).is_err());
+    }
+
+    /// This test binary's heap meter: the live and peak bytes the current
+    /// thread holds while a measurement is open. Every call forwards to the
+    /// system allocator unchanged; other threads are never counted.
+    mod heap_meter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static OPEN: Cell<bool> = const { Cell::new(false) };
+            static LIVE: Cell<i64> = const { Cell::new(0) };
+            static PEAK: Cell<i64> = const { Cell::new(0) };
+        }
+
+        struct Meter;
+
+        #[global_allocator]
+        static METER: Meter = Meter;
+
+        fn note(delta: i64) {
+            let _ = OPEN.try_with(|open| {
+                if open.get() {
+                    let live = LIVE.with(|live| {
+                        live.set(live.get() + delta);
+                        live.get()
+                    });
+                    PEAK.with(|peak| peak.set(peak.get().max(live)));
+                }
+            });
+        }
+
+        // SAFETY: every call is forwarded unchanged to `System`; the const
+        // thread-locals allocate nothing and observe only this thread.
+        unsafe impl GlobalAlloc for Meter {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size() as i64);
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size() as i64);
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size as i64 - layout.size() as i64);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                note(-(layout.size() as i64));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        /// The most heap `run` held on this thread at once, in bytes.
+        pub(super) fn peak_of<R>(run: impl FnOnce() -> R) -> (R, u64) {
+            LIVE.with(|live| live.set(0));
+            PEAK.with(|peak| peak.set(0));
+            OPEN.with(|open| open.set(true));
+            let result = run();
+            OPEN.with(|open| open.set(false));
+            (result, PEAK.with(Cell::get).max(0) as u64)
+        }
+    }
+
+    /// Descriptor words over one preallocated span: loads and stores never
+    /// allocate, so the heap meter sees only the build.
+    struct FlatWords {
+        base: u64,
+        words: Vec<std::sync::atomic::AtomicU64>,
+    }
+    impl FlatWords {
+        fn new(base: u64, end: u64) -> Self {
+            Self {
+                base,
+                words: (base..end)
+                    .step_by(8)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect(),
+            }
+        }
+        fn word(&self, pa: u64) -> Result<&std::sync::atomic::AtomicU64, DescriptorRefusal> {
+            pa.checked_sub(self.base)
+                .and_then(|offset| self.words.get((offset / 8) as usize))
+                .ok_or(DescriptorRefusal::Contended)
+        }
+    }
+    impl LiveDescriptorWords for FlatWords {
+        fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+            Ok(self.word(pa)?.load(std::sync::atomic::Ordering::Acquire))
+        }
+        fn compare_exchange(
+            &self,
+            pa: u64,
+            before: u64,
+            after: u64,
+        ) -> Result<bool, DescriptorRefusal> {
+            Ok(self
+                .word(pa)?
+                .compare_exchange(
+                    before,
+                    after,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok())
+        }
+        fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+            self.word(pa)?
+                .compare_exchange(
+                    0,
+                    value,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .map(|_| ())
+                .map_err(|_| DescriptorRefusal::Contended)
+        }
+        fn publish_barrier(&self) {}
+        fn invalidate_range(&self, _: u64, _: u64) {}
+    }
+
+    /// The peak CPL0 heap one exec successor build holds, for an image of
+    /// `image_pages` pages of zero fill beside one text page, through the
+    /// production decode, build and editor.
+    fn build_heap_peak(image_pages: u64) -> u64 {
+        use carrick_core_abi::successor_image::{ImageRow, ImageStack};
+        let regions = [
+            ExecBuildRegion {
+                start: 0x40_0000,
+                end: 0x40_1000,
+                initialized_offset: 0,
+                file_bytes: TEXT,
+                permissions: 5,
+            },
+            ExecBuildRegion {
+                start: 0x1000_0000,
+                end: 0x1000_0000 + image_pages * PAGE,
+                initialized_offset: 0,
+                file_bytes: &[],
+                permissions: 3,
+            },
+        ];
+        let rows: Vec<ImageRow> = regions
+            .iter()
+            .map(|region| ImageRow {
+                start: UserVa::new(region.start),
+                len: GuestLen::new(region.end - region.start),
+                initialized_offset: GuestLen::new(region.initialized_offset),
+                initialized_len: GuestLen::new(region.file_bytes.len() as u64),
+                readable: true,
+                writable: region.permissions & 2 != 0,
+                executable: region.permissions & 4 != 0,
+            })
+            .collect();
+        let demand = crate::isa::x86_initial_mm::image_frame_demand(
+            &rows,
+            ImageStack {
+                top: UserVa::new(0x7fff_0000),
+                size: GuestLen::new(0x4000),
+            },
+        )
+        .unwrap();
+        const DATA: u64 = 0x1_0000_0000;
+        let data = grants(demand.data, DATA);
+        let tables = stock(demand.tables as u64);
+        let words = FlatWords::new(0x70_0000, 0xa0_0000 + demand.tables as u64 * PAGE);
+        let predecessor = RootGpa::page_aligned(FrameGpa::new(0x70_0000)).unwrap();
+        words
+            .store_unlinked(predecessor.address().raw() + 511 * 8, 0x20_0003)
+            .unwrap();
+        let argv = [b"/bin/large".to_vec()];
+        let mut inputs = inputs(&argv, &tables, &data, &regions);
+        inputs.executable_region_count = 2;
+        let encoded = encode_exec_build(FrameGpa::new(BASE), &inputs).unwrap();
+        let mut ram = Ram::default();
+        ram.load(BASE, &encoded.bytes);
+        for grant in &data {
+            ram.page(FrameGpa::new(grant.gpa));
+        }
+        let mm = NonZeroU64::new(91).unwrap();
+        let generation = NonZeroU64::new(3).unwrap();
+        let (image, peak) = heap_meter::peak_of(|| {
+            let plan = ExecBuildPlan::decode(&mut ram, encoded.source, mm, generation)?;
+            plan.build(&mut ram, |frames, spec| {
+                // SAFETY: the isolated fixture owns every table and frame.
+                unsafe { install_initial_image(&words, frames, predecessor, mm, generation, spec) }
+            })
+        });
+        let image = image.expect("the large successor builds");
+        let mut current = ram.dump(BASE, encoded.source.pages.get());
+        current.truncate(encoded.results_len);
+        let results = read_exec_build_results(
+            &encoded.bytes[..encoded.results_len],
+            &current,
+            encoded.source,
+            tables[0],
+            image.stack_pointer,
+        )
+        .expect("the host authenticates the large build's results");
+        assert_eq!(results.publications.len(), data.len());
+        let last = translate_leaf(
+            &words,
+            tables[0],
+            UserVa::new(0x1000_0000 + (image_pages - 1) * PAGE),
+            Access::Write,
+            true,
+        )
+        .expect("the image's last page is mapped");
+        assert_eq!(last.output.raw() & !(PAGE - 1), DATA + image_pages * PAGE);
+        peak
+    }
+
+    /// #3204: the CPL0 heap an exec successor's build holds is bounded by
+    /// its regions, never by its pages. On main the build kept one
+    /// publication record per page in a doubling `Vec` (and a copy of every
+    /// page's grant), so a large image needed one large contiguous block,
+    /// and concurrent execs of `go build` failed the allocation and
+    /// panicked the carrier.
+    #[test]
+    fn an_exec_build_holds_heap_bounded_by_its_regions_not_its_pages() {
+        let small = build_heap_peak(16);
+        // 64 MiB of zero fill: 16 Ki pages.
+        let large = build_heap_peak(16 * 1024);
+        assert!(
+            large <= small + 4096 && large <= 64 * 1024,
+            "peak build heap: {small} bytes for 16 pages, {large} bytes for 16 Ki pages"
+        );
     }
 }
