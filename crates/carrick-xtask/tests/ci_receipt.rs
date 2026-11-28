@@ -5330,6 +5330,11 @@ fn a_carried_key_resolves_only_on_positive_evidence() {
             "{verdict:?}"
         );
     }
+    // A test listed as started and also NOT-RUN never counts as passing.
+    let mut both = cpl0_receipt(&[KEEP, FLIPS], &[]);
+    both.steps[0].not_run_tests = vec![FLIPS.into()];
+    assert!(!positively_resolved(&failure, &both, &[]));
+    assert!(!positively_resolved(&missing, &both, &[]));
     // NOT-RUN also hides the `missing:` key from the comparison itself.
     assert!(carried_through(&not_run).carried.contains_key(&missing));
     // Started in a finished binary and passed: resolved.
