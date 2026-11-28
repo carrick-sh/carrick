@@ -2938,9 +2938,16 @@ pub(super) fn arm_signal_return_gate(
 ) -> Option<bool> {
     use super::signal_delivery::ReturnWork;
     let fatal_owner_cancel = esr == 0xfffc;
+    let venue = carrick_el1::substrate::sched::NativeEntryVenue::select_with_lifecycle(
+        source.zone,
+        source.slot,
+        task,
+        page,
+        control,
+    );
     // The host's synthetic owner-cancel entry and a forwarded `EINTR` to
     // restart are ARM's own return mechanics; the rest is the shared word.
-    let work = ReturnWork::read(
+    let work = ReturnWork::owed(
         super::aarch64_process::registry(),
         source.zone,
         page,
@@ -2951,13 +2958,6 @@ pub(super) fn arm_signal_return_gate(
             fatal_owner_cancel
                 || (esr == 0xfffe && x0 == carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64),
         ),
-    );
-    let venue = carrick_el1::substrate::sched::NativeEntryVenue::select_with_lifecycle(
-        source.zone,
-        source.slot,
-        task,
-        page,
-        control,
     );
     // An already closing member retains terminal execution authority even if
     // the ordinary entry venue has fallen back to Host after admission closed,

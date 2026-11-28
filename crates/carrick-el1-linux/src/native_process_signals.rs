@@ -604,6 +604,27 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         }
         resources.forced_faults.iter().any(|(id, _)| *id == tid)
     }
+    /// Whether a return checkpoint owes `tid` a dequeue (#3229): a pending
+    /// entry this mask does not block, an ignored one included (the
+    /// checkpoint's `take_deliverable` discards it, so it can never surface
+    /// later through `rt_sigpending` or a newly installed handler), a pending
+    /// SIGKILL, or a forced fault. Wider than [`Self::has_deliverable`],
+    /// which answers only whether a signal interrupts a wait.
+    pub fn has_return_work(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+    ) -> bool {
+        let resources = self.resources.lock();
+        let present = resources
+            .inbox
+            .pending()
+            .present()
+            .union(resources.thread_pending_set(tid));
+        present.contains(Signal::KILL)
+            || blocked.select(present).lowest().is_some()
+            || resources.forced_faults.iter().any(|(id, _)| *id == tid)
+    }
     pub fn take_deliverable(
         &self,
         tid: carrick_sched_core::RecordRef,

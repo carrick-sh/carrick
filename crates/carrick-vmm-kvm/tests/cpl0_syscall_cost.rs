@@ -81,11 +81,26 @@ fn serial_host_native_root_ring_syscall_enters_the_process_once() {
             point.irq_return
         );
     }
+    // The loop owes no return work at all, at any scale: a fixed extra
+    // return entry per run is as wrong as one per call.
+    for point in &points {
+        assert_eq!(
+            point.syscall_return, 0,
+            "WorkBudgetExceeded: {} syscall-return process entries at {} rounds; a return \
+             that owes no signal or terminal work must not enter the process",
+            point.syscall_return, point.rounds
+        );
+    }
     let base = &points[0];
     for point in &points[1..] {
         let syscalls = u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND;
-        let dispatch = point.dispatch.saturating_sub(base.dispatch);
-        let returns = point.syscall_return.saturating_sub(base.syscall_return);
+        let delta = |at: u64, from: u64, what: &str| {
+            at.checked_sub(from).unwrap_or_else(|| {
+                panic!("IncompleteMeasurement: {what} entries fell from {from} to {at}")
+            })
+        };
+        let dispatch = delta(point.dispatch, base.dispatch, "dispatch");
+        let returns = delta(point.syscall_return, base.syscall_return, "syscall-return");
         assert!(
             dispatch >= syscalls,
             "IncompleteMeasurement: {dispatch} more dispatch entries for {syscalls} more ring \

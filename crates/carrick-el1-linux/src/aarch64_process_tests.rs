@@ -11675,7 +11675,7 @@ fn arm_concurrent_exit_group_loser_retires_and_wakes_owner() {
                     assert_eq!(
                         super::dispatch::arm_signal_return_admission(
                             fixture.page,
-                            crate::signal_delivery::ReturnWork::read(
+                            crate::signal_delivery::ReturnWork::owed(
                                 super::aarch64_process::registry(),
                                 fixture.zone,
                                 fixture.page,
