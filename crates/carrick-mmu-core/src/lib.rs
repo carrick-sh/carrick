@@ -13,7 +13,9 @@ extern crate std;
 pub mod aarch64;
 pub mod descriptor_refusal;
 pub mod live_descriptor_words;
+pub mod stable_leaf;
 pub mod stage1;
+pub use stable_leaf::LeafRead;
 
 mod host_backing;
 pub mod x86;
