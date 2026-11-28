@@ -327,7 +327,13 @@ fn soft_zone_private_futex_timed_wait_expires_on_the_virtual_timer() {
 /// park, EL1 leaves the idle loop for the host work, and the soft runner
 /// serves the idle exit and returns the vCPU to the idle entry, where the
 /// parked wait still expires on the virtual timer. The wait is neither ended
-/// early nor redispatched.
+/// early nor redispatched: one futex return, ETIMEDOUT, at or after the
+/// deadline.
+///
+/// Whether the vCPU parks in WFI a second time is not asserted: it depends
+/// on the kick's round trip finishing before the deadline. When it doesn't,
+/// the second WFI finds the timer already pending and retires without a
+/// park, which is also correct (#3208).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_kicked_idle_exit_returns_to_the_parked_timed_wait() {
@@ -360,10 +366,6 @@ fn soft_zone_kicked_idle_exit_returns_to_the_parked_timed_wait() {
     assert!(
         idle_exits >= 1,
         "the kick's host work must leave the idle loop"
-    );
-    assert!(
-        wfis >= 2 && run.engine.vcpu().idle_parks() >= 2,
-        "the vCPU must park again after serving the idle exit"
     );
 }
 
