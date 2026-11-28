@@ -20,7 +20,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
-use std::vec::Vec;
 
 use crate::{Class, Effect, Enrolment, InvariantId, ObjectId, OpKind, WaitId};
 
@@ -289,74 +288,10 @@ impl WaitLedger {
         Ok(())
     }
 
-    /// I4, in every state of a live world: every parked, unwoken actor
-    /// waits on a wait with a live publisher. `publishers` lists who can
-    /// publish a wait, and `can_step` whether an actor has an enabled
-    /// operation, both in the state reached. A world a legal `Broken` ended
-    /// owes no one a wake.
-    pub(crate) fn check_stranded(
-        &self,
-        publishers: impl Fn(WaitId) -> Vec<usize>,
-        can_step: impl Fn(usize) -> bool,
-    ) -> Result<(), Broken> {
-        if self.ended {
-            return Ok(());
-        }
-        for (&actor, park) in &self.parked {
-            if park.woken.is_some() {
-                continue;
-            }
-            let mut visited = BTreeSet::from([actor]);
-            if !self.live_publisher(park.wait, &publishers, &can_step, &mut visited) {
-                return Err((
-                    InvariantId::I4,
-                    format!(
-                        "actor {actor} waits on {:?}, and no peer that can run will publish it \
-                         (publishers {:?})",
-                        park.wait,
-                        publishers(park.wait)
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether some publisher of `wait` outside `visited` can run: it is
-    /// runnable and has an enabled operation, or it is parked on a wait
-    /// that, in turn, has one (a chain of waits ending at an actor that can
-    /// step). A cycle back to `visited` (the waiter itself, to start with)
-    /// is a deadlock, not a publisher.
-    fn live_publisher(
-        &self,
-        wait: WaitId,
-        publishers: &impl Fn(WaitId) -> Vec<usize>,
-        can_step: &impl Fn(usize) -> bool,
-        visited: &mut BTreeSet<usize>,
-    ) -> bool {
-        for peer in publishers(wait) {
-            if !visited.insert(peer) {
-                continue;
-            }
-            match self.parked.get(&peer) {
-                Some(park) if park.woken.is_none() => {
-                    if self.live_publisher(park.wait, publishers, can_step, visited) {
-                        return true;
-                    }
-                }
-                _ => {
-                    if can_step(peer) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// I1, in every state: no parked actor's wait moved past the epoch it
-    /// parked at without a wake for it.
-    pub(crate) fn check_wakes(&self) -> Result<(), Broken> {
+    /// parked at without a wake for it. Adapters without an enabled-op
+    /// list (such as a loom execution's end check) call this directly.
+    pub fn check_wakes(&self) -> Result<(), Broken> {
         for (&actor, park) in &self.parked {
             let now = self.epoch(park.wait);
             if park.woken.is_none() && now != park.epoch {
@@ -364,6 +299,28 @@ impl WaitLedger {
                     InvariantId::I1,
                     format!(
                         "actor {actor} parked on {:?} at epoch {}; it is at {now} and no wake is pending",
+                        park.wait, park.epoch
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// I4, at quiescence (a live world with no runnable operation): no
+    /// actor may be left parked with no wake pending. A world a legal
+    /// `Broken` ended owes no one a wake.
+    pub(crate) fn check_quiescent(&self) -> Result<(), Broken> {
+        if self.ended {
+            return Ok(());
+        }
+        for (&actor, park) in &self.parked {
+            if park.woken.is_none() {
+                return Err((
+                    InvariantId::I4,
+                    format!(
+                        "actor {actor} is parked on {:?} at epoch {} with no wake pending, \
+                         and no operation is runnable: a lost wakeup or deadlock",
                         park.wait, park.epoch
                     ),
                 ));
