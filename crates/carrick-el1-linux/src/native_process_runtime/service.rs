@@ -3361,7 +3361,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 if error != ObjectWaitError::Changed && failure.is_none() {
                     return Err(NativeProcessError::ServiceQuarantined(
-                        NativeServiceQuarantine::ParkRefused,
+                        NativeServiceQuarantine::ServiceParkRefused(error),
                     ));
                 }
                 None
@@ -4016,7 +4016,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 self.restore_preparation_operation(operation)?;
                 Err(NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::ParkRefused,
+                    NativeServiceQuarantine::NoticeParkRefused(error),
                 ))
             }
         }
