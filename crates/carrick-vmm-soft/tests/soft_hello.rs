@@ -668,15 +668,87 @@ fn production_ring_slice_preempts_a_syscall_poller() {
 /// worker and runs the queued leader to exit 0.
 #[test]
 fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
+    let busy = run_busy_once_irq_return(false);
+    let run = &busy.run;
+    assert!(
+        busy.released_once,
+        "busy-once hold never engaged: {}",
+        run.summary()
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(
+        busy.user_blocks_before_rearmed_irq,
+        8,
+        "pending re-armed timer must interrupt at the eight-block post-return boundary: {}",
+        run.summary()
+    );
+    assert!(
+        busy.timer_irqs_after_hold >= 1,
+        "expected re-armed slice timer interrupt after busy-once hold: {}",
+        run.summary()
+    );
+    assert!(run.stdout.is_empty(), "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
+
+/// #3191, x86's interrupt return honours host work this CPU owes, as ARM's
+/// `finish_interrupt` does. A timer expiry that a host claim overtook hands
+/// its thread to the host through the completion chain and publishes host
+/// work on the CPU (`expire_timers`); a return to user that ignores it
+/// leaves the handoff waiting for the thread's next exit, which a CPL3
+/// spinner may never take. The busy-once hold forces the non-rotating
+/// `signal_irq_return` branch; the observer publishes CPU 0's host work at
+/// that interrupt's entry, as the expiry does, and reads it at the `iretq`
+/// to CPL3: the host must have taken it (`WORK_PORT`) by then.
+#[test]
+fn production_irq_return_crosses_to_the_host_for_owed_work() {
+    let busy = run_busy_once_irq_return(true);
+    let run = &busy.run;
+    assert!(
+        busy.released_once,
+        "busy-once hold never engaged: {}",
+        run.summary()
+    );
+    assert_eq!(
+        busy.host_work_left_at_user_return,
+        Some(false),
+        "the interrupt returned to user with the host work it owed: {}",
+        run.summary()
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
+
+/// What one busy-once run ([`run_busy_once_irq_return`]) observed.
+struct BusyOnce {
+    run: HelloRun,
+    released_once: bool,
+    timer_irqs_after_hold: u64,
+    user_blocks_before_rearmed_irq: u64,
+    /// With `owe_host_work`: whether CPU 0 still owed the host work
+    /// published at the held interrupt when that interrupt returned to user.
+    host_work_left_at_user_return: Option<bool>,
+}
+
+/// The busy-once run both witnesses above share; with `owe_host_work`, CPU
+/// 0's host work is published at the held interrupt's entry.
+fn run_busy_once_irq_return(owe_host_work: bool) -> BusyOnce {
     use carrick_sched_core::{Claim, ParkedContextWords, RecordId, SlotId, ZoneTables};
-    use carrick_x86_cpl0_host::cpl0_boot::{Cpl0BootCarrier as _, PRODUCTION_METADATA_GPA};
+    use carrick_x86_cpl0_host::cpl0_boot::{
+        Cpl0BootCarrier as _, PRODUCTION_METADATA_GPA, TASK_OFFSET,
+    };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     type SoftCpl0Zone = ZoneTables<ParkedContextWords>;
 
     let elf = assemble_static_fixture(
-        "slice-busy-once",
+        // Each variant assembles its own copy: the tests run in parallel.
+        if owe_host_work {
+            "slice-busy-once-host-work"
+        } else {
+            "slice-busy-once"
+        },
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/slice_busy_once.S"
@@ -692,6 +764,8 @@ fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
     let setup_released = Arc::clone(&released_once);
     let setup_timer_irqs_after_hold = Arc::clone(&timer_irqs_after_hold);
     let setup_user_blocks = Arc::clone(&user_blocks_before_rearmed_irq);
+    let host_work_left = Arc::new(std::sync::Mutex::new(None::<bool>));
+    let setup_host_work_left = Arc::clone(&host_work_left);
 
     let run = run_with_options(
         &elf,
@@ -710,6 +784,12 @@ fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
             let zone_addr = ram
                 .host_ptr(zone_gpa, zone_bytes)
                 .expect("production CPL0 zone backing") as usize;
+            let task_addr = ram
+                .host_ptr(
+                    PRODUCTION_METADATA_GPA + TASK_OFFSET,
+                    std::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+                )
+                .expect("CPU 0 current task") as usize;
             let slot0 = SlotId::new(0);
             let thief = SlotId::new(1);
             let mut held: Option<(RecordId, u32)> = None;
@@ -764,6 +844,13 @@ fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
                             "slot 0 queue length must stay non-zero across the hold"
                         );
                         held = Some((head, seq));
+                        if owe_host_work {
+                            // SAFETY: `ram` retains CPU 0's boot-initialized
+                            // current task for this closure's lifetime.
+                            let task =
+                                unsafe { &*(task_addr as *const carrick_el1_abi::CurrentTask) };
+                            task.linux.mark_pending_host_work();
+                        }
                     }
                 } else if before_cpl == 0 && after_cpl == 0 && held.is_some() {
                     // Simulate ~100 us/block host translation/scheduling latency
@@ -786,30 +873,25 @@ fn production_ring_rearms_slice_when_irq_return_head_is_busy_once() {
                         )
                         .expect("restore head claim to slot 0");
                     assert_eq!(zone.runnable_head(slot0), Some(head));
+                    if owe_host_work {
+                        // SAFETY: as at the held interrupt's entry.
+                        let task = unsafe { &*(task_addr as *const carrick_el1_abi::CurrentTask) };
+                        *setup_host_work_left.lock().unwrap() =
+                            Some(task.linux.has_pending_host_work());
+                    }
                     setup_released.store(true, Ordering::Release);
                 }
             }));
         })),
     );
-    assert!(
-        released_once.load(Ordering::Acquire),
-        "busy-once hold never engaged: {}",
-        run.summary()
-    );
-    assert!(run.failure.is_none(), "{}", run.summary());
-    assert_eq!(
-        user_blocks_before_rearmed_irq.load(Ordering::Acquire),
-        8,
-        "pending re-armed timer must interrupt at the eight-block post-return boundary: {}",
-        run.summary()
-    );
-    assert!(
-        timer_irqs_after_hold.load(Ordering::Acquire) >= 1,
-        "expected re-armed slice timer interrupt after busy-once hold: {}",
-        run.summary()
-    );
-    assert!(run.stdout.is_empty(), "{}", run.summary());
-    assert_eq!(run.exit, Some(0), "{}", run.summary());
+    let host_work_left_at_user_return = *host_work_left.lock().unwrap();
+    BusyOnce {
+        run,
+        released_once: released_once.load(Ordering::Acquire),
+        timer_irqs_after_hold: timer_irqs_after_hold.load(Ordering::Acquire),
+        user_blocks_before_rearmed_irq: user_blocks_before_rearmed_irq.load(Ordering::Acquire),
+        host_work_left_at_user_return,
+    }
 }
 
 #[test]
