@@ -2202,12 +2202,15 @@ pub mod deferred_capture_control {
         if zone.slot(slot).driver() != Some(driver)
             || !zone.slot(slot).is_live()
             || !zone.record_allows_slot(record.id, slot)
-            || !super::deliver_placement(zone.requeue_on(
-                slot,
-                record.id,
-                &carrick_sched_core::OwedPasses::new(),
-            ))
         {
+            return;
+        }
+        // The requeue's lock release can owe idle scans a pass (#3083): own
+        // the sink and send what it owes on every outcome, never drop it.
+        let passes = carrick_sched_core::OwedPasses::new();
+        let placed = super::deliver_placement(zone.requeue_on(slot, record.id, &passes));
+        passes.deliver(crate::el1_zone::resched_slot);
+        if !placed {
             return;
         }
         hold.held = None;
