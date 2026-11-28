@@ -109,6 +109,21 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
         #[cfg(not(any(test, feature = "host-test")))]
         Err(Refusal::Stale)
     }
+
+    /// Take the root of the MM `editor` was admitted for, under that
+    /// editor: the one lock order, the exact-MM editor and then its
+    /// reservation root (#3225). The index and MM come from the guard, so a
+    /// caller can't name a root without holding its editor first. Release
+    /// the root before the editor.
+    pub fn lock_root<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &'a self,
+        spaces: carrick_sched_core::spaces::notification::SpaceAccess<'a, C>,
+        editor: &carrick_sched_core::spaces::SpaceEditor<'a, C>,
+        slot: u32,
+    ) -> Result<Reservations<'a, Policy, Geometry, C>, Refusal> {
+        let mm = ReservationMm::new(editor.key()).ok_or(Refusal::Stale)?;
+        self.lock_in(spaces, editor.index().index(), mm, slot)
+    }
 }
 pub struct RootReleaseVenue<
     'a,
