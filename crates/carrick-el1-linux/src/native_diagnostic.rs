@@ -16,6 +16,35 @@ pub(crate) fn take() -> Vec<String> {
     CAPTURE.with(|capture| capture.borrow_mut().take().unwrap())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static COUNTERS: std::cell::Cell<Option<&'static carrick_el1_abi::Counters>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Count this thread's census events into `counters` (tests only).
+#[cfg(test)]
+pub(crate) fn count_into(counters: &'static carrick_el1_abi::Counters) {
+    COUNTERS.with(|cell| cell.set(Some(counters)));
+}
+
+/// The counters page census events count into: the image's own page, or in
+/// a test the one [`count_into`] named.
+pub(crate) fn counters() -> Option<&'static carrick_el1_abi::Counters> {
+    #[cfg(test)]
+    {
+        COUNTERS.with(std::cell::Cell::get)
+    }
+    #[cfg(all(not(test), target_os = "none"))]
+    {
+        Some(carrick_el1::isa::counters())
+    }
+    #[cfg(all(not(test), not(target_os = "none")))]
+    {
+        None
+    }
+}
+
 #[inline(never)]
 pub(crate) fn emit(arguments: core::fmt::Arguments<'_>) {
     #[cfg(test)]

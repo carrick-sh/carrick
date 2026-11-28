@@ -95,6 +95,10 @@ pub struct MetadataStorage {
     lock: SpinLock<MetadataAllocatorCore>,
     #[cfg(test)]
     mailbox: Option<carrick_el1_abi::MetadataGrantMailbox>,
+    /// Off the image, the gauge a test reads; the image publishes into its
+    /// counters page ([`crate::isa::counters`]).
+    #[cfg(not(target_os = "none"))]
+    gauge: Option<&'static carrick_el1_abi::KernelHeapGauge>,
 }
 
 #[cfg(any(target_os = "none", test))]
@@ -135,7 +139,45 @@ impl MetadataStorage {
             lock: SpinLock::new(MetadataAllocatorCore::new()),
             #[cfg(test)]
             mailbox: None,
+            #[cfg(not(target_os = "none"))]
+            gauge: None,
         }
+    }
+
+    /// An allocator that publishes its heap gauge into `gauge`.
+    #[cfg(not(target_os = "none"))]
+    pub const fn with_heap_gauge(gauge: &'static carrick_el1_abi::KernelHeapGauge) -> Self {
+        let mut storage = Self::new();
+        storage.gauge = Some(gauge);
+        storage
+    }
+
+    fn heap_gauge(&self) -> Option<&'static carrick_el1_abi::KernelHeapGauge> {
+        #[cfg(target_os = "none")]
+        {
+            Some(&crate::isa::counters().capacity.kernel_heap)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.gauge
+        }
+    }
+
+    /// Publish the core's levels, and on a miss its size and the largest
+    /// block then free (#3231). Counters only; the walk runs on a miss.
+    fn publish_gauge(&self, core: &MetadataAllocatorCore, missed: Option<usize>) {
+        let Some(gauge) = self.heap_gauge() else {
+            return;
+        };
+        if let Some(size) = missed {
+            gauge.record_miss(size, core.largest_free_block() as u64);
+        }
+        let levels = core.diagnostics();
+        gauge.publish(
+            levels.total_capacity_bytes as u64,
+            levels.allocated_bytes as u64,
+            levels.high_water_bytes as u64,
+        );
     }
 
     pub fn ensure_bootstrap_admitted(&self) {
@@ -402,6 +444,7 @@ impl MetadataStorage {
             .map(|(mailbox, slot)| Self::synchronize_response(mailbox, &mut core, slot))
             .unwrap_or(MailboxSync::None);
         let p = core.allocate(size, align);
+        self.publish_gauge(&core, p.is_none().then_some(size));
         // Return extents freed by completed allocations, while preserving
         // unused grants that another suspended allocation may still need.
         #[cfg(any(target_os = "none", test))]
@@ -485,6 +528,7 @@ impl MetadataStorage {
             Self::service_mailbox(mailbox, &mut core, slot);
         }
         core.prepare_deallocate_extent(ptr, align);
+        self.publish_gauge(&core, None);
         #[cfg(any(target_os = "none", test))]
         if let Some((mailbox, slot)) = self.mailbox_context() {
             Self::publish_pending_return(mailbox, &mut core, slot);
@@ -775,7 +819,55 @@ mod tests {
         MetadataStorage {
             lock: SpinLock::new(MetadataAllocatorCore::new()),
             mailbox: Some(carrick_el1_abi::MetadataGrantMailbox::new()),
+            gauge: None,
         }
+    }
+
+    /// #3231 heap gauge, through the allocator's `GlobalAlloc` entry: live
+    /// bytes and the high-water mark follow each allocation and free, and a
+    /// request no block holds counts one miss in its size bucket with the
+    /// largest block then free.
+    #[test]
+    fn the_allocator_publishes_its_heap_gauge() {
+        use core::alloc::GlobalAlloc;
+        use core::sync::atomic::Ordering::Relaxed;
+        let gauge: &'static carrick_el1_abi::KernelHeapGauge =
+            Box::leak(Box::new(carrick_el1_abi::KernelHeapGauge::new()));
+        let storage = MetadataStorage::with_heap_gauge(gauge);
+        let mut backing = vec![0u128; 64 * 1024];
+        storage
+            .admit_bootstrap_region(backing.as_mut_ptr() as u64, backing.len() * 16)
+            .unwrap();
+        let block = Layout::from_size_align(256 * 1024, 16).unwrap();
+        // SAFETY: a valid nonzero layout; each block is freed below.
+        let (first, second) = unsafe { (storage.alloc(block), storage.alloc(block)) };
+        assert!(!first.is_null() && !second.is_null());
+        let live = gauge.live_bytes.load(Relaxed);
+        assert!(live >= 2 * 256 * 1024, "{live}");
+        assert_eq!(gauge.high_water_bytes.load(Relaxed), live);
+        assert_eq!(gauge.capacity_bytes.load(Relaxed), 1 << 20);
+        // SAFETY: `first` came from this allocator with this layout.
+        unsafe { storage.dealloc(first, block) };
+        assert!(gauge.live_bytes.load(Relaxed) < live);
+        assert_eq!(gauge.high_water_bytes.load(Relaxed), live);
+        assert_eq!(
+            gauge.misses.each_ref().map(|count| count.load(Relaxed)),
+            [0; 8]
+        );
+        // Two MiB cannot fit in one MiB: one miss in the 4 MiB bucket.
+        let large = Layout::from_size_align(2 << 20, 16).unwrap();
+        // SAFETY: a valid nonzero layout.
+        assert!(unsafe { storage.alloc(large) }.is_null());
+        let misses = gauge.misses.each_ref().map(|count| count.load(Relaxed));
+        assert_eq!(misses, [0, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(gauge.last_miss_bytes.load(Relaxed), 2 << 20);
+        let largest = gauge.last_miss_largest_free.load(Relaxed);
+        let free = (1 << 20) - gauge.live_bytes.load(Relaxed);
+        assert!(largest > 0 && largest < free, "{largest} of {free}");
+        assert_eq!(gauge.least_largest_free_at_miss(), Some(largest));
+        // SAFETY: `second` came from this allocator with this layout.
+        unsafe { storage.dealloc(second, block) };
+        assert_eq!(gauge.live_bytes.load(Relaxed), 0);
     }
 
     /// #3085: a miss that posts a grant (or meets a peer's in flight) is

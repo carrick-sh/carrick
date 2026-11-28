@@ -426,6 +426,14 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
         serde_json::from_slice(&std::fs::read(&census_files[0]).unwrap()).unwrap();
     assert_eq!(census["refusal_evidence"]["complete"], true);
     assert_eq!(census["refusal_evidence"]["isa"], "x86_64");
+    // #3231: the CPL0 kernel's allocator publishes its heap gauge into the
+    // counters page this census reads: the 9 MiB bootstrap extent is
+    // admitted and in use, and the high-water mark bounds what is live.
+    let heap = &census["capacity"]["kernel_heap"];
+    assert_eq!(heap["capacity_bytes"], 9 << 20, "{heap}");
+    let live = heap["live_bytes"].as_u64().unwrap();
+    let high_water = heap["high_water_bytes"].as_u64().unwrap();
+    assert!(live > 0 && high_water >= live, "{heap}");
 }
 
 #[test]

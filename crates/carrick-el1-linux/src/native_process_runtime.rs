@@ -13812,7 +13812,12 @@ mod tests {
         }
         if let Some(peer_gate) = peer_gate {
             use super::super::native_fork_refusal::{NativeForkCause, NativeForkRefusal};
-            use carrick_el1_abi::GateState;
+            use carrick_el1_abi::{ForkRefusalOutcome, GateState};
+            // #3231: the production fork counts its refusal by stage and
+            // outcome in this thread's counters page.
+            let census: &'static carrick_el1_abi::Counters =
+                Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+            super::super::native_diagnostic::count_into(census);
 
             // Both exact parents are live in the same carrier before either
             // gate changes. Use the production post-exec transition rather
@@ -13877,6 +13882,26 @@ mod tests {
                             Ok(NativeFailure::Exhausted)
                         }
                     );
+                    let stage = NativeForkStage::ParentLifecycleGate {
+                        observed: peer_gate,
+                    };
+                    let forks = &census.capacity.fork_refusals;
+                    let counted =
+                        ForkRefusalOutcome::ALL.map(|outcome| forks.count(stage, outcome));
+                    let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
+                    if settling {
+                        assert_eq!(counted, [1, 0, 0, 0], "{peer_gate:?}");
+                        assert_eq!(forks.sample(0, &mut sample), None);
+                    } else {
+                        assert_eq!(counted, [0, 1, 0, 0], "{peer_gate:?}");
+                        let text = std::str::from_utf8(forks.sample(0, &mut sample).unwrap())
+                            .unwrap()
+                            .to_owned();
+                        assert!(
+                            text.contains("ParentLifecycleGate") && text.contains("GateShut"),
+                            "{text}"
+                        );
+                    }
                     assert_eq!(zone.slot(source.slot).queued(), 0);
                     assert!(runtimes[1].namespace_child_key(entry.key, 52).is_none());
                 } else {

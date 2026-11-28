@@ -47,6 +47,8 @@ mod guest_mmu_publication;
 pub use guest_mmu_publication::*;
 mod fork_stock;
 pub use fork_stock::*;
+mod capacity_census;
+pub use capacity_census::*;
 mod delegated_notification;
 pub use delegated_notification::*;
 mod mm_portal;
@@ -1165,6 +1167,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         core::mem::offset_of!(Counters, ipc_leaves) as u64,
         core::mem::offset_of!(Counters, anonymous_leaves) as u64,
         core::mem::offset_of!(Counters, refused) as u64,
+        core::mem::offset_of!(Counters, capacity) as u64,
         core::mem::size_of::<CurrentTask>() as u64,
         core::mem::offset_of!(CurrentTask, linux.file_table) as u64,
         (core::mem::offset_of!(CurrentTask, linux) + LinuxTaskState::PENDING_HOST_WORK_OFFSET)
@@ -3374,6 +3377,9 @@ pub struct Counters {
     /// that key belongs to another cause than the one that first refused the
     /// fault: the holder changed between the refusal and the probe (#2763).
     pub fault_parks_on_probed_cause: AtomicU64,
+    /// Fork refusals, unavailable fault selections and the kernel heap
+    /// gauge (#3231 section 5).
+    pub capacity: CapacityCensus,
 }
 
 /// The authority that declined to serve the operation.
@@ -3409,6 +3415,7 @@ impl Counters {
             syscall_frames: [const { [const { AtomicU64::new(0) }; 16] }; 32],
             syscall_frame_slots: AtomicU64::new(0),
             fault_parks_on_probed_cause: AtomicU64::new(0),
+            capacity: CapacityCensus::new(),
         }
     }
 
@@ -3484,6 +3491,7 @@ impl Counters {
             self.fault_parks_on_probed_cause.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        snapshot.capacity.copy_from(&self.capacity);
         snapshot
     }
 

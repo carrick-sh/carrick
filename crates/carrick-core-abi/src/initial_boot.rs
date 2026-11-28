@@ -14,6 +14,10 @@ pub const X86_INITIAL_MAX_STRINGS: usize = 256;
 /// on-demand thread stock. No task identity or runnable record is preseeded.
 pub const X86_CPL0_ROOT_THREAD_CONTROLS_OFFSET: u64 = 0xb000;
 pub const X86_CPL0_ROOT_THREAD_CONTROLS_SIZE: u64 = 0x1000;
+/// The kernel counters page (`carrick_el1_abi::Counters`) in CPL0's retained
+/// metadata, below the reservations: the guest kernel and the carrier both
+/// derive it from here.
+pub const X86_CPL0_COUNTERS_OFFSET: u64 = 0x1_0000;
 /// CPL0's retained metadata binds the neutral reservation and zone owners
 /// into one virtual region so root release authenticates the exact zone.
 pub const X86_CPL0_RESERVATIONS_OFFSET: u64 = 0x2_0000;

@@ -119,6 +119,8 @@ pub struct MetadataAllocatorCore {
     active_extents_count: usize,
     total_capacity_bytes: usize,
     allocated_bytes: usize,
+    /// The most `allocated_bytes` has been (#3231 heap gauge).
+    high_water_bytes: usize,
     #[cfg(any(target_os = "none", test, feature = "host-test"))]
     grant_denied_pending: bool,
 }
@@ -143,6 +145,7 @@ impl MetadataAllocatorCore {
             active_extents_count: 0,
             total_capacity_bytes: 0,
             allocated_bytes: 0,
+            high_water_bytes: 0,
             #[cfg(any(target_os = "none", test, feature = "host-test"))]
             grant_denied_pending: false,
         }
@@ -449,6 +452,7 @@ impl MetadataAllocatorCore {
 
             self.extents[extent_idx].live_allocations += 1;
             self.allocated_bytes += (*allocated_block).size;
+            self.high_water_bytes = self.high_water_bytes.max(self.allocated_bytes);
 
             let payload_ptr = (cur_block_addr + HEADER_SIZE) as *mut u8;
             (Some(payload_ptr), metrics)
@@ -690,8 +694,30 @@ impl MetadataAllocatorCore {
             active_extents: self.active_extents_count,
             total_capacity_bytes: self.total_capacity_bytes,
             allocated_bytes: self.allocated_bytes,
+            high_water_bytes: self.high_water_bytes,
             active_bins_mask: self.active_bins,
         }
+    }
+
+    /// The largest free block, header included: the largest of the highest
+    /// non-empty bin, whose class bounds every block below it. Walks one
+    /// bin's list, so callers read it on a miss, not per allocation.
+    pub fn largest_free_block(&self) -> usize {
+        if self.active_bins == 0 {
+            return 0;
+        }
+        let bin = (u64::BITS - 1 - self.active_bins.leading_zeros()) as usize;
+        let mut largest = 0;
+        let mut block = self.bins[bin];
+        while !block.is_null() {
+            // SAFETY: free-list links point at free blocks in admitted
+            // extents; the caller holds the allocator.
+            unsafe {
+                largest = largest.max((*block).size);
+                block = (*block).next_free;
+            }
+        }
+        largest
     }
 }
 
@@ -702,6 +728,7 @@ pub struct AllocatorDiagnostics {
     pub active_extents: usize,
     pub total_capacity_bytes: usize,
     pub allocated_bytes: usize,
+    pub high_water_bytes: usize,
     pub active_bins_mask: u64,
 }
 
@@ -1242,6 +1269,72 @@ mod tests {
         assert_eq!(
             allocator.admit_extent(base, bytes.len() * 16, ExtentKind::Dynamic { token: 42 }),
             Err(ExtentAdmissionError::OverlapWithExisting)
+        );
+    }
+
+    /// #3231 heap gauge: the high-water mark survives frees, and the
+    /// largest free block is the largest hole left, not the sum of holes.
+    #[test]
+    fn the_gauge_keeps_the_high_water_mark_and_the_largest_hole() {
+        let mut bytes = vec![0u128; 64 * 1024];
+        let base = bytes.as_mut_ptr() as u64;
+        let size = bytes.len() * 16;
+        let mut allocator = MetadataAllocatorCore::new();
+        allocator
+            .admit_extent(base, size, ExtentKind::Bootstrap)
+            .unwrap();
+        assert_eq!(allocator.largest_free_block(), size);
+        let blocks: Vec<_> = (0..8)
+            .map(|_| allocator.allocate(100 * 1024, 16).unwrap())
+            .collect();
+        let peak = allocator.diagnostics().allocated_bytes;
+        assert!(peak >= 8 * 100 * 1024);
+        assert_eq!(allocator.diagnostics().high_water_bytes, peak);
+        // Free every other block: four 100 KiB holes, none adjacent, plus
+        // the tail after the eighth block.
+        for ptr in blocks.iter().step_by(2) {
+            allocator.deallocate(*ptr, 16);
+        }
+        let diagnostics = allocator.diagnostics();
+        assert_eq!(diagnostics.high_water_bytes, peak);
+        assert!(diagnostics.allocated_bytes < peak);
+        let tail = size - peak;
+        assert!(tail > 2 * 100 * 1024, "{tail}");
+        assert_eq!(allocator.largest_free_block(), tail);
+        // Four holes of 100 KiB and the tail are free, but no request larger
+        // than the tail fits.
+        assert!(size - diagnostics.allocated_bytes > tail + 4 * 100 * 1024);
+        assert!(allocator.allocate(tail + 4096, 16).is_none());
+        // Free the rest: everything coalesces into one block again.
+        for ptr in blocks.iter().skip(1).step_by(2) {
+            allocator.deallocate(*ptr, 16);
+        }
+        assert_eq!(allocator.largest_free_block(), size);
+        assert_eq!(allocator.diagnostics().high_water_bytes, peak);
+    }
+
+    /// The largest free block is the largest of its whole bin, not the
+    /// bin's head: two separated holes share the top class, and the one
+    /// freed last (the head) is the smaller.
+    #[test]
+    fn the_largest_free_block_is_the_largest_of_its_bin() {
+        let mut bytes = vec![0u128; 32 * 1024];
+        let base = bytes.as_mut_ptr() as u64;
+        let mut allocator = MetadataAllocatorCore::new();
+        allocator
+            .admit_extent(base, bytes.len() * 16, ExtentKind::Bootstrap)
+            .unwrap();
+        let large = allocator.allocate(230 * 1024, 16).unwrap();
+        let _fence = allocator.allocate(64, 16).unwrap();
+        let small = allocator.allocate(200 * 1024, 16).unwrap();
+        let _tail_fence = allocator.allocate(64, 16).unwrap();
+        assert!(allocator.largest_free_block() < 200 * 1024);
+        allocator.deallocate(large, 16);
+        allocator.deallocate(small, 16);
+        let largest = allocator.largest_free_block();
+        assert!(
+            (230 * 1024..230 * 1024 + 2 * HEADER_SIZE).contains(&largest),
+            "{largest}"
         );
     }
 }

@@ -1160,8 +1160,9 @@ pub enum FaultVerdict {
     WindowRefused,
     /// The descriptor owner refused the selected backing window.
     BackingWindowRefused(carrick_mmu_core::descriptor_refusal::DescriptorRefusal),
-    /// The selection could not be built or published (root, editor, slot).
-    SelectionUnavailable,
+    /// The selection could not be built or published, at the step named
+    /// (`None` before the selection's first step decides).
+    SelectionUnavailable(Option<carrick_el1_abi::FaultSelectionStep>),
     /// A supply window was published for the host; not a refusal.
     Selected,
 }
@@ -1191,7 +1192,8 @@ impl FaultVerdict {
             Self::WindowHole => 0x0f,
             Self::WindowRefused => 0x10,
             Self::BackingWindowRefused(refusal) => 0x11 | ((refusal as u64) << 8),
-            Self::SelectionUnavailable => 0x12,
+            Self::SelectionUnavailable(None) => 0x12,
+            Self::SelectionUnavailable(Some(step)) => 0x12 | ((step as u64 + 1) << 8),
             Self::Selected => 0x13,
             Self::WindowDenied => 0x14,
         }
@@ -1858,25 +1860,35 @@ fn dispatch_classified_fault<
     }
 
     if let FaultSupply::Owner(owner) = supply {
+        use carrick_el1_abi::FaultSelectionStep as Step;
         let mut retry = false;
-        // Any `?` below that names no branch of its own leaves this verdict.
-        supply.note(FaultVerdict::SelectionUnavailable);
-        let selected = (|| {
-            let roots = prepared.as_ref()?.roots?;
-            let mm = carrick_el1_abi::ReservationMm::new(mm_key)?;
-            let index = spaces.find(mm_key)?;
-            let editor = supply.editor(spaces, Some(roots), index, mm_key, slot)?;
+        // A step that fails with no branch of its own names itself; a branch
+        // that notes its own verdict answers `Err(None)`.
+        supply.note(FaultVerdict::SelectionUnavailable(None));
+        let at = |step: Step| Some(step);
+        let selected = (|| -> Result<(), Option<Step>> {
+            let roots = prepared
+                .as_ref()
+                .and_then(|path| path.roots)
+                .ok_or(at(Step::Roots))?;
+            let mm = carrick_el1_abi::ReservationMm::new(mm_key).ok_or(at(Step::Mm))?;
+            let index = spaces.find(mm_key).ok_or(at(Step::Space))?;
+            let editor = supply
+                .editor(spaces, Some(roots), index, mm_key, slot)
+                .ok_or(at(Step::Editor))?;
             let mut root = supply
                 .contend(spaces, mm_key, || {
                     lock_supply_root(roots, spaces, index.index(), mm, slot)
                 })
-                .flatten()?;
+                .flatten()
+                .ok_or(at(Step::Root))?;
             let window = match carrick_core::mm::fault::select_fault_window(
                 &mut root,
-                owner.slots.carrier()?,
+                owner.slots.carrier().ok_or(at(Step::Carrier))?,
                 carrick_guest_arch::UserVa::new(far),
                 carrick_guest_arch::GuestLen::new(carrick_el1_abi::EL1_FRAME_GRANT_TARGET_SIZE),
-                carrick_el1_abi::ReservationProtection::from_bits(access)?,
+                carrick_el1_abi::ReservationProtection::from_bits(access)
+                    .ok_or(at(Step::Protection))?,
             ) {
                 Ok(window) => window,
                 Err(crate::memory::reservations::Refusal::Hole) => {
@@ -1886,7 +1898,7 @@ fn dispatch_classified_fault<
                         .outcome
                         .set(OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Unmapped));
                     supply.note(FaultVerdict::WindowHole);
-                    return None;
+                    return Err(None);
                 }
                 Err(crate::memory::reservations::Refusal::Limit) => {
                     // The page is mapped and its protection denies this
@@ -1895,14 +1907,14 @@ fn dispatch_classified_fault<
                         .outcome
                         .set(OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access));
                     supply.note(FaultVerdict::WindowDenied);
-                    return None;
+                    return Err(None);
                 }
                 Err(_) => {
                     supply.note(FaultVerdict::WindowRefused);
-                    return None;
+                    return Err(None);
                 }
             };
-            let path = prepared.as_mut()?;
+            let path = prepared.as_mut().ok_or(at(Step::Path))?;
             let window = match path
                 .resolver
                 .select_backing_window(editor.grant().ttbr0, window)
@@ -1916,19 +1928,28 @@ fn dispatch_classified_fault<
                     // authorize this page's first publication.
                     let mut page = window;
                     page.host_backing = match window.host_backing {
-                        Some(source) => {
-                            Some(source.advance(window.fault_page - window.range.start())?)
-                        }
+                        Some(source) => Some(
+                            source
+                                .advance(window.fault_page - window.range.start())
+                                .ok_or(at(Step::InheritedSource))?,
+                        ),
                         None => None,
                     };
-                    page.range = carrick_el1_abi::ReservationRange::new(
-                        window.fault_page,
-                        window.fault_page.checked_add(4096)?,
-                    )?;
-                    let slot = owner.slots.grant(slot as usize)?;
+                    page.range = window
+                        .fault_page
+                        .checked_add(4096)
+                        .and_then(|end| {
+                            carrick_el1_abi::ReservationRange::new(window.fault_page, end)
+                        })
+                        .ok_or(at(Step::InheritedRange))?;
+                    let slot = owner
+                        .slots
+                        .grant(slot as usize)
+                        .ok_or(at(Step::InheritedSlot))?;
                     return slot
                         .publish_prepared_fault_selection(window.operation.sequence.get(), page)
-                        .then_some(());
+                        .then_some(())
+                        .ok_or(at(Step::InheritedPublish));
                 }
                 // A valid publication raced the observed fault, or this lane
                 // has no inherited-prepared supply for an occupied leaf.
@@ -1938,23 +1959,37 @@ fn dispatch_classified_fault<
                     | carrick_mmu_core::descriptor_refusal::DescriptorRefusal::Occupied,
                 ) => {
                     retry = true;
-                    return None;
+                    return Err(None);
                 }
                 Err(refusal) => {
                     supply.note(FaultVerdict::BackingWindowRefused(refusal));
-                    return None;
+                    return Err(None);
                 }
             };
-            let slot = owner.slots.grant(slot as usize)?;
+            let slot = owner.slots.grant(slot as usize).ok_or(at(Step::Slot))?;
             slot.publish_fault_selection(window.operation.sequence.get(), window)
                 .then_some(())
+                .ok_or(at(Step::Publish))
         })();
         if retry {
             return Action::Served;
         }
-        if selected.is_some() {
-            owner.outcome.set(OwnerFaultSupplyOutcome::Selected);
-            supply.note(FaultVerdict::Selected);
+        match selected {
+            Ok(()) => {
+                owner.outcome.set(OwnerFaultSupplyOutcome::Selected);
+                supply.note(FaultVerdict::Selected);
+            }
+            // The step is the verdict only when no branch it called (the
+            // editor's or root's contention) decided one, and the fault has
+            // no supply: a parked fault is no unavailable selection.
+            Err(Some(step))
+                if owner.verdict() == FaultVerdict::SelectionUnavailable(None)
+                    && owner.outcome() == OwnerFaultSupplyOutcome::Unavailable =>
+            {
+                supply.note(FaultVerdict::SelectionUnavailable(Some(step)));
+                counters.capacity.record_fault_selection(step);
+            }
+            Err(_) => {}
         }
         return Action::Forward;
     }
