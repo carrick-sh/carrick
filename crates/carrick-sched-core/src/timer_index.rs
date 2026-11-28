@@ -105,6 +105,7 @@ impl Index {
     fn lock(&self, slot: Serving) -> Guard<'_> {
         // No timer-index lock holder acquires a bucket or run-queue lock.
         // Timer peeks release this lock before authenticating a wake CAS.
+        crate::lock_order::timer_lock_taken();
         while self
             .tree(slot)
             .lock

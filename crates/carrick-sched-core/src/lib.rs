@@ -94,6 +94,7 @@ pub mod affinity_source;
 pub use affinity_source::AffinitySource;
 pub mod process;
 pub use carrick_guest_arch::{CounterTick, NativeReturnWord};
+pub mod lock_order;
 mod timer_index;
 
 mod aarch64_context;
@@ -1945,6 +1946,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for BucketGuard<'_, C> {
         self.zone.buckets[self.bucket]
             .lock
             .store(0, Ordering::Release);
+        lock_order::bucket_released();
     }
 }
 
@@ -2914,6 +2916,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                lock_order::bucket_acquired();
                 return Some(BucketGuard {
                     zone: self,
                     bucket: bucket % ZONE_BUCKETS,
@@ -2950,6 +2953,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
+                lock_order::bucket_acquired();
                 return BucketGuard { zone: self, bucket };
             }
             attempt = attempt.saturating_add(1);
@@ -4667,6 +4671,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     ) -> Option<SlotGuard<'a, C>> {
         #[cfg(all(test, not(feature = "loom")))]
         tests::observe_slot_lock(slot);
+        lock_order::slot_lock_taken();
         let lock = &self.slot(slot).lock;
         let mut attempt: u32 = 0;
         loop {
