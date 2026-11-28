@@ -5365,6 +5365,59 @@ fn a_left_first_candidate_falls_back_to_a_driven_peer() {
     );
 }
 
+/// #3191, the wake side's lock rule: an EL1 futex wake takes no run-queue
+/// or timer-index lock while it holds the futex bucket. Two waiters on one
+/// word: a timed home park on the waker's slot (its timer is cancelled and
+/// it goes on the waker's own queue) and a thread pinned to a busy peer CPU
+/// (it goes on that peer's queue). The probe shows the placement did take
+/// those locks, and that none of them was taken under the bucket.
+#[test]
+fn an_el1_futex_wake_takes_no_slot_or_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let timed = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    enter(&zone, OTHER, 1);
+    let (pinned, seq) = park_pinned(&zone, 3, 0x4000, 1 << 1);
+    assert_eq!(zone.placement(pinned, SLOT), Some(OTHER));
+    let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x4000), &crate::ShortLockSpin);
+    let mut effects = WakeEffects::default();
+    crate::lock_order::begin();
+    let woken = zone.wake_placed(
+        guard,
+        MM,
+        0x4000,
+        u32::MAX,
+        2,
+        SLOT,
+        &crate::ShortLockSpin,
+        &mut effects,
+    );
+    let taken = crate::lock_order::taken();
+    assert_eq!(woken, 2);
+    assert_eq!(
+        zone.record(pinned).claim(),
+        Claim::Queued { slot: OTHER, seq }
+    );
+    assert!(matches!(
+        zone.record(timed).claim(),
+        Claim::Queued { slot: SLOT, .. }
+    ));
+    assert_eq!(
+        zone.timer_deadline(SLOT),
+        None,
+        "the woken park's timer is gone"
+    );
+    assert!(
+        taken.slot >= 2 && taken.timer >= 1,
+        "placement took both run queues and the timer index: {taken:?}"
+    );
+    assert_eq!(
+        (taken.slot_under_bucket, taken.timer_under_bucket),
+        (0, 0),
+        "a lock was taken under the futex bucket: {taken:?}"
+    );
+}
+
 type SlotLockObserver = Box<dyn Fn(SlotId)>;
 
 std::thread_local! {
