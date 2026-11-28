@@ -386,21 +386,107 @@ pub fn encode_exec_build(
     })
 }
 
+/// One page of an extent area, read once through the window and kept, so a
+/// walk over small records (the data grants) maps each page once. Its one
+/// buffer is the build's only heap that a large image's walk touches.
+struct PageCache {
+    page: Option<FrameGpa>,
+    bytes: Vec<u8>,
+}
+
+impl PageCache {
+    fn new() -> Result<Self, InitialMmError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(PAGE as usize)
+            .map_err(|_| InitialMmError::HeapExhausted)?;
+        bytes.resize(PAGE as usize, 0);
+        Ok(Self { page: None, bytes })
+    }
+
+    /// Read `out.len()` bytes at `gpa`, one window access per new page.
+    fn read(&mut self, window: &mut impl ExecBuildWindow, gpa: u64, out: &mut [u8]) -> bool {
+        for (page, offset, at, take) in split_pages(gpa, out.len()) {
+            if self.page != Some(page) {
+                self.page = None;
+                if window.read(page, 0, &mut self.bytes).is_err() {
+                    return false;
+                }
+                self.page = Some(page);
+            }
+            out[at..at + take].copy_from_slice(&self.bytes[offset..offset + take]);
+        }
+        true
+    }
+}
+
+/// Read the data grant record at `gpa` through `cache`, with no heap.
+fn read_grant(
+    cache: &mut PageCache,
+    window: &mut impl ExecBuildWindow,
+    gpa: u64,
+) -> Option<X86InitialBootGrant> {
+    let mut raw = [0u8; size_of::<X86InitialBootGrant>()];
+    if !cache.read(window, gpa, &mut raw) {
+        return None;
+    }
+    let mut words = raw
+        .chunks_exact(8)
+        .map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default()));
+    Some(X86InitialBootGrant {
+        gpa: words.next()?,
+        frame_id: words.next()?,
+        mapping_id: words.next()?,
+        owner_generation: words.next()?,
+        inventory_revision: words.next()?,
+    })
+}
+
+/// Read `len` bytes at `gpa` into a fresh heap buffer of exactly that size.
+fn read_area(
+    window: &mut impl ExecBuildWindow,
+    gpa: u64,
+    len: u64,
+) -> Result<Vec<u8>, InitialMmError> {
+    let len = usize::try_from(len).map_err(|_| InitialMmError::InvalidRange)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| InitialMmError::HeapExhausted)?;
+    bytes.resize(len, 0);
+    if !read_span(window, gpa, &mut bytes) {
+        return Err(InitialMmError::FrameUnavailable);
+    }
+    Ok(bytes)
+}
+
+fn data_grant_valid(grant: &X86InitialBootGrant, source: ExecBuildSource) -> bool {
+    grant.gpa != 0
+        && grant.gpa.is_multiple_of(PAGE)
+        && grant.frame_id != 0
+        && grant.mapping_id != 0
+        && grant.owner_generation != 0
+        && grant.inventory_revision != 0
+        && !(source.base.raw()..source.end()).contains(&grant.gpa)
+}
+
 /// A decoded, checked build extent: what the guest reads before it takes a
-/// single grant.
+/// single grant. It holds the bounded records (regions, strings and the
+/// reserved tables) on the heap; the data grants, one per page, stay in the
+/// extent and are read as the editor takes them (#3204).
 pub struct ExecBuildPlan {
     source: ExecBuildSource,
     header: X86InitialBootRequest,
     layout: ExtentLayout,
     regions: Vec<X86InitialBootRegion>,
     strings: Vec<Vec<u8>>,
-    grants: Vec<X86InitialBootGrant>,
+    tables: Vec<X86InitialBootGrant>,
 }
 
 impl ExecBuildPlan {
     /// Read and check the extent `source` names for successor `mm` at
     /// `generation`. Every span is checked to lie in its own area of the
-    /// extent before anything is used.
+    /// extent, and every data grant is checked, before anything is used.
     pub fn decode(
         window: &mut impl ExecBuildWindow,
         source: ExecBuildSource,
@@ -451,31 +537,48 @@ impl ExecBuildPlan {
         {
             return Err(invalid);
         }
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact((layout.publications - layout.regions) as usize)
-            .map_err(|_| InitialMmError::FrameUnavailable)?;
-        records.resize((layout.publications - layout.regions) as usize, 0);
-        if !read_span(window, layout.regions, &mut records) {
-            return Err(InitialMmError::FrameUnavailable);
-        }
-        let slice = |from: u64, to: u64| {
-            &records[(from - layout.regions) as usize..(to - layout.regions) as usize]
-        };
-        let regions = from_bytes::<X86InitialBootRegion>(slice(layout.regions, layout.strings))
-            .ok_or(invalid)?;
-        let string_records =
-            from_bytes::<X86InitialBootString>(slice(layout.strings, layout.grants))
-                .ok_or(invalid)?;
-        let grants = from_bytes::<X86InitialBootGrant>(slice(layout.grants, layout.string_bytes))
-            .ok_or(invalid)?;
-        let mut strings = Vec::with_capacity(string_records.len());
+        let grant_size = size_of::<X86InitialBootGrant>() as u64;
+        let data_grants = layout.grants + u64::from(header.table_grant_count) * grant_size;
+        let regions = from_bytes::<X86InitialBootRegion>(&read_area(
+            window,
+            layout.regions,
+            layout.strings - layout.regions,
+        )?)
+        .ok_or(invalid)?;
+        let string_records = from_bytes::<X86InitialBootString>(&read_area(
+            window,
+            layout.strings,
+            layout.grants - layout.strings,
+        )?)
+        .ok_or(invalid)?;
+        let tables = from_bytes::<X86InitialBootGrant>(&read_area(
+            window,
+            layout.grants,
+            data_grants - layout.grants,
+        )?)
+        .ok_or(invalid)?;
+        let string_area = read_area(
+            window,
+            layout.string_bytes,
+            layout.publications - layout.string_bytes,
+        )?;
+        let mut strings = Vec::new();
+        strings
+            .try_reserve_exact(string_records.len())
+            .map_err(|_| InitialMmError::HeapExhausted)?;
         for string in &string_records {
             let end = string.source_gpa.checked_add(string.len).ok_or(invalid)?;
             if string.source_gpa < layout.string_bytes || end > layout.publications {
                 return Err(InitialMmError::InvalidString);
             }
-            strings.push(slice(string.source_gpa, end).to_vec());
+            let bytes = &string_area[(string.source_gpa - layout.string_bytes) as usize
+                ..(end - layout.string_bytes) as usize];
+            let mut value = Vec::new();
+            value
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| InitialMmError::HeapExhausted)?;
+            value.extend_from_slice(bytes);
+            strings.push(value);
         }
         for region in &regions {
             let end = region
@@ -489,21 +592,19 @@ impl ExecBuildPlan {
                 return Err(invalid);
             }
         }
-        let (tables, data) = grants.split_at(header.table_grant_count as usize);
         if tables
             .iter()
             .any(|table| table.gpa == 0 || !table.gpa.is_multiple_of(PAGE))
-            || data.iter().any(|grant| {
-                grant.gpa == 0
-                    || !grant.gpa.is_multiple_of(PAGE)
-                    || grant.frame_id == 0
-                    || grant.mapping_id == 0
-                    || grant.owner_generation == 0
-                    || grant.inventory_revision == 0
-                    || (source.base.raw()..source.end()).contains(&grant.gpa)
-            })
         {
             return Err(InitialMmError::FrameUnavailable);
+        }
+        let mut cache = PageCache::new()?;
+        for index in 0..u64::from(header.data_grant_count) {
+            let grant = read_grant(&mut cache, window, data_grants + index * grant_size)
+                .ok_or(InitialMmError::FrameUnavailable)?;
+            if !data_grant_valid(&grant, source) {
+                return Err(InitialMmError::FrameUnavailable);
+            }
         }
         Ok(Self {
             source,
@@ -511,13 +612,13 @@ impl ExecBuildPlan {
             layout,
             regions,
             strings,
-            grants,
+            tables,
         })
     }
 
     /// The sealed root: the first reserved table.
     pub fn root(&self) -> Option<RootGpa> {
-        RootGpa::page_aligned(FrameGpa::new(self.grants.first()?.gpa))
+        RootGpa::page_aligned(FrameGpa::new(self.tables.first()?.gpa))
     }
 
     /// Run `install` (boot's editor) over this plan's grants and staged
@@ -530,25 +631,25 @@ impl ExecBuildPlan {
             &InitialImageSpec<'_>,
         ) -> Result<InitialMmImage, InitialMmError>,
     ) -> Result<InitialMmImage, InitialMmError> {
-        let regions: Vec<InitialImageRegion> = self
-            .regions
-            .iter()
-            .map(|region| InitialImageRegion {
-                start: UserVa::new(region.start),
-                len: GuestLen::new(region.len),
-                initialized_offset: GuestLen::new(region.initialized_offset),
-                initialized: InitialSourceRange {
-                    start: FrameGpa::new(region.source_gpa),
-                    len: GuestLen::new(region.initialized_len),
-                },
-                perms: EditPermissions {
-                    readable: region.permissions & 1 != 0,
-                    writable: region.permissions & 2 != 0,
-                    executable: region.permissions & 4 != 0,
-                    user: true,
-                },
-            })
-            .collect();
+        let mut regions = Vec::new();
+        regions
+            .try_reserve_exact(self.regions.len())
+            .map_err(|_| InitialMmError::HeapExhausted)?;
+        regions.extend(self.regions.iter().map(|region| InitialImageRegion {
+            start: UserVa::new(region.start),
+            len: GuestLen::new(region.len),
+            initialized_offset: GuestLen::new(region.initialized_offset),
+            initialized: InitialSourceRange {
+                start: FrameGpa::new(region.source_gpa),
+                len: GuestLen::new(region.initialized_len),
+            },
+            perms: EditPermissions {
+                readable: region.permissions & 1 != 0,
+                writable: region.permissions & 2 != 0,
+                executable: region.permissions & 4 != 0,
+                user: true,
+            },
+        }));
         let argc = usize::from(self.header.argc);
         let argv: Vec<&[u8]> = self.strings[..argc].iter().map(Vec::as_slice).collect();
         let envp: Vec<&[u8]> = self.strings[argc..].iter().map(Vec::as_slice).collect();
@@ -574,29 +675,41 @@ impl ExecBuildPlan {
                 },
             },
         };
+        let mut batch = Vec::new();
+        batch
+            .try_reserve_exact(PUBLICATION_BATCH)
+            .map_err(|_| InitialMmError::HeapExhausted)?;
         let mut frames = ExecBuildFrames {
             window,
             plan: self,
+            cache: PageCache::new()?,
             tables_taken: 0,
             data_taken: 0,
+            current: None,
+            batch,
+            flushed: 0,
+            refused: false,
         };
-        let image = install(&mut frames, &spec)?;
-        let (tables_used, data_used) = (frames.tables_taken, frames.data_taken);
+        let image = install(&mut frames, &spec);
+        // The last partial batch, written whatever the outcome: a refused
+        // build's extent is discarded with its grants.
+        let flushed = frames.flush();
+        let image = image?;
+        if !flushed || frames.refused {
+            return Err(InitialMmError::FrameUnavailable);
+        }
+        let (tables_used, data_used, published) =
+            (frames.tables_taken, frames.data_taken, frames.flushed);
+        let window = frames.window;
         if Some(image.address.root) != self.root()
-            || image.publications.len() != data_used
+            || image.publication_count != data_used
+            || published != data_used
             || data_used != self.header.data_grant_count as usize
         {
             return Err(InitialMmError::PublicationRefused);
         }
-        if !write_span(
-            window,
-            self.layout.publications,
-            as_bytes(&image.publications),
-        ) {
-            return Err(InitialMmError::FrameUnavailable);
-        }
         let mut header = self.header;
-        header.publication_count = image.publications.len() as u32;
+        header.publication_count = published as u32;
         header.result_root_gpa = image.address.root.address().raw();
         header.result_rsp = image.stack_pointer;
         header.result_table_used = tables_used as u32;
@@ -614,41 +727,72 @@ impl ExecBuildPlan {
     }
 }
 
+/// Publications per batch: one page of records, written with one window
+/// access. The publication area starts on a page, so a full batch fills
+/// exactly one page.
+const PUBLICATION_BATCH: usize = PAGE as usize / size_of::<GuestMmuPublication>();
+const _: () = assert!((PAGE as usize).is_multiple_of(size_of::<GuestMmuPublication>()));
+
 /// The editor's frame source over one plan: the reserved tables in order,
-/// the data grants in order, and copies from the plan's staged image bytes
-/// only, each within one staged page.
+/// the data grants in order (read from the extent as they are taken), and
+/// copies from the plan's staged image bytes only, each within one staged
+/// page, into the data grant just taken. Publications go back to the
+/// extent's publication area one page-sized batch at a time.
 pub struct ExecBuildFrames<'a, W> {
     window: &'a mut W,
     plan: &'a ExecBuildPlan,
+    cache: PageCache,
     tables_taken: usize,
     data_taken: usize,
+    /// The data grant the editor took last: the only frame it may fill.
+    current: Option<FrameGpa>,
+    batch: Vec<GuestMmuPublication>,
+    /// Publications already written to the extent.
+    flushed: usize,
+    /// A window refusal while writing a full batch.
+    refused: bool,
 }
 
-impl<W> ExecBuildFrames<'_, W> {
-    fn taken(&self, grant: InitialDataGrant) -> bool {
-        let tables = self.plan.header.table_grant_count as usize;
-        self.plan.grants[tables..tables + self.data_taken]
-            .iter()
-            .any(|candidate| candidate.gpa == grant.frame.raw())
+impl<W: ExecBuildWindow> ExecBuildFrames<'_, W> {
+    fn flush(&mut self) -> bool {
+        if self.batch.is_empty() {
+            return true;
+        }
+        let at = self.plan.layout.publications
+            + (self.flushed * size_of::<GuestMmuPublication>()) as u64;
+        if !write_span(self.window, at, as_bytes(&self.batch)) {
+            return false;
+        }
+        self.flushed += self.batch.len();
+        self.batch.clear();
+        true
     }
 }
 
 impl<W: ExecBuildWindow> InitialFrameSource for ExecBuildFrames<'_, W> {
     fn take_zeroed_table(&mut self) -> Option<RootGpa> {
-        if self.tables_taken >= self.plan.header.table_grant_count as usize {
-            return None;
-        }
-        let grant = self.plan.grants.get(self.tables_taken)?;
+        let grant = self.plan.tables.get(self.tables_taken)?;
         self.tables_taken += 1;
         RootGpa::page_aligned(FrameGpa::new(grant.gpa))
     }
 
     fn take_zeroed_data(&mut self) -> Option<InitialDataGrant> {
-        let tables = self.plan.header.table_grant_count as usize;
-        let grant = self.plan.grants.get(tables + self.data_taken)?;
+        self.current = None;
+        if self.data_taken >= self.plan.header.data_grant_count as usize {
+            return None;
+        }
+        let gpa = self.plan.layout.grants
+            + ((self.plan.tables.len() + self.data_taken) * size_of::<X86InitialBootGrant>())
+                as u64;
+        let grant = read_grant(&mut self.cache, self.window, gpa)?;
+        if !data_grant_valid(&grant, self.plan.source) {
+            return None;
+        }
         self.data_taken += 1;
+        let frame = FrameGpa::new(grant.gpa);
+        self.current = Some(frame);
         Some(InitialDataGrant {
-            frame: FrameGpa::new(grant.gpa),
+            frame,
             backing: EditBacking {
                 frame_id: NonZeroU64::new(grant.frame_id)?,
                 mapping_id: NonZeroU64::new(grant.mapping_id)?,
@@ -656,6 +800,21 @@ impl<W: ExecBuildWindow> InitialFrameSource for ExecBuildFrames<'_, W> {
                 inventory_revision: NonZeroU64::new(grant.inventory_revision)?,
             },
         })
+    }
+
+    fn record_publication(&mut self, publication: GuestMmuPublication) -> bool {
+        if self.refused
+            || self.flushed + self.batch.len() >= self.plan.header.publication_capacity as usize
+        {
+            return false;
+        }
+        if self.batch.len() == self.batch.capacity() && !self.flush() {
+            self.refused = true;
+            return false;
+        }
+        // Within the batch's one reservation: never reallocates.
+        self.batch.push(publication);
+        true
     }
 
     fn copy_guest_data(
@@ -667,7 +826,7 @@ impl<W: ExecBuildWindow> InitialFrameSource for ExecBuildFrames<'_, W> {
     ) -> bool {
         let start = source.raw();
         let within_page = (start & (PAGE - 1)) + u64::from(len) <= PAGE;
-        if !self.taken(grant)
+        if self.current != Some(grant.frame)
             || start < self.plan.layout.image
             || start
                 .checked_add(u64::from(len))
@@ -689,7 +848,7 @@ impl<W: ExecBuildWindow> InitialFrameSource for ExecBuildFrames<'_, W> {
     }
 
     fn write_data(&mut self, grant: InitialDataGrant, offset: u16, bytes: &[u8]) -> bool {
-        if !self.taken(grant)
+        if self.current != Some(grant.frame)
             || u64::from(offset)
                 .checked_add(bytes.len() as u64)
                 .is_none_or(|end| end > PAGE)
@@ -971,7 +1130,7 @@ mod tests {
             image.stack_pointer,
         )
         .expect("the host authenticates the guest's results");
-        assert_eq!(results.publications, image.publications);
+        assert_eq!(image.publication_count, data.len());
         assert_eq!(results.publications.len(), data.len());
         assert_eq!(results.initial_break, 0x40_4000);
         let byte_at = |ram: &mut Ram, va: u64| {
@@ -1291,6 +1450,7 @@ mod tests {
         let small = build_heap_peak(16);
         // 64 MiB of zero fill: 16 Ki pages.
         let large = build_heap_peak(16 * 1024);
+        println!("peak build heap: {small} bytes for 16 pages, {large} bytes for 16 Ki pages");
         assert!(
             large <= small + 4096 && large <= 64 * 1024,
             "peak build heap: {small} bytes for 16 pages, {large} bytes for 16 Ki pages"
