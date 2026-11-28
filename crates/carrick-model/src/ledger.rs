@@ -14,14 +14,24 @@
 //! [`WaitLedger::check_wakes`]), and inside an accounted step every declared
 //! [`Effects`] entry of a `Done` step must happen while no undeclared wait
 //! may advance or wake (I1/I3/I4). A bare [`WaitLedger::wake`] between steps
-//! stays legal for adapters (such as loom) whose vector send is split from
-//! its publication. It is plain data, compared and hashed with the protocol's
-//! state.
+//! is legal for adapters (such as loom) whose send is split from its
+//! publication, but only to deliver a publication still owed a send: a
+//! bare wake of a wait with none owed is
+//! [`Violation::WakeWithoutPublication`] (I4, polling). It is plain data,
+//! compared and hashed with the protocol's state.
+//!
+//! **Hardware waits follow the same rules** (a [`WaitId::hardware`] vector
+//! has no exception): sending a vector is the wake of a publication on the
+//! vector's wait, so the sender reports the publication first
+//! ([`advance_to`](WaitLedger::advance_to) in the step that makes the work
+//! visible, the wake when the vector is sent). A vector sent with nothing
+//! published is a spurious interrupt, refused as polling, and a drain that
+//! clears a pending vector changes protocol state but publishes nothing.
 //!
 //! The queue it models wakes everyone (wake-all). A wake-one queue, whose
 //! woken waiter passes the wake on, is outside it: I1 as stated would call
 //! the waiters it leaves parked lost. Such a protocol states its own
-//! hand-off invariant until the ledger models it (#3181 follow-up).
+//! hand-off invariant until the ledger models it (#3198).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;

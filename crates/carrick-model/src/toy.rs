@@ -272,6 +272,27 @@ fn the_toy_mailbox_has_its_known_state_count_and_coverage() {
     assert_eq!(report.states, TOY_STATES, "the known answer moved");
 }
 
+/// The correct mailbox explored to closure, so R3 judges its liveness (the
+/// census above is cut off at [`DEPTH`] and judges safety only). Fable
+/// audit P1 3.
+#[test]
+fn the_toy_mailbox_closes_and_its_liveness_is_judged() {
+    let report = explore(&Toy, Bound::depth(CLOSED_DEPTH)).expect("the correct mailbox is live");
+    std::println!(
+        "toy-mailbox closed: {} states, {} transitions, {} quiescent",
+        report.states,
+        report.transitions,
+        report.quiescent
+    );
+    assert!(report.liveness_judged(), "{report:?}");
+    // The bound is not what closed it: one step less is still closed.
+    let shorter = explore(&Toy, Bound::depth(CLOSED_DEPTH - 1)).expect("still live");
+    assert_eq!(shorter.states, report.states);
+}
+
+/// A depth past the toy's longest trace.
+const CLOSED_DEPTH: usize = 40;
+
 /// The correct mailbox's distinct states (protocol state and ledger) to
 /// [`DEPTH`]. A pin: an explorer or ledger change that moves it must say why.
 /// 582 to 320 (#3181 fixes): the ledger now holds who woke each park, and

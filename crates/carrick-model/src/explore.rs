@@ -239,33 +239,32 @@ fn repark<Op: Copy>(
 ///   `check_wakes` judges (at once in `explore`, at the end for an adapter);
 /// - a kick in flight: a runnable peer `Finish` touching the wait that,
 ///   run on a clone, wakes this actor (a declared `Finish` that would not
-///   wake it excuses nothing); the exploration judges the states after it;
+///   wake it excuses nothing). The kick is then owed, and [`kicks_kept`]
+///   holds it to weak fairness: it stays enabled until it runs;
 /// - an op that reads a corrupted object (I5 owns that step), or a re-run
 ///   that is `Broken`, panics or breaks a protocol invariant (judged when
 ///   the op really runs).
 ///
 /// A disabled op is re-run too: disabling a parked op doesn't discharge
-/// the wake it is owed.
+/// the wake it is owed. Returns the owed kicks: each actor excused only by
+/// kicks in flight, with those kicks.
 fn probe_parked<P: Protocol>(
     protocol: &P,
     state: &P::State,
     ledger: &WaitLedger,
     parked: &ParkedOps<P::Op>,
-) -> Result<(), (InvariantId, String)> {
+) -> Result<OwedKicks<P::Op>, (InvariantId, String)> {
+    let mut owed = Vec::new();
     if ledger.ended() || parked.is_empty() {
-        return Ok(());
+        return Ok(owed);
     }
     let live = runnable(protocol, state, ledger);
     for &(actor, op) in parked {
         let Some(park) = ledger.parked(actor) else {
             continue;
         };
-        if park.woken.is_some() || ledger.epoch(park.wait) != park.epoch {
-            continue;
-        }
-        if live
-            .iter()
-            .any(|&peer| kick_wakes(protocol, state, ledger, peer, actor, park.wait))
+        if park.woken.is_some()
+            || ledger.epoch(park.wait) != park.epoch
             || ledger
                 .corruptions()
                 .any(|object| protocol.reads(state, op, object))
@@ -277,19 +276,70 @@ fn probe_parked<P: Protocol>(
         let rerun = catch_unwind(AssertUnwindSafe(|| {
             protocol.step(&mut probe_state, op, &mut probe_ledger)
         }));
-        match rerun {
-            Ok(Ok(Class::NotNow(_))) => {}
-            Ok(Ok(Class::Broken)) | Ok(Err(_)) | Err(_) => {}
-            Ok(Ok(class)) => {
-                return Err((
-                    InvariantId::I1,
-                    format!(
-                        "actor {actor} is parked on {:?} at epoch {}, unwoken, but its {op:?} \
-                         would now answer {class:?}: its condition changed and nothing will wake it",
-                        park.wait, park.epoch
-                    ),
-                ));
-            }
+        let class = match rerun {
+            Ok(Ok(Class::NotNow(_))) | Ok(Ok(Class::Broken)) | Ok(Err(_)) | Err(_) => continue,
+            Ok(Ok(class)) => class,
+        };
+        let kicks: Vec<P::Op> = live
+            .iter()
+            .copied()
+            .filter(|&peer| kick_wakes(protocol, state, ledger, peer, actor, park.wait))
+            .collect();
+        if kicks.is_empty() {
+            return Err((
+                InvariantId::I1,
+                format!(
+                    "actor {actor} is parked on {:?} at epoch {}, unwoken, but its {op:?} \
+                     would now answer {class:?}: its condition changed and nothing will wake it",
+                    park.wait, park.epoch
+                ),
+            ));
+        }
+        owed.push((actor, park, kicks));
+    }
+    Ok(owed)
+}
+
+/// Each actor R1 excused only by kicks in flight: its park and the kicks.
+type OwedKicks<Op> = Vec<(usize, Park, Vec<Op>)>;
+
+/// Weak fairness on an owed kick (I1): a kick R1 counted as delivering an
+/// actor's wake before `op` ran stays enabled, and still wakes it, until it
+/// runs. Discharged when `op` was one of the kicks, or once the actor is
+/// woken, unparked or re-parked, or its wait's epoch moved (`check_wakes`
+/// then owns the wake). A kick withdrawn before it runs is a lost wake,
+/// even when the condition is withdrawn with it: a steal-and-return cycle
+/// would otherwise starve the waiter with every state passing R1.
+fn kicks_kept<P: Protocol>(
+    protocol: &P,
+    owed: &OwedKicks<P::Op>,
+    op: P::Op,
+    (state, ledger): (&P::State, &WaitLedger),
+) -> Result<(), (InvariantId, String)> {
+    if ledger.ended() {
+        return Ok(());
+    }
+    let live = runnable(protocol, state, ledger);
+    for (actor, park, kicks) in owed {
+        if kicks.contains(&op)
+            || ledger.parked(*actor) != Some(*park)
+            || ledger.epoch(park.wait) != park.epoch
+        {
+            continue;
+        }
+        let kept = kicks.iter().any(|&kick| {
+            live.contains(&kick) && kick_wakes(protocol, state, ledger, kick, *actor, park.wait)
+        });
+        if !kept {
+            return Err((
+                InvariantId::I1,
+                format!(
+                    "actor {actor} is parked on {:?} at epoch {}, owed a wake by the kicks \
+                     in flight {kicks:?}, but {op:?} withdrew them before they ran: \
+                     nothing will wake it",
+                    park.wait, park.epoch
+                ),
+            ));
         }
     }
     Ok(())
@@ -384,6 +434,10 @@ fn advance<P: Protocol>(
     next_ledger.account(facts, ledger).map_err(with_class)?;
     next_ledger.check_wakes().map_err(with_class)?;
     let next_parked = repark(parked, actor, op, class, &next_ledger);
+    // The kicks owed before this step (that state passed R1 when it was
+    // reached, so this only recovers its owed set).
+    let owed = probe_parked(protocol, state, ledger, parked).unwrap_or_default();
+    kicks_kept(protocol, &owed, op, (&next, &next_ledger)).map_err(with_class)?;
     probe_parked(protocol, &next, &next_ledger, &next_parked).map_err(with_class)?;
     if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
         next_ledger.check_quiescent().map_err(with_class)?;
@@ -665,17 +719,20 @@ pub fn explore<P: Protocol>(
 
 /// R3 over a closed graph: the first node, in breadth-first order (so the
 /// trace to it is a shortest one), holding a parked actor (woken or not)
-/// that no reachable node unparks, and that actor. An ended world owes no
-/// one a wake.
+/// that no reachable node unparks, and that actor.
+///
+/// R3 is judged on the corruption-free subgraph. A node holding any
+/// corruption (an ended world included) is neither a seed, a candidate nor
+/// traversed: an ended world owes no one a wake, but it frees no one
+/// either, so a corruption reachable from a stranded waiter excuses
+/// nothing (Fable audit P0-A, mutant `m42`).
 fn stranded<S, Op>(
     nodes: &[(S, WaitLedger, ParkedOps<Op>)],
     successors: &[Vec<usize>],
 ) -> Option<(usize, usize, Park)> {
-    // Parked, woken or not: a woken actor that can never run its op again
-    // never receives its answer either.
-    let stuck = |at: usize, actor: usize| {
+    let clean = |at: usize| {
         let ledger = &nodes[at].1;
-        !ledger.ended() && ledger.parked(actor).is_some()
+        !ledger.ended() && ledger.corruptions().next().is_none()
     };
     let actors: BTreeSet<usize> = nodes
         .iter()
@@ -684,14 +741,21 @@ fn stranded<S, Op>(
     let mut predecessors = std::vec![Vec::new(); nodes.len()];
     for (from, tos) in successors.iter().enumerate() {
         for &to in tos {
-            predecessors[to].push(from);
+            if clean(from) && clean(to) {
+                predecessors[to].push(from);
+            }
         }
     }
     let mut first: Option<(usize, usize, Park)> = None;
     for actor in actors {
-        // Backward reachability from every node where `actor` is free.
+        // Backward reachability, within the clean subgraph, from every
+        // clean node where `actor` is free. Parked, woken or not: a woken
+        // actor that can never run its op again never receives its answer
+        // either.
         let mut frees = std::vec![false; nodes.len()];
-        let mut queue: VecDeque<usize> = (0..nodes.len()).filter(|&at| !stuck(at, actor)).collect();
+        let mut queue: VecDeque<usize> = (0..nodes.len())
+            .filter(|&at| clean(at) && nodes[at].1.parked(actor).is_none())
+            .collect();
         for &at in &queue {
             frees[at] = true;
         }
@@ -703,7 +767,7 @@ fn stranded<S, Op>(
                 }
             }
         }
-        if let Some(at) = (0..nodes.len()).find(|&at| !frees[at])
+        if let Some(at) = (0..nodes.len()).find(|&at| clean(at) && !frees[at])
             && let Some(park) = nodes[at].1.parked(actor)
             && first.is_none_or(|(best, _, _)| at < best)
         {
