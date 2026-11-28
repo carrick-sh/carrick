@@ -3812,7 +3812,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 if rec.cas(Claim::Parked { seq }, Claim::transfer(seq)) {
                     let waitv = rec.entry_count() != 1;
                     self.unlink(guard, cursor);
-                    self.drop_entry(rec, cursor);
+                    // Its timer is cancelled at delivery, after the bucket
+                    // is released: the `Transferring` custody keeps the
+                    // thread from running (and re-arming) until then.
+                    let _ = self.free_sibling_entry(rec, cursor);
                     list.entries[list.len] = CollectedWake {
                         record,
                         seq,
@@ -3896,6 +3899,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// the host boundary the waker then owes settles
     /// ([`WakeEffects::handed_to_host`]).
     fn deliver_collected(&self, woken: CollectedWake, waker: SlotId, effects: &mut WakeEffects) {
+        // The wake's own timer goes before the thread can run: placed, it
+        // may park again at once on a new timer this must not cancel.
+        self.timers.cancel_record(woken.record);
         let from = Claim::transfer(woken.seq);
         if !woken.waitv
             && self.claim_for_el1_with_wait(
@@ -3911,7 +3917,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // Still this wake's exclusive custody, flagged or not: no claimant
         // moves a `Transferring` record, it only records its request.
         self.mark_woken(self.record(woken.record), woken.index);
-        self.timers.cancel_record(woken.record);
         self.defer_completion_handback(HostTransfer {
             zone: self,
             record: self.record_ref(woken.record),
@@ -4388,9 +4393,21 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
-    /// Remove `entry_id` from `rec`'s sibling chain and free it. The entry is
-    /// already unlinked from its bucket.
+    /// Remove `entry_id` from `rec`'s sibling chain and free it, then cancel
+    /// the record's timer if that was its last entry. The entry is already
+    /// unlinked from its bucket.
     fn drop_entry(&self, rec: &ZoneRecord<C>, entry_id: u32) {
+        if let Some(record) = self.free_sibling_entry(rec, entry_id) {
+            self.timers.cancel_record(record);
+        }
+    }
+
+    /// [`Self::drop_entry`] without the timer: returns the record whose last
+    /// entry this was, whose timer the caller owes a cancel. A futex wake
+    /// owes it at delivery, with no bucket held ([`Self::collect_wakes`]).
+    #[must_use = "a record's last entry owes its timer a cancel"]
+    fn free_sibling_entry(&self, rec: &ZoneRecord<C>, entry_id: u32) -> Option<RecordId> {
+        let mut last = None;
         let mut link = &rec.first_entry;
         loop {
             let current = link.load(Ordering::Relaxed);
@@ -4402,11 +4419,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     self.entry(entry_id).sibling.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
-                if rec.entry_count.fetch_sub(1, Ordering::Relaxed) == 1
-                    && let Some(record) =
-                        RecordId::from_raw(self.entry(entry_id).record.load(Ordering::Relaxed))
-                {
-                    self.timers.cancel_record(record);
+                if rec.entry_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    last = RecordId::from_raw(self.entry(entry_id).record.load(Ordering::Relaxed));
                 }
                 break;
             }
@@ -4414,6 +4428,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         self.entry(entry_id).record.store(NIL, Ordering::Relaxed);
         Self::free_bit(&self.entry_map, entry_id);
+        last
     }
 
     /// Unlink and free every queue entry of `record`, taking each entry's
