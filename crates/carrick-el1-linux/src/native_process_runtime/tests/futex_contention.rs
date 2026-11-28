@@ -498,7 +498,9 @@ fn busy_once_episode<C: ProcessContext + 'static, B: carrick_mmu_core::owner_mmu
 /// untimed FUTEX_WAIT on an unchanged word. The holder releases only after
 /// the adapter's acquisition is counted contended: the call must not have
 /// returned by then, and after the release it reads the word once, under
-/// the bucket, and parks on it, with no run failure.
+/// the bucket, and parks on it, with no run failure. Coverage of main's
+/// behaviour on both contexts (the adapter already short-locked), not a red
+/// witness; the spin itself becomes wait-on-release in #3261.
 #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
 fn held_bucket_episode<
     C: ProcessContext + carrick_sched_core::CensusContext + 'static,
