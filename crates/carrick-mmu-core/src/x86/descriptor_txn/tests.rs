@@ -3120,3 +3120,25 @@ fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
         assert_eq!(leaf(RELINK_SRC + page * PAGE), 0, "source page {page}");
     }
 }
+
+/// #3232: a staged leaf reads as in flight; every other word, staged and
+/// exposed again included, reads as itself.
+#[test]
+fn a_stable_read_sees_a_staged_leaf_as_in_flight_and_any_other_as_settled() {
+    let resident = PRESENT | WRITE | USER | PRIVATE | MAY_WRITE | 0x4000_0000;
+    let prepared = (resident & !PRESENT) | PREPARED;
+    let no_access = (resident & !PRESENT) | NO_ACCESS;
+    for word in [0, resident, prepared, no_access] {
+        assert_eq!(
+            StableLeaf::read(word),
+            crate::LeafRead::Settled(LeafWord(word))
+        );
+        let staged = stage_relink(word);
+        assert_eq!(StableLeaf::read(staged), crate::LeafRead::InFlight);
+        let exposed = expose_relink(staged).unwrap();
+        assert_eq!(
+            StableLeaf::read(exposed).settled().map(LeafWord::raw),
+            Some(word)
+        );
+    }
+}
