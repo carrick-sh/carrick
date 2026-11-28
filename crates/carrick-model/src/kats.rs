@@ -1380,3 +1380,153 @@ fn enabled_is_never_called_on_a_terminal_state() {
         assert_eq!(report.states, 3, "panics_in_step {panics_in_step}");
     }
 }
+
+/// Round 3 P0 1: an actor claims its rerun was paid by a future epoch the
+/// wait has never reached.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct FutureObs {
+    claimed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FutureObsOp {
+    PollFuture,
+}
+
+struct FutureRerun;
+
+impl Protocol for FutureRerun {
+    type State = FutureObs;
+    type Op = FutureObsOp;
+    type Violation = Never;
+    const NAME: &'static str = "kat-future-rerun";
+
+    fn init(&self) -> FutureObs {
+        FutureObs { claimed: 1 }
+    }
+    fn enabled(&self, _: &FutureObs, out: &mut Vec<FutureObsOp>) {
+        out.push(FutureObsOp::PollFuture);
+    }
+    fn actor(&self, _: FutureObsOp) -> usize {
+        0
+    }
+    fn kind(&self, _: FutureObsOp) -> OpKind {
+        OpKind::Begin
+    }
+    fn step(&self, s: &mut FutureObs, _: FutureObsOp, _: &mut WaitLedger) -> Result<Class, Never> {
+        let epoch = s.claimed;
+        s.claimed += 1;
+        Ok(Class::Rerun(W1.at(epoch)))
+    }
+    fn check(&self, _: &FutureObs) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &FutureObs, _: FutureObsOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_rerun_on_a_future_epoch_is_unpaid() {
+    let depth = killed_by(&FutureRerun, Bound::depth(3), InvariantId::I4);
+    assert_eq!(depth, 1);
+}
+
+/// Round 3 P0 2: after one real publication to epoch 1, a retry publishes
+/// (or wakes) inside its own `Rerun` step and reruns on alternating older
+/// epochs (`0`, then `1`, ...), funding its own polling loop.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Alternating {
+    seeded: bool,
+    next_observed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AlternatingOp {
+    Seed,
+    SelfFund,
+}
+
+struct SelfFundingRerun {
+    wake_only: bool,
+}
+
+impl Protocol for SelfFundingRerun {
+    type State = Alternating;
+    type Op = AlternatingOp;
+    type Violation = Never;
+    const NAME: &'static str = "kat-self-funding-rerun";
+
+    fn init(&self) -> Alternating {
+        Alternating {
+            seeded: false,
+            next_observed: 0,
+        }
+    }
+    fn enabled(&self, s: &Alternating, out: &mut Vec<AlternatingOp>) {
+        if !s.seeded {
+            out.push(AlternatingOp::Seed);
+        } else {
+            out.push(AlternatingOp::SelfFund);
+        }
+    }
+    fn actor(&self, op: AlternatingOp) -> usize {
+        usize::from(op == AlternatingOp::Seed)
+    }
+    fn kind(&self, op: AlternatingOp) -> OpKind {
+        match op {
+            AlternatingOp::Seed => OpKind::Commit(Effect::Publish(W1)),
+            AlternatingOp::SelfFund => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        s: &mut Alternating,
+        op: AlternatingOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        Ok(match op {
+            AlternatingOp::Seed => {
+                s.seeded = true;
+                ledger.publish(W1);
+                Class::Done
+            }
+            AlternatingOp::SelfFund => {
+                let observed = s.next_observed;
+                s.next_observed += 1;
+                if self.wake_only {
+                    ledger.wake(W1);
+                } else {
+                    ledger.publish(W1);
+                }
+                Class::Rerun(W1.at(observed))
+            }
+        })
+    }
+    fn check(&self, _: &Alternating) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &Alternating, _: AlternatingOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_rerun_step_that_publishes_cannot_fund_itself() {
+    for wake_only in [false, true] {
+        let counterexample = explore(&SelfFundingRerun { wake_only }, Bound::depth(5))
+            .expect_err("a self-funding rerun must fail");
+        assert_eq!(counterexample.invariant, InvariantId::I4);
+        assert!(
+            counterexample.violation.contains("self-funding"),
+            "wake_only {wake_only}: {counterexample:?}"
+        );
+        assert_eq!(counterexample.trace.len(), 2, "wake_only {wake_only}");
+    }
+}
