@@ -1116,15 +1116,7 @@ fn requeue<E>(
         let mut remaining = wake_count;
         let mut batch = [const { carrick_el1_abi::WakeRecord::Empty }; 64];
         while remaining > 0 {
-            let n = zone.wake(
-                from_guard,
-                mm,
-                from,
-                u32::MAX,
-                remaining,
-                Waker::Host,
-                &mut batch,
-            );
+            let n = zone.wake(from_guard, mm, from, u32::MAX, remaining, &mut batch);
             transfers.extend(
                 batch
                     .iter_mut()

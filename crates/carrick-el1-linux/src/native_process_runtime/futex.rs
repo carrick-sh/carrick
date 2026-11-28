@@ -277,18 +277,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let guard = zone.futex_bucket(mm.raw(), key.scheduler_address());
         let mut effects = WakeEffects::default();
         let count = zone.wake_placed(
-            &guard,
+            guard,
             mm.raw(),
             key.scheduler_address(),
             bitset,
             limit,
-            Waker::El1 {
-                slot: self.source.slot,
-            },
-            &mut [],
+            self.source.slot,
+            &carrick_sched_core::ShortLockSpin,
             &mut effects,
         );
-        drop(guard);
         self.service.wake_effects(effects);
         count
     }
