@@ -5265,11 +5265,32 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
     }
 }
 
+/// #2997: an ARM thread clone whose `CLONE_PARENT_SETTID` word sits on a
+/// page sibling B is still publishing waits on B's grant, through the
+/// production SVC adapter (`dispatch_arm_syscall_with_native_process`).
+///
+/// The word's Stage-1 leaf is absent while B holds the MM's reservation
+/// root, so `TidOutput::capture` finds its preimage "not yet" readable and
+/// asks the word's owner to prepare it (`wait_guest_copy`). The owner's
+/// read preparation runs the real portal (`prepare_user_read`) against the
+/// fixture's live descriptor words, finds B's root held, and answers a
+/// `Reservations` wait. The clone parks on it with its call kept and no
+/// birth effects (no tid word written, no stocked entry consumed). B's
+/// publication and release wake it, and one rerun of the same SVC is born
+/// in ring and writes both words. Before #2997 the not-yet preimage left the
+/// clone unrouted: it forwarded to the host, which this lane does not serve.
+///
+/// The host test projects guest user memory onto host memory: the host word
+/// `tid_words[0]` stands for the guest word at `VA + 4096`, readable exactly
+/// when that page's Stage-1 leaf is published.
 #[test]
 fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
-    use crate::mm_portal::{GuestVa, MmError, SelectionVenues, TransferIntent, TransferStep};
+    use carrick_core::mm::transaction::{
+        SelectionVenues, UserWriteRequest, UserWriteTarget, UserWriteVenue, VenueRefusal,
+    };
+    use carrick_core::mm::transfer::ValidatedChunk;
     use carrick_el1::fault::{NoopCowResolver, NoopPreparedResolver};
-    use carrick_mmu_core::aarch64::descriptor_txn::DescriptorRefusal;
+    use carrick_el1_abi::{FrameGrantResidencyTable, PortalGrantWindow, PortalWaitCause};
 
     let fixture = Box::leak(Box::new(Fixture::with_page(
         0x10000,
@@ -5333,20 +5354,114 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
         &fixture.task,
     )
     .expect("leader must obtain admitted MM handle");
-    let mm_portal = crate::aarch64_process::Portal::for_zone(
+    let mm_portal: &'static _ = Box::leak(Box::new(crate::aarch64_process::Portal::for_zone(
         NonZeroU64::MIN,
         fixture.region.table(),
         fixture.zone,
-    );
+    )));
 
     let tid_words = carrick_test_support::GuestUserBuffer::from_values(&[11i32, 22]);
+    // The host projection of the guest parent word at `VA + 4096`.
     let parent_tid_va = tid_words.arg_at(0);
     let child_tid_va = tid_words.arg_at(4);
-    let non_resident_tid_va = VA + 4096;
-    let child_stack = VA + 0x1000;
+    let contended_tid_va = VA + 4096;
+    let contended_leaf: &'static core::sync::atomic::AtomicU64 = &fixture.tables.words[1536 + 1];
+
+    // The parent word is user-readable exactly when its page is resident.
+    carrick_el1::substrate::file::TEST_USER_ACCESS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |address, len, _| {
+            let overlaps =
+                address.raw() < parent_tid_va + 4 && parent_tid_va < address.raw() + len.raw();
+            !overlaps || contended_leaf.load(Ordering::Acquire) != 0
+        }));
+    });
+
+    // The owner's preparation of the parent word is the real portal read
+    // preparation at `VA + 4096`, on the fixture's live descriptor words.
+    struct TidReadVenue {
+        prepared: NoopPreparedResolver,
+        cow: NoopCowResolver,
+        residency: Box<FrameGrantResidencyTable>,
+        slot: u32,
+    }
+    impl UserWriteVenue<Aarch64ParkedContext> for TidReadVenue {
+        type Prepared = NoopPreparedResolver;
+        type Cow = NoopCowResolver;
+        type Error = NativeProcessError;
+        fn selection_venues(&mut self) -> SelectionVenues<'_, Self::Prepared, Self::Cow> {
+            SelectionVenues {
+                prepared: &mut self.prepared,
+                cow: &mut self.cow,
+                residency: &self.residency,
+                slot: self.slot,
+            }
+        }
+        fn settle_completions(
+            &mut self,
+            _: &UserWriteRequest<'_>,
+        ) -> Result<(), VenueRefusal<NativeProcessError>> {
+            Ok(())
+        }
+        fn supply_cow(
+            &mut self,
+            _: PortalGrantWindow,
+        ) -> Result<(), VenueRefusal<NativeProcessError>> {
+            panic!("the private tid page never requests COW supply")
+        }
+        fn copy(&mut self, _: &ValidatedChunk<'_, Aarch64ParkedContext>, _: &[u8]) -> bool {
+            panic!("a preimage read preparation copies no bytes")
+        }
+    }
+    let venue = Box::leak(Box::new(RefCell::new(TidReadVenue {
+        prepared: NoopPreparedResolver,
+        cow: NoopCowResolver,
+        residency: crate::mm_portal::test_support::residency(),
+        slot: u32::from(fixture.slot.raw()),
+    })));
+    let live_words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let preparations: &'static Cell<usize> = Box::leak(Box::new(Cell::new(0)));
+    let owner_wait: &'static Cell<Option<PortalWaitCause>> = Box::leak(Box::new(Cell::new(None)));
+    let leader_slot = fixture.slot;
+    crate::aarch64_process::TEST_OWNER_ACCESS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, address, len, bytes, access| {
+            if bytes.is_some()
+                || access != carrick_guest_arch::Access::Read
+                || address.raw() != parent_tid_va
+            {
+                return None;
+            }
+            preparations.set(preparations.get() + 1);
+            let prepared = mm_portal
+                .prepare_user_read(
+                    UserWriteTarget {
+                        handle,
+                        address: UserVa::new(contended_tid_va),
+                        len,
+                        slot: leader_slot,
+                    },
+                    live_words,
+                    &mut *venue.borrow_mut(),
+                )
+                .map_err(NativeProcessError::from_user_write);
+            if let Err(NativeProcessError::OwnerWait(wait)) = &prepared {
+                owner_wait.set(Some(wait.cause()));
+            }
+            Some(prepared)
+        }));
+    });
+    struct ClearHooks;
+    impl Drop for ClearHooks {
+        fn drop(&mut self) {
+            carrick_el1::substrate::file::TEST_USER_ACCESS.with(|hook| *hook.borrow_mut() = None);
+            crate::aarch64_process::TEST_OWNER_ACCESS.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    let _clear = ClearHooks;
+
     // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
     // CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
     let clone_flags: u64 = 0x0135_0f00;
+    let child_stack = VA + 0x1000;
     let mut clone_frame = carrick_el1_abi::TrapFrame {
         elr: 0x402000,
         ..Default::default()
@@ -5358,197 +5473,85 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
     clone_frame.x[4] = child_tid_va;
     clone_frame.x[8] = 220; // SYS_clone
 
-    // 1. Before the 2 MiB stack block page `VA + 4096` is resident in Stage-1,
-    // EL1 `serve_clone` finds the tid word's preimage "not yet" readable in
-    // `TidOutput::capture`. Ring-first (#2997): the clone keeps its call in
-    // ring, waits on the word's owner through `wait_guest_copy` before
-    // anything is claimed, and reruns; it is never forwarded to the host.
-    crate::file::SIMULATE_COPY_FAULT.with(|fault| fault.store(true, Ordering::Relaxed));
-    let waited = arm_call(fixture, fixture.control, &mut service, &mut clone_frame);
-    crate::file::SIMULATE_COPY_FAULT.with(|fault| fault.store(false, Ordering::Relaxed));
-    assert_eq!(
-        waited.unwrap(),
-        carrick_personality_linux::dispatch::CompletionRoute::Served,
-        "a not-yet clone tid output in a valid VMA waits and reruns in ring, never forwards"
+    // 1. Sibling B holds the MM's reservation root while it publishes the
+    // grant for `VA + 4096`.
+    let sibling_access = crate::sched::object_wait::space_access(fixture.zone, sibling_slot);
+    let index = sibling_access.find(handle.mm().raw()).unwrap();
+    let held_root = fixture
+        .region
+        .table()
+        .lock_in(
+            sibling_access,
+            index.index(),
+            handle.mm(),
+            u32::from(sibling_slot.raw()),
+        )
+        .expect("sibling B takes the reservation root for its grant");
+    let live_before = carrick_el1_abi::Lifecycle::live(fixture.page);
+
+    // 2. The production clone parks on B's grant: its parent word's preimage
+    // is not yet readable, and the owner's preparation waits on B's root.
+    let mut cpu = crate::sched::FakeCpu::default();
+    let parked = arm_call_with_cpu(
+        fixture,
+        fixture.control,
+        &mut service,
+        &mut clone_frame,
+        &mut cpu,
     );
+    assert_eq!(
+        (preparations.get(), owner_wait.get()),
+        (1, Some(PortalWaitCause::Reservations)),
+        "the clone's parent tid preimage must reach its owner once and wait on B's reservation root"
+    );
+    assert_eq!(
+        parked.unwrap(),
+        carrick_personality_linux::dispatch::CompletionRoute::Suspended,
+        "a clone whose tid word waits on a sibling's grant parks in ring, never forwards"
+    );
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).current(),
+        None,
+        "the waiting clone left its slot"
+    );
+    assert_eq!(fixture.zone.slot(fixture.slot).queued(), 0);
     assert_eq!(
         (clone_frame.x[8], clone_frame.x[0]),
         (220, clone_flags),
         "the waiting clone keeps its call for the rerun: nothing was claimed or answered"
     );
-
-    // 2. On the host, `CloneTidOutputTransaction::capture` reads the TID output
-    // address through `MmPortal::select`. When sibling B acquires the
-    // reservation root lock while thread A's transfer is between `authorize`
-    // and `Supply` planning (the exact window at `MmPortal::select` line 648),
-    // `select` must return `Err(MmError::Wait(PortalOwnerWait { cause: Reservations, .. }))`
-    // rather than `Err(MmError::Busy)` or `EFAULT`.
-    let sibling_access = crate::sched::object_wait::space_access(fixture.zone, sibling_slot);
-    let index = sibling_access.find(handle.mm().raw()).unwrap();
-    let residency = Box::leak(crate::mm_portal::test_support::residency());
-    let words = fixture.tables.live(&fixture.maintenance);
-    let transfer = mm_portal
-        .begin(
-            handle,
-            GuestVa::new(non_resident_tid_va),
-            core::mem::size_of::<i32>() as u64,
-            TransferIntent::UserRead,
-            0,
-        )
-        .unwrap();
-
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let (released_tx, released_rx) = std::sync::mpsc::channel();
-    struct ReleaseSiblingOnDrop(Option<std::sync::mpsc::Sender<()>>);
-    impl Drop for ReleaseSiblingOnDrop {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-    struct LockRootOnTranslate<'a, W> {
-        inner: &'a W,
-        ready_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        locked_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<(), String>>>>,
-    }
-    impl<W: LiveDescriptorWords> LiveDescriptorWords for LockRootOnTranslate<'_, W> {
-        fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
-            let value = self.inner.load(pa)?;
-            if value == 0
-                && let Some(tx) = self.ready_tx.lock().unwrap().take()
-            {
-                let _ = tx.send(());
-                if let Some(rx) = self.locked_rx.lock().unwrap().take() {
-                    rx.recv_timeout(std::time::Duration::from_secs(5))
-                        .expect("timed out waiting for sibling to lock root during clone transfer")
-                        .expect("sibling failed to lock root during clone transfer");
-                }
-            }
-            Ok(value)
-        }
-        fn compare_exchange(
-            &self,
-            pa: u64,
-            current: u64,
-            new: u64,
-        ) -> Result<bool, DescriptorRefusal> {
-            self.inner.compare_exchange(pa, current, new)
-        }
-        fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
-            self.inner.store_unlinked(pa, value)
-        }
-        fn publish_barrier(&self) {
-            self.inner.publish_barrier();
-        }
-        fn invalidate_range(&self, va: u64, len: u64) {
-            self.inner.invalidate_range(va, len);
-        }
-    }
-
-    let table = fixture.region.table();
-    let zone = fixture.zone;
-    let counters = carrick_el1_abi::Counters::new();
-    let mut cpu = crate::sched::FakeCpu::default();
-    std::thread::scope(|scope| {
-        let mut release_guard = ReleaseSiblingOnDrop(Some(release_tx));
-        let sibling_thread = scope.spawn(move || {
-            if ready_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_err()
-            {
-                return;
-            }
-            let lock_result = table
-                .lock_in(
-                    crate::sched::object_wait::space_access(zone, sibling_slot),
-                    index.index(),
-                    handle.mm(),
-                    u32::from(sibling_slot.raw()),
-                )
-                .map_err(|err| format!("{err:?}"));
-            let held_root = match lock_result {
-                Ok(guard) => {
-                    let _ = locked_tx.send(Ok(()));
-                    guard
-                }
-                Err(err) => {
-                    let _ = locked_tx.send(Err(err));
-                    return;
-                }
-            };
-            let wait_res = release_rx.recv_timeout(std::time::Duration::from_secs(5));
-            drop(held_root);
-            let _ = released_tx.send(wait_res);
-        });
-
-        let hook_words = LockRootOnTranslate {
-            inner: &words,
-            ready_tx: std::sync::Mutex::new(Some(ready_tx)),
-            locked_rx: std::sync::Mutex::new(Some(locked_rx)),
-        };
-        let step = mm_portal.select(
-            &transfer,
-            &hook_words,
-            SelectionVenues {
-                prepared: &mut NoopPreparedResolver,
-                cow: &mut NoopCowResolver,
-                residency,
-                slot: u32::from(fixture.slot.raw()),
-            },
-        );
-        let Err(MmError::Wait(wait)) = step else {
-            panic!(
-                "clone TID transfer must wait on sibling's in-flight grant reservation root instead of returning Busy/EFAULT: {step:?}"
-            );
-        };
-        assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Reservations);
-        assert_eq!(wait.handle(), handle);
-
-        fixture.task.linux.mark_pending_host_work();
-        assert_eq!(
-            crate::cow_resolver::park_fault_owner_wait(
-                fixture.zone,
-                &fixture.task,
-                &counters,
-                fixture.slot,
-                &mut cpu,
-                &crate::sched::HardwareUserWord,
-                &mut clone_frame,
-                wait,
-            ),
-            Some(carrick_el1_abi::Action::Idle)
-        );
-        assert!(fixture.task.linux.take_host_work_doorbell().is_some());
-        assert_eq!(fixture.zone.slot(fixture.slot).current(), None);
-        assert_eq!(fixture.zone.slot(fixture.slot).queued(), 0);
-
-        // Sibling B finishes publishing the 2 MiB stack grant leaf and releases
-        // the reservation root lock.
-        fixture.tables.words[1536 + 1].store(
-            (IPA + 4096) | crate::mm_portal::test_support::RW,
-            Ordering::Release,
-        );
-        release_guard
-            .0
-            .take()
-            .unwrap()
-            .send(())
-            .expect("sibling thread exited before release signal");
-        released_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("timed out waiting for sibling thread to release reservation root")
-            .expect("sibling thread timed out waiting for clone waiter to park");
-        sibling_thread.join().unwrap();
-    });
-
+    // The fixture's `FakeCpu` keeps no general registers across a park, so
+    // the rerun re-enters with the guest registers the park kept here.
+    let kept_frame = clone_frame;
+    assert_eq!(
+        (tid_words.get::<i32>(0), tid_words.get::<i32>(1)),
+        (11, 22),
+        "the waiting clone wrote no tid word"
+    );
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::live(fixture.page),
+        live_before,
+        "the waiting clone consumed no stocked thread entry"
+    );
+    // 3. B publishes the grant's leaf and releases the root: the release
+    // wakes the parked clone onto its slot.
+    contended_leaf.store(
+        (IPA + 4096) | crate::mm_portal::test_support::RW,
+        Ordering::Release,
+    );
+    drop(held_root);
     assert_eq!(
         fixture.zone.slot(fixture.slot).queued(),
         1,
         "sibling grant publication must wake the parked clone thread onto its slot"
     );
+    // The woken clone is selected again by the idle scheduler, which resumes
+    // it through the production resume checkpoint. Its wait was carrier work
+    // (`prepare_guest_input`'s owner wait), so the first resume leaves for
+    // one carrier round: the clone is requeued with host work pending and
+    // nothing is answered. The carrier drains that work and re-enters, and
+    // the next resume reruns the same SVC.
+    let counters = carrick_el1_abi::Counters::new();
     let mut handoff = None;
     let mut prod_cpu = ProductionResumeCpu {
         inner: cpu,
@@ -5556,21 +5559,52 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
         task: &fixture.task,
         service: &mut service,
     };
-    let mut zone_view = crate::dispatch::Zone {
-        tables: fixture.zone,
-        cpu: &mut prod_cpu,
-        user: &crate::sched::HardwareUserWord,
-    };
-    assert_eq!(
-        crate::dispatch::native_scheduler(
+    let mut idle = |frame: &mut carrick_el1_abi::TrapFrame| {
+        let mut zone_view = crate::dispatch::Zone {
+            tables: fixture.zone,
+            cpu: &mut prod_cpu,
+            user: &crate::sched::HardwareUserWord,
+        };
+        let action = crate::dispatch::native_scheduler(
             &mut zone_view,
             &fixture.task,
             &counters,
             fixture.slot,
             &mut handoff,
         )
-        .idle_entry(&mut clone_frame, 0),
-        carrick_el1_abi::Action::Served
+        .idle_entry(frame, 0);
+        (
+            action,
+            fixture.zone.slot(fixture.slot).current().is_some(),
+            fixture.zone.slot(fixture.slot).queued(),
+            fixture.task.linux.has_pending_host_work(),
+        )
+    };
+    assert_eq!(
+        idle(&mut clone_frame),
+        (carrick_el1_abi::Action::Idle, false, 1, true),
+        "the woken clone's first resume leaves for its carrier round, requeued"
+    );
+    assert!(fixture.task.linux.take_host_work_doorbell().is_some());
+    // The stopped executor hands the host-wanted clone back to its slot.
+    let caller = fixture
+        .zone
+        .record_ref(fixture.zone.runnable_head(fixture.slot).unwrap());
+    let mut wanted = Vec::new();
+    let taken = fixture
+        .zone
+        .take_host_wanted(fixture.slot, &mut |record| wanted.push(record));
+    let needs_host = fixture.zone.record(caller.id).needs_host();
+    let placed = fixture.zone.place_host_handback(caller).is_some();
+    assert_eq!(
+        (taken, wanted.as_slice(), needs_host, placed),
+        (1, &[caller][..], false, true),
+        "the carrier takes the clone back once and places it again"
+    );
+    assert_eq!(
+        idle(&mut clone_frame),
+        (carrick_el1_abi::Action::Served, true, 0, false),
+        "after the carrier round the clone is resumed to rerun its call"
     );
     let record = fixture.zone.slot(fixture.slot).current().unwrap();
     assert!(!fixture.zone.record(record).has_object_operation());
@@ -5582,26 +5616,18 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
     );
     fixture.zone.release_space(sibling_slot);
 
-    // 3. Redispatching `clone` after sibling B's grant publication now selects
-    // the resident page on the host portal AND completes in EL1, writing the
-    // new child's visible TID to both `parent_tid_addr` and `child_tid_addr`.
-    assert!(matches!(
-        mm_portal.select(
-            &transfer,
-            &words,
-            SelectionVenues {
-                prepared: &mut NoopPreparedResolver,
-                cow: &mut NoopCowResolver,
-                residency,
-                slot: u32::from(fixture.slot.raw()),
-            },
-        ),
-        Ok(TransferStep::Selected(_))
-    ));
+    // 4. One rerun of the same SVC is born in ring and writes the new
+    // child's visible tid to both words, with no second preparation.
+    clone_frame = kept_frame;
     assert_eq!(
         arm_call(fixture, fixture.control, &mut service, &mut clone_frame).unwrap(),
         carrick_personality_linux::dispatch::CompletionRoute::WithWork,
-        "redispatched clone must succeed once sibling grant publication is resident"
+        "the rerun clone must be born once sibling grant publication is resident"
+    );
+    assert_eq!(
+        preparations.get(),
+        1,
+        "the rerun needed no second preparation"
     );
     let child_visible_tid = i32::try_from(clone_frame.x[0] as i64)
         .expect("clone return value must be a positive visible TID");
