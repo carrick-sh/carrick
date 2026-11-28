@@ -146,3 +146,8 @@ fn x5_exit_requeued_after_wake_wakes_once() {
 fn x5_clone_tid_copy_not_yet_reruns() {
     lifecycle::x5_clone_tid_copy_not_yet_reruns();
 }
+
+#[test]
+fn x5_clone_tid_preimage_not_yet_reruns() {
+    lifecycle::x5_clone_tid_preimage_not_yet_reruns();
+}

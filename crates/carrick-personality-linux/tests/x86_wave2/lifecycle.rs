@@ -713,17 +713,34 @@ pub fn x5_exit_requeued_after_wake_wakes_once() {
 /// editor) keeps its call. The clone backs out (nothing claimed, every
 /// written word restored), waits for the word's owner and reruns, and the
 /// rerun publishes both words. Before, the refusal answered EFAULT (or
-/// forwarded) from a clone that created no thread. A refused preimage read
-/// still forwards, as `arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication`
-/// requires.
+/// forwarded) from a clone that created no thread.
 pub fn x5_clone_tid_copy_not_yet_reruns() {
+    // The parent word's copyout, and the child word's copyout after the
+    // parent word was written.
+    clone_tid_not_yet_reruns([
+        (0x1000, carrick_guest_arch::Access::Write),
+        (0x1004, carrick_guest_arch::Access::Write),
+    ]);
+}
+
+/// #2997: a thread clone whose tid word's preimage read is refused "not
+/// now" (the word sits on a never-touched anonymous page, or its owner is
+/// busy) keeps its call the same way: nothing is claimed, the clone waits
+/// for the word's owner and reruns, and the rerun is born in ring. Before,
+/// the refusal left the clone unrouted (a counted ENOSYS, or a forward),
+/// although Linux serves it.
+pub fn x5_clone_tid_preimage_not_yet_reruns() {
+    // The parent word's preimage, and the child word's after the parent's
+    // was read.
+    clone_tid_not_yet_reruns([
+        (0x1000, carrick_guest_arch::Access::Read),
+        (0x1004, carrick_guest_arch::Access::Read),
+    ]);
+}
+
+fn clone_tid_not_yet_reruns(refusals: [(u64, carrick_guest_arch::Access); 2]) {
     for x86 in [false, true] {
-        // The parent word's copyout, and the child word's copyout after the
-        // parent word was written.
-        for (address, access) in [
-            (0x1000, carrick_guest_arch::Access::Write),
-            (0x1004, carrick_guest_arch::Access::Write),
-        ] {
+        for (address, access) in refusals {
             let a = Process::new(7);
             let mut turn = Turn::new(&a, x86);
             let entry = a

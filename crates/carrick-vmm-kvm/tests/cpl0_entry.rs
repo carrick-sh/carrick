@@ -5915,3 +5915,44 @@ void _start(void) {
     assert_eq!(outcome.run.terminating_signal, None);
     assert_eq!(outcome.physical.refusal_overflow_count().unwrap(), 0);
 }
+
+/// #2997: a thread clone whose PARENT_SETTID / CHILD_CLEARTID word sits on a
+/// never-touched anonymous page is born in ring. The word's preimage read is
+/// "not now" there (the page is not yet backed): the clone must wait for the
+/// page and rerun, not be left unrouted (a counted ENOSYS, exit 188). The
+/// fixture checks that the caller sees the held worker's tid in the word.
+fn production_clone_on_an_untouched_tid_page(test: &str, flags: &[&str]) {
+    if !in_bounded_child(test, Duration::from_secs(20)) {
+        return;
+    }
+    let elf = kvm_pool_fixture::assemble_fixture("native_clone_untouched_tid.S", flags);
+    let outcome = run_instrumented_pool_fixture(&elf, 128);
+    let counters = outcome
+        .physical
+        .syscall_counters()
+        .expect("stopped counters");
+    let refused = kvm_pool_fixture::refusal_count::refusal_totals(&counters);
+    assert_eq!(
+        (outcome.run.exit_code, refused.as_slice()),
+        (7, &[][..]),
+        "(exit: 150 + n is clone errno n, counted refusals): {:?}",
+        outcome.run
+    );
+    assert_eq!(outcome.run.terminating_signal, None);
+}
+
+#[test]
+fn production_root_clone_on_an_untouched_tid_page_is_born_in_ring() {
+    production_clone_on_an_untouched_tid_page(
+        "production_root_clone_on_an_untouched_tid_page_is_born_in_ring",
+        &[],
+    );
+}
+
+#[test]
+fn production_child_clone_on_an_untouched_tid_page_is_born_in_ring() {
+    production_clone_on_an_untouched_tid_page(
+        "production_child_clone_on_an_untouched_tid_page_is_born_in_ring",
+        &["-DFORKED_CHILD=1"],
+    );
+}
