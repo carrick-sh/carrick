@@ -527,6 +527,13 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
     }
 }
 
+/// The counter region the admitted CPU binding retains for its whole run.
+fn binding_counters(binding: &CpuBinding) -> &'static Counters {
+    // SAFETY: the admitted CPU binding retains the initialized counter
+    // region until the VM retires, as `carrier_enter` reads it.
+    unsafe { &*(binding.counters_address as *const Counters) }
+}
+
 pub(crate) fn deliver_signal_on_syscall_return(
     task: &CurrentTask,
     process: &mut carrick_el1_linux::native_process_runtime::NativeProcessEntry<
@@ -572,6 +579,8 @@ pub fn signal_user_return(
             .unwrap_or_else(|_| fatal_boot!());
         let (process_runtime, address) =
             native_process::runtime(source, task).unwrap_or_else(|_| fatal_boot!());
+        binding_counters(binding)
+            .record_process_entry(carrick_el1_abi::ProcessEntrySite::SyscallReturn);
         let mut process = process_runtime
             .enter_registered(
                 native_process::registry(),
@@ -677,6 +686,8 @@ pub fn signal_irq_return(
             .unwrap_or_else(|_| fatal_boot!());
         let (process_runtime, runtime_address) =
             native_process::runtime(source, task).unwrap_or_else(|_| fatal_boot!());
+        binding_counters(binding)
+            .record_process_entry(carrick_el1_abi::ProcessEntrySite::IrqReturn);
         let mut process = process_runtime
             .enter_registered(
                 native_process::registry(),
@@ -1743,6 +1754,7 @@ impl Personality for LinuxPersonality {
         let (route, root_exit) = {
             let (runtime, address) =
                 native_process::runtime(source, task).unwrap_or_else(|_| fatal_boot!());
+            counters.record_process_entry(carrick_el1_abi::ProcessEntrySite::Dispatch);
             let mut process = runtime
                 .enter_registered(
                     native_process::registry(),
