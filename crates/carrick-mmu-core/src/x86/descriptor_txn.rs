@@ -33,6 +33,13 @@ pub const RETIRED: u64 = 1 << 8;
 /// mapping is widened again) and a prepared page stays prepared. Only an
 /// owner `Protect` sets or clears it; a `Publish` never reveals it.
 pub const NO_ACCESS: u64 = 1 << 54;
+/// A relinked destination leaf the move has written but not yet exposed
+/// (#2611): the source page's word with `PRESENT` cleared, so no walk
+/// reaches it and a sibling's touch takes the fault path, which waits on the
+/// exact-MM editor that holds the move until its custody commit.
+pub const RELINK_STAGED: u64 = 1 << 55;
+/// On a staged leaf: the source word was present, so the expose sets it.
+pub const RELINK_WAS_PRESENT: u64 = 1 << 56;
 pub const NX: u64 = 1 << 63;
 pub const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
@@ -139,10 +146,20 @@ pub enum DescriptorOp {
     /// destination page must be empty, and every source terminal a private
     /// page (prepared, resident or no-access), never a block or a host leaf.
     /// Both walks share one journal, so a failure restores both spans.
+    ///
+    /// The destination words are written staged (#2611): not present, so no
+    /// walk reaches a partly moved row. A sibling's touch faults and waits on
+    /// the exact-MM editor that holds the move; only
+    /// [`DescriptorOp::ExposeRelink`], after the custody commit, makes them
+    /// present. Before that, the journal undoes both spans as for any edit.
     Relink {
         src: PageSpan,
         dst: u64,
     },
+    /// Make each staged relink leaf in the span the exact word its source
+    /// held, present where the source was. An empty page is a lazy page and
+    /// stays empty; any other leaf is refused before the first store.
+    ExposeRelink(PageSpan),
 }
 impl DescriptorOp {
     /// Digest operation kind, also used by descriptor diagnostics.
@@ -161,6 +178,7 @@ impl DescriptorOp {
             Self::UnmapWindow(_) => 11,
             Self::ProtectNone { .. } => 12,
             Self::Relink { .. } => 13,
+            Self::ExposeRelink(_) => 14,
         }
     }
 
@@ -177,6 +195,7 @@ impl DescriptorOp {
             | Self::ArmCow(span)
             | Self::Retire(span)
             | Self::Unmap(span)
+            | Self::ExposeRelink(span)
             | Self::UnmapWindow(span) => span,
             Self::Relink { src, .. } => src,
         }
@@ -304,6 +323,7 @@ impl<'a> DescriptorTxn<'a> {
                 src: span,
                 dst: destination.raw(),
             },
+            EditOperation::ExposeRelinked => DescriptorOp::ExposeRelink(span),
             _ => return Err(DescriptorRefusal::BadEncoding),
         };
         Ok(Self {
@@ -485,6 +505,7 @@ pub fn plan_descriptor_txn<W: LiveDescriptorWords + ?Sized>(
             size: LeafSize::Page,
             ..
         } => return Err(DescriptorRefusal::BadRange),
+        DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
         DescriptorOp::Relink { src, dst } => {
             let target = PageSpan::new(dst, src.len);
             // The COW copy window is Carrick's, never a guest range: no move
@@ -674,6 +695,11 @@ pub fn private_leaf_state(entry: u64) -> carrick_guest_arch::El1PrivateLeafState
     } else {
         El1PrivateLeafState::Malformed
     }
+}
+
+/// Whether `entry` is a relinked destination leaf not yet exposed.
+pub fn relink_staged(entry: u64) -> bool {
+    entry & (PRESENT | RELINK_STAGED) == RELINK_STAGED
 }
 
 /// Arm fork COW on one terminal. Every leaf that is writable now, or that
@@ -1053,6 +1079,7 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
                 Walk::RelinkClear => relink_clear(entry)?,
                 Walk::Span => return Err(DescriptorRefusal::Malformed),
             },
+            DescriptorOp::ExposeRelink(_) => return Err(DescriptorRefusal::BadEncoding),
         };
         check_leaf_privilege_matches_range(UserVa::new(self.base + offset), new)?;
         self.set(slot, new)
@@ -1217,6 +1244,7 @@ impl DescriptorTxn<'_> {
             DescriptorOp::Retire(_) => (0, 0, 0, None),
             DescriptorOp::Coalesce { size, .. } => (size.bytes(), 0, 0, None),
             DescriptorOp::Relink { dst, .. } => (dst, 0, 0, None),
+            DescriptorOp::ExposeRelink(_) => (0, 0, 0, None),
         };
         for word in [self.op.kind(), a, b, flags] {
             hash = mix(hash, word);
