@@ -1807,6 +1807,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let wire = self.read_kernel_pod_bytes(execution.context, custody, len, 8)?;
         let frame_inventory = Arc::clone(&self.frame_inventory);
         let mut trap_error: Option<TrapError> = None;
+        // (rows, slots used, slot capacity, extensions) at admission (#3231).
+        let mut residency_admission: Option<(u64, u64, u64, u64)> = None;
         let inventory_published = std::cell::Cell::new(false);
         let root_installed = std::cell::Cell::new(false);
         let mut parent_residency = Vec::new();
@@ -1964,13 +1966,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                                 trap_error = Some(fail("physical fork residency view"));
                                 ForkStockRefusal::Inventory
                             })?;
-                            if !ForkResidencyDemand::count(
+                            let demand = ForkResidencyDemand::count(
                                 &residency,
                                 execution.context.mm.raw().get(),
                                 edges.iter().map(|edge| edge.span().va),
-                            )
-                            .admitted(&residency)
-                            {
+                            );
+                            residency_admission = Some((
+                                demand.rows as u64,
+                                residency.observed_slots_used() as u64,
+                                residency.slot_capacity() as u64,
+                                residency.published_extensions() as u64,
+                            ));
+                            if !demand.admitted(&residency) {
                                 return Err(ForkStockRefusal::Residency);
                             }
                         }
@@ -2144,6 +2151,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 )
                 .is_err()
         };
+        if let Some((rows, used, capacity, extensions)) = residency_admission {
+            self.fork_stock
+                .record_residency_admission(rows, used, capacity, extensions);
+        }
         if refused && !parent_residency.is_empty() {
             let residency = self.cow_residency()?;
             let view = residency

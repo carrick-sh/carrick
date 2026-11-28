@@ -962,9 +962,12 @@ impl AdmittedCustodyToken {
         let boxed = FallibleBox::try_reserve()?;
         let mut custody = Vec::new();
         // Kernel memory, not an admission limit: ENOMEM (#3085).
-        custody
-            .try_reserve_exact(rows.len())
-            .map_err(|_| NativeProcessError::NoMemory)?;
+        custody.try_reserve_exact(rows.len()).map_err(|_| {
+            refused(
+                NativeForkStage::Custody,
+                super::native_fork_refusal::NativeForkCause::KernelMemory,
+            )
+        })?;
         custody.extend(rows.iter().copied().map(PortalForkCustody::words));
         let mut reserve = ForkStockSettlement::reserve(
             loan,
@@ -2428,7 +2431,10 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 self.worker(),
                 &loan,
                 None,
-                NativeProcessError::Exhausted,
+                refused(
+                    NativeForkStage::SpaceIndex,
+                    super::native_fork_refusal::NativeForkCause::SpacesFull,
+                ),
             ));
         };
         let boxed_prepared = match FallibleBox::try_reserve() {
@@ -2574,7 +2580,10 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 self.worker(),
                 &loan,
                 None,
-                NativeProcessError::NoMemory,
+                refused(
+                    NativeForkStage::Custody,
+                    super::native_fork_refusal::NativeForkCause::KernelMemory,
+                ),
             ));
         }
         custody.extend_from_slice(plan.custody());

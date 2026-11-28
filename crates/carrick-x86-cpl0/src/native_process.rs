@@ -20,7 +20,7 @@ use carrick_el1_abi::{
 use carrick_el1_linux::mm_portal::production::GuestMetadataPin;
 use carrick_el1_linux::mm_portal::{LinuxForkPolicy, NativeForkPortal, UnpublishedEl1Child};
 use carrick_el1_linux::native_fork_refusal::{
-    NativeForkStage, PublishRefusal, busy, refused, refused_publish,
+    NativeForkCause, NativeForkStage, PublishRefusal, busy, refused, refused_publish,
 };
 use carrick_el1_linux::native_process_runtime::{
     ExecSuccessorSlot, NativeExecSuccessor, NativeFailure, NativeForkPreparation,
@@ -567,7 +567,12 @@ impl Service {
         let index = owner
             .spaces
             .publish_closed(child_mm.raw().get(), loan.request.child_tables.base, 0)
-            .ok_or_else(|| abandon(NativeProcessError::Exhausted))?;
+            .ok_or_else(|| {
+                abandon(refused(
+                    NativeForkStage::SpaceIndex,
+                    NativeForkCause::SpacesFull,
+                ))
+            })?;
         // Every refusal before the child is published releases the root and
         // the index together (#2919 review P0-1).
         let child_space =
@@ -603,7 +608,10 @@ impl Service {
         let mut custody = Vec::new();
         // Kernel memory, not an admission limit: ENOMEM (#3085).
         if custody.try_reserve_exact(plan.custody().len()).is_err() {
-            return Err(free(child_space, NativeProcessError::NoMemory));
+            return Err(free(
+                child_space,
+                refused(NativeForkStage::Custody, NativeForkCause::KernelMemory),
+            ));
         }
         custody.extend(plan.custody().iter().copied().map(PortalForkCustody::words));
         // Sampled before publish locks the roots: a node bank demand names
@@ -679,15 +687,6 @@ impl Service {
         }
         match reserve.take(loan) {
             Some(Ok(())) => {}
-            Some(Err(carrick_el1_abi::ForkStockRefusal::Capacity(_))) => {
-                return Err(abort_published(&mut child, NativeProcessError::Exhausted));
-            }
-            Some(Err(carrick_el1_abi::ForkStockRefusal::NoMemory)) => {
-                return Err(abort_published(&mut child, NativeProcessError::NoMemory));
-            }
-            Some(Err(carrick_el1_abi::ForkStockRefusal::Inventory)) => {
-                return Err(abort_published(&mut child, NativeProcessError::Busy));
-            }
             Some(Err(carrick_el1_abi::ForkStockRefusal::Residency)) => {
                 // The carrier published nothing for this fork. Abort the
                 // child first: growth must hold no MM editor or loan.
@@ -707,11 +706,17 @@ impl Service {
                     Err(_) => NativeProcessError::Stale,
                 });
             }
-            Some(Err(carrick_el1_abi::ForkStockRefusal::Stale)) => {
-                return Err(abort_published(&mut child, NativeProcessError::Stale));
-            }
-            Some(Err(carrick_el1_abi::ForkStockRefusal::Invalid)) => {
-                return Err(abort_published(&mut child, NativeProcessError::Invalid));
+            // Every other typed reply answers as its stage names it (#3231):
+            // a capacity limit EAGAIN, carrier memory ENOMEM, inventory
+            // "not now", stale or invalid custody as such.
+            Some(Err(reply)) => {
+                return Err(abort_published(
+                    &mut child,
+                    refused(
+                        NativeForkStage::Reserve,
+                        NativeForkCause::StockReservation(reply),
+                    ),
+                ));
             }
             None => return Err(abort_published(&mut child, NativeProcessError::Quarantined)),
         }

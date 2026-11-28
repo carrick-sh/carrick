@@ -36,6 +36,12 @@ pub enum NativeForkCause {
     /// receipt was broken. A grant in flight or a held bank window is never
     /// stored here: it is "not now" ([`NodeBankDemand::supply`]).
     NodeBank(carrick_core::mm::reservation::NodeBankShortfall),
+    /// The spaces table had no free index for the child: an admission
+    /// limit, EAGAIN.
+    SpacesFull,
+    /// The kernel heap could not hold the fork's own records (its custody
+    /// rows or its prepared box): ENOMEM, as `fork(2)`.
+    KernelMemory,
 }
 
 impl From<MmError> for NativeForkCause {
@@ -81,6 +87,8 @@ impl NativeForkRefusal {
                 E::Busy
             }
             NativeForkCause::NodeBank(S::Invalid) => E::Invalid,
+            NativeForkCause::SpacesFull => E::Exhausted,
+            NativeForkCause::KernelMemory => E::NoMemory,
             NativeForkCause::Mm(error) => mm_error(error),
             NativeForkCause::Reservation(refusal) => reservation_error(refusal),
             NativeForkCause::Fork(error) => fork_error(error),
@@ -268,31 +276,34 @@ pub fn refused(
     super::native_process_runtime::NativeProcessError::ForkRefused(refusal)
 }
 
+/// How the census groups a fork answer: contention, EAGAIN, ENOMEM, or any
+/// other errno.
+fn outcome(
+    error: super::native_process_runtime::NativeProcessError,
+) -> carrick_el1_abi::ForkRefusalOutcome {
+    use super::native_process_runtime::NativeFailure as F;
+    use carrick_el1_abi::ForkRefusalOutcome as O;
+    match error.failure() {
+        Err(_) => O::NotNow,
+        Ok(F::Exhausted) => O::Again,
+        Ok(F::NoMemory) => O::NoMemory,
+        Ok(_) => O::Other,
+    }
+}
+
 /// Count `refusal` in the capacity census by stage and outcome, on both
 /// ISAs; an errno answer also keeps its rendering while a sample row is free
-/// (#3231). Counters only.
+/// (#3231). Counters only: nothing is formatted unless a row is free.
 fn count(refusal: &NativeForkRefusal) {
-    use carrick_el1_abi::ForkRefusalOutcome as O;
     let Some(counters) = super::native_diagnostic::counters() else {
         return;
     };
-    let outcome = match refusal.error().failure() {
-        Err(_) => O::NotNow,
-        Ok(failure) => match failure.errno() {
-            -11 => O::Again,
-            -12 => O::NoMemory,
-            _ => O::Other,
-        },
-    };
-    let mut text = carrick_el1_abi::NativeDiagnostic::new();
-    if outcome != O::NotNow {
-        let _ = core::fmt::write(&mut text, format_args!("{refusal:?}"));
-    }
-    counters.capacity.fork_refusals.record(
-        refusal.stage,
-        outcome,
-        text.message().unwrap_or_default().as_bytes(),
-    );
+    counters
+        .capacity
+        .fork_refusals
+        .record(refusal.stage, outcome(refusal.error()), |out| {
+            let _ = write!(out, "{refusal:?}");
+        });
 }
 
 /// A sibling's birth holds the reservation; the caller already enrolled on
@@ -377,11 +388,20 @@ fn observe_process_error_with(
     error: super::native_process_runtime::NativeProcessError,
     observe: impl FnOnce(core::fmt::Arguments<'_>),
 ) -> super::native_process_runtime::NativeProcessError {
-    // Typed MM refusals already emitted the more specific owner operation.
-    if !matches!(
+    let typed = matches!(
         error,
         super::native_process_runtime::NativeProcessError::ForkRefused(_)
-    ) {
+    );
+    // #3231: every fork answer is counted here, typed or bare, so the census
+    // holds the whole population of fork errnos.
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters
+            .capacity
+            .fork_refusals
+            .record_final(outcome(error), typed);
+    }
+    // Typed MM refusals already emitted the more specific owner operation.
+    if !typed {
         match error.failure() {
             Ok(failure) => observe(format_args!(
                 "ProcessNative::fork error={error:?}; errno={}; run_failure={:?}",

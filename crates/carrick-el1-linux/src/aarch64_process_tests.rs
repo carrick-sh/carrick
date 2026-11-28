@@ -4719,6 +4719,161 @@ fn fork_reserve_refusal_retains_diagnostic_stage_and_retryable_errno() {
     assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 1);
 }
 
+/// The census of one production fork (#3231 audit P1-1, P1-2): a fresh
+/// root, a stock crossing set up by `arm`, a counters page, then one
+/// `ProcessNative::fork` through `fork_owned`. Returns the guest answer
+/// (`None` when the fork was retained as contention) and the counters.
+#[cfg(test)]
+fn census_of_one_fork(
+    arm: impl FnOnce(&TestStockCrossing, &Fixture),
+    inject_try_reserve_failure: bool,
+) -> (Option<i64>, &'static carrick_el1_abi::Counters) {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let crossing = TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ]);
+    arm(&crossing, &fixture);
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    super::native_diagnostic::count_into(counters);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    let outcome = {
+        let _guard = inject_try_reserve_failure
+            .then(super::native_process_runtime::InjectTryReserveFailure::activate);
+        entry.fork(ProcessForkChildTid::NONE)
+    };
+    let answer = match outcome {
+        LifecycleOutcome::Returned { result, .. } => Some(result.raw()),
+        _ => None,
+    };
+    (answer, counters)
+}
+
+#[cfg(test)]
+fn fork_outcomes(
+    row: &[core::sync::atomic::AtomicU64; carrick_el1_abi::ForkRefusalOutcome::COUNT],
+) -> [u64; carrick_el1_abi::ForkRefusalOutcome::COUNT] {
+    row.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
+/// #3231 audit P1-1: the carrier's memory refused the fork's reservation
+/// (`ForkStockRefusal::NoMemory`). Through production `fork_owned` the
+/// guest gets ENOMEM, the `Reserve` row counts one `enomem`, its sample
+/// names the stage and cause, and the boundary counts one typed ENOMEM.
+#[test]
+fn a_fork_refused_enomem_at_reserve_is_counted_by_stage_through_fork_owned() {
+    use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
+    let (answer, counters) = census_of_one_fork(
+        |crossing, _| {
+            *crossing.refuse_reserve.lock().unwrap() = Some(ForkStockRefusal::NoMemory);
+        },
+        false,
+    );
+    assert_eq!(answer, Some(-12), "ENOMEM, as fork(2)");
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(
+        O::ALL.map(|outcome| forks.count(NativeForkStage::Reserve, outcome)),
+        [0, 0, 1, 0]
+    );
+    let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
+    let text = std::str::from_utf8(forks.sample(0, &mut sample).unwrap()).unwrap();
+    assert_eq!(
+        text,
+        "NativeForkRefusal { stage: Reserve, cause: StockReservation(NoMemory) }"
+    );
+    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 1, 0]);
+    assert_eq!(fork_outcomes(&forks.untyped), [0, 0, 0, 0]);
+}
+
+/// #3231 audit P1-1: `refused_prepare` counts. A sibling's edit lands while
+/// the fork's editor is released for the stock crossing, so production
+/// `prepare_fork` refuses `ParentChanged` through `refused_prepare`: one
+/// `prepare/not_now`, no sample, and the fork is retained, not answered.
+#[test]
+fn a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned() {
+    use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
+    let (answer, counters) = census_of_one_fork(
+        |crossing, fixture| {
+            let region = core::ptr::from_ref(fixture.region) as usize;
+            let zone = core::ptr::from_ref(fixture.zone) as usize;
+            *crossing.on_loan.lock().unwrap() = Some(Box::new(move || {
+                // SAFETY: the fixture leaks both for the life of the test,
+                // and the fork runs this hook synchronously on this thread.
+                let region: &'static crate::mm_portal::test_support::Region =
+                    unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+                // SAFETY: as above.
+                let zone: &'static ZoneTables<Aarch64ParkedContext> =
+                    unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+                let owner =
+                    super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+                owner
+                    .root(carrick_core_abi::ReservationMm::new(1).unwrap(), 0)
+                    .unwrap()
+                    .next_transfer_sequence()
+                    .unwrap();
+            }));
+        },
+        false,
+    );
+    assert_eq!(answer, None, "contention retains the fork");
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(
+        O::ALL.map(|outcome| forks.count(NativeForkStage::Prepare, outcome)),
+        [1, 0, 0, 0]
+    );
+    let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
+    assert_eq!(forks.sample(0, &mut sample), None);
+    assert_eq!(fork_outcomes(&forks.finals), [1, 0, 0, 0]);
+}
+
+/// #3231 audit P1-2: a fork answer with no typed refusal is still counted.
+/// The kernel heap refuses the fork's first fallible box, a bare
+/// `Exhausted` that no stage row names: the boundary counts it as an
+/// untyped EAGAIN, so the census holds every fork errno.
+#[test]
+fn a_bare_fork_errno_is_counted_at_the_boundary() {
+    let (answer, counters) = census_of_one_fork(|_, _| {}, true);
+    assert_eq!(answer, Some(-11));
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(fork_outcomes(&forks.finals), [0, 1, 0, 0]);
+    assert_eq!(fork_outcomes(&forks.untyped), [0, 1, 0, 0]);
+    let typed: u64 = forks
+        .counts
+        .iter()
+        .flatten()
+        .map(|c| c.load(Ordering::Relaxed))
+        .sum();
+    assert_eq!(typed, 0, "no stage row names a bare answer");
+}
+
 #[test]
 fn native_fork_busy_diagnostic_names_parent_space_editor() {
     let fixture = Fixture::new(0x10000, asid(1));

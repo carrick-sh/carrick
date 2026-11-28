@@ -1107,6 +1107,45 @@ pub struct ForkStockCounters {
     /// Never-issued lifecycle records the stock drew from its
     /// [`LifecycleReserve`] (#3012).
     pub reserve_lifecycles_drawn: u64,
+    /// The residency table at fork admission (#3231): the last check and
+    /// the most rows any one fork asked for. `None` where the carrier
+    /// checks no residency (the ARM carriers today).
+    pub residency: Option<ForkResidencyAdmission>,
+}
+
+/// One fork's residency admission (#3231): the rows the fork needs (two
+/// per inherited page outside a grant window, one per covered window),
+/// against the slots the table holds and has occupied. A fork is admitted
+/// while the table stays at most half full.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForkResidencyAdmission {
+    /// Admission checks made.
+    pub checks: u64,
+    /// Rows the last fork needed.
+    pub rows: u64,
+    /// Slots occupied at the last check, before that fork's rows.
+    pub slots_used: u64,
+    /// Slots the table held at the last check.
+    pub slot_capacity: u64,
+    /// Extension segments published at the last check.
+    pub extensions: u64,
+    /// The most rows any one fork needed.
+    pub max_rows: u64,
+    /// The most slots occupied at any check.
+    pub max_slots_used: u64,
+}
+
+impl ForkResidencyAdmission {
+    /// Record one check: the last check's values, and the largest seen.
+    pub fn record(&mut self, rows: u64, slots_used: u64, slot_capacity: u64, extensions: u64) {
+        self.checks = self.checks.saturating_add(1);
+        self.rows = rows;
+        self.slots_used = slots_used;
+        self.slot_capacity = slot_capacity;
+        self.extensions = extensions;
+        self.max_rows = self.max_rows.max(rows);
+        self.max_slots_used = self.max_slots_used.max(slots_used);
+    }
 }
 
 impl ForkStockCounters {
@@ -1691,6 +1730,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     pub fn counters(&self) -> ForkStockCounters {
         self.counters
+    }
+
+    /// Record a fork's residency admission check (#3231).
+    pub fn record_residency_admission(
+        &mut self,
+        rows: u64,
+        slots_used: u64,
+        slot_capacity: u64,
+        extensions: u64,
+    ) {
+        self.counters
+            .residency
+            .get_or_insert_with(ForkResidencyAdmission::default)
+            .record(rows, slots_used, slot_capacity, extensions);
     }
 
     /// Reusable table pages (excludes loaned, committed and quarantined,
