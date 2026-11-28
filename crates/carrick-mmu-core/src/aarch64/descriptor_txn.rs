@@ -6416,6 +6416,88 @@ mod tests {
             assert_eq!(verified.cow_repoint(), None);
         }
 
+        #[test]
+        fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
+            let (words, _) = relink_source();
+            let dst = VA + 16 * PT_PAGE;
+            let span = PageSpan::new(dst, PT_PAGE);
+            applied(run(
+                &words,
+                DescriptorOp::Relink {
+                    src: PageSpan::new(VA + 2 * PT_PAGE, PT_PAGE),
+                    dst,
+                },
+                &TableGrants::NONE,
+            ));
+            let before = words.image();
+            for (op, refusal) in [
+                (
+                    DescriptorOp::Retire(span),
+                    DescriptorRefusal::NotPrivateAnonymous,
+                ),
+                (
+                    DescriptorOp::Protect(GuestPermissionEdit {
+                        va: dst,
+                        len: PT_PAGE,
+                        readable: true,
+                        writable: false,
+                        executable: false,
+                        cow_ceiling: None,
+                        absent: crate::aarch64::AbsentLeaves::Refuse,
+                    }),
+                    DescriptorRefusal::NotPrivateAnonymous,
+                ),
+                (
+                    DescriptorOp::Publish {
+                        span,
+                        expected_ipa: SubstrateGpa(IPA + 2 * PT_PAGE),
+                        access: LeafAccess::Read,
+                    },
+                    DescriptorRefusal::NotPrepared,
+                ),
+            ] {
+                assert_eq!(
+                    run(&words, op, &TableGrants::NONE),
+                    DescriptorOutcome::Refused(refusal),
+                    "{op:?}"
+                );
+                assert_eq!(words.image(), before, "{op:?}");
+            }
+        }
+
+        #[test]
+        #[ignore = "F2: ARM fork-arm writes a staged prepared leaf, see #3232"]
+        fn staged_prepared_relink_leaf_refuses_fork_arm() {
+            let words = fixture(3);
+            applied(run(
+                &words,
+                prepare(1, PageSpan::EMPTY, true),
+                &TableGrants::NONE,
+            ));
+            let dst = VA + 16 * PT_PAGE;
+            applied(run(
+                &words,
+                DescriptorOp::Relink {
+                    src: PageSpan::new(VA, PT_PAGE),
+                    dst,
+                },
+                &TableGrants::NONE,
+            ));
+            let before = words.image();
+            assert_eq!(
+                run(
+                    &words,
+                    DescriptorOp::Terminal {
+                        span: PageSpan::new(dst, PT_PAGE),
+                        edit: TerminalEdit::fork_arm(false, false, false, true, 0, 0),
+                    },
+                    &TableGrants::NONE,
+                ),
+                DescriptorOutcome::Refused(DescriptorRefusal::Malformed)
+            );
+            assert_eq!(words.image(), before);
+        }
+
         /// The expose touches only staged leaves: a span holding a live
         /// private row is refused before the first store, and a staged row
         /// is neither moved again nor exposed twice.

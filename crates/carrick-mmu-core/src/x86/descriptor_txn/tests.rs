@@ -2910,6 +2910,67 @@ fn relink_refuses_the_cow_copy_window() {
     assert_eq!(*words.words.borrow(), before);
 }
 
+#[test]
+#[ignore = "F2: x86 retire accepts a staged prepared leaf, see #3232"]
+fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
+    let dst = RELINK_SRC + 16 * PAGE;
+    let span = PageSpan::new(dst, PAGE);
+    let edits = [
+        (
+            DescriptorOp::Retire(span),
+            DescriptorRefusal::NotPrivateAnonymous,
+        ),
+        (
+            DescriptorOp::Protect {
+                span,
+                permissions: Permissions {
+                    writable: false,
+                    executable: false,
+                    user: true,
+                },
+                exec: ExecAuthority::Leaf,
+                cow_ceiling: None,
+                absent: carrick_guest_arch::AbsentLeaves::Refuse,
+            },
+            DescriptorRefusal::NotPrivateAnonymous,
+        ),
+        (
+            DescriptorOp::Publish {
+                span,
+                expected: FrameGpa::new(0x802000),
+                access: Access::Read,
+            },
+            DescriptorRefusal::NotPrepared,
+        ),
+        (
+            DescriptorOp::ArmCow(span),
+            DescriptorRefusal::NotPrivateAnonymous,
+        ),
+    ];
+    let observed = edits.map(|(op, _)| {
+        let (words, _) = relink_source();
+        assert!(matches!(
+            apply(
+                &words,
+                DescriptorOp::Relink {
+                    src: PageSpan::new(RELINK_SRC + 2 * PAGE, PAGE),
+                    dst,
+                },
+                &[]
+            ),
+            DescriptorOutcome::Applied { .. }
+        ));
+        let before = words.words.borrow().clone();
+        let outcome = apply(&words, op, &[]);
+        let unchanged = *words.words.borrow() == before;
+        (op, outcome, unchanged)
+    });
+    assert_eq!(
+        observed,
+        edits.map(|(op, refusal)| (op, DescriptorOutcome::Refused(refusal), true))
+    );
+}
+
 /// The expose touches only staged leaves: a span holding a live private row
 /// is refused before the first store, and a staged row is neither moved
 /// again nor exposed twice.
@@ -2929,17 +2990,17 @@ fn expose_refuses_any_leaf_the_move_did_not_stage() {
         DescriptorOutcome::Applied { .. }
     ));
     let staged = words.words.borrow().clone();
-    assert!(matches!(
+    assert_eq!(
         apply(
             &words,
             DescriptorOp::Relink {
-                src: PageSpan::new(dst, 4 * PAGE),
+                src: PageSpan::new(dst + 2 * PAGE, PAGE),
                 dst: RELINK_SRC + 32 * PAGE,
             },
             &[]
         ),
-        DescriptorOutcome::Refused(_)
-    ));
+        DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+    );
     assert_eq!(*words.words.borrow(), staged, "a staged row is not movable");
     expose_staged(&words, dst, source);
     let exposed = words.words.borrow().clone();
