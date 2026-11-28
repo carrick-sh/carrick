@@ -1318,10 +1318,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE_SHA: ${{ github.event.before }}
-        run: >-
-          target/release/carrick-xtask ci-receipt select-baseline --lane kvm
-          --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA"
-          --wait-minutes 90 --poll-seconds 60
+        # Carried failures (#2818): a selector that knows
+        # `--require-gate-record` offers only a receipt its own gate judged
+        # (the gate record, from the receipt's run, naming that receipt), and
+        # covers an unjudged receipt as a range. An older selector (only the
+        # landing push) offers the newest receipt, as before.
+        run: |
+          set -euo pipefail
+          judged=()
+          selector_help="$(target/release/carrick-xtask ci-receipt select-baseline --help)"
+          if grep -q -- '--require-gate-record' <<<"$selector_help"; then
+            judged=(--require-gate-record)
+          fi
+          target/release/carrick-xtask ci-receipt select-baseline --lane kvm \
+            --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA" \
+            --wait-minutes 90 --poll-seconds 60 "${judged[@]}"
       - name: Check out the selected baseline cleanly
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         uses: actions/checkout@v4
@@ -1366,12 +1377,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.baseline.outputs.sha }}
         # Carried failures (#2818): a baseline xtask that knows
-        # `--carry-record-dir` re-checks every key the base's own gate left
-        # unresolved against the base it first failed on, and writes this
-        # gate's record even when it fails. An older baseline cannot, so its
-        # gate writes no record; the next gate then treats this commit as
-        # predating carrying only if its first parent has no
-        # `.github/accepted-failures.toml`, and otherwise fails closed.
+        # `--carry-record-dir` compares only against a judged base, re-checks
+        # every key that base's record left unresolved against the base it
+        # first failed on, and writes this gate's record whenever it reaches
+        # a verdict, red or green. An older baseline can't: when its gate
+        # passes, this step writes a `predates` record (nothing NEW, nothing
+        # to carry), and when it fails it writes none, so the red receipt is
+        # never judged and never becomes a baseline.
         run: |
           set -euo pipefail
           carry=()
@@ -1379,12 +1391,23 @@ jobs:
           if grep -q -- '--carry-record-dir' <<<"$gate_help"; then
             carry=(--carry-record-dir "$GITHUB_WORKSPACE/gate-record" --record-wait-minutes 30)
           else
-            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); no record is written"
+            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); a passing gate leaves a predates record"
           fi
+          status=0
           target/release/carrick-xtask ci-receipt gate --lane kvm \
             --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate" \
             --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}"
+            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}" || status=$?
+          if (( ${#carry[@]} == 0 && status == 0 )); then
+            receipt="$(find "$RUNNER_TEMP/candidate" -mindepth 1 -maxdepth 1 -type d -name "receipt-kvm-$GITHUB_SHA-*" -printf '%f\n' |
+              awk -F- -v max="$GITHUB_RUN_ATTEMPT" '$NF + 0 <= max + 0 && $NF + 0 > best { best = $NF + 0; name = $0 } END { if (name == "") exit 1; print name }')"
+            mkdir -p "$GITHUB_WORKSPACE/gate-record"
+            jq -n --arg lane "kvm" --arg sha "$GITHUB_SHA" --arg receipt "$receipt" --arg origin predates \
+              '{lane: $lane, candidate: $sha, receipt: $receipt, origin: $origin, unresolved: {}}' \
+              > "$GITHUB_WORKSPACE/gate-record/gate-record.json"
+            echo "::notice title=Carried failures::predates record for $receipt"
+          fi
+          exit "$status"
       - name: Upload this gate's record for the next push
         if: ${{ !cancelled() && hashFiles('gate-record/gate-record.json') != '' }}
         uses: actions/upload-artifact@v4
@@ -1454,10 +1477,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE_SHA: ${{ github.event.before }}
-        run: >-
-          target/release/carrick-xtask ci-receipt select-baseline --lane el1-native
-          --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA"
-          --wait-minutes 90 --poll-seconds 60
+        # Carried failures (#2818): a selector that knows
+        # `--require-gate-record` offers only a receipt its own gate judged
+        # (the gate record, from the receipt's run, naming that receipt), and
+        # covers an unjudged receipt as a range. An older selector (only the
+        # landing push) offers the newest receipt, as before.
+        run: |
+          set -euo pipefail
+          judged=()
+          selector_help="$(target/release/carrick-xtask ci-receipt select-baseline --help)"
+          if grep -q -- '--require-gate-record' <<<"$selector_help"; then
+            judged=(--require-gate-record)
+          fi
+          target/release/carrick-xtask ci-receipt select-baseline --lane el1-native \
+            --before-sha "$BEFORE_SHA" --candidate-sha "$GITHUB_SHA" \
+            --wait-minutes 90 --poll-seconds 60 "${judged[@]}"
       - name: Check out the selected baseline cleanly
         if: ${{ steps.baseline.outputs.reuse != 'true' }}
         uses: actions/checkout@v4
@@ -1502,12 +1536,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.baseline.outputs.sha }}
         # Carried failures (#2818): a baseline xtask that knows
-        # `--carry-record-dir` re-checks every key the base's own gate left
-        # unresolved against the base it first failed on, and writes this
-        # gate's record even when it fails. An older baseline cannot, so its
-        # gate writes no record; the next gate then treats this commit as
-        # predating carrying only if its first parent has no
-        # `.github/accepted-failures.toml`, and otherwise fails closed.
+        # `--carry-record-dir` compares only against a judged base, re-checks
+        # every key that base's record left unresolved against the base it
+        # first failed on, and writes this gate's record whenever it reaches
+        # a verdict, red or green. An older baseline can't: when its gate
+        # passes, this step writes a `predates` record (nothing NEW, nothing
+        # to carry), and when it fails it writes none, so the red receipt is
+        # never judged and never becomes a baseline.
         run: |
           set -euo pipefail
           carry=()
@@ -1515,17 +1550,73 @@ jobs:
           if grep -q -- '--carry-record-dir' <<<"$gate_help"; then
             carry=(--carry-record-dir "$GITHUB_WORKSPACE/gate-record" --record-wait-minutes 30)
           else
-            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); no record is written"
+            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); a passing gate leaves a predates record"
           fi
+          status=0
           target/release/carrick-xtask ci-receipt gate --lane el1-native \
             --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate" \
             --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}"
+            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}" || status=$?
+          if (( ${#carry[@]} == 0 && status == 0 )); then
+            receipt="$(find "$RUNNER_TEMP/candidate" -mindepth 1 -maxdepth 1 -type d -name "receipt-el1-native-$GITHUB_SHA-*" -printf '%f\n' |
+              awk -F- -v max="$GITHUB_RUN_ATTEMPT" '$NF + 0 <= max + 0 && $NF + 0 > best { best = $NF + 0; name = $0 } END { if (name == "") exit 1; print name }')"
+            mkdir -p "$GITHUB_WORKSPACE/gate-record"
+            jq -n --arg lane "el1-native" --arg sha "$GITHUB_SHA" --arg receipt "$receipt" --arg origin predates \
+              '{lane: $lane, candidate: $sha, receipt: $receipt, origin: $origin, unresolved: {}}' \
+              > "$GITHUB_WORKSPACE/gate-record/gate-record.json"
+            echo "::notice title=Carried failures::predates record for $receipt"
+          fi
+          exit "$status"
       - name: Upload this gate's record for the next push
         if: ${{ !cancelled() && hashFiles('gate-record/gate-record.json') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: gate-el1-native-${{ github.sha }}-${{ github.run_attempt }}
+          path: gate-record/gate-record.json
+          if-no-files-found: error
+
+  # Carried failures (#2818): an owner dispatch of main seeds the gate. Its
+  # receipt becomes a baseline with nothing carried, the owner's reset point
+  # when no judged base is in reach (a `NoBaseline` gate says so).
+  seed-gate-records:
+    name: Seed gate records (owner dispatch)
+    permissions:
+      contents: read
+      actions: read
+    needs: [kvm-tests-willow, el1-native-tests]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.actor == 'tjfontaine' &&
+          github.triggering_actor == 'tjfontaine' && inputs.scoreboard_branch == '' &&
+          inputs.fixtures_sha == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [kvm, el1-native]
+    steps:
+      - name: Download this run's receipt
+        uses: actions/download-artifact@v4
+        with:
+          pattern: receipt-${{ matrix.lane }}-${{ github.sha }}-*
+          path: ${{ runner.temp }}/candidate
+      - name: Write the seed record
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          receipt="$(find "$RUNNER_TEMP/candidate" -mindepth 1 -maxdepth 1 -type d -name "receipt-$LANE-$GITHUB_SHA-*" -printf '%f\n' |
+            awk -F- -v max="$GITHUB_RUN_ATTEMPT" '$NF + 0 <= max + 0 && $NF + 0 > best { best = $NF + 0; name = $0 } END { if (name == "") exit 1; print name }')"
+          mkdir -p "$GITHUB_WORKSPACE/gate-record"
+          jq -n --arg lane "$LANE" --arg sha "$GITHUB_SHA" --arg receipt "$receipt" --arg origin seed \
+            '{lane: $lane, candidate: $sha, receipt: $receipt, origin: $origin, unresolved: {}}' \
+            > "$GITHUB_WORKSPACE/gate-record/gate-record.json"
+          echo "::notice title=Carried failures::seed record for $receipt"
+      - name: Upload the seed record
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
           path: gate-record/gate-record.json
           if-no-files-found: error
 
