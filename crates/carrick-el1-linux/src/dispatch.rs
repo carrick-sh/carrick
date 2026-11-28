@@ -3583,6 +3583,7 @@ fn native_service_fatal_reason(
         NativeProcessError as Error, NativeServiceQuarantine as Quarantine,
     };
     use carrick_el1_abi::EntryBindingFatalReason as Fatal;
+    use carrick_sched_core::object_wait::ObjectWaitError as ParkError;
     match error {
         Error::Invalid => Fatal::NativeServiceInvalid,
         Error::Stale => Fatal::NativeServiceStale,
@@ -3628,7 +3629,20 @@ fn native_service_fatal_reason(
                 Fatal::NativeServiceQuarantinedAdapterOperationRestore
             }
             Quarantine::HostCompletionQueue => Fatal::NativeServiceQuarantinedHostCompletionQueue,
-            Quarantine::ParkRefused => Fatal::NativeServiceQuarantinedParkRefused,
+            Quarantine::ServiceParkRefused(error) => match error {
+                ParkError::Busy => Fatal::NativeServiceQuarantinedServiceParkBusy,
+                ParkError::Stale => Fatal::NativeServiceQuarantinedServiceParkStale,
+                ParkError::Changed => Fatal::NativeServiceQuarantinedServiceParkChanged,
+                ParkError::Occupied => Fatal::NativeServiceQuarantinedServiceParkOccupied,
+                ParkError::Exhausted => Fatal::NativeServiceQuarantinedServiceParkExhausted,
+            },
+            Quarantine::NoticeParkRefused(error) => match error {
+                ParkError::Busy => Fatal::NativeServiceQuarantinedNoticeParkBusy,
+                ParkError::Stale => Fatal::NativeServiceQuarantinedNoticeParkStale,
+                ParkError::Changed => Fatal::NativeServiceQuarantinedNoticeParkChanged,
+                ParkError::Occupied => Fatal::NativeServiceQuarantinedNoticeParkOccupied,
+                ParkError::Exhausted => Fatal::NativeServiceQuarantinedNoticeParkExhausted,
+            },
             Quarantine::ParkResultMissing => Fatal::NativeServiceQuarantinedParkResultMissing,
             Quarantine::RetainOperation => Fatal::NativeServiceQuarantinedRetainOperation,
             Quarantine::RequeueRefused => Fatal::NativeServiceQuarantinedRequeueRefused,
@@ -8042,6 +8056,7 @@ mod tests {
             NativeProcessError as Error, NativeServiceQuarantine as Quarantine,
         };
         use carrick_el1_abi::EntryBindingFatalReason as Fatal;
+        use carrick_sched_core::object_wait::ObjectWaitError as ParkError;
         for (reason, expected) in [
             (
                 Quarantine::HandoffAuthentication,
@@ -8104,8 +8119,44 @@ mod tests {
                 Fatal::NativeServiceQuarantinedHostCompletionQueue,
             ),
             (
-                Quarantine::ParkRefused,
-                Fatal::NativeServiceQuarantinedParkRefused,
+                Quarantine::ServiceParkRefused(ParkError::Busy),
+                Fatal::NativeServiceQuarantinedServiceParkBusy,
+            ),
+            (
+                Quarantine::ServiceParkRefused(ParkError::Stale),
+                Fatal::NativeServiceQuarantinedServiceParkStale,
+            ),
+            (
+                Quarantine::ServiceParkRefused(ParkError::Changed),
+                Fatal::NativeServiceQuarantinedServiceParkChanged,
+            ),
+            (
+                Quarantine::ServiceParkRefused(ParkError::Occupied),
+                Fatal::NativeServiceQuarantinedServiceParkOccupied,
+            ),
+            (
+                Quarantine::ServiceParkRefused(ParkError::Exhausted),
+                Fatal::NativeServiceQuarantinedServiceParkExhausted,
+            ),
+            (
+                Quarantine::NoticeParkRefused(ParkError::Busy),
+                Fatal::NativeServiceQuarantinedNoticeParkBusy,
+            ),
+            (
+                Quarantine::NoticeParkRefused(ParkError::Stale),
+                Fatal::NativeServiceQuarantinedNoticeParkStale,
+            ),
+            (
+                Quarantine::NoticeParkRefused(ParkError::Changed),
+                Fatal::NativeServiceQuarantinedNoticeParkChanged,
+            ),
+            (
+                Quarantine::NoticeParkRefused(ParkError::Occupied),
+                Fatal::NativeServiceQuarantinedNoticeParkOccupied,
+            ),
+            (
+                Quarantine::NoticeParkRefused(ParkError::Exhausted),
+                Fatal::NativeServiceQuarantinedNoticeParkExhausted,
             ),
             (
                 Quarantine::ParkResultMissing,

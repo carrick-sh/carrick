@@ -338,7 +338,12 @@ pub enum NativeServiceQuarantine {
     AdapterOperationTake,
     AdapterOperationRestore,
     HostCompletionQueue,
-    ParkRefused,
+    /// A service-operation park was refused, not as host contention, with
+    /// this error (#3247).
+    ServiceParkRefused(carrick_sched_core::object_wait::ObjectWaitError),
+    /// A notice-wait park was refused, not as a holder change, a retired
+    /// holder or host contention, with this error (#3247).
+    NoticeParkRefused(carrick_sched_core::object_wait::ObjectWaitError),
     ParkResultMissing,
     RetainOperation,
     RequeueRefused,
