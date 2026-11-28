@@ -555,7 +555,6 @@ mod tests {
             ),
             1
         );
-        drop(guard);
         assert_eq!(transfers.len(), 1);
         assert_eq!(
             transfers.pop().unwrap().finish(&BoundedSpin(0), &|owned| {

@@ -1275,6 +1275,8 @@ surfaces = [
   { path = "crates/carrick-sched-core/src/tests.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-sched-core/src/tests.rs", contract = "process.native.short-lock" },
   { path = "crates/carrick-sched-core/src/tests.rs", contract = "process.native.terminal-child" },
+  # The #3191 lock-order probe: what a futex bucket holder takes.
+  { path = "crates/carrick-sched-core/src/lock_order.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-sched-core/src/timer_index.rs", contract = "kernel.el1.guest-run-queue" },
   { path = "crates/carrick-sched-core/src/timer_index.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-signal-core/src/policy.rs", contract = "kernel.el1.signal-delivery-owner" },
