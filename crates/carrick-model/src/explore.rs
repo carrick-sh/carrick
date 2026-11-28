@@ -232,15 +232,20 @@ fn repark<Op: Copy>(
 
 /// I1 by the wait's condition, in every state (R1): each parked, unwoken
 /// actor's op, re-run on a clone with no accounting, must still answer
-/// "not now" on the wait it parked on. Otherwise the condition it waits
-/// for changed and nothing will wake it. Not judged here:
+/// "not now" (on any wait: a fresh probe may meet another busy resource
+/// first). Otherwise the condition it waits for changed and nothing woke
+/// it. Not judged here:
 /// - a moved epoch: a publication was reported and its wake is owed, which
 ///   `check_wakes` judges (at once in `explore`, at the end for an adapter);
-/// - an in-flight peer `Finish` touching the wait, runnable now: the
-///   exploration visits the states after it and judges them there;
-/// - an op no longer enabled, or one that reads a corrupted object (I5
-///   owns that step), or a re-run that is `Broken`, panics or breaks a
-///   protocol invariant (judged when the op really runs).
+/// - a kick in flight: a runnable peer `Finish` touching the wait that,
+///   run on a clone, wakes this actor (a declared `Finish` that would not
+///   wake it excuses nothing); the exploration judges the states after it;
+/// - an op that reads a corrupted object (I5 owns that step), or a re-run
+///   that is `Broken`, panics or breaks a protocol invariant (judged when
+///   the op really runs).
+///
+/// A disabled op is re-run too: disabling a parked op doesn't discharge
+/// the wake it is owed.
 fn probe_parked<P: Protocol>(
     protocol: &P,
     state: &P::State,
@@ -251,8 +256,6 @@ fn probe_parked<P: Protocol>(
         return Ok(());
     }
     let live = runnable(protocol, state, ledger);
-    let mut enabled = Vec::new();
-    protocol.enabled(state, &mut enabled);
     for &(actor, op) in parked {
         let Some(park) = ledger.parked(actor) else {
             continue;
@@ -260,12 +263,9 @@ fn probe_parked<P: Protocol>(
         if park.woken.is_some() || ledger.epoch(park.wait) != park.epoch {
             continue;
         }
-        let kick_in_flight = live.iter().any(|&peer| {
-            protocol.actor(peer) != actor
-                && matches!(protocol.kind(peer), OpKind::Finish(effects) if effects.touches(park.wait))
-        });
-        if kick_in_flight
-            || !enabled.contains(&op)
+        if live
+            .iter()
+            .any(|&peer| kick_wakes(protocol, state, ledger, peer, actor, park.wait))
             || ledger
                 .corruptions()
                 .any(|object| protocol.reads(state, op, object))
@@ -278,7 +278,7 @@ fn probe_parked<P: Protocol>(
             protocol.step(&mut probe_state, op, &mut probe_ledger)
         }));
         match rerun {
-            Ok(Ok(Class::NotNow(enrolment))) if enrolment.wait == park.wait => {}
+            Ok(Ok(Class::NotNow(_))) => {}
             Ok(Ok(Class::Broken)) | Ok(Err(_)) | Err(_) => {}
             Ok(Ok(class)) => {
                 return Err((
@@ -293,6 +293,35 @@ fn probe_parked<P: Protocol>(
         }
     }
     Ok(())
+}
+
+/// Whether `peer` is a kick in flight for `actor` parked on `wait`: a
+/// runnable peer `Finish` declaring an effect on `wait` that, run on a
+/// clone, wakes `actor`.
+fn kick_wakes<P: Protocol>(
+    protocol: &P,
+    state: &P::State,
+    ledger: &WaitLedger,
+    peer: P::Op,
+    actor: usize,
+    wait: crate::WaitId,
+) -> bool {
+    let kind = protocol.kind(peer);
+    if protocol.actor(peer) == actor
+        || !matches!(kind, OpKind::Finish(effects) if effects.touches(wait))
+    {
+        return false;
+    }
+    let mut kick_state = state.clone();
+    let mut kick_ledger = ledger.clone();
+    kick_ledger.begin_step(protocol.actor(peer), kind);
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        protocol.step(&mut kick_state, peer, &mut kick_ledger)
+    }));
+    matches!(ran, Ok(Ok(_)))
+        && kick_ledger
+            .parked(actor)
+            .is_some_and(|park| park.woken.is_some())
 }
 
 /// One step from `(state, ledger)`, with every check. `judge` runs the I2
@@ -359,10 +388,19 @@ fn advance<P: Protocol>(
     if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
         next_ledger.check_quiescent().map_err(with_class)?;
     }
-    if judge
-        && (class == Class::Answer(Answer::Settled)
-            || (class == Class::Answer(Answer::Declined) && !protocol.nonblocking(op)))
-    {
+    // `Declined` is Linux's answer to contention the caller asked not to
+    // wait on: a blocking op has no such answer, whatever a drain shows.
+    if class == Class::Answer(Answer::Declined) && !protocol.nonblocking(op) {
+        return Err((
+            InvariantId::I2,
+            format!(
+                "actor {actor}'s blocking {op:?} answered Declined: only a non-blocking caller \
+                 may be refused for contention"
+            ),
+            Some(class),
+        ));
+    }
+    if judge && class == Class::Answer(Answer::Settled) {
         no_false_refusal(protocol, (state, ledger, parked), op, bound).map_err(with_class)?;
     }
     Ok(((next, next_ledger, next_parked), class))
@@ -598,9 +636,16 @@ pub fn explore<P: Protocol>(
             protocol: P::NAME,
             invariant: InvariantId::I4,
             violation: format!(
-                "actor {actor} is parked on {:?} at epoch {} with no wake pending, and no \
-                 reachable state wakes it: stranded (a lost wakeup or deadlock)",
-                park.wait, park.epoch
+                "actor {actor} is parked on {:?} at epoch {} ({}), and no reachable state \
+                 runs it again: stranded (a lost wakeup, a deadlock, or a woken continuation \
+                 that is never enabled)",
+                park.wait,
+                park.epoch,
+                if park.woken.is_some() {
+                    "woken"
+                } else {
+                    "unwoken"
+                }
             ),
             trace,
             path,
@@ -619,19 +664,18 @@ pub fn explore<P: Protocol>(
 }
 
 /// R3 over a closed graph: the first node, in breadth-first order (so the
-/// trace to it is a shortest one), holding an actor parked and unwoken that
-/// no reachable node wakes or unparks, and that actor. An ended world owes
-/// no one a wake.
+/// trace to it is a shortest one), holding a parked actor (woken or not)
+/// that no reachable node unparks, and that actor. An ended world owes no
+/// one a wake.
 fn stranded<S, Op>(
     nodes: &[(S, WaitLedger, ParkedOps<Op>)],
     successors: &[Vec<usize>],
 ) -> Option<(usize, usize, Park)> {
+    // Parked, woken or not: a woken actor that can never run its op again
+    // never receives its answer either.
     let stuck = |at: usize, actor: usize| {
         let ledger = &nodes[at].1;
-        !ledger.ended()
-            && ledger
-                .parked(actor)
-                .is_some_and(|park| park.woken.is_none())
+        !ledger.ended() && ledger.parked(actor).is_some()
     };
     let actors: BTreeSet<usize> = nodes
         .iter()

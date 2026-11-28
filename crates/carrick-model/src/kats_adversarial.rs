@@ -320,7 +320,7 @@ fn an_enrol_with_no_reprobe_is_a_lost_wakeup_while_a_spectator_runs() {
 
 /// KAT 4. Expect I1 at step 3, even with a second put available.
 #[test]
-#[ignore = "needs V1 (ledger.observe), #3181 follow-up"]
+#[ignore = "needs V1 (ledger.observe), #3242"]
 fn a_late_wake_does_not_excuse_an_enrol_with_no_reprobe() {
     rejects_schedule(
         &WithSpectator(SplitProbe { puts: 2 }),
@@ -410,19 +410,30 @@ impl Protocol for FuturePark {
     }
 }
 
-/// KAT 9. Expect I1 at step 1, when wakes are checked.
+/// KAT 9. Expect I1 at step 1. The ledger refuses the park itself: an
+/// epoch the wait hasn't reached can't have been observed, and judging it
+/// only at `check_wakes` let a later bare wake erase the evidence (the
+/// round-51 pre-review's finding 7).
 #[test]
 fn a_park_on_a_future_epoch_is_refused() {
     assert_eq!(killed_by(&FuturePark, Bound::depth(1), I1), 1);
     let mut ledger = WaitLedger::default();
-    account(
-        &mut ledger,
-        0,
-        OpKind::Begin,
-        Class::NotNow(W.at(7)),
-        |_| {},
-    );
-    assert_lost_wake(&ledger);
+    let before = ledger.clone();
+    ledger.begin_step(0, OpKind::Begin);
+    let (invariant, why) = ledger
+        .account(
+            Facts {
+                actor: 0,
+                kind: OpKind::Begin,
+                class: Class::NotNow(W.at(7)),
+                state_unchanged: true,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect_err("a park on a future epoch is refused when it is accounted");
+    assert_eq!(invariant, I1, "{why}");
 }
 
 fn account(
@@ -1100,7 +1111,7 @@ fn a_publication_that_changes_nothing_is_a_heartbeat() {
 /// a waiter sees" would refuse the correct `StaleObservation` `Bump`. What
 /// H0 guarantees instead: the run never closes (each Tick is a new
 /// revision), so its report never says liveness was judged. Full rule:
-/// #3181 follow-up.
+/// #3243.
 #[test]
 fn a_heartbeat_that_moves_only_its_own_revision_is_still_a_heartbeat() {
     let report = explore(
@@ -1999,7 +2010,7 @@ fn a_blocking_declined_with_no_finish_is_still_a_refusal() {
 
 /// Finding 6. Expect I4 when the adapter advances on the retrying actor's behalf.
 #[test]
-#[ignore = "needs attributed between-step advances (V1, #3242)"]
+#[ignore = "needs attributed between-step advances (V1), #3242"]
 fn a_between_step_advance_cannot_fund_an_actors_own_rerun() {
     let mut ledger = WaitLedger::default();
     let observed = ledger.epoch(W);

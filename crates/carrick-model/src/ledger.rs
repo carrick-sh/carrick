@@ -29,9 +29,17 @@ use std::string::String;
 
 use crate::{Class, Effect, Effects, Enrolment, InvariantId, ObjectId, OpKind, WaitId};
 
-/// The actor [`WaitLedger::advance_to`] and [`WaitLedger::wake`] charge
-/// outside any accounted step: an adapter's split publication or send.
+/// The waker [`WaitLedger::wake`] records outside any accounted step: an
+/// adapter's split send.
 pub const BETWEEN_STEPS: usize = usize::MAX;
+
+/// Who advanced a wait: an actor's step, or an adapter between steps. Typed,
+/// so no actor id aliases the between-step origin.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Advancer {
+    Actor(usize),
+    BetweenSteps,
+}
 
 /// The step that woke a parked actor.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -62,6 +70,9 @@ pub enum Violation {
         last: u64,
         revision: u64,
     },
+    /// [`WaitLedger::wake`] ran between steps on a wait with no publication
+    /// owed a send: a spurious wake, which is polling (I4).
+    WakeWithoutPublication { wait: WaitId },
 }
 
 impl Violation {
@@ -77,6 +88,10 @@ impl Violation {
                     "{self:?}: {wait:?} was at epoch {last}, and advance_to was given {revision}"
                 ),
             ),
+            Self::WakeWithoutPublication { wait } => (
+                InvariantId::I4,
+                format!("{self:?}: a send between steps woke {wait:?} with no publication owed"),
+            ),
         }
     }
 }
@@ -86,10 +101,12 @@ impl Violation {
 pub struct WaitLedger {
     /// Every wait's epoch; absent is zero.
     epochs: BTreeMap<WaitId, u64>,
-    /// For each wait, the last revision each advancer wrote
-    /// ([`BETWEEN_STEPS`] for an advance outside any step), so a rerun is
+    /// For each wait, the last revision each advancer wrote, so a rerun is
     /// paid only by someone else's advance (I4).
-    advancers: BTreeMap<WaitId, BTreeMap<usize, u64>>,
+    advancers: BTreeMap<WaitId, BTreeMap<Advancer, u64>>,
+    /// Waits advanced with no wake since: the publications whose send is
+    /// still owed. A wake between steps must deliver one of them.
+    unsent: BTreeSet<WaitId>,
     /// Every revision each wait has held past zero, so an observation must
     /// name one (a rerun citing a revision a jump skipped is unpaid).
     held: BTreeMap<WaitId, BTreeSet<u64>>,
@@ -153,7 +170,10 @@ impl WaitLedger {
         }
         self.epochs.insert(wait, revision);
         self.held.entry(wait).or_default().insert(revision);
-        let advancer = self.stepping.map_or(BETWEEN_STEPS, |step| step.actor);
+        let advancer = self
+            .stepping
+            .map_or(Advancer::BetweenSteps, |step| Advancer::Actor(step.actor));
+        self.unsent.insert(wait);
         self.advancers
             .entry(wait)
             .or_default()
@@ -176,6 +196,12 @@ impl WaitLedger {
                 park.woken = Some(waker);
             }
         }
+        // A send between steps delivers an owed publication; one with
+        // nothing owed wakes waiters to re-probe an unmoved condition.
+        if self.stepping.is_none() && !self.unsent.contains(&wait) && self.violation.is_none() {
+            self.violation = Some(Violation::WakeWithoutPublication { wait });
+        }
+        self.unsent.remove(&wait);
         if self.stepping.is_some() {
             self.called.insert(wait);
         }
@@ -302,6 +328,18 @@ impl WaitLedger {
             // I1 in every state, judged by `check_wakes`, which the explorer
             // runs right after this step and an adapter runs at its end.
             Class::NotNow(Enrolment { wait, observed }) => {
+                // An epoch the wait hasn't reached can't have been observed,
+                // and a later wake would erase the evidence.
+                let now = self.epoch(wait);
+                if observed > now {
+                    return Err((
+                        InvariantId::I1,
+                        format!(
+                            "actor {actor} parked on {wait:?} citing epoch {observed}; the wait is \
+                             at {now}, so no step could have observed it"
+                        ),
+                    ));
+                }
                 if !state_unchanged || !advanced.is_empty() {
                     return Err((
                         InvariantId::I4,
@@ -353,8 +391,9 @@ impl WaitLedger {
                 }
                 // I4(d): a peer's publication pays, never the actor's own.
                 let peer_advanced = before.advancers.get(&wait).is_some_and(|by| {
-                    by.iter()
-                        .any(|(&advancer, &revision)| advancer != actor && revision > observed)
+                    by.iter().any(|(&advancer, &revision)| {
+                        advancer != Advancer::Actor(actor) && revision > observed
+                    })
                 });
                 if !peer_advanced {
                     return Err((

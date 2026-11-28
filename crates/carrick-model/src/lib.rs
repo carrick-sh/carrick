@@ -47,20 +47,26 @@
 //!
 //! - **I1 by the wait's condition (R1).** After every step, `explore`
 //!   re-runs each parked, unwoken actor's op on a clone (no accounting,
-//!   panics caught): anything but "not now" on the wait it parked on means
-//!   its condition changed with no wake for it, I1. It skips an actor whose
+//!   panics caught): anything but "not now" (on any wait: a fresh probe may
+//!   meet another busy resource first) means its condition changed with no
+//!   wake for it, I1. A disabled op is re-run too. It skips an actor whose
 //!   wait's epoch moved (`WaitLedger::check_wakes` judges that wake as
-//!   owed), one with a runnable peer `OpKind::Finish` on its wait in flight
-//!   (the states after that finish are judged), an op no longer enabled, an
-//!   op reading a corrupted object (I5 owns it), and a re-run that is
-//!   `Broken`, panics or breaks a protocol invariant (judged when the op
-//!   really runs). An op that reads two waits and parks on one is flagged
-//!   when the other moves: it should have enrolled on both.
+//!   owed), one with a kick in flight (a runnable peer `OpKind::Finish` on
+//!   its wait that, run on a clone, wakes it), an op reading a corrupted
+//!   object (I5 owns it), and a re-run that is `Broken`, panics or breaks a
+//!   protocol invariant (judged when the op really runs). An op that reads
+//!   two waits and parks on one is flagged when the other moves: it should
+//!   have enrolled on both. Stated limit: a kick reached only through a
+//!   chain (an unmask step, then the `Finish`) is not in flight, so R1
+//!   rejects that correct protocol; model the chain's first step as the
+//!   `Finish`.
 //! - **Stranded waiters by reachability (R3, I4), and truncation.** In a
 //!   closed exploration (`Report::truncated == 0`, so
-//!   `Report::liveness_judged()`), an actor parked and unwoken in a state
-//!   from which no reachable state wakes or unparks it fails I4, whatever
-//!   else keeps running; a non-ended quiescent state (no runnable op) is the
+//!   `Report::liveness_judged()`), an actor parked in a state from which no
+//!   reachable state runs it again fails I4, whatever else keeps running:
+//!   unwoken (a lost wakeup or deadlock) or woken with its op never enabled
+//!   again (its answer never arrives); a non-ended quiescent state (no
+//!   runnable op) is the
 //!   special case, checked on every step even in a truncated run. A run the
 //!   depth bound cut off decides nothing past the bound: it certifies safety
 //!   to its depth and reports `liveness_judged() == false`. A protocol whose
@@ -72,6 +78,15 @@
 //!   its observed epoch without a wake) with no op list, for adapters such
 //!   as loom. Once a step ends the world (`Class::Broken`, or a caught
 //!   panic), `Protocol::enabled` is never called on that state again.
+//! - **Wakes and publications.** A park citing an epoch its wait hasn't
+//!   reached is refused when it is accounted (I1). A wake between steps (a
+//!   split send) must deliver a publication still owed one (an advance with
+//!   no wake since): otherwise it is `Violation::WakeWithoutPublication`
+//!   (I4, polling). In `explore`, a publication and its wake are one step:
+//!   a protocol that splits them is checked through the ledger API, as an
+//!   adapter is. A finite heartbeat (a one-shot publication that changes
+//!   only its own revision, waking a waiter to re-park) is accepted: telling
+//!   it from a coarse queue's broadcast needs a declared projection (#3243).
 //! - **Observation timing: a stated limit.** The ledger cannot tell when an
 //!   adapter took the observation a "not now" cites. A waiter that probes,
 //!   lets a publication pass, and then enrols citing the new epoch without
@@ -80,18 +95,21 @@
 //!   (R1's re-run of the enrolling op answers "not now" again; R3 finds a
 //!   wake). Adapters must observe in the step that reads the condition,
 //!   before the read. Making the ledger the only issuer of observations
-//!   (`ledger.observe(actor, w)`) closes this; it is a #3181 follow-up.
+//!   (`ledger.observe(actor, w)`) closes this, together with attributing a
+//!   between-step advance to its actor (today an adapter's own split
+//!   publication pays its own rerun, and a rerun may cite a held revision
+//!   it never observed): #3242.
 //! - **The I2 retry contract.** When an operation returns
-//!   `Class::Answer(Answer::Settled)`, or returns
-//!   `Class::Answer(Answer::Declined)` without being declared non-blocking
-//!   by the protocol, the I2 drain explores every ordering
+//!   `Class::Answer(Answer::Settled)`, the I2 drain explores every ordering
 //!   of peers' runnable `OpKind::Finish` steps (up to `Bound::drain`) and
 //!   retries the exact same `Op` wherever it is enabled, for that runnable
 //!   actor, at the end of a drain order. That is an endpoint check: an `Op`
 //!   one finish disables and a later one re-enables is retried. It fails I2 when that single retry step is immediately
 //!   `Class::Done`. Adapters must keep `Op` identity stable across peer
 //!   finishes; a success that requires another retry step (for example,
-//!   `Class::Rerun` followed by a second step) is out of scope.
+//!   `Class::Rerun` followed by a second step) is out of scope. An op the
+//!   protocol doesn't declare non-blocking (`Protocol::nonblocking`) may
+//!   never answer `Class::Answer(Answer::Declined)`: that is I2 at once.
 //! - **Observation identity.** An observation is `(actor, wait, epoch)` for
 //!   the whole trace: `Class::Rerun(w.at(e))` is admitted only if
 //!   `e < ledger.epoch(w)` before the step, pays at most once per
@@ -100,9 +118,9 @@
 //!   between steps), never by the actor's own publication.
 //!   An adapter with two outstanding observations of one wait at the same
 //!   epoch under one actor must give them separate actor identities.
-//!   Provenance is the adapter's: the ledger keeps only each wait's current
-//!   revision, so after a production jump from 0 to 100 an observation of
-//!   any of 1 to 99, revisions the wait never held, is accepted as older.
+//!   A rerun must cite a revision the wait held: after a production jump
+//!   from 0 to 100, an observation of any of 1 to 99 is refused. Which held
+//!   revision the actor really observed is still the adapter's (#3242).
 //! - **What the ledger observes of an effect.** A declared
 //!   `Effect::Publish(w)` of a `Done` step must advance `w` inside the
 //!   step; its wake may come later, between steps (a split send), and a
@@ -168,8 +186,9 @@ pub enum Answer {
     /// `Done`, it refused contention.
     Settled,
     /// Linux's own answer to contention the caller asked not to wait on
-    /// (`EAGAIN` under `O_NONBLOCK`, `EBUSY` from a trylock). If the protocol
-    /// does not declare the op non-blocking, I2 judges it as `Settled`.
+    /// (`EAGAIN` under `O_NONBLOCK`, `EBUSY` from a trylock). Only an op the
+    /// protocol declares non-blocking may answer it; from any other op it
+    /// is I2.
     Declined,
 }
 
@@ -252,11 +271,11 @@ pub enum InvariantId {
     /// every committed publication advances its wait's epoch to a strictly
     /// greater production revision.
     I1,
-    /// No false refusal: judge `Settled` and any `Declined` whose op the
-    /// protocol does not declare non-blocking. The answer refused contention
-    /// if the same `Op` is enabled after some order of the peers' in-flight
-    /// finishes and immediately retries as `Done`. A drain that runs out of
-    /// budget proves nothing, and fails.
+    /// No false refusal: a `Settled` answer refused contention if the same
+    /// `Op` is enabled after some order of the peers' in-flight finishes and
+    /// immediately retries as `Done`, and a drain that runs out of budget
+    /// proves nothing, and fails; a `Declined` answer from an op not
+    /// declared non-blocking is a refusal outright.
     I2,
     /// Every committed close of a wait wakes every actor enrolled on it
     /// before the close, and no later enrolment on the closed wait parks.
