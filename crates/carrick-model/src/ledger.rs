@@ -29,6 +29,10 @@ use std::string::String;
 
 use crate::{Class, Effect, Effects, Enrolment, InvariantId, ObjectId, OpKind, WaitId};
 
+/// The actor [`WaitLedger::advance_to`] and [`WaitLedger::wake`] charge
+/// outside any accounted step: an adapter's split publication or send.
+pub const BETWEEN_STEPS: usize = usize::MAX;
+
 /// The step that woke a parked actor.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Waker {
@@ -82,6 +86,13 @@ impl Violation {
 pub struct WaitLedger {
     /// Every wait's epoch; absent is zero.
     epochs: BTreeMap<WaitId, u64>,
+    /// For each wait, the last revision each advancer wrote
+    /// ([`BETWEEN_STEPS`] for an advance outside any step), so a rerun is
+    /// paid only by someone else's advance (I4).
+    advancers: BTreeMap<WaitId, BTreeMap<usize, u64>>,
+    /// Every revision each wait has held past zero, so an observation must
+    /// name one (a rerun citing a revision a jump skipped is unpaid).
+    held: BTreeMap<WaitId, BTreeSet<u64>>,
     parked: BTreeMap<usize, Park>,
     closed: BTreeSet<WaitId>,
     corrupted: BTreeSet<ObjectId>,
@@ -141,6 +152,12 @@ impl WaitLedger {
             return;
         }
         self.epochs.insert(wait, revision);
+        self.held.entry(wait).or_default().insert(revision);
+        let advancer = self.stepping.map_or(BETWEEN_STEPS, |step| step.actor);
+        self.advancers
+            .entry(wait)
+            .or_default()
+            .insert(advancer, revision);
         if self.stepping.is_some() {
             self.advanced.insert(wait);
         }
@@ -151,7 +168,7 @@ impl WaitLedger {
     /// whose vector send is split from its publication).
     pub fn wake(&mut self, wait: WaitId) {
         let waker = self.stepping.unwrap_or(Waker {
-            actor: usize::MAX,
+            actor: BETWEEN_STEPS,
             kind: OpKind::Begin,
         });
         for park in self.parked.values_mut() {
@@ -317,6 +334,37 @@ impl WaitLedger {
                         ),
                     ));
                 }
+                // Observation provenance: the cited epoch is one the wait
+                // held. After a jump from 0 to 3, revisions 1 and 2 were
+                // never observable.
+                if observed != 0
+                    && !before
+                        .held
+                        .get(&wait)
+                        .is_some_and(|held| held.contains(&observed))
+                {
+                    return Err((
+                        InvariantId::I4,
+                        format!(
+                            "actor {actor} reran on {wait:?} citing epoch {observed}, which the \
+                             wait never held: an observation no step could have made"
+                        ),
+                    ));
+                }
+                // I4(d): a peer's publication pays, never the actor's own.
+                let peer_advanced = before.advancers.get(&wait).is_some_and(|by| {
+                    by.iter()
+                        .any(|(&advancer, &revision)| advancer != actor && revision > observed)
+                });
+                if !peer_advanced {
+                    return Err((
+                        InvariantId::I4,
+                        format!(
+                            "actor {actor} reran on {wait:?} observed at epoch {observed}, but \
+                             only its own publications moved the wait since: a self-funded rerun"
+                        ),
+                    ));
+                }
                 if !self.paid.entry(actor).or_default().insert(enrolment) {
                     return Err((
                         InvariantId::I4,
@@ -344,6 +392,24 @@ impl WaitLedger {
                 format!(
                     "actor {actor}'s {kind:?} ({class:?}) touched undeclared wait {wait:?} \
                      (declared {effects:?}): undeclared effect"
+                ),
+            ));
+        }
+        // A committed publication that changes no protocol state is a
+        // heartbeat: it wakes waiters to re-probe an unchanged condition
+        // (I4, polling), and each tick also hides a stranded waiter.
+        if class == Class::Done
+            && state_unchanged
+            && let Some(wait) = effects.iter().find_map(|effect| match effect {
+                Effect::Publish(wait) => Some(wait),
+                Effect::Close(_) => None,
+            })
+        {
+            return Err((
+                InvariantId::I4,
+                format!(
+                    "actor {actor}'s committed {kind:?} published {wait:?} and changed nothing: \
+                     a heartbeat"
                 ),
             ));
         }
