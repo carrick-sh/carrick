@@ -13,7 +13,10 @@ carrier memory instead is #3207). AArch64 has a fixed 31 (see the
 extent is #3206). A workload with more concurrently live children than that
 sees `EAGAIN` from the extra forks where Linux would succeed.
 Zombies do not count: a child's record returns once it has exited and left
-every slot, whether or not it was reaped.
+every slot, whether or not it was reaped. A fork draws from the reserve only
+when no returned record is free, so the draw count is a high-water mark of
+records in use, not of live children: a record still held by an exited child
+awaiting release (#3205) makes the next fork draw.
 
 Invariant: a fork beyond the limit is refused with a counted `Capacity`
 refusal and returns `EAGAIN` (-11). It never hangs, never faults the
@@ -63,8 +66,14 @@ VM-free bindings:
 - `fork_stock::tests::kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve`
   (carrick-hal): live children past the boot records each draw one reserve
   record (`reserve_lifecycle_drawn`); a spent reserve is one counted
-  `Capacity(Lifecycle)` refusal, and a reclaimed reserve record is reused
-  without a further draw.
+  `Capacity(Lifecycle)` refusal. Boot records are issued before any draw,
+  and a returned record is reused before a draw while the reserve still holds
+  slots.
+- `fork_stock::tests::lifecycle_windows_prove_reserve_records_cold_and_clear_them_for_reuse`
+  (carrick-hal): over the x86 carrier's two-window `LifecycleWindows`, a dirty
+  never-issued reserve slot is withdrawn as `Inventory` and the next fork
+  draws the following slot; a returned reserve record is cleared in its own
+  window and reused without a draw.
 - `aarch64_process_tests::capacity_refused_loan_is_eagain_with_nothing_to_settle`
   (carrick-el1): the guest lowers the carrier's typed refusal to
   `Exhausted`, errno -11, with no loan to settle. It was red (`EFAULT`)
@@ -156,12 +165,16 @@ not retire a live child, and a conflicting live-root registration refuses.
 pages that must read zero; native output and exit; `loan` 12,
 `returned_child` at least 4, no refusal family).
 `mounted_static_x86_keeps_64_forked_children_live_as_linux` keeps 64
-children live at once, as native (`forked=64 errno=0`, at least 56 reserve
+children live at once, as native (`forked=64 errno=0`, exactly 56 reserve
 draws); main refused the 9th. `mounted_static_x86_fork_refusal_names_its_resource`
-forks up to 200 live children: past the bound the fork is `EAGAIN` (-11),
-after more than 64 children, and the terminal census counts it under
-`capacity_refusal.<resource>` with the last refusal, which
+forks up to 200 live children: past the bound of exactly 136 the fork is
+`EAGAIN` (-11) with all 128 reserve records drawn, and the terminal census
+counts it under `capacity_refusal.Lifecycle` with the last refusal, which
 `carrick debug el1-census --refusals` prints.
+`mounted_static_x86_reserve_records_return_for_a_second_wave` keeps 24
+children live, reaps them, then keeps 24 live again: native output, and
+exactly 16 draws in all, so the x86 carrier cleared and returned every
+reserve record the first wave drew.
 
 Budget: a refusal does one loan crossing and no reclaim retry; reclaim
 visits each quarantined child once per loan. Signed HVF execution and

@@ -5882,10 +5882,19 @@ struct ForkUntilRefused {
     _dir: tempfile::TempDir,
 }
 
+use carrick_vmm_kvm::cpl0_boot::{FORK_LIFECYCLE_RESERVE_SLOTS, FORK_LIFECYCLE_SLOTS};
+
 fn run_fork_until_refused(tag: &str, children: u64) -> ForkUntilRefused {
+    run_fork_waves(tag, children, 1)
+}
+
+/// [`run_fork_until_refused`] in `waves` waves: each wave forks up to
+/// `children` live children, then releases and reaps them all.
+fn run_fork_waves(tag: &str, children: u64, waves: u64) -> ForkUntilRefused {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("fork-until-refused");
     let define = format!("-DCHILDREN={children}");
+    let define_waves = format!("-DWAVES={waves}");
     compile_assembly_with_flags(
         "x86_fork_until_refused.c",
         &elf,
@@ -5895,6 +5904,7 @@ fn run_fork_until_refused(tag: &str, children: u64) -> ForkUntilRefused {
             "-fno-builtin",
             "-O1",
             &define,
+            &define_waves,
         ],
     );
     let native = Command::new(&elf)
@@ -5903,7 +5913,7 @@ fn run_fork_until_refused(tag: &str, children: u64) -> ForkUntilRefused {
         .expect("run native fork-until-refused oracle");
     assert_eq!(
         String::from_utf8_lossy(&native.stdout),
-        format!("forked={children} errno=0\n"),
+        format!("forked={} errno=0\n", children * waves),
         "native oracle"
     );
     assert_eq!(native.status.code(), Some(7), "native oracle");
@@ -6016,9 +6026,12 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
         errno, 11,
         "a fork past the live-children bound is EAGAIN (forked={forked}): {fork}"
     );
-    assert!(
-        forked > 64,
-        "the reserve keeps more than 64 children live before refusing: {fork}"
+    // Linux forks all 200; carrick's bound is the boot records and the
+    // reserve, exactly (#3207 ties it to carrier memory).
+    let bound = FORK_LIFECYCLE_SLOTS + FORK_LIFECYCLE_RESERVE_SLOTS;
+    assert_eq!(
+        forked, bound,
+        "the boot records and the reserve keep exactly {bound} children live: {fork}"
     );
     let refusals = fork["refusals"].as_object().unwrap();
     let named: Vec<(&str, u64)> = refusals
@@ -6049,10 +6062,14 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
         named.iter().any(|(named, _)| *named == resource),
         "the last refusal's resource {resource} is counted: {fork}"
     );
+    assert_eq!(
+        resource, "Lifecycle",
+        "the bound refuses for lifecycle records: {fork}"
+    );
     let drawn = fork["reserve_lifecycles_drawn"].as_u64().unwrap_or(0);
-    assert!(
-        drawn >= forked - 8,
-        "the children past the boot records drew reserve lifecycle records: {fork}"
+    assert_eq!(
+        drawn, FORK_LIFECYCLE_RESERVE_SLOTS,
+        "every child past the boot records drew one reserve record: {fork}"
     );
     let ranked = Command::new(&cli)
         .timeout(Duration::from_secs(5))
@@ -6094,10 +6111,41 @@ fn mounted_static_x86_keeps_64_forked_children_live_as_linux() {
         (64, 0),
         "Linux forks all 64 live children: {fork}"
     );
+    // Every child is live when the next forks, so each fork past the boot
+    // records draws exactly one record: none is free to reuse.
     let drawn = fork["reserve_lifecycles_drawn"].as_u64().unwrap_or(0);
-    assert!(
-        drawn >= 64 - 8,
-        "the children past the boot records drew reserve lifecycle records: {fork}"
+    assert_eq!(
+        drawn,
+        64 - FORK_LIFECYCLE_SLOTS,
+        "each child past the boot records drew one reserve record: {fork}"
+    );
+}
+
+/// #3012: records drawn from the lifecycle reserve come back. A first wave
+/// keeps 24 children live (8 boot records and 16 drawn), then reaps them all;
+/// the second wave's 24 live children reuse those records, so the run draws
+/// 16 in all. A reserve record the x86 carrier failed to clear and return
+/// would make the second wave draw 16 more.
+#[test]
+fn mounted_static_x86_reserve_records_return_for_a_second_wave() {
+    if skip_without_kvm() {
+        return;
+    }
+    let run = run_fork_waves("fork-waves-test", 24, 2);
+    let fork = &run.census["fork_refusals"];
+    eprintln!(
+        "fork-waves: forked={} errno={} fork_refusals={fork}",
+        run.forked, run.errno
+    );
+    assert_eq!(
+        (run.forked, run.errno),
+        (48, 0),
+        "Linux forks both waves of 24 live children: {fork}"
+    );
+    assert_eq!(
+        fork["reserve_lifecycles_drawn"].as_u64(),
+        Some(24 - FORK_LIFECYCLE_SLOTS),
+        "the second wave reuses the first wave's returned records: {fork}"
     );
 }
 

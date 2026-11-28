@@ -511,8 +511,7 @@ const _: () = {
 /// are not bounded by `FORK_LIFECYCLE_SLOTS`. It holds every slot that fits
 /// in the dynamic metadata aperture above the zone (128 today, so 136 live
 /// fork children in all; following carrier memory instead is #3207). A
-/// production carrier maps it there, backed by its own private window that
-/// the host commits only as records are first touched.
+/// production carrier maps it there, backed by its own private window.
 pub const FORK_LIFECYCLE_RESERVE_OFFSET: u64 = (carrick_core_abi::X86_CPL0_ZONE_OFFSET
     + size_of::<X86Cpl0Zone>() as u64)
     .next_multiple_of(0x20_0000);

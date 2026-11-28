@@ -896,6 +896,11 @@ mod tests {
                 R::Capacity(carrick_el1_abi::ForkCapacityResource::Tables),
                 NativeProcessError::Exhausted,
             ),
+            // The fixed lifecycle bound is a task-count limit: EAGAIN (#3012).
+            (
+                R::Capacity(carrick_el1_abi::ForkCapacityResource::Lifecycle),
+                NativeProcessError::Exhausted,
+            ),
             (R::Inventory, NativeProcessError::Busy),
             (R::Residency, NativeProcessError::NoMemory),
         ] {

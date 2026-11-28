@@ -1247,15 +1247,14 @@ impl MetadataBytes {
     }
 
     fn window(&mut self) -> LifecycleWindow {
+        self.window_at(carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE)
+    }
+
+    /// These bytes as the window backing kernel VAs from `va`.
+    fn window_at(&mut self, va: u64) -> LifecycleWindow {
         let host = core::ptr::NonNull::new(self.chunks.as_mut_ptr().cast::<u8>()).unwrap();
         // SAFETY: the vector outlives every use of the window in the test.
-        unsafe {
-            LifecycleWindow::new(
-                host,
-                carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE,
-                X86_METADATA_LEN,
-            )
-        }
+        unsafe { LifecycleWindow::new(host, va, X86_METADATA_LEN) }
     }
 }
 
@@ -1535,17 +1534,46 @@ fn kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve() {
     );
     stock.install_lifecycle_reserve(reserve).unwrap();
     let mut granted = Vec::new();
-    for child_mm in 302..307 {
-        let loan = x86_loan(&mut stock, window, child_mm).unwrap();
+    let fork = |stock: &mut ForkStock<UntaggedRoots>, child_mm| {
+        let loan = x86_loan(stock, window, child_mm).unwrap();
         guest_initializes(window, loan.lifecycle);
-        commit(&mut stock, parent(), loan, 1, 0).unwrap();
-        granted.push(loan);
-    }
+        commit(stock, parent(), loan, 1, 0).unwrap();
+        loan
+    };
+    let reclaim_one = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock
+            .reclaim(
+                &mut NoTableLedger,
+                mm(PARENT_MM),
+                absent,
+                |_| true,
+                |life| window.clear(life),
+                |_| done(true),
+            )
+            .unwrap()
+    };
+    // The boot records are issued first: no draw while one is free.
+    granted.push(fork(&mut stock, 302));
+    granted.push(fork(&mut stock, 303));
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 0);
+    // Only a fork that finds no free record draws one.
+    granted.push(fork(&mut stock, 304));
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 1);
+    // A returned record is reused before a draw, while the reserve still
+    // holds slots.
+    let boot = granted[0].lifecycle;
+    retire(&mut stock, child_of(granted[0], 901)).unwrap();
+    assert_eq!(reclaim_one(&mut stock), 1);
+    granted.push(fork(&mut stock, 305));
+    assert_eq!(granted[3].lifecycle, boot);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 1);
+    granted.push(fork(&mut stock, 306));
+    granted.push(fork(&mut stock, 307));
     assert_eq!(stock.live_children(), 5);
     assert_eq!(stock.counters().reserve_lifecycles_drawn, 3);
     assert!(!stock.lifecycle_available());
     assert_eq!(
-        x86_loan(&mut stock, window, 307),
+        x86_loan(&mut stock, window, 308),
         Err(ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle))
     );
     assert_eq!(stock.counters().capacity_refusals, 1);
@@ -1560,21 +1588,93 @@ fn kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve() {
     assert_eq!(refusal.resource, ForkCapacityResource::Lifecycle);
     assert_eq!(refusal.available_lifecycles, 0);
     // A reclaimed reserve record is reused; the reserve is never drawn again.
-    retire(&mut stock, child_of(granted[4], 900)).unwrap();
+    let drawn = granted[5].lifecycle;
+    retire(&mut stock, child_of(granted[5], 900)).unwrap();
+    assert_eq!(reclaim_one(&mut stock), 1);
+    let again = x86_loan(&mut stock, window, 308).unwrap();
+    assert_eq!(again.lifecycle, drawn);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 3);
+}
+
+/// #3012: the x86 carrier keeps its reserve in a second metadata window
+/// (`LifecycleWindows<2>`). A drawn reserve record is proven cold in that
+/// window before it is issued: a dirty one is withdrawn as Inventory and the
+/// next fork draws the following slot. A returned reserve record is cleared
+/// in its own window and reused before any further draw.
+#[test]
+fn lifecycle_windows_prove_reserve_records_cold_and_clear_them_for_reuse() {
+    let base = carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE;
+    let reserve_va = base + 0x3e0_0000;
+    let mut boot_bytes = MetadataBytes::new();
+    let mut reserve_bytes = MetadataBytes::new();
+    let boot = boot_bytes.window();
+    let reserve_window = reserve_bytes.window_at(reserve_va);
+    let windows = LifecycleWindows([boot, reserve_window]);
+    let mut stock = ForkStock::new(
+        CARRIER,
+        ForkControlCapacity::unused(0x1_0000_0000),
+        UntaggedRoots,
+    );
+    stock
+        .install(
+            (0..32).map(|n| page(0x20_0000 + n * 4096)).collect(),
+            crate::fork_stock::TableReserve::EMPTY,
+            x86_lifecycles(1),
+        )
+        .unwrap();
+    let slots = lifecycle_slots(base, reserve_va, 3).unwrap();
+    stock
+        .install_lifecycle_reserve(
+            crate::fork_stock::LifecycleReserve::new(base, reserve_va, 3).unwrap(),
+        )
+        .unwrap();
+    let loan = |stock: &mut ForkStock<UntaggedRoots>, child_mm| {
+        let exec = parent();
+        let mut exchange = ForkStockExchange::new(request(exec, child_mm, 1, 1)).unwrap();
+        stock.loan(&mut NoTableLedger, exec, &mut exchange, |life| {
+            windows.is_zero(life)
+        })
+    };
+    let fork = |stock: &mut ForkStock<UntaggedRoots>, window: LifecycleWindow, child_mm| {
+        let granted = loan(stock, child_mm).unwrap();
+        guest_initializes(window, granted.lifecycle);
+        commit(stock, parent(), granted, 1, 0).unwrap();
+        granted
+    };
+    // The boot record lives in the first window.
+    fork(&mut stock, boot, 302);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 0);
+    // A dirty never-issued slot is withdrawn, never issued.
+    let dirty = reserve_window.ranges(slots[0]).unwrap();
+    // SAFETY: in-window test bytes.
+    unsafe { dirty[0].0.write(1) };
+    assert_eq!(loan(&mut stock, 303), Err(ForkStockRefusal::Inventory));
+    assert_eq!(stock.counters().withdrawn_lifecycles, 1);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 1);
+    // The next fork draws the following slot, proven cold in the second
+    // window.
+    let drawn = fork(&mut stock, reserve_window, 303);
+    assert_eq!(drawn.lifecycle, slots[1]);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 2);
+    // Returned, it is cleared in its own window and reused before a draw,
+    // while the reserve still holds a slot.
+    retire(&mut stock, child_of(drawn, 900)).unwrap();
     let returned = stock
         .reclaim(
             &mut NoTableLedger,
             mm(PARENT_MM),
             absent,
             |_| true,
-            |life| window.clear(life),
+            |life| windows.clear(life),
             |_| done(true),
         )
         .unwrap();
     assert_eq!(returned, 1);
-    let again = x86_loan(&mut stock, window, 307).unwrap();
-    assert_eq!(again.lifecycle, granted[4].lifecycle);
-    assert_eq!(stock.counters().reserve_lifecycles_drawn, 3);
+    assert!(windows.is_zero(slots[1]));
+    let again = loan(&mut stock, 304).unwrap();
+    assert_eq!(again.lifecycle, slots[1]);
+    assert_eq!(stock.counters().reserve_lifecycles_drawn, 2);
+    assert!(stock.lifecycle_available());
 }
 
 #[test]
