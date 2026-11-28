@@ -153,10 +153,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Fu
         let zone = self.entry.source.zone;
         let slot = self.entry.source.slot;
         let record = self.entry.record.id;
-        let guard = zone.short_lock(
-            ZoneTables::<C>::bucket_of_with_context(wait.mm.raw(), key.scheduler_address()),
-            &carrick_sched_core::ShortLockSpin,
-        );
+        let guard = zone.futex_bucket(wait.mm.raw(), key.scheduler_address());
         let mut word = 0;
         match self
             .copy
@@ -277,10 +274,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         limit: u32,
     ) -> u32 {
         let zone = self.source.zone;
-        let guard = zone.short_lock(
-            ZoneTables::<C>::bucket_of_with_context(mm.raw(), key.scheduler_address()),
-            &carrick_sched_core::ShortLockSpin,
-        );
+        let guard = zone.futex_bucket(mm.raw(), key.scheduler_address());
         let mut effects = WakeEffects::default();
         let count = zone.wake_placed(
             &guard,

@@ -2806,6 +2806,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
+    /// The one acquisition of a futex word's bucket, for every futex wait
+    /// and wake venue on both ISAs (#3191). Every section under it is short
+    /// and never switches, crosses or blocks, so a held bucket means "wait
+    /// for the holder": contention can never decline a futex call into a
+    /// forward, an errno or a run failure.
+    pub fn futex_bucket(&self, mm: u64, uaddr: u64) -> BucketGuard<'_, C> {
+        self.short_lock(Self::bucket_of_with_context(mm, uaddr), &ShortLockSpin)
+    }
+
     /// Acquire a short bucket lock with no contention failure state.
     pub fn short_lock(&self, bucket: usize, wait: &impl ShortLockWait) -> BucketGuard<'_, C> {
         let bucket = bucket % ZONE_BUCKETS;
