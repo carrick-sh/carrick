@@ -168,41 +168,184 @@ pub enum InvariantId {
     Protocol(&'static str),
 }
 
-/// What a committed step does to a wait.
+/// One wait effect a committed step declares.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Effect {
-    /// Nothing the ledger tracks.
-    None,
     /// Publishes the wait's release: advances its epoch and wakes its queue.
     Publish(WaitId),
     /// Closes the wait: every waiter is woken and no later enrolment parks.
     Close(WaitId),
 }
 
-/// What an operation is, for the ledger and the I2 drain. Its effect counts
+impl Effect {
+    /// The wait this effect touches.
+    pub const fn wait(self) -> WaitId {
+        match self {
+            Self::Publish(wait) | Self::Close(wait) => wait,
+        }
+    }
+}
+
+/// Returned by [`Effects::try_push`] when all [`Effects::MAX`] slots are full.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EffectsFull;
+
+/// Up to [`Self::MAX`] [`Effect`]s declared by one atomic [`OpKind::Finish`]
+/// or [`OpKind::Commit`] step. Stored inline (`no_std`, no alloc); array
+/// conversions exist only up to length four, so a fifth static entry fails to
+/// compile, and [`Self::try_push`] returns [`Err`]`(`[`EffectsFull`]`)` rather
+/// than dropping it.
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
+pub struct Effects {
+    entries: [Option<Effect>; Self::MAX],
+    len: u8,
+}
+
+impl Effects {
+    /// Fixed inline capacity of one atomic step's effect list.
+    pub const MAX: usize = 4;
+
+    /// No wait effects.
+    pub const NONE: Self = Self::new();
+
+    /// An empty effect list.
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; Self::MAX],
+            len: 0,
+        }
+    }
+
+    /// A single-effect list.
+    pub const fn one(effect: Effect) -> Self {
+        Self {
+            entries: [Some(effect), None, None, None],
+            len: 1,
+        }
+    }
+
+    /// Single [`Effect::Publish`] on `wait`.
+    pub const fn publish(wait: WaitId) -> Self {
+        Self::one(Effect::Publish(wait))
+    }
+
+    /// Single [`Effect::Close`] on `wait`.
+    pub const fn close(wait: WaitId) -> Self {
+        Self::one(Effect::Close(wait))
+    }
+
+    /// Number of declared effects (`0..=4`).
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Whether no effects are declared.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Append `effect`, or fail with [`EffectsFull`] if four are already held.
+    pub const fn try_push(mut self, effect: Effect) -> Result<Self, EffectsFull> {
+        let index = self.len as usize;
+        if index >= Self::MAX {
+            return Err(EffectsFull);
+        }
+        self.entries[index] = Some(effect);
+        self.len += 1;
+        Ok(self)
+    }
+
+    /// Iterate over the declared effects in order.
+    pub fn iter(&self) -> impl Iterator<Item = Effect> + '_ {
+        self.entries[..self.len()].iter().flatten().copied()
+    }
+
+    /// Whether any declared effect touches `wait`.
+    pub fn touches(&self, wait: WaitId) -> bool {
+        self.iter().any(|effect| effect.wait() == wait)
+    }
+
+    /// Whether [`Effect::Close`]`(wait)` is declared.
+    pub fn closes(&self, wait: WaitId) -> bool {
+        self.iter().any(|effect| effect == Effect::Close(wait))
+    }
+}
+
+impl core::fmt::Debug for Effects {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl From<Effect> for Effects {
+    fn from(effect: Effect) -> Self {
+        Self::one(effect)
+    }
+}
+
+impl From<[Effect; 0]> for Effects {
+    fn from([]: [Effect; 0]) -> Self {
+        Self::NONE
+    }
+}
+
+impl From<[Effect; 1]> for Effects {
+    fn from([e0]: [Effect; 1]) -> Self {
+        Self::one(e0)
+    }
+}
+
+impl From<[Effect; 2]> for Effects {
+    fn from([e0, e1]: [Effect; 2]) -> Self {
+        Self {
+            entries: [Some(e0), Some(e1), None, None],
+            len: 2,
+        }
+    }
+}
+
+impl From<[Effect; 3]> for Effects {
+    fn from([e0, e1, e2]: [Effect; 3]) -> Self {
+        Self {
+            entries: [Some(e0), Some(e1), Some(e2), None],
+            len: 3,
+        }
+    }
+}
+
+impl From<[Effect; 4]> for Effects {
+    fn from([e0, e1, e2, e3]: [Effect; 4]) -> Self {
+        Self {
+            entries: [Some(e0), Some(e1), Some(e2), Some(e3)],
+            len: 4,
+        }
+    }
+}
+
+/// What an operation is, for the ledger and the I2 drain. Its effects count
 /// only when its step is `Done`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum OpKind {
     /// Starts an operation (it may hold something until its finish). No
-    /// effect.
+    /// wait effects.
     Begin,
-    /// Completes an operation in flight, with its effect (a two-phase put's
-    /// publication, a two-phase close). The I2 drain runs only these.
-    Finish(Effect),
-    /// A new single-step commit with its effect: not a finish of anything in
-    /// flight, so the I2 drain doesn't run it.
-    Commit(Effect),
+    /// Completes an operation in flight, with its wait effects (a two-phase
+    /// put's publication, a two-phase close). The I2 drain runs only these.
+    Finish(Effects),
+    /// A new single-step commit with its wait effects: not a finish of
+    /// anything in flight, so the I2 drain doesn't run it.
+    Commit(Effects),
     /// Corrupts one object on purpose (an adversarial shell): every later
     /// step that reads it must be `Broken`.
     Corrupt(ObjectId),
 }
 
 impl OpKind {
-    /// This kind's effect on a wait.
-    pub const fn effect(self) -> Effect {
+    /// The wait effects this kind declares.
+    pub const fn effects(self) -> Effects {
         match self {
-            OpKind::Finish(effect) | OpKind::Commit(effect) => effect,
-            OpKind::Begin | OpKind::Corrupt(_) => Effect::None,
+            OpKind::Finish(effects) | OpKind::Commit(effects) => effects,
+            OpKind::Begin | OpKind::Corrupt(_) => Effects::NONE,
         }
     }
 }

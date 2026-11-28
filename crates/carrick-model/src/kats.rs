@@ -14,8 +14,8 @@
 use std::vec::Vec;
 
 use crate::explore::{Bound, Protocol, explore, replay};
-use crate::ledger::{Violation as LedgerViolation, WaitLedger};
-use crate::{Answer, Class, Effect, InvariantId, ObjectId, OpKind, WaitId};
+use crate::ledger::{Facts, Violation as LedgerViolation, WaitLedger};
+use crate::{Answer, Class, Effect, Effects, EffectsFull, InvariantId, ObjectId, OpKind, WaitId};
 
 const W1: WaitId = WaitId::software(1);
 const W2: WaitId = WaitId::software(2);
@@ -113,7 +113,7 @@ impl Protocol for StaleObservation {
     fn kind(&self, op: SlotOp) -> OpKind {
         match op {
             SlotOp::Observe | SlotOp::Settle => OpKind::Begin,
-            SlotOp::Put | SlotOp::Bump => OpKind::Commit(Effect::Publish(W1)),
+            SlotOp::Put | SlotOp::Bump => OpKind::Commit(Effects::publish(W1)),
         }
     }
     fn step(
@@ -274,8 +274,8 @@ impl Protocol for Race2 {
     fn kind(&self, op: RaceOp) -> OpKind {
         match op {
             RaceOp::Take => OpKind::Begin,
-            RaceOp::FinishRelease => OpKind::Finish(Effect::Publish(W1)),
-            RaceOp::FinishDivert => OpKind::Finish(Effect::None),
+            RaceOp::FinishRelease => OpKind::Finish(Effects::publish(W1)),
+            RaceOp::FinishDivert => OpKind::Finish(Effects::NONE),
         }
     }
     fn step(
@@ -416,8 +416,8 @@ impl Protocol for DrainEdge {
     }
     fn kind(&self, op: EdgeOp) -> OpKind {
         match (op, self.mode) {
-            (EdgeOp::Finish, EdgeMode::Close) => OpKind::Finish(Effect::Close(W1)),
-            (EdgeOp::Finish, _) => OpKind::Finish(Effect::None),
+            (EdgeOp::Finish, EdgeMode::Close) => OpKind::Finish(Effects::close(W1)),
+            (EdgeOp::Finish, _) => OpKind::Finish(Effects::NONE),
             (EdgeOp::Take | EdgeOp::Wait, _) => OpKind::Begin,
         }
     }
@@ -529,7 +529,7 @@ impl Protocol for UnpaidRerun {
     }
     fn kind(&self, op: UnpaidOp) -> OpKind {
         match op {
-            UnpaidOp::PublishOther => OpKind::Commit(Effect::Publish(W2)),
+            UnpaidOp::PublishOther => OpKind::Commit(Effects::publish(W2)),
             UnpaidOp::Prime | UnpaidOp::Try => OpKind::Begin,
         }
     }
@@ -992,8 +992,8 @@ impl Protocol for BusyClose {
     fn kind(&self, op: GateOp) -> OpKind {
         match op {
             GateOp::Take => OpKind::Begin,
-            GateOp::Close => OpKind::Commit(Effect::Close(W1)),
-            GateOp::Unlock => OpKind::Finish(Effect::Publish(W2)),
+            GateOp::Close => OpKind::Commit(Effects::close(W1)),
+            GateOp::Unlock => OpKind::Finish(Effects::publish(W2)),
         }
     }
     fn step(
@@ -1085,7 +1085,7 @@ impl Protocol for RerunLoop {
     }
     fn kind(&self, op: RetryOp) -> OpKind {
         match op {
-            RetryOp::Publish => OpKind::Commit(Effect::Publish(W1)),
+            RetryOp::Publish => OpKind::Commit(Effects::publish(W1)),
             RetryOp::Observe | RetryOp::Retry => OpKind::Begin,
         }
     }
@@ -1178,7 +1178,9 @@ impl Protocol for MultiQueue {
     }
     fn kind(&self, op: ShutdownOp) -> OpKind {
         match op {
-            ShutdownOp::Shut => OpKind::Commit(Effect::Publish(W1)),
+            ShutdownOp::Shut => {
+                OpKind::Commit(Effects::from([Effect::Publish(W1), Effect::Publish(W2)]))
+            }
             ShutdownOp::WaitOne | ShutdownOp::WaitTwo => OpKind::Begin,
         }
     }
@@ -1285,7 +1287,7 @@ impl Protocol for DisabledPublisher {
     }
     fn kind(&self, op: ArmingOp) -> OpKind {
         match op {
-            ArmingOp::Release => OpKind::Commit(Effect::Publish(W1)),
+            ArmingOp::Release => OpKind::Commit(Effects::publish(W1)),
             ArmingOp::Wait | ArmingOp::Arm => OpKind::Begin,
         }
     }
@@ -1544,7 +1546,7 @@ impl Protocol for SelfFundingRerun {
     }
     fn kind(&self, op: AlternatingOp) -> OpKind {
         match op {
-            AlternatingOp::Seed => OpKind::Commit(Effect::Publish(W1)),
+            AlternatingOp::Seed => OpKind::Commit(Effects::publish(W1)),
             AlternatingOp::SelfFund => OpKind::Begin,
         }
     }
@@ -1632,7 +1634,7 @@ impl Protocol for ReusedRevision {
         0
     }
     fn kind(&self, _: RevOp) -> OpKind {
-        OpKind::Commit(Effect::Publish(W1))
+        OpKind::Commit(Effects::publish(W1))
     }
     fn step(&self, s: &mut RevStep, _: RevOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
         let rev = self.revisions[s.index];
@@ -1697,4 +1699,372 @@ fn a_reused_or_decreasing_production_revision_is_refused() {
         .expect_err("check_wakes surfaces RevisionReused");
     assert_eq!(inv, InvariantId::I1);
     assert!(why.contains("RevisionReused"), "{why}");
+}
+
+/// Round 3 P0 3: `Shut` publishes `W1` and mishandles secondary wait `W2`:
+/// - `UndeclaredAdvance`: declares only `Publish(W1)`, advances `W2` in the
+///   ledger without declaring or waking it -> caught at `Shut` as an
+///   undeclared effect (I4);
+/// - `DeclaredButOmitted`: declares `[Publish(W1), Publish(W2)]`, omits
+///   `W2`'s ledger advance -> caught at `Shut` by I1;
+/// - `QuiescentLostWakeup`: declares only `Publish(W1)` and advances `W2`
+///   only in protocol state (no ledger call for `W2`), while actor 2 holds
+///   an earlier observation of `W2` and parks without re-probing -> caught
+///   at quiescence as a lost wakeup or deadlock (I4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SilentMode {
+    UndeclaredAdvance,
+    DeclaredButOmitted,
+    QuiescentLostWakeup,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SilentShutState {
+    shut: bool,
+    one_done: bool,
+    two_observed: Option<u64>,
+    two_done: bool,
+    w1_rev: u64,
+    w2_rev: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SilentShutOp {
+    WaitOne,
+    ObserveTwo,
+    SettleTwo,
+    Shut,
+}
+
+struct SilentSecondaryShut {
+    mode: SilentMode,
+}
+
+impl Protocol for SilentSecondaryShut {
+    type State = SilentShutState;
+    type Op = SilentShutOp;
+    type Violation = CounterOverflow;
+    const NAME: &'static str = "kat-silent-secondary-shut";
+
+    fn init(&self) -> SilentShutState {
+        SilentShutState {
+            shut: false,
+            one_done: false,
+            two_observed: None,
+            two_done: false,
+            w1_rev: 0,
+            w2_rev: 0,
+        }
+    }
+    fn enabled(&self, s: &SilentShutState, out: &mut Vec<SilentShutOp>) {
+        if !s.shut {
+            out.push(SilentShutOp::Shut);
+        }
+        if !s.one_done {
+            out.push(SilentShutOp::WaitOne);
+        }
+        if !s.two_done && s.two_observed.is_none() {
+            out.push(SilentShutOp::ObserveTwo);
+        }
+        if !s.two_done && s.two_observed.is_some() {
+            out.push(SilentShutOp::SettleTwo);
+        }
+    }
+    fn actor(&self, op: SilentShutOp) -> usize {
+        match op {
+            SilentShutOp::WaitOne => 0,
+            SilentShutOp::Shut => 1,
+            SilentShutOp::ObserveTwo | SilentShutOp::SettleTwo => 2,
+        }
+    }
+    fn kind(&self, op: SilentShutOp) -> OpKind {
+        match (op, self.mode) {
+            (SilentShutOp::Shut, SilentMode::DeclaredButOmitted) => {
+                OpKind::Commit(Effects::from([Effect::Publish(W1), Effect::Publish(W2)]))
+            }
+            (SilentShutOp::Shut, _) => OpKind::Commit(Effects::publish(W1)),
+            _ => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        s: &mut SilentShutState,
+        op: SilentShutOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
+        Ok(match op {
+            SilentShutOp::WaitOne if s.shut => {
+                s.one_done = true;
+                Class::Done
+            }
+            SilentShutOp::WaitOne => Class::NotNow(W1.at(ledger.epoch(W1))),
+            SilentShutOp::ObserveTwo => {
+                if s.shut {
+                    s.two_done = true;
+                } else {
+                    s.two_observed = Some(ledger.epoch(W2));
+                }
+                Class::Done
+            }
+            // Broken waiter: parks on its pre-Shut observation without
+            // rechecking `s.shut`.
+            SilentShutOp::SettleTwo => Class::NotNow(W2.at(s.two_observed.unwrap_or(0))),
+            SilentShutOp::Shut => {
+                s.shut = true;
+                ledger.publish(W1, bump(&mut s.w1_rev)?);
+                if self.mode == SilentMode::UndeclaredAdvance {
+                    ledger.advance_to(W2, bump(&mut s.w2_rev)?);
+                }
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &SilentShutState) -> Result<(), CounterOverflow> {
+        Ok(())
+    }
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
+    }
+    fn reads(&self, _: &SilentShutState, _: SilentShutOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn shut_publishing_w1_and_silently_advancing_w2_fails() {
+    let undeclared = explore(
+        &SilentSecondaryShut {
+            mode: SilentMode::UndeclaredAdvance,
+        },
+        Bound::depth(5),
+    )
+    .expect_err("undeclared W2 advance must fail at Shut");
+    assert_eq!(undeclared.invariant, InvariantId::I4);
+    assert!(
+        undeclared.violation.contains("undeclared effect"),
+        "{undeclared:?}"
+    );
+    assert_eq!(undeclared.trace.len(), 1);
+
+    let omitted = explore(
+        &SilentSecondaryShut {
+            mode: SilentMode::DeclaredButOmitted,
+        },
+        Bound::depth(5),
+    )
+    .expect_err("omitted declared W2 publication must fail at Shut");
+    assert_eq!(omitted.invariant, InvariantId::I1);
+    assert_eq!(omitted.trace.len(), 1);
+
+    let quiescent = explore(
+        &SilentSecondaryShut {
+            mode: SilentMode::QuiescentLostWakeup,
+        },
+        Bound::depth(5),
+    )
+    .expect_err("silent secondary state advance must fail at quiescence");
+    assert_eq!(quiescent.invariant, InvariantId::I4);
+    assert!(
+        quiescent.violation.contains("lost wakeup or deadlock"),
+        "{quiescent:?}"
+    );
+}
+
+/// Item 4: an atomic step declares `[Close(W1), Close(W2)]`, so I3 applies
+/// to the second wait as well as the first — both when an actor parks on
+/// `W2` after the close, and when `W2`'s wake is omitted during the close.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DualCloseState {
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum DualCloseOp {
+    CloseBoth,
+    ParkSecond,
+}
+
+struct DualClose {
+    omit_second_wake: bool,
+}
+
+impl Protocol for DualClose {
+    type State = DualCloseState;
+    type Op = DualCloseOp;
+    type Violation = Never;
+    const NAME: &'static str = "kat-dual-close";
+
+    fn init(&self) -> DualCloseState {
+        DualCloseState { closed: false }
+    }
+    fn enabled(&self, s: &DualCloseState, out: &mut Vec<DualCloseOp>) {
+        if !s.closed {
+            out.push(DualCloseOp::CloseBoth);
+        }
+        if !self.omit_second_wake || !s.closed {
+            out.push(DualCloseOp::ParkSecond);
+        }
+    }
+    fn actor(&self, op: DualCloseOp) -> usize {
+        usize::from(op == DualCloseOp::ParkSecond)
+    }
+    fn kind(&self, op: DualCloseOp) -> OpKind {
+        match op {
+            DualCloseOp::CloseBoth => {
+                OpKind::Commit(Effects::from([Effect::Close(W1), Effect::Close(W2)]))
+            }
+            DualCloseOp::ParkSecond => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        s: &mut DualCloseState,
+        op: DualCloseOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        Ok(match op {
+            DualCloseOp::CloseBoth => {
+                s.closed = true;
+                ledger.wake(W1);
+                if !self.omit_second_wake {
+                    ledger.wake(W2);
+                }
+                Class::Done
+            }
+            DualCloseOp::ParkSecond => Class::NotNow(W2.at(ledger.epoch(W2))),
+        })
+    }
+    fn check(&self, _: &DualCloseState) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &DualCloseState, _: DualCloseOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_atomic_close_of_two_waits_forbids_parking_on_the_second() {
+    // CloseBoth runs first, then ParkSecond tries to park on closed W2 -> I3.
+    let post_close = explore(
+        &DualClose {
+            omit_second_wake: false,
+        },
+        Bound::depth(4),
+    )
+    .expect_err("parking on the second closed wait must fail I3");
+    assert_eq!(post_close.invariant, InvariantId::I3);
+    assert!(
+        post_close.violation.contains("after its close"),
+        "{post_close:?}"
+    );
+    assert_eq!(post_close.trace.len(), 2);
+
+    // ParkSecond parks on W2 first, then CloseBoth forgets to wake W2 -> I3.
+    let un_woken = explore(
+        &DualClose {
+            omit_second_wake: true,
+        },
+        Bound::depth(4),
+    )
+    .expect_err("closing W2 while leaving its waiter parked must fail I3");
+    assert_eq!(un_woken.invariant, InvariantId::I3);
+    assert!(
+        un_woken.violation.contains("left actor 1 parked"),
+        "{un_woken:?}"
+    );
+    assert_eq!(un_woken.trace.len(), 2);
+}
+
+/// Consumer constraint (S1 loom adapter): `Finish` advances `W1`, a bare
+/// `ledger.wake(W1)` runs between steps (split from the publication by a
+/// scheduling point), `check_wakes` certifies I1 without an op list, and a
+/// subsequent accounted step is not blamed for the between-step wake.
+#[test]
+fn a_bare_wake_between_steps_is_legal_and_satisfies_check_wakes() {
+    let mut ledger = WaitLedger::default();
+
+    // Actor 0 parks on W1 at epoch 0.
+    let before = ledger.clone();
+    ledger.begin_step(0, OpKind::Begin);
+    ledger
+        .account(
+            Facts {
+                actor: 0,
+                kind: OpKind::Begin,
+                class: Class::NotNow(W1.at(0)),
+                state_unchanged: true,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect("initial park is legal");
+    ledger.check_wakes().expect("parked at current epoch");
+
+    // Actor 1 publishes W1 (epoch -> 1) without sending the vector yet.
+    let before = ledger.clone();
+    let publish_kind = OpKind::Finish(Effects::publish(W1));
+    ledger.begin_step(1, publish_kind);
+    ledger.advance_to(W1, 1);
+    ledger
+        .account(
+            Facts {
+                actor: 1,
+                kind: publish_kind,
+                class: Class::Done,
+                state_unchanged: false,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect("declared Publish advanced W1");
+    let (inv, _) = ledger
+        .check_wakes()
+        .expect_err("before the vector is sent, actor 0 is unwoken past epoch 0");
+    assert_eq!(inv, InvariantId::I1);
+
+    // Between steps: the vector arrives as a bare wake.
+    ledger.wake(W1);
+    assert!(ledger.is_runnable(0));
+    ledger
+        .check_wakes()
+        .expect("the bare wake satisfies I1 without enabled");
+
+    // Next accounted step: Rule 4 judges only what happens inside this step.
+    let before = ledger.clone();
+    ledger.begin_step(0, OpKind::Begin);
+    ledger
+        .account(
+            Facts {
+                actor: 0,
+                kind: OpKind::Begin,
+                class: Class::Done,
+                state_unchanged: false,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect("the earlier bare wake is not an undeclared effect of this step");
+    ledger.check_wakes().expect("actor 0 unparked cleanly");
+}
+
+#[test]
+fn effects_holds_four_entries_and_refuses_a_fifth() {
+    let w3 = WaitId::software(3);
+    let w4 = WaitId::software(4);
+    let w5 = WaitId::software(5);
+    let full = Effects::from([
+        Effect::Publish(W1),
+        Effect::Publish(W2),
+        Effect::Close(w3),
+        Effect::Close(w4),
+    ]);
+    assert_eq!(full.len(), 4);
+    assert!(full.touches(w4) && full.closes(w4) && !full.closes(W1));
+    assert_eq!(full.try_push(Effect::Publish(w5)), Err(EffectsFull));
 }

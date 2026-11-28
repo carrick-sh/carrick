@@ -17,7 +17,7 @@ use crate::explore::{
     Bound, Coverage, Protocol, explore, mutants_killed, replay, replay_line, replay_to,
 };
 use crate::ledger::WaitLedger;
-use crate::{Answer, Class, Effect, InvariantId, ObjectId, OpKind, WaitId};
+use crate::{Answer, Class, Effects, InvariantId, ObjectId, OpKind, WaitId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mutant {
@@ -124,8 +124,8 @@ impl Protocol for Toy {
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::BeginPut | Op::Take(_) => OpKind::Begin,
-            Op::FinishPut => OpKind::Finish(Effect::Publish(ITEM)),
-            Op::Close => OpKind::Commit(Effect::Close(ITEM)),
+            Op::FinishPut => OpKind::Finish(Effects::publish(ITEM)),
+            Op::Close => OpKind::Commit(Effects::close(ITEM)),
             Op::Corrupt => OpKind::Corrupt(SLOT),
         }
     }
@@ -212,7 +212,7 @@ impl Protocol for Toy {
         if woken.is_some() {
             coverage.note("parked, then woken");
         }
-        if woken.is_some_and(|waker| waker.kind == OpKind::Commit(Effect::Close(ITEM))) {
+        if woken.is_some_and(|waker| waker.kind == OpKind::Commit(Effects::close(ITEM))) {
             coverage.note("parked, then woken by the close");
         }
         if ledger.ended() {
