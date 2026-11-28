@@ -2594,10 +2594,10 @@ fn relink_leaf(words: &Words, va: u64) -> u64 {
 
 const RELINK_SRC: u64 = 0x4000;
 
-/// A four-page private row at `RELINK_SRC`: page 0 resident and fork-COW
+/// A six-page private row at `RELINK_SRC`: page 0 resident and fork-COW
 /// armed with write intent, page 1 resident and writable, page 2 prepared,
-/// page 3 lazy (no leaf).
-fn relink_source() -> (Words, [u64; 4]) {
+/// page 3 lazy (no leaf), page 4 executable and page 5 no-access.
+fn relink_source() -> (Words, [u64; 6]) {
     let words = Words::new();
     let writable = Permissions {
         writable: true,
@@ -2626,17 +2626,60 @@ fn relink_source() -> (Words, [u64; 4]) {
         ),
         DescriptorOutcome::Applied { .. }
     ));
+    for (page, permissions) in [
+        (
+            4,
+            Permissions {
+                executable: true,
+                writable: false,
+                user: true,
+            },
+        ),
+        (5, writable),
+    ] {
+        let span = PageSpan::new(RELINK_SRC + page * PAGE, PAGE);
+        assert!(matches!(
+            apply(
+                &words,
+                DescriptorOp::Prepare {
+                    span,
+                    output: FrameGpa::new(0x800000 + page * PAGE),
+                    permissions,
+                    resident: span,
+                    backing: backing(),
+                },
+                &[]
+            ),
+            DescriptorOutcome::Applied { .. }
+        ));
+    }
+    assert!(matches!(
+        apply(
+            &words,
+            DescriptorOp::ProtectNone {
+                span: PageSpan::new(RELINK_SRC + 5 * PAGE, PAGE),
+                absent: carrick_guest_arch::AbsentLeaves::Refuse,
+            },
+            &[]
+        ),
+        DescriptorOutcome::Applied { .. }
+    ));
     let source = core::array::from_fn(|page| relink_leaf(&words, RELINK_SRC + page as u64 * PAGE));
     assert_eq!(source[0] & (COW | MAY_WRITE | WRITE), COW | MAY_WRITE);
     assert_eq!(source[1] & (COW | WRITE | PRESENT), WRITE | PRESENT);
     assert_eq!(source[2] & (PREPARED | PRESENT), PREPARED);
     assert_eq!(source[3], 0);
+    assert_eq!(source[4] & (PRESENT | MAY_EXEC | NX), PRESENT | MAY_EXEC);
+    assert_eq!(
+        source[5] & (PRESENT | NO_ACCESS | ADDRESS),
+        NO_ACCESS | 0x805000
+    );
     (words, source)
 }
 
 fn relink(dst: u64) -> DescriptorOp {
     DescriptorOp::Relink {
-        src: PageSpan::new(RELINK_SRC, 4 * PAGE),
+        src: PageSpan::new(RELINK_SRC, 6 * PAGE),
         dst,
     }
 }
@@ -2652,7 +2695,7 @@ fn relinked(word: u64) -> u64 {
 
 /// Check that the relinked row at `dst` is staged (no page present or
 /// translated), then expose it, as the move does after its custody commit.
-fn expose_staged(words: &Words, dst: u64, source: [u64; 4]) {
+fn expose_staged(words: &Words, dst: u64, source: [u64; 6]) {
     for (page, &word) in source.iter().enumerate() {
         let va = dst + page as u64 * PAGE;
         let staged = relink_leaf(words, va);
@@ -2671,11 +2714,11 @@ fn expose_staged(words: &Words, dst: u64, source: [u64; 4]) {
     assert_eq!(
         apply(
             words,
-            DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE)),
+            DescriptorOp::ExposeRelink(PageSpan::new(dst, 6 * PAGE)),
             &[]
         ),
         DescriptorOutcome::Applied {
-            stores: 3,
+            stores: 5,
             tables_linked: 0,
             drain: TranslationDrain::NotRequired,
         }
@@ -2693,7 +2736,7 @@ fn relink_moves_private_leaves_verbatim_and_clears_the_source() {
     assert_eq!(
         outcome,
         DescriptorOutcome::Applied {
-            stores: 6,
+            stores: 10,
             tables_linked: 0,
             drain: TranslationDrain::Required,
         }
@@ -2753,7 +2796,7 @@ fn relink_into_an_unbuilt_window_links_its_table_from_the_grants() {
 fn relink_rolls_back_both_spans_under_one_journal() {
     let (words, _) = relink_source();
     let before = words.words.borrow().clone();
-    words.fail.set(words.writes.get() + 5);
+    words.fail.set(words.writes.get() + 9);
     let drained = words.invalidations.get();
     assert_eq!(
         apply(&words, relink(RELINK_SRC + 16 * PAGE), &[]),
@@ -2854,7 +2897,7 @@ fn neutral_relink_intent_lowers_and_its_receipt_verifies() {
     let owner = unsafe { carrick_guest_arch::EditOwner::issue(root(0x1000), n, n) };
     let range = carrick_guest_arch::UserRange::checked(
         UserVa::new(RELINK_SRC),
-        carrick_guest_arch::GuestLen::new(4 * PAGE),
+        carrick_guest_arch::GuestLen::new(6 * PAGE),
     )
     .unwrap();
     let intent = EditIntent::checked(
@@ -2878,8 +2921,8 @@ fn neutral_relink_intent_lowers_and_its_receipt_verifies() {
 fn relink_rolls_back_a_fresh_destination_table() {
     let (words, _) = relink_source();
     let before = words.words.borrow().clone();
-    // Three installs into the granted PT, its link, then three clears.
-    words.fail.set(words.writes.get() + 6);
+    // Five installs into the granted PT, its link, then five clears.
+    words.fail.set(words.writes.get() + 10);
     assert_eq!(
         apply(&words, relink(RELINK_SRC + (1 << 21)), &[root(0x5000)]),
         DescriptorOutcome::RolledBack(DescriptorRefusal::Contended)
@@ -2977,7 +3020,7 @@ fn staged_prepared_relink_leaf_refuses_ordinary_edits() {
 #[test]
 fn expose_refuses_any_leaf_the_move_did_not_stage() {
     let (words, source) = relink_source();
-    let row = PageSpan::new(RELINK_SRC, 4 * PAGE);
+    let row = PageSpan::new(RELINK_SRC, 6 * PAGE);
     let before = words.words.borrow().clone();
     assert_eq!(
         apply(&words, DescriptorOp::ExposeRelink(row), &[]),
@@ -3007,7 +3050,7 @@ fn expose_refuses_any_leaf_the_move_did_not_stage() {
     assert_eq!(
         apply(
             &words,
-            DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE)),
+            DescriptorOp::ExposeRelink(PageSpan::new(dst, 6 * PAGE)),
             &[]
         ),
         DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
@@ -3116,7 +3159,7 @@ fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
             let fault_found_the_editor_held = loop {
                 gate.wait();
                 let finished = done.load(Ordering::Acquire);
-                for page in 0..4u64 {
+                for page in 0..6u64 {
                     let va = dst + page * PAGE;
                     if reachable(va).is_some() {
                         reached.lock().unwrap().push((turns, page));
@@ -3136,7 +3179,7 @@ fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
             // The fault path waits on the editor, then the row is there:
             // the words the source held.
             let _editor = editor.lock().unwrap_or_else(PoisonError::into_inner);
-            let seen: [u64; 4] = core::array::from_fn(|page| leaf(dst + page as u64 * PAGE));
+            let seen: [u64; 6] = core::array::from_fn(|page| leaf(dst + page as u64 * PAGE));
             let translated = [0u64, 1].map(|page| reachable(dst + page * PAGE));
             (turns, fault_found_the_editor_held, seen, translated)
         });
@@ -3161,7 +3204,7 @@ fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
         // under the same editor; then the destination is exposed, and the
         // editor released.
         assert!(matches!(
-            run_shared(DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE))),
+            run_shared(DescriptorOp::ExposeRelink(PageSpan::new(dst, 6 * PAGE))),
             DescriptorOutcome::Applied {
                 drain: TranslationDrain::NotRequired,
                 ..
@@ -3177,7 +3220,7 @@ fn a_sibling_never_reaches_a_relinked_destination_before_the_commit() {
             [Some(FrameGpa::new(0x800000)), Some(FrameGpa::new(0x801000))]
         );
     });
-    for page in 0..4u64 {
+    for page in 0..6u64 {
         assert_eq!(leaf(RELINK_SRC + page * PAGE), 0, "source page {page}");
     }
 }
