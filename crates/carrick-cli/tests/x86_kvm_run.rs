@@ -2323,6 +2323,64 @@ fn mounted_static_x86_timed_futex_bitset_matches_native_in_root_and_fork_child()
     );
 }
 
+/// #3191: a futex wait that finds its bucket held waits for the holder's
+/// short section, and never answers for it. Two player threads take 20000
+/// turns each on one futex word, so their waits and wakes contend one
+/// bucket every round, while 16 more threads stay blocked in untimed
+/// waits; in a fork child, then in the run root. Linux answers every wait 0
+/// or EAGAIN, and the final wakes count all 16 parked threads. On main a
+/// fork-child wait that found the bucket held past 1024 spins declined into
+/// a counted ENOSYS, which reads as `wrong`.
+#[test]
+fn mounted_static_x86_futex_bucket_hammer_matches_native_in_root_and_fork_child() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("futex-bucket-hammer");
+    compile_assembly_with_flags(
+        "x86_futex_bucket_hammer.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("run native futex-hammer oracle");
+    let expected = "child ping=20000 wrong=0 park=16\nroot ping=20000 wrong=0 park=16\n";
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout),
+        expected,
+        "native oracle"
+    );
+
+    let guest = run_mounted_binary_within(
+        &elf,
+        "futex-bucket-hammer",
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(60),
+        &[],
+    )
+    .0;
+    assert_eq!(
+        (
+            guest.status.code(),
+            String::from_utf8_lossy(&guest.stdout).into_owned()
+        ),
+        (native.status.code(), expected.to_owned()),
+        "a nonzero `wrong` counts futex answers Linux never gives (a declined \
+         wait reads ENOSYS). Stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #2792: a user page fault that ends in a fatal signal leaves its entry
 /// frame for the scheduler. Its CPU must stop holding that fault: the next
 /// task there takes its own page faults. Sixteen fork children die of

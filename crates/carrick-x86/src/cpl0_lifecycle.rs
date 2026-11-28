@@ -356,7 +356,6 @@ mod process_exit_tests {
             std::boxed::Box::from_raw(pointer)
         };
         let guard = record.lock(&zone).expect("child wait guard");
-        assert!(record.lock(&zone).is_none());
         let other = ChildExitRecord::new(carrick_core_abi::EntryMmKey::from_raw(77));
         assert!(!other.publish_exit(&guard, 3));
         assert!(other.reap(&guard, 3).is_none());
@@ -365,6 +364,52 @@ mod process_exit_tests {
         assert!(record.reap(&guard, 3).is_some());
         assert_eq!(record.exited_status(), None);
         assert!(record.reap(&guard, 3).is_none());
+    }
+
+    /// #3191: the child-wait bucket is the same short section as a futex
+    /// bucket. A `wait4` or a child's exit publication that finds it held
+    /// waits for the holder and then takes it: main gave up after 1024 spins,
+    /// so `wait4` answered EAGAIN and an exit publication went fatal.
+    #[test]
+    fn child_wait_guard_on_a_held_bucket_waits_for_the_release() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let record = ChildExitRecord::new(carrick_core_abi::EntryMmKey::from_raw(77));
+        // SAFETY: typed zeroed allocation preserves the ZoneTables alignment;
+        // its FromZeros representation permits an empty retained fixture.
+        let zone = unsafe {
+            let pointer = std::alloc::alloc_zeroed(std::alloc::Layout::new::<ZoneTables>())
+                .cast::<ZoneTables>();
+            assert!(!pointer.is_null());
+            std::boxed::Box::from_raw(pointer)
+        };
+        let held = record.lock(&zone).expect("first child wait guard");
+        let entering = AtomicBool::new(false);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (zone, record, entering) = (&*zone, &record, &entering);
+            scope.spawn(move || {
+                entering.store(true, Ordering::Release);
+                let second = record.lock(zone);
+                let published = second.as_ref().map(|guard| record.publish_exit(guard, 5));
+                done_tx.send(published).expect("report");
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            match done_rx.recv_timeout(Duration::from_millis(500)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                other => {
+                    drop(held);
+                    panic!("the child-wait bucket answered while held: {other:?}");
+                }
+            }
+            drop(held);
+            assert_eq!(done_rx.recv().expect("finished"), Some(true));
+        });
+        assert_eq!(record.exited_status(), Some(5));
     }
 
     #[test]
@@ -444,6 +489,127 @@ mod process_exit_tests {
 
         assert_eq!(completion, FamilyCompletion::Complete(-22));
         assert_eq!(native.frame.rax as i64, -22);
+    }
+
+    /// #3191: a futex wait that finds its word's bucket held waits for the
+    /// holder's short section and then decides in the ring. Here another
+    /// thread holds the exact bucket while the lane's production `futex`
+    /// entry serves `FUTEX_WAIT_PRIVATE` on a word that differs from the
+    /// expected value. While the bucket is held the call must not return
+    /// (main declined after 1024 spins: `Forward`, which a lane with no host
+    /// route answers with a counted ENOSYS). Once the holder releases, the
+    /// same call reads the word under the bucket and answers EAGAIN, with
+    /// nothing forwarded.
+    #[test]
+    fn native_futex_wait_on_a_held_bucket_waits_for_the_release_then_decides() {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let zone = unsafe {
+            // SAFETY: aligned zeroed allocation is the empty ZoneTables representation.
+            let pointer = std::alloc::alloc_zeroed(std::alloc::Layout::new::<ZoneTables>())
+                .cast::<ZoneTables>();
+            assert!(!pointer.is_null());
+            std::boxed::Box::from_raw(pointer)
+        };
+        let word = std::boxed::Box::new(core::sync::atomic::AtomicU32::new(0));
+        let address = word.as_ptr() as u64;
+        let key = carrick_personality_linux::sched::MmFutexKey::for_mapping(
+            UserVa::new(address),
+            carrick_personality_linux::sched::MmFutexMapping::Private,
+        )
+        .expect("aligned private key");
+        let bucket = ZoneTables::bucket_of(77, key.scheduler_address());
+        let held = zone.short_lock(bucket, &carrick_sched_core::ShortLockSpin);
+        let entering = AtomicBool::new(false);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let zone = &*zone;
+            let entering = &entering;
+            scope.spawn(move || {
+                let task = CurrentTask::new();
+                task.mm.key.store(77, Ordering::Release);
+                let counters = Counters::new();
+                let page = ThreadLifecyclePage::new();
+                let controls = core::array::from_fn(|_| ThreadControlSlot::new());
+                let parent = ThreadIdentity {
+                    tid: 41,
+                    serial: 101,
+                    mm: 77,
+                    file_table: 5,
+                    generation: 11,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                };
+                let mut lane = LifecycleLane {
+                    contexts: [const { NativeBirthContext::EMPTY }; 2],
+                    parent,
+                    slot: SlotId::new(0),
+                    maintenance_root: RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                        0x1000,
+                    ))
+                    .expect("maintenance root"),
+                    data_start: address,
+                    data_end: address + 4,
+                    wakes: 0,
+                    births: 0,
+                    retirements: 0,
+                };
+                let mut frame = NativeFrame::default();
+                let mut xsave = XsaveArea::ZERO;
+                #[allow(clippy::panic)]
+                fn terminal_failure(
+                    _: carrick_core_abi::ExecutionBinding,
+                    cause: carrick_core_abi::NativeRunFailureCause,
+                ) -> ! {
+                    std::panic::panic_any(cause.reason)
+                }
+                let mut native = NativeLane {
+                    terminal_failure,
+                    handoff: None,
+                    frame: &mut frame,
+                    xsave: &mut xsave,
+                    task: &task,
+                    counters: &counters,
+                    zone,
+                    lane: &mut lane,
+                    page: &page,
+                    controls: &controls,
+                    // FUTEX_WAIT_PRIVATE, expecting 1 on a word reading 0.
+                    args: [address, 128, 1, 0, 0, 0],
+                };
+                entering.store(true, Ordering::Release);
+                let completion = PendingFamilies::futex(&mut native);
+                done_tx
+                    .send((completion, native.frame.rax as i64))
+                    .expect("report");
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Busy: the call is inside the lane's entry, and the bucket is
+            // held. It must still be serving when the holder lets go.
+            match done_rx.recv_timeout(Duration::from_millis(500)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                other => {
+                    drop(held);
+                    panic!("the wait answered while its bucket was held: {other:?}");
+                }
+            }
+            drop(held);
+            // Then success: the same call decides under the bucket.
+            let (completion, rax) = done_rx.recv().expect("the wait finished");
+            assert_eq!(
+                completion,
+                FamilyCompletion::Complete(-11),
+                "served in the ring, never forwarded"
+            );
+            assert_eq!(rax, -11, "EAGAIN: the word differs");
+        });
     }
 
     /// The #1941 lane wake fixture: a zone where `waker` (CPU 0) runs a
