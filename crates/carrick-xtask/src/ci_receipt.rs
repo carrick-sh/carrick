@@ -264,6 +264,8 @@ pub struct ReceiptDiff {
     pub fixed: Vec<String>,
     /// Inert declarations left over after their retirement landed.
     pub warnings: Vec<String>,
+    /// `<binary>::<test path>` of each retirement this comparison verified.
+    pub retired: Vec<String>,
 }
 
 /// Parse `.github/retired-tests.toml` content and validate entry syntax.
@@ -1923,6 +1925,10 @@ pub fn diff_with_retired(
             .cloned()
             .collect(),
         warnings,
+        retired: verified_retired
+            .iter()
+            .map(|(bin, test_path)| format!("{bin}::{test_path}"))
+            .collect(),
     })
 }
 
@@ -2004,13 +2010,6 @@ pub fn baseline_decision(runs: &[(Value, Value)], lane: Lane, sha: &str) -> Base
     trusted_artifact_decision(runs, sha, &artifact_prefix(lane, sha))
 }
 
-/// The same decision for the base's gate record (#2818): the record is
-/// uploaded by the run's gate job, which can still be running after its
-/// receipt exists, so an in-progress run is Pending, never Missing.
-pub fn gate_record_decision(runs: &[(Value, Value)], lane: Lane, sha: &str) -> Baseline {
-    trusted_artifact_decision(runs, sha, &gate_record_prefix(lane, sha))
-}
-
 fn trusted_artifact_decision(runs: &[(Value, Value)], sha: &str, prefix: &str) -> Baseline {
     let mut trusted: Vec<&(Value, Value)> = runs
         .iter()
@@ -2067,14 +2066,6 @@ fn validate_sha(sha: &str) -> Result<(), ReceiptError> {
 
 fn query_baseline(lane: Lane, sha: &str) -> Result<Baseline, ReceiptError> {
     Ok(baseline_decision(
-        &trusted_runs_with_artifacts(sha)?,
-        lane,
-        sha,
-    ))
-}
-
-fn query_gate_record(lane: Lane, sha: &str) -> Result<Baseline, ReceiptError> {
-    Ok(gate_record_decision(
         &trusted_runs_with_artifacts(sha)?,
         lane,
         sha,
@@ -2466,7 +2457,7 @@ fn download_baseline(
     dir: &Path,
     wait: Duration,
     poll: Duration,
-) -> Result<(PathBuf, String), ReceiptError> {
+) -> Result<(PathBuf, String, String), ReceiptError> {
     let (run_id, name) = match ReceiptWait::new(wait, poll).resolve(
         lane,
         sha,
@@ -2519,7 +2510,7 @@ fn download_baseline(
             "baseline artifact {name} from run {run_id} has no receipt.json"
         )));
     }
-    Ok((receipt, sha.to_owned()))
+    Ok((receipt, sha.to_owned(), name))
 }
 
 fn git_object_exists(spec: &str) -> Result<bool, ReceiptError> {
@@ -2607,16 +2598,34 @@ pub const ACCEPTED_FAILURES_PATH: &str = ".github/accepted-failures.toml";
 pub const MAX_CARRIED_BASES: usize = 4;
 
 /// What one main-side gate leaves for the next (#2818), uploaded as
-/// `gate-<lane>-<sha>` beside the receipt: every NEW key it did not resolve,
-/// with the base SHA that key was NEW against. A red gate's failures can then
-/// never become the next push's baseline and vanish from the comparison.
+/// `gate-<lane>-<sha>-<attempt>` in the same run as the receipt it judged:
+/// every NEW key it did not resolve, with the base SHA that key was NEW
+/// against. A receipt is a baseline only once a record has judged it, so a
+/// red gate's failures never become the next push's baseline and vanish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateRecord {
     pub lane: Lane,
     pub candidate: String,
+    /// The artifact name of the candidate receipt this record judged.
+    pub receipt: String,
+    pub origin: RecordOrigin,
     /// Unresolved key -> the base SHA it was NEW against.
     pub unresolved: BTreeMap<String, String>,
+}
+
+/// Who wrote a gate record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordOrigin {
+    /// A carrying gate's verdict.
+    Gate,
+    /// The workflow, for a push whose baseline xtask predates carrying and
+    /// whose gate passed: nothing NEW, so nothing to carry. A red gate of
+    /// that kind leaves no record, so its receipt is never a baseline.
+    Predates,
+    /// The workflow, for an owner dispatch on main: the owner's reset point.
+    Seed,
 }
 
 /// The file a gate writes its record to, inside `--carry-record-dir`.
@@ -2632,76 +2641,99 @@ fn gate_record_prefix(lane: Lane, sha: &str) -> String {
     format!("gate-{}-{sha}-", lane.name())
 }
 
-/// Where this gate's carried keys come from.
+/// A base the next gate may compare against: a receipted commit whose own
+/// gate judged that exact receipt (#2818).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PriorRecord {
-    /// The base's own gate left this record.
-    Loaded(GateRecord),
-    /// The base was gated by code that predates carrying, so there is
-    /// nothing to carry: its first parent's tree has no
-    /// `.github/accepted-failures.toml`, and the gate code a base runs is
-    /// at or below that parent.
-    Bootstrap,
+pub enum Judged {
+    /// The newest trusted receipt and the record, from the same run, that
+    /// judged it.
+    Found {
+        run: u64,
+        receipt: String,
+        record: GateRecord,
+    },
+    /// A receipt or its record may still appear: the run is in progress.
+    Pending,
+    /// No receipt, no record, or a record that judged another receipt, and
+    /// the run has finished. The commit is not a baseline; the selector
+    /// walks past it and covers it as a range.
+    Missing,
 }
 
-/// Decide the prior record from the base's record lookup (after the wait).
+impl Judged {
+    /// The receipt half, in the selector's terms.
+    pub fn baseline(&self) -> Baseline {
+        match self {
+            Judged::Found { run, receipt, .. } => Baseline::Found(*run, receipt.clone()),
+            Judged::Pending => Baseline::Pending,
+            Judged::Missing => Baseline::Missing,
+        }
+    }
+}
+
+/// Decide whether `sha` is a judged base from its trusted runs (#2818).
 ///
-/// A base whose first parent already carries the feature must have left a
-/// record; when it did not (its gate failed before comparing, or never
-/// uploaded), this gate fails closed instead of dropping whatever that base
-/// would have carried. `fetch` downloads one found record.
-pub fn resolve_prior_record(
+/// The receipt is chosen exactly as [`baseline_decision`] chooses it. The
+/// record must come from that receipt's run (the newest attempt of
+/// `gate-<lane>-<sha>-`), and `fetch` downloads it so its `receipt` can be
+/// checked against the chosen receipt: a gate-only re-run judges the same
+/// receipt, a tests re-run publishes a new one that an older record never
+/// judged. A record naming another commit or lane is a broken invariant.
+pub fn judged_decision(
+    runs: &[(Value, Value)],
     lane: Lane,
-    base_sha: &str,
-    lookup: Baseline,
-    base_parent_carries: bool,
+    sha: &str,
     fetch: impl FnOnce(u64, &str) -> Result<GateRecord, ReceiptError>,
-) -> Result<PriorRecord, ReceiptError> {
-    match lookup {
-        Baseline::Found(run, name) => {
-            let record = fetch(run, &name)?;
-            if record.lane != lane || record.candidate != base_sha {
-                return Err(ReceiptError::Carried(format!(
-                    "gate record {name} from run {run} is for {} {}, not {} {base_sha}",
-                    record.lane.name(),
-                    record.candidate,
-                    lane.name()
-                )));
-            }
-            Ok(PriorRecord::Loaded(record))
-        }
-        Baseline::Missing if !base_parent_carries => Ok(PriorRecord::Bootstrap),
-        Baseline::Missing | Baseline::Pending => Err(ReceiptError::Carried(format!(
-            "base {base_sha} has no {} gate record, so the failures it would carry cannot be checked. Re-run that commit's `{} · receipt gate` job; it writes the record even when red",
-            lane.name(),
-            lane.name().to_uppercase()
-        ))),
+) -> Result<Judged, ReceiptError> {
+    let (run_id, receipt) = match baseline_decision(runs, lane, sha) {
+        Baseline::Found(run, receipt) => (run, receipt),
+        Baseline::Pending => return Ok(Judged::Pending),
+        Baseline::Missing => return Ok(Judged::Missing),
+    };
+    let Some((run, artifacts)) = runs
+        .iter()
+        .find(|(run, _)| run["id"].as_u64() == Some(run_id))
+    else {
+        return Ok(Judged::Missing);
+    };
+    let not_yet = if run["status"] != "completed" {
+        Judged::Pending
+    } else {
+        Judged::Missing
+    };
+    let Some((_, name)) = newest_attempt(artifacts, &gate_record_prefix(lane, sha)) else {
+        return Ok(not_yet);
+    };
+    let record = fetch(run_id, &name)?;
+    if record.lane != lane || record.candidate != sha {
+        return Err(ReceiptError::Carried(format!(
+            "gate record {name} from run {run_id} is for {} {}, not {} {sha}",
+            record.lane.name(),
+            record.candidate,
+            lane.name()
+        )));
     }
+    if record.receipt != receipt {
+        println!(
+            "gate record {name} judged {}, not the newest receipt {receipt}",
+            record.receipt
+        );
+        return Ok(not_yet);
+    }
+    Ok(Judged::Found {
+        run: run_id,
+        receipt,
+        record,
+    })
 }
 
-/// Whether `sha`'s first parent has `.github/accepted-failures.toml`.
-///
-/// The gate's checkout is shallow, so an unresolvable parent is fetched
-/// first; a parent that still cannot be read is an error, never "predates".
-fn first_parent_carries(sha: &str) -> Result<bool, ReceiptError> {
-    let parent = format!("{sha}^1^{{commit}}");
-    if !git_object_exists(&parent)? {
-        let fetch = Command::new("git")
-            .args(["fetch", "--no-tags", "--depth=2", "origin", sha])
-            .output()
-            .map_err(|source| ReceiptError::Io {
-                path: PathBuf::from("git"),
-                source,
-            })?;
-        if !fetch.status.success() || !git_object_exists(&parent)? {
-            return Err(ReceiptError::Carried(format!(
-                "cannot read the first parent of base {sha} ({}): {}",
-                fetch.status,
-                String::from_utf8_lossy(&fetch.stderr).trim()
-            )));
-        }
-    }
-    git_object_exists(&format!("{sha}^1:{ACCEPTED_FAILURES_PATH}"))
+fn query_judged(lane: Lane, sha: &str, dir: &Path) -> Result<Judged, ReceiptError> {
+    judged_decision(
+        &trusted_runs_with_artifacts(sha)?,
+        lane,
+        sha,
+        |run, name| download_gate_record(run, name, &dir.join(sha)),
+    )
 }
 
 /// The candidate tree's accepted failures; an absent file accepts nothing.
@@ -2800,6 +2832,9 @@ fn report_carried(lane: Lane, verdict: &CarriedVerdict) {
     for warning in &verdict.warnings {
         println!("::warning title=Accepted failures::{warning}");
     }
+    for note in &verdict.notes {
+        println!("::warning title=Carried failures::{note}");
+    }
     let summary = format!(
         "## {} carried failures (#2818)\n\n{} fresh, {} carried, {} resolved, {} accepted.\n\n{}{}{}{}",
         lane.name().to_uppercase(),
@@ -2809,7 +2844,7 @@ fn report_carried(lane: Lane, verdict: &CarriedVerdict) {
         verdict.accepted.len(),
         section("Fresh: NEW against this gate's base", &verdict.fresh),
         section(
-            "Carried: still NEW against the base they first failed on",
+            "Carried: unresolved against the base they first failed on",
             &verdict.carried
         ),
         section("Resolved", &verdict.resolved),
@@ -2875,12 +2910,15 @@ pub fn parse_accepted_failures(
 pub struct CarriedVerdict {
     /// NEW against this gate's own base: key -> that base.
     pub fresh: BTreeMap<String, String>,
-    /// Earlier NEW keys still NEW against the base they were NEW against.
+    /// Earlier NEW keys not resolved: still NEW against the base they were
+    /// NEW against, or not re-checkable, or gone without positive evidence.
     pub carried: BTreeMap<String, String>,
-    /// Earlier NEW keys gone from their base's comparison.
+    /// Earlier NEW keys the candidate positively shows fixed.
     pub resolved: BTreeMap<String, String>,
     /// Earlier NEW keys an accepted-failures entry removed.
     pub accepted: BTreeMap<String, String>,
+    /// Why a carried key was kept without a clean re-check.
+    pub notes: Vec<String>,
     /// Accepted-failures entries that name no carried key.
     pub warnings: Vec<String>,
 }
@@ -2891,8 +2929,9 @@ impl CarriedVerdict {
         !self.fresh.is_empty() || !self.carried.is_empty()
     }
 
-    /// The record this gate leaves for the next one.
-    pub fn record(&self, lane: Lane, candidate: &str) -> GateRecord {
+    /// The record this gate leaves for the next one, bound to the candidate
+    /// receipt artifact it judged.
+    pub fn record(&self, lane: Lane, candidate: &str, receipt: &str) -> GateRecord {
         let mut unresolved = self.carried.clone();
         for (key, base) in &self.fresh {
             unresolved
@@ -2902,28 +2941,88 @@ impl CarriedVerdict {
         GateRecord {
             lane,
             candidate: candidate.to_owned(),
+            receipt: receipt.to_owned(),
+            origin: RecordOrigin::Gate,
             unresolved,
         }
     }
+
+    fn carry(&mut self, key: &str, base: &str) {
+        // A carried key keeps its first base, so it is not also reported
+        // fresh against this gate's base.
+        self.fresh.remove(key);
+        self.carried.insert(key.to_owned(), base.to_owned());
+    }
+}
+
+/// Whether `candidate` positively shows a carried key fixed, beyond the key
+/// being absent from a comparison (#2818). A failed test's key also vanishes
+/// when the test is deleted, ignored, cfg-gated or NOT-RUN, so `test:` and
+/// `missing:` keys resolve only when the test started in a binary that
+/// finished and did not fail, or its retirement was verified; `unfinished:`
+/// only when the binary finished. Every other key class is a property of a
+/// step that ran, so its absence is the evidence.
+pub fn positively_resolved(key: &str, candidate: &AcceptReceipt, retired: &[String]) -> bool {
+    let passed = |steps: &mut dyn Iterator<Item = &crate::accept::StepResult>, test: &str| {
+        if retired.iter().any(|r| r == test) {
+            return true;
+        }
+        let bin = test.split_once("::").map_or(test, |(bin, _)| bin);
+        let mut started = false;
+        for step in steps {
+            if step
+                .failed_tests
+                .iter()
+                .any(|f| f == test || f.strip_prefix("deadline:") == Some(test))
+                || step.not_run_tests.iter().any(|t| t == test)
+            {
+                return false;
+            }
+            started |= step.started_tests.iter().any(|t| t == test)
+                && step.finished_binaries.iter().any(|b| b == bin);
+        }
+        started
+    };
+    if let Some(rest) = key.strip_prefix("test:") {
+        let Some((step, identity)) = rest.split_once(':') else {
+            return false;
+        };
+        let test = identity.strip_prefix("deadline:").unwrap_or(identity);
+        return passed(&mut candidate.steps.iter().filter(|s| s.name == step), test);
+    }
+    if let Some(test) = key.strip_prefix("missing:") {
+        return passed(&mut candidate.steps.iter(), test);
+    }
+    if let Some(bin) = key.strip_prefix("unfinished:") {
+        return candidate
+            .steps
+            .iter()
+            .any(|step| step.finished_binaries.iter().any(|b| b == bin));
+    }
+    true
 }
 
 /// Carry the previous gate's unresolved keys into this one (#2818).
 ///
-/// `fresh` is this gate's normal comparison against `base_sha`. Each key in
+/// `fresh` is this gate's comparison of `candidate` against `base_sha`.
+/// Accepted entries are applied first, so an accepted key is never
+/// re-checked and never counts toward the base bound. Each remaining key in
 /// `prior.unresolved` is re-checked against the base it was NEW against:
-/// `rediff(base)` must return the comparison of that base's receipt and
-/// tree with this candidate, the same `diff_trees` rule as the fresh one, so
-/// every key class (failures, `missing:`, `unfinished:`, `not-run:`) carries
-/// alike. A key still NEW there stays unresolved and blocking, and keeps its
-/// first base; one that is gone is resolved. An accepted entry removes a
-/// carried key; one naming no carried key is an inert warning.
+/// `rediff(base)` must return the comparison of that base's receipt and tree
+/// with this candidate, the same `diff_trees` rule as the fresh one. A key
+/// still NEW there stays carried and keeps its first base; a key gone from
+/// it resolves only on [`positively_resolved`] evidence. A base that can't
+/// be re-checked, or more than [`MAX_CARRIED_BASES`] of them, keeps its keys
+/// carried, so the gate stays red and still leaves a record: the way out is
+/// a fix or an owner-reviewed acceptance, never a lost key.
 pub fn carry_unresolved(
     fresh: &ReceiptDiff,
     base_sha: &str,
-    prior: Option<&GateRecord>,
+    candidate: &AcceptReceipt,
+    prior: &GateRecord,
     accepted: &[AcceptedFailure],
     mut rediff: impl FnMut(&str) -> Result<ReceiptDiff, ReceiptError>,
-) -> Result<CarriedVerdict, ReceiptError> {
+) -> CarriedVerdict {
     let mut verdict = CarriedVerdict {
         fresh: fresh
             .new
@@ -2932,36 +3031,13 @@ pub fn carry_unresolved(
             .collect(),
         ..CarriedVerdict::default()
     };
-    let mut by_base: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (key, base) in prior.map(|record| &record.unresolved).into_iter().flatten() {
-        by_base.entry(base).or_default().push(key);
-    }
-    if by_base.len() > MAX_CARRIED_BASES {
-        return Err(ReceiptError::Carried(format!(
-            "{} distinct unresolved bases exceed the bound of {MAX_CARRIED_BASES}: {}",
-            by_base.len(),
-            by_base.keys().copied().collect::<Vec<_>>().join(", ")
-        )));
-    }
     let accepted_keys: BTreeSet<&str> = accepted.iter().map(|entry| entry.key.as_str()).collect();
-    for (base, keys) in by_base {
-        let still: BTreeSet<String> = if base == base_sha {
-            fresh.new.iter().cloned().collect()
+    let mut by_base: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, base) in &prior.unresolved {
+        if accepted_keys.contains(key.as_str()) {
+            verdict.accepted.insert(key.clone(), base.clone());
         } else {
-            rediff(base)?.new.into_iter().collect()
-        };
-        for key in keys {
-            let entry = (key.to_owned(), base.to_owned());
-            if accepted_keys.contains(key) {
-                verdict.accepted.insert(entry.0, entry.1);
-            } else if still.contains(key) {
-                // A carried key keeps its first base, so it is not also
-                // reported fresh against this gate's base.
-                verdict.fresh.remove(key);
-                verdict.carried.insert(entry.0, entry.1);
-            } else {
-                verdict.resolved.insert(entry.0, entry.1);
-            }
+            by_base.entry(base).or_default().push(key);
         }
     }
     for entry in accepted {
@@ -2972,7 +3048,52 @@ pub fn carry_unresolved(
             ));
         }
     }
-    Ok(verdict)
+    if by_base.len() > MAX_CARRIED_BASES {
+        verdict.notes.push(format!(
+            "{} distinct unresolved bases exceed the bound of {MAX_CARRIED_BASES} ({}); every carried key stays unresolved without a re-check. Fix them or accept them in {ACCEPTED_FAILURES_PATH}",
+            by_base.len(),
+            by_base.keys().copied().collect::<Vec<_>>().join(", ")
+        ));
+        for (base, keys) in by_base {
+            for key in keys {
+                verdict.carry(key, base);
+            }
+        }
+        return verdict;
+    }
+    for (base, keys) in by_base {
+        let check = if base == base_sha {
+            Ok(fresh.clone())
+        } else {
+            rediff(base)
+        };
+        let diff = match check {
+            Ok(diff) => diff,
+            Err(error) => {
+                verdict.notes.push(format!(
+                    "cannot re-check {} carried key(s) against {base}: {error}; they stay unresolved",
+                    keys.len()
+                ));
+                for key in keys {
+                    verdict.carry(key, base);
+                }
+                continue;
+            }
+        };
+        for key in keys {
+            if diff.new.iter().any(|new| new == key) {
+                verdict.carry(key, base);
+            } else if positively_resolved(key, candidate, &diff.retired) {
+                verdict.resolved.insert(key.to_owned(), base.to_owned());
+            } else {
+                verdict.notes.push(format!(
+                    "'{key}' is gone from the comparison with {base}, but the candidate does not show it passing or retired; it stays unresolved"
+                ));
+                verdict.carry(key, base);
+            }
+        }
+    }
+    verdict
 }
 
 #[derive(clap::Args, Debug)]
@@ -3038,6 +3159,11 @@ pub enum ReceiptAction {
         wait_minutes: u64,
         #[arg(long, default_value_t = 60)]
         poll_seconds: u64,
+        /// Offer only judged bases (#2818): a receipt counts only with the
+        /// gate record, from its run, that judged it. Unjudged receipts are
+        /// covered as a range, like commits with no receipt.
+        #[arg(long)]
+        require_gate_record: bool,
     },
     /// Fetch the selected BASE-SHA receipt, compare CANDIDATE and fail on NEW.
     /// The workflow runs this command from that baseline's clean checkout.
@@ -3160,11 +3286,21 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
             history_dir,
             wait_minutes,
             poll_seconds,
+            require_gate_record,
         } => {
             let wait = ReceiptWait::new(
                 Duration::from_secs(wait_minutes * 60),
                 Duration::from_secs(poll_seconds),
             );
+            let records =
+                tempfile::tempdir().map_err(|source| source_io(Path::new("."), source))?;
+            let mut lookup = |lane: Lane, sha: &str| {
+                if require_gate_record {
+                    Ok(query_judged(lane, sha, records.path())?.baseline())
+                } else {
+                    query_baseline(lane, sha)
+                }
+            };
             let outcome = match (before_sha, main_ref) {
                 (Some(before_sha), None) => select_baseline_waiting(
                     &history_dir,
@@ -3172,7 +3308,7 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                     &before_sha,
                     &MainCommit::trusted_push_before(&before_sha),
                     &candidate_sha,
-                    query_baseline,
+                    &mut lookup,
                     wait,
                 )
                 .map(|selected| (None, before_sha, selected)),
@@ -3185,7 +3321,7 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                                 ancestor.before_sha.as_str(),
                                 &ancestor.before_sha,
                                 &candidate_sha,
-                                query_baseline,
+                                &mut lookup,
                                 wait,
                             )
                             .map(|selected| {
@@ -3244,12 +3380,16 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
             record_wait_minutes,
         } => {
             validate_sha(&candidate_sha)?;
-            let candidate = load(&candidate_receipt(
-                &candidate_dir,
-                lane,
-                &candidate_sha,
-                run_attempt,
-            )?)?;
+            let candidate_path =
+                candidate_receipt(&candidate_dir, lane, &candidate_sha, run_attempt)?;
+            // `<dir>/<artifact>/receipt.json`: the artifact this gate judges.
+            let candidate_name = candidate_path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let candidate = load(&candidate_path)?;
             let base_sha = match (base_sha, main_ref) {
                 (Some(base_sha), None) => base_sha,
                 (None, Some(main_ref)) => {
@@ -3261,7 +3401,15 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                         ancestor.before_sha.as_str(),
                         &ancestor.before_sha,
                         &candidate_sha,
-                        query_baseline,
+                        |lane: Lane, sha: &str| {
+                            // A carrying gate compares only against a judged base.
+                            if carry_record_dir.is_some() {
+                                Ok(query_judged(lane, sha, &download_dir.join("judged"))?
+                                    .baseline())
+                            } else {
+                                query_baseline(lane, sha)
+                            }
+                        },
                         ReceiptWait::new(
                             Duration::from_secs(wait_minutes * 60),
                             Duration::from_secs(poll_seconds.max(1)),
@@ -3302,7 +3450,7 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                         .map_err(|source| ReceiptError::Io { path, source })?;
                 }
             }
-            let (path, selected_ancestor) = baseline?;
+            let (path, selected_ancestor, base_receipt) = baseline?;
             let base = load(&path)?;
             if base.head != selected_ancestor {
                 return Err(ReceiptError::Baseline(format!(
@@ -3333,52 +3481,59 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                     })
                 };
             };
+            // The base must be judged (#2818): its own gate's record, bound to
+            // the receipt just compared. The selector offers only judged bases
+            // (`--require-gate-record`), so a miss here fails closed and this
+            // gate leaves no record; the next push then walks past it.
             let prior = match prior_record {
-                // A supplied record is checked exactly like a downloaded one.
-                Some(path) => resolve_prior_record(
-                    lane,
-                    &selected_ancestor,
-                    Baseline::Found(0, path.display().to_string()),
-                    true,
-                    |_, _| load_gate_record(&path),
-                )?,
+                Some(path) => load_gate_record(&path)?,
                 None => {
-                    let lookup = ReceiptWait::new(
+                    let judged_dir = download_dir.join("judged");
+                    let mut last = Judged::Missing;
+                    ReceiptWait::new(
                         Duration::from_secs(record_wait_minutes * 60),
                         Duration::from_secs(poll_seconds.max(1)),
                     )
-                    .resolve(lane, &selected_ancestor, &mut query_gate_record)
+                    .resolve(lane, &selected_ancestor, &mut |lane, sha| {
+                        last = query_judged(lane, sha, &judged_dir)?;
+                        Ok(last.baseline())
+                    })
                     .or_else(|error| match error {
-                        // The wait ran out with the base run still going.
                         ReceiptError::NoBaseline(_) => Ok(Baseline::Pending),
                         other => Err(other),
                     })?;
-                    resolve_prior_record(
-                        lane,
-                        &selected_ancestor,
-                        lookup,
-                        first_parent_carries(&selected_ancestor)?,
-                        |run, name| download_gate_record(run, name, &download_dir.join("prior")),
-                    )?
+                    match last {
+                        Judged::Found { record, .. } => record,
+                        Judged::Pending | Judged::Missing => {
+                            return Err(ReceiptError::Carried(format!(
+                                "base {selected_ancestor} has no {} gate record judging its receipt {base_receipt}, so it is not a baseline. The selector must pass `--require-gate-record`",
+                                lane.name()
+                            )));
+                        }
+                    }
                 }
             };
-            let prior = match prior {
-                PriorRecord::Loaded(record) => Some(record),
-                PriorRecord::Bootstrap => {
-                    println!(
-                        "::notice title=Carried failures::base {selected_ancestor} was gated before carrying existed; nothing to carry"
-                    );
-                    None
-                }
-            };
+            if prior.lane != lane
+                || prior.candidate != selected_ancestor
+                || prior.receipt != base_receipt
+            {
+                return Err(ReceiptError::Carried(format!(
+                    "gate record for {} {} judged {}, not {} {selected_ancestor} receipt {base_receipt}",
+                    prior.lane.name(),
+                    prior.candidate,
+                    prior.receipt,
+                    lane.name()
+                )));
+            }
             let accepted = load_accepted_failures(&candidate_sha, candidate_tree.as_deref())?;
             let verdict = carry_unresolved(
                 &result,
                 &selected_ancestor,
-                prior.as_ref(),
+                &candidate,
+                &prior,
                 &accepted,
                 |carried_base| {
-                    let (path, _) = download_baseline(
+                    let (path, _, _) = download_baseline(
                         lane,
                         carried_base,
                         &download_dir.join(carried_base),
@@ -3406,17 +3561,17 @@ pub fn run(args: ReceiptArgs) -> Result<(), ReceiptError> {
                         ),
                     }
                 },
-            )?;
+            );
             report_carried(lane, &verdict);
             std::fs::create_dir_all(&record_dir)
                 .map_err(|source| source_io(&record_dir, source))?;
             let record_path = record_dir.join(GATE_RECORD_FILE);
-            let bytes = serde_json::to_vec_pretty(&verdict.record(lane, &candidate_sha)).map_err(
-                |source| ReceiptError::Parse {
+            let bytes =
+                serde_json::to_vec_pretty(&verdict.record(lane, &candidate_sha, &candidate_name))
+                    .map_err(|source| ReceiptError::Parse {
                     path: record_path.clone(),
                     source,
-                },
-            )?;
+                })?;
             std::fs::write(&record_path, bytes)
                 .map_err(|source| source_io(&record_path, source))?;
             if verdict.blocks() {
