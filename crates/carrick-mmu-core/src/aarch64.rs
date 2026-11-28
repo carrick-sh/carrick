@@ -233,6 +233,47 @@ const SW_EL1_MAY_EXEC: u64 = 1 << 58;
 /// present on a valid descriptor (bits 62:59 are PBHA there).
 const SW_FORK_COW_DEFERRED: u64 = 1 << 59;
 
+/// A relinked destination leaf the move has written but not yet exposed
+/// (#2611): the source page's word with VALID cleared, so no translation
+/// reaches it and a sibling's touch takes the fault path, which waits on the
+/// exact-MM editor that holds the move until its custody commit. Only an
+/// invalid leaf carries it (bits 62:59 are PBHA on a valid one).
+const SW_RELINK_STAGED: u64 = 1 << 60;
+/// On a staged leaf: the source word was valid, so the expose sets VALID.
+const SW_RELINK_WAS_VALID: u64 = 1 << 61;
+
+/// Whether `descriptor` is a relinked destination leaf not yet exposed.
+pub fn terminal_descriptor_is_relink_staged(descriptor: u64) -> bool {
+    descriptor & (VALID | SW_RELINK_STAGED) == SW_RELINK_STAGED
+}
+
+/// The staged form of a private source leaf: every bit kept, VALID moved
+/// into [`SW_RELINK_WAS_VALID`], and the staged tag set. A valid source has
+/// bits 62:59 clear, and an invalid one never carries bits 61:60, so the
+/// expose recovers the word exactly.
+pub(crate) fn stage_relink_word(word: u64) -> u64 {
+    (word & !VALID)
+        | SW_RELINK_STAGED
+        | if word & VALID != 0 {
+            SW_RELINK_WAS_VALID
+        } else {
+            0
+        }
+}
+
+/// The word a staged leaf held at its source, or `None` if `staged` is not
+/// a staged leaf.
+pub(crate) fn expose_relink_word(staged: u64) -> Option<u64> {
+    terminal_descriptor_is_relink_staged(staged).then(|| {
+        (staged & !(SW_RELINK_STAGED | SW_RELINK_WAS_VALID))
+            | if staged & SW_RELINK_WAS_VALID != 0 {
+                VALID
+            } else {
+                0
+            }
+    })
+}
+
 /// Whether `descriptor` is an invalid prepared leaf carrying deferred fork COW.
 pub fn terminal_descriptor_defers_fork_cow(descriptor: u64) -> bool {
     descriptor & SW_FORK_COW_DEFERRED != 0
@@ -275,6 +316,11 @@ pub use carrick_guest_arch::El1PrivateLeafState;
 pub fn el1_private_leaf_state(descriptor: u64) -> El1PrivateLeafState {
     if descriptor & SW_EL1_PRIVATE == 0 {
         return El1PrivateLeafState::Unowned;
+    }
+    // A staged relink leaf is in flight under the exact-MM editor: no other
+    // edit or decode may act on its custody until the move exposes it.
+    if terminal_descriptor_is_relink_staged(descriptor) {
+        return El1PrivateLeafState::Malformed;
     }
     if descriptor & VALID != 0 {
         return El1PrivateLeafState::Resident;
