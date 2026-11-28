@@ -82,6 +82,8 @@ pub enum Commands {
     CiChanges(crate::ci_changes::CiChangesArgs),
     /// Classify cancelled Actions jobs without retrying or changing a verdict.
     CiStarvedJobs(crate::ci_changes::StarvedJobsArgs),
+    /// Fail when a PR changes an owner-approved file without the owner's approval (ci-ok).
+    CiOwnerApproval(crate::ci_changes::OwnerApprovalArgs),
     #[command(about = "Census clean landed worktrees; dry-run unless --apply")]
     WorktreeGc(crate::worktree_gc::WorktreeGcArgs),
 
@@ -622,6 +624,10 @@ where
         }
         Commands::CiStarvedJobs(args) => {
             crate::ci_changes::starved_jobs(args, writer)?;
+            Ok(())
+        }
+        Commands::CiOwnerApproval(args) => {
+            crate::ci_changes::owner_approval(args, writer)?;
             Ok(())
         }
         Commands::CiChanges(args) => {

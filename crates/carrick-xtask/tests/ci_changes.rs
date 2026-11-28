@@ -1806,3 +1806,72 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
         }
     }
 }
+
+/// #2818 known answer: `ci-ok` fails a pull request that changes an
+/// owner-approved file unless the CODEOWNERS owner's latest decisive review
+/// approves the head. Every other change passes untouched.
+#[test]
+fn an_owner_approved_file_needs_the_owners_approval_at_the_head() {
+    use carrick_xtask::ci_changes::{
+        OWNER_APPROVED_PATHS, exact_codeowners, owner_approval_violations,
+    };
+    let codeowners = std::fs::read_to_string(workspace_root().join(".github/CODEOWNERS")).unwrap();
+    let path = ".github/accepted-failures.toml";
+    assert!(OWNER_APPROVED_PATHS.contains(&path));
+    let owners = exact_codeowners(&codeowners, path);
+    assert_eq!(
+        owners.len(),
+        1,
+        "the checked-in CODEOWNERS names one owner for /{path}"
+    );
+    let owner = owners[0].as_str();
+    let (head, old) = ("a".repeat(40), "b".repeat(40));
+    let review = |login: &str, state: &str, commit: &str| serde_json::json!({"user": {"login": login}, "state": state, "commit_id": commit});
+    let touches = vec!["crates/x.rs".to_owned(), path.to_owned()];
+    let check = |changed: &[String], reviews: &[serde_json::Value]| {
+        owner_approval_violations(changed, reviews, &head, &codeowners)
+    };
+
+    // Untouched: passes with no reviews at all.
+    assert!(check(&["crates/x.rs".to_owned()], &[]).is_empty());
+    // Touched: red without the owner, with someone else's approval, or with
+    // the owner's approval of an older head.
+    assert_eq!(check(&touches, &[]).len(), 1);
+    assert_eq!(
+        check(&touches, &[review("someone-else", "APPROVED", &head)]).len(),
+        1
+    );
+    assert_eq!(check(&touches, &[review(owner, "APPROVED", &old)]).len(), 1);
+    // The owner's approval at the head passes; a later comment doesn't undo it.
+    assert!(check(&touches, &[review(owner, "APPROVED", &head)]).is_empty());
+    assert!(
+        check(
+            &touches,
+            &[
+                review(owner, "APPROVED", &head),
+                review(owner, "COMMENTED", &head)
+            ]
+        )
+        .is_empty()
+    );
+    // A later request for changes or a dismissal does.
+    for later in ["CHANGES_REQUESTED", "DISMISSED"] {
+        assert_eq!(
+            check(
+                &touches,
+                &[
+                    review(owner, "APPROVED", &head),
+                    review(owner, later, &head)
+                ]
+            )
+            .len(),
+            1,
+            "{later}"
+        );
+    }
+    // No CODEOWNERS line for the file is a violation, never an exemption.
+    assert_eq!(
+        owner_approval_violations(&touches, &[review(owner, "APPROVED", &head)], &head, "").len(),
+        1
+    );
+}
