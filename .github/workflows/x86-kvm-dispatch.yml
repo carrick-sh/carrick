@@ -1,0 +1,368 @@
+name: x86 KVM on demand
+
+"on":
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch name or full commit SHA in this repository
+        required: true
+        type: string
+      filter:
+        description: Cargo test filter, or one exact KVM test name for witness
+        default: ""
+        type: string
+      suite:
+        description: Suite to run
+        type: choice
+        default: test-kvm
+        options: [test-kvm, witness, devbox]
+      repeat:
+        description: Number of witness iterations
+        type: number
+        default: 20
+  pull_request:
+    paths:
+      - .github/workflows/x86-kvm-dispatch.yml
+
+permissions:
+  contents: read
+
+jobs:
+  x86-kvm:
+    # Dispatch requires repository write access, enforced by GitHub as in the
+    # soft-a64 workflow. A PR known-answer run executes same-repository code.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARRICK_REQUIRE_KVM: "1"
+      CARRICK_SCCACHE: "0"
+      CARGO_TERM_COLOR: never
+      CARRICK_RUN_ID: gha-kvm-${{ github.run_id }}-${{ github.run_attempt }}
+      SUITE: ${{ inputs.suite || 'test-kvm' }}
+      FILTER: ${{ inputs.filter }}
+    steps:
+      - name: Check hosted KVM
+        run: |
+          mkdir -p "$RUNNER_TEMP/kvm-logs"
+          cat > "$RUNNER_TEMP/kvm-log.bash" <<'BASH'
+          logs="$RUNNER_TEMP/kvm-logs"
+          record() {
+            local log=$1
+            shift
+            local -a codes
+            if "$@" 2>&1 | tee -a "$logs/$log"; then
+              return 0
+            else
+              codes=("${PIPESTATUS[@]}")
+              if (( codes[1] != 0 )); then return "${codes[1]}"; fi
+              return "${codes[0]}"
+            fi
+          }
+          timing() {
+            record timing.log printf '%s: %ss\n' "$1" "$2"
+          }
+          BASH
+          source "$RUNNER_TEMP/kvm-log.bash"
+          infrastructure() {
+            echo "::error title=Infrastructure::$1"
+            return 75
+          }
+          probe() {
+            printf 'CPU count: '
+            nproc || return 75
+            printf 'Kernel: '
+            uname -r || return 75
+            awk '/^flags[[:space:]]*:/ {
+              for (i = 1; i <= NF; i++) if ($i == "vmx" || $i == "svm") count[$i]++
+            } END {
+              printf "CPU flags: vmx=%d svm=%d (logical CPUs)\n", count["vmx"], count["svm"]
+            }' /proc/cpuinfo || return 75
+            shopt -s nullglob
+            local path
+            for path in /sys/module/{kvm,kvm_intel,kvm_amd}/parameters/*; do
+              printf '%s = ' "$path"
+              sudo cat "$path" || return 75
+              printf '\n'
+            done
+            [[ -c /dev/kvm ]] || { infrastructure '/dev/kvm is missing or is not a character device'; return 75; }
+            printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+              sudo tee /etc/udev/rules.d/99-kvm4all.rules || return 75
+            sudo udevadm control --reload-rules &&
+              sudo udevadm trigger --name-match=kvm &&
+              sudo udevadm settle --timeout=15 || return 75
+            python3 -c "import os; os.close(os.open('/dev/kvm', os.O_RDWR))" ||
+              { infrastructure 'Runner user cannot open /dev/kvm read/write'; return 75; }
+          }
+          status=0
+          record host.log probe || status=$?
+          timing 'Check hosted KVM' "$SECONDS"
+          if (( status != 0 )); then
+            record host.log infrastructure 'Hosted KVM preflight failed' || exit 75
+          fi
+
+      - name: Validate checkout and suite
+        id: target
+        env:
+          REQUESTED_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          validate() {
+            if [[ "$REQUESTED_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              ref="$REQUESTED_REF"
+            elif [[ -n "$REQUESTED_REF" && "$REQUESTED_REF" != -* ]] &&
+                 git check-ref-format "refs/heads/$REQUESTED_REF"; then
+              ref="refs/heads/$REQUESTED_REF"
+            else
+              echo '::error::Expected a branch name or full commit SHA in this repository'
+              return 1
+            fi
+            # just interpolates its variadic arguments as shell text.
+            if [[ -n "$FILTER" && ! "$FILTER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_:.-]*$ ]]; then
+              echo '::error::Filter must be a Rust test name or a substring using letters, digits, underscores, colons, dots or hyphens'
+              return 1
+            fi
+            case "$SUITE" in
+              test-kvm) ;;
+              witness)
+                if [[ -z "$FILTER" || ! "$REPEAT" =~ ^[1-9][0-9]*$ ]]; then
+                  echo '::error::Witness requires a test name and a positive integer repeat count'
+                  return 1
+                fi
+                ;;
+              devbox)
+                echo '::error title=Infrastructure::Dev-box parity needs the agy-director parity runner and its pinned native Docker oracle receipts (go-hello, go-real, pip, npm, shell). The hosted checkout has workload definitions but no parity runner or admitted oracle receipts.'
+                return 75
+                ;;
+              *) echo '::error::Unknown suite'; return 1 ;;
+            esac
+            printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+            printf 'Suite %s, checkout %s\n' "$SUITE" "$ref"
+          }
+          status=0
+          record target.log validate || status=$?
+          timing 'Validate checkout and suite' "$SECONDS"
+          date +%s > "$RUNNER_TEMP/kvm-action-start"
+          exit "$status"
+
+      - name: Checkout requested revision
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+          persist-credentials: false
+      - name: Record checkout time and SHA
+        if: ${{ always() && steps.checkout.outcome != 'skipped' && steps.checkout.outcome != '' }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          timing Checkout "$(($(date +%s) - $(cat "$RUNNER_TEMP/kvm-action-start")))"
+          if [[ -d .git ]]; then record head.log git rev-parse HEAD; fi
+          date +%s > "$RUNNER_TEMP/kvm-action-start"
+
+      - name: Install just
+        id: install
+        uses: ./.github/actions/install-tools
+        with:
+          tools: just
+      - name: Record just install time
+        if: ${{ always() && steps.install.outcome != 'skipped' && steps.install.outcome != '' }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          timing 'Install just' "$(($(date +%s) - $(cat "$RUNNER_TEMP/kvm-action-start")))"
+      - name: Install repository Rust toolchain
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          status=0
+          record toolchain.log just ci-toolchain || status=$?
+          timing 'Install repository Rust toolchain' "$SECONDS"
+          date +%s > "$RUNNER_TEMP/kvm-action-start"
+          exit "$status"
+      - name: Prepare locked Cargo dependencies
+        id: prepare
+        uses: ./.github/actions/prepare-cargo
+      - name: Record dependency preparation time
+        if: ${{ always() && steps.prepare.outcome != 'skipped' && steps.prepare.outcome != '' }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          timing 'Prepare locked Cargo dependencies' "$(($(date +%s) - $(cat "$RUNNER_TEMP/kvm-action-start")))"
+
+      - name: Run KVM lane
+        id: lane
+        if: env.SUITE == 'test-kvm'
+        timeout-minutes: 100
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          args=()
+          if [[ -n "$FILTER" ]]; then
+            args=("$FILTER")
+            # Current justfiles append serial_host as a second Cargo positional
+            # argument. Cargo accepts one. List that sub-pass and forward the
+            # intersection as exact libtest arguments.
+            export KVM_REAL_CARGO KVM_SERIAL_LOG
+            KVM_REAL_CARGO=$(command -v cargo)
+            KVM_SERIAL_LOG="$logs/serial-selection.log"
+            mkdir -p "$RUNNER_TEMP/kvm-filter-bin"
+            cat > "$RUNNER_TEMP/kvm-filter-bin/cargo" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=("$@")
+          if (( $# >= 2 )) && [[ "${args[-1]}" == serial_host && "${args[-2]}" == "$FILTER" ]]; then
+            base=("${args[@]:0:$#-2}")
+            if listing=$(
+              if "$KVM_REAL_CARGO" "${base[@]}" serial_host -- --list 2>&1 | tee -a "$KVM_SERIAL_LOG"; then
+                exit 0
+              else
+                codes=("${PIPESTATUS[@]}")
+                if (( codes[1] != 0 )); then exit "${codes[1]}"; fi
+                exit "${codes[0]}"
+              fi
+            ); then
+              matches=()
+              while IFS= read -r line; do
+                if [[ "$line" == *"$FILTER"*': test' ]]; then matches+=("${line%: test}"); fi
+              done <<< "$listing"
+              if (( ${#matches[@]} == 0 )); then exit 0; fi
+              exec "$KVM_REAL_CARGO" "${base[@]}" -- --exact "${matches[@]}"
+            else
+              printf '%s\n' "$listing" >&2
+              exit 1
+            fi
+          fi
+          exec "$KVM_REAL_CARGO" "$@"
+          BASH
+            chmod +x "$RUNNER_TEMP/kvm-filter-bin/cargo"
+            export PATH="$RUNNER_TEMP/kvm-filter-bin:$PATH"
+          fi
+          status=0
+          record tests-lane.log just test-kvm "${args[@]}" || status=$?
+          timing 'Run KVM lane' "$SECONDS"
+          exit "$status"
+
+      - name: Build and select witness
+        if: env.SUITE == 'witness'
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          trap 'timing "Build and select witness" "$SECONDS"' EXIT
+          record stress-install.log sudo apt-get update
+          record stress-install.log sudo apt-get install -y stress-ng
+          # Same static musl hello fixture as just test-kvm (for M2).
+          RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie' \
+            record witness-build.log cargo build --release \
+              --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
+              --target x86_64-unknown-linux-musl
+          record witness-list.log cargo test --locked -p carrick-vmm-kvm --lib --bins --tests -- --list
+          if [[ $(grep -Fxc -- "$FILTER: test" "$logs/witness-list.log") != 1 ]]; then
+            record witness-selection.log echo '::error::Witness filter must select exactly one KVM test'
+            exit 1
+          fi
+
+      - name: Repeat witness under CPU load
+        id: witness
+        if: env.SUITE == 'witness'
+        timeout-minutes: 65
+        env:
+          CARRICK_ALLOW_LOAD: "1"
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          fifo="$RUNNER_TEMP/kvm-stress.fifo"
+          mkfifo "$fifo"
+          tee -a "$logs/stress.log" < "$fifo" &
+          logger=$!
+          stress-ng --cpu "$(nproc)" --timeout 60m > "$fifo" 2>&1 &
+          load=$!
+          cleanup() {
+            local status=$? load_status=0
+            kill -TERM "$load" 2>/dev/null || status=1
+            wait "$load" || load_status=$?
+            if (( load_status != 0 && load_status != 143 )); then status=1; fi
+            wait "$logger" || status=1
+            timing 'Repeat witness under CPU load' "$SECONDS"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          passed=0
+          failed=0
+          for ((i=1; i<=REPEAT; i++)); do
+            log="tests-witness-$i.log"
+            if kill -0 "$load" 2>/dev/null &&
+               record "$log" cargo test --locked -p carrick-vmm-kvm --lib --bins --tests \
+                 -- --exact --include-ignored "$FILTER" &&
+               awk '/^test result: / { passed += $4; failed += $6 }
+                    END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
+               kill -0 "$load" 2>/dev/null; then
+              ((passed+=1))
+              record iterations.log printf 'Iteration %s passed\n' "$i"
+            else
+              ((failed+=1))
+              record iterations.log printf 'Iteration %s failed\n' "$i"
+              if ! kill -0 "$load" 2>/dev/null; then break; fi
+            fi
+          done
+          record iterations.log printf 'Iterations requested: %s, passed: %s, failed: %s\n' "$REPEAT" "$passed" "$failed"
+          (( passed == REPEAT && failed == 0 ))
+
+      - name: Summarize host and Cargo test population
+        if: ${{ always() }}
+        env:
+          LANE_OUTCOME: ${{ steps.lane.outcome }}
+          WITNESS_OUTCOME: ${{ steps.witness.outcome }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          shopt -s nullglob
+          files=("$logs"/tests-*.log)
+          population() {
+            awk -v filter="$FILTER" -v suite="$SUITE" '
+              FNR == 1 && NR > 1 { if (started != finished) incomplete = 1; started = finished = 0 }
+              /^[[:space:]]*Running[[:space:]]/ { started++; all_started++ }
+              /^test result: / {
+                finished++; all_finished++
+                passed += $4; failed += $6; ignored += $8
+                file_run[FILENAME] += $4 + $6
+              }
+              /^test .* \.\.\. (ok|FAILED)$/ && (filter == "" || index(substr($0, 6, match($0, / \.\.\. /) - 6), filter)) {
+                matched++
+              }
+              END {
+                printf "Test binaries started: %d\nTest binaries finished: %d\n", all_started, all_finished
+                printf "Tests run (completed): %d\nPassed: %d\nFailed: %d\nIgnored: %d\n", passed+failed, passed, failed, ignored
+            if (incomplete || started != finished) print "One or more test binaries did not report a result."
+                bad = incomplete || started != finished || failed || passed+failed == 0
+                if (suite == "test-kvm" && filter != "" && !matched) {
+                  print "No executed tests matched the requested filter."
+                  bad = 1
+                }
+                if (suite == "witness") {
+                  for (file in file_run) if (file_run[file] != 1) bad = 1
+                }
+                exit (bad ? 1 : 0)
+              }
+            ' "$@"
+          }
+          status=0
+          record population.log population "${files[@]:-/dev/null}" || status=$?
+          timing 'Summarize test population' "$SECONDS"
+          {
+            printf '## x86 KVM — %s\n\n```text\n' "$SUITE"
+            for file in host.log timing.log head.log population.log iterations.log; do
+              if [[ -f "$logs/$file" ]]; then cat "$logs/$file"; fi
+            done
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$LANE_OUTCOME" == success || "$WITNESS_OUTCOME" == success ]] && (( status != 0 )); then
+            echo '::error::Cargo test population is empty, failed, or incomplete'
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: x86-kvm-logs
+          path: ${{ runner.temp }}/kvm-logs
+          retention-days: 7
