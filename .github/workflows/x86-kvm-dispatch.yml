@@ -15,7 +15,7 @@ name: x86 KVM on demand
         description: Suite to run
         type: choice
         default: test-kvm
-        options: [test-kvm, witness, devbox]
+        options: [test-kvm, witness]
       repeat:
         description: Number of witness iterations
         type: number
@@ -23,15 +23,33 @@ name: x86 KVM on demand
   pull_request:
     paths:
       - .github/workflows/x86-kvm-dispatch.yml
+      - justfile
+      - scripts/ci/run-kvm-serial.sh
 
 permissions:
   contents: read
+
+concurrency:
+  group: x86-kvm-${{ github.event_name }}-${{ inputs.ref || github.event.pull_request.head.sha }}-${{ inputs.suite || 'test-kvm' }}-${{ inputs.filter }}
+  cancel-in-progress: false
 
 jobs:
   x86-kvm:
     # Dispatch requires repository write access, enforced by GitHub as in the
     # soft-a64 workflow. A PR known-answer run executes same-repository code.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    # TEMPORARY known-answer legs for #3235: remove before landing
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      # TEMPORARY known-answer legs for #3235: remove before landing
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' &&
+          '[{"name":"x86-kvm"},
+            {"name":"known-answer (witness)","suite":"witness","filter":"test_m01_syscall_round_trip","repeat":3},
+            {"name":"known-answer (filtered)","suite":"test-kvm","filter":"test_m01_syscall_round_trip"},
+            {"name":"known-answer (no match)","suite":"test-kvm","filter":"test_m01_syscall_round_trip_does_not_exist","expect_no_match":true}]'
+          || '[{"name":"x86-kvm"}]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
@@ -42,8 +60,9 @@ jobs:
       CARRICK_SCCACHE: "0"
       CARGO_TERM_COLOR: never
       CARRICK_RUN_ID: gha-kvm-${{ github.run_id }}-${{ github.run_attempt }}
-      SUITE: ${{ inputs.suite || 'test-kvm' }}
-      FILTER: ${{ inputs.filter }}
+      SUITE: ${{ matrix.suite || inputs.suite || 'test-kvm' }}
+      FILTER: ${{ matrix.filter || inputs.filter }}
+      REPEAT: ${{ matrix.repeat || inputs.repeat }}
     steps:
       - name: Check hosted KVM
         run: |
@@ -128,19 +147,20 @@ jobs:
             echo core | sudo tee /proc/sys/kernel/core_pattern > /dev/null || return 75
             [[ $(cat /proc/sys/kernel/core_pattern) == core ]] ||
               { echo "::error title=Infrastructure::core_pattern stayed $(cat /proc/sys/kernel/core_pattern)"; return 75; }
-            local tmp="$RUNNER_TEMP/tmpfs"
-            mkdir -p "$tmp" &&
-              sudo mount -t tmpfs -o size=6g,mode=1777 carrick-tmp "$tmp" || return 75
-            echo "TMPDIR=$tmp" >> "$GITHUB_ENV"
+            local TMPDIR="$RUNNER_TEMP/tmpfs"
+            mkdir -p "$TMPDIR" &&
+              sudo mount -t tmpfs -o size=6g,mode=1777 carrick-tmp "$TMPDIR" || return 75
+            echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
             printf 'THP enabled: %s\n' "$(cat "$thp/enabled")"
             printf 'THP defrag: %s\n' "$(cat "$thp/defrag")"
             printf 'core_pattern: %s\n' "$(cat /proc/sys/kernel/core_pattern)"
             printf 'RLIMIT_CORE soft/hard: %s/%s\n' "$(ulimit -c)" "$(ulimit -Hc)"
-            printf 'TMPDIR: %s (%s)\n' "$tmp" "$(stat -f -c %T "$tmp")"
+            printf 'TMPDIR: %s (%s)\n' "$TMPDIR" "$(stat -f -c %T "$TMPDIR")"
             printf 'Workspace filesystem: %s\n' "$(stat -f -c %T "$GITHUB_WORKSPACE")"
             printf 'vm.overcommit_memory: %s\n' "$(cat /proc/sys/vm/overcommit_memory)"
             printf 'Unprivileged user namespaces: %s\n' \
               "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a) (apparmor restriction)"
+            df -h "$TMPDIR" || return 75
             free -m
           }
           status=0
@@ -154,7 +174,6 @@ jobs:
         id: target
         env:
           REQUESTED_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref }}
-          REPEAT: ${{ inputs.repeat }}
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
           # shellcheck disable=SC2329 # invoked indirectly, through `record target.log validate`
@@ -168,7 +187,6 @@ jobs:
               echo '::error::Expected a branch name or full commit SHA in this repository'
               return 1
             fi
-            # just interpolates its variadic arguments as shell text.
             if [[ -n "$FILTER" && ! "$FILTER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_:.-]*$ ]]; then
               echo '::error::Filter must be a Rust test name or a substring using letters, digits, underscores, colons, dots or hyphens'
               return 1
@@ -180,10 +198,6 @@ jobs:
                   echo '::error::Witness requires a test name and a positive integer repeat count'
                   return 1
                 fi
-                ;;
-              devbox)
-                echo '::error title=Infrastructure::Dev-box parity needs the agy-director parity runner and its pinned native Docker oracle receipts (go-hello, go-real, pip, npm, shell). The hosted checkout has workload definitions but no parity runner or admitted oracle receipts.'
-                return 75
                 ;;
               *) echo '::error::Unknown suite'; return 1 ;;
             esac
@@ -246,43 +260,6 @@ jobs:
           args=()
           if [[ -n "$FILTER" ]]; then
             args=("$FILTER")
-            # Current justfiles append serial_host as a second Cargo positional
-            # argument. Cargo accepts one. List that sub-pass and forward the
-            # intersection as exact libtest arguments.
-            export KVM_REAL_CARGO KVM_SERIAL_LOG
-            KVM_REAL_CARGO=$(command -v cargo)
-            KVM_SERIAL_LOG="$logs/serial-selection.log"
-            mkdir -p "$RUNNER_TEMP/kvm-filter-bin"
-            cat > "$RUNNER_TEMP/kvm-filter-bin/cargo" <<'BASH'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          args=("$@")
-          if (( $# >= 2 )) && [[ "${args[-1]}" == serial_host && "${args[-2]}" == "$FILTER" ]]; then
-            base=("${args[@]:0:$#-2}")
-            if listing=$(
-              if "$KVM_REAL_CARGO" "${base[@]}" serial_host -- --list 2>&1 | tee -a "$KVM_SERIAL_LOG"; then
-                exit 0
-              else
-                codes=("${PIPESTATUS[@]}")
-                if (( codes[1] != 0 )); then exit "${codes[1]}"; fi
-                exit "${codes[0]}"
-              fi
-            ); then
-              matches=()
-              while IFS= read -r line; do
-                if [[ "$line" == *"$FILTER"*': test' ]]; then matches+=("${line%: test}"); fi
-              done <<< "$listing"
-              if (( ${#matches[@]} == 0 )); then exit 0; fi
-              exec "$KVM_REAL_CARGO" "${base[@]}" -- --exact "${matches[@]}"
-            else
-              printf '%s\n' "$listing" >&2
-              exit 1
-            fi
-          fi
-          exec "$KVM_REAL_CARGO" "$@"
-          BASH
-            chmod +x "$RUNNER_TEMP/kvm-filter-bin/cargo"
-            export PATH="$RUNNER_TEMP/kvm-filter-bin:$PATH"
           fi
           status=0
           record tests-lane.log just test-kvm "${args[@]}" || status=$?
@@ -301,9 +278,21 @@ jobs:
             record witness-build.log cargo build --release \
               --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
               --target x86_64-unknown-linux-musl
-          record witness-list.log cargo test --locked -p carrick-vmm-kvm --lib --bins --tests -- --list
-          if [[ $(grep -Fxc -- "$FILTER: test" "$logs/witness-list.log") != 1 ]]; then
-            record witness-selection.log echo '::error::Witness filter must select exactly one KVM test'
+          platform_features=$(just --evaluate _platform_features)
+          selections=$(just xtask test-lanes args --lane kvm --platform-features "$platform_features")
+          matches=0
+          while IFS= read -r selection; do
+            [[ -n "$selection" ]] || continue
+            read -r -a args <<< "$selection"
+            record witness-list.log cargo test --locked "${args[@]}" -- --list > "$RUNNER_TEMP/witness-list"
+            count=$(awk -v name="$FILTER: test" '$0 == name { count++ } END { print count+0 }' "$RUNNER_TEMP/witness-list")
+            if (( count > 0 )); then
+              matches=$((matches + count))
+              printf '%s\n' "$selection" > "$RUNNER_TEMP/witness-selection"
+            fi
+          done <<< "$selections"
+          if (( matches != 1 )); then
+            record witness-selection.log printf '::error::Witness name must select exactly one KVM test (found %s)\n' "$matches"
             exit 1
           fi
 
@@ -313,9 +302,9 @@ jobs:
         timeout-minutes: 65
         env:
           CARRICK_ALLOW_LOAD: "1"
-          REPEAT: ${{ inputs.repeat }}
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
+          read -r -a args < "$RUNNER_TEMP/witness-selection"
           fifo="$RUNNER_TEMP/kvm-stress.fifo"
           mkfifo "$fifo"
           tee -a "$logs/stress.log" < "$fifo" &
@@ -339,7 +328,7 @@ jobs:
           for ((i=1; i<=REPEAT; i++)); do
             log="tests-witness-$i.log"
             if kill -0 "$load" 2>/dev/null &&
-               record "$log" cargo test --locked -p carrick-vmm-kvm --lib --bins --tests \
+               record "$log" cargo test --locked "${args[@]}" \
                  -- --exact --include-ignored "$FILTER" &&
                awk '/^test result: / { passed += $4; failed += $6 }
                     END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
@@ -356,6 +345,8 @@ jobs:
           (( passed == REPEAT && failed == 0 ))
 
       - name: Summarize host and Cargo test population
+        id: population
+        continue-on-error: ${{ matrix.expect_no_match == true }}
         if: ${{ always() }}
         env:
           LANE_OUTCOME: ${{ steps.lane.outcome }}
@@ -374,7 +365,7 @@ jobs:
           population() {
             awk -v filter="$FILTER" -v suite="$SUITE" '
               FNR == 1 && NR > 1 { if (started != finished) incomplete = 1; started = finished = 0 }
-              /^[[:space:]]*Running[[:space:]]/ { started++; all_started++ }
+              /^[[:space:]]*Running[[:space:]]+[^[:space:]`].* \([^()]+\)$/ { started++; all_started++ }
               /^test result: / {
                 finished++; all_finished++
                 passed += $4; failed += $6; ignored += $8
@@ -386,10 +377,11 @@ jobs:
               END {
                 printf "Test binaries started: %d\nTest binaries finished: %d\n", all_started, all_finished
                 printf "Tests run (completed): %d\nPassed: %d\nFailed: %d\nIgnored: %d\n", passed+failed, passed, failed, ignored
-            if (incomplete || started != finished) print "One or more test binaries did not report a result."
+                if (incomplete || started != finished) print "One or more test binaries did not report a result."
                 bad = incomplete || started != finished || failed || passed+failed == 0
                 if (suite == "test-kvm" && filter != "" && !matched) {
                   print "No executed tests matched the requested filter."
+                  if (!incomplete && started == finished && !failed) exit 2
                   bad = 1
                 }
                 if (suite == "witness") {
@@ -410,13 +402,30 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "$LANE_OUTCOME" == success || "$WITNESS_OUTCOME" == success ]] && (( status != 0 )); then
-            echo '::error::Cargo test population is empty, failed, or incomplete'
+            if (( status == 2 )) && grep -Fxq 'No executed tests matched the requested filter.' "$logs/population.log"; then
+              echo 'reason=no-match' >> "$GITHUB_OUTPUT"
+              echo '::error::No executed tests matched the requested filter.'
+            else
+              echo '::error::Cargo test population is empty, failed, or incomplete'
+            fi
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Verify the zero-match leg failed the population check
+        if: ${{ always() && matrix.expect_no_match == true }}
+        env:
+          LANE_OUTCOME: ${{ steps.lane.outcome }}
+          POPULATION_OUTCOME: ${{ steps.population.outcome }}
+          POPULATION_REASON: ${{ steps.population.outputs.reason }}
+        run: |
+          if [[ "$LANE_OUTCOME" != success || "$POPULATION_OUTCOME" != failure || "$POPULATION_REASON" != no-match ]]; then
+            echo '::error::Expected a successful KVM lane followed by a zero-match population failure'
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ always() }}
         with:
-          name: x86-kvm-logs
+          name: x86-kvm-logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/kvm-logs
           retention-days: 7
