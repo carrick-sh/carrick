@@ -92,7 +92,9 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedAdapterOperationTake = 74,
     NativeServiceQuarantinedAdapterOperationRestore = 75,
     NativeServiceQuarantinedHostCompletionQueue = 76,
-    NativeServiceQuarantinedParkRefused = 77,
+    /// A service park refused with `ObjectWaitError::Occupied` and no host
+    /// request (#3247). Each refusal error and park site has its own reason.
+    NativeServiceQuarantinedServiceParkOccupied = 77,
     NativeServiceQuarantinedParkResultMissing = 78,
     NativeServiceQuarantinedRetainOperation = 79,
     NativeServiceQuarantinedRequeueRefused = 80,
@@ -190,6 +192,15 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedForkAbortLoan = 172,
     NativeServiceQuarantinedForkSettleCustody = 173,
     NativeServiceQuarantinedNoticePublishDuplicate = 174,
+    NativeServiceQuarantinedServiceParkBusy = 175,
+    NativeServiceQuarantinedServiceParkStale = 176,
+    NativeServiceQuarantinedServiceParkChanged = 177,
+    NativeServiceQuarantinedServiceParkExhausted = 178,
+    NativeServiceQuarantinedNoticeParkBusy = 179,
+    NativeServiceQuarantinedNoticeParkStale = 180,
+    NativeServiceQuarantinedNoticeParkChanged = 181,
+    NativeServiceQuarantinedNoticeParkOccupied = 182,
+    NativeServiceQuarantinedNoticeParkExhausted = 183,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
 }
@@ -261,7 +272,7 @@ impl EntryBindingFatalReason {
             74 => Some(Self::NativeServiceQuarantinedAdapterOperationTake),
             75 => Some(Self::NativeServiceQuarantinedAdapterOperationRestore),
             76 => Some(Self::NativeServiceQuarantinedHostCompletionQueue),
-            77 => Some(Self::NativeServiceQuarantinedParkRefused),
+            77 => Some(Self::NativeServiceQuarantinedServiceParkOccupied),
             78 => Some(Self::NativeServiceQuarantinedParkResultMissing),
             79 => Some(Self::NativeServiceQuarantinedRetainOperation),
             80 => Some(Self::NativeServiceQuarantinedRequeueRefused),
@@ -359,6 +370,15 @@ impl EntryBindingFatalReason {
             172 => Some(Self::NativeServiceQuarantinedForkAbortLoan),
             173 => Some(Self::NativeServiceQuarantinedForkSettleCustody),
             174 => Some(Self::NativeServiceQuarantinedNoticePublishDuplicate),
+            175 => Some(Self::NativeServiceQuarantinedServiceParkBusy),
+            176 => Some(Self::NativeServiceQuarantinedServiceParkStale),
+            177 => Some(Self::NativeServiceQuarantinedServiceParkChanged),
+            178 => Some(Self::NativeServiceQuarantinedServiceParkExhausted),
+            179 => Some(Self::NativeServiceQuarantinedNoticeParkBusy),
+            180 => Some(Self::NativeServiceQuarantinedNoticeParkStale),
+            181 => Some(Self::NativeServiceQuarantinedNoticeParkChanged),
+            182 => Some(Self::NativeServiceQuarantinedNoticeParkOccupied),
+            183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
 
@@ -453,6 +473,11 @@ pub struct ArmEntryFatalRecord {
     pub incarnation_after: u64,
     pub claim: Claim,
     pub claim_after: Claim,
+    /// The record's object-wait registration (queue link and owned
+    /// operation), and its futex entry count: the state a refused park's
+    /// admission reads (#3247).
+    pub wait: Option<carrick_sched_core::object_wait::ObjectWaitCensus>,
+    pub entries: u32,
 }
 
 /// Small host-side snapshot rendered into the existing fixed fatal record.
@@ -544,6 +569,8 @@ impl ArmEntryBindingFatal {
                     claim,
                     claim_after: record.claim(),
                     incarnation_after: record.incarnation(),
+                    wait: record.object_wait_census(),
+                    entries: record.entry_count(),
                 }
             });
         Self {
@@ -561,7 +588,7 @@ impl ArmEntryBindingFatal {
         }
     }
 }
-// Keep every custody field in the fixed 1024-byte sink. Flags are 0/1;
+// Keep every custody field in the fixed carrick-fatal message sink. Flags are 0/1;
 // long variants avoid Debug's whitespace, slot wrappers and boolean words.
 // `host_req` is the complete host_requested flag, not omitted custody state.
 struct CompactClaim(Claim);
@@ -671,7 +698,19 @@ impl fmt::Display for ArmEntryBindingFatal {
                 record.incarnation_after,
                 CompactClaim(record.claim),
                 CompactClaim(record.claim_after)
-            ),
+            )
+            .and_then(|()| match record.wait {
+                None => write!(f, " wait=none entries={}", record.entries),
+                Some(wait) => write!(
+                    f,
+                    " wait=q:{},g:{:#x},op:{:#x}/{:#x} entries={}",
+                    wait.queue,
+                    wait.generation,
+                    wait.operation,
+                    wait.operation_generation,
+                    record.entries
+                ),
+            }),
         }
     }
 }
@@ -684,7 +723,7 @@ mod tests {
 
     #[test]
     fn fatal_detail_round_trip_and_formatter() {
-        for raw in (1..=48).chain(60..=174).chain(200..=201) {
+        for raw in (1..=48).chain(60..=183).chain(200..=201) {
             let reason = EntryBindingFatalReason::from_raw(raw).unwrap();
             for (line, column) in [(0, 0), (1646, 9), (u32::MAX, u32::MAX)] {
                 let detail = EntryBindingFatalDetail {
@@ -703,8 +742,8 @@ mod tests {
             "reason=MissingNativeFrame at=1646:9"
         );
         assert_eq!(
-            format!("{}", FatalDetail(Some(175), Some(0))),
-            "reason=unknown(0xaf) at=0:0"
+            format!("{}", FatalDetail(Some(184), Some(0))),
+            "reason=unknown(0xb8) at=0:0"
         );
         assert_eq!(
             format!("{}", FatalDetail(None, None)),
@@ -864,9 +903,26 @@ mod tests {
             "generation=0x0",
             "birth=0x67",
             "custody=Free",
+            "wait=none entries=0",
         ] {
             assert!(text.contains(field), "missing {field}: {text}");
         }
+        // A refused park's admission state is in the record (#3247): its
+        // object-queue link, owned operation and futex entries.
+        let mut enrolled = capture;
+        let record_view = enrolled.record.as_mut().unwrap();
+        record_view.wait = Some(carrick_sched_core::object_wait::ObjectWaitCensus {
+            queue: 3,
+            generation: 5,
+            operation: 7,
+            operation_generation: 5,
+        });
+        record_view.entries = 2;
+        let text = format!("{enrolled}");
+        assert!(
+            text.ends_with("wait=q:3,g:0x5,op:0x7/0x5 entries=2"),
+            "{text}"
+        );
         // Diagnostic observation neither acquires nor edits custody.
         assert_eq!(zone.record(record).identity(), identity);
         assert_eq!(zone.record(record).claim(), crate::Claim::Free);
@@ -895,6 +951,58 @@ mod tests {
         let observed = current.record.unwrap();
         assert_eq!(observed.source, ArmEntryRecordSource::Current);
         assert!(matches!(observed.claim, crate::Claim::OnCpu { slot: owner, .. } if owner == slot));
+    }
+
+    /// A refused park's admission reads the record's object-wait link, its
+    /// owned operation and its futex entries; the fatal report carries the
+    /// real values read from the zone, never a default (#3247).
+    #[test]
+    fn entry_binding_fatal_capture_reports_the_records_object_wait_state() {
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+        let zone = zone();
+        let slot = crate::SlotId::new(0);
+        let record = zone
+            .current_or_new(
+                slot,
+                crate::ThreadIdentity {
+                    tid: 42,
+                    serial: 103,
+                    mm: 9,
+                    ..crate::ThreadIdentity::default()
+                },
+            )
+            .unwrap();
+        let key = ObjectWaitKey::new(3, 5).unwrap();
+        let completion = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, _>| {
+            let _ = owned.into_parts();
+        };
+        zone.bind_object_wait(key, &carrick_sched_core::ShortLockSpin, &completion)
+            .unwrap();
+        let guard = zone
+            .object_wait(key, &carrick_sched_core::ShortLockSpin, &completion)
+            .unwrap();
+        let snapshot = guard.snapshot();
+        guard
+            .park(snapshot, record, OperationToken::new(7, 5).unwrap())
+            .unwrap();
+        drop(guard);
+        let capture = ArmEntryBindingFatal::capture(
+            ArmEntryFatalRegisters::default(),
+            &crate::TrapFrame::default(),
+            binding(),
+            &zone,
+            slot,
+        );
+        let observed = capture.record.unwrap();
+        assert_eq!(observed.id, record);
+        let wait = observed.wait.expect("the parked record's registration");
+        assert_eq!((wait.queue, wait.operation), (3, 7));
+        assert_eq!(observed.entries, 0);
+        let text = format!("{capture}");
+        assert!(
+            text.ends_with("wait=q:3,g:0x5,op:0x7/0x5 entries=0"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -973,6 +1081,13 @@ mod tests {
         let observed = capture.record.as_mut().unwrap();
         observed.incarnation = u64::MAX;
         observed.incarnation_after = u64::MAX;
+        observed.wait = Some(carrick_sched_core::object_wait::ObjectWaitCensus {
+            queue: u32::MAX,
+            generation: u64::MAX,
+            operation: u64::MAX,
+            operation_generation: u64::MAX,
+        });
+        observed.entries = u32::MAX;
         observed.id =
             crate::RecordId::from_raw(carrick_sched_core::ZONE_RECORDS as u32 - 1).unwrap();
         observed.source = ArmEntryRecordSource::Current;
@@ -1016,11 +1131,12 @@ mod tests {
             let observed = capture.record.as_mut().unwrap();
             observed.claim = claim;
             observed.claim_after = claim;
-            for reason in (1..=48).chain([60, 200, 201, u64::MAX]) {
+            // Every named reason, the longest included, and an unknown one.
+            for reason in (1..=48).chain(60..=183).chain([200, 201, u64::MAX]) {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
                 assert!(
-                    text.len() <= 1024,
+                    text.len() <= carrick_fatal::MAX_MESSAGE_LEN,
                     "fatal sink truncates {} bytes: {text}",
                     text.len()
                 );
