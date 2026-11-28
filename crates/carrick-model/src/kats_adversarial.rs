@@ -4,8 +4,8 @@ use std::vec::Vec;
 
 use crate::explore::{Bound, Coverage, Protocol, explore, replay, replay_to};
 use crate::kats::{
-    CounterOverflow, Deadlock, Never, Race2, RaceOp, SlotOp, StaleObservation, VanishedPublisher,
-    WrongObject, bump, killed_by,
+    CounterOverflow, Deadlock, Never, PairOp, Race2, RaceOp, SlotOp, StaleObservation,
+    VanishedPublisher, WrongObject, bump, killed_by,
 };
 use crate::ledger::{Facts, WaitLedger};
 use crate::toy::{AdversarialMutant, Mutant, Op as ToyOp, Toy};
@@ -2025,4 +2025,243 @@ fn a_between_step_advance_cannot_fund_an_actors_own_rerun() {
     )
     .expect_err("actor 0 cannot fund its own rerun through the adapter");
     assert_eq!(invariant, I4, "{why}");
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+struct StealState {
+    queued: bool,
+    requeued: bool,
+    stolen: bool,
+    kick_owed: bool,
+    taken: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum StealOp {
+    Scan,
+    Requeue,
+    Kick,
+    Steal,
+    Restore,
+}
+
+/// The requeue of KAT 15 with a third actor that takes the item back and
+/// returns it, forever. `cancels_kick`: the steal also withdraws the kick
+/// the requeue owed (and the return re-arms it), so under weak fairness on
+/// the kick (a `Finish` runs if it stays enabled) the steal-and-return
+/// cycle starves the scan: the kick is never continuously enabled.
+struct StolenKick {
+    cancels_kick: bool,
+}
+
+impl Protocol for StolenKick {
+    type State = StealState;
+    type Op = StealOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-stolen-kick";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
+    fn init(&self) -> StealState {
+        StealState::default()
+    }
+    fn enabled(&self, s: &StealState, out: &mut Vec<StealOp>) {
+        if !s.taken {
+            out.push(StealOp::Scan);
+        }
+        if !s.requeued {
+            out.push(StealOp::Requeue);
+        }
+        if s.kick_owed {
+            out.push(StealOp::Kick);
+        }
+        if s.queued && !s.taken {
+            out.push(StealOp::Steal);
+        }
+        if s.stolen {
+            out.push(StealOp::Restore);
+        }
+    }
+    fn actor(&self, op: StealOp) -> usize {
+        match op {
+            StealOp::Scan => 0,
+            StealOp::Requeue | StealOp::Kick => 1,
+            StealOp::Steal | StealOp::Restore => 2,
+        }
+    }
+    fn kind(&self, op: StealOp) -> OpKind {
+        match op {
+            StealOp::Kick => OpKind::Finish(Effects::publish(W)),
+            _ => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        s: &mut StealState,
+        op: StealOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        Ok(match op {
+            StealOp::Scan if s.queued => {
+                s.queued = false;
+                s.taken = true;
+                Class::Done
+            }
+            StealOp::Scan => Class::NotNow(W.at(ledger.epoch(W))),
+            StealOp::Requeue => {
+                s.queued = true;
+                s.requeued = true;
+                s.kick_owed = true;
+                Class::Done
+            }
+            StealOp::Kick => {
+                s.kick_owed = false;
+                s.revision += 1;
+                ledger.publish(W, s.revision);
+                Class::Done
+            }
+            StealOp::Steal => {
+                s.queued = false;
+                s.stolen = true;
+                if self.cancels_kick {
+                    s.kick_owed = false;
+                }
+                Class::Done
+            }
+            StealOp::Restore => {
+                s.queued = true;
+                s.stolen = false;
+                s.kick_owed = true;
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &StealState) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &StealState, _: StealOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Ruling 2 (weak fairness on an owed kick). Expect I1 at Steal, step 3:
+/// the kick R1 counted as delivering the scan's wake is withdrawn before
+/// it runs, so it is not in flight and the scan's wake is lost.
+#[test]
+fn a_kick_withdrawn_before_it_runs_is_a_lost_wakeup() {
+    let p = StolenKick { cancels_kick: true };
+    assert_eq!(killed_by(&p, Bound::depth(8), I1), 3);
+    rejects_schedule(
+        &p,
+        &[0, 0, 1],
+        &[StealOp::Scan, StealOp::Requeue, StealOp::Steal],
+        I1,
+    );
+}
+
+/// The twin: a steal that leaves the kick enabled owes the scan nothing
+/// new. Expect acceptance, the kick delivered across the steal.
+#[test]
+fn a_kick_that_stays_enabled_across_a_steal_is_still_in_flight() {
+    let p = StolenKick {
+        cancels_kick: false,
+    };
+    let bound = Bound::depth(8);
+    explore(&p, bound).expect("the kick stays enabled until it runs");
+    let trace = replay(&p, &[0, 0, 1, 0], bound).expect("the kick wakes the scan after the steal");
+    assert!(trace.iter().map(|step| step.op).eq([
+        StealOp::Scan,
+        StealOp::Requeue,
+        StealOp::Steal,
+        StealOp::Kick
+    ]));
+}
+
+const STATS: ObjectId = ObjectId(7);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ShellOp {
+    Model(PairOp),
+    Stat,
+    Corrupt,
+}
+
+/// KAT 8's deadlock beside a spectator that reads a statistics object, and
+/// a shell that may corrupt it: the spectator's read of the corrupted
+/// object is `Broken` and ends that world. The two waiters are stranded in
+/// every corruption-free state, whatever a corruption elsewhere does.
+struct CorruptibleDeadlock;
+
+impl Protocol for CorruptibleDeadlock {
+    type State = bool;
+    type Op = ShellOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-corruptible-deadlock";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
+    fn init(&self) -> bool {
+        false
+    }
+    fn enabled(&self, corrupt: &bool, out: &mut Vec<ShellOp>) {
+        out.push(ShellOp::Model(PairOp::WaitForOne));
+        out.push(ShellOp::Model(PairOp::WaitForZero));
+        out.push(ShellOp::Stat);
+        if !*corrupt {
+            out.push(ShellOp::Corrupt);
+        }
+    }
+    fn actor(&self, op: ShellOp) -> usize {
+        match op {
+            ShellOp::Model(op) => Deadlock.actor(op),
+            ShellOp::Stat => 9,
+            ShellOp::Corrupt => 8,
+        }
+    }
+    fn kind(&self, op: ShellOp) -> OpKind {
+        match op {
+            ShellOp::Corrupt => OpKind::Corrupt(STATS),
+            _ => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        corrupt: &mut bool,
+        op: ShellOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        Ok(match op {
+            ShellOp::Model(op) => Deadlock.step(&mut crate::kats::Pair, op, ledger)?,
+            ShellOp::Stat if *corrupt => Class::Broken,
+            ShellOp::Stat => Class::Done,
+            ShellOp::Corrupt => {
+                *corrupt = true;
+                Class::Done
+            }
+        })
+    }
+    fn check(&self, _: &bool) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &bool, op: ShellOp, object: ObjectId) -> bool {
+        op == ShellOp::Stat && object == STATS
+    }
+}
+
+/// Fable audit P0-A. Expect stranded I4 at the first park: an ended world
+/// reachable through a corruption frees no waiter in the states before it.
+#[test]
+fn a_stranded_waiter_is_not_excused_by_a_reachable_corruption() {
+    assert_eq!(killed_by(&CorruptibleDeadlock, Bound::depth(8), I4), 1);
 }
