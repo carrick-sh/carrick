@@ -117,3 +117,100 @@ fn serial_host_native_root_ring_syscall_enters_the_process_once() {
         );
     }
 }
+
+/// What one return-window run observed.
+struct WindowRun {
+    exit_code: i32,
+    syscall_return_entries: u64,
+}
+
+fn run_window(flag: &str) -> WindowRun {
+    let elf = kvm_pool_fixture::assemble_fixture("native_return_window_signal.S", &[flag]);
+    let outcome = kvm_pool_fixture::run_instrumented_pool_fixture(&elf, 256);
+    let counters = outcome
+        .physical
+        .syscall_counters()
+        .expect("guest kernel counters");
+    WindowRun {
+        exit_code: outcome.run.exit_code,
+        syscall_return_entries: counters.process_entries[ProcessEntrySite::SyscallReturn as usize]
+            .load(Ordering::Relaxed),
+    }
+}
+
+/// The native oracle: on the host kernel, a SIGUSR1 the thread sends itself
+/// with `tgkill` is pending at that syscall's return to user, and its
+/// handler has run before the next user instruction (exit 0).
+fn native_window_oracle() {
+    let elf =
+        kvm_pool_fixture::assemble_fixture("native_return_window_signal.S", &["-DNATIVE_ORACLE=1"]);
+    let path = std::env::temp_dir().join(format!("carrick-return-window-{}", std::process::id()));
+    std::fs::write(&path, &elf).expect("write the native oracle");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the native oracle executable");
+    let status = std::process::Command::new(&path)
+        .status()
+        .expect("run the native oracle");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "native oracle: a signal pending at a syscall's return runs its handler before the next \
+         instruction (61 = one syscall late, 62 = never)"
+    );
+}
+
+fn assert_window_delivered(run: &WindowRun, what: &str) {
+    eprintln!(
+        "{what}: exit={} syscall_return_entries={}",
+        run.exit_code, run.syscall_return_entries
+    );
+    assert_eq!(
+        run.exit_code, 0,
+        "{what}: the caught SIGUSR1 must run its handler at this return, as native does \
+         (61 = delivered one syscall late, 62 = never, 63 = before the window, 91 = a syscall \
+         failed)"
+    );
+    assert!(
+        run.syscall_return_entries >= 1,
+        "IncompleteMeasurement: {what}: the return checkpoint never entered the process \
+         ({} syscall-return entries)",
+        run.syscall_return_entries
+    );
+}
+
+/// #3229 race witness 1: the window syscall rings its post-dispatch
+/// `WORK_PORT` doorbell, and after it a caught SIGUSR1 for the returning
+/// member enters the shared signal ingress queue, with the owner's pending
+/// set still empty. The return-work word, read after the doorbell, owes
+/// `INGRESS`, so the checkpoint drains it and the handler runs at this
+/// return. A gate that skipped the ingress queue delivers it one syscall
+/// late (exit 61).
+#[test]
+fn serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return() {
+    const TEST: &str = "serial_host_ingress_signal_after_the_return_doorbell_runs_at_that_return";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(60))
+    {
+        return;
+    }
+    native_window_oracle();
+    let run = run_window("-DWINDOW_INGRESS=1");
+    assert_window_delivered(&run, "ingress after the return doorbell");
+}
+
+/// #3229 race witness 2: a signal is admitted to the member's owner after
+/// its syscall's dispatch, with the ingress queue empty, as a sibling's
+/// `kill` lands between the two. The return-work word owes `SIGNAL_OWNER`
+/// and the handler runs at this return. A gate that skipped the owner
+/// delivers it one syscall late (exit 61).
+#[test]
+fn serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return() {
+    const TEST: &str = "serial_host_owner_signal_admitted_after_dispatch_runs_at_that_return";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(60))
+    {
+        return;
+    }
+    native_window_oracle();
+    let run = run_window("-DWINDOW_OWNER=1");
+    assert_window_delivered(&run, "owner admission after dispatch");
+}
