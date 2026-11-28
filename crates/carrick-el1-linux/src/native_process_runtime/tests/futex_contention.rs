@@ -491,8 +491,9 @@ fn busy_once_episode<C: ProcessContext + 'static, B: carrick_mmu_core::owner_mmu
 /// #3191: the futex word's bucket is a short section, so a wait that finds
 /// it held waits for the holder and then decides, never declining. Another
 /// thread holds the exact bucket while the production adapter serves an
-/// untimed FUTEX_WAIT on an unchanged word: the call must not return while
-/// the bucket is held, and after the release it reads the word once, under
+/// untimed FUTEX_WAIT on an unchanged word. The holder releases only after
+/// the adapter's acquisition is counted contended: the call must not have
+/// returned by then, and after the release it reads the word once, under
 /// the bucket, and parks on it, with no run failure.
 #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
 fn held_bucket_episode<
@@ -503,7 +504,6 @@ fn held_bucket_episode<
 ) {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
-    use std::time::Duration;
     let fixture = Fixture::<C>::new::<B>(&make);
     let zone = fixture.zone;
     assert!(zone.mark_native_owned(fixture.record.id));
@@ -542,18 +542,20 @@ fn held_bucket_episode<
         .expect("aligned private key");
     // The fixture's process MM is 1.
     let bucket = ZoneTables::<C>::bucket_of_with_context(1, key.scheduler_address());
-    let entering = AtomicBool::new(false);
     let returned = AtomicBool::new(false);
     let (held_tx, held_rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let (entering, returned) = (&entering, &returned);
+        let returned = &returned;
         let holder = scope.spawn(move || {
             let guard = zone.short_lock(bucket, &ShortLockSpin);
+            let before = zone.counters.bucket_contentions.load(Ordering::Acquire);
             held_tx.send(()).expect("held");
-            while !entering.load(Ordering::Acquire) {
+            // Busy once: release only after the adapter's own acquisition
+            // has found this bucket held (a counted contention event), so
+            // the call is inside its wait when the holder lets go.
+            while zone.counters.bucket_contentions.load(Ordering::Acquire) == before {
                 std::thread::yield_now();
             }
-            std::thread::sleep(Duration::from_millis(500));
             let early = returned.load(Ordering::Acquire);
             drop(guard);
             early
@@ -570,7 +572,6 @@ fn held_bucket_episode<
                 &mut service,
             )
             .unwrap();
-        entering.store(true, Ordering::Release);
         let outcome = entry.native_futex(call, &mut copy);
         returned.store(true, Ordering::Release);
         assert!(

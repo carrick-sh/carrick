@@ -375,7 +375,7 @@ mod process_exit_tests {
     #[test]
     #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
     fn child_wait_guard_on_a_held_bucket_waits_for_the_release() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::Ordering;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -389,17 +389,19 @@ mod process_exit_tests {
             std::boxed::Box::from_raw(pointer)
         };
         let held = record.lock(&zone);
-        let entering = AtomicBool::new(false);
+        let before = zone.counters.bucket_contentions.load(Ordering::Acquire);
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::scope(|scope| {
-            let (zone, record, entering) = (&*zone, &record, &entering);
+            let (zone, record) = (&*zone, &record);
             scope.spawn(move || {
-                entering.store(true, Ordering::Release);
                 let second = record.lock(zone);
                 let published = Some(record.publish_exit(&second, 5));
                 done_tx.send(published).expect("report");
             });
-            while !entering.load(Ordering::Acquire) {
+            // Busy once: the contender's acquisition found the bucket held
+            // (a counted contention event). From here a waiting acquisition
+            // cannot answer until the release; main's 1024-spin refusal did.
+            while zone.counters.bucket_contentions.load(Ordering::Acquire) == before {
                 std::thread::yield_now();
             }
             match done_rx.recv_timeout(Duration::from_millis(500)) {
@@ -507,7 +509,6 @@ mod process_exit_tests {
     #[allow(clippy::disallowed_methods)] // VM-free two-actor held-bucket witness.
     fn native_futex_wait_on_a_held_bucket_waits_for_the_release_then_decides() {
         use super::*;
-        use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -527,11 +528,10 @@ mod process_exit_tests {
         .expect("aligned private key");
         let bucket = ZoneTables::bucket_of(77, key.scheduler_address());
         let held = zone.short_lock(bucket, &carrick_sched_core::ShortLockSpin);
-        let entering = AtomicBool::new(false);
+        let before = zone.counters.bucket_contentions.load(Ordering::Acquire);
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let zone = &*zone;
-            let entering = &entering;
             scope.spawn(move || {
                 let task = CurrentTask::new();
                 task.mm.key.store(77, Ordering::Release);
@@ -586,17 +586,18 @@ mod process_exit_tests {
                     // FUTEX_WAIT_PRIVATE, expecting 1 on a word reading 0.
                     args: [address, 128, 1, 0, 0, 0],
                 };
-                entering.store(true, Ordering::Release);
                 let completion = PendingFamilies::futex(&mut native);
                 done_tx
                     .send((completion, native.frame.rax as i64))
                     .expect("report");
             });
-            while !entering.load(Ordering::Acquire) {
+            // Busy once: the lane's own acquisition found the bucket held
+            // (a counted contention event). From here a waiting acquisition
+            // cannot answer until the release; main's 1024-spin refusal
+            // answered `Forward` within microseconds.
+            while zone.counters.bucket_contentions.load(Ordering::Acquire) == before {
                 std::thread::yield_now();
             }
-            // Busy: the call is inside the lane's entry, and the bucket is
-            // held. It must still be serving when the holder lets go.
             match done_rx.recv_timeout(Duration::from_millis(500)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 other => {
