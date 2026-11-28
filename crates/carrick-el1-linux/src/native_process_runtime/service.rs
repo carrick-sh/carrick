@@ -521,6 +521,9 @@ pub(super) struct PendingService<'a> {
     /// The service supplies a retained signal delivery's frame memory.
     signal_frame: bool,
     adapter: bool,
+    /// Which operation this service parks under, decided once from the
+    /// record when the row is published (#3247).
+    custody: ServiceOperationCustody,
     exec_successor: Option<Box<dyn ExecSuccessorSlot + 'a>>,
     retry_syscall_after_supply: bool,
     carrier_continuation: Option<CarrierContinuation>,
@@ -530,6 +533,37 @@ pub(super) struct PendingService<'a> {
     checkpoints_owner: bool,
     pub(super) claim: carrick_core::terminal::NativeServiceClaim<&'a ThreadLifecyclePage>,
     pub(super) control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
+}
+
+/// The operation a native service parks its member under. A record has one
+/// operation slot, and the scheduler refuses a park while it is occupied
+/// (`Occupied`), so a service never mints a second token beside an
+/// installed one (#3247).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServiceOperationCustody {
+    /// The slot was empty: the service mints its own token (record id,
+    /// request sequence), and its resume consumes that exact token.
+    Minted,
+    /// The record already held an adapter operation (a suspended IPC
+    /// operation, or a readiness set's): the service parks under it, and
+    /// leaves it installed for its owner.
+    Adopted,
+}
+
+impl ServiceOperationCustody {
+    /// Decide from the record's own operation slot, which is the only
+    /// authority: the payload's shape does not say what is installed (an
+    /// empty CarrierWork bridge can run on a member that holds a pipe
+    /// read's operation).
+    fn of_record<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        record: &carrick_sched_core::ZoneRecord<C>,
+    ) -> Self {
+        if record.has_adapter_operation() {
+            Self::Adopted
+        } else {
+            Self::Minted
+        }
+    }
 }
 
 impl PendingService<'_> {
@@ -835,7 +869,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                     });
                     fatal || pending.claim.cancellation().is_some()
                 })
-                .map(|pending| (pending.request, pending.control.clone(), pending.adapter))
+                .map(|pending| {
+                    (
+                        pending.request,
+                        pending.control.clone(),
+                        pending.custody == ServiceOperationCustody::Adopted,
+                    )
+                })
         };
         let Some((request, control, adapter)) = pending else {
             // Scalar IPC has a retained adapter token, not a host-service cell.
@@ -1274,7 +1314,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .has_adapter_operation()
             && graph
                 .service_wait(&self.record)
-                .is_none_or(|pending| pending.adapter)
+                .is_none_or(|pending| pending.custody == ServiceOperationCustody::Adopted)
     }
 
     /// Only a retained IPC operation authorizes this refusal handback. The
@@ -1523,7 +1563,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // until it reruns. Custody moves under the graph lock that
             // publishes the delivery: a sibling's close then drops both
             // together. An adapter's operation (an IPC pin) is not borrowed:
-            // its owner retires it, so the park still refuses it.
+            // its owner retires it, and the frame copy's service parks under
+            // it (`ServiceOperationCustody::Adopted`, #3247).
             let record = self.source.zone.record(self.record.id);
             if record.has_object_operation() && !record.has_adapter_operation() {
                 match carrick_core::wait::take_object_operation(
@@ -2970,6 +3011,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .root_generation(),
             );
         }
+        // The running record's slot decides the park's custody; nothing else
+        // installs an operation on it while this lane holds it.
+        let custody = ServiceOperationCustody::of_record(self.source.zone.record(self.record.id));
         self.runtime.graph.lock().insert_member_wait(
             self.record,
             MemberWait::Service(Box::new(PendingService {
@@ -2986,6 +3030,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 copyin,
                 signal_frame,
                 adapter,
+                custody,
                 exec_successor,
                 retry_syscall_after_supply,
                 carrier_continuation,
@@ -3160,19 +3205,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
 
-    fn has_adapter_operation(&self) -> bool {
+    /// Whether this member's pending service parks under the operation that
+    /// was already installed on its record when the row was published.
+    fn adopts_installed_operation(&self) -> bool {
         self.runtime
             .graph
             .lock()
             .service_wait(&self.record)
-            .is_some_and(|pending| pending.adapter)
+            .is_some_and(|pending| pending.custody == ServiceOperationCustody::Adopted)
     }
     #[inline(never)]
     fn take_preparation_operation(
         &self,
         request: &ServiceRequest,
     ) -> Result<OperationToken, NativeProcessError> {
-        if self.has_adapter_operation() {
+        if self.adopts_installed_operation() {
             let token = carrick_core::wait::take_object_operation(
                 self.source.zone,
                 self.source.slot,
@@ -3198,7 +3245,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &self,
         operation: OperationToken,
     ) -> Result<(), NativeProcessError> {
-        if self.has_adapter_operation() {
+        if self.adopts_installed_operation() {
             carrick_core::wait::restore_object_operation(
                 self.source.zone,
                 self.source.slot,
@@ -3233,7 +3280,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 NativeServiceQuarantine::HostCompletionQueue,
             ));
         }
-        let adapter = self.has_adapter_operation();
+        let adopted = self.adopts_installed_operation();
         let token = self.take_preparation_operation(request)?;
         let entry = match request.operation {
             _ if self
@@ -3353,7 +3400,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     && completion.is_none()
                     && !deferred
                     && self.host_requested_current();
-                if adapter || host_contended || deferred {
+                if adopted || host_contended || deferred {
                     self.retain_record_operation(operation)?;
                 }
                 if host_contended {
@@ -3509,7 +3556,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .lock()
             .service_wait(&self.record)?
             .request;
-        if self.has_adapter_operation() {
+        if self.adopts_installed_operation() {
             let census = self.source.zone.record(self.record.id).object_wait_census();
             if !census.is_some_and(|census| {
                 OperationToken::new(census.operation, census.operation_generation).is_some()
