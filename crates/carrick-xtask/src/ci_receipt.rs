@@ -2980,8 +2980,8 @@ impl CarriedVerdict {
 /// when the test is deleted, ignored, cfg-gated or NOT-RUN, so `test:` and
 /// `missing:` keys resolve only when the test started in a binary that
 /// finished and did not fail, or its retirement was verified; `unfinished:`
-/// only when the binary finished. Every other key class is a property of a
-/// step that ran, so its absence is the evidence.
+/// only when the binary finished. Known receipt property keys can resolve by
+/// absence from the comparison. Unknown key kinds stay carried.
 pub fn positively_resolved(key: &str, candidate: &AcceptReceipt, retired: &[String]) -> bool {
     let passed = |steps: &mut dyn Iterator<Item = &crate::accept::StepResult>, test: &str| {
         if retired.iter().any(|r| r == test) {
@@ -3019,7 +3019,14 @@ pub fn positively_resolved(key: &str, candidate: &AcceptReceipt, retired: &[Stri
             .iter()
             .any(|step| step.finished_binaries.iter().any(|b| b == bin));
     }
-    true
+    matches!(key, "dirty-checkout" | "binary-changed")
+        || key.split_once(':').is_some_and(|(kind, identity)| {
+            !identity.is_empty()
+                && matches!(
+                    kind,
+                    "step" | "unitemized" | "probe" | "leak" | "not-run" | "cleanup-unknown"
+                )
+        })
 }
 
 /// Carry the previous gate's unresolved keys into this one (#2818).
