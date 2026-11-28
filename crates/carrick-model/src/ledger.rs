@@ -95,10 +95,9 @@ pub struct WaitLedger {
     stepping: Option<Waker>,
     /// The waits the running step advanced.
     advanced: BTreeSet<WaitId>,
-    /// The waits the running step's wakes woke someone on.
-    woke: BTreeSet<WaitId>,
-    /// Whether the running step called [`Self::wake`], even on an empty queue.
-    called_wake: bool,
+    /// The waits the running step called [`Self::wake`] on, whether or not
+    /// anyone was parked there: rule 4 judges the call, not its luck.
+    called: BTreeSet<WaitId>,
 }
 
 /// A harness invariant the ledger found broken.
@@ -158,13 +157,10 @@ impl WaitLedger {
         for park in self.parked.values_mut() {
             if park.wait == wait && park.woken.is_none() {
                 park.woken = Some(waker);
-                if self.stepping.is_some() {
-                    self.woke.insert(wait);
-                }
             }
         }
         if self.stepping.is_some() {
-            self.called_wake = true;
+            self.called.insert(wait);
         }
     }
 
@@ -206,8 +202,7 @@ impl WaitLedger {
     pub(crate) fn begin_step(&mut self, actor: usize, kind: OpKind) {
         self.stepping = Some(Waker { actor, kind });
         self.advanced.clear();
-        self.woke.clear();
-        self.called_wake = false;
+        self.called.clear();
     }
 
     /// Account one step and check the step-local invariants. `before` is
@@ -222,10 +217,11 @@ impl WaitLedger {
             panic,
         } = facts;
         self.stepping = None;
-        let woke = core::mem::take(&mut self.woke);
         let advanced = core::mem::take(&mut self.advanced);
-        let called_wake = core::mem::take(&mut self.called_wake);
-        if let Some(violation) = self.violation.take() {
+        let called = core::mem::take(&mut self.called);
+        // Sticky: the ledger keeps the violation, so a later standalone
+        // `check_wakes` on it still reports it.
+        if let Some(violation) = self.violation {
             return Err(violation.into_broken());
         }
         // I5: broken is fatal, contention is not, per object.
@@ -247,13 +243,23 @@ impl WaitLedger {
             ));
         }
         if broken {
+            // A fatal step publishes, closes and wakes nothing: no effect is
+            // in force for it (only a `Done` step's are), so any touch is
+            // undeclared, even though the world ends here.
+            if let Some(&wait) = advanced.iter().chain(called.iter()).next() {
+                return Err((
+                    InvariantId::I4,
+                    format!(
+                        "actor {actor}'s {kind:?} answered Broken after touching {wait:?}: \
+                         undeclared effect on a fatal step"
+                    ),
+                ));
+            }
             self.ended = true;
             self.parked.remove(&actor);
             return Ok(());
         }
-        if matches!(class, Class::Rerun(_))
-            && (!advanced.is_empty() || !woke.is_empty() || called_wake)
-        {
+        if matches!(class, Class::Rerun(_)) && (!advanced.is_empty() || !called.is_empty()) {
             return Err((
                 InvariantId::I4,
                 format!(
@@ -268,21 +274,6 @@ impl WaitLedger {
         } else {
             Effects::NONE
         };
-        // I4: a wake is a publication's or a committed close's. A wake of a
-        // wait the step didn't advance (and didn't close) is spurious: the
-        // waiter re-probes an unmoved epoch, which is polling.
-        if let Some(&wait) = woke
-            .iter()
-            .find(|&&wait| !advanced.contains(&wait) && !effects.closes(wait))
-        {
-            return Err((
-                InvariantId::I4,
-                format!(
-                    "actor {actor}'s {kind:?} ({class:?}) woke the waiters of {wait:?} without \
-                     advancing or closing it: a spurious wake"
-                ),
-            ));
-        }
         if let (OpKind::Corrupt(object), Class::Done) = (kind, class) {
             self.corrupted.insert(object);
         }
@@ -343,10 +334,14 @@ impl WaitLedger {
             }
             Class::Done | Class::Answer(_) | Class::Broken => {}
         }
-        // Rule 4: no undeclared wait advanced or woke inside this step.
+        // Rule 4: no undeclared wait advanced, or had its wake called, inside
+        // this step (an empty queue's wake included). It subsumes the
+        // spurious wake: a wake of a wait the step neither publishes (a
+        // declared publication must advance, checked below) nor closes is
+        // undeclared, so its waiter would re-probe an unmoved epoch.
         if let Some(&wait) = advanced
             .iter()
-            .chain(woke.iter())
+            .chain(called.iter())
             .find(|&&wait| !effects.touches(wait))
         {
             return Err((

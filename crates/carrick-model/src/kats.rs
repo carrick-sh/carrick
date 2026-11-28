@@ -703,7 +703,10 @@ fn a_waiter_whose_publisher_leaves_is_stranded() {
 /// publishing its wait (or, in the second form, from inside its own "not
 /// now"), so the waiter re-probes an unmoved epoch: polling. The first
 /// checker caught only a re-probe of the same `(wait, epoch)` twice in a
-/// row, and `eb4cacbdf` only a "not now" that woke someone.
+/// row, and `eb4cacbdf` only a "not now" that woke someone. Since the
+/// round-5 pre-review, rule 4 judges the wake call itself, so the nudge is
+/// caught as an undeclared effect at the first step, before anyone parks
+/// (it was a separate spurious-wake check at depth 2).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Nudged {
     nudges: u8,
@@ -773,11 +776,13 @@ fn a_wake_without_a_publication_is_polling() {
         let counterexample = explore(&protocol, Bound::depth(5)).expect_err("a spurious wake");
         assert_eq!(counterexample.invariant, InvariantId::I4);
         assert!(
-            counterexample.violation.contains("spurious"),
+            counterexample
+                .violation
+                .contains("touched undeclared wait WaitId { key: 1"),
             "{counterexample:?}"
         );
-        // Wait parks, Nudge wakes it.
-        assert_eq!(counterexample.trace.len(), 2, "from_not_now {from_not_now}");
+        // The nudge's wake of W1 is undeclared, parked waiter or not.
+        assert_eq!(counterexample.trace.len(), 1, "from_not_now {from_not_now}");
     }
 }
 
@@ -1699,6 +1704,33 @@ fn a_reused_or_decreasing_production_revision_is_refused() {
         .expect_err("check_wakes surfaces RevisionReused");
     assert_eq!(inv, InvariantId::I1);
     assert!(why.contains("RevisionReused"), "{why}");
+
+    // Sticky across `account` too: the step that made it fails, and a
+    // standalone `check_wakes` on the same ledger afterwards still does.
+    let mut ledger = WaitLedger::default();
+    let kind = OpKind::Commit(Effects::publish(W1));
+    let before = ledger.clone();
+    ledger.begin_step(0, kind);
+    ledger.advance_to(W1, 0);
+    let (inv, _) = ledger
+        .account(
+            Facts {
+                actor: 0,
+                kind,
+                class: Class::Done,
+                state_unchanged: false,
+                reads_corruption: false,
+                panic: None,
+            },
+            &before,
+        )
+        .expect_err("the step that reused the revision fails");
+    assert_eq!(inv, InvariantId::I1);
+    let (inv, why) = ledger
+        .check_wakes()
+        .expect_err("the violation outlives account");
+    assert_eq!(inv, InvariantId::I1);
+    assert!(why.contains("RevisionReused"), "{why}");
 }
 
 /// Round 3 P0 3: `Shut` publishes `W1` and mishandles secondary wait `W2`:
@@ -1812,8 +1844,16 @@ impl Protocol for SilentSecondaryShut {
             SilentShutOp::Shut => {
                 s.shut = true;
                 ledger.publish(W1, bump(&mut s.w1_rev)?);
-                if self.mode == SilentMode::UndeclaredAdvance {
-                    ledger.advance_to(W2, bump(&mut s.w2_rev)?);
+                match self.mode {
+                    SilentMode::UndeclaredAdvance => {
+                        ledger.advance_to(W2, bump(&mut s.w2_rev)?);
+                    }
+                    // The production revision of W2 moves, and the step
+                    // never reports it to the ledger.
+                    SilentMode::QuiescentLostWakeup => {
+                        bump(&mut s.w2_rev)?;
+                    }
+                    SilentMode::DeclaredButOmitted => {}
                 }
                 Class::Done
             }
@@ -1866,6 +1906,17 @@ fn shut_publishing_w1_and_silently_advancing_w2_fails() {
     assert_eq!(quiescent.invariant, InvariantId::I4);
     assert!(
         quiescent.violation.contains("lost wakeup or deadlock"),
+        "{quiescent:?}"
+    );
+    // The waiter observed W2 before the shut, the shut moved W2's
+    // production revision unreported, the waiter parked on its old
+    // observation, and the last runnable actor finished.
+    let ops: Vec<SilentShutOp> = quiescent.trace.iter().map(|step| step.op).collect();
+    assert_eq!(ops.len(), 4, "{quiescent:?}");
+    let at = |op| ops.iter().position(|&o| o == op).expect("op in trace");
+    assert!(
+        at(SilentShutOp::ObserveTwo) < at(SilentShutOp::Shut)
+            && at(SilentShutOp::Shut) < at(SilentShutOp::SettleTwo),
         "{quiescent:?}"
     );
 }
@@ -2067,4 +2118,230 @@ fn effects_holds_four_entries_and_refuses_a_fifth() {
     assert_eq!(full.len(), 4);
     assert!(full.touches(w4) && full.closes(w4) && !full.closes(W1));
     assert_eq!(full.try_push(Effect::Publish(w5)), Err(EffectsFull));
+}
+
+/// Pre-review of `f753953f0`, P0 1: a step that ends the world is not a
+/// licence to publish. `Touch` reads the corrupted object (so `Broken`, or
+/// a panic, is the right answer under I5), but it publishes W2 first.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct FatalPublishState {
+    corrupted: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FatalPublishOp {
+    Corrupt,
+    Touch,
+}
+
+struct FatalPublish {
+    panics: bool,
+    /// The fixed protocol: the fatal step touches no wait.
+    fixed: bool,
+}
+
+impl Protocol for FatalPublish {
+    type State = FatalPublishState;
+    type Op = FatalPublishOp;
+    type Violation = CounterOverflow;
+    const NAME: &'static str = "kat-fatal-publish";
+
+    fn init(&self) -> FatalPublishState {
+        FatalPublishState {
+            corrupted: false,
+            revision: 0,
+        }
+    }
+    fn enabled(&self, s: &FatalPublishState, out: &mut Vec<FatalPublishOp>) {
+        out.push(if s.corrupted {
+            FatalPublishOp::Touch
+        } else {
+            FatalPublishOp::Corrupt
+        });
+    }
+    fn actor(&self, op: FatalPublishOp) -> usize {
+        usize::from(op == FatalPublishOp::Touch)
+    }
+    fn kind(&self, op: FatalPublishOp) -> OpKind {
+        match op {
+            FatalPublishOp::Corrupt => OpKind::Corrupt(A),
+            FatalPublishOp::Touch => OpKind::Begin,
+        }
+    }
+    fn step(
+        &self,
+        s: &mut FatalPublishState,
+        op: FatalPublishOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
+        Ok(match op {
+            FatalPublishOp::Corrupt => {
+                s.corrupted = true;
+                Class::Done
+            }
+            FatalPublishOp::Touch => {
+                if !self.fixed {
+                    ledger.publish(W2, bump(&mut s.revision)?);
+                }
+                if self.panics {
+                    panic!("corrupted object");
+                }
+                Class::Broken
+            }
+        })
+    }
+    fn check(&self, _: &FatalPublishState) -> Result<(), CounterOverflow> {
+        Ok(())
+    }
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
+    }
+    fn reads(&self, _: &FatalPublishState, op: FatalPublishOp, object: ObjectId) -> bool {
+        op == FatalPublishOp::Touch && object == A
+    }
+}
+
+#[test]
+fn a_fatal_step_that_publishes_is_an_undeclared_effect() {
+    for panics in [false, true] {
+        let counterexample = explore(
+            &FatalPublish {
+                panics,
+                fixed: false,
+            },
+            Bound::depth(3),
+        )
+        .expect_err("a Broken step that publishes must fail");
+        assert_eq!(counterexample.invariant, InvariantId::I4, "panics {panics}");
+        assert!(
+            counterexample
+                .violation
+                .contains("undeclared effect on a fatal step"),
+            "panics {panics}: {counterexample:?}"
+        );
+        assert_eq!(counterexample.trace.len(), 2, "panics {panics}");
+        explore(
+            &FatalPublish {
+                panics,
+                fixed: true,
+            },
+            Bound::depth(3),
+        )
+        .expect("a fatal step that touches nothing is legal");
+    }
+}
+
+/// Pre-review of `f753953f0`, P0 2: rule 4 judges a wake call by its wait,
+/// not by whether anyone happened to be parked there. A committed
+/// `Publish(W1)` also wakes W2's empty queue (and, in the other modes, an
+/// `Answer` or a "not now" does).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmptyWakeMode {
+    Done,
+    Answer,
+    NotNow,
+    /// The fixed protocol: only the declared wait is woken.
+    Fixed,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct EmptyWakeState {
+    done: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum EmptyWakeOp {
+    Go,
+}
+
+struct EmptyQueueWake {
+    mode: EmptyWakeMode,
+}
+
+impl Protocol for EmptyQueueWake {
+    type State = EmptyWakeState;
+    type Op = EmptyWakeOp;
+    type Violation = CounterOverflow;
+    const NAME: &'static str = "kat-empty-queue-wake";
+
+    fn init(&self) -> EmptyWakeState {
+        EmptyWakeState {
+            done: false,
+            revision: 0,
+        }
+    }
+    fn enabled(&self, s: &EmptyWakeState, out: &mut Vec<EmptyWakeOp>) {
+        if !s.done {
+            out.push(EmptyWakeOp::Go);
+        }
+    }
+    fn actor(&self, _: EmptyWakeOp) -> usize {
+        0
+    }
+    fn kind(&self, _: EmptyWakeOp) -> OpKind {
+        OpKind::Commit(Effects::publish(W1))
+    }
+    fn step(
+        &self,
+        s: &mut EmptyWakeState,
+        _: EmptyWakeOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
+        Ok(match self.mode {
+            EmptyWakeMode::Done | EmptyWakeMode::Fixed => {
+                s.done = true;
+                ledger.publish(W1, bump(&mut s.revision)?);
+                if self.mode == EmptyWakeMode::Done {
+                    ledger.wake(W2);
+                }
+                Class::Done
+            }
+            EmptyWakeMode::Answer => {
+                s.done = true;
+                ledger.wake(W2);
+                Class::Answer(Answer::Declined)
+            }
+            EmptyWakeMode::NotNow => {
+                ledger.wake(W2);
+                Class::NotNow(W1.at(ledger.epoch(W1)))
+            }
+        })
+    }
+    fn check(&self, _: &EmptyWakeState) -> Result<(), CounterOverflow> {
+        Ok(())
+    }
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
+    }
+    fn reads(&self, _: &EmptyWakeState, _: EmptyWakeOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_wake_of_an_undeclared_empty_queue_is_an_undeclared_effect() {
+    for mode in [
+        EmptyWakeMode::Done,
+        EmptyWakeMode::Answer,
+        EmptyWakeMode::NotNow,
+    ] {
+        let counterexample = explore(&EmptyQueueWake { mode }, Bound::depth(3))
+            .expect_err("an undeclared empty-queue wake must fail");
+        assert_eq!(counterexample.invariant, InvariantId::I4, "{mode:?}");
+        assert!(
+            counterexample.violation.contains("touched undeclared wait")
+                && counterexample.violation.contains("WaitId { key: 2"),
+            "{mode:?}: {counterexample:?}"
+        );
+        assert_eq!(counterexample.trace.len(), 1, "{mode:?}");
+    }
+    explore(
+        &EmptyQueueWake {
+            mode: EmptyWakeMode::Fixed,
+        },
+        Bound::depth(3),
+    )
+    .expect("a declared publication alone is legal");
 }

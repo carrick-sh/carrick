@@ -252,9 +252,9 @@ fn runnable<P: Protocol>(protocol: &P, state: &P::State, ledger: &WaitLedger) ->
 
 /// I2: from the state before `op` answered, explore every order of the
 /// peers' in-flight finishes (breadth first, every step checked), and retry
-/// the exact same `op` wherever it stays enabled. An immediate `Done` on that
-/// retry means the answer refused contention (multi-step retry success is out
-/// of scope). A drain that runs out of budget before it has seen every order
+/// the exact same `op` wherever it is enabled at the end of a drain order
+/// (an endpoint check). An immediate `Done` on that retry means the answer
+/// refused contention (multi-step retry success is out of scope). A drain that runs out of budget before it has seen every order
 /// fails: it proved nothing.
 fn no_false_refusal<P: Protocol>(
     protocol: &P,

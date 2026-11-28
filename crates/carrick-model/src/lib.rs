@@ -53,13 +53,18 @@
 //!   its observed epoch without a wake) without needing `enabled`, for
 //!   adapters such as loom that have no operation list. Quiescence is an
 //!   ordinary bounded-model check: a waiter stranded only past `Bound::depth`
-//!   is not seen. Once a step ends the world (`Class::Broken`, or a caught
-//!   panic), `Protocol::enabled` is never called on that state again.
+//!   is not seen. It is a check on quiescent states, not eventual wakeup
+//!   under fairness: a waiter stranded while an unrelated actor loops
+//!   forever (so the state never quiesces) is not seen either, and a woken
+//!   actor whose continuation is never enabled is outside I4. Once a step
+//!   ends the world (`Class::Broken`, or a caught panic),
+//!   `Protocol::enabled` is never called on that state again.
 //! - **The I2 retry contract.** When an operation returns
 //!   `Class::Answer(Answer::Settled)`, the I2 drain explores every ordering
 //!   of peers' runnable `OpKind::Finish` steps (up to `Bound::drain`) and
-//!   retries the exact same `Op` wherever it stays enabled for that runnable
-//!   actor. It fails I2 when that single retry step is immediately
+//!   retries the exact same `Op` wherever it is enabled, for that runnable
+//!   actor, at the end of a drain order. That is an endpoint check: an `Op`
+//!   one finish disables and a later one re-enables is retried. It fails I2 when that single retry step is immediately
 //!   `Class::Done`. Adapters must keep `Op` identity stable across peer
 //!   finishes; a success that requires another retry step (for example,
 //!   `Class::Rerun` followed by a second step) is out of scope.
@@ -69,6 +74,16 @@
 //!   `(actor, w, e)` in a trace, and may neither advance nor wake any wait.
 //!   An adapter with two outstanding observations of one wait at the same
 //!   epoch under one actor must give them separate actor identities.
+//!   Provenance is the adapter's: the ledger keeps only each wait's current
+//!   revision, so after a production jump from 0 to 100 an observation of
+//!   any of 1 to 99, revisions the wait never held, is accepted as older.
+//! - **What the ledger observes of an effect.** A declared
+//!   `Effect::Publish(w)` of a `Done` step must advance `w` inside the
+//!   step; its wake may come later, between steps (a split send), and a
+//!   waiter left unwoken is then I1 at `WaitLedger::check_wakes`. A declared
+//!   `Effect::Close(w)` is recorded from the declaration and checked through
+//!   its waiters (none stays parked, none parks later); the ledger can't
+//!   see a production close happen.
 //! - **Bounded-model assumptions.** Exploration and replay assume
 //!   deterministic callbacks that terminate without side effects outside
 //!   their `&mut` arguments, finite `enabled` operation lists in a fixed
@@ -202,7 +217,7 @@ pub enum InvariantId {
     /// every committed publication advances its wait's epoch to a strictly
     /// greater production revision.
     I1,
-    /// No false refusal: a settled `Answer` whose same `Op` stays enabled
+    /// No false refusal: a settled `Answer` whose same `Op` is enabled
     /// across some order of the peers' in-flight finishes and immediately
     /// retries as `Done` refused contention. A drain that runs out of budget
     /// proves nothing, and fails.
@@ -213,8 +228,9 @@ pub enum InvariantId {
     /// "Not now" never polls: it changes no protocol state and touches no
     /// wait; no live quiescent state (no runnable operation in a non-ended
     /// world) leaves an actor parked and unwoken; inside an accounted step,
-    /// only a committed step's declared [`Effects`] may advance or wake a
-    /// wait, and no wake is spurious; a `Rerun` neither advances nor wakes
+    /// only a committed step's declared [`Effects`] may advance a wait or
+    /// call its wake, empty queue or not (so no wake is spurious, and a
+    /// fatal step touches nothing); a `Rerun` neither advances nor wakes
     /// any wait, acts only on a strictly older observation, and each
     /// `(actor, wait, epoch)` pays at most one rerun per trace.
     I4,
