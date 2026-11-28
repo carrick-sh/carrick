@@ -393,8 +393,8 @@ else:
         )
         .unwrap();
 
-        let output = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
-            .args(["ci-receipt", "gate", "--lane", "hvf", "--base-sha", &main])
+        let mut gate = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"));
+        gate.args(["ci-receipt", "gate", "--lane", "hvf", "--base-sha", &main])
             .arg("--candidate-dir")
             .arg(&candidate_dir)
             .args(["--candidate-sha", &deep, "--run-attempt", "1"])
@@ -413,9 +413,8 @@ else:
             .env("CHAIN_HEAD", &head)
             .env("CHAIN_MIDDLE", &middle)
             .env("CHAIN_DEEP", &deep)
-            .env("CHAIN_BASE_RECEIPT", &baseline_file)
-            .output()
-            .unwrap();
+            .env("CHAIN_BASE_RECEIPT", &baseline_file);
+        let output = gate.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -431,6 +430,45 @@ else:
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+
+        // This explicit record names attempt 2, but the trusted listing only
+        // has attempt 1. The mismatch has to be rejected before writing a record.
+        let mut prior = gate_record(
+            &main,
+            &artifact_name(Lane::Hvf, &main, 2),
+            carrick_xtask::ci_receipt::RecordOrigin::Gate,
+            &[],
+        );
+        prior.lane = Lane::Hvf;
+        let prior_path = dir.path().join("prior.json");
+        let record_dir = dir.path().join("new-record");
+        gate.arg("--prior-record")
+            .arg(&prior_path)
+            .arg("--carry-record-dir")
+            .arg(&record_dir);
+        let mut compare = |prior: &carrick_xtask::ci_receipt::GateRecord| {
+            std::fs::write(&prior_path, serde_json::to_vec(prior).unwrap()).unwrap();
+            gate.output().unwrap()
+        };
+        let output = compare(&prior);
+        assert!(
+            !output.status.success(),
+            "mismatched --prior-record was accepted"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!(
+                "judged {}, not hvf {main} receipt {}",
+                prior.receipt,
+                artifact_name(Lane::Hvf, &main, 1)
+            )),
+            "{output:?}"
+        );
+        assert!(!record_dir.join("gate-record.json").exists());
+
+        prior.receipt = artifact_name(Lane::Hvf, &main, 1);
+        let output = compare(&prior);
+        assert!(output.status.success(), "{output:?}");
+        assert!(record_dir.join("gate-record.json").is_file());
 
         // A missing parent never falls back to an older receipt or GraphQL.
         // Both lanes report a distinct non-success outcome, including summary.
@@ -5439,6 +5477,49 @@ fn a_carried_key_resolves_only_on_positive_evidence() {
     let _ = cand;
 }
 
+#[test]
+fn an_unfinished_binary_requires_a_matching_finish() {
+    use carrick_xtask::ci_receipt::positively_resolved;
+    let mut candidate = cpl0_receipt(&[], &[]);
+    let key = "unfinished:other_binary";
+    assert!(
+        !positively_resolved(key, &candidate, &[]),
+        "an unrelated binary finish resolved the carried key"
+    );
+    candidate.steps[0]
+        .finished_binaries
+        .push("other_binary".into());
+    assert!(positively_resolved(key, &candidate, &[]));
+}
+
+#[test]
+fn only_known_receipt_properties_resolve_by_absence() {
+    use carrick_xtask::ci_receipt::positively_resolved;
+    let candidate = cpl0_receipt(&[], &[]);
+    for key in [
+        "step:kvm-tests",
+        "unitemized:kvm-tests:abort",
+        "probe:kvm-tests:fork",
+        "leak:kvm-tests",
+        "not-run:kvm-tests:step skipped",
+        "cleanup-unknown:kvm-tests",
+        "dirty-checkout",
+        "binary-changed",
+    ] {
+        assert!(positively_resolved(key, &candidate, &[]), "{key}");
+    }
+    for key in [
+        "test:kvm-tests",
+        "test:kvm-tests:bin::absent",
+        "future:unknown",
+    ] {
+        assert!(
+            !positively_resolved(key, &candidate, &[]),
+            "{key} must not resolve by absence"
+        );
+    }
+}
+
 /// #2818: acceptance applies before any re-check and before the base bound,
 /// and a base that can't be re-checked, or too many bases, keep their keys
 /// carried, red, and in the record rather than failing without one.
@@ -5536,7 +5617,7 @@ fn accepted_failures_apply_first_and_an_unreadable_or_wide_prior_stays_carried()
 
     // One base past the bound: the fixed keys drain across two gates.
     let wide: Vec<(String, String)> = (0..=MAX_CARRIED_BASES)
-        .map(|n| (format!("kvm::t{n}"), format!("{n}").repeat(40)))
+        .map(|n| (format!("step:t{n}"), format!("{n}").repeat(40)))
         .collect();
     let wide_pairs: Vec<(&str, &str)> =
         wide.iter().map(|(k, b)| (k.as_str(), b.as_str())).collect();
@@ -5563,7 +5644,7 @@ fn accepted_failures_apply_first_and_an_unreadable_or_wide_prior_stays_carried()
     assert!(next.record(Lane::Kvm, "y", "r").unresolved.is_empty());
     // Accepting one base's key brings it back within the bound.
     let accept_t0 = parse_accepted_failures(
-        "[[accepted]]\nkey = \"kvm::t0\"\nissue = 2818\nreason = \"tracked\"\n",
+        "[[accepted]]\nkey = \"step:t0\"\nissue = 2818\nreason = \"tracked\"\n",
         Path::new("a.toml"),
     )
     .unwrap();
