@@ -104,6 +104,23 @@ pub struct Report {
     /// Steps taken, duplicates included.
     pub transitions: usize,
     pub coverage: Coverage,
+    /// States the depth bound cut off with operations still runnable. A
+    /// run with any is not closed: what lies past the bound (a waiter
+    /// stranded there, a livelock) was not judged.
+    pub truncated: usize,
+    /// Distinct reached states in which no operation is runnable (the
+    /// world ended, or every actor is parked or done).
+    pub quiescent: usize,
+}
+
+impl Report {
+    /// Whether the exploration closed (no state was cut off by the depth
+    /// bound), so its liveness checks (I4's stranded waiters) were judged
+    /// over every reachable state. A truncated run certifies safety up to
+    /// its depth only, and says nothing about liveness.
+    pub fn liveness_judged(&self) -> bool {
+        self.truncated == 0
+    }
 }
 
 /// A shortest trace to a broken invariant.
@@ -367,11 +384,19 @@ pub fn explore<P: Protocol>(
     let mut transitions = 0;
     seen.insert(root.clone());
     queue.push_back((root, Vec::new(), Vec::new()));
+    let mut truncated = 0;
+    let mut quiescent = 0;
     while let Some(((state, ledger), trace, path)) = queue.pop_front() {
-        if trace.len() == bound.depth {
+        let ops = runnable(protocol, &state, &ledger);
+        if ops.is_empty() {
+            quiescent += 1;
             continue;
         }
-        for (index, op) in runnable(protocol, &state, &ledger).into_iter().enumerate() {
+        if trace.len() == bound.depth {
+            truncated += 1;
+            continue;
+        }
+        for (index, op) in ops.into_iter().enumerate() {
             transitions += 1;
             let mut next_trace: Vec<Step<P::Op>> = trace.clone();
             let mut next_path: Vec<usize> = path.clone();
@@ -413,6 +438,8 @@ pub fn explore<P: Protocol>(
         states: seen.len(),
         transitions,
         coverage,
+        truncated,
+        quiescent,
     })
 }
 
