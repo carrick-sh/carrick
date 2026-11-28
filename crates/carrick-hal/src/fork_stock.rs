@@ -561,9 +561,10 @@ pub fn lifecycle_slots(
 }
 
 /// Never-issued lifecycle slots behind the reusable records, drawn one at a
-/// time when a fork finds none to reuse, so the number of live tasks
-/// follows the carrier's memory, the way Linux allocates a task from
-/// ordinary memory, not a pool fixed at boot (#3012). Slots leave it in
+/// time when a fork finds none to reuse, so live tasks are not bounded by
+/// the records installed at boot (#3012). The reserve is still a fixed run
+/// of slots: once it is spent, a fork is a counted `Capacity(Lifecycle)`
+/// refusal (records from carrier memory are #3207). Slots leave it in
 /// address order and never return to it: a record that comes back joins
 /// the reusable stock. Every drawn record is still proven cold at loan time.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

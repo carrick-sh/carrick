@@ -508,10 +508,11 @@ const _: () = {
 };
 /// The fork lifecycle reserve (#3012): never-issued slots the fork stock
 /// draws one at a time once the boot records are all in use, so live tasks
-/// are bounded by carrier memory, not by `FORK_LIFECYCLE_SLOTS`. A
-/// production carrier maps it into the dynamic metadata aperture above the
-/// zone, backed by its own private window that the host commits only as
-/// records are first touched.
+/// are not bounded by `FORK_LIFECYCLE_SLOTS`. It holds every slot that fits
+/// in the dynamic metadata aperture above the zone (128 today, so 136 live
+/// fork children in all; following carrier memory instead is #3207). A
+/// production carrier maps it there, backed by its own private window that
+/// the host commits only as records are first touched.
 pub const FORK_LIFECYCLE_RESERVE_OFFSET: u64 = (carrick_core_abi::X86_CPL0_ZONE_OFFSET
     + size_of::<X86Cpl0Zone>() as u64)
     .next_multiple_of(0x20_0000);
@@ -1479,11 +1480,19 @@ mod design_doc_tests {
         let doc = include_str!("../../../docs/design/arm-fork-stock-crossing.md");
         let text = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let claim = format!(
-            "x86 CPL0 has **{} records** at metadata offset `{:#x}`",
+            "x86 CPL0 boots **{} records** at metadata offset `{:#x}`",
             super::FORK_LIFECYCLE_SLOTS,
             super::FORK_LIFECYCLE_OFFSET,
         );
         assert!(text.contains(&claim), "doc must say: {claim}");
+        // The lifecycle reserve (#3012) is sized from the aperture, so the
+        // doc's count is checked here rather than trusted.
+        let reserve = format!(
+            "({} records, so {} live fork children,",
+            super::FORK_LIFECYCLE_RESERVE_SLOTS,
+            super::FORK_LIFECYCLE_SLOTS + super::FORK_LIFECYCLE_RESERVE_SLOTS,
+        );
+        assert!(text.contains(&reserve), "doc must say: {reserve}");
     }
 }
 
