@@ -1267,3 +1267,132 @@ mod starved_job_tests {
         }
     }
 }
+
+/// Files a pull request may change only with its code owner's approval at
+/// the head it lands (#2818: an accepted failure stops a carried key from
+/// blocking main, so it is the owner's call, not the author's).
+pub const OWNER_APPROVED_PATHS: &[&str] = &[".github/accepted-failures.toml"];
+
+/// Require the CODEOWNERS owner's approval for `OWNER_APPROVED_PATHS` (ci-ok).
+#[derive(Args, Debug)]
+pub struct OwnerApprovalArgs {
+    /// The pull request's changed paths, one per line.
+    #[arg(long)]
+    pub files: PathBuf,
+    /// GET pulls/{n}/reviews output: JSON arrays or objects, concatenated
+    /// across pages.
+    #[arg(long)]
+    pub reviews: PathBuf,
+    /// The pull request's head commit, which the approval must be on.
+    #[arg(long)]
+    pub head_sha: String,
+    /// The CODEOWNERS file naming each path's owner.
+    #[arg(long, default_value = ".github/CODEOWNERS")]
+    pub codeowners: PathBuf,
+}
+
+/// The owners an exact `/<path>` CODEOWNERS line names; the last such line
+/// wins, as in CODEOWNERS itself.
+pub fn exact_codeowners(codeowners: &str, path: &str) -> Vec<String> {
+    let pattern = format!("/{path}");
+    codeowners
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some(pattern.as_str())).then(|| {
+                words
+                    .filter_map(|owner| owner.strip_prefix('@'))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+/// Every owner-approved path the change touches without an owner's approval
+/// on `head_sha`, as a message; empty means ci-ok may pass. A path with no
+/// exact CODEOWNERS line is itself a violation, never an exemption. An
+/// owner's approval counts only if it is that owner's latest review that
+/// approves, requests changes or is dismissed.
+pub fn owner_approval_violations(
+    changed: &[String],
+    reviews: &[serde_json::Value],
+    head_sha: &str,
+    codeowners: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for path in OWNER_APPROVED_PATHS {
+        if !changed.iter().any(|changed| changed == path) {
+            continue;
+        }
+        let owners = exact_codeowners(codeowners, path);
+        if owners.is_empty() {
+            violations.push(format!(
+                "{path} changed, and CODEOWNERS names no owner for /{path}"
+            ));
+            continue;
+        }
+        let approved = owners.iter().any(|owner| {
+            reviews
+                .iter()
+                .rfind(|review| {
+                    review["user"]["login"].as_str() == Some(owner.as_str())
+                        && matches!(
+                            review["state"].as_str(),
+                            Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
+                        )
+                })
+                .is_some_and(|review| {
+                    review["state"] == "APPROVED" && review["commit_id"] == head_sha
+                })
+        });
+        if !approved {
+            violations.push(format!(
+                "{path} changed without an approval from {} on head {head_sha}",
+                owners.join(" or ")
+            ));
+        }
+    }
+    violations
+}
+
+pub fn owner_approval<W: Write>(
+    args: OwnerApprovalArgs,
+    writer: &mut W,
+) -> Result<(), CiChangesError> {
+    let read = |path: &Path| {
+        fs::read_to_string(path).map_err(|source| CiChangesError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let changed: Vec<String> = read(&args.files)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut reviews = Vec::new();
+    for value in serde_json::Deserializer::from_str(&read(&args.reviews)?).into_iter() {
+        match value.map_err(|err| CiChangesError::Git(format!("parse reviews: {err}")))? {
+            serde_json::Value::Array(page) => reviews.extend(page),
+            review => reviews.push(review),
+        }
+    }
+    let violations =
+        owner_approval_violations(&changed, &reviews, &args.head_sha, &read(&args.codeowners)?);
+    for violation in &violations {
+        writeln!(writer, "::error title=Owner approval::{violation}")
+            .map_err(|err| CiChangesError::Git(err.to_string()))?;
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(CiChangesError::Git(format!(
+            "{} owner-approved path(s) changed without the owner's approval",
+            violations.len()
+        )))
+    }
+}
