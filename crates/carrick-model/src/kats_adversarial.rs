@@ -2150,19 +2150,30 @@ impl Protocol for StolenKick {
     }
 }
 
-/// Ruling 2 (weak fairness on an owed kick). Expect I1 at Steal, step 3:
-/// the kick R1 counted as delivering the scan's wake is withdrawn before
-/// it runs, so it is not in flight and the scan's wake is lost.
+/// Ruling 2, judged by R4 (fair cycles, the re-check's option 1). Expect
+/// I4 after Scan, Requeue: the `Steal`, `Restore` cycle is weakly fair (no
+/// op is enabled across it without running on it), the scan's item is back
+/// on it, and the kick is withdrawn on it, so the scan starves. A cycle
+/// verdict is the whole graph's: the prefix replays clean.
 #[test]
 fn a_kick_withdrawn_before_it_runs_is_a_lost_wakeup() {
     let p = StolenKick { cancels_kick: true };
-    assert_eq!(killed_by(&p, Bound::depth(8), I1), 3);
-    rejects_schedule(
-        &p,
-        &[0, 0, 1],
-        &[StealOp::Scan, StealOp::Requeue, StealOp::Steal],
-        I1,
+    let bound = Bound::depth(8);
+    let counterexample = explore(&p, bound).expect_err("the scan starves");
+    assert_eq!(counterexample.invariant, I4, "{counterexample:?}");
+    assert!(
+        counterexample
+            .trace
+            .iter()
+            .map(|step| step.op)
+            .eq([StealOp::Scan, StealOp::Requeue]),
+        "{counterexample:?}"
     );
+    assert!(
+        counterexample.violation.contains("[Steal, Restore]"),
+        "{counterexample:?}"
+    );
+    replay(&p, &counterexample.path, bound).expect("the prefix is a legal run");
 }
 
 /// The twin: a steal that leaves the kick enabled owes the scan nothing
