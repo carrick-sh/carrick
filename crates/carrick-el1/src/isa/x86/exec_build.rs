@@ -1456,6 +1456,22 @@ mod tests {
         )
         .expect("the host authenticates the large build's results");
         assert_eq!(results.publications.len(), data.len());
+        // Every batch lands at its own offset: the host reads one
+        // publication per page, in the walk's ascending page order.
+        assert!(
+            results
+                .publications
+                .iter()
+                .all(|publication| publication.span_len == PAGE),
+            "a publication slot the build never wrote"
+        );
+        assert!(
+            results
+                .publications
+                .windows(2)
+                .all(|pair| pair[0].span_va < pair[1].span_va),
+            "publications out of page order: a batch overwrote another"
+        );
         let last = translate_leaf(
             &words,
             tables[0],
