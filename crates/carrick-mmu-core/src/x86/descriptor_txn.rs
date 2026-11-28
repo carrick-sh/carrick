@@ -708,6 +708,34 @@ pub fn private_leaf_state(entry: u64) -> carrick_guest_arch::El1PrivateLeafState
     }
 }
 
+/// An x86 terminal PT word that no move holds staged (#3232). Only
+/// [`StableLeaf::read`] mints one outside this crate, so a reader holding a
+/// `LeafWord` holds a settled leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafWord(u64);
+
+impl LeafWord {
+    /// The raw PT word.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// The read of an x86 terminal leaf for code outside the exact-MM editor
+/// (#3232).
+pub struct StableLeaf;
+
+impl StableLeaf {
+    /// `InFlight` for a relink-staged leaf, else the settled word.
+    pub fn read(entry: u64) -> crate::LeafRead<LeafWord> {
+        if relink_staged(entry) {
+            crate::LeafRead::InFlight
+        } else {
+            crate::LeafRead::Settled(LeafWord(entry))
+        }
+    }
+}
+
 /// Whether `entry` is a relinked destination leaf not yet exposed.
 pub fn relink_staged(entry: u64) -> bool {
     entry & (PRESENT | RELINK_STAGED) == RELINK_STAGED
