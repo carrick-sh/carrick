@@ -6002,6 +6002,246 @@ fn an_el1_futex_wake_takes_no_slot_or_timer_lock_under_its_bucket() {
     );
 }
 
+/// The lock-order probe's verdict on a wake-side path: the path took a
+/// run-queue lock (`slot`) and the timer index (`timer`) at least once each,
+/// so the witness can't pass vacuously, and took neither under a bucket.
+#[track_caller]
+fn assert_placed_after_bucket(taken: crate::lock_order::Taken, slot: u32, timer: u32) {
+    assert!(
+        taken.slot >= slot && taken.timer >= timer,
+        "the path took its run queue and timer locks: {taken:?}"
+    );
+    assert_eq!(
+        (taken.slot_under_bucket, taken.timer_under_bucket),
+        (0, 0),
+        "a lock was taken under the futex bucket: {taken:?}"
+    );
+}
+
+/// #3191, timer expiry (`expire_timer`, the EL1 and CPL0 timer entry): the
+/// timed park leaves its bucket in `Transferring` custody, and the record's
+/// timer and run queue are taken only after the bucket is released.
+#[test]
+fn an_el1_timer_expiry_takes_no_slot_or_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let timed = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    crate::lock_order::begin();
+    let expired = zone.expire_timer(
+        SLOT,
+        500,
+        0xdead_beef,
+        &|owned| {
+            let _ = owned.into_parts();
+        },
+        &OwedPasses::new(),
+    );
+    let taken = crate::lock_order::taken();
+    assert_eq!(expired, Ok(true));
+    assert!(matches!(
+        zone.record(timed).claim(),
+        Claim::Queued { slot: SLOT, .. }
+    ));
+    assert_eq!(zone.record(timed).entry_count(), 0);
+    assert_eq!(zone.timer_deadline(SLOT), None, "the expired timer is gone");
+    assert_placed_after_bucket(taken, 1, 1);
+}
+
+/// #3191, a signal interrupting a futex park (`interrupt_parked_futex`, the
+/// el1-linux signal-delivery entry): the park leaves its bucket in
+/// `Transferring` custody, and its timer and run queue are taken after.
+#[test]
+fn a_futex_interruption_takes_no_slot_or_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let timed = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    let mut effects = WakeEffects::default();
+    crate::lock_order::begin();
+    let interrupted = zone.interrupt_parked_futex(
+        zone.record_ref(timed),
+        SLOT,
+        (-4i64) as u64,
+        &ShortLockSpin,
+        &mut effects,
+        &OwedPasses::new(),
+    );
+    let taken = crate::lock_order::taken();
+    assert!(interrupted);
+    assert!(matches!(
+        zone.record(timed).claim(),
+        Claim::Queued { slot: SLOT, .. }
+    ));
+    assert_eq!(
+        zone.record(timed).result.load(Ordering::Relaxed),
+        (-4i64) as u64
+    );
+    assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
+    assert_placed_after_bucket(taken, 1, 1);
+}
+
+/// #3191, the carrier's futex wake (`wake_host`, under the kernel's
+/// `el1_zone` wake): a woken waiter is placed in the guest, and its timer
+/// cancelled, only after the bucket is released.
+#[test]
+fn a_host_placing_wake_takes_no_slot_or_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, OTHER, 1);
+    let timed = el1_park(&zone, OTHER, 1, 0x4000, 500);
+    crate::lock_order::begin();
+    let (woken, handed, placed) = host_wake(&zone, 0x4000, 1, true);
+    let taken = crate::lock_order::taken();
+    assert_eq!((woken, handed.len(), placed.len()), (1, 0, 1));
+    assert!(matches!(
+        zone.record(timed).claim(),
+        Claim::Queued { slot: OTHER, .. }
+    ));
+    assert_eq!(
+        zone.timer_deadline(OTHER),
+        None,
+        "the woken park's timer is gone"
+    );
+    assert_placed_after_bucket(taken, 1, 1);
+}
+
+/// #3191, the carrier's futex wake of a waiter it hands to the host
+/// (`wake_host` without placement, as for a `futex_waitv` waiter): the
+/// timer is cancelled only after the bucket is released.
+#[test]
+fn a_host_handing_wake_takes_no_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, OTHER, 1);
+    let timed = el1_park(&zone, OTHER, 1, 0x4000, 500);
+    crate::lock_order::begin();
+    let (woken, handed, placed) = host_wake(&zone, 0x4000, 1, false);
+    let taken = crate::lock_order::taken();
+    assert_eq!(
+        (woken, handed.as_slice(), placed.len()),
+        (1, &[timed][..], 0)
+    );
+    assert!(matches!(zone.record(timed).claim(), Claim::Host { .. }));
+    assert_eq!(
+        zone.timer_deadline(OTHER),
+        None,
+        "the woken park's timer is gone"
+    );
+    assert_placed_after_bucket(taken, 0, 1);
+}
+
+/// #3191, the host's batch futex wake (`wake`, under the kernel's
+/// `el1_zone` requeue): it takes each waiter's transfer under the bucket,
+/// and the transfer's timer is cancelled only when the caller finishes it
+/// after the bucket is released ([`WakeRecord::take_ready`]).
+#[test]
+fn a_host_batch_wake_takes_no_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, OTHER, 1);
+    let timed = el1_park(&zone, OTHER, 1, 0x4000, 500);
+    crate::lock_order::begin();
+    let guard = zone
+        .lock(ZoneTables::bucket_of(MM, 0x4000), &HostWait)
+        .unwrap();
+    let mut woken = [const { WakeRecord::Empty }; 1];
+    assert_eq!(zone.wake(&guard, MM, 0x4000, u32::MAX, 1, &mut woken), 1);
+    drop(guard);
+    let ready = woken[0].take_ready(&HostWait, &|owned| {
+        let _ = owned.into_parts();
+    });
+    let taken = crate::lock_order::taken();
+    assert_eq!(ready.map(|r| r.id), Some(timed));
+    assert!(matches!(zone.record(timed).claim(), Claim::Host { .. }));
+    assert_eq!(
+        zone.timer_deadline(OTHER),
+        None,
+        "the woken park's timer is gone"
+    );
+    assert_placed_after_bucket(taken, 0, 1);
+}
+
+/// #3191, timer expiry against a host claim: once the timed park left its
+/// bucket in `Transferring` custody, a host claimant (a signal) that comes
+/// before the expiry places it only records its request. The expiry then
+/// hands the thread to the host through the completion chain and reports
+/// the host boundary it owes, never dropping the record or queueing a thread
+/// the host now owns. The test holds the slot's run-queue lock to stop the
+/// expiry between the bucket and the slot.
+#[test]
+fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let timed = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    let seq = zone.record(timed).claim().seq();
+    let bucket = ZoneTables::bucket_of(MM, 0x4000);
+    let held_passes = OwedPasses::new();
+    let (attempted, probe) = std::sync::mpsc::sync_channel(1);
+    let (expired, effects) = std::thread::scope(|scope| {
+        // Held inside the scope, so a failed assertion releases it before
+        // the scope joins the expiry thread.
+        let held = zone.slot_lock(SLOT, &HostWait, &held_passes).unwrap();
+        let expiry = scope.spawn(|| {
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| {
+                *observer = Some(Box::new(move |slot| {
+                    if slot == SLOT {
+                        let _ = attempted.try_send(());
+                    }
+                }));
+            });
+            let effects = WakeEffects::default();
+            let expired = zone.expire_timer(
+                SLOT,
+                500,
+                0xdead_beef,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            );
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| *observer = None);
+            (expired, effects)
+        });
+        probe
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            zone.lock(bucket, &BoundedSpin(0)).is_some(),
+            "the expiry waits for the run queue with the futex bucket held"
+        );
+        assert_eq!(
+            zone.claim_for_host(
+                zone.record_ref(timed),
+                None,
+                Handback::Signal,
+                &HostWait,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            ),
+            HostClaim::Deferred,
+            "the expiry owns the collected park"
+        );
+        drop(held);
+        expiry.join().unwrap()
+    });
+    assert_eq!(expired, Ok(true));
+    assert!(
+        effects.handed_to_host && effects.owes_host_boundary(),
+        "the expiry reports the host boundary it owes: {effects:?}"
+    );
+    assert_eq!(
+        zone.slot(SLOT).queued(),
+        0,
+        "never queued once the host claimed it"
+    );
+    let mut handed = Vec::new();
+    zone.take_completion_handbacks(&HostWait, &mut |r| handed.push(r.id));
+    assert_eq!(handed, [timed], "the host boundary hands it over once");
+    assert_eq!(zone.record(timed).claim(), Claim::Host { seq });
+    assert_eq!(
+        zone.record(timed).result.load(Ordering::Relaxed),
+        0xdead_beef
+    );
+}
+
 type SlotLockObserver = Box<dyn Fn(SlotId)>;
 
 std::thread_local! {
