@@ -5835,7 +5835,8 @@ mod tests {
                 + 1
                 + 32 * 16
                 + 1
-                + 1)
+                + 1
+                + ProcessEntrySite::COUNT)
                 * 8
         );
         assert_eq!(core::mem::offset_of!(Counters, served), 0);
