@@ -133,11 +133,24 @@ pub(super) fn inject_caught_signal_on_park(
 /// Test-image-only: admit a caught SIGUSR1 for the current member to the
 /// shared signal ingress queue, the transport the host publishes into; the
 /// next ingress drain admits it to the owner.
+///
+/// The fixture's precondition is checked, never assumed: the window call's
+/// `WORK_PORT` doorbell has been serviced (the host consumed the task's
+/// host-work word, so this admission is after that exit), and the queue is
+/// empty, as it is in the isolated one-member fixture. If either fails,
+/// nothing is admitted and the result is false: a fixture failure the
+/// guest reads back, never a boot fatal, and no admission record is
+/// dropped. A reusable producer would keep the event through the queue's
+/// drain-generation backpressure instead.
 #[cfg(feature = "test-support")]
 pub(super) fn inject_caught_signal_ingress(
     source: BornInZoneSource<'static, ParkedContextWords>,
     task: &'static CurrentTask,
-) {
+) -> bool {
+    let queue = carrick_el1::isa::signal_ingress_guest();
+    if task.linux.has_pending_host_work() || !queue.is_empty() {
+        return false;
+    }
     let record = source
         .zone
         .slot(source.slot)
@@ -146,9 +159,8 @@ pub(super) fn inject_caught_signal_ingress(
         .map(|record| source.zone.record_ref(record))
         .unwrap_or_else(|| fatal());
     let binding = carrick_el1_linux::common_entry::execution_binding(task);
-    let queue = carrick_el1::isa::signal_ingress_guest();
     let Some(generation) = queue.issue_event_generation() else {
-        carrick_x86_carrier::entry::fatal_boot!()
+        return false;
     };
     let event = carrick_el1_abi::ExternalSignalRecord::new(
         carrick_core_abi::EntryEventIdentity::from_binding(binding),
@@ -159,9 +171,9 @@ pub(super) fn inject_caught_signal_ingress(
             .unwrap_or_else(|| fatal()),
         carrick_el1_abi::ExternalSignalSource::Terminal,
     );
-    if queue.admit(event).is_err() {
-        carrick_x86_carrier::entry::fatal_boot!()
-    }
+    // The queue was empty and this fixture has no other producer, so the
+    // admission cannot find it full.
+    queue.admit(event).is_ok()
 }
 
 /// Test-image-only: publish a caught SIGUSR1 to `record` (bound to `binding`)

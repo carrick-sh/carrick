@@ -582,15 +582,23 @@ pub fn signal_user_return(
     let source = carrick_x86_carrier::native_execution::source(slot);
     // SAFETY: return validation runs on the CPU that owns this task binding.
     let task = unsafe { &*(binding.task_address as *const CurrentTask) };
+    // Whether this is an armed return-window call's own return; the guest
+    // reads back what it did (#3229).
     #[cfg(feature = "test-support")]
-    if let Some((_, control)) = task.lifecycle_refs() {
+    let window = task.lifecycle_refs().is_some_and(|(_, control)| {
+        use crate::test_support::{WindowReturn, record_window_return};
         if crate::test_support::take_owner_signal_after_dispatch(control) {
             native_process::inject_caught_signal_on_park(source, task);
+            true
+        } else if crate::test_support::take_ingress_signal_after_doorbell(control) {
+            if !native_process::inject_caught_signal_ingress(source, task) {
+                record_window_return(WindowReturn::PreconditionFailed);
+            }
+            true
+        } else {
+            false
         }
-        if crate::test_support::take_ingress_signal_after_doorbell(control) {
-            native_process::inject_caught_signal_ingress(source, task);
-        }
-    }
+    });
     // The shared return-work word, read here at the return boundary after
     // every doorbell this syscall rang, as ARM's return gate reads it: an
     // empty word means the checkpoint would find nothing, so the return
@@ -608,7 +616,15 @@ pub fn signal_user_return(
         )
         .is_empty()
     {
+        #[cfg(feature = "test-support")]
+        if window {
+            crate::test_support::record_window_return(crate::test_support::WindowReturn::Skipped);
+        }
         return true;
+    }
+    #[cfg(feature = "test-support")]
+    if window {
+        crate::test_support::record_window_return(crate::test_support::WindowReturn::Entered);
     }
     let mut suspended = false;
     let root_exit;
