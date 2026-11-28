@@ -661,7 +661,6 @@ impl ForkStockCrossing for TestStockCrossing {
             u32::MAX,
             u32::MAX,
             false,
-            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |transfer| transfers.push(transfer),
             &mut |_| panic!("must hand back to host"),
             &carrick_sched_core::OwedPasses::new(),
@@ -5227,7 +5226,6 @@ pub fn with_native_terminal_host_handback(
             u32::MAX,
             1,
             false,
-            &carrick_sched_core::BoundedSpin(u32::MAX),
             &mut |transfer| transfers.push(transfer),
             &mut |_| panic!("host handback requested"),
             &carrick_sched_core::OwedPasses::new()
@@ -10992,7 +10990,6 @@ fn wake_closing_root(
         u32::MAX,
         u32::MAX,
         true,
-        &carrick_sched_core::BoundedSpin(u32::MAX),
         &mut |transfer| transfers.push(transfer),
         &mut |_| {},
         &carrick_sched_core::OwedPasses::new(),

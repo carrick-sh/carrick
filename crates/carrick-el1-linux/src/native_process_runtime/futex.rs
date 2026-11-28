@@ -283,7 +283,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             bitset,
             limit,
             self.source.slot,
-            &carrick_sched_core::ShortLockSpin,
             &mut effects,
         );
         self.service.wake_effects(effects);

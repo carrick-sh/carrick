@@ -1,6 +1,6 @@
 use carrick_el1::isa::x86::context::scheduler::*;
 use carrick_el1::isa::x86::interrupts;
-use carrick_sched_core::{BoundedSpin, ParkedContextWords, SlotId, WakeRecord, Waker, ZoneTables};
+use carrick_sched_core::{BoundedSpin, ParkedContextWords, SlotId, ZoneTables};
 use core::ptr::{addr_of, addr_of_mut};
 
 const SLOT: SlotId = SlotId::new(0);
@@ -220,9 +220,6 @@ extern "C" fn carrick_progress_interrupt(
         let guard = zone()
             .lock(bucket, &BoundedSpin(0))
             .unwrap_or_else(|| stop(4));
-        let mut woken = [WakeRecord::Guest(
-            carrick_sched_core::RecordRef::PLACEHOLDER,
-        )];
         let count = zone().wake_placed(
             guard,
             wake_mm,
@@ -230,7 +227,6 @@ extern "C" fn carrick_progress_interrupt(
             u32::MAX,
             1,
             SLOT,
-            &carrick_sched_core::ShortLockSpin,
             &mut carrick_sched_core::WakeEffects::default(),
         );
         // SAFETY: single fixture vCPU with IF=0; `wakes` and `scratch` have no

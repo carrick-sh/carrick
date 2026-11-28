@@ -204,29 +204,15 @@ fn wake(zone: &ZoneTables, uaddr: u64, count: u32, waker: Waker) -> Vec<RecordId
         .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
         .unwrap();
     if let Waker::El1 { slot } = waker {
-        // Every batch, as `wake_placed` takes them: the records this EL1
-        // wake collected, in queue order. A wake a host claimant flagged
-        // between collection and delivery goes to its host continuation;
-        // the waker then owes the host boundary, which this runs.
-        let mut ids = Vec::new();
-        let mut guard = Some(guard);
+        // The records this EL1 wake collected under its one bucket hold,
+        // in queue order, as `wake_placed` takes them. A wake a host
+        // claimant flagged between collection and delivery goes to its host
+        // continuation; the waker then owes the host boundary, which this
+        // runs.
         let mut effects = WakeEffects::default();
-        loop {
-            let held = match guard.take() {
-                Some(held) => held,
-                None => zone
-                    .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
-                    .unwrap(),
-            };
-            let left = count.saturating_sub(ids.len() as u32);
-            let list = zone.collect_wakes(&held, MM, uaddr, u32::MAX, left, slot);
-            ids.extend(list.entries[..list.len].iter().map(|w| w.record));
-            let more = list.more;
-            list.release(held).deliver(&mut effects);
-            if !more || ids.len() as u32 >= count {
-                break;
-            }
-        }
+        let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, count, slot);
+        let ids = list.records();
+        list.release(guard).deliver(&mut effects);
         if effects.handed_to_host {
             zone.take_completion_handbacks(&HostWait, &mut |_| {});
         }
@@ -785,7 +771,6 @@ fn el1_wakes_any_count_and_exactly_that_many() {
             u32::MAX,
             9,
             SLOT,
-            &crate::ShortLockSpin,
             &mut crate::WakeEffects::default(),
         ),
         9
@@ -1239,7 +1224,7 @@ fn wake_effects(
         .unwrap();
     let mut effects = WakeEffects::default();
     let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, count, slot);
-    let result = list.entries[..list.len].iter().map(|w| w.record).collect();
+    let result = list.records();
     list.release(guard).deliver(&mut effects);
     (result, effects)
 }
@@ -2770,7 +2755,6 @@ fn host_wake(
         u32::MAX,
         count,
         place,
-        &HostWait,
         &mut |record| handed.push(record),
         &mut |placement| placed.push(placement),
         &OwedPasses::new(),
@@ -3364,7 +3348,6 @@ fn guest_wake_publication_has_no_remaining_futex_entry() {
             u32::MAX,
             population as u32,
             true,
-            &HostWait,
             &mut |record| unexpected_handbacks.push(record),
             &mut |placement| {
                 // This is the real consumer boundary, after the target's
@@ -3579,7 +3562,6 @@ fn host_wake_transfer_owns_waitv_cleanup_until_completion() {
                 u32::MAX,
                 1,
                 false,
-                &HostWait,
                 &mut |transfer| pending.push(transfer),
                 &mut |_| panic!("host-only wake placed in guest"),
                 &OwedPasses::new()
@@ -4680,16 +4662,7 @@ fn unplaceable_parent_is_woken_once_in_ring() {
         .unwrap();
     let mut effects = WakeEffects::default();
     assert_eq!(
-        zone.wake_placed(
-            guard,
-            MM,
-            address,
-            u32::MAX,
-            1,
-            SLOT,
-            &crate::ShortLockSpin,
-            &mut effects
-        ),
+        zone.wake_placed(guard, MM, address, u32::MAX, 1, SLOT, &mut effects),
         1
     );
     assert!(effects.misplaced && effects.queued_own);
@@ -5974,16 +5947,7 @@ fn an_el1_futex_wake_takes_no_slot_or_timer_lock_under_its_bucket() {
     let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x4000), &crate::ShortLockSpin);
     let mut effects = WakeEffects::default();
     crate::lock_order::begin();
-    let woken = zone.wake_placed(
-        guard,
-        MM,
-        0x4000,
-        u32::MAX,
-        2,
-        SLOT,
-        &crate::ShortLockSpin,
-        &mut effects,
-    );
+    let woken = zone.wake_placed(guard, MM, 0x4000, u32::MAX, 2, SLOT, &mut effects);
     let taken = crate::lock_order::taken();
     assert_eq!(woken, 2);
     assert_eq!(
@@ -6166,6 +6130,46 @@ fn a_host_batch_wake_takes_no_timer_lock_under_its_bucket() {
     assert_placed_after_bucket(taken, 0, 1);
 }
 
+/// #3191, a `futex_waitv` park's last entry: the carrier's wake frees the
+/// woken entry under its own bucket, and the transfer's finish
+/// ([`HostTransfer::finish`], through `unlink_entries`) frees the sibling
+/// under the sibling's bucket. The record's timer goes only after that
+/// bucket is released.
+#[test]
+fn a_waitv_parks_last_entry_takes_no_timer_lock_under_its_bucket() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let addresses = [0x4000u64, 0x8000];
+    assert_ne!(
+        ZoneTables::bucket_of(MM, addresses[0]),
+        ZoneTables::bucket_of(MM, addresses[1]),
+        "the two entries sit on two buckets"
+    );
+    let record = zone.alloc_record(identity(1)).unwrap();
+    let seq = zone.next_seq(record);
+    for (index, address) in addresses.iter().enumerate() {
+        let guard = zone
+            .lock(ZoneTables::bucket_of(MM, *address), &HostWait)
+            .unwrap();
+        zone.enqueue(&guard, record, seq, MM, *address, u32::MAX, index as u32)
+            .unwrap();
+    }
+    zone.set_deadline(record, 500);
+    zone.arm_timer(SLOT, record, seq).unwrap();
+    zone.publish_park(record, seq);
+    assert_eq!(zone.timer_deadline(SLOT), Some(500));
+    crate::lock_order::begin();
+    let (woken, handed, placed) = host_wake(&zone, addresses[0], 1, false);
+    let taken = crate::lock_order::taken();
+    assert_eq!(
+        (woken, handed.as_slice(), placed.len()),
+        (1, &[record][..], 0)
+    );
+    assert_eq!(zone.record(record).entry_count(), 0, "both entries freed");
+    assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
+    assert_placed_after_bucket(taken, 0, 1);
+}
+
 /// #3191, timer expiry against a host claim: once the timed park left its
 /// bucket in `Transferring` custody, a host claimant (a signal) that comes
 /// before the expiry places it only records its request. The expiry then
@@ -6264,7 +6268,6 @@ fn el1_wake(zone: &ZoneTables, waker: SlotId, count: u32) -> u32 {
         u32::MAX,
         count,
         waker,
-        &crate::ShortLockSpin,
         &mut WakeEffects::default(),
     )
 }
@@ -6815,8 +6818,7 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                             .unwrap();
                         let mut effects = WakeEffects::default();
                         let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, 1, slot);
-                        let ids: Vec<RecordId> =
-                            list.entries[..list.len].iter().map(|w| w.record).collect();
+                        let ids: Vec<RecordId> = list.records();
                         list.release(guard).deliver(&mut effects);
                         // A wake the host flagged between collection and
                         // delivery went to the completion chain: the waker
@@ -6919,7 +6921,6 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         u32::MAX,
                         1,
                         true,
-                        &HostWait,
                         &mut |transfer| handed.push(transfer),
                         &mut |_| {},
                         &SpinningPasses::default(),

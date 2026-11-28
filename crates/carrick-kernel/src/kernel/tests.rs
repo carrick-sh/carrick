@@ -1896,16 +1896,7 @@ mod futex_queue_authority {
                 )
                 .expect("bucket lock");
             let mut effects = WakeEffects::default();
-            zone.wake_placed(
-                guard,
-                mm,
-                address,
-                bitset,
-                count,
-                EL1_SLOT,
-                &carrick_sched_core::ShortLockSpin,
-                &mut effects,
-            )
+            zone.wake_placed(guard, mm, address, bitset, count, EL1_SLOT, &mut effects)
         }
 
         pub(super) fn parked(&self, record: RecordId) -> bool {

@@ -704,7 +704,6 @@ impl TerminalNotification {
             u32::MAX,
             u32::MAX,
             slot,
-            wait,
             &mut effects,
         );
         effects

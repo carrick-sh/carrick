@@ -1539,7 +1539,6 @@ mod tests {
             u32::MAX,
             1,
             slot,
-            &carrick_sched_core::ShortLockSpin,
             &mut carrick_sched_core::WakeEffects::default(),
         );
         assert_eq!(count, 1);

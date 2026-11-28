@@ -548,7 +548,6 @@ mod tests {
                 u32::MAX,
                 1,
                 false,
-                &carrick_sched_core::BoundedSpin(u32::MAX),
                 &mut |transfer| transfers.push(transfer),
                 &mut |_| panic!("host wake must return this record"),
                 &carrick_sched_core::OwedPasses::new()

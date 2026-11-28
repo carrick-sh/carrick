@@ -3707,7 +3707,6 @@ mod tests {
                 u32::MAX,
                 1,
                 true,
-                &carrick_sched_core::BoundedSpin(u32::MAX),
                 &mut |_| panic!("the slot runs it"),
                 &mut |_| placed += 1,
                 &carrick_sched_core::OwedPasses::new(),

@@ -1049,7 +1049,6 @@ fn wake(zone: &ZoneTables, mm: u64, uaddr: u64, bitset: u32, count: u32) -> Zone
             bitset,
             count,
             schedules_in_guest(),
-            &HostLockWait,
             &mut |transfer| transfers.push(transfer),
             &mut |placement| placements.push(placement),
             &passes,
