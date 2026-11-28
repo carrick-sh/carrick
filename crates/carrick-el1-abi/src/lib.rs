@@ -3374,6 +3374,32 @@ pub struct Counters {
     /// that key belongs to another cause than the one that first refused the
     /// fault: the holder changed between the refusal and the probe (#2763).
     pub fault_parks_on_probed_cause: AtomicU64,
+    /// Entries into the shared Linux process runtime that a ring syscall
+    /// paid, by [`ProcessEntrySite`] (#3229): one served call owes at most
+    /// one, the dispatch entry, when its return has no work.
+    pub process_entries: [AtomicU64; ProcessEntrySite::COUNT],
+}
+
+/// Where a ring syscall entered the shared Linux process runtime (#3229).
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+#[repr(usize)]
+pub enum ProcessEntrySite {
+    /// The syscall's own dispatch entry.
+    Dispatch = 0,
+    /// The return-to-user signal checkpoint after a syscall.
+    SyscallReturn = 1,
+    /// The return-to-user signal checkpoint after an interrupt.
+    IrqReturn = 2,
+}
+
+impl ProcessEntrySite {
+    pub const COUNT: usize = 3;
 }
 
 /// The authority that declined to serve the operation.
@@ -3409,6 +3435,7 @@ impl Counters {
             syscall_frames: [const { [const { AtomicU64::new(0) }; 16] }; 32],
             syscall_frame_slots: AtomicU64::new(0),
             fault_parks_on_probed_cause: AtomicU64::new(0),
+            process_entries: [const { AtomicU64::new(0) }; ProcessEntrySite::COUNT],
         }
     }
 
@@ -3484,6 +3511,9 @@ impl Counters {
             self.fault_parks_on_probed_cause.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        for (target, source) in snapshot.process_entries.iter().zip(&self.process_entries) {
+            target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         snapshot
     }
 
@@ -3782,6 +3812,11 @@ impl Counters {
             "futex-error samples={count} shared-slots={}/32 (bounded prefix; not a census)",
             self.syscall_frame_slots.load(Ordering::Relaxed)
         )
+    }
+
+    /// Count one entry into the shared Linux process runtime at `site`.
+    pub fn record_process_entry(&self, site: ProcessEntrySite) {
+        self.process_entries[site as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_refusal(
