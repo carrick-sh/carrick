@@ -1532,6 +1532,60 @@ fn mounted_static_x86_fork_child_execs_after_the_node_pool_grew() {
     );
 }
 
+/// #3204: four fork children of a small root exec a static image with
+/// 256 MiB of zero fill at once, for two rounds. Each exec successor's CPL0
+/// build kept one publication record per page in a doubling `Vec` (64 Ki
+/// pages here) beside a copy of every page's grant, so a large build failed
+/// a multi-MiB heap allocation and the infallible push panicked the carrier
+/// (rc 125, `memory allocation of 4194304 bytes failed`): `go build`'s
+/// concurrent `compile` execs hit it at smaller sizes.
+#[test]
+fn mounted_static_x86_fork_children_exec_a_large_image_at_once() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("concurrent-large-execs");
+    let successor = dir.path().join("large-successor");
+    let flags = [
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+    ];
+    compile_assembly_with_flags("x86_concurrent_large_execs.c", &elf, &flags);
+    compile_assembly_with_flags(
+        "x86_concurrent_large_execs.c",
+        &successor,
+        &[flags.as_slice(), &["-DSUCCESSOR"]].concat(),
+    );
+    let native = Command::new(&elf)
+        .arg(&successor)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("run native concurrent-large-execs oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=8\n", "native oracle");
+
+    let (guest, _) = run_mounted_binary_within(
+        &elf,
+        "concurrent-large-execs",
+        false,
+        &image_archive_with_executable(Some(&successor)),
+        None,
+        Duration::from_secs(120),
+        &[],
+    );
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "125 is a carrier failure (#3204's heap panic), 112 an exec refused \
+         ENOMEM, 100 + errno another refusal, 95 a child that did not exit 0, \
+         97 a zero-fill page that was not zero. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #3085: a fork whose child's reservation tree needs more nodes than the
 /// shared pool holds supplies a node bank and reruns. On main the publish
 /// refused `MetadataRequired` and the errno mapping's catch-all answered
