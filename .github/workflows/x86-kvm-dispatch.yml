@@ -65,6 +65,9 @@ jobs:
           timing() {
             record timing.log printf '%s: %ss\n' "$1" "$2"
           }
+          # As on hz: no core file, so no native oracle's wait status gains
+          # the core-dump bit and no fixture's scratch directory gains a core.
+          ulimit -c 0
           BASH
           source "$RUNNER_TEMP/kvm-log.bash"
           infrastructure() {
@@ -102,6 +105,49 @@ jobs:
           timing 'Check hosted KVM' "$SECONDS"
           if (( status != 0 )); then
             record host.log infrastructure 'Hosted KVM preflight failed' || exit 75
+          fi
+
+      - name: Match the KVM lane host's environment
+        # hz, the reference KVM host, runs the lane with THP `always`, a
+        # plain `core` core_pattern under RLIMIT_CORE 0, and TMPDIR on
+        # tmpfs. The hosted image ships THP `madvise` (a typed prerequisite
+        # of the THP witness), apport's piped core_pattern (a pipe dumps
+        # whatever RLIMIT_CORE says, so a native oracle's signal status
+        # gains the core bit), and /tmp on the root disk. Known-answer run
+        # 46169949976 failed 7 tests on these differences.
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          match_host() {
+            local thp=/sys/kernel/mm/transparent_hugepage
+            echo always | sudo tee "$thp/enabled" > /dev/null || return 75
+            grep -q '\[always\]' "$thp/enabled" ||
+              { echo "::error title=Infrastructure::THP stayed $(cat "$thp/enabled")"; return 75; }
+            if systemctl is-active --quiet apport.service; then
+              sudo systemctl stop apport.service || return 75
+            fi
+            echo core | sudo tee /proc/sys/kernel/core_pattern > /dev/null || return 75
+            [[ $(cat /proc/sys/kernel/core_pattern) == core ]] ||
+              { echo "::error title=Infrastructure::core_pattern stayed $(cat /proc/sys/kernel/core_pattern)"; return 75; }
+            local tmp="$RUNNER_TEMP/tmpfs"
+            mkdir -p "$tmp" &&
+              sudo mount -t tmpfs -o size=6g,mode=1777 carrick-tmp "$tmp" || return 75
+            echo "TMPDIR=$tmp" >> "$GITHUB_ENV"
+            printf 'THP enabled: %s\n' "$(cat "$thp/enabled")"
+            printf 'THP defrag: %s\n' "$(cat "$thp/defrag")"
+            printf 'core_pattern: %s\n' "$(cat /proc/sys/kernel/core_pattern)"
+            printf 'RLIMIT_CORE soft/hard: %s/%s\n' "$(ulimit -c)" "$(ulimit -Hc)"
+            printf 'TMPDIR: %s (%s)\n' "$tmp" "$(stat -f -c %T "$tmp")"
+            printf 'Workspace filesystem: %s\n' "$(stat -f -c %T "$GITHUB_WORKSPACE")"
+            printf 'vm.overcommit_memory: %s\n' "$(cat /proc/sys/vm/overcommit_memory)"
+            printf 'Unprivileged user namespaces: %s\n' \
+              "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a) (apparmor restriction)"
+            free -m
+          }
+          status=0
+          record host.log match_host || status=$?
+          timing 'Match the KVM lane host' "$SECONDS"
+          if (( status != 0 )); then
+            record host.log infrastructure 'Could not match the KVM lane host environment' || exit 75
           fi
 
       - name: Validate checkout and suite
@@ -316,6 +362,13 @@ jobs:
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
           shopt -s nullglob
+          # A KVM deadline post-mortem lands under the temp dir; keep it.
+          for captures in "${TMPDIR:-/tmp}/carrick-kvm-deadlines" /tmp/carrick-kvm-deadlines; do
+            if [[ -d "$captures" ]]; then
+              mkdir -p "$logs/kvm-deadlines"
+              cp -R "$captures/." "$logs/kvm-deadlines/"
+            fi
+          done
           files=("$logs"/tests-*.log)
           population() {
             awk -v filter="$FILTER" -v suite="$SUITE" '
