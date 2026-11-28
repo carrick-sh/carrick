@@ -38,6 +38,10 @@ pub enum DescriptorRefusal {
     CarrickOwnedWindow = 24,
     /// The frame-grant residency index has no admissible slot for this window.
     ResidencyCapacity = 25,
+    /// The span holds a relink's staged destination leaf (#3232). That leaf
+    /// belongs to its move until `ExposeRelink`; every other op refuses it
+    /// before any store.
+    RelinkStaged = 26,
 }
 
 impl DescriptorRefusal {
@@ -69,6 +73,7 @@ impl DescriptorRefusal {
             23 => Self::CopyWindowAbsent,
             24 => Self::CarrickOwnedWindow,
             25 => Self::ResidencyCapacity,
+            26 => Self::RelinkStaged,
             _ => return None,
         })
     }

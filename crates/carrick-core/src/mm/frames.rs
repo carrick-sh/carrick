@@ -187,7 +187,12 @@ impl PublicationDecline {
     ) -> Self {
         use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
         match reason {
-            DescriptorRefusal::Contended => Self::NotNow(PublicationNotNow::MmRelease),
+            // A relink holds the leaf staged until its expose (#3232): the
+            // move is in flight, so the publication waits for the MM's
+            // release, never a terminal refusal.
+            DescriptorRefusal::Contended | DescriptorRefusal::RelinkStaged => {
+                Self::NotNow(PublicationNotNow::MmRelease)
+            }
             DescriptorRefusal::TablesExhausted
             | DescriptorRefusal::JournalCapacity
             | DescriptorRefusal::ResidencyCapacity => {
@@ -344,10 +349,15 @@ mod publication_decline_tests {
 
     #[test]
     fn publication_declines_distinguish_progress_from_terminal_refusals() {
-        assert_eq!(
-            PublicationDecline::from_descriptor(DescriptorRefusal::Contended),
-            PublicationDecline::NotNow(PublicationNotNow::MmRelease),
-        );
+        for reason in [
+            DescriptorRefusal::Contended,
+            DescriptorRefusal::RelinkStaged,
+        ] {
+            assert_eq!(
+                PublicationDecline::from_descriptor(reason),
+                PublicationDecline::NotNow(PublicationNotNow::MmRelease),
+            );
+        }
         for reason in [
             DescriptorRefusal::TablesExhausted,
             DescriptorRefusal::JournalCapacity,

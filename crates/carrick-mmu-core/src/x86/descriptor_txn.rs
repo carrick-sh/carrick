@@ -980,6 +980,12 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
         level: usize,
         offset: u64,
     ) -> Result<(), DescriptorRefusal> {
+        // A staged relink leaf belongs to its move until the expose (#3232):
+        // every other op, the editor's own included, refuses it before any
+        // store, whatever that op would make of the word.
+        if relink_staged(entry) && !matches!(self.txn.op, DescriptorOp::ExposeRelink(_)) {
+            return Err(DescriptorRefusal::RelinkStaged);
+        }
         if level < 3
             && entry != 0
             && entry & HUGE == 0
@@ -1190,6 +1196,10 @@ impl<W: LiveDescriptorWords + ?Sized> Planner<'_, '_, W> {
         let source = self.source_leaf(source_va)?;
         if source == 0 {
             return Ok(0);
+        }
+        // A staged source is another move's, in flight (#3232).
+        if relink_staged(source) {
+            return Err(DescriptorRefusal::RelinkStaged);
         }
         relink_clear(source)?;
         Ok(stage_relink(if source & PRESENT != 0 {
