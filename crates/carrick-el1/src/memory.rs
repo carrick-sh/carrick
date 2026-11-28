@@ -3763,6 +3763,100 @@ mod tests {
             }
         }
 
+        /// #3225: the delegated anonymous path takes the exact-MM editor, then
+        /// the reservation root, the one order every other path uses. A live
+        /// peer thread holds both: the call answers "not now" on the editor
+        /// (the first lock in the order), not on the root. Once the peer
+        /// drops its editor, the root is the remaining hold (Busy once), and
+        /// once it drops the root the call is served. Both ISAs' call views.
+        #[test]
+        fn two_isa_anonymous_edit_takes_the_editor_before_the_root() {
+            use carrick_guest_arch::{GuestIsa, UserVa};
+            use carrick_sched_core::SlotId;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+                let spaces = AddressSpaces::new();
+                let table = table();
+                let task = mm(&spaces, &table, 19, true);
+                let counters = Counters::new();
+                let (held_tx, held_rx) = channel();
+                let (go_tx, go_rx) = channel::<()>();
+                std::thread::scope(|scope| {
+                    let spaces = &spaces;
+                    let table = &*table;
+                    let key = task.key;
+                    scope.spawn(move || {
+                        let index = spaces.find(key).unwrap();
+                        let editor = spaces
+                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .expect("the peer admits its editor");
+                        let root = table
+                            .lock_with_context::<carrick_sched_core::ThreadCtx>(
+                                index.index(),
+                                ReservationMm::new(key).unwrap(),
+                            )
+                            .expect("the peer takes the root under its editor");
+                        held_tx.send("both").unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(editor);
+                        held_tx.send("root").unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(root);
+                        held_tx.send("none").unwrap();
+                    });
+                    let invoke = || {
+                        let args = mmap_fixed(ARENA, 0x1000);
+                        let mut native = AnonymousCall::new(
+                            carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                            args,
+                            0,
+                            SlotId::from_index(7).unwrap(),
+                            UserVa::new(0x40004),
+                        );
+                        let mut arm = TrapFrame {
+                            elr: 0x40004,
+                            ..TrapFrame::default()
+                        };
+                        arm.x[8] = SYS_MMAP;
+                        arm.x[..6].copy_from_slice(&args);
+                        let call: &mut dyn AnonymousCallView = match isa {
+                            GuestIsa::Aarch64 => &mut arm,
+                            GuestIsa::X86_64 => &mut native,
+                        };
+                        serve_delegated_anonymous(
+                            call,
+                            &counters,
+                            &task.task,
+                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
+                                spaces,
+                            ),
+                            table,
+                            &mut Editor::over(RangeBacking::Empty),
+                            None,
+                        )
+                    };
+                    let held = || held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(held(), "both");
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Editor),
+                        "{isa:?}: the editor is the first lock in the order"
+                    );
+                    go_tx.send(()).unwrap();
+                    assert_eq!(held(), "root");
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Reservations),
+                        "{isa:?}: Busy once, on the root the peer still holds"
+                    );
+                    go_tx.send(()).unwrap();
+                    assert_eq!(held(), "none");
+                    assert_eq!(invoke(), DelegatedAnonymous::Served, "{isa:?}");
+                });
+            }
+        }
+
         /// Both native call views enter the same reservation transaction. The
         /// peer observes committed permissions/ranges, not a copied VMA model.
         #[test]
