@@ -73,10 +73,12 @@ pub enum ReceiptError {
     Retired(String),
     #[error("{count} NEW failure(s) against base {base}")]
     New { count: usize, base: String },
+    #[error("carried failures: {0}")]
+    Carried(String),
 }
 
 /// The trusted-runner lanes that publish a per-SHA receipt.
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lane {
     Hvf,
@@ -2561,6 +2563,184 @@ fn diff_for_gate_commits(
     let base_tree = archive_git_tree(base_sha)?;
     let candidate_tree = archive_git_tree(candidate_sha)?;
     diff_trees(base, candidate, base_tree.path(), candidate_tree.path())
+}
+
+/// Relative path to the owner-reviewed list of accepted carried failures.
+pub const ACCEPTED_FAILURES_PATH: &str = ".github/accepted-failures.toml";
+
+/// Most distinct bases one gate re-checks carried keys against (#2818).
+/// Each costs one receipt download and one tree archive; beyond it the
+/// gate fails closed rather than dropping a key.
+pub const MAX_CARRIED_BASES: usize = 4;
+
+/// What one main-side gate leaves for the next (#2818), uploaded as
+/// `gate-<lane>-<sha>` beside the receipt: every NEW key it did not resolve,
+/// with the base SHA that key was NEW against. A red gate's failures can then
+/// never become the next push's baseline and vanish from the comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateRecord {
+    pub lane: Lane,
+    pub candidate: String,
+    /// Unresolved key -> the base SHA it was NEW against.
+    pub unresolved: BTreeMap<String, String>,
+}
+
+/// The artifact name of one lane's gate record for `sha`.
+pub fn gate_record_name(lane: Lane, sha: &str) -> String {
+    format!("gate-{}-{sha}", lane.name())
+}
+
+/// One owner-reviewed acceptance in `.github/accepted-failures.toml`: it
+/// removes a carried key from the unresolved set, never a fresh NEW one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedFailure {
+    /// The failure key exactly as the gate reports it.
+    pub key: String,
+    /// The issue tracking the failure.
+    pub issue: u64,
+    /// Why it is accepted rather than fixed.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedFailuresDoc {
+    #[serde(default, rename = "accepted")]
+    accepted: Vec<AcceptedFailure>,
+}
+
+/// Parse `.github/accepted-failures.toml` content and validate its entries.
+pub fn parse_accepted_failures(
+    raw: &str,
+    path: &Path,
+) -> Result<Vec<AcceptedFailure>, ReceiptError> {
+    let doc: AcceptedFailuresDoc = toml::from_str(raw).map_err(|error| {
+        ReceiptError::Carried(format!("{} is not valid TOML: {error}", path.display()))
+    })?;
+    let mut seen = BTreeSet::new();
+    for entry in &doc.accepted {
+        if entry.key.trim().is_empty() || entry.reason.trim().is_empty() || entry.issue == 0 {
+            return Err(ReceiptError::Carried(format!(
+                "{}: an accepted failure needs a key, an issue and a reason",
+                path.display()
+            )));
+        }
+        if !seen.insert(entry.key.as_str()) {
+            return Err(ReceiptError::Carried(format!(
+                "{}: '{}' is accepted twice",
+                path.display(),
+                entry.key
+            )));
+        }
+    }
+    Ok(doc.accepted)
+}
+
+/// A gate's verdict once the previous gate's unresolved keys are carried.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarriedVerdict {
+    /// NEW against this gate's own base: key -> that base.
+    pub fresh: BTreeMap<String, String>,
+    /// Earlier NEW keys still NEW against the base they were NEW against.
+    pub carried: BTreeMap<String, String>,
+    /// Earlier NEW keys gone from their base's comparison.
+    pub resolved: BTreeMap<String, String>,
+    /// Earlier NEW keys an accepted-failures entry removed.
+    pub accepted: BTreeMap<String, String>,
+    /// Accepted-failures entries that name no carried key.
+    pub warnings: Vec<String>,
+}
+
+impl CarriedVerdict {
+    /// Whether the gate fails: a fresh or still-carried key remains.
+    pub fn blocks(&self) -> bool {
+        !self.fresh.is_empty() || !self.carried.is_empty()
+    }
+
+    /// The record this gate leaves for the next one.
+    pub fn record(&self, lane: Lane, candidate: &str) -> GateRecord {
+        let mut unresolved = self.carried.clone();
+        for (key, base) in &self.fresh {
+            unresolved
+                .entry(key.clone())
+                .or_insert_with(|| base.clone());
+        }
+        GateRecord {
+            lane,
+            candidate: candidate.to_owned(),
+            unresolved,
+        }
+    }
+}
+
+/// Carry the previous gate's unresolved keys into this one (#2818).
+///
+/// `fresh` is this gate's normal comparison against `base_sha`. Each key in
+/// `prior.unresolved` is re-checked against the base it was NEW against:
+/// `rediff(base)` must return the comparison of that base's receipt and
+/// tree with this candidate, the same `diff_trees` rule as the fresh one, so
+/// every key class (failures, `missing:`, `unfinished:`, `not-run:`) carries
+/// alike. A key still NEW there stays unresolved and blocking, and keeps its
+/// first base; one that is gone is resolved. An accepted entry removes a
+/// carried key; one naming no carried key is an inert warning.
+pub fn carry_unresolved(
+    fresh: &ReceiptDiff,
+    base_sha: &str,
+    prior: Option<&GateRecord>,
+    accepted: &[AcceptedFailure],
+    mut rediff: impl FnMut(&str) -> Result<ReceiptDiff, ReceiptError>,
+) -> Result<CarriedVerdict, ReceiptError> {
+    let mut verdict = CarriedVerdict {
+        fresh: fresh
+            .new
+            .iter()
+            .map(|key| (key.clone(), base_sha.to_owned()))
+            .collect(),
+        ..CarriedVerdict::default()
+    };
+    let mut by_base: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, base) in prior.map(|record| &record.unresolved).into_iter().flatten() {
+        by_base.entry(base).or_default().push(key);
+    }
+    if by_base.len() > MAX_CARRIED_BASES {
+        return Err(ReceiptError::Carried(format!(
+            "{} distinct unresolved bases exceed the bound of {MAX_CARRIED_BASES}: {}",
+            by_base.len(),
+            by_base.keys().copied().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let accepted_keys: BTreeSet<&str> = accepted.iter().map(|entry| entry.key.as_str()).collect();
+    for (base, keys) in by_base {
+        let still: BTreeSet<String> = if base == base_sha {
+            fresh.new.iter().cloned().collect()
+        } else {
+            rediff(base)?.new.into_iter().collect()
+        };
+        for key in keys {
+            let entry = (key.to_owned(), base.to_owned());
+            if accepted_keys.contains(key) {
+                verdict.accepted.insert(entry.0, entry.1);
+            } else if still.contains(key) {
+                // A carried key keeps its first base, so it is not also
+                // reported fresh against this gate's base.
+                verdict.fresh.remove(key);
+                verdict.carried.insert(entry.0, entry.1);
+            } else {
+                verdict.resolved.insert(entry.0, entry.1);
+            }
+        }
+    }
+    for entry in accepted {
+        if !verdict.accepted.contains_key(&entry.key) {
+            verdict.warnings.push(format!(
+                "{ACCEPTED_FAILURES_PATH}: '{}' (#{}) names no carried failure; remove it",
+                entry.key, entry.issue
+            ));
+        }
+    }
+    Ok(verdict)
 }
 
 #[derive(clap::Args, Debug)]
