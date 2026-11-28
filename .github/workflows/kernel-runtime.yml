@@ -1265,7 +1265,7 @@ jobs:
     needs: [kvm-tests-willow]
     if: ${{ !cancelled() && github.event_name == 'push' && needs.kvm-tests-willow.result != 'skipped' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 110
+    timeout-minutes: 140
     steps:
       - name: Reject an invalid push before checkout
         env:
@@ -1365,11 +1365,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.baseline.outputs.sha }}
-        run: >-
-          target/release/carrick-xtask ci-receipt gate --lane kvm
-          --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate"
-          --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT"
-          --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0
+        # Carried failures (#2818): a baseline xtask that knows
+        # `--carry-record-dir` re-checks every key the base's own gate left
+        # unresolved against the base it first failed on, and writes this
+        # gate's record even when it fails. An older baseline cannot, so its
+        # gate writes no record; the next gate then treats this commit as
+        # predating carrying only if its first parent has no
+        # `.github/accepted-failures.toml`, and otherwise fails closed.
+        run: |
+          set -euo pipefail
+          carry=()
+          gate_help="$(target/release/carrick-xtask ci-receipt gate --help)"
+          if grep -q -- '--carry-record-dir' <<<"$gate_help"; then
+            carry=(--carry-record-dir "$GITHUB_WORKSPACE/gate-record" --record-wait-minutes 30)
+          else
+            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); no record is written"
+          fi
+          target/release/carrick-xtask ci-receipt gate --lane kvm \
+            --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate" \
+            --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}"
+      - name: Upload this gate's record for the next push
+        if: ${{ !cancelled() && hashFiles('gate-record/gate-record.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-kvm-${{ github.sha }}-${{ github.run_attempt }}
+          path: gate-record/gate-record.json
+          if-no-files-found: error
 
   el1-native-gate:
     name: EL1 native · receipt gate vs receipted main ancestor
@@ -1379,7 +1401,7 @@ jobs:
     needs: [el1-native-tests]
     if: ${{ !cancelled() && github.event_name == 'push' && needs.el1-native-tests.result != 'skipped' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 110
+    timeout-minutes: 140
     steps:
       - name: Reject an invalid push before checkout
         env:
@@ -1479,11 +1501,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.baseline.outputs.sha }}
-        run: >-
-          target/release/carrick-xtask ci-receipt gate --lane el1-native
-          --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate"
-          --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT"
-          --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0
+        # Carried failures (#2818): a baseline xtask that knows
+        # `--carry-record-dir` re-checks every key the base's own gate left
+        # unresolved against the base it first failed on, and writes this
+        # gate's record even when it fails. An older baseline cannot, so its
+        # gate writes no record; the next gate then treats this commit as
+        # predating carrying only if its first parent has no
+        # `.github/accepted-failures.toml`, and otherwise fails closed.
+        run: |
+          set -euo pipefail
+          carry=()
+          gate_help="$(target/release/carrick-xtask ci-receipt gate --help)"
+          if grep -q -- '--carry-record-dir' <<<"$gate_help"; then
+            carry=(--carry-record-dir "$GITHUB_WORKSPACE/gate-record" --record-wait-minutes 30)
+          else
+            echo "::notice title=Carried failures::the baseline's gate predates carrying (#2818); no record is written"
+          fi
+          target/release/carrick-xtask ci-receipt gate --lane el1-native \
+            --base-sha "$BASE_SHA" --candidate-dir "$RUNNER_TEMP/candidate" \
+            --candidate-sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --download-dir "$RUNNER_TEMP/baseline" --wait-minutes 0 "${carry[@]}"
+      - name: Upload this gate's record for the next push
+        if: ${{ !cancelled() && hashFiles('gate-record/gate-record.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-el1-native-${{ github.sha }}-${{ github.run_attempt }}
+          path: gate-record/gate-record.json
+          if-no-files-found: error
 
   gate-xtask-cache:
     name: Warm the receipt-gate xtask cache
