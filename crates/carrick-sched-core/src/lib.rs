@@ -4484,6 +4484,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
+    /// The record at the head of the run queue `guard` holds, with the claim
+    /// it is queued under (`Claim::Queued { slot, seq }`): the exact queued
+    /// thread, by identity, that a witness waits to see leave that queue
+    /// (#3117). `None` when the queue is empty.
+    pub fn queued_head(&self, guard: &SlotGuard<'_, C>) -> Option<(RecordId, Claim)> {
+        let head = self.slot(guard.slot).head.load(Ordering::Acquire);
+        (head != NIL).then(|| {
+            let record = RecordId(head);
+            (record, self.record(record).claim())
+        })
+    }
+
     /// Whether an idle scan is enrolled on `slot`'s held run-queue lock
     /// (`SLOT_LOCK_SCAN_OWED`), so its release owes idle slots a pass. A
     /// witness reads it to prove the contended scan happened (#3117).

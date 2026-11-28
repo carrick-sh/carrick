@@ -4661,8 +4661,11 @@ fn production_resched_ipi_owed_by_an_idle_sender_with_a_stuck_icr_is_fatal() {
 /// venue must send it to that CPU, and its next scan must steal the worker,
 /// which then runs there. A release that owes nothing, or sends no vector,
 /// leaves the other CPU asleep past the worker: the bounded child reaches
-/// its bound. Exit 95: the scans never enrolled on the busy lock, so
-/// nothing was proven; 96: the release owed that CPU no pass.
+/// its bound. The wait is on the worker's own record leaving this CPU's
+/// queue, never on a zone-wide steal count another thread's steal could
+/// already have moved. Exit 95: the scans never enrolled on the busy lock,
+/// so nothing was proven; 96: the release owed that CPU no pass; 97: the
+/// worker was not queued on this CPU at the hold.
 #[test]
 fn production_idle_scan_on_a_busy_victim_lock_is_woken_by_its_release() {
     bounded_contention_witness(

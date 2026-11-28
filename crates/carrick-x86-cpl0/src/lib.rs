@@ -180,10 +180,12 @@ mod test_support {
     /// durable wake words (every scan it ran meanwhile met the busy lock).
     /// Then release the lock through its guard, send what the release owes
     /// through this CPU's production venue, let the peer HLT, and return
-    /// only once an idle scan stole from this CPU. 0: the peer's scans had
-    /// enrolled on the busy lock and the release owed the peer its pass; 1:
-    /// they had not enrolled, so nothing was proven; 2: the release owed
-    /// the peer nothing.
+    /// only once the worker queued here, by record and queued claim, has
+    /// left this queue: this CPU stays in the call, so only the peer's scan
+    /// can take it. 0: the peer's scans had enrolled on the busy lock and
+    /// the release owed the peer its pass; 1: they had not enrolled, so
+    /// nothing was proven; 2: the release owed the peer nothing; 3: no
+    /// thread of this process was queued here, so nothing was proven.
     pub const INJECT_HOLD_RUN_QUEUE_ACROSS_PEER_HLT: u64 = 0xffff_ffff_ffff_fe67;
     /// The armed scan hold ends only on its release, never on a clock.
     static SCAN_HOLD_UNBOUNDED: core::sync::atomic::AtomicBool =
@@ -737,10 +739,23 @@ mod test_support {
     /// before it looks for work.
     pub fn hold_idle_scan(slot: carrick_sched_core::SlotId) {
         use carrick_guest_arch::InterruptBackend;
-        if SCAN_HOLD_SLOT.load(Ordering::Acquire) != slot.raw() + 1
-            || SCAN_HOLD
-                .compare_exchange(SCAN_ARMED, SCAN_HELD, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+        if SCAN_HOLD_SLOT.load(Ordering::Acquire) != slot.raw() + 1 {
+            return;
+        }
+        // A CPU stopped here runs this hold, not its idle loop: it leaves the
+        // idle map before it reports itself held, so no placement queues work
+        // on it meanwhile (#3117). Its pass goes on to `take_idle_work`,
+        // which enters idle again before it scans.
+        if SCAN_HOLD_UNBOUNDED.load(Ordering::Acquire)
+            && SCAN_HOLD.load(Ordering::Acquire) == SCAN_ARMED
+        {
+            carrick_x86_carrier::native_execution::source(slot)
+                .zone
+                .leave_idle(slot);
+        }
+        if SCAN_HOLD
+            .compare_exchange(SCAN_ARMED, SCAN_HELD, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
             return;
         }
@@ -984,7 +999,6 @@ mod test_support {
             return None;
         }
         let zone = carrick_x86_carrier::native_execution::source(own).zone;
-        let steals = zone.counters.el1_steals.load(Ordering::Acquire);
         let passes = carrick_sched_core::OwedPasses::new();
         let guard = loop {
             if let Some(guard) =
@@ -993,6 +1007,30 @@ mod test_support {
                 break guard;
             }
             core::hint::spin_loop();
+        };
+        // The worker, by identity: the one thread of this process queued
+        // here, under the claim it is queued with. The wait below ends only
+        // when this record leaves this queue, never on a zone-wide steal
+        // count, which another thread's steal before this point (the forked
+        // child's own, on its way to this CPU) had already moved (#3117).
+        let mm = zone
+            .slot(own)
+            .current()
+            .map(|caller| zone.record(caller).identity().mm);
+        let worker = match zone.queued_head(&guard) {
+            Some((record, claim @ carrick_sched_core::Claim::Queued { slot, .. }))
+                if slot == own && Some(zone.record(record).identity().mm) == mm =>
+            {
+                Some((record, claim))
+            }
+            _ => None,
+        };
+        let Some(worker) = worker else {
+            // Nothing to prove: let the stopped peer go on, and answer.
+            drop(guard);
+            carrick_el1::substrate::sched::object_wait::deliver_owed_passes(zone, own, passes);
+            SCAN_HOLD.store(SCAN_RELEASED, Ordering::Release);
+            return Some(3);
         };
         // Stop the peer once it is past its final recheck of the durable
         // wake words, at a pass that owes no wake already (`order_peer`):
@@ -1021,7 +1059,7 @@ mod test_support {
         // (#3083): this wait is a delivery point of its own, so it resends
         // it here, as the interrupt paths do, and never strands it while it
         // waits with interrupts masked (#3117 pre-review P0 2).
-        while zone.counters.el1_steals.load(Ordering::Acquire) == steals {
+        while zone.record(worker.0).claim() == worker.1 {
             let _ = carrick_el1::isa::x86::interrupt::deliver_owed_resched(
                 carrick_el1::isa::x86::interrupt::DeliveryPoint::KernelInterrupt,
             );
