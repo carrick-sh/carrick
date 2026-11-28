@@ -23,8 +23,6 @@ name: x86 KVM on demand
   pull_request:
     paths:
       - .github/workflows/x86-kvm-dispatch.yml
-      - justfile
-      - scripts/ci/run-kvm-serial.sh
 
 permissions:
   contents: read
@@ -38,18 +36,7 @@ jobs:
     # Dispatch requires repository write access, enforced by GitHub as in the
     # soft-a64 workflow. A PR known-answer run executes same-repository code.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-    # TEMPORARY known-answer legs for #3235: remove before landing
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      # TEMPORARY known-answer legs for #3235: remove before landing
-      matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' &&
-          '[{"name":"x86-kvm"},
-            {"name":"known-answer (witness)","suite":"witness","filter":"test_m01_syscall_round_trip","repeat":3},
-            {"name":"known-answer (filtered)","suite":"test-kvm","filter":"test_m01_syscall_round_trip"},
-            {"name":"known-answer (no match)","suite":"test-kvm","filter":"test_m01_syscall_round_trip_does_not_exist","expect_no_match":true}]'
-          || '[{"name":"x86-kvm"}]') }}
+    name: x86-kvm
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
@@ -60,9 +47,9 @@ jobs:
       CARRICK_SCCACHE: "0"
       CARGO_TERM_COLOR: never
       CARRICK_RUN_ID: gha-kvm-${{ github.run_id }}-${{ github.run_attempt }}
-      SUITE: ${{ matrix.suite || inputs.suite || 'test-kvm' }}
-      FILTER: ${{ matrix.filter || inputs.filter }}
-      REPEAT: ${{ matrix.repeat || inputs.repeat }}
+      SUITE: ${{ inputs.suite || 'test-kvm' }}
+      FILTER: ${{ inputs.filter }}
+      REPEAT: ${{ inputs.repeat }}
     steps:
       - name: Check hosted KVM
         run: |
@@ -346,7 +333,6 @@ jobs:
 
       - name: Summarize host and Cargo test population
         id: population
-        continue-on-error: ${{ matrix.expect_no_match == true }}
         if: ${{ always() }}
         env:
           LANE_OUTCOME: ${{ steps.lane.outcome }}
@@ -411,21 +397,9 @@ jobs:
             exit 1
           fi
 
-      - name: Verify the zero-match leg failed the population check
-        if: ${{ always() && matrix.expect_no_match == true }}
-        env:
-          LANE_OUTCOME: ${{ steps.lane.outcome }}
-          POPULATION_OUTCOME: ${{ steps.population.outcome }}
-          POPULATION_REASON: ${{ steps.population.outputs.reason }}
-        run: |
-          if [[ "$LANE_OUTCOME" != success || "$POPULATION_OUTCOME" != failure || "$POPULATION_REASON" != no-match ]]; then
-            echo '::error::Expected a successful KVM lane followed by a zero-match population failure'
-            exit 1
-          fi
-
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ always() }}
         with:
-          name: x86-kvm-logs-${{ strategy.job-index }}
+          name: x86-kvm-logs
           path: ${{ runner.temp }}/kvm-logs
           retention-days: 7
