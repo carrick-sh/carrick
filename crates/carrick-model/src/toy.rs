@@ -20,7 +20,7 @@ use crate::ledger::WaitLedger;
 use crate::{Answer, Class, Effects, InvariantId, ObjectId, OpKind, WaitId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Mutant {
+pub(super) enum Mutant {
     NoWakeOnPut,
     FalseEmpty,
     CloseNoWake,
@@ -36,6 +36,20 @@ crate::mutants!(Mutant {
     BusyIsBroken,
     SilentPut
 });
+// These mutants have their own red-first suite. The original census
+// requires every member of its mutant set to be killed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AdversarialMutant {
+    UnreportedPut,
+    DeclinedWhileBlocking,
+    PanicOnCorruption,
+}
+crate::mutants!(AdversarialMutant {
+    UnreportedPut,
+    DeclinedWhileBlocking,
+    PanicOnCorruption,
+});
+
 use crate::Mutant as _;
 use crate::mutant;
 
@@ -45,7 +59,7 @@ const PRODUCER: usize = 0;
 const SHELL: usize = 3;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Mailbox {
+pub(super) struct Mailbox {
     slot: Option<u8>,
     put_in_flight: bool,
     puts_left: u8,
@@ -59,7 +73,7 @@ struct Mailbox {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum Op {
+pub(super) enum Op {
     BeginPut,
     FinishPut,
     Close,
@@ -68,14 +82,14 @@ enum Op {
 }
 
 #[derive(Debug)]
-enum Violation {
+pub(super) enum Violation {
     /// An item was taken twice or lost.
     Conservation,
     /// The toy's revision counter overflowed `u64::MAX`.
     RevisionOverflow,
 }
 
-struct Toy;
+pub(super) struct Toy;
 
 impl Protocol for Toy {
     type State = Mailbox;
@@ -124,6 +138,9 @@ impl Protocol for Toy {
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::BeginPut | Op::Take(_) => OpKind::Begin,
+            Op::FinishPut if mutant::is(AdversarialMutant::UnreportedPut) => {
+                OpKind::Finish(Effects::NONE)
+            }
             Op::FinishPut => OpKind::Finish(Effects::publish(ITEM)),
             Op::Close => OpKind::Commit(Effects::close(ITEM)),
             Op::Corrupt => OpKind::Corrupt(SLOT),
@@ -140,7 +157,7 @@ impl Protocol for Toy {
             Op::FinishPut => {
                 s.put_in_flight = false;
                 s.slot = Some(2 - s.puts_left);
-                if !mutant::is(Mutant::SilentPut) {
+                if !mutant::is(Mutant::SilentPut) && !mutant::is(AdversarialMutant::UnreportedPut) {
                     let next = s
                         .revision
                         .checked_add(1)
@@ -162,12 +179,18 @@ impl Protocol for Toy {
             }
             Op::Take(consumer) => {
                 if s.corrupt {
+                    assert!(
+                        !mutant::is(AdversarialMutant::PanicOnCorruption),
+                        "read of corrupted slot"
+                    );
                     Class::Broken
                 } else if let Some(_item) = s.slot.take() {
                     s.taken[consumer - 1] += 1;
                     Class::Done
                 } else if s.closed || (s.put_in_flight && mutant::is(Mutant::FalseEmpty)) {
                     Class::Answer(Answer::Settled)
+                } else if s.put_in_flight && mutant::is(AdversarialMutant::DeclinedWhileBlocking) {
+                    Class::Answer(Answer::Declined)
                 } else if s.put_in_flight && mutant::is(Mutant::BusyIsBroken) {
                     Class::Broken
                 } else {

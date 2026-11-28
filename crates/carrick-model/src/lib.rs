@@ -100,6 +100,8 @@ extern crate std;
 pub mod explore;
 #[cfg(test)]
 mod kats;
+#[cfg(test)]
+mod kats_adversarial;
 #[cfg(any(test, feature = "std"))]
 pub mod ledger;
 #[cfg(any(test, feature = "std"))]
