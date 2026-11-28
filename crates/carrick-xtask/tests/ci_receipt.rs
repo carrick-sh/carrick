@@ -5242,3 +5242,39 @@ fn the_checked_in_accepted_failures_file_parses() {
     let raw = std::fs::read_to_string(&path).expect("the accepted-failures file exists");
     parse_accepted_failures(&raw, &path).expect("the accepted-failures file is valid");
 }
+
+/// #2818: a key NEW against this gate's base that an earlier gate already
+/// carries is one carried key with its first base, never also fresh against
+/// the newer base, so the record and the summary name the base it first
+/// failed on.
+#[test]
+fn a_key_both_fresh_and_carried_is_carried_once_against_its_first_base() {
+    use carrick_xtask::ci_receipt::{CarriedVerdict, GateRecord, ReceiptDiff, carry_unresolved};
+    use std::collections::BTreeMap;
+    let (first, base, candidate) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+    let key = "test:kvm-tests:x86_kvm_run::flips".to_owned();
+    let new_with_key = || ReceiptDiff {
+        new: vec![key.clone()],
+        fixed: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let prior = GateRecord {
+        lane: Lane::Kvm,
+        candidate: base.clone(),
+        unresolved: BTreeMap::from([(key.clone(), first.clone())]),
+    };
+    let verdict = carry_unresolved(&new_with_key(), &base, Some(&prior), &[], |carried| {
+        assert_eq!(carried, first);
+        Ok(new_with_key())
+    })
+    .unwrap();
+    let once = BTreeMap::from([(key.clone(), first.clone())]);
+    assert_eq!(
+        verdict,
+        CarriedVerdict {
+            carried: once.clone(),
+            ..CarriedVerdict::default()
+        }
+    );
+    assert_eq!(verdict.record(Lane::Kvm, &candidate).unresolved, once);
+}
