@@ -42,7 +42,7 @@ pub trait Protocol {
     fn actor(&self, op: Self::Op) -> usize;
     fn kind(&self, op: Self::Op) -> OpKind;
     /// Run `op`. A production revision bump or wake calls
-    /// [`WaitLedger::advance`] or [`WaitLedger::wake`]. `Err` is
+    /// [`WaitLedger::advance_to`] or [`WaitLedger::wake`]. `Err` is
     /// a protocol invariant broken inside the step. A panic is caught and
     /// judged as `Broken` (I5).
     fn step(

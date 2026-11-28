@@ -3,10 +3,12 @@
 //!
 //! It is also the model of the wait queue, and it owns every wait's epoch
 //! (its revision), so an epoch only ever moves forward, by
-//! [`WaitLedger::advance`]. A protocol's step calls the production pair the
-//! ledger models: [`advance`](WaitLedger::advance) where production bumps
-//! the queue's revision, and [`wake`](WaitLedger::wake) where it wakes the
-//! queue ([`publish`](WaitLedger::publish) does both). The ledger never
+//! [`WaitLedger::advance_to`]. A protocol's step calls the production pair the
+//! ledger models: [`advance_to`](WaitLedger::advance_to) where production bumps
+//! the queue's revision (passing the production value, so a reused or
+//! decreasing revision is refused with [`Violation::RevisionReused`]), and
+//! [`wake`](WaitLedger::wake) where it wakes the queue
+//! ([`publish`](WaitLedger::publish) does both). The ledger never
 //! wakes anyone on its own: a step that advances without waking leaves its
 //! waiter parked on a moved epoch (I1), and a wake without an advance (or a
 //! committed close) of the same wait in the same step is a spurious wake
@@ -41,6 +43,36 @@ pub struct Park {
     pub woken: Option<Waker>,
 }
 
+/// A ledger contract violation recorded when an adapter misuses a wait
+/// revision.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Violation {
+    /// [`WaitLedger::advance_to`] received a revision not strictly greater
+    /// than the wait's current epoch.
+    RevisionReused {
+        wait: WaitId,
+        last: u64,
+        revision: u64,
+    },
+}
+
+impl Violation {
+    fn into_broken(self) -> Broken {
+        match self {
+            Self::RevisionReused {
+                wait,
+                last,
+                revision,
+            } => (
+                InvariantId::I1,
+                format!(
+                    "{self:?}: {wait:?} was at epoch {last}, and advance_to was given {revision}"
+                ),
+            ),
+        }
+    }
+}
+
 /// The ledger. See the module documentation.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct WaitLedger {
@@ -53,6 +85,8 @@ pub struct WaitLedger {
     /// observation pays one rerun.
     paid: BTreeMap<usize, BTreeSet<Enrolment>>,
     ended: bool,
+    /// Sticky violation recorded by [`Self::advance_to`].
+    violation: Option<Violation>,
     /// The step running now, for [`Waker`].
     stepping: Option<Waker>,
     /// The waits the running step advanced.
@@ -85,10 +119,28 @@ impl WaitLedger {
         self.epochs.get(&wait).copied().unwrap_or(0)
     }
 
-    /// The production revision bump of `wait` ran.
-    pub fn advance(&mut self, wait: WaitId) {
-        *self.epochs.entry(wait).or_insert(0) += 1;
-        self.advanced.insert(wait);
+    /// Any sticky [`Violation`] recorded on this ledger so far.
+    pub fn violation(&self) -> Option<Violation> {
+        self.violation
+    }
+
+    /// The production revision bump of `wait` ran, writing `revision`.
+    /// Refuses a `revision` not strictly greater than `self.epoch(wait)` by
+    /// recording [`Violation::RevisionReused`].
+    pub fn advance_to(&mut self, wait: WaitId, revision: u64) {
+        let last = self.epoch(wait);
+        if revision <= last || self.violation.is_some() {
+            self.violation.get_or_insert(Violation::RevisionReused {
+                wait,
+                last,
+                revision,
+            });
+            return;
+        }
+        self.epochs.insert(wait, revision);
+        if self.stepping.is_some() {
+            self.advanced.insert(wait);
+        }
     }
 
     /// The production wake of `wait`'s queue ran: every actor parked on it
@@ -112,10 +164,10 @@ impl WaitLedger {
         }
     }
 
-    /// A publication of `wait`: [`advance`](Self::advance), then
+    /// A publication of `wait`: [`advance_to`](Self::advance_to), then
     /// [`wake`](Self::wake).
-    pub fn publish(&mut self, wait: WaitId) {
-        self.advance(wait);
+    pub fn publish(&mut self, wait: WaitId, revision: u64) {
+        self.advance_to(wait, revision);
         self.wake(wait);
     }
 
@@ -169,6 +221,9 @@ impl WaitLedger {
         let woke = core::mem::take(&mut self.woke);
         let advanced = core::mem::take(&mut self.advanced);
         let called_wake = core::mem::take(&mut self.called_wake);
+        if let Some(violation) = self.violation.take() {
+            return Err(violation.into_broken());
+        }
         // I5: broken is fatal, contention is not, per object.
         let broken = class == Class::Broken;
         if reads_corruption && !broken {
@@ -314,6 +369,9 @@ impl WaitLedger {
     /// parked at without a wake for it. Adapters without an enabled-op
     /// list (such as a loom execution's end check) call this directly.
     pub fn check_wakes(&self) -> Result<(), Broken> {
+        if let Some(violation) = self.violation {
+            return Err(violation.into_broken());
+        }
         for (&actor, park) in &self.parked {
             let now = self.epoch(park.wait);
             if park.woken.is_none() && now != park.epoch {
