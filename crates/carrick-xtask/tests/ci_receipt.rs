@@ -5047,9 +5047,106 @@ fn a_red_gates_new_keys_stay_blocking_until_their_own_base_resolves_them() {
     assert!(json.contains("\"lane\":\"kvm\""), "{json}");
     assert_eq!(serde_json::from_str::<GateRecord>(&json).unwrap(), record_b);
     assert_eq!(
-        carrick_xtask::ci_receipt::gate_record_name(Lane::Kvm, &b),
-        format!("gate-kvm-{b}")
+        carrick_xtask::ci_receipt::gate_record_name(Lane::Kvm, &b, 2),
+        format!("gate-kvm-{b}-2")
     );
+}
+
+/// #2818: the next gate finds its base's record like a receipt (the newest
+/// attempt of a trusted run), waits while that run's gate is still going,
+/// and fails closed when a base that should have left a record did not.
+/// Only a base gated by pre-carrying code (its first parent has no
+/// accepted-failures file) carries nothing.
+#[test]
+fn a_missing_gate_record_fails_closed_unless_the_base_predates_carrying() {
+    use carrick_xtask::ci_receipt::{
+        GateRecord, PriorRecord, ReceiptError, gate_record_decision, gate_record_name,
+        resolve_prior_record,
+    };
+    use std::collections::BTreeMap;
+    let sha = "d".repeat(40);
+    let receipt = artifact_name(Lane::Kvm, &sha, 1);
+    let first = gate_record_name(Lane::Kvm, &sha, 1);
+    let second = gate_record_name(Lane::Kvm, &sha, 2);
+    let push = |id, status| {
+        let mut run = listed(id, status, "push", "main");
+        run["head_sha"] = sha.clone().into();
+        run
+    };
+
+    // The receipt alone is not a record, and the run's gate may still upload.
+    let in_progress = [(push(7, "in_progress"), artifacts(&[&receipt]))];
+    assert_eq!(
+        gate_record_decision(&in_progress, Lane::Kvm, &sha),
+        Baseline::Pending
+    );
+    let done = [(push(7, "completed"), artifacts(&[&receipt]))];
+    assert_eq!(
+        gate_record_decision(&done, Lane::Kvm, &sha),
+        Baseline::Missing
+    );
+    // A gate-only re-run's newer attempt wins; the receipt is not mistaken
+    // for a record, nor a record for a receipt.
+    let rerun = [(
+        push(7, "completed"),
+        artifacts(&[&receipt, &first, &second]),
+    )];
+    assert_eq!(
+        gate_record_decision(&rerun, Lane::Kvm, &sha),
+        Baseline::Found(7, second.clone())
+    );
+    assert_eq!(
+        baseline_decision(&rerun, Lane::Kvm, &sha),
+        Baseline::Found(7, receipt.clone())
+    );
+    // An untrusted run's record is never read.
+    let mut pr = push(8, "completed");
+    pr["event"] = "pull_request".into();
+    assert_eq!(
+        gate_record_decision(&[(pr, artifacts(&[&first]))], Lane::Kvm, &sha),
+        Baseline::Missing
+    );
+
+    let record = GateRecord {
+        lane: Lane::Kvm,
+        candidate: sha.clone(),
+        unresolved: BTreeMap::from([("test:kvm-tests:x".to_owned(), "e".repeat(40))]),
+    };
+    let fetched = resolve_prior_record(
+        Lane::Kvm,
+        &sha,
+        Baseline::Found(7, second.clone()),
+        true,
+        |run, name| {
+            assert_eq!((run, name), (7, second.as_str()));
+            Ok(record.clone())
+        },
+    )
+    .unwrap();
+    assert_eq!(fetched, PriorRecord::Loaded(record.clone()));
+    // A record for another commit or lane is refused, never trusted.
+    let other = GateRecord {
+        candidate: "f".repeat(40),
+        ..record.clone()
+    };
+    assert!(
+        resolve_prior_record(Lane::Kvm, &sha, Baseline::Found(7, second), true, |_, _| {
+            Ok(other)
+        })
+        .is_err()
+    );
+    let never =
+        |_: u64, _: &str| -> Result<GateRecord, ReceiptError> { panic!("nothing to fetch") };
+    assert_eq!(
+        resolve_prior_record(Lane::Kvm, &sha, Baseline::Missing, false, never).unwrap(),
+        PriorRecord::Bootstrap
+    );
+    for lookup in [Baseline::Missing, Baseline::Pending] {
+        let error = resolve_prior_record(Lane::Kvm, &sha, lookup, true, never).unwrap_err();
+        assert!(error.to_string().contains("no kvm gate record"), "{error}");
+    }
+    // Pending is never bootstrap: the base's gate may still be writing.
+    assert!(resolve_prior_record(Lane::Kvm, &sha, Baseline::Pending, false, never).is_err());
 }
 
 /// #2818: only an owner-reviewed entry removes a carried key; an entry that
@@ -5133,4 +5230,15 @@ fn accepted_failures_remove_only_carried_keys_and_carried_bases_are_bounded() {
             .to_string()
             .contains("exceed the bound")
     );
+}
+
+/// #2818: the checked-in accepted-failures file parses, and its presence is
+/// what marks a tree whose gates write a record.
+#[test]
+fn the_checked_in_accepted_failures_file_parses() {
+    use carrick_xtask::ci_receipt::{ACCEPTED_FAILURES_PATH, parse_accepted_failures};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join(ACCEPTED_FAILURES_PATH);
+    let raw = std::fs::read_to_string(&path).expect("the accepted-failures file exists");
+    parse_accepted_failures(&raw, &path).expect("the accepted-failures file is valid");
 }
