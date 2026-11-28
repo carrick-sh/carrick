@@ -5916,12 +5916,28 @@ void _start(void) {
     assert_eq!(outcome.physical.refusal_overflow_count().unwrap(), 0);
 }
 
-/// #2997: a thread clone whose PARENT_SETTID / CHILD_CLEARTID word sits on a
-/// never-touched anonymous page is born in ring. The word's preimage read is
-/// "not now" there (the page is not yet backed): the clone must wait for the
-/// page and rerun, not be left unrouted (a counted ENOSYS, exit 188). The
-/// fixture checks that the caller sees the held worker's tid in the word.
-fn production_clone_on_an_untouched_tid_page(test: &str, flags: &[&str]) {
+/// #2997: a thread clone whose tid word sits on a never-touched anonymous
+/// page is born in ring. The word's preimage read is "not now" there (the
+/// page is not yet backed): the clone must wait for the page and rerun, not
+/// be left unrouted (a counted ENOSYS, exit 188).
+///
+/// The wait and the rerun are observed, not inferred from the result: the
+/// clone's preimage read of the case's own argument is refused not-yet (its
+/// copy-refusal row), and the one guest clone is served in ring at least
+/// twice (the wait, then the rerun that is born) where the touched control
+/// is served once, with no refusal row, and it is never forwarded. Each
+/// preimage has its own case: the parent word (PARENT_SETTID, aliased with
+/// CHILD_CLEARTID) and, on a second untouched page, the child word
+/// (CHILD_SETTID). The fixture checks that the word holds the worker's tid.
+/// Expected exits are the native x86_64 Linux oracle's
+/// (`native_clone_untouched_tid.S`, each case ×20).
+fn production_clone_tid_case(
+    test: &str,
+    flags: &[&str],
+    exit: i32,
+    clone_serves: impl std::ops::RangeBounds<u64> + std::fmt::Debug,
+    preimage_argument: Option<u64>,
+) {
     if !in_bounded_child(test, Duration::from_secs(20)) {
         return;
     }
@@ -5932,27 +5948,126 @@ fn production_clone_on_an_untouched_tid_page(test: &str, flags: &[&str]) {
         .syscall_counters()
         .expect("stopped counters");
     let refused = kvm_pool_fixture::refusal_count::refusal_totals(&counters);
+    // The counters key on the canonical ordinal: clone is 220.
+    const CLONE: usize = 220;
+    let load =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Acquire);
+    // The not-yet preimage read, by its copy-refusal row: (ordinal, the
+    // clone argument it read: 2 = ptid, 4 = ctid). Committed rows only.
+    let preimage_reads: Vec<(u64, u64)> = counters
+        .copy_refusals
+        .iter()
+        .filter(|row| load(&row[0]) == 1)
+        .map(|row| (load(&row[1]), load(&row[4])))
+        .collect();
+    let served = load(&counters.served[CLONE]);
     assert_eq!(
-        (outcome.run.exit_code, refused.as_slice()),
-        (7, &[][..]),
-        "(exit: 150 + n is clone errno n, counted refusals): {:?}",
+        (
+            outcome.run.exit_code,
+            refused.as_slice(),
+            clone_serves.contains(&served),
+            load(&counters.forwarded[CLONE]),
+        ),
+        (exit, &[][..], true, 0),
+        "(exit: 150 + n is clone errno n, counted refusals, clone served in ring \
+         {served} times within {clone_serves:?}, clone forwarded): {:?}",
         outcome.run
     );
+    match preimage_argument {
+        Some(argument) => assert!(
+            !preimage_reads.is_empty()
+                && preimage_reads
+                    .iter()
+                    .all(|&read| read == (CLONE as u64, argument)),
+            "the clone's preimage read of argument {argument} was not refused not-yet: \
+             {preimage_reads:?}"
+        ),
+        None => assert_eq!(preimage_reads, [], "a readable preimage is never refused"),
+    }
     assert_eq!(outcome.run.terminating_signal, None);
 }
 
+/// The parent's preimage on an untouched page: a wait, then the born rerun.
 #[test]
 fn production_root_clone_on_an_untouched_tid_page_is_born_in_ring() {
-    production_clone_on_an_untouched_tid_page(
+    production_clone_tid_case(
         "production_root_clone_on_an_untouched_tid_page_is_born_in_ring",
         &[],
+        7,
+        2..,
+        Some(2),
     );
 }
 
 #[test]
 fn production_child_clone_on_an_untouched_tid_page_is_born_in_ring() {
-    production_clone_on_an_untouched_tid_page(
+    production_clone_tid_case(
         "production_child_clone_on_an_untouched_tid_page_is_born_in_ring",
         &["-DFORKED_CHILD=1"],
+        7,
+        2..,
+        Some(2),
+    );
+}
+
+/// The child's preimage (CHILD_SETTID) on its own untouched page, with no
+/// parent word: a wait, then the born rerun.
+#[test]
+fn production_root_clone_on_an_untouched_child_tid_page_is_born_in_ring() {
+    production_clone_tid_case(
+        "production_root_clone_on_an_untouched_child_tid_page_is_born_in_ring",
+        &["-DCHILD_TID=1"],
+        7,
+        2..,
+        Some(4),
+    );
+}
+
+#[test]
+fn production_child_clone_on_an_untouched_child_tid_page_is_born_in_ring() {
+    production_clone_tid_case(
+        "production_child_clone_on_an_untouched_child_tid_page_is_born_in_ring",
+        &["-DFORKED_CHILD=1", "-DCHILD_TID=1"],
+        7,
+        2..,
+        Some(4),
+    );
+}
+
+/// Control: the same clone with its tid page written first is served once,
+/// so the extra serve above is the untouched page's wait.
+#[test]
+fn production_clone_on_a_touched_tid_page_is_served_once() {
+    production_clone_tid_case(
+        "production_clone_on_a_touched_tid_page_is_served_once",
+        &["-DTOUCHED=1"],
+        7,
+        1..=1,
+        None,
+    );
+}
+
+/// A real fault: the preimage read of a tid pointer to unmapped memory is
+/// refused, the owner finds no memory there, and the word is skipped. The
+/// thread is born, as on Linux (exit 9), never left unrouted.
+#[test]
+fn production_clone_with_an_unmapped_parent_tid_is_born_without_it() {
+    production_clone_tid_case(
+        "production_clone_with_an_unmapped_parent_tid_is_born_without_it",
+        &["-DBAD_PTID=1"],
+        9,
+        1..=1,
+        Some(2),
+    );
+}
+
+#[test]
+fn production_clone_with_an_unmapped_child_tid_is_born_without_it() {
+    production_clone_tid_case(
+        "production_clone_with_an_unmapped_child_tid_is_born_without_it",
+        &["-DBAD_CTID=1"],
+        9,
+        1..=1,
+        Some(4),
     );
 }

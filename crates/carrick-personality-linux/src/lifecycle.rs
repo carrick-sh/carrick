@@ -1421,46 +1421,52 @@ struct TidOutput {
     preimage: [u8; 4],
 }
 
-/// Why a clone tid output's preimage could not be read yet.
-enum TidCaptureRefusal {
-    /// "Not now" (#2997): the word's page is not yet backed (a never-touched
-    /// anonymous page), or its memory owner is busy. Nothing is claimed, so
-    /// the clone waits for the owner to make the word readable and reruns.
-    NotYet(GuestCopyRequest),
-    /// The word is not readable guest memory.
-    Fault,
-}
+/// A clone tid output whose preimage is "not now" (#2997): the word's page
+/// is not yet backed (a never-touched anonymous page), or its memory owner
+/// is busy. Nothing is claimed, so the clone waits for the owner to make the
+/// word readable and reruns ([`TidOutput::capture_or_wait`]).
+struct TidNotYet(GuestCopyRequest);
 
 impl TidOutput {
+    /// The output at `address`, with its preimage. `Ok(None)` is no output:
+    /// the flag is clear, or the word is not user memory at all. Linux then
+    /// skips that tid write and still creates the thread (the native x86_64
+    /// oracle for `native_clone_untouched_tid.S -DBAD_PTID` / `-DBAD_CTID`:
+    /// born, exit 9), so a real fault is never the clone's answer.
     fn capture(
         address: u64,
         user: &mut (impl UserCopy + ?Sized),
-    ) -> Result<Option<Self>, TidCaptureRefusal> {
+    ) -> Result<Option<Self>, TidNotYet> {
         if address == 0 {
             return Ok(None);
         }
         let mut preimage = [0u8; 4];
         match user.copy_in(&mut preimage, UserVa::new(address)) {
             CopyOutcome::Done => Ok(Some(Self { address, preimage })),
-            CopyOutcome::NotYet(request) => Err(TidCaptureRefusal::NotYet(request)),
-            CopyOutcome::Fault => Err(TidCaptureRefusal::Fault),
+            CopyOutcome::NotYet(request) => Err(TidNotYet(request)),
+            CopyOutcome::Fault => Ok(None),
         }
     }
 }
 
-impl TidCaptureRefusal {
-    /// The clone's answer to a refused capture, made before anything is
-    /// claimed. A not-yet word keeps the call: the owner prepares it, or
-    /// parks this thread on its holder's release, and the clone reruns in
-    /// ring. Before, it was left unrouted, a counted ENOSYS from a clone
-    /// Linux serves (#2997). A real fault stays unrouted, as before.
-    fn answer<'a>(self, native: &mut dyn LifecycleNative<'a>) -> Option<LifecycleOutcome> {
-        let TidCaptureRefusal::NotYet(request) = self else {
-            return None;
-        };
-        match native.wait_guest_copy(request) {
-            LifecycleOutcome::Returned { .. } => None,
-            waiting => Some(waiting),
+impl TidOutput {
+    /// [`Self::capture`], waiting on a not-yet word before anything is
+    /// claimed (#2997). `Err` is the clone's answer: it keeps its call while
+    /// the owner prepares the word, or parks this thread on its holder's
+    /// release, and it reruns in ring. Before, a not-yet word left the clone
+    /// unrouted, a counted ENOSYS from a clone Linux serves. If the owner's
+    /// preparation answers instead (it found no memory there), the word is
+    /// a real fault, which Linux skips (see [`Self::capture`]).
+    fn capture_or_wait<'a>(
+        address: u64,
+        native: &mut dyn LifecycleNative<'a>,
+    ) -> Result<Option<Self>, LifecycleOutcome> {
+        match Self::capture(address, native) {
+            Ok(output) => Ok(output),
+            Err(TidNotYet(request)) => match native.wait_guest_copy(request) {
+                LifecycleOutcome::Returned { .. } => Ok(None),
+                waiting => Err(waiting),
+            },
         }
     }
 }
@@ -1543,14 +1549,14 @@ fn serve_clone<'a>(
     }
     let flag = |bit: u64, address: u64| if flags & bit != 0 { address } else { 0 };
     let clear_child_tid = flag(CLONE_CHILD_CLEARTID, child_tid);
-    let captured =
-        TidOutput::capture(flag(CLONE_PARENT_SETTID, parent_tid), native).and_then(|parent| {
-            TidOutput::capture(flag(CLONE_CHILD_SETTID, child_tid), native)
+    let captured = TidOutput::capture_or_wait(flag(CLONE_PARENT_SETTID, parent_tid), native)
+        .and_then(|parent| {
+            TidOutput::capture_or_wait(flag(CLONE_CHILD_SETTID, child_tid), native)
                 .map(|child| TidOutputs { parent, child })
         });
     let outputs = match captured {
         Ok(outputs) => outputs,
-        Err(refused) => return refused.answer(native),
+        Err(waiting) => return Some(waiting),
     };
 
     let state = native.task_state()?;
