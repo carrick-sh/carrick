@@ -204,10 +204,32 @@ fn wake(zone: &ZoneTables, uaddr: u64, count: u32, waker: Waker) -> Vec<RecordId
         .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
         .unwrap();
     if let Waker::El1 { slot } = waker {
-        // One batch: the records this EL1 wake collected, in queue order.
-        let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, count, slot);
-        let ids = list.entries[..list.len].iter().map(|w| w.record).collect();
-        list.release(guard).deliver(&mut WakeEffects::default());
+        // Every batch, as `wake_placed` takes them: the records this EL1
+        // wake collected, in queue order. A wake a host claimant flagged
+        // between collection and delivery goes to its host continuation;
+        // the waker then owes the host boundary, which this runs.
+        let mut ids = Vec::new();
+        let mut guard = Some(guard);
+        let mut effects = WakeEffects::default();
+        loop {
+            let held = match guard.take() {
+                Some(held) => held,
+                None => zone
+                    .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
+                    .unwrap(),
+            };
+            let left = count.saturating_sub(ids.len() as u32);
+            let list = zone.collect_wakes(&held, MM, uaddr, u32::MAX, left, slot);
+            ids.extend(list.entries[..list.len].iter().map(|w| w.record));
+            let more = list.more;
+            list.release(held).deliver(&mut effects);
+            if !more || ids.len() as u32 >= count {
+                break;
+            }
+        }
+        if effects.handed_to_host {
+            zone.take_completion_handbacks(&HostWait, &mut |_| {});
+        }
         return ids;
     }
     let mut woken = [const { WakeRecord::Empty }; 64];
@@ -1030,11 +1052,18 @@ fn concurrent_el1_wakes_and_host_claims_give_each_record_one_owner() {
             let refs = refs.clone();
             std::thread::spawn(move || {
                 while !go.load(Ordering::Acquire) {}
+                // Deferred: the claim met a wake's `Transferring` custody
+                // between its collection under the bucket and its delivery;
+                // that wake hands the record to the host (the waker's owed
+                // host boundary publishes it), so it is host-owned too.
                 refs.iter()
                     .filter(|r| {
-                        zone.claim_for_host(**r, None, Handback::Signal, &HostWait, &|owned| {
-                            let _ = owned.into_parts();
-                        }) == HostClaim::Claimed
+                        matches!(
+                            zone.claim_for_host(**r, None, Handback::Signal, &HostWait, &|owned| {
+                                let _ = owned.into_parts();
+                            }),
+                            HostClaim::Claimed | HostClaim::Deferred
+                        )
                     })
                     .count()
             })
@@ -1495,6 +1524,12 @@ fn an_excluded_waiter_queued_on_an_away_slot_kicks_live_peers_of_its_cpu() {
 /// under that lock). The wake re-checks the custody under the lock and
 /// hands the thread to the host, never stranding it on the abandoned
 /// slot. Both orders of the race give that verdict.
+///
+/// #3191: the waker reaches OTHER's lock only after it released the futex
+/// bucket (a wake collects under the bucket and places after it), so the
+/// test orders on the waker's slot-lock attempt, and the bucket is free
+/// while the waker waits for the slot. Before #3191 the waker spun on the
+/// slot lock with the bucket held, and this test ordered on that.
 #[test]
 fn a_slot_left_between_choice_and_lock_never_strands_the_waiter() {
     let zone = zone();
@@ -1507,14 +1542,29 @@ fn a_slot_left_between_choice_and_lock_never_strands_the_waiter() {
         .store(OTHER.plus_one(), Ordering::Relaxed);
     let bucket = ZoneTables::bucket_of(MM, 0x4000);
     let held = zone.slot_lock(OTHER, &HostWait).unwrap();
+    let (attempted, probe) = std::sync::mpsc::sync_channel(1);
     let (woken, effects) = std::thread::scope(|scope| {
-        let waker = scope.spawn(|| wake_effects(&zone, 0x4000, 1, SLOT));
-        // The waker holds the bucket lock and spins on OTHER's lock: it
-        // chose OTHER (live, last ran there) before its driver leaves.
-        while zone.lock(bucket, &BoundedSpin(0)).is_some() {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let waker = scope.spawn(|| {
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| {
+                *observer = Some(Box::new(move |slot| {
+                    if slot == OTHER {
+                        let _ = attempted.try_send(());
+                    }
+                }));
+            });
+            let result = wake_effects(&zone, 0x4000, 1, SLOT);
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| *observer = None);
+            result
+        });
+        // The waker chose OTHER (live, last ran there) and now waits for
+        // its lock, before OTHER's driver leaves.
+        probe
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            zone.lock(bucket, &BoundedSpin(0)).is_some(),
+            "the waker waits for a slot lock with the futex bucket held"
+        );
         // `leave_slot`'s locked step, under the lock this test holds.
         assert_eq!(zone.slot(OTHER).driver(), Some(u64::from(OTHER.raw()) + 1));
         zone.slot(OTHER).drive.store(0, Ordering::Release);
@@ -5649,6 +5699,12 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         let ids: Vec<RecordId> =
                             list.entries[..list.len].iter().map(|w| w.record).collect();
                         list.release(guard).deliver(&mut effects);
+                        // A wake the host flagged between collection and
+                        // delivery went to the completion chain: the waker
+                        // owes the host boundary that publishes it.
+                        if effects.handed_to_host {
+                            zone.take_completion_handbacks(&HostWait, &mut |_| {});
+                        }
                         for id in ids {
                             if matches!(zone.record(id).claim(), Claim::Host { .. })
                                 && zone.place_from_host(id).is_none()
