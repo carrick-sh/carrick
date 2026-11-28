@@ -60,8 +60,10 @@ struct GrantedFrames<'a> {
     data_taken: usize,
     /// The data grant the editor took last: the only frame it may fill.
     current: Option<FrameGpa>,
-    /// The host's retained publication array, filled in grant order.
-    publications: &'a [carrick_el1_abi::GuestMmuPublication],
+    /// The host's retained, writable publication array (its first record
+    /// and capacity), filled in grant order.
+    publications: *mut carrick_el1_abi::GuestMmuPublication,
+    publication_capacity: usize,
     published: usize,
     staged_end: u64,
     extent_end: u64,
@@ -134,17 +136,15 @@ impl InitialFrameSource for GrantedFrames<'_> {
     }
 
     fn record_publication(&mut self, publication: carrick_el1_abi::GuestMmuPublication) -> bool {
-        if self.published >= self.publications.len() {
+        if self.published >= self.publication_capacity {
             return false;
         }
-        // SAFETY: the stopped host reserved exactly this writable publication
-        // array; this owner writes each slot once, in grant order, before
-        // the host reads any of them back.
+        // SAFETY: the stopped host reserved this writable publication array
+        // of `publication_capacity` records in the retained extent, which no
+        // Rust reference names; this owner writes each slot once, in grant
+        // order, before the host reads any of them back.
         unsafe {
-            core::ptr::write(
-                self.publications.as_ptr().add(self.published).cast_mut(),
-                publication,
-            );
+            self.publications.add(self.published).write(publication);
         }
         self.published += 1;
         true
@@ -352,7 +352,8 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
         tables_taken: 0,
         data_taken: 0,
         current: None,
-        publications,
+        publications: extent_va(request.publications_gpa) as *mut _,
+        publication_capacity: publications.len(),
         published: 0,
         staged_end,
         extent_end: end,
