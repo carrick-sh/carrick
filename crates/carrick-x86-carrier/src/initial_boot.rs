@@ -58,6 +58,11 @@ struct GrantedFrames<'a> {
     table_count: usize,
     tables_taken: usize,
     data_taken: usize,
+    /// The data grant the editor took last: the only frame it may fill.
+    current: Option<FrameGpa>,
+    /// The host's retained publication array, filled in grant order.
+    publications: &'a [carrick_el1_abi::GuestMmuPublication],
+    published: usize,
     staged_end: u64,
     extent_end: u64,
 }
@@ -84,11 +89,13 @@ impl InitialFrameSource for GrantedFrames<'_> {
     }
 
     fn take_zeroed_data(&mut self) -> Option<InitialDataGrant> {
+        self.current = None;
         let grant = self.grants.get(self.table_count + self.data_taken)?;
         if !self.valid(grant) {
             return None;
         }
         self.data_taken += 1;
+        self.current = Some(FrameGpa::new(grant.gpa));
         Some(InitialDataGrant {
             frame: FrameGpa::new(grant.gpa),
             backing: EditBacking {
@@ -108,9 +115,7 @@ impl InitialFrameSource for GrantedFrames<'_> {
         len: u16,
     ) -> bool {
         let start = source.raw();
-        if !self.grants[self.table_count..self.table_count + self.data_taken]
-            .iter()
-            .any(|candidate| candidate.gpa == grant.frame.raw())
+        if self.current != Some(grant.frame)
             || !span(start, u64::from(len), self.staged_end)
             || u64::from(offset) + u64::from(len) > PAGE
         {
@@ -128,10 +133,25 @@ impl InitialFrameSource for GrantedFrames<'_> {
         true
     }
 
+    fn record_publication(&mut self, publication: carrick_el1_abi::GuestMmuPublication) -> bool {
+        if self.published >= self.publications.len() {
+            return false;
+        }
+        // SAFETY: the stopped host reserved exactly this writable publication
+        // array; this owner writes each slot once, in grant order, before
+        // the host reads any of them back.
+        unsafe {
+            core::ptr::write(
+                self.publications.as_ptr().add(self.published).cast_mut(),
+                publication,
+            );
+        }
+        self.published += 1;
+        true
+    }
+
     fn write_data(&mut self, grant: InitialDataGrant, offset: u16, bytes: &[u8]) -> bool {
-        if !self.grants[self.table_count..self.table_count + self.data_taken]
-            .iter()
-            .any(|candidate| candidate.gpa == grant.frame.raw())
+        if self.current != Some(grant.frame)
             || u64::from(offset)
                 .checked_add(bytes.len() as u64)
                 .is_none_or(|end| end > PAGE)
@@ -230,13 +250,13 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
     }
     // Boot admits its tables as one global span (`admit_tables`), so its
     // grant is a single run. An exec successor's grant may span several.
-    let frames: Vec<FrameGpa> = grants
-        .iter()
-        .map(|grant| FrameGpa::new(grant.gpa))
-        .collect();
-    let runs = carrick_core_abi::successor_image::frame_runs(&frames, PAGE).ok()?;
-    if runs.len() != 1
-        || runs[0].start.raw() != first_grant
+    // The run is checked in place, with no record per page (#3204).
+    if !grants.iter().zip(0u64..).all(|(grant, page)| {
+        page.checked_mul(PAGE)
+            .and_then(|offset| first_grant.checked_add(offset))
+            == Some(grant.gpa)
+    }) || first_grant == 0
+        || !first_grant.is_multiple_of(PAGE)
         || first_grant < request.publications_gpa
     {
         return None;
@@ -331,6 +351,9 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
         table_count: request.table_grant_count as usize,
         tables_taken: 0,
         data_taken: 0,
+        current: None,
+        publications,
+        published: 0,
         staged_end,
         extent_end: end,
     };
@@ -360,19 +383,10 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
         }
         Err(_) => return None,
     };
-    if loaded.publications.len() > publications.len() {
+    if loaded.publication_count != source.published {
         return None;
     }
-    // SAFETY: the stopped host reserved exactly this writable publication
-    // array and guest MM owner has completed every descriptor edit.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            loaded.publications.as_ptr(),
-            publications.as_ptr() as *mut _,
-            loaded.publications.len(),
-        );
-    }
-    request.publication_count = loaded.publications.len() as u32;
+    request.publication_count = source.published as u32;
     request.result_root_gpa = loaded.address.root.address().raw();
     request.result_rsp = loaded.stack_pointer;
     request.result_table_used = source.tables_taken as u32;

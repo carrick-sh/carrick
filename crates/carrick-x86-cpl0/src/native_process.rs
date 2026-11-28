@@ -346,7 +346,9 @@ impl crate::exec_successor::X86SuccessorBuild for ServiceExecBuild {
         }
         .map_err(|error| match error {
             InitialMmError::DescriptorIndeterminate => fatal(),
-            InitialMmError::FrameUnavailable => NativeProcessError::Exhausted,
+            InitialMmError::FrameUnavailable | InitialMmError::HeapExhausted => {
+                NativeProcessError::Exhausted
+            }
             _ => NativeProcessError::Stale,
         })?;
         if image.stack_pointer != successor.stack_pointer.raw() {

@@ -56,6 +56,10 @@ pub enum InitialMmError {
     DescriptorRefused,
     DescriptorIndeterminate,
     PublicationRefused,
+    /// The kernel heap could not hold one of the build's bounded records
+    /// (its region, string or table lists, or a publication batch): real
+    /// carrier memory exhaustion, never a per-page cost (#3204).
+    HeapExhausted,
 }
 
 /// Inputs from a validated executable load plan. `random` is a fresh 16-byte
@@ -298,9 +302,18 @@ pub struct InitialDataGrant {
 /// The source retains every granted frame until the complete unpublished MM
 /// either publishes or aborts. On error the caller aborts all grants as one
 /// inventory transaction; it must never expose a partially built root.
+///
+/// The editor keeps no record per page (#3204). Its data grants must form
+/// one ascending run of consecutive frames, which the editor checks as it
+/// takes them, so no two leaves alias a frame and no table lies in the run;
+/// its descriptor publications go straight back to the source.
 pub trait InitialFrameSource {
     fn take_zeroed_table(&mut self) -> Option<RootGpa>;
+    /// The next data grant: the frame after the previous one.
     fn take_zeroed_data(&mut self) -> Option<InitialDataGrant>;
+    /// Keep the editor's publication for the data grant it just mapped, in
+    /// grant order. False refuses the build.
+    fn record_publication(&mut self, publication: GuestMmuPublication) -> bool;
     fn copy_guest_data(
         &mut self,
         grant: InitialDataGrant,
@@ -354,14 +367,66 @@ pub fn image_frame_demand(rows: &[ImageRow], stack: ImageStack) -> Option<ImageF
 }
 
 /// One completed but still unpublished address space. The caller consumes all
-/// descriptor publications under its closed-MM editor before opening the task.
+/// descriptor publications (recorded with its frame source, one per data
+/// grant) under its closed-MM editor before opening the task.
 pub struct InitialMmImage {
     pub address: AddressContext<RootGpa>,
     pub context: ParkedContextWords,
     pub stack_pointer: u64,
     /// First byte beyond the highest ELF PT_LOAD page; Linux brk begins here.
     pub initial_break: UserVa,
-    pub publications: Vec<GuestMmuPublication>,
+    /// The publications the source recorded, one per data grant.
+    pub publication_count: usize,
+}
+
+/// The data frames one image takes: one ascending run of consecutive
+/// frames, from the first grant on. A frame inside the run is never a
+/// table, and none repeats, so the editor checks both with no per-page
+/// record.
+struct DataRun {
+    first: u64,
+    taken: u64,
+    pages: u64,
+}
+
+impl DataRun {
+    fn contains(&self, frame: u64) -> bool {
+        frame
+            .checked_sub(self.first)
+            .is_some_and(|offset| offset / PAGE < self.pages)
+    }
+}
+
+/// The tables one image has taken. Tables come one per new 512 GiB,
+/// 1 GiB or 2 MiB prefix, so this list is bounded by the image's tables,
+/// never its pages; it is reserved once, before the walk.
+struct TakenTables {
+    frames: Vec<u64>,
+}
+
+impl TakenTables {
+    fn with_capacity(tables: usize) -> Result<Self, InitialMmError> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(tables)
+            .map_err(|_| InitialMmError::HeapExhausted)?;
+        Ok(Self { frames })
+    }
+
+    /// Admit `table` if it is a fresh page no other frame of this image
+    /// names; the list never grows past its reservation.
+    fn admit(&mut self, table: RootGpa, run: Option<&DataRun>) -> Result<(), InitialMmError> {
+        let frame = table.address().raw();
+        if !valid_page(table.address())
+            || self.frames.contains(&frame)
+            || run.is_some_and(|run| run.contains(frame))
+            || self.frames.len() == self.frames.capacity()
+        {
+            return Err(InitialMmError::FrameUnavailable);
+        }
+        self.frames.push(frame);
+        Ok(())
+    }
 }
 
 fn valid_page(frame: FrameGpa) -> bool {
@@ -473,15 +538,32 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
     }
     spans.sort_by_key(|region| region.start);
     let initial_break = validated.initial_break;
+    // The walk's bounded state: the data run's length, and room for every
+    // table it can take (one per prefix each span reaches, over-counting a
+    // prefix two spans share), the root, the copy branch and the source.
+    let mut data_pages = 0u64;
+    let mut table_bound = 2 + carrick_mmu_core::x86::copy_window::COW_COPY_TABLE_PAGES;
+    for region in &spans {
+        let last = region
+            .start
+            .checked_add(region.len)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or(InitialMmError::InvalidRange)?;
+        data_pages = data_pages
+            .checked_add(region.len.div_ceil(PAGE))
+            .ok_or(InitialMmError::InvalidRange)?;
+        for shift in [39, 30, 21] {
+            table_bound = table_bound
+                .checked_add(((last >> shift) - (region.start >> shift) + 1) as usize)
+                .ok_or(InitialMmError::InvalidRange)?;
+        }
+    }
+    let mut tables_taken = TakenTables::with_capacity(table_bound)?;
+    tables_taken.admit(source_root, None)?;
     let root = source
         .take_zeroed_table()
         .ok_or(InitialMmError::FrameUnavailable)?;
-    if !valid_page(root.address()) || root == source_root {
-        return Err(InitialMmError::FrameUnavailable);
-    }
-    let mut seen = BTreeSet::new();
-    seen.insert(source_root.address().raw());
-    seen.insert(root.address().raw());
+    tables_taken.admit(root, None)?;
     // Inherit shared supervisor branches only. The fresh MM must never
     // borrow another MM's temporary copy tables; its lower half is zero.
     // Shared PML4 entries are fixed at boot: every root (each MM's, and
@@ -506,19 +588,55 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
     // The lower half starts empty and this owner installs only 4 KiB
     // leaves. Each new VA prefix therefore needs exactly one table. Acquire
     // those tables at the page that first uses them, rather than lending the
-    // entire image's stock to a single bounded descriptor transaction.
-    let mut prefixes = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
-    let mut publications = Vec::new();
+    // entire image's stock to a single bounded descriptor transaction. The
+    // spans are sorted and disjoint, so the walk's addresses ascend and a
+    // prefix is new exactly when it differs from the last one at its level.
+    let mut prefixes: [Option<u64>; 3] = [None; 3];
+    let mut previous: Option<u64> = None;
+    let mut run: Option<DataRun> = None;
+    let mut published = 0usize;
     for region in spans {
         let end = region.start + region.len;
         let initialized_start = region.start + region.initialized_offset;
         let initialized_end = initialized_start + region.contents.len();
         for va in (region.start..end).step_by(PAGE as usize) {
+            if previous.is_some_and(|previous| va <= previous) {
+                return Err(InitialMmError::InvalidRange);
+            }
+            previous = Some(va);
             let grant = source
                 .take_zeroed_data()
                 .ok_or(InitialMmError::FrameUnavailable)?;
-            if !valid_page(grant.frame) || !seen.insert(grant.frame.raw()) {
+            let frame = grant.frame.raw();
+            if !valid_page(grant.frame) {
                 return Err(InitialMmError::FrameUnavailable);
+            }
+            match &mut run {
+                None => {
+                    let first = DataRun {
+                        first: frame,
+                        taken: 1,
+                        pages: data_pages,
+                    };
+                    if data_pages
+                        .checked_mul(PAGE)
+                        .and_then(|len| frame.checked_add(len))
+                        .is_none_or(|end| end > 1 << 52)
+                        || tables_taken
+                            .frames
+                            .iter()
+                            .any(|&table| first.contains(table))
+                    {
+                        return Err(InitialMmError::FrameUnavailable);
+                    }
+                    run = Some(first);
+                }
+                Some(run) => {
+                    if run.taken >= run.pages || frame != run.first + run.taken * PAGE {
+                        return Err(InitialMmError::FrameUnavailable);
+                    }
+                    run.taken += 1;
+                }
             }
             let copy_start = va.max(initialized_start);
             let copy_end = (va + PAGE).min(initialized_end);
@@ -548,18 +666,20 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
             let owner = unsafe { EditOwner::issue(root, mm_key, generation) };
             let range = UserRange::checked(UserVa::new(va), GuestLen::new(PAGE))
                 .ok_or(InitialMmError::InvalidRange)?;
-            let mut tables = Vec::with_capacity(3);
-            for (prefixes, shift) in prefixes.iter_mut().zip([39, 30, 21]) {
-                if prefixes.insert(va >> shift) {
+            let mut new_tables = [root; 3];
+            let mut linked = 0;
+            for (last, shift) in prefixes.iter_mut().zip([39, 30, 21]) {
+                if *last != Some(va >> shift) {
+                    *last = Some(va >> shift);
                     let table = source
                         .take_zeroed_table()
                         .ok_or(InitialMmError::FrameUnavailable)?;
-                    if !valid_page(table.address()) || !seen.insert(table.address().raw()) {
-                        return Err(InitialMmError::FrameUnavailable);
-                    }
-                    tables.push(table);
+                    tables_taken.admit(table, run.as_ref())?;
+                    new_tables[linked] = table;
+                    linked += 1;
                 }
             }
+            let tables = &new_tables[..linked];
             let intent = EditIntent::checked(
                 owner,
                 range,
@@ -569,7 +689,7 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
                     resident: range,
                     backing: grant.backing,
                 },
-                &tables,
+                tables,
             )
             .ok_or(InitialMmError::InvalidRange)?;
             let txn = DescriptorTxn::from_intent(&intent)
@@ -583,17 +703,21 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
             if tables_linked != tables.len() {
                 return Err(InitialMmError::DescriptorRefused);
             }
-            publications.push(publication);
+            if !source.record_publication(publication) {
+                return Err(InitialMmError::PublicationRefused);
+            }
+            published += 1;
         }
+    }
+    if run.as_ref().is_none_or(|run| run.taken != run.pages) {
+        return Err(InitialMmError::FrameUnavailable);
     }
     let mut copy_tables = [root; carrick_mmu_core::x86::copy_window::COW_COPY_TABLE_PAGES];
     for table in &mut copy_tables {
         *table = source
             .take_zeroed_table()
             .ok_or(InitialMmError::FrameUnavailable)?;
-        if !valid_page(table.address()) || !seen.insert(table.address().raw()) {
-            return Err(InitialMmError::FrameUnavailable);
-        }
+        tables_taken.admit(*table, run.as_ref())?;
     }
     carrick_mmu_core::x86::copy_window::provision_cow_copy_window(words, root, copy_tables)
         .map_err(|outcome| match outcome {
@@ -613,7 +737,7 @@ pub unsafe fn install_initial_image<W: LiveDescriptorWords + ?Sized, S: InitialF
         context: ParkedContextWords::user_entry(address, image.entry.raw(), stack.rsp),
         stack_pointer: stack.rsp,
         initial_break,
-        publications,
+        publication_count: published,
     })
 }
 
@@ -669,6 +793,7 @@ pub(crate) mod tests {
         next_data: u64,
         data: BTreeMap<u64, Box<[u8; 4096]>>,
         staged: BTreeMap<u64, Vec<u8>>,
+        publications: Vec<GuestMmuPublication>,
     }
     impl TestFrames {
         fn new() -> Self {
@@ -679,6 +804,7 @@ pub(crate) mod tests {
                 next_data: 0x90_0000,
                 data: BTreeMap::new(),
                 staged: BTreeMap::new(),
+                publications: Vec::new(),
             }
         }
         fn data_at(&self, pa: u64) -> &[u8; 4096] {
@@ -734,6 +860,10 @@ pub(crate) mod tests {
                 return false;
             };
             target.copy_from_slice(bytes);
+            true
+        }
+        fn record_publication(&mut self, publication: GuestMmuPublication) -> bool {
+            self.publications.push(publication);
             true
         }
         fn write_data(&mut self, grant: InitialDataGrant, offset: u16, bytes: &[u8]) -> bool {
@@ -1190,7 +1320,7 @@ pub(crate) mod tests {
             "initial ELF data is private Linux mapping custody too"
         );
         assert_eq!(
-            loaded.publications.len(),
+            loaded.publication_count,
             6 + usize::from(interpreted) + extra as usize
         );
         assert_eq!(loaded.initial_break.raw(), expected_break);

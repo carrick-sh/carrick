@@ -192,6 +192,10 @@ impl carrick_el1::isa::x86::initial_mm::InitialFrameSource for InitialFrames {
         }
         true
     }
+    fn record_publication(&mut self, _: carrick_el1_abi::GuestMmuPublication) -> bool {
+        // The stopped fixture opens the MM itself; it consumes no receipt.
+        true
+    }
     fn write_data(
         &mut self,
         grant: carrick_el1::isa::x86::initial_mm::InitialDataGrant,
@@ -503,7 +507,7 @@ impl Personality for FixturePersonality {
                     fatal_error(frame);
                 };
                 // One text page plus all four configured bootstrap stack pages.
-                if loaded.publications.len() != 5
+                if loaded.publication_count != 5
                     || !loaded.context.authenticates(loaded.address)
                     || loaded.context.frame[15] != 0x4000b0
                     || loaded.context.frame[18] != loaded.stack_pointer
