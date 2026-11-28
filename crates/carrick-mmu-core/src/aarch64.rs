@@ -202,7 +202,11 @@ pub fn terminal_descriptor_is_fork_cow(descriptor: u64) -> bool {
 /// An invalid terminal whose retained output belongs to a retired lease.
 /// This applies to both EL1-private grants and older untagged host aliases.
 pub fn terminal_descriptor_is_retired(descriptor: u64) -> bool {
-    descriptor & VALID == 0 && descriptor & SW_RETIRED != 0
+    // A staged relink leaf keeps a valid source's COW bit 55: it is in
+    // flight, not retired.
+    descriptor & VALID == 0
+        && descriptor & SW_RETIRED != 0
+        && !terminal_descriptor_is_relink_staged(descriptor)
 }
 
 fn arm_private_cow(descriptor: u64) -> u64 {
@@ -247,10 +251,16 @@ pub fn terminal_descriptor_is_relink_staged(descriptor: u64) -> bool {
     descriptor & (VALID | SW_RELINK_STAGED) == SW_RELINK_STAGED
 }
 
+/// Whether a private source leaf can be staged and exposed back exactly: it
+/// must carry neither staged bit (on a valid leaf they are PBHA bits 61:60,
+/// which Carrick's private constructors never set).
+pub(crate) fn relink_stageable(word: u64) -> bool {
+    word & (SW_RELINK_STAGED | SW_RELINK_WAS_VALID) == 0
+}
+
 /// The staged form of a private source leaf: every bit kept, VALID moved
-/// into [`SW_RELINK_WAS_VALID`], and the staged tag set. A valid source has
-/// bits 62:59 clear, and an invalid one never carries bits 61:60, so the
-/// expose recovers the word exactly.
+/// into [`SW_RELINK_WAS_VALID`], and the staged tag set. The relink admits
+/// only a [`relink_stageable`] source, so the expose recovers it exactly.
 pub(crate) fn stage_relink_word(word: u64) -> u64 {
     (word & !VALID)
         | SW_RELINK_STAGED
@@ -633,6 +643,13 @@ pub fn terminal_descriptor_may_write(descriptor: u64) -> bool {
 /// while Linux write intent survives; the caller must privatize before copyout.
 /// Non-EL1 mappings remain subject to the caller's ordinary permission checks.
 pub fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAccess) -> bool {
+    // A staged relink leaf is a move in flight under the exact-MM editor:
+    // its access is the word the expose restores. A preflight that does not
+    // hold the editor must not turn the move into EFAULT (#2611); the copy
+    // itself goes through the owner path, which waits on the editor.
+    if let Some(exposed) = expose_relink_word(descriptor) {
+        return terminal_descriptor_permits_host_buffer(exposed, access);
+    }
     // Invalid, non-retired leaves retain prepared backing and the current AP
     // permissions. Admission here is not residency publication. EL1-served
     // PROT_NONE remains VALID with AP_PRIV_RO; host-forwarded PROT_NONE is
