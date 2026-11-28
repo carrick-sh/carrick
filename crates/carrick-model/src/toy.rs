@@ -51,7 +51,8 @@ struct Mailbox {
     puts_left: u8,
     closed: bool,
     corrupt: bool,
-    /// The item wait's revision: every publication and the close advance it.
+    /// The item wait's revision: every publication advances it.
+    revision: u64,
     taken: [u8; 2],
     /// Only the `NotNowCounts` mutant writes it.
     misses: u8,
@@ -70,6 +71,8 @@ enum Op {
 enum Violation {
     /// An item was taken twice or lost.
     Conservation,
+    /// The toy's revision counter overflowed `u64::MAX`.
+    RevisionOverflow,
 }
 
 struct Toy;
@@ -87,6 +90,7 @@ impl Protocol for Toy {
             puts_left: 2,
             closed: false,
             corrupt: false,
+            revision: 0,
             taken: [0; 2],
             misses: 0,
         }
@@ -137,7 +141,12 @@ impl Protocol for Toy {
                 s.put_in_flight = false;
                 s.slot = Some(2 - s.puts_left);
                 if !mutant::is(Mutant::SilentPut) {
-                    ledger.advance(ITEM);
+                    let next = s
+                        .revision
+                        .checked_add(1)
+                        .ok_or(Violation::RevisionOverflow)?;
+                    s.revision = next;
+                    ledger.advance_to(ITEM, next);
                     if !mutant::is(Mutant::NoWakeOnPut) {
                         ledger.wake(ITEM);
                     }
@@ -187,6 +196,7 @@ impl Protocol for Toy {
     fn invariant(&self, violation: &Violation) -> &'static str {
         match violation {
             Violation::Conservation => "conservation",
+            Violation::RevisionOverflow => "revision-overflow",
         }
     }
 

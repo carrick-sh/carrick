@@ -14,7 +14,7 @@
 use std::vec::Vec;
 
 use crate::explore::{Bound, Protocol, explore, replay};
-use crate::ledger::WaitLedger;
+use crate::ledger::{Violation as LedgerViolation, WaitLedger};
 use crate::{Answer, Class, Effect, InvariantId, ObjectId, OpKind, WaitId};
 
 const W1: WaitId = WaitId::software(1);
@@ -38,6 +38,15 @@ fn killed_by<P: Protocol>(protocol: &P, bound: Bound, expected: InvariantId) -> 
 #[derive(Debug)]
 enum Never {}
 
+#[derive(Debug)]
+struct CounterOverflow;
+
+fn bump(revision: &mut u64) -> Result<u64, CounterOverflow> {
+    let next = revision.checked_add(1).ok_or(CounterOverflow)?;
+    *revision = next;
+    Ok(next)
+}
+
 /// I1: a waiter observes the empty slot, a put lands (and wakes nobody,
 /// since nobody is parked yet), then the waiter parks on its stale
 /// observation. The first checker stamped the park with the epoch after the
@@ -45,6 +54,7 @@ enum Never {}
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Slot {
     observed: Option<u64>,
+    revision: u64,
     full: bool,
     taken: bool,
     put: bool,
@@ -70,12 +80,13 @@ struct StaleObservation {
 impl Protocol for StaleObservation {
     type State = Slot;
     type Op = SlotOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-stale-observation";
 
     fn init(&self) -> Slot {
         Slot {
             observed: self.start_observed.then_some(0),
+            revision: 0,
             full: false,
             taken: false,
             put: false,
@@ -105,7 +116,12 @@ impl Protocol for StaleObservation {
             SlotOp::Put | SlotOp::Bump => OpKind::Commit(Effect::Publish(W1)),
         }
     }
-    fn step(&self, s: &mut Slot, op: SlotOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Slot,
+        op: SlotOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             SlotOp::Observe => {
                 if s.full {
@@ -132,21 +148,21 @@ impl Protocol for StaleObservation {
             SlotOp::Put => {
                 s.put = true;
                 s.full = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
             SlotOp::Bump => {
                 s.bumped = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
         })
     }
-    fn check(&self, _: &Slot) -> Result<(), Never> {
+    fn check(&self, _: &Slot) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Slot, _: SlotOp, _: ObjectId) -> bool {
         false
@@ -201,6 +217,7 @@ fn a_continuations_rerun_on_a_moved_observation_is_paid() {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Race {
     free: u8,
+    revision: u64,
     release_in_flight: bool,
     divert_in_flight: bool,
     diverted: bool,
@@ -223,12 +240,13 @@ struct Race2 {
 impl Protocol for Race2 {
     type State = Race;
     type Op = RaceOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-drain-order";
 
     fn init(&self) -> Race {
         Race {
             free: 0,
+            revision: 0,
             release_in_flight: true,
             divert_in_flight: true,
             diverted: false,
@@ -260,7 +278,12 @@ impl Protocol for Race2 {
             RaceOp::FinishDivert => OpKind::Finish(Effect::None),
         }
     }
-    fn step(&self, s: &mut Race, op: RaceOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Race,
+        op: RaceOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             RaceOp::Take => {
                 s.answered = true;
@@ -278,7 +301,7 @@ impl Protocol for Race2 {
                 if !s.diverted {
                     s.free += 1;
                 }
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
             RaceOp::FinishDivert => {
@@ -288,11 +311,11 @@ impl Protocol for Race2 {
             }
         })
     }
-    fn check(&self, _: &Race) -> Result<(), Never> {
+    fn check(&self, _: &Race) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Race, _: RaceOp, _: ObjectId) -> bool {
         false
@@ -459,6 +482,7 @@ fn a_failure_inside_the_drain_is_found_through_the_drain() {
 struct Unpaid {
     primed: bool,
     published: bool,
+    w2_rev: u64,
     reran: bool,
     done: bool,
 }
@@ -477,13 +501,14 @@ struct UnpaidRerun;
 impl Protocol for UnpaidRerun {
     type State = Unpaid;
     type Op = UnpaidOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-unpaid-rerun";
 
     fn init(&self) -> Unpaid {
         Unpaid {
             primed: false,
             published: false,
+            w2_rev: 0,
             reran: false,
             done: false,
         }
@@ -508,7 +533,12 @@ impl Protocol for UnpaidRerun {
             UnpaidOp::Prime | UnpaidOp::Try => OpKind::Begin,
         }
     }
-    fn step(&self, s: &mut Unpaid, op: UnpaidOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Unpaid,
+        op: UnpaidOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             UnpaidOp::Prime => {
                 s.primed = true;
@@ -516,7 +546,7 @@ impl Protocol for UnpaidRerun {
             }
             UnpaidOp::PublishOther => {
                 s.published = true;
-                ledger.publish(W2);
+                ledger.publish(W2, bump(&mut s.w2_rev)?);
                 Class::Done
             }
             // The bug: it claims its observation of W1 moved; nothing did.
@@ -530,11 +560,11 @@ impl Protocol for UnpaidRerun {
             }
         })
     }
-    fn check(&self, _: &Unpaid) -> Result<(), Never> {
+    fn check(&self, _: &Unpaid) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Unpaid, _: UnpaidOp, _: ObjectId) -> bool {
         false
@@ -913,6 +943,8 @@ struct Gate {
     locked: bool,
     closed: bool,
     answered: bool,
+    w1_rev: u64,
+    w2_rev: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -927,7 +959,7 @@ struct BusyClose;
 impl Protocol for BusyClose {
     type State = Gate;
     type Op = GateOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-busy-close";
 
     fn init(&self) -> Gate {
@@ -935,6 +967,8 @@ impl Protocol for BusyClose {
             locked: true,
             closed: false,
             answered: false,
+            w1_rev: 0,
+            w2_rev: 0,
         }
     }
     fn enabled(&self, s: &Gate, out: &mut Vec<GateOp>) {
@@ -962,7 +996,12 @@ impl Protocol for BusyClose {
             GateOp::Unlock => OpKind::Finish(Effect::Publish(W2)),
         }
     }
-    fn step(&self, s: &mut Gate, op: GateOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Gate,
+        op: GateOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             GateOp::Take if s.closed => {
                 s.answered = true;
@@ -972,21 +1011,21 @@ impl Protocol for BusyClose {
             GateOp::Close if s.locked => Class::NotNow(W2.at(ledger.epoch(W2))),
             GateOp::Close => {
                 s.closed = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.w1_rev)?);
                 Class::Done
             }
             GateOp::Unlock => {
                 s.locked = false;
-                ledger.publish(W2);
+                ledger.publish(W2, bump(&mut s.w2_rev)?);
                 Class::Done
             }
         })
     }
-    fn check(&self, _: &Gate) -> Result<(), Never> {
+    fn check(&self, _: &Gate) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Gate, _: GateOp, _: ObjectId) -> bool {
         false
@@ -1006,6 +1045,7 @@ fn a_close_that_is_not_now_closes_nothing() {
 struct Retrying {
     observed: Option<u64>,
     published: bool,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1020,13 +1060,14 @@ struct RerunLoop;
 impl Protocol for RerunLoop {
     type State = Retrying;
     type Op = RetryOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-rerun-loop";
 
     fn init(&self) -> Retrying {
         Retrying {
             observed: None,
             published: false,
+            revision: 0,
         }
     }
     fn enabled(&self, s: &Retrying, out: &mut Vec<RetryOp>) {
@@ -1048,7 +1089,12 @@ impl Protocol for RerunLoop {
             RetryOp::Observe | RetryOp::Retry => OpKind::Begin,
         }
     }
-    fn step(&self, s: &mut Retrying, op: RetryOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Retrying,
+        op: RetryOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             RetryOp::Observe => {
                 s.observed = Some(ledger.epoch(W1));
@@ -1056,7 +1102,7 @@ impl Protocol for RerunLoop {
             }
             RetryOp::Publish => {
                 s.published = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
             // The bug: it reruns, keeping the stale observation.
@@ -1066,11 +1112,11 @@ impl Protocol for RerunLoop {
             RetryOp::Retry => Class::Done,
         })
     }
-    fn check(&self, _: &Retrying) -> Result<(), Never> {
+    fn check(&self, _: &Retrying) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Retrying, _: RetryOp, _: ObjectId) -> bool {
         false
@@ -1090,6 +1136,8 @@ fn one_stale_observation_pays_one_rerun() {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Shutdown {
     shut: bool,
+    w1_rev: u64,
+    w2_rev: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1104,11 +1152,15 @@ struct MultiQueue;
 impl Protocol for MultiQueue {
     type State = Shutdown;
     type Op = ShutdownOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-multi-queue";
 
     fn init(&self) -> Shutdown {
-        Shutdown { shut: false }
+        Shutdown {
+            shut: false,
+            w1_rev: 0,
+            w2_rev: 0,
+        }
     }
     fn enabled(&self, s: &Shutdown, out: &mut Vec<ShutdownOp>) {
         out.push(ShutdownOp::WaitOne);
@@ -1135,24 +1187,24 @@ impl Protocol for MultiQueue {
         s: &mut Shutdown,
         op: ShutdownOp,
         ledger: &mut WaitLedger,
-    ) -> Result<Class, Never> {
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             ShutdownOp::WaitOne | ShutdownOp::WaitTwo if s.shut => Class::Done,
             ShutdownOp::WaitOne => Class::NotNow(W1.at(ledger.epoch(W1))),
             ShutdownOp::WaitTwo => Class::NotNow(W2.at(ledger.epoch(W2))),
             ShutdownOp::Shut => {
                 s.shut = true;
-                ledger.publish(W1);
-                ledger.publish(W2);
+                ledger.publish(W1, bump(&mut s.w1_rev)?);
+                ledger.publish(W2, bump(&mut s.w2_rev)?);
                 Class::Done
             }
         })
     }
-    fn check(&self, _: &Shutdown) -> Result<(), Never> {
+    fn check(&self, _: &Shutdown) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Shutdown, _: ShutdownOp, _: ObjectId) -> bool {
         false
@@ -1177,6 +1229,7 @@ struct Arming {
     armed: bool,
     released: bool,
     done: bool,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1195,7 +1248,7 @@ struct DisabledPublisher {
 impl Protocol for DisabledPublisher {
     type State = Arming;
     type Op = ArmingOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-disabled-publisher";
 
     fn init(&self) -> Arming {
@@ -1203,6 +1256,7 @@ impl Protocol for DisabledPublisher {
             armed: false,
             released: false,
             done: false,
+            revision: 0,
         }
     }
     fn enabled(&self, s: &Arming, out: &mut Vec<ArmingOp>) {
@@ -1235,7 +1289,12 @@ impl Protocol for DisabledPublisher {
             ArmingOp::Wait | ArmingOp::Arm => OpKind::Begin,
         }
     }
-    fn step(&self, s: &mut Arming, op: ArmingOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut Arming,
+        op: ArmingOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             ArmingOp::Wait if s.released => {
                 s.done = true;
@@ -1250,16 +1309,16 @@ impl Protocol for DisabledPublisher {
             }
             ArmingOp::Release => {
                 s.released = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
         })
     }
-    fn check(&self, _: &Arming) -> Result<(), Never> {
+    fn check(&self, _: &Arming) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Arming, _: ArmingOp, _: ObjectId) -> bool {
         false
@@ -1398,7 +1457,7 @@ struct FutureRerun;
 impl Protocol for FutureRerun {
     type State = FutureObs;
     type Op = FutureObsOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-future-rerun";
 
     fn init(&self) -> FutureObs {
@@ -1413,16 +1472,21 @@ impl Protocol for FutureRerun {
     fn kind(&self, _: FutureObsOp) -> OpKind {
         OpKind::Begin
     }
-    fn step(&self, s: &mut FutureObs, _: FutureObsOp, _: &mut WaitLedger) -> Result<Class, Never> {
+    fn step(
+        &self,
+        s: &mut FutureObs,
+        _: FutureObsOp,
+        _: &mut WaitLedger,
+    ) -> Result<Class, CounterOverflow> {
         let epoch = s.claimed;
-        s.claimed += 1;
+        bump(&mut s.claimed)?;
         Ok(Class::Rerun(W1.at(epoch)))
     }
-    fn check(&self, _: &FutureObs) -> Result<(), Never> {
+    fn check(&self, _: &FutureObs) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &FutureObs, _: FutureObsOp, _: ObjectId) -> bool {
         false
@@ -1441,6 +1505,7 @@ fn a_rerun_on_a_future_epoch_is_unpaid() {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Alternating {
     seeded: bool,
+    revision: u64,
     next_observed: u64,
 }
 
@@ -1457,12 +1522,13 @@ struct SelfFundingRerun {
 impl Protocol for SelfFundingRerun {
     type State = Alternating;
     type Op = AlternatingOp;
-    type Violation = Never;
+    type Violation = CounterOverflow;
     const NAME: &'static str = "kat-self-funding-rerun";
 
     fn init(&self) -> Alternating {
         Alternating {
             seeded: false,
+            revision: 0,
             next_observed: 0,
         }
     }
@@ -1487,30 +1553,30 @@ impl Protocol for SelfFundingRerun {
         s: &mut Alternating,
         op: AlternatingOp,
         ledger: &mut WaitLedger,
-    ) -> Result<Class, Never> {
+    ) -> Result<Class, CounterOverflow> {
         Ok(match op {
             AlternatingOp::Seed => {
                 s.seeded = true;
-                ledger.publish(W1);
+                ledger.publish(W1, bump(&mut s.revision)?);
                 Class::Done
             }
             AlternatingOp::SelfFund => {
                 let observed = s.next_observed;
-                s.next_observed += 1;
+                bump(&mut s.next_observed)?;
                 if self.wake_only {
                     ledger.wake(W1);
                 } else {
-                    ledger.publish(W1);
+                    ledger.publish(W1, bump(&mut s.revision)?);
                 }
                 Class::Rerun(W1.at(observed))
             }
         })
     }
-    fn check(&self, _: &Alternating) -> Result<(), Never> {
+    fn check(&self, _: &Alternating) -> Result<(), CounterOverflow> {
         Ok(())
     }
-    fn invariant(&self, v: &Never) -> &'static str {
-        match *v {}
+    fn invariant(&self, _: &CounterOverflow) -> &'static str {
+        "revision-overflow"
     }
     fn reads(&self, _: &Alternating, _: AlternatingOp, _: ObjectId) -> bool {
         false
@@ -1529,4 +1595,106 @@ fn a_rerun_step_that_publishes_cannot_fund_itself() {
         );
         assert_eq!(counterexample.trace.len(), 2, "wake_only {wake_only}");
     }
+}
+
+/// Round 3 P0 5: the production revision crosses the boundary into
+/// `advance_to`, so a reused, decreasing, or wrapped production revision is
+/// refused with `Violation::RevisionReused`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RevStep {
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RevOp {
+    Publish,
+}
+
+struct ReusedRevision {
+    revisions: [u64; 2],
+}
+
+impl Protocol for ReusedRevision {
+    type State = RevStep;
+    type Op = RevOp;
+    type Violation = Never;
+    const NAME: &'static str = "kat-reused-revision";
+
+    fn init(&self) -> RevStep {
+        RevStep { index: 0 }
+    }
+    fn enabled(&self, s: &RevStep, out: &mut Vec<RevOp>) {
+        if s.index < self.revisions.len() {
+            out.push(RevOp::Publish);
+        }
+    }
+    fn actor(&self, _: RevOp) -> usize {
+        0
+    }
+    fn kind(&self, _: RevOp) -> OpKind {
+        OpKind::Commit(Effect::Publish(W1))
+    }
+    fn step(&self, s: &mut RevStep, _: RevOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
+        let rev = self.revisions[s.index];
+        s.index += 1;
+        ledger.publish(W1, rev);
+        Ok(Class::Done)
+    }
+    fn check(&self, _: &RevStep) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &RevStep, _: RevOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_reused_or_decreasing_production_revision_is_refused() {
+    for (revisions, expected_depth) in [
+        ([0, 1], 1),                               // reusing the initial epoch 0
+        ([1, 1], 2),                               // reusing the same revision
+        ([2, 1], 2),                               // decreasing revision
+        ([u64::MAX, u64::MAX.wrapping_add(1)], 2), // wrapping u64::MAX -> 0
+    ] {
+        let counterexample = explore(&ReusedRevision { revisions }, Bound::depth(4))
+            .expect_err("a non-monotonic revision must fail");
+        assert_eq!(
+            counterexample.invariant,
+            InvariantId::I1,
+            "revisions {revisions:?}: {counterexample:?}"
+        );
+        assert!(
+            counterexample.violation.contains("RevisionReused"),
+            "revisions {revisions:?}: {counterexample:?}"
+        );
+        assert_eq!(
+            counterexample.trace.len(),
+            expected_depth,
+            "revisions {revisions:?}"
+        );
+    }
+
+    // And directly on WaitLedger: the sticky typed Violation cannot be
+    // overwritten by a subsequent valid advance_to, and check_wakes reports it.
+    let mut ledger = WaitLedger::default();
+    ledger.advance_to(W1, 2);
+    ledger.advance_to(W1, 2);
+    ledger.advance_to(W1, 3);
+    assert_eq!(ledger.epoch(W1), 2);
+    assert_eq!(
+        ledger.violation(),
+        Some(LedgerViolation::RevisionReused {
+            wait: W1,
+            last: 2,
+            revision: 2,
+        })
+    );
+    let (inv, why) = ledger
+        .check_wakes()
+        .expect_err("check_wakes surfaces RevisionReused");
+    assert_eq!(inv, InvariantId::I1);
+    assert!(why.contains("RevisionReused"), "{why}");
 }
