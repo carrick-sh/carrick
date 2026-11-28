@@ -5852,6 +5852,12 @@ mod tests {
                 + 1
                 + ProcessEntrySite::COUNT)
                 * 8
+                + core::mem::size_of::<CapacityCensus>()
+        );
+        // The capacity census closes the page, after every word counter.
+        assert_eq!(
+            core::mem::offset_of!(Counters, capacity),
+            core::mem::size_of::<Counters>() - core::mem::size_of::<CapacityCensus>()
         );
         assert_eq!(core::mem::offset_of!(Counters, served), 0);
         assert_eq!(core::mem::offset_of!(Counters, forwarded), 512 * 8);

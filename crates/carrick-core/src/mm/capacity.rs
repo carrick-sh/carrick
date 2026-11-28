@@ -1445,19 +1445,31 @@ mod tests {
     /// freed last (the head) is the smaller.
     #[test]
     fn the_largest_free_block_is_the_largest_of_its_bin() {
-        let mut bytes = vec![0u128; 32 * 1024];
+        // Three holes of one class, freed so the largest is neither the
+        // head nor the tail of the bin's list.
+        let mut bytes = vec![0u128; 48 * 1024];
         let base = bytes.as_mut_ptr() as u64;
         let mut allocator = MetadataAllocatorCore::new();
         allocator
             .admit_extent(base, bytes.len() * 16, ExtentKind::Bootstrap)
             .unwrap();
-        let large = allocator.allocate(230 * 1024, 16).unwrap();
-        let _fence = allocator.allocate(64, 16).unwrap();
         let small = allocator.allocate(200 * 1024, 16).unwrap();
+        let _fence = allocator.allocate(64, 16).unwrap();
+        let large = allocator.allocate(230 * 1024, 16).unwrap();
+        let _middle_fence = allocator.allocate(64, 16).unwrap();
+        let medium = allocator.allocate(210 * 1024, 16).unwrap();
         let _tail_fence = allocator.allocate(64, 16).unwrap();
+        let class = MetadataAllocatorCore::bin_for_size(230 * 1024 + HEADER_SIZE);
+        for size in [200 * 1024, 210 * 1024] {
+            assert_eq!(
+                MetadataAllocatorCore::bin_for_size(size + HEADER_SIZE),
+                class
+            );
+        }
         assert!(allocator.largest_free_block() < 200 * 1024);
-        allocator.deallocate(large, 16);
         allocator.deallocate(small, 16);
+        allocator.deallocate(large, 16);
+        allocator.deallocate(medium, 16);
         let largest = allocator.largest_free_block();
         assert!(
             (230 * 1024..230 * 1024 + 2 * HEADER_SIZE).contains(&largest),
