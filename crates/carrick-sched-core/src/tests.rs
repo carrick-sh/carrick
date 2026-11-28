@@ -805,6 +805,78 @@ fn el1_wakes_any_count_and_exactly_that_many() {
     );
 }
 
+/// #3191: a wake delivers the waking entry's index verbatim, all 32 bits.
+/// An entry's index is the caller's word: the x86 child wait parks its
+/// wake result there (`ChildWaitResult::to_slot`, a negative errno has the
+/// top bit set). The wake chain once borrowed bit 31 as its waitv flag and
+/// panicked on such an index ("a futex_waitv index fits below the waitv
+/// flag"), a CPL0 kernel panic under `wait4` on KVM. Both the EL1 wake
+/// (`wake_placed`) and the carrier's (`wake_host`) go through the chain.
+#[test]
+fn a_futex_wake_delivers_an_entry_index_with_its_top_bit_set() {
+    const ECHILD_SLOT: u32 = (-10i32) as u32;
+    for host in [false, true] {
+        let zone = zone();
+        let uaddr = 0x5000;
+        let guard = zone
+            .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
+            .unwrap();
+        let record = zone.alloc_record(identity(300)).unwrap();
+        // SAFETY: freshly allocated; this party owns it until publish_park.
+        unsafe { zone.record(record).ctx_mut().x[0] = uaddr };
+        let seq = zone.next_seq(record);
+        zone.enqueue(&guard, record, seq, MM, uaddr, u32::MAX, ECHILD_SLOT)
+            .unwrap();
+        zone.publish_park(record, seq);
+        drop(guard);
+        host_publish(&zone, SLOT, MM, None, 0);
+        let guard = zone
+            .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
+            .unwrap();
+        if host {
+            let mut transfers = Vec::new();
+            assert_eq!(
+                zone.wake_host(
+                    guard,
+                    MM,
+                    uaddr,
+                    u32::MAX,
+                    1,
+                    false,
+                    &mut |transfer| transfers.push(transfer),
+                    &mut |_| panic!("an unplaced host wake hands its record back"),
+                    &OwedPasses::new()
+                ),
+                1
+            );
+            assert_eq!(transfers.len(), 1, "the host wake handed its record over");
+            let woken = transfers.pop().unwrap().finish(&HostWait, &|owned| {
+                let _ = owned.into_parts();
+            });
+            assert!(woken.is_some(), "the handed-over record finishes once");
+        } else {
+            assert_eq!(
+                zone.wake_placed(
+                    guard,
+                    MM,
+                    uaddr,
+                    u32::MAX,
+                    1,
+                    SLOT,
+                    &mut crate::WakeEffects::default(),
+                ),
+                1
+            );
+            assert!(matches!(zone.record(record).claim(), Claim::Queued { .. }));
+        }
+        assert_eq!(
+            zone.record(record).result(),
+            u64::from(ECHILD_SLOT),
+            "host={host}: the wake must deliver the entry's whole index"
+        );
+    }
+}
+
 #[test]
 fn host_claims_parked_but_is_refused_by_el1_held() {
     let zone = zone();
