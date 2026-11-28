@@ -754,13 +754,13 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
         let mut effects = carrick_sched_core::WakeEffects::default();
         assert_eq!(
             fixture.zone.wake_placed(
-                &guard,
+                guard,
                 mm,
                 futex_addr,
                 u32::MAX,
                 1,
-                carrick_sched_core::Waker::El1 { slot: fixture.slot },
-                &mut [],
+                fixture.slot,
+                &carrick_sched_core::ShortLockSpin,
                 &mut effects,
             ),
             1

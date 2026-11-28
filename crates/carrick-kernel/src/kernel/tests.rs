@@ -1889,13 +1889,13 @@ mod futex_queue_authority {
                 .expect("bucket lock");
             let mut effects = WakeEffects::default();
             zone.wake_placed(
-                &guard,
+                guard,
                 mm,
                 address,
                 bitset,
                 count,
-                Waker::El1 { slot: EL1_SLOT },
-                &mut [],
+                EL1_SLOT,
+                &carrick_sched_core::ShortLockSpin,
                 &mut effects,
             )
         }

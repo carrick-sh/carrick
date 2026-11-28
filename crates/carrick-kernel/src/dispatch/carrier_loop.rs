@@ -1502,23 +1502,17 @@ mod tests {
         let here = carrick_sched_core::occupancy::ExecutionSlot::zone(slot);
         zone.occupancy.vacate_any(here);
         assert!(zone.occupancy.replace(here, 0, STOPPED_MM));
-        let mut woken = [const { carrick_el1_abi::WakeRecord::Empty }; 4];
-        let count = zone.wake(
-            &guard,
+        let count = zone.wake_placed(
+            guard,
             STOPPED_MM,
             uaddr,
             u32::MAX,
             1,
-            carrick_sched_core::Waker::El1 { slot },
-            &mut woken,
+            slot,
+            &carrick_sched_core::ShortLockSpin,
+            &mut carrick_sched_core::WakeEffects::default(),
         );
-        drop(guard);
         assert_eq!(count, 1);
-        for woken in &mut woken[..1] {
-            let _ = woken.take_ready(&HostLockWait, &|owned| {
-                let _ = owned.into_parts();
-            });
-        }
         assert_eq!(zone.switch_in(slot), Some(record));
         let mut backend = RecordingSlotBackend {
             target: Ok(0x55),

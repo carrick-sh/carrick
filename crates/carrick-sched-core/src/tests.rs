@@ -203,8 +203,15 @@ fn wake(zone: &ZoneTables, uaddr: u64, count: u32, waker: Waker) -> Vec<RecordId
     let guard = zone
         .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
         .unwrap();
+    if let Waker::El1 { slot } = waker {
+        // One batch: the records this EL1 wake collected, in queue order.
+        let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, count, slot);
+        let ids = list.entries[..list.len].iter().map(|w| w.record).collect();
+        list.release(guard).deliver(&mut WakeEffects::default());
+        return ids;
+    }
     let mut woken = [const { WakeRecord::Empty }; 64];
-    let n = zone.wake(&guard, MM, uaddr, u32::MAX, count, waker, &mut woken);
+    let n = zone.wake(&guard, MM, uaddr, u32::MAX, count, &mut woken);
     drop(guard);
     woken[..n as usize]
         .iter_mut()
@@ -619,14 +626,8 @@ fn bitsets_select_waiters() {
         .unwrap();
     zone.publish_park(record, seq);
     let mut woken = [const { WakeRecord::Empty }; 4];
-    assert_eq!(
-        zone.wake(&guard, MM, 0x40, 0b01, 1, Waker::Host, &mut woken),
-        0
-    );
-    assert_eq!(
-        zone.wake(&guard, MM, 0x40, 0b10, 1, Waker::Host, &mut woken),
-        1
-    );
+    assert_eq!(zone.wake(&guard, MM, 0x40, 0b01, 1, &mut woken), 0);
+    assert_eq!(zone.wake(&guard, MM, 0x40, 0b10, 1, &mut woken), 1);
     drop(guard);
     assert_eq!(
         woken[0]
@@ -728,14 +729,15 @@ fn el1_wakes_any_count_and_exactly_that_many() {
         .lock(ZoneTables::bucket_of(MM, 0x5000), &HostWait)
         .unwrap();
     assert_eq!(
-        zone.wake(
-            &guard,
+        zone.wake_placed(
+            guard,
             MM,
             0x5000,
             u32::MAX,
             9,
-            Waker::El1 { slot: SLOT },
-            &mut []
+            SLOT,
+            &crate::ShortLockSpin,
+            &mut crate::WakeEffects::default(),
         ),
         9
     );
@@ -750,11 +752,11 @@ fn el1_wakes_any_count_and_exactly_that_many() {
         assert_eq!(zone.switch_in(SLOT), Some(*record), "position {index}");
     }
     // The host takes batches of its buffer and its caller loops.
+    let guard = zone
+        .lock(ZoneTables::bucket_of(MM, 0x5000), &HostWait)
+        .unwrap();
     let mut small = [const { WakeRecord::Empty }; 1];
-    assert_eq!(
-        zone.wake(&guard, MM, 0x5000, u32::MAX, 5, Waker::Host, &mut small),
-        1
-    );
+    assert_eq!(zone.wake(&guard, MM, 0x5000, u32::MAX, 5, &mut small), 1);
     drop(guard);
     assert!(
         small[0]
@@ -943,10 +945,7 @@ fn host_wake_batch_keeps_identity_after_return_and_reuse() {
         let guard = zone
             .lock(ZoneTables::bucket_of(MM, 0x1000), &HostWait)
             .unwrap();
-        assert_eq!(
-            zone.wake(&guard, MM, 0x1000, u32::MAX, 1, Waker::Host, &mut batch),
-            1
-        );
+        assert_eq!(zone.wake(&guard, MM, 0x1000, u32::MAX, 1, &mut batch), 1);
     }
     let ready = batch[0]
         .take_ready(&HostWait, &|owned| {
@@ -1116,28 +1115,10 @@ fn wake_effects(
     let guard = zone
         .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
         .unwrap();
-    let mut woken = [const { WakeRecord::Empty }; 16];
     let mut effects = WakeEffects::default();
-    let n = zone.wake_placed(
-        &guard,
-        MM,
-        uaddr,
-        u32::MAX,
-        count,
-        Waker::El1 { slot },
-        &mut woken,
-        &mut effects,
-    );
-    drop(guard);
-    let result = woken[..n as usize]
-        .iter_mut()
-        .filter_map(|r| {
-            r.take_ready(&HostWait, &|owned| {
-                let _ = owned.into_parts();
-            })
-            .map(|r| r.id)
-        })
-        .collect();
+    let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, count, slot);
+    let result = list.entries[..list.len].iter().map(|w| w.record).collect();
+    list.release(guard).deliver(&mut effects);
     (result, effects)
 }
 
@@ -1626,10 +1607,7 @@ fn host_places_a_native_owned_wake_on_a_stopped_live_slot() {
         .unwrap();
     zone.publish_park(record, seq);
     let mut woken = [const { WakeRecord::Empty }; 1];
-    assert_eq!(
-        zone.wake(&guard, MM, 0x4400, u32::MAX, 1, Waker::Host, &mut woken),
-        1
-    );
+    assert_eq!(zone.wake(&guard, MM, 0x4400, u32::MAX, 1, &mut woken), 1);
     drop(guard);
     assert_eq!(
         woken[0]
@@ -1688,10 +1666,7 @@ fn the_slot_timer_ends_a_timed_park_once() {
         .lock(ZoneTables::bucket_of(MM, 0x1000), &HostWait)
         .unwrap();
     let mut woken = [const { WakeRecord::Empty }; 4];
-    assert_eq!(
-        zone.wake(&guard, MM, 0x1000, u32::MAX, 1, Waker::Host, &mut woken),
-        1
-    );
+    assert_eq!(zone.wake(&guard, MM, 0x1000, u32::MAX, 1, &mut woken), 1);
     drop(guard);
     assert_eq!(
         woken[0]
@@ -4162,18 +4137,17 @@ fn unplaceable_parent_is_woken_once_in_ring() {
     let mut effects = WakeEffects::default();
     assert_eq!(
         zone.wake_placed(
-            &guard,
+            guard,
             MM,
             address,
             u32::MAX,
             1,
-            Waker::El1 { slot: SLOT },
-            &mut [],
+            SLOT,
+            &crate::ShortLockSpin,
             &mut effects
         ),
         1
     );
-    drop(guard);
     assert!(effects.misplaced && effects.queued_own);
     assert!(matches!(
         zone.record(parent).claim(),
@@ -5131,7 +5105,7 @@ fn native_deadline_wake_transfer_and_expiry_resolve_once() {
                     .lock(ZoneTables::bucket_of(MM, 0x4400), &HostWait)
                     .unwrap();
                 let mut woken = [WakeRecord::Empty];
-                let count = zone.wake(&guard, MM, 0x4400, u32::MAX, 1, Waker::Host, &mut woken);
+                let count = zone.wake(&guard, MM, 0x4400, u32::MAX, 1, &mut woken);
                 drop(guard);
                 if count == 1 {
                     assert_eq!(
@@ -5276,10 +5250,22 @@ fn claim_for_el1_busy_once_then_success() {
     let (record, seq) = park_pinned(&zone, 3, 0x4000, 1 << 1);
     let held = zone.slot_lock(OTHER, &HostWait).unwrap();
     let mut effects = WakeEffects::default();
-    assert!(!zone.claim_for_el1_with_wait((record, seq, 0), SLOT, &mut effects, || {}, true));
+    assert!(!zone.claim_for_el1_with_wait(
+        (record, Claim::Parked { seq }, 0),
+        SLOT,
+        &mut effects,
+        || {},
+        true
+    ));
     assert_eq!(zone.record(record).claim(), Claim::Parked { seq });
     drop(held);
-    assert!(zone.claim_for_el1_with_wait((record, seq, 0), SLOT, &mut effects, || {}, true));
+    assert!(zone.claim_for_el1_with_wait(
+        (record, Claim::Parked { seq }, 0),
+        SLOT,
+        &mut effects,
+        || {},
+        true
+    ));
     assert_eq!(
         zone.record(record).claim(),
         Claim::Queued { slot: OTHER, seq }
@@ -5358,7 +5344,7 @@ fn claim_for_el1_probes_a_busy_candidate_only_once() {
     let held = zone.slot_lock(OTHER, &HostWait).unwrap();
     SLOT_LOCK_PROBES.with_borrow_mut(|probes| *probes = Some(Vec::new()));
     let result = zone.claim_for_el1_with_wait(
-        (record, seq, 0),
+        (record, Claim::Parked { seq }, 0),
         SLOT,
         &mut WakeEffects::default(),
         || {},
@@ -5373,7 +5359,7 @@ fn claim_for_el1_probes_a_busy_candidate_only_once() {
     );
     drop(held);
     assert!(zone.claim_for_el1_with_wait(
-        (record, seq, 0),
+        (record, Claim::Parked { seq }, 0),
         SLOT,
         &mut WakeEffects::default(),
         || {},
@@ -5658,26 +5644,16 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         let guard = zone
                             .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
                             .unwrap();
-                        let mut woken = [const { WakeRecord::Empty }; 4];
                         let mut effects = WakeEffects::default();
-                        let n = zone.wake_placed(
-                            &guard,
-                            MM,
-                            uaddr,
-                            u32::MAX,
-                            1,
-                            Waker::El1 { slot },
-                            &mut woken,
-                            &mut effects,
-                        );
-                        drop(guard);
-                        for woken in woken[..n as usize].iter_mut() {
-                            if let Some(ready) = woken.take_ready(&HostWait, &|owned| {
-                                let _ = owned.into_parts();
-                            }) && matches!(zone.record(ready.id).claim(), Claim::Host { .. })
-                                && zone.place_from_host(ready.id).is_none()
+                        let list = zone.collect_wakes(&guard, MM, uaddr, u32::MAX, 1, slot);
+                        let ids: Vec<RecordId> =
+                            list.entries[..list.len].iter().map(|w| w.record).collect();
+                        list.release(guard).deliver(&mut effects);
+                        for id in ids {
+                            if matches!(zone.record(id).claim(), Claim::Host { .. })
+                                && zone.place_from_host(id).is_none()
                             {
-                                held.push(ready.id);
+                                held.push(id);
                             }
                         }
                     }

@@ -13196,19 +13196,18 @@ fn native_futex_atomic_owner_retry_keeps_deadline_and_key_scope() {
     let mut effects = WakeEffects::default();
     assert_eq!(
         fixture.zone.wake_placed(
-            &guard,
+            guard,
             1,
             shared_key,
             u32::MAX,
             1,
-            Waker::El1 { slot: fixture.slot },
-            &mut [],
+            fixture.slot,
+            &carrick_sched_core::ShortLockSpin,
             &mut effects
         ),
         0,
         "a shared wake cannot release a PRIVATE waiter"
     );
-    drop(guard);
     assert_eq!(fixture.zone.timer_deadline(fixture.slot), Some(2000));
     assert_eq!(
         fixture

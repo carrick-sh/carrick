@@ -1318,13 +1318,13 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         while let Some(record) = RecordId::from_raw(cursor) {
             let rec = self.zone.record(record);
             cursor = rec.object.next.load(Ordering::Relaxed);
-            let from @ Claim::Parked { seq } = rec.claim() else {
+            let from @ Claim::Parked { .. } = rec.claim() else {
                 continue;
             };
             let placed = !rec.object_host_continuation()
                 && match waker {
                     Waker::El1 { slot } => self.zone.claim_for_el1_with_wait(
-                        (record, seq, 0),
+                        (record, from, 0),
                         slot,
                         effects,
                         || self.unlink(record),

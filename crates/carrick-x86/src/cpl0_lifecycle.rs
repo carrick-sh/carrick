@@ -1040,18 +1040,15 @@ impl NativeLane<'_> {
         let guard = self.zone.futex_bucket(mm, address);
         let mut effects = WakeEffects::default();
         let count = self.zone.wake_placed(
-            &guard,
+            guard,
             mm,
             address,
             mask,
             limit,
-            Waker::El1 {
-                slot: self.lane.slot,
-            },
-            &mut [],
+            self.lane.slot,
+            &carrick_sched_core::ShortLockSpin,
             &mut effects,
         );
-        drop(guard);
         effects.apply(zone, slot, before, &mut self.wake_cpu());
         self.frame.rax = u64::from(count);
         self.lane.wakes += u64::from(count);
@@ -1660,18 +1657,15 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
             LifecycleInvariant::ExitPublication,
         );
         let mut effects = WakeEffects::default();
-        let count = self.zone.wake_placed(
+        let woken = self.zone.collect_wakes(
             &guard.bucket,
             crate::process::parent_mm(),
             CHILD_WAIT_KEY,
             u32::MAX,
             1,
-            Waker::El1 {
-                slot: self.lane.slot,
-            },
-            &mut [],
-            &mut effects,
+            self.lane.slot,
         );
+        let count = woken.len() as u32;
         if count != 0 {
             let child = committed(
                 crate::process::child_exit().reap(&guard, status),
@@ -1680,7 +1674,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
             crate::process::complete_published_wait_outputs(child);
             self.lane.wakes += u64::from(count);
         }
-        drop(guard);
+        woken.release(guard.bucket).deliver(&mut effects);
         let (zone, slot) = (self.zone, self.lane.slot);
         effects.apply(zone, slot, before, &mut self.wake_cpu());
         let record = committed(

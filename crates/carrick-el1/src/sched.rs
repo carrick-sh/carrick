@@ -1,8 +1,7 @@
 //! Context switching, wait enrollment, timer expiration and CPU hardware.
 use carrick_el1_abi::{
     Aarch64ParkedContext, Counters, CurrentTask, El1ExitReason, GIC_KICK_INTID, GIC_RESCHED_INTID,
-    GIC_SPURIOUS_INTID, GIC_VTIMER_INTID, RecordId, SlotId, ThreadIdentity, TrapFrame, Waker,
-    ZoneTables,
+    GIC_SPURIOUS_INTID, GIC_VTIMER_INTID, RecordId, SlotId, ThreadIdentity, TrapFrame, ZoneTables,
 };
 use carrick_sched_core::{
     IDLE_SPIN_NS, PREEMPT_SLICE_NS, SwitchedIn, WakeEffects, WakeMechanics, WakerQueue, YieldTurn,
@@ -361,16 +360,15 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         let guard = zone.futex_bucket(mm, uaddr);
         let mut effects = WakeEffects::default();
         let n = zone.wake_placed(
-            &guard,
+            guard,
             mm,
             uaddr,
             bitset,
             count,
-            Waker::El1 { slot },
-            &mut [],
+            slot,
+            &carrick_sched_core::ShortLockSpin,
             &mut effects,
         );
-        drop(guard);
         effects.apply(zone, slot, before, self);
         frame.x[0] = u64::from(n);
         Served::Returned { switched: false }

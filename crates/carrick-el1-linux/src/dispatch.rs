@@ -9647,18 +9647,17 @@ mod tests {
                         let mut effects = carrick_sched_core::WakeEffects::default();
                         assert_eq!(
                             self.zone.wake_placed(
-                                &guard,
+                                guard,
                                 mm,
                                 address,
                                 u32::MAX,
                                 1,
-                                carrick_sched_core::Waker::El1 { slot },
-                                &mut [],
+                                slot,
+                                &carrick_sched_core::ShortLockSpin,
                                 &mut effects
                             ),
                             1
                         );
-                        drop(guard);
                         assert!(self.zone.switch_in(slot).is_some());
                     }
                     _ => {
