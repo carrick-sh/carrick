@@ -256,6 +256,38 @@ fn awaits_stop_custody(action: Action, signal: Signal) -> bool {
         && carrick_signal_core::policy::default_delivery(signal)
             == carrick_signal_core::policy::Delivery::Stop
 }
+/// The pending signals a return checkpoint may dequeue for one thread: a
+/// pending SIGKILL alone, else its forced fault alone, else every entry
+/// `blocked` admits. Default stops stay pending for the stop owner this lane
+/// does not have yet, so they are never selected (and never owe a return
+/// checkpoint). [`NativeProcessSignals::take_deliverable`] dequeues from this
+/// set and [`NativeProcessSignals::has_return_work`] asks whether it is empty:
+/// one rule for both (#3229).
+fn checkpoint_selection(
+    actions: &ActionTable,
+    present: SignalSet,
+    forced: Option<Signal>,
+    blocked: SigBlockMask,
+) -> SignalSet {
+    let mut selected = if present.contains(Signal::KILL) {
+        SignalSet::EMPTY.with(Signal::KILL)
+    } else if let Some(signal) = forced {
+        SignalSet::EMPTY.with(signal)
+    } else {
+        blocked.select(present)
+    };
+    let mut inspect = selected;
+    while let Some(number) = inspect.lowest() {
+        let Some(signal) = Signal::from_number(number) else {
+            break;
+        };
+        if awaits_stop_custody(actions.action(signal), signal) {
+            selected = selected.without(signal);
+        }
+        inspect = inspect.without(signal);
+    }
+    selected
+}
 /// A retained member's read-only projection of its native pending queue.
 /// It cannot dequeue signals. The final member snapshot releases both this
 /// projection and exact-incarnation control custody before slot reuse.
@@ -604,12 +636,14 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         }
         resources.forced_faults.iter().any(|(id, _)| *id == tid)
     }
-    /// Whether a return checkpoint owes `tid` a dequeue (#3229): a pending
-    /// entry this mask does not block, an ignored one included (the
-    /// checkpoint's `take_deliverable` discards it, so it can never surface
-    /// later through `rt_sigpending` or a newly installed handler), a pending
-    /// SIGKILL, or a forced fault. Wider than [`Self::has_deliverable`],
-    /// which answers only whether a signal interrupts a wait.
+    /// Whether a return checkpoint owes `tid` a dequeue (#3229): whether
+    /// [`checkpoint_selection`], the set `take_deliverable` dequeues from, is
+    /// non-empty. An ignored entry counts (the checkpoint discards it, so it
+    /// can never surface later through `rt_sigpending` or a newly installed
+    /// handler); a default stop does not (it stays pending for the stop
+    /// owner, and entering for it would never consume it). Wider than
+    /// [`Self::has_deliverable`], which answers only whether a signal
+    /// interrupts a wait.
     pub fn has_return_work(
         &self,
         tid: carrick_sched_core::RecordRef,
@@ -621,9 +655,13 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             .pending()
             .present()
             .union(resources.thread_pending_set(tid));
-        present.contains(Signal::KILL)
-            || blocked.select(present).lowest().is_some()
-            || resources.forced_faults.iter().any(|(id, _)| *id == tid)
+        let forced = resources
+            .forced_faults
+            .iter()
+            .find_map(|(id, signal)| (*id == tid).then_some(*signal));
+        checkpoint_selection(&resources.actions, present, forced, blocked)
+            .lowest()
+            .is_some()
     }
     pub fn take_deliverable(
         &self,
@@ -642,25 +680,10 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .pending()
                 .present()
                 .union(thread_pending.present());
-            let mut unblocked = if present.contains(Signal::KILL) {
-                SignalSet::EMPTY.with(Signal::KILL)
-            } else if let Some(signal) = forced {
-                SignalSet::EMPTY.with(signal)
-            } else {
-                blocked.select(present)
-            };
-            // This lane has no process stop/wait-event custody yet. Preserve
-            // default stops for that owner instead of consuming a silent no-op.
-            let mut inspect = unblocked;
-            while let Some(number) = inspect.lowest() {
-                let Some(signal) = Signal::from_number(number) else {
-                    break;
-                };
-                if awaits_stop_custody(resources.actions.action(signal), signal) {
-                    unblocked = unblocked.without(signal);
-                }
-                inspect = inspect.without(signal);
-            }
+            // This lane has no process stop/wait-event custody yet; the
+            // selection preserves default stops for that owner instead of
+            // consuming a silent no-op.
+            let unblocked = checkpoint_selection(&resources.actions, present, forced, blocked);
             let delivery = carrick_personality_linux::signal::take_pending(
                 &mut thread_pending,
                 resources.inbox.pending_mut(),

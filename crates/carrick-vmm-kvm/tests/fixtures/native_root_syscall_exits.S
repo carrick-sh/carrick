@@ -2,6 +2,9 @@
  * syscalls, then exits 0. getppid has no user operand; rt_sigprocmask
  * copies the eight-byte old mask out through the guarded CPL0 user copy. Exit 91 on any other
  * answer (218 would be an ENOSYS refusal).
+ *   PENDING_STOP  first send this thread a default-action SIGTSTP with
+ *                 tgkill; it stays pending (the lane has no stop owner),
+ *                 and the rounds run with it pending (#3229)
  */
 #ifndef LOOP_COUNT
 #define LOOP_COUNT 1
@@ -9,6 +12,20 @@
 .global _start
 .text
 _start:
+#ifdef PENDING_STOP
+    mov $39, %eax
+    syscall
+    mov %rax, %r13
+    mov $186, %eax
+    syscall
+    mov %r13, %rdi
+    mov %rax, %rsi
+    mov $20, %edx
+    mov $234, %eax
+    syscall
+    test %rax, %rax
+    jnz failure
+#endif
     mov $LOOP_COUNT, %r12d
 round:
     mov $110, %eax
