@@ -2384,7 +2384,8 @@ fn mounted_static_x86_timed_futex_bitset_matches_native_in_root_and_fork_child()
 /// turns each on one futex word, so their waits and wakes contend one
 /// bucket every round, while 16 more threads stay blocked in untimed
 /// waits; in a fork child, then in the run root. Linux answers every wait 0
-/// or EAGAIN, and the final wakes count all 16 parked threads. On main a
+/// or EAGAIN, and the final wake's count equals the pool waits that
+/// answered 0 (`park=1`), however many had parked by then. On main a
 /// fork-child wait that found the bucket held past 1024 spins declined into
 /// a counted ENOSYS, which reads as `wrong`.
 #[test]
@@ -2407,7 +2408,7 @@ fn mounted_static_x86_futex_bucket_hammer_matches_native_in_root_and_fork_child(
         .timeout(Duration::from_secs(20))
         .output()
         .expect("run native futex-hammer oracle");
-    let expected = "child ping=20000 wrong=0 park=16\nroot ping=20000 wrong=0 park=16\n";
+    let expected = "child ping=20000 wrong=0 park=1\nroot ping=20000 wrong=0 park=1\n";
     assert_eq!(native.status.code(), Some(7), "native oracle");
     assert_eq!(
         String::from_utf8_lossy(&native.stdout),
