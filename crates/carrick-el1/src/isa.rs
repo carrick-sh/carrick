@@ -97,6 +97,21 @@ pub fn frame_grant_residency_guest() -> &'static carrick_el1_abi::FrameGrantResi
     unsafe { &*(venues.residency.raw() as *const carrick_el1_abi::FrameGrantResidencyTable) }
 }
 
+/// The kernel counters page: `EL1_COUNTERS_BASE` on ARM, the counters
+/// offset of CPL0's retained metadata on x86. The carrier maps it before
+/// entering the image and reads it for the terminal census.
+#[cfg(target_os = "none")]
+pub fn counters() -> &'static carrick_el1_abi::Counters {
+    #[cfg(target_arch = "aarch64")]
+    let base = carrick_el1_abi::EL1_COUNTERS_BASE;
+    #[cfg(target_arch = "x86_64")]
+    let base = carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE
+        + carrick_core_abi::X86_CPL0_COUNTERS_OFFSET;
+    // SAFETY: the carrier maps this aligned page for the image's lifetime;
+    // every field is atomic.
+    unsafe { &*(base as *const carrick_el1_abi::Counters) }
+}
+
 /// The committed grant recorded for this futex page at enrollment. A
 /// successful futex load can also use a page outside the grant journal.
 pub fn futex_grant_observation(

@@ -2,36 +2,8 @@
 
 use carrick_core::mm::{fork::ForkError, reservation::Refusal, transaction::MmError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeForkStage {
-    ParentLifecycleGate {
-        observed: carrick_el1_abi::GateState,
-    },
-    BirthReservation,
-    ParentSpaceEdit,
-    ParentForkReady,
-    ChildLifecycleClaim,
-    ChildControlReset,
-    BirthPublication,
-    PrepareService,
-    ForkFileTable,
-    CommitChildService,
-    MappingCount,
-    SpaceAccess,
-    ParentRoot,
-    ObserveMappings,
-    TransferSequence,
-    Census,
-    PublishRoot,
-    Scratch,
-    Prepare,
-    Publish,
-    Reserve,
-    Commit,
-    Abort,
-    OpenChildSpace,
-    StockCrossing,
-}
+/// The stage enum lives in the ABI so the host census can name it.
+pub use carrick_el1_abi::NativeForkStage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeForkCause {
@@ -290,9 +262,37 @@ pub fn refused(
         stage,
         cause: cause.into(),
     };
+    count(&refusal);
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     emit(format_args!("{refusal:?}"));
     super::native_process_runtime::NativeProcessError::ForkRefused(refusal)
+}
+
+/// Count `refusal` in the capacity census by stage and outcome, on both
+/// ISAs; an errno answer also keeps its rendering while a sample row is free
+/// (#3231). Counters only.
+fn count(refusal: &NativeForkRefusal) {
+    use carrick_el1_abi::ForkRefusalOutcome as O;
+    let Some(counters) = super::native_diagnostic::counters() else {
+        return;
+    };
+    let outcome = match refusal.error().failure() {
+        Err(_) => O::NotNow,
+        Ok(failure) => match failure.errno() {
+            -11 => O::Again,
+            -12 => O::NoMemory,
+            _ => O::Other,
+        },
+    };
+    let mut text = carrick_el1_abi::NativeDiagnostic::new();
+    if outcome != O::NotNow {
+        let _ = core::fmt::write(&mut text, format_args!("{refusal:?}"));
+    }
+    counters.capacity.fork_refusals.record(
+        refusal.stage,
+        outcome,
+        text.message().unwrap_or_default().as_bytes(),
+    );
 }
 
 /// A sibling's birth holds the reservation; the caller already enrolled on
@@ -355,6 +355,7 @@ pub fn refused_prepare(
         stage: NativeForkStage::Prepare,
         cause: NativeForkCause::Mm(error),
     };
+    count(&refusal);
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     emit(format_args!(
         "{refusal:?}; child=0x{:x}+0x{:x}; alias={alias:?}",
