@@ -442,6 +442,7 @@ fn expire_timers(slot: SlotId) {
     let now = backend.counter().unwrap_or_else(|_| fatal_boot!());
     let retry_ticks = ticks(&mut backend, TIMER_RETRY_NS);
     let passes = carrick_sched_core::OwedPasses::new();
+    let mut effects = carrick_sched_core::WakeEffects::default();
     let deadline = zone.expire_timer_and_rearm(
         slot,
         now.raw(),
@@ -451,8 +452,14 @@ fn expire_timers(slot: SlotId) {
             carrick_el1::substrate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
         },
         &passes,
+        &mut effects,
     );
     carrick_el1::substrate::sched::object_wait::deliver_owed_passes(zone, slot, passes);
+    // A thread a host claim overtook went to the host: this CPU owes the
+    // boundary that hands it over (#3191).
+    if effects != carrick_sched_core::WakeEffects::default() {
+        carrick_el1::substrate::sched::object_wait::deliver_wake_effects(zone, slot, effects);
+    }
     backend
         .arm_timer(deadline.map(|ticks| Deadline(CounterTick::new(ticks))))
         .unwrap_or_else(|_| fatal_boot!());

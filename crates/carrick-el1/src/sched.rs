@@ -850,20 +850,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
                 return Served::Idle;
             }
             let now = self.cpu.now();
-            let _ = self.owing(|passes| {
-                zone.expire_timer(
-                    slot,
-                    now,
-                    timeout_result,
-                    &|owned| {
-                        crate::substrate::sched::object_wait::deliver_host_completion(
-                            owned.zone(),
-                            owned,
-                        )
-                    },
-                    passes,
-                )
-            });
+            self.expire_slot_timer(now, timeout_result);
             if let Some(switched) = self.owing(|passes| zone.take_idle_work(slot, passes)) {
                 zone.leave_idle(slot);
                 match self.load(frame, switched) {
@@ -1021,20 +1008,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         }
         let (zone, slot) = (self.zone, self.slot);
         let now = self.cpu.now();
-        let _ = self.owing(|passes| {
-            zone.expire_timer(
-                slot,
-                now,
-                timeout_result,
-                &|owned| {
-                    crate::substrate::sched::object_wait::deliver_host_completion(
-                        owned.zone(),
-                        owned,
-                    )
-                },
-                passes,
-            )
-        });
+        self.expire_slot_timer(now, timeout_result);
         if zone.slot(slot).queued() != 0 {
             let mut since = zone.slot(slot).queued_since();
             if since == 0 {
@@ -1216,6 +1190,33 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             self.cpu.set_timer(Some(cval));
             s.set_timer_cval(cval);
         }
+    }
+
+    /// End this slot's due timed park ([`ZoneTables::expire_timer`]) and
+    /// apply what the expiry owes: the idle-scan passes its run-queue lock
+    /// owes, and the host boundary for a thread a host claim overtook,
+    /// which went to the host (#3191). A busy bucket retries at the next
+    /// timer check.
+    #[inline(never)]
+    fn expire_slot_timer(&mut self, now: u64, timeout_result: u64) {
+        let (zone, slot) = (self.zone, self.slot);
+        let mut effects = WakeEffects::default();
+        let _ = self.owing(|passes| {
+            zone.expire_timer(
+                slot,
+                now,
+                timeout_result,
+                &|owned| {
+                    crate::substrate::sched::object_wait::deliver_host_completion(
+                        owned.zone(),
+                        owned,
+                    )
+                },
+                passes,
+                &mut effects,
+            )
+        });
+        effects.apply(zone, slot, WakerQueue::Unobserved, self);
     }
 
     // Out of line: the interrupt frame is charged on every EL1 resume chain.

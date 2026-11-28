@@ -2299,6 +2299,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostTransfer<'_, C> {
         completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
     ) -> Option<RecordRef> {
         self.zone.unlink_all(self.record.id, wait, completion);
+        // A wake that took this transfer under a futex bucket left the
+        // record's timer for here, after every bucket is released (#3191).
+        self.zone.timers.cancel_record(self.record.id);
         self.publish()
     }
 
@@ -3891,14 +3894,16 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 let seq = entry.seq.load(Ordering::Relaxed);
                 let index = u64::from(entry.index.load(Ordering::Relaxed));
                 let identity = self.record_ref(record);
-                if let Some(transfer) = self.begin_host_transfer(identity, Claim::Parked { seq }) {
+                // Its timer is cancelled when the caller finishes the
+                // transfer, after the bucket is released (#3191).
+                if let Some(transfer) = self.take_host_transfer(identity, Claim::Parked { seq }) {
                     let rec = self.record(record);
                     rec.result.store(index, Ordering::Relaxed);
                     rec.handback
                         .store(Handback::Woken as u32, Ordering::Release);
                     self.counters.host_wakes.fetch_add(1, Ordering::Relaxed);
                     self.unlink(guard, cursor);
-                    self.drop_entry(rec, cursor);
+                    let _ = self.free_sibling_entry(rec, cursor);
                     if let Some(slot) = woken.get_mut(done) {
                         *slot = WakeRecord::Host(transfer);
                     }
@@ -3935,16 +3940,35 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             len: 0,
             more: false,
         };
+        (list.len, list.more) =
+            self.collect_batch(guard, mm, uaddr, bitset, limit, &mut list.entries);
+        list
+    }
+
+    /// The collection [`Self::collect_wakes`] and [`Self::wake_host`] share:
+    /// under `guard`, move up to `limit` (and at most [`WAKE_BATCH`])
+    /// eligible parks to `Transferring` custody, off the bucket queue, into
+    /// `entries`. Returns how many, and whether the batch filled while more
+    /// eligible waiters remained. It takes no other lock.
+    fn collect_batch(
+        &self,
+        guard: &BucketGuard<'_, C>,
+        mm: u64,
+        uaddr: u64,
+        bitset: u32,
+        limit: u32,
+        entries: &mut [CollectedWake; WAKE_BATCH],
+    ) -> (usize, bool) {
         let limit = limit as usize;
+        let mut len = 0;
         let bucket = &self.buckets[guard.bucket];
         let mut cursor = bucket.head.load(Ordering::Relaxed);
-        while cursor != NIL && list.len < limit {
+        while cursor != NIL && len < limit {
             let entry = self.entry(cursor);
             let next = entry.next.load(Ordering::Relaxed);
             if let Some(record) = self.eligible(entry, mm, uaddr, bitset) {
-                if list.len == WAKE_BATCH {
-                    list.more = true;
-                    break;
+                if len == WAKE_BATCH {
+                    return (len, true);
                 }
                 let seq = entry.seq.load(Ordering::Relaxed);
                 let index = u64::from(entry.index.load(Ordering::Relaxed));
@@ -3956,18 +3980,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     // is released: the `Transferring` custody keeps the
                     // thread from running (and re-arming) until then.
                     let _ = self.free_sibling_entry(rec, cursor);
-                    list.entries[list.len] = CollectedWake {
+                    entries[len] = CollectedWake {
                         record,
                         seq,
                         index,
                         waitv,
                     };
-                    list.len += 1;
+                    len += 1;
                 }
             }
             cursor = next;
         }
-        list
+        (len, false)
     }
 
     /// An EL1 futex wake: up to `count` waiters on `(mm, uaddr)` whose
@@ -4039,17 +4063,32 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// the host boundary the waker then owes settles
     /// ([`WakeEffects::handed_to_host`]).
     fn deliver_collected(&self, woken: CollectedWake, waker: SlotId, effects: &mut WakeEffects) {
+        let passes = OwedPasses::new();
+        self.deliver_collected_owing(woken, waker, effects, &passes);
+        passes.fold_into(effects);
+    }
+
+    /// [`Self::deliver_collected`], owing the passes its run-queue locks'
+    /// releases owe into the caller's `passes`.
+    fn deliver_collected_owing(
+        &self,
+        woken: CollectedWake,
+        waker: SlotId,
+        effects: &mut WakeEffects,
+        passes: &OwedPasses,
+    ) {
         // The wake's own timer goes before the thread can run: placed, it
         // may park again at once on a new timer this must not cancel.
         self.timers.cancel_record(woken.record);
         let from = Claim::transfer(woken.seq);
         if !woken.waitv
-            && self.claim_for_el1_with_wait(
+            && self.claim_for_el1_owing(
                 (woken.record, from, woken.index),
                 waker,
                 effects,
                 || {},
                 false,
+                passes,
             )
         {
             return;
@@ -4536,26 +4575,29 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             {
                 return false;
             }
-            let claimed = self.claim_for_el1_owing(
-                (record.id, Claim::Parked { seq }, result),
+            if !rec.cas(Claim::Parked { seq }, Claim::transfer(seq)) {
+                return false;
+            }
+            self.unlink(&guard, entry_id);
+            let _ = self.free_sibling_entry(rec, entry_id);
+            drop(guard);
+            // Placed only after the bucket is released (#3191); the
+            // `Transferring` custody keeps the thread from running until then.
+            self.deliver_collected_owing(
+                CollectedWake {
+                    record: record.id,
+                    seq,
+                    index: result,
+                    waitv: false,
+                },
                 waker,
                 effects,
-                || {
-                    self.unlink(&guard, entry_id);
-                    self.drop_entry(rec, entry_id);
-                    // A published consumer may immediately re-park with a new timer.
-                    self.timers.cancel_record(record.id);
-                },
-                false,
                 passes,
             );
-            drop(guard);
-            if claimed
-                && let Some(counter) = self.counters.host_claims.get(Handback::Signal as usize)
-            {
+            if let Some(counter) = self.counters.host_claims.get(Handback::Signal as usize) {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            return claimed;
+            return true;
         }
     }
 
@@ -5678,6 +5720,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Expire an owned timer and choose the next hardware deadline. A busy
     /// wake bucket retains its ticket and retries without terminating a task.
+    #[allow(clippy::too_many_arguments)]
     pub fn expire_timer_and_rearm(
         &self,
         slot: SlotId,
@@ -5686,8 +5729,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         retry_ticks: u64,
         completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
         passes: &OwedPasses,
+        effects: &mut WakeEffects,
     ) -> Option<u64> {
-        match self.expire_timer(slot, now, result, completion, passes) {
+        match self.expire_timer(slot, now, result, completion, passes, effects) {
             Ok(_) => self.timer_deadline(slot),
             Err(()) => Some(now.saturating_add(retry_ticks.max(1))),
         }
@@ -5695,8 +5739,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// EL1 at `now`: end `slot`'s timed park if its deadline passed. The
     /// thread is claimed onto the slot's run queue with `result`, unless a
-    /// waker won it first. `Err(())`: a bucket lock was busy or the run queue
-    /// full; the caller retries at its next timer check.
+    /// waker won it first. `Err(())`: a bucket lock was busy; the caller
+    /// retries at its next timer check.
+    ///
+    /// A futex park leaves its bucket in `Transferring` custody, and its
+    /// timer and the slot's run queue are taken only after the bucket is
+    /// released (#3191). A host claimant (a signal) that comes in between
+    /// only records its request; the thread then goes to the host through
+    /// the completion chain, and `effects` reports the host boundary the
+    /// caller owes ([`WakeEffects::handed_to_host`]), which it applies.
     #[allow(clippy::result_unit_err)]
     pub fn expire_timer(
         &self,
@@ -5705,6 +5756,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         result: u64,
         completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
         passes: &OwedPasses,
+        effects: &mut WakeEffects,
     ) -> Result<bool, ()> {
         let Some(ticket) = self
             .timers
@@ -5737,24 +5789,38 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let Some(guard) = self.lock(bucket, &BoundedSpin(EL1_SLOT_LOCK_SPINS)) else {
             return Err(());
         };
-        let Some(slot_guard) = self.slot_lock(slot, &SpinForever, passes) else {
-            return Err(());
-        };
         if self.entry(entry_id).bucket.load(Ordering::Relaxed) as usize != guard.bucket
             || self.live(ticket.record).is_none()
-            || !rec.cas(Claim::Parked { seq }, Claim::Queued { slot, seq })
+            || !rec.cas(Claim::Parked { seq }, Claim::transfer(seq))
         {
+            drop(guard);
             self.timers.remove(ticket);
             return Ok(false);
         }
-        self.mark_woken(rec, result);
         self.unlink(&guard, entry_id);
-        self.drop_entry(rec, entry_id);
-        self.push_locked(&slot_guard, record, None);
-        drop(slot_guard);
+        let _ = self.free_sibling_entry(rec, entry_id);
         drop(guard);
+        // The timer goes before the thread can run: queued, it may park
+        // again at once on a new timer this must not cancel.
         self.timers.remove(ticket);
+        self.timers.cancel_record(record);
         self.counters.el1_timeouts.fetch_add(1, Ordering::Relaxed);
+        if let Some(slot_guard) = self.slot_lock(slot, &SpinForever, passes)
+            && rec.cas(Claim::transfer(seq), Claim::Queued { slot, seq })
+        {
+            self.mark_woken(rec, result);
+            self.push_locked(&slot_guard, record, None);
+            return Ok(true);
+        }
+        // A host claimant flagged the transfer meanwhile: this expiry still
+        // owns it, and hands it to the host with its result.
+        self.mark_woken(rec, result);
+        self.defer_completion_handback(HostTransfer {
+            zone: self,
+            record: self.record_ref(record),
+            seq,
+        });
+        effects.handed_to_host = true;
         Ok(true)
     }
 
@@ -6760,92 +6826,97 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     }
 
     /// A host futex wake of up to `count` waiters of `(mm, uaddr)` matching
-    /// `bitset`, under the bucket lock. With `place`, each woken thread that
-    /// waits on this one futex is queued in the guest where a vCPU of its
-    /// address space runs it (`place_in_guest`) and its reschedule
-    /// goes to `placed`; every other woken thread becomes [`Claim::Host`]
-    /// with [`Handback::Woken`] and goes to `handed`, for the caller to hand
-    /// back (and unlink from its other buckets). The callback's reference is
-    /// retained by an owned transfer; the consumer finishes its remaining
-    /// cleanup after dropping bucket locks, then publishes readiness.
+    /// `bitset`. It consumes the bucket's `guard`: each batch of waiters is
+    /// collected under the bucket into `Transferring` custody
+    /// ([`Self::collect_batch`]) and delivered only after the guard is
+    /// dropped, so no run-queue, timer or completion lock, and none of the
+    /// callbacks, runs while the bucket is held (#3191). A wake larger than
+    /// [`WAKE_BATCH`] re-takes the bucket by `wait` for the next batch.
+    ///
+    /// With `place`, each woken thread that waits on this one futex is
+    /// queued in the guest where a vCPU of its address space runs it
+    /// (`place_in_guest`) and its reschedule goes to `placed`; every other
+    /// woken thread, or one a host claimant flagged meanwhile, gets
+    /// [`Handback::Woken`] and its transfer goes to `handed`, which the
+    /// consumer finishes ([`HostTransfer::finish`]) to publish readiness.
     /// Returns the number woken.
     #[allow(clippy::too_many_arguments)]
     pub fn wake_host<'a>(
         &'a self,
-        guard: &BucketGuard<'_, C>,
+        guard: BucketGuard<'_, C>,
         mm: u64,
         uaddr: u64,
         bitset: u32,
         count: u32,
         place: bool,
+        wait: &impl LockWait<C>,
         handed: &mut impl FnMut(HostTransfer<'a, C>),
         placed: &mut impl FnMut(HostPlacement),
         passes: &OwedPasses,
     ) -> u32 {
-        let bucket = &self.buckets[guard.bucket];
+        let bucket = guard.bucket;
+        let mut guard = Some(guard);
         let mut done = 0u32;
-        let mut cursor = bucket.head.load(Ordering::Relaxed);
-        while cursor != NIL && done < count {
-            let entry = self.entry(cursor);
-            let next = entry.next.load(Ordering::Relaxed);
-            if let Some(record) = self.eligible(entry, mm, uaddr, bitset) {
-                let seq = entry.seq.load(Ordering::Relaxed);
-                let index = u64::from(entry.index.load(Ordering::Relaxed));
-                let rec = self.record(record);
-                let from = Claim::Parked { seq };
-                let outcome = if place && rec.entry_count() == 1 {
-                    self.place_in_guest(
-                        record,
-                        from,
-                        None,
-                        &SpinForever,
-                        |rec| {
-                            self.mark_woken(rec, index);
-                            self.unlink(guard, cursor);
-                            self.drop_entry(rec, cursor);
-                        },
-                        passes,
-                    )
-                } else {
-                    Placement::NoSlot
-                };
-                let mut pending = None;
-                let claimed = match outcome {
-                    Placement::Placed(placement) => {
-                        // The queue entry was removed under the target's
-                        // slot lock, before any consumer could take it.
-                        placed(placement);
-                        done += 1;
-                        cursor = next;
-                        continue;
-                    }
-                    Placement::Lost => false,
-                    Placement::NoSlot => {
-                        let identity = self.record_ref(record);
-                        let transfer = self.begin_host_transfer(identity, from);
-                        let won = transfer.is_some();
-                        if let Some(transfer) = transfer {
-                            self.mark_woken(rec, index);
-                            self.counters.host_wakes.fetch_add(1, Ordering::Relaxed);
-                            // The callback retains ownership until all bucket
-                            // locks are released and waitv cleanup finishes.
-                            pending = Some(transfer);
-                        }
-                        won
-                    }
-                };
-                if claimed {
-                    self.unlink(guard, cursor);
-                    self.drop_entry(rec, cursor);
-                    done += 1;
-                    if let Some(transfer) = pending {
-                        handed(transfer);
-                    }
-                }
+        loop {
+            let held = match guard.take() {
+                Some(held) => held,
+                None => match self.lock(bucket, wait) {
+                    Some(held) => held,
+                    None => return done,
+                },
+            };
+            let mut batch = [CollectedWake::EMPTY; WAKE_BATCH];
+            let (len, more) =
+                self.collect_batch(&held, mm, uaddr, bitset, count - done, &mut batch);
+            drop(held);
+            for woken in batch[..len].iter().copied() {
+                self.deliver_host_wake(woken, place, handed, placed, passes);
             }
-            cursor = next;
+            done += len as u32;
+            if !more || done >= count {
+                return done;
+            }
         }
-        done
+    }
+
+    /// Deliver one wake [`Self::wake_host`] collected, after its bucket was
+    /// released: place it in the guest, or hand its transfer to the host.
+    fn deliver_host_wake<'a>(
+        &'a self,
+        woken: CollectedWake,
+        place: bool,
+        handed: &mut impl FnMut(HostTransfer<'a, C>),
+        placed: &mut impl FnMut(HostPlacement),
+        passes: &OwedPasses,
+    ) {
+        // The wake's own timer goes before the thread can run: placed, it
+        // may park again at once on a new timer this must not cancel.
+        self.timers.cancel_record(woken.record);
+        if place && !woken.waitv {
+            match self.place_in_guest(
+                woken.record,
+                Claim::transfer(woken.seq),
+                None,
+                &SpinForever,
+                |rec| self.mark_woken(rec, woken.index),
+                passes,
+            ) {
+                Placement::Placed(placement) => {
+                    placed(placement);
+                    return;
+                }
+                // No slot takes it now, or a host claimant flagged the
+                // transfer: this wake still owns it, and hands it over.
+                Placement::NoSlot | Placement::Lost => {}
+            }
+        }
+        self.mark_woken(self.record(woken.record), woken.index);
+        self.counters.host_wakes.fetch_add(1, Ordering::Relaxed);
+        handed(HostTransfer {
+            zone: self,
+            record: self.record_ref(woken.record),
+            seq: woken.seq,
+        });
     }
 
     /// Whether a slot in the guest may run `rec` (idle or not).
@@ -6914,6 +6985,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     }
 
     fn begin_host_transfer(&self, record: RecordRef, from: Claim) -> Option<HostTransfer<'_, C>> {
+        let transfer = self.take_host_transfer(record, from)?;
+        // Held was published only after the original host transfer removed
+        // its wait entries and timer. Claiming it needs no queue/index lock.
+        if !matches!(from, Claim::Held { .. }) {
+            self.timers.cancel_record(record.id);
+        }
+        Some(transfer)
+    }
+
+    /// [`Self::begin_host_transfer`] that leaves the record's timer armed,
+    /// for a claimant holding a futex bucket, which takes no other lock
+    /// (#3191): [`HostTransfer::finish`] cancels it, after the bucket is
+    /// released.
+    fn take_host_transfer(&self, record: RecordRef, from: Claim) -> Option<HostTransfer<'_, C>> {
         let rec = self.record(record.id);
         if rec.incarnation() != record.incarnation
             || !rec.cas(
@@ -6926,11 +7011,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             )
         {
             return None;
-        }
-        // Held was published only after the original host transfer removed
-        // its wait entries and timer. Claiming it needs no queue/index lock.
-        if !matches!(from, Claim::Held { .. }) {
-            self.timers.cancel_record(record.id);
         }
         Some(HostTransfer {
             zone: self,

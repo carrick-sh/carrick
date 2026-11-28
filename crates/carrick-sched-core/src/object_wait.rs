@@ -4853,7 +4853,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(false),
             "not yet"
@@ -4866,7 +4867,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(true)
         );
@@ -4899,7 +4901,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(true)
         );
@@ -5114,7 +5117,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(false)
         );
@@ -5152,6 +5156,7 @@ mod host_tests {
                             let _ = owned.into_parts();
                         },
                         &OwedPasses::new(),
+                        &mut WakeEffects::default(),
                     ) {
                         Ok(expired) => break expired,
                         Err(()) => core::hint::spin_loop(),
@@ -5204,7 +5209,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(true)
         );
@@ -5219,7 +5225,8 @@ mod host_tests {
                 &|owned| {
                     let _ = owned.into_parts();
                 },
-                &OwedPasses::new()
+                &OwedPasses::new(),
+                &mut WakeEffects::default()
             ),
             Ok(true)
         );

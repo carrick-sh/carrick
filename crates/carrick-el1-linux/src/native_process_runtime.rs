@@ -15559,7 +15559,8 @@ mod tests {
                 &|owned| {
                     crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
                 },
-                &carrick_sched_core::OwedPasses::new()
+                &carrick_sched_core::OwedPasses::new(),
+                &mut carrick_sched_core::WakeEffects::default()
             ),
             Ok(false)
         );
@@ -15571,7 +15572,8 @@ mod tests {
                 &|owned| {
                     crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
                 },
-                &carrick_sched_core::OwedPasses::new()
+                &carrick_sched_core::OwedPasses::new(),
+                &mut carrick_sched_core::WakeEffects::default()
             ),
             Ok(true)
         );
@@ -19990,7 +19992,8 @@ mod tests {
                     &|owned| {
                         crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
                     },
-                    &carrick_sched_core::OwedPasses::new()
+                    &carrick_sched_core::OwedPasses::new(),
+                    &mut carrick_sched_core::WakeEffects::default()
                 ),
                 Ok(true)
             );

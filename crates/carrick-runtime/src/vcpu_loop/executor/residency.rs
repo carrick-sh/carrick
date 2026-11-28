@@ -542,15 +542,16 @@ mod tests {
         let mut transfers = Vec::new();
         assert_eq!(
             zone.wake_host(
-                &guard,
+                guard,
                 1,
                 0x6000,
                 u32::MAX,
                 1,
                 false,
+                &carrick_sched_core::BoundedSpin(u32::MAX),
                 &mut |transfer| transfers.push(transfer),
                 &mut |_| panic!("host wake must return this record"),
-                &carrick_sched_core::OwedPasses::new(),
+                &carrick_sched_core::OwedPasses::new()
             ),
             1
         );
