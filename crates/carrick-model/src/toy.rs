@@ -97,6 +97,10 @@ impl Protocol for Toy {
     type Violation = Violation;
     const NAME: &'static str = "toy-mailbox";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Mailbox {
         Mailbox {
             slot: None,

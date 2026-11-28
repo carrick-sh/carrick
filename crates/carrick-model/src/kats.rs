@@ -83,6 +83,10 @@ impl Protocol for StaleObservation {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-stale-observation";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Slot {
         Slot {
             observed: self.start_observed.then_some(0),
@@ -243,6 +247,10 @@ impl Protocol for Race2 {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-drain-order";
 
+    fn nonblocking(&self, op: Self::Op) -> bool {
+        matches!(op, RaceOp::Take) && self.nonblocking
+    }
+
     fn init(&self) -> Race {
         Race {
             free: 0,
@@ -388,6 +396,10 @@ impl Protocol for DrainEdge {
     type Violation = EdgeBroke;
     const NAME: &'static str = "kat-drain-edge";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Edge {
         Edge {
             in_flight: true,
@@ -504,6 +516,10 @@ impl Protocol for UnpaidRerun {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-unpaid-rerun";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Unpaid {
         Unpaid {
             primed: false,
@@ -597,6 +613,10 @@ impl Protocol for Deadlock {
     type Violation = Never;
     const NAME: &'static str = "kat-stranded-publisher";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Pair {
         Pair
     }
@@ -656,6 +676,10 @@ impl Protocol for VanishedPublisher {
     type Op = LeavingOp;
     type Violation = Never;
     const NAME: &'static str = "kat-vanished-publisher";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Leaving {
         Leaving { gone: false }
@@ -728,6 +752,10 @@ impl Protocol for SpuriousWake {
     type Op = NudgeOp;
     type Violation = Never;
     const NAME: &'static str = "kat-spurious-wake";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Nudged {
         Nudged { nudges: 0 }
@@ -814,6 +842,10 @@ impl Protocol for WrongObject {
     type Op = ObjectsOp;
     type Violation = Never;
     const NAME: &'static str = "kat-wrong-object";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Objects {
         Objects {
@@ -905,6 +937,10 @@ impl Protocol for StartsBroken {
     type Violation = BornBroken;
     const NAME: &'static str = "kat-starts-broken";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Born {
         Born
     }
@@ -966,6 +1002,10 @@ impl Protocol for BusyClose {
     type Op = GateOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-busy-close";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Gate {
         Gate {
@@ -1068,6 +1108,10 @@ impl Protocol for RerunLoop {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-rerun-loop";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Retrying {
         Retrying {
             observed: None,
@@ -1159,6 +1203,10 @@ impl Protocol for MultiQueue {
     type Op = ShutdownOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-multi-queue";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Shutdown {
         Shutdown {
@@ -1257,6 +1305,10 @@ impl Protocol for DisabledPublisher {
     type Op = ArmingOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-disabled-publisher";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Arming {
         Arming {
@@ -1386,6 +1438,10 @@ impl Protocol for TerminalEnabled {
     type Violation = Never;
     const NAME: &'static str = "kat-terminal-enabled";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> Terminal {
         Terminal {
             corrupted: false,
@@ -1467,6 +1523,10 @@ impl Protocol for FutureRerun {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-future-rerun";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> FutureObs {
         FutureObs { claimed: 1 }
     }
@@ -1531,6 +1591,10 @@ impl Protocol for SelfFundingRerun {
     type Op = AlternatingOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-self-funding-rerun";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> Alternating {
         Alternating {
@@ -1626,6 +1690,10 @@ impl Protocol for ReusedRevision {
     type Op = RevOp;
     type Violation = Never;
     const NAME: &'static str = "kat-reused-revision";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> RevStep {
         RevStep { index: 0 }
@@ -1777,6 +1845,10 @@ impl Protocol for SilentSecondaryShut {
     type Op = SilentShutOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-silent-secondary-shut";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> SilentShutState {
         SilentShutState {
@@ -1944,6 +2016,10 @@ impl Protocol for DualClose {
     type Op = DualCloseOp;
     type Violation = Never;
     const NAME: &'static str = "kat-dual-close";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> DualCloseState {
         DualCloseState { closed: false }
@@ -2147,6 +2223,10 @@ impl Protocol for FatalPublish {
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-fatal-publish";
 
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+
     fn init(&self) -> FatalPublishState {
         FatalPublishState {
             corrupted: false,
@@ -2265,6 +2345,10 @@ impl Protocol for EmptyQueueWake {
     type Op = EmptyWakeOp;
     type Violation = CounterOverflow;
     const NAME: &'static str = "kat-empty-queue-wake";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
 
     fn init(&self) -> EmptyWakeState {
         EmptyWakeState {

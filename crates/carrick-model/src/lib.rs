@@ -82,7 +82,9 @@
 //!   before the read. Making the ledger the only issuer of observations
 //!   (`ledger.observe(actor, w)`) closes this; it is a #3181 follow-up.
 //! - **The I2 retry contract.** When an operation returns
-//!   `Class::Answer(Answer::Settled)`, the I2 drain explores every ordering
+//!   `Class::Answer(Answer::Settled)`, or returns
+//!   `Class::Answer(Answer::Declined)` without being declared non-blocking
+//!   by the protocol, the I2 drain explores every ordering
 //!   of peers' runnable `OpKind::Finish` steps (up to `Bound::drain`) and
 //!   retries the exact same `Op` wherever it is enabled, for that runnable
 //!   actor, at the end of a drain order. That is an endpoint check: an `Op`
@@ -166,7 +168,8 @@ pub enum Answer {
     /// `Done`, it refused contention.
     Settled,
     /// Linux's own answer to contention the caller asked not to wait on
-    /// (`EAGAIN` under `O_NONBLOCK`, `EBUSY` from a trylock). I2 leaves it.
+    /// (`EAGAIN` under `O_NONBLOCK`, `EBUSY` from a trylock). If the protocol
+    /// does not declare the op non-blocking, I2 judges it as `Settled`.
     Declined,
 }
 
@@ -249,10 +252,11 @@ pub enum InvariantId {
     /// every committed publication advances its wait's epoch to a strictly
     /// greater production revision.
     I1,
-    /// No false refusal: a settled `Answer` whose same `Op` is enabled
-    /// across some order of the peers' in-flight finishes and immediately
-    /// retries as `Done` refused contention. A drain that runs out of budget
-    /// proves nothing, and fails.
+    /// No false refusal: judge `Settled` and any `Declined` whose op the
+    /// protocol does not declare non-blocking. The answer refused contention
+    /// if the same `Op` is enabled after some order of the peers' in-flight
+    /// finishes and immediately retries as `Done`. A drain that runs out of
+    /// budget proves nothing, and fails.
     I2,
     /// Every committed close of a wait wakes every actor enrolled on it
     /// before the close, and no later enrolment on the closed wait parks.

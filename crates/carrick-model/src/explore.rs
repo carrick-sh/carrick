@@ -41,6 +41,10 @@ pub trait Protocol {
     fn enabled(&self, state: &Self::State, out: &mut Vec<Self::Op>);
     fn actor(&self, op: Self::Op) -> usize;
     fn kind(&self, op: Self::Op) -> OpKind;
+    /// Whether the caller of `op` asked not to wait (`O_NONBLOCK`, a trylock).
+    /// Only such an op may answer [`Answer::Declined`] to contention.
+    /// No default: a wrong guess either way hides a bug.
+    fn nonblocking(&self, op: Self::Op) -> bool;
     /// Run `op`. A production revision bump or wake calls
     /// [`WaitLedger::advance_to`] or [`WaitLedger::wake`]. `Err` is
     /// a protocol invariant broken inside the step. A panic is caught and
@@ -292,7 +296,8 @@ fn probe_parked<P: Protocol>(
 }
 
 /// One step from `(state, ledger)`, with every check. `judge` runs the I2
-/// drain for a settled answer (the drain's own peer steps don't recurse).
+/// drain for settled answers and blocking declines. The drain's own peer
+/// steps don't recurse.
 fn advance<P: Protocol>(
     protocol: &P,
     (state, ledger, parked): (&P::State, &WaitLedger, &ParkedOps<P::Op>),
@@ -354,7 +359,10 @@ fn advance<P: Protocol>(
     if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
         next_ledger.check_quiescent().map_err(with_class)?;
     }
-    if judge && class == Class::Answer(Answer::Settled) {
+    if judge
+        && (class == Class::Answer(Answer::Settled)
+            || (class == Class::Answer(Answer::Declined) && !protocol.nonblocking(op)))
+    {
         no_false_refusal(protocol, (state, ledger, parked), op, bound).map_err(with_class)?;
     }
     Ok(((next, next_ledger, next_parked), class))
@@ -415,7 +423,7 @@ fn no_false_refusal<P: Protocol>(
                 return Err((
                     InvariantId::I2,
                     format!(
-                        "actor {actor}'s {op:?} answered as settled, but after the peers' \
+                        "actor {actor}'s {op:?} answered, but after the peers' \
                          finishes {finishes:?} it is Done"
                     ),
                 ));
@@ -429,7 +437,7 @@ fn no_false_refusal<P: Protocol>(
                 return Err((
                     InvariantId::I2,
                     format!(
-                        "actor {actor}'s settled answer to {op:?} is unproven: the drain ran out \
+                        "actor {actor}'s answer to {op:?} is unproven: the drain ran out \
                          of its budget of {} peer finishes with orders left",
                         bound.drain
                     ),
