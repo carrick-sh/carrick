@@ -330,11 +330,13 @@ fn soft_zone_private_futex_timed_wait_expires_on_the_virtual_timer() {
 /// early nor redispatched: one futex return, ETIMEDOUT, at or after the
 /// deadline.
 ///
-/// After the idle exit, EL1 re-enters the idle loop and executes WFI on the
-/// parked wait again. Whether the soft runner then parks its host thread is
-/// not asserted: when the kick's round trip ends near the deadline, that
-/// WFI finds the timer already pending and retires without a park, which is
-/// also correct (#3208).
+/// After the idle exit, EL1 re-enters the idle loop with the wait still
+/// parked. What it does there depends on when the kick's round trip ends
+/// against the deadline, and every outcome is correct, so none is asserted
+/// (#3208): before it, a second WFI and a second host park; near it, a
+/// second WFI that finds the timer already pending and retires without a
+/// park; after it, the re-entered loop expires the wait before any WFI.
+/// The guest sees the same single ETIMEDOUT at its deadline each time.
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_kicked_idle_exit_returns_to_the_parked_timed_wait() {
@@ -369,9 +371,9 @@ fn soft_zone_kicked_idle_exit_returns_to_the_parked_timed_wait() {
         "the kick's host work must leave the idle loop"
     );
     assert!(
-        idle_entries >= 2 && wfis >= 2,
-        "after serving the idle exit the vCPU must return to the idle entry \
-         and wait in WFI on the parked wait again"
+        wfis >= 1 && idle_entries >= 2,
+        "the vCPU must wait in WFI on the parked wait, and return to the idle \
+         entry after serving the idle exit"
     );
 }
 
