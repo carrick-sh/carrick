@@ -698,13 +698,13 @@ impl TerminalNotification {
         );
         let mut effects = carrick_sched_core::WakeEffects::default();
         zone.wake_placed(
-            &guard,
+            guard,
             self.mm.raw(),
             self.address.get(),
             u32::MAX,
             u32::MAX,
-            carrick_sched_core::Waker::El1 { slot },
-            &mut [],
+            slot,
+            wait,
             &mut effects,
         );
         effects

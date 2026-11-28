@@ -57,9 +57,7 @@ use carrick_sched_core::process::{
     },
     wait::{TaskWakeGeneration, WaitJobControl, WaitQuery, WaitSelection},
 };
-use carrick_sched_core::{
-    Handback, RecordRef, SlotId, ThreadIdentity, WakeEffects, Waker, ZoneTables,
-};
+use carrick_sched_core::{Handback, RecordRef, SlotId, ThreadIdentity, WakeEffects, ZoneTables};
 use core::{
     num::{NonZeroU32, NonZeroU64},
     sync::atomic::{AtomicUsize, Ordering},
@@ -233,16 +231,19 @@ fn publish_signal_channel<'a, C: ProcessContext, S: NativeProcessService<'a, C>>
         .map_err(|_| NativeFailure::Exhausted)?;
     let mut effects = WakeEffects::default();
     zone.wake_placed(
-        &guard,
+        guard,
         channel.mm,
         address,
         u32::MAX,
         u32::MAX,
-        Waker::El1 { slot },
-        &mut [],
+        slot,
+        &NativeBucketWait {
+            lifetime: core::marker::PhantomData,
+            #[cfg(test)]
+            probe,
+        },
         &mut effects,
     );
-    drop(guard);
     service.wake_effects(effects);
     Ok(())
 }
@@ -9348,18 +9349,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 );
                 let mut effects = WakeEffects::default();
                 zone.wake_placed(
-                    &guard,
+                    guard,
                     self.binding.mm.raw(),
                     key.scheduler_address(),
                     carrick_personality_linux::thread::CHILD_TID_WAKE_MASK,
                     carrick_personality_linux::thread::CHILD_TID_WAKE_COUNT,
-                    carrick_sched_core::Waker::El1 {
-                        slot: self.source.slot,
+                    self.source.slot,
+                    &NativeBucketWait {
+                        lifetime: core::marker::PhantomData,
+                        #[cfg(test)]
+                        probe: self.publication_wait_probe,
                     },
-                    &mut [],
                     &mut effects,
                 );
-                drop(guard);
                 self.service.wake_effects(effects);
             }
             if cleared {

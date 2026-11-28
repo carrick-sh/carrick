@@ -261,16 +261,15 @@ fn deferred_control_handback(registered: bool, checkpoint: bool) {
         &ShortLockSpin,
     );
     fixture.zone.wake_placed(
-        &guard,
+        guard,
         1,
         address,
         u32::MAX,
         1,
-        Waker::El1 { slot },
-        &mut [],
+        slot,
+        &carrick_sched_core::ShortLockSpin,
         &mut carrick_sched_core::WakeEffects::default(),
     );
-    drop(guard);
     assert_eq!(
         fixture
             .zone
