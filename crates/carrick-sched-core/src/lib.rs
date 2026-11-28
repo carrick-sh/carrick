@@ -1789,6 +1789,11 @@ pub struct ZoneCounters {
     /// Broadcast ASID invalidations EL1 ran for a foreign-COW publication
     /// before installing an address space.
     pub el1_cow_invalidations: AtomicU64,
+    /// Bucket acquisitions ([`ZoneTables::lock`], [`ZoneTables::short_lock`])
+    /// whose first attempt found the bucket held: one per contended
+    /// acquisition, however long it then waits. The observable "Busy once"
+    /// a held-bucket witness orders its release on (#3191).
+    pub bucket_contentions: AtomicU64,
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
@@ -2800,6 +2805,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 });
             }
             attempt = attempt.saturating_add(1);
+            if attempt == 1 {
+                self.counters
+                    .bucket_contentions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if !wait.wait(attempt) {
                 return None;
             }
@@ -2828,6 +2838,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 return BucketGuard { zone: self, bucket };
             }
             attempt = attempt.saturating_add(1);
+            if attempt == 1 {
+                self.counters
+                    .bucket_contentions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             wait.wait_short(attempt);
         }
     }
