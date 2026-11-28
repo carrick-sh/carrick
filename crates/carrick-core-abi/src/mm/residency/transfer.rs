@@ -170,6 +170,21 @@ impl FrameGrantResidencyTransfer<'_> {
         self.range
     }
 
+    /// Visit every source row this transfer closed, with its committed
+    /// bits: the authority for the caller's leaf edit. A row can cover
+    /// uncommitted pages, so the caller checks each valid source leaf
+    /// against `row.physical_ipa + (va - row.semantic_base)` and treats a
+    /// mismatch as a broken invariant. The rows change only under the
+    /// exact-MM editor the caller holds.
+    pub fn for_each_source(&self, mut visit: impl FnMut(FrameGrantResidencyIdentity, [u64; 8])) {
+        self.table.for_each_transfer_row(self.range, |slot, row| {
+            let bits = self.table.slot(slot).map_or([0; 8], |record| {
+                core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire))
+            });
+            visit(row, bits);
+        });
+    }
+
     /// Publish every source row's parts, with their committed bits, in the
     /// slots reserved for them, and retire the row. Call it once the `dst` leaves
     /// are written and the `src` leaves are unreachable. `None` only if the

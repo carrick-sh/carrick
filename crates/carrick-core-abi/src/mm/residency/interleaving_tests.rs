@@ -410,3 +410,22 @@ fn a_recycled_source_slot_is_neither_closed_nor_contention() {
     );
     assert_eq!(pages(table, B).get(&X).map(|p| p.0), Some(2));
 }
+
+/// The admitted transfer names its source rows and their committed bits,
+/// for the caller's leaf check: a row straddling `src`'s start is visited
+/// whole, once, with its bits; a peer MM's row at the same addresses is not.
+#[test]
+fn an_admitted_transfer_names_each_source_row_and_its_commits() {
+    let table = table();
+    let straddling = row(A, X, 2, 1);
+    table.publish(straddling).expect("A's row");
+    assert!(table.record_commit(table.lookup(A, X + P).unwrap()));
+    table.publish(row(B, X, 2, 2)).expect("B's row");
+    let transfer = table
+        .begin_transfer(TransferRange::new(A, X + P, X + W, P).unwrap())
+        .expect("admitted");
+    let mut seen = Vec::new();
+    transfer.for_each_source(|source, bits| seen.push((source, bits[0])));
+    assert_eq!(seen, [(straddling, 0b10)]);
+    drop(transfer);
+}
