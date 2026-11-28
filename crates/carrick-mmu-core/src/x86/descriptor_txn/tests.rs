@@ -2650,6 +2650,38 @@ fn relinked(word: u64) -> u64 {
     }
 }
 
+/// Check that the relinked row at `dst` is staged (no page present or
+/// translated), then expose it, as the move does after its custody commit.
+fn expose_staged(words: &Words, dst: u64, source: [u64; 4]) {
+    for (page, &word) in source.iter().enumerate() {
+        let va = dst + page as u64 * PAGE;
+        let staged = relink_leaf(words, va);
+        assert_eq!(
+            staged,
+            if word == 0 {
+                0
+            } else {
+                stage_relink(relinked(word))
+            },
+            "page {page} staged"
+        );
+        assert_eq!(staged & PRESENT, 0, "page {page} not present");
+        assert!(translate(words, root(0x1000), UserVa::new(va), Access::Read, true).is_err());
+    }
+    assert_eq!(
+        apply(
+            words,
+            DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE)),
+            &[]
+        ),
+        DescriptorOutcome::Applied {
+            stores: 3,
+            tables_linked: 0,
+            drain: TranslationDrain::NotRequired,
+        }
+    );
+}
+
 /// #2611: a relinked leaf keeps its frame, permission, ceiling and COW bits,
 /// the source is left empty with no `RETIRED` predecessor (nothing to scrub
 /// or return), and a lazy page stays lazy.
@@ -2666,6 +2698,7 @@ fn relink_moves_private_leaves_verbatim_and_clears_the_source() {
             drain: TranslationDrain::Required,
         }
     );
+    expose_staged(&words, dst, source);
     for (page, &word) in source.iter().enumerate() {
         let offset = page as u64 * PAGE;
         assert_eq!(
@@ -2706,6 +2739,7 @@ fn relink_into_an_unbuilt_window_links_its_table_from_the_grants() {
             ..
         }
     ));
+    expose_staged(&words, dst, source);
     for (page, &word) in source.iter().enumerate() {
         let offset = page as u64 * PAGE;
         assert_eq!(relink_leaf(&words, dst + offset), relinked(word));
@@ -2874,6 +2908,51 @@ fn relink_refuses_the_cow_copy_window() {
         );
     }
     assert_eq!(*words.words.borrow(), before);
+}
+
+/// The expose touches only staged leaves: a span holding a live private row
+/// is refused before the first store, and a staged row is neither moved
+/// again nor exposed twice.
+#[test]
+fn expose_refuses_any_leaf_the_move_did_not_stage() {
+    let (words, source) = relink_source();
+    let row = PageSpan::new(RELINK_SRC, 4 * PAGE);
+    let before = words.words.borrow().clone();
+    assert_eq!(
+        apply(&words, DescriptorOp::ExposeRelink(row), &[]),
+        DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous)
+    );
+    assert_eq!(*words.words.borrow(), before);
+    let dst = RELINK_SRC + 16 * PAGE;
+    assert!(matches!(
+        apply(&words, relink(dst), &[]),
+        DescriptorOutcome::Applied { .. }
+    ));
+    let staged = words.words.borrow().clone();
+    assert!(matches!(
+        apply(
+            &words,
+            DescriptorOp::Relink {
+                src: PageSpan::new(dst, 4 * PAGE),
+                dst: RELINK_SRC + 32 * PAGE,
+            },
+            &[]
+        ),
+        DescriptorOutcome::Refused(_)
+    ));
+    assert_eq!(*words.words.borrow(), staged, "a staged row is not movable");
+    expose_staged(&words, dst, source);
+    let exposed = words.words.borrow().clone();
+    assert_eq!(
+        apply(
+            &words,
+            DescriptorOp::ExposeRelink(PageSpan::new(dst, 4 * PAGE)),
+            &[]
+        ),
+        DescriptorOutcome::Refused(DescriptorRefusal::NotPrivateAnonymous),
+        "exposed once"
+    );
+    assert_eq!(*words.words.borrow(), exposed);
 }
 
 /// The live entries of a [`Words`] image, shared by two threads: a mover
