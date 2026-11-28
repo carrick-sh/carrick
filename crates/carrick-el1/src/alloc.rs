@@ -96,7 +96,7 @@ pub struct MetadataStorage {
     #[cfg(test)]
     mailbox: Option<carrick_el1_abi::MetadataGrantMailbox>,
     /// Off the image, the gauge a test reads; the image publishes into its
-    /// counters page ([`crate::isa::counters`]).
+    /// counters page (`crate::isa::counters`).
     #[cfg(not(target_os = "none"))]
     gauge: Option<&'static carrick_el1_abi::KernelHeapGauge>,
 }
