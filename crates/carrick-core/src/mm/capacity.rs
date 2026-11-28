@@ -1210,6 +1210,100 @@ mod tests {
         assert_eq!(alloc.diagnostics().allocated_bytes, 0);
     }
 
+    /// An arena of 16-aligned storage holding exactly `blocks` (payload
+    /// sizes, in address order), with no free remainder. Returns the arena
+    /// and each payload.
+    fn exact_arena(blocks: &[usize]) -> (Vec<u128>, MetadataAllocatorCore, Vec<*mut u8>) {
+        let total: usize = blocks.iter().map(|size| size + HEADER_SIZE).sum();
+        let mut backing = vec![0u128; total / 16];
+        let mut alloc = MetadataAllocatorCore::new();
+        alloc
+            .admit_extent(backing.as_mut_ptr() as u64, total, ExtentKind::Bootstrap)
+            .expect("admit");
+        let payloads = blocks
+            .iter()
+            .map(|&size| alloc.allocate(size, 16).expect("exact block"))
+            .collect();
+        assert_eq!(
+            alloc.diagnostics().allocated_bytes,
+            total,
+            "no free remainder"
+        );
+        (backing, alloc, payloads)
+    }
+
+    /// A request whose class holds a fitting free block behind a smaller
+    /// head gets that block. Cobra's fork scratch (737,280 bytes) missed
+    /// with a 737,312-byte block free in its class (#3257).
+    #[test]
+    fn a_fitting_block_behind_a_smaller_head_of_its_class_is_found() {
+        const SCRATCH: usize = 737_280;
+        let (_backing, mut alloc, payloads) =
+            exact_arena(&[SCRATCH, 64, 600_000, 64, 4096 - HEADER_SIZE]);
+        assert_eq!(
+            MetadataAllocatorCore::bin_for_size(SCRATCH + HEADER_SIZE),
+            MetadataAllocatorCore::bin_for_size(600_000 + HEADER_SIZE),
+            "both holes share the request's class"
+        );
+        // Free the fitting block first, so the smaller one heads the class.
+        alloc.deallocate(payloads[0], 16);
+        alloc.deallocate(payloads[2], 16);
+
+        let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
+        assert_eq!(found, Some(payloads[0]), "the 737,312-byte hole fits");
+        assert_eq!(
+            metrics.blocks_inspected, 3,
+            "head, then the walk: {metrics:?}"
+        );
+    }
+
+    /// A request's worst-case size (alignment slack included) can name the
+    /// class above the one its fitting block sits in. That block is found too.
+    #[test]
+    fn a_fitting_block_one_class_below_the_worst_case_class_is_found() {
+        // 786,384 + 32 is the last size of its class; + 16 + 32 is the next.
+        const REQUEST: usize = 786_384;
+        let (_backing, mut alloc, payloads) = exact_arena(&[REQUEST, 64, 4096 - HEADER_SIZE]);
+        let exact = MetadataAllocatorCore::bin_for_size(REQUEST + HEADER_SIZE);
+        let worst =
+            MetadataAllocatorCore::bin_for_size(REQUEST + HEADER_SIZE + 16 + MIN_BLOCK_SIZE);
+        assert_eq!(worst, exact + 1, "the fixture straddles a class boundary");
+        alloc.deallocate(payloads[0], 16);
+
+        assert_eq!(alloc.allocate(REQUEST, 16), Some(payloads[0]));
+    }
+
+    /// The walk is the miss path's alone: while a larger class holds a block
+    /// (which always fits), a request inspects at most two blocks, however
+    /// many non-fitting ones its own class holds.
+    #[test]
+    fn a_request_that_a_larger_class_serves_never_walks_its_own_class() {
+        const SCRATCH: usize = 737_280;
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            sizes.extend([530_000, 64]);
+        }
+        sizes.extend([1_000_000, 64, 4096 - HEADER_SIZE]);
+        let (_backing, mut alloc, payloads) = exact_arena(&sizes);
+        let large = payloads[8];
+        assert!(
+            MetadataAllocatorCore::bin_for_size(1_000_000 + HEADER_SIZE)
+                > MetadataAllocatorCore::bin_for_size(SCRATCH + HEADER_SIZE + 16 + MIN_BLOCK_SIZE)
+        );
+        alloc.deallocate(large, 16);
+        for index in [0, 2, 4, 6] {
+            alloc.deallocate(payloads[index], 16);
+        }
+
+        let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
+        assert_eq!(found, Some(large));
+        assert!(metrics.bins_checked <= 2, "bins_checked bound: {metrics:?}");
+        assert!(
+            metrics.blocks_inspected <= 2,
+            "blocks_inspected bound: {metrics:?}"
+        );
+    }
+
     #[test]
     fn oversized_layout_fails_without_panic_or_state_change() {
         let mut alloc = MetadataAllocatorCore::new();
