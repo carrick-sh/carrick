@@ -190,13 +190,6 @@ impl Protocol for Toy {
         }
     }
 
-    fn publishers(&self, s: &Mailbox, wait: WaitId, out: &mut Vec<usize>) {
-        // The producer can still put or close.
-        if wait == ITEM && !s.closed {
-            out.push(PRODUCER);
-        }
-    }
-
     fn reads(&self, _: &Mailbox, op: Op, object: ObjectId) -> bool {
         object == SLOT && matches!(op, Op::Take(_))
     }

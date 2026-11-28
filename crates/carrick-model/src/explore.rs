@@ -18,7 +18,7 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use crate::ledger::{Facts, WaitLedger};
-use crate::{Answer, Class, InvariantId, Mutant, ObjectId, OpKind, Step, WaitId, mutant};
+use crate::{Answer, Class, InvariantId, Mutant, ObjectId, OpKind, Step, mutant};
 
 /// A protocol the explorer can run. Generic over its state and operations;
 /// nothing is `dyn`.
@@ -35,7 +35,9 @@ pub trait Protocol {
 
     fn init(&self) -> Self::State;
     /// The operations enabled in `state`, in a fixed order (replay names
-    /// them by index). The explorer drops those of parked actors.
+    /// them by index). The explorer drops those of parked actors, and never
+    /// calls `enabled` once a step has ended the world (`Broken`, or a
+    /// caught panic).
     fn enabled(&self, state: &Self::State, out: &mut Vec<Self::Op>);
     fn actor(&self, op: Self::Op) -> usize;
     fn kind(&self, op: Self::Op) -> OpKind;
@@ -54,11 +56,6 @@ pub trait Protocol {
     fn check(&self, state: &Self::State) -> Result<(), Self::Violation>;
     /// The name of a protocol invariant's failure (`"V5"`, `"G5"`).
     fn invariant(&self, violation: &Self::Violation) -> &'static str;
-    /// The actors that can still publish `wait` in `state` (I4: one of
-    /// them, other than the waiter, must be able to step, or wait on a chain
-    /// that ends at one that can). Epochs are the ledger's
-    /// ([`WaitLedger::epoch`]), never the protocol's.
-    fn publishers(&self, state: &Self::State, wait: WaitId, out: &mut Vec<usize>);
     /// Whether `op` reads `object` (I5 is per object). No default: a wrong
     /// guess either way hides a bug.
     fn reads(&self, state: &Self::State, op: Self::Op, object: ObjectId) -> bool;
@@ -233,18 +230,9 @@ fn advance<P: Protocol>(
     };
     next_ledger.account(facts, ledger).map_err(with_class)?;
     next_ledger.check_wakes().map_err(with_class)?;
-    let mut enabled = Vec::new();
-    protocol.enabled(&next, &mut enabled);
-    next_ledger
-        .check_stranded(
-            |w| {
-                let mut out = Vec::new();
-                protocol.publishers(&next, w, &mut out);
-                out
-            },
-            |peer| enabled.iter().any(|&op| protocol.actor(op) == peer),
-        )
-        .map_err(with_class)?;
+    if !next_ledger.ended() && runnable(protocol, &next, &next_ledger).is_empty() {
+        next_ledger.check_quiescent().map_err(with_class)?;
+    }
     if judge && class == Class::Answer(Answer::Settled) {
         no_false_refusal(protocol, state, ledger, op, bound).map_err(with_class)?;
     }

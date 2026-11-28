@@ -148,9 +148,6 @@ impl Protocol for StaleObservation {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, _: &Slot, _: WaitId, out: &mut Vec<usize>) {
-        out.push(1);
-    }
     fn reads(&self, _: &Slot, _: SlotOp, _: ObjectId) -> bool {
         false
     }
@@ -297,11 +294,6 @@ impl Protocol for Race2 {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, s: &Race, _: WaitId, out: &mut Vec<usize>) {
-        if s.release_in_flight {
-            out.push(1);
-        }
-    }
     fn reads(&self, _: &Race, _: RaceOp, _: ObjectId) -> bool {
         false
     }
@@ -432,11 +424,6 @@ impl Protocol for DrainEdge {
     fn invariant(&self, _: &EdgeBroke) -> &'static str {
         "edge"
     }
-    fn publishers(&self, s: &Edge, _: WaitId, out: &mut Vec<usize>) {
-        if s.in_flight {
-            out.push(1);
-        }
-    }
     fn reads(&self, _: &Edge, _: EdgeOp, _: ObjectId) -> bool {
         false
     }
@@ -549,9 +536,6 @@ impl Protocol for UnpaidRerun {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, _: &Unpaid, _: WaitId, out: &mut Vec<usize>) {
-        out.push(0);
-    }
     fn reads(&self, _: &Unpaid, _: UnpaidOp, _: ObjectId) -> bool {
         false
     }
@@ -609,9 +593,6 @@ impl Protocol for Deadlock {
     }
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
-    }
-    fn publishers(&self, _: &Pair, wait: WaitId, out: &mut Vec<usize>) {
-        out.push(if wait == W1 { 1 } else { 0 });
     }
     fn reads(&self, _: &Pair, _: PairOp, _: ObjectId) -> bool {
         false
@@ -676,11 +657,6 @@ impl Protocol for VanishedPublisher {
     }
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
-    }
-    fn publishers(&self, s: &Leaving, _: WaitId, out: &mut Vec<usize>) {
-        if !s.gone {
-            out.push(1);
-        }
     }
     fn reads(&self, _: &Leaving, _: LeavingOp, _: ObjectId) -> bool {
         false
@@ -754,9 +730,6 @@ impl Protocol for SpuriousWake {
     }
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
-    }
-    fn publishers(&self, _: &Nudged, wait: WaitId, out: &mut Vec<usize>) {
-        out.push(if wait == W1 { 1 } else { 0 });
     }
     fn reads(&self, _: &Nudged, _: NudgeOp, _: ObjectId) -> bool {
         false
@@ -853,7 +826,6 @@ impl Protocol for WrongObject {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, _: &Objects, _: WaitId, _: &mut Vec<usize>) {}
     fn reads(&self, _: &Objects, op: ObjectsOp, object: ObjectId) -> bool {
         // ReadB reads only B; nothing reads A.
         op == ObjectsOp::ReadB && object == B
@@ -917,7 +889,6 @@ impl Protocol for StartsBroken {
     fn invariant(&self, _: &BornBroken) -> &'static str {
         "born"
     }
-    fn publishers(&self, _: &Born, _: WaitId, _: &mut Vec<usize>) {}
     fn reads(&self, _: &Born, _: SlotOp, _: ObjectId) -> bool {
         false
     }
@@ -1017,14 +988,6 @@ impl Protocol for BusyClose {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, s: &Gate, wait: WaitId, out: &mut Vec<usize>) {
-        if wait == W1 && !s.closed {
-            out.push(1);
-        }
-        if wait == W2 && s.locked {
-            out.push(2);
-        }
-    }
     fn reads(&self, _: &Gate, _: GateOp, _: ObjectId) -> bool {
         false
     }
@@ -1109,9 +1072,6 @@ impl Protocol for RerunLoop {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, _: &Retrying, _: WaitId, out: &mut Vec<usize>) {
-        out.push(1);
-    }
     fn reads(&self, _: &Retrying, _: RetryOp, _: ObjectId) -> bool {
         false
     }
@@ -1194,11 +1154,6 @@ impl Protocol for MultiQueue {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, s: &Shutdown, _: WaitId, out: &mut Vec<usize>) {
-        if !s.shut {
-            out.push(1);
-        }
-    }
     fn reads(&self, _: &Shutdown, _: ShutdownOp, _: ObjectId) -> bool {
         false
     }
@@ -1221,6 +1176,7 @@ fn one_step_may_publish_two_waits() {
 struct Arming {
     armed: bool,
     released: bool,
+    done: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1230,7 +1186,11 @@ enum ArmingOp {
     Release,
 }
 
-struct DisabledPublisher;
+struct DisabledPublisher {
+    /// `Arm` belongs to a third runnable actor instead of the waiter, so
+    /// `Wait → Arm → Release` is a legal two-phase chain (#3061 round 3).
+    third_arms: bool,
+}
 
 impl Protocol for DisabledPublisher {
     type State = Arming;
@@ -1242,10 +1202,11 @@ impl Protocol for DisabledPublisher {
         Arming {
             armed: false,
             released: false,
+            done: false,
         }
     }
     fn enabled(&self, s: &Arming, out: &mut Vec<ArmingOp>) {
-        if !s.released {
+        if !s.done {
             out.push(ArmingOp::Wait);
         }
         if !s.armed {
@@ -1256,7 +1217,17 @@ impl Protocol for DisabledPublisher {
         }
     }
     fn actor(&self, op: ArmingOp) -> usize {
-        usize::from(op == ArmingOp::Release)
+        match op {
+            ArmingOp::Wait => 0,
+            ArmingOp::Release => 1,
+            ArmingOp::Arm => {
+                if self.third_arms {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
     }
     fn kind(&self, op: ArmingOp) -> OpKind {
         match op {
@@ -1266,7 +1237,12 @@ impl Protocol for DisabledPublisher {
     }
     fn step(&self, s: &mut Arming, op: ArmingOp, ledger: &mut WaitLedger) -> Result<Class, Never> {
         Ok(match op {
-            // The bug: it waits before it arms its own release.
+            ArmingOp::Wait if s.released => {
+                s.done = true;
+                Class::Done
+            }
+            // When `third_arms` is false, actor 0 waits before it arms its
+            // own release, leaving nothing runnable.
             ArmingOp::Wait => Class::NotNow(W1.at(ledger.epoch(W1))),
             ArmingOp::Arm => {
                 s.armed = true;
@@ -1285,11 +1261,6 @@ impl Protocol for DisabledPublisher {
     fn invariant(&self, v: &Never) -> &'static str {
         match *v {}
     }
-    fn publishers(&self, s: &Arming, _: WaitId, out: &mut Vec<usize>) {
-        if !s.released {
-            out.push(1);
-        }
-    }
     fn reads(&self, _: &Arming, _: ArmingOp, _: ObjectId) -> bool {
         false
     }
@@ -1297,6 +1268,115 @@ impl Protocol for DisabledPublisher {
 
 #[test]
 fn a_publisher_with_nothing_enabled_is_not_live() {
-    let depth = killed_by(&DisabledPublisher, Bound::depth(4), InvariantId::I4);
+    let depth = killed_by(
+        &DisabledPublisher { third_arms: false },
+        Bound::depth(4),
+        InvariantId::I4,
+    );
     assert_eq!(depth, 1);
+}
+
+#[test]
+fn a_two_phase_release_armed_by_a_third_actor_is_not_stranded() {
+    let chain = DisabledPublisher { third_arms: true };
+    explore(&chain, Bound::depth(6)).expect("Wait -> Arm -> Release on three actors is legal");
+    // Wait (actor 0 parks), Arm (actor 2), Release (actor 1 wakes actor 0),
+    // Wait (actor 0 completes).
+    let trace = replay(&chain, &[0, 0, 0, 0], Bound::depth(6)).expect("the chain replays");
+    let classes: Vec<Class> = trace.iter().map(|step| step.class).collect();
+    assert_eq!(
+        classes,
+        [
+            Class::NotNow(W1.at(0)),
+            Class::Done,
+            Class::Done,
+            Class::Done,
+        ]
+    );
+}
+
+/// Round 3 P0 4b: once a step ends the world (`Class::Broken`, or a caught
+/// panic on a corrupted object), the explorer never calls `enabled` on that
+/// terminal state.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Terminal {
+    corrupted: bool,
+    terminal: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TerminalOp {
+    Corrupt,
+    Touch,
+}
+
+struct TerminalEnabled {
+    panics_in_step: bool,
+}
+
+impl Protocol for TerminalEnabled {
+    type State = Terminal;
+    type Op = TerminalOp;
+    type Violation = Never;
+    const NAME: &'static str = "kat-terminal-enabled";
+
+    fn init(&self) -> Terminal {
+        Terminal {
+            corrupted: false,
+            terminal: false,
+        }
+    }
+    fn enabled(&self, s: &Terminal, out: &mut Vec<TerminalOp>) {
+        assert!(
+            !s.terminal,
+            "enabled must not be called on a terminal state"
+        );
+        if !s.corrupted {
+            out.push(TerminalOp::Corrupt);
+        } else {
+            out.push(TerminalOp::Touch);
+        }
+    }
+    fn actor(&self, op: TerminalOp) -> usize {
+        usize::from(op == TerminalOp::Touch)
+    }
+    fn kind(&self, op: TerminalOp) -> OpKind {
+        match op {
+            TerminalOp::Corrupt => OpKind::Corrupt(A),
+            TerminalOp::Touch => OpKind::Begin,
+        }
+    }
+    fn step(&self, s: &mut Terminal, op: TerminalOp, _: &mut WaitLedger) -> Result<Class, Never> {
+        Ok(match op {
+            TerminalOp::Corrupt => {
+                s.corrupted = true;
+                Class::Done
+            }
+            TerminalOp::Touch => {
+                s.terminal = true;
+                if self.panics_in_step {
+                    panic!("corrupted state tripped an assertion");
+                }
+                Class::Broken
+            }
+        })
+    }
+    fn check(&self, _: &Terminal) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &Terminal, op: TerminalOp, object: ObjectId) -> bool {
+        op == TerminalOp::Touch && object == A
+    }
+}
+
+#[test]
+fn enabled_is_never_called_on_a_terminal_state() {
+    for panics_in_step in [false, true] {
+        let report = explore(&TerminalEnabled { panics_in_step }, Bound::depth(4))
+            .expect("ended worlds pass without asking enabled");
+        assert_eq!(report.states, 3, "panics_in_step {panics_in_step}");
+    }
 }
