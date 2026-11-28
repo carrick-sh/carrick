@@ -5534,19 +5534,33 @@ fn accepted_failures_apply_first_and_an_unreadable_or_wide_prior_stays_carried()
         "the record keeps the key"
     );
 
-    // One base past the bound: every key stays carried, with no re-check.
+    // One base past the bound: the fixed keys drain across two gates.
     let wide: Vec<(String, String)> = (0..=MAX_CARRIED_BASES)
         .map(|n| (format!("kvm::t{n}"), format!("{n}").repeat(40)))
         .collect();
     let wide_pairs: Vec<(&str, &str)> =
         wide.iter().map(|(k, b)| (k.as_str(), b.as_str())).collect();
     let wide_record = gate_record(&"1".repeat(40), "r", RecordOrigin::Gate, &wide_pairs);
-    let verdict = carry_unresolved(&diff_of(&[]), &base, &candidate, &wide_record, &[], |_| {
-        panic!("past the bound nothing is re-checked")
-    });
-    assert_eq!(verdict.carried.len(), MAX_CARRIED_BASES + 1);
+    let check = |prior| {
+        carry_unresolved(&diff_of(&[]), &base, &candidate, prior, &[], |_| {
+            Ok(diff_of(&[]))
+        })
+    };
+    let verdict = check(&wide_record);
+    assert_eq!(
+        verdict.resolved.len(),
+        MAX_CARRIED_BASES,
+        "first gate resolves four bases"
+    );
+    assert_eq!(
+        verdict.carried,
+        BTreeMap::from([wide[MAX_CARRIED_BASES].clone()])
+    );
     assert!(verdict.blocks());
     assert!(verdict.notes.iter().any(|n| n.contains("exceed the bound")));
+    let next = check(&verdict.record(Lane::Kvm, "x", "r"));
+    assert_eq!(next.resolved.len(), 1);
+    assert!(next.record(Lane::Kvm, "y", "r").unresolved.is_empty());
     // Accepting one base's key brings it back within the bound.
     let accept_t0 = parse_accepted_failures(
         "[[accepted]]\nkey = \"kvm::t0\"\nissue = 2818\nreason = \"tracked\"\n",
