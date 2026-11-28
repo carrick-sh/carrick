@@ -4176,3 +4176,24 @@ fn the_reserve_search_probes_in_proportion_to_the_demand() {
         );
     }
 }
+
+/// #3231: a residency admission check keeps the last check's values and the
+/// largest rows and occupancy any check saw.
+#[test]
+fn residency_admissions_keep_the_last_check_and_the_largest() {
+    let mut admission = ForkResidencyAdmission::default();
+    admission.record(4_800, 2_400, 8_192, 1);
+    admission.record(100, 3_000, 16_384, 3);
+    assert_eq!(
+        admission,
+        ForkResidencyAdmission {
+            checks: 2,
+            rows: 100,
+            slots_used: 3_000,
+            slot_capacity: 16_384,
+            extensions: 3,
+            max_rows: 4_800,
+            max_slots_used: 3_000,
+        }
+    );
+}
