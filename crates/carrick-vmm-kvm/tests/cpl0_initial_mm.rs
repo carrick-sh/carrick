@@ -1957,6 +1957,21 @@ fn native_fork_of_a_root_wider_than_one_residency_segment_runs_both_sides() {
         "the fork must have outgrown the first residency segment: {stock:?}"
     );
     assert_eq!(stock.loans, stock.residency_refusals + 1, "{stock:?}");
+    // #3231: the census records each admission check against the table.
+    // The parent holds a row per page and the fork asks for one more per
+    // page (2,440 rows on main's fixture), so the admitted check found a
+    // grown table at most half full with both.
+    let residency = stock
+        .residency
+        .expect("the carrier checked the fork's residency");
+    assert_eq!(residency.checks, stock.loans, "{residency:?}");
+    assert!(residency.max_rows >= 2_400, "{residency:?}");
+    assert!(residency.max_slots_used >= 2_400, "{residency:?}");
+    assert!(residency.extensions >= 1, "{residency:?}");
+    assert!(
+        (residency.slots_used + residency.rows) * 2 <= residency.slot_capacity,
+        "{residency:?}"
+    );
 }
 
 /// A second live child holds fork-stock tables while this child's production

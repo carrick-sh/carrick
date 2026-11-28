@@ -210,6 +210,13 @@ pub struct CapacityCensus {
     /// The first fork refusals that answered an errno, as rendered.
     #[serde(default)]
     pub fork_refusal_samples: Vec<String>,
+    /// Every fork answer at the guest-facing boundary, by outcome (nonzero
+    /// only): the population the stage rows are drawn from.
+    #[serde(default)]
+    pub fork_finals: std::collections::BTreeMap<String, u64>,
+    /// The part of `fork_finals` no stage row names (nonzero only).
+    #[serde(default)]
+    pub fork_untyped: std::collections::BTreeMap<String, u64>,
     /// Owner fault selections that ended with no supply, by step (nonzero
     /// only).
     #[serde(default)]
@@ -226,8 +233,14 @@ pub struct KernelHeapCensus {
     /// Allocation misses by request size bucket (nonzero only).
     #[serde(default)]
     pub misses: std::collections::BTreeMap<String, u64>,
+    /// The misses that failed, with no grant to follow (nonzero only).
+    #[serde(default)]
+    pub exhausted: std::collections::BTreeMap<String, u64>,
     pub last_miss_bytes: u64,
     pub last_miss_largest_free: u64,
+    /// Live bytes at the last miss.
+    #[serde(default)]
+    pub last_miss_live_bytes: u64,
     pub least_largest_free_at_miss: Option<u64>,
 }
 
@@ -254,6 +267,17 @@ impl CapacityCensus {
                     .map(|text| String::from_utf8_lossy(text).into_owned())
             })
             .collect();
+        let outcomes = |row: &[core::sync::atomic::AtomicU64; ForkRefusalOutcome::COUNT]| {
+            ForkRefusalOutcome::ALL
+                .into_iter()
+                .filter_map(|outcome| {
+                    let count = row[outcome as usize].load(Ordering::Relaxed);
+                    (count != 0).then(|| (outcome.name().to_owned(), count))
+                })
+                .collect()
+        };
+        let fork_finals = outcomes(&forks.finals);
+        let fork_untyped = outcomes(&forks.untyped);
         let fault_selection_steps = FaultSelectionStep::ALL
             .into_iter()
             .filter_map(|step| {
@@ -274,13 +298,24 @@ impl CapacityCensus {
                     (count != 0).then(|| ((*name).to_owned(), count))
                 })
                 .collect(),
+            exhausted: carrick_el1_abi::HEAP_MISS_BUCKET_NAMES
+                .iter()
+                .zip(&heap.exhausted)
+                .filter_map(|(name, count)| {
+                    let count = count.load(Ordering::Relaxed);
+                    (count != 0).then(|| ((*name).to_owned(), count))
+                })
+                .collect(),
             last_miss_bytes: heap.last_miss_bytes.load(Ordering::Relaxed),
             last_miss_largest_free: heap.last_miss_largest_free.load(Ordering::Relaxed),
+            last_miss_live_bytes: heap.last_miss_live_bytes.load(Ordering::Relaxed),
             least_largest_free_at_miss: heap.least_largest_free_at_miss(),
         };
         Self {
             fork_refusals,
             fork_refusal_samples,
+            fork_finals,
+            fork_untyped,
             fault_selection_steps,
             kernel_heap,
         }
@@ -299,6 +334,36 @@ pub struct ForkRefusalCensus {
     pub reserve_lifecycles_drawn: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<carrick_observability::compat::ForkAdmissionRefusal>,
+    /// The residency table at fork admission (#3231). Absent where the
+    /// carrier checks no residency, and in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency: Option<ResidencyAdmissionCensus>,
+}
+
+/// [`carrick_hal::fork_stock::ForkResidencyAdmission`], for the census.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResidencyAdmissionCensus {
+    pub checks: u64,
+    pub rows: u64,
+    pub slots_used: u64,
+    pub slot_capacity: u64,
+    pub extensions: u64,
+    pub max_rows: u64,
+    pub max_slots_used: u64,
+}
+
+impl From<carrick_hal::fork_stock::ForkResidencyAdmission> for ResidencyAdmissionCensus {
+    fn from(value: carrick_hal::fork_stock::ForkResidencyAdmission) -> Self {
+        Self {
+            checks: value.checks,
+            rows: value.rows,
+            slots_used: value.slots_used,
+            slot_capacity: value.slot_capacity,
+            extensions: value.extensions,
+            max_rows: value.max_rows,
+            max_slots_used: value.max_slots_used,
+        }
+    }
 }
 
 impl ForkRefusalCensus {
@@ -317,6 +382,7 @@ impl ForkRefusalCensus {
                 .collect(),
             reserve_lifecycles_drawn: counters.reserve_lifecycles_drawn,
             last_refusal,
+            residency: counters.residency.map(Into::into),
         }
     }
 }
@@ -1097,8 +1163,18 @@ mod tests {
                 available_lifecycles: 0,
                 quarantine: Vec::new(),
             }),
+            residency: Some(ResidencyAdmissionCensus {
+                checks: 2,
+                rows: 49_000,
+                slots_used: 3_000,
+                slot_capacity: 98_304,
+                extensions: 5,
+                max_rows: 49_000,
+                max_slots_used: 3_000,
+            }),
         });
         let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(json["fork_refusals"]["residency"]["slot_capacity"], 98_304);
         assert_eq!(
             json["fork_refusals"]["last_refusal"]["resource"],
             "Lifecycle"
@@ -1461,6 +1537,33 @@ mod tests {
         assert!(render_table(&aggregate, 10).contains("root_unavailable_busy: 18"));
     }
 
+    /// #3231: the carrier's fork stock census carries its residency
+    /// admission, and a carrier that checks none carries no block.
+    #[test]
+    fn the_stock_census_carries_the_residency_admission() {
+        let mut counters = carrick_hal::fork_stock::ForkStockCounters::default();
+        assert_eq!(
+            ForkRefusalCensus::from_stock(&counters, None).residency,
+            None
+        );
+        let mut admission = carrick_hal::fork_stock::ForkResidencyAdmission::default();
+        admission.record(4_800, 2_400, 16_384, 3);
+        counters.residency = Some(admission);
+        let census = ForkRefusalCensus::from_stock(&counters, None);
+        assert_eq!(
+            census.residency,
+            Some(ResidencyAdmissionCensus {
+                checks: 1,
+                rows: 4_800,
+                slots_used: 2_400,
+                slot_capacity: 16_384,
+                extensions: 3,
+                max_rows: 4_800,
+                max_slots_used: 2_400,
+            })
+        );
+    }
+
     /// #3231: the terminal census carries the kernel's capacity block from
     /// the mapped counters, names each row, and round-trips through JSON.
     #[test]
@@ -1471,14 +1574,25 @@ mod tests {
         capacity.fork_refusals.record(
             NativeForkStage::Publish,
             ForkRefusalOutcome::NoMemory,
-            b"NativeForkRefusal { stage: Publish, cause: Mm(NoMemory) }",
+            |out| {
+                let _ = out.write_str("NativeForkRefusal { stage: Publish, cause: Mm(NoMemory) }");
+            },
         );
         capacity
             .fork_refusals
-            .record(NativeForkStage::Prepare, ForkRefusalOutcome::NotNow, b"");
+            .record(NativeForkStage::Prepare, ForkRefusalOutcome::NotNow, |_| {});
+        capacity
+            .fork_refusals
+            .record_final(ForkRefusalOutcome::NoMemory, true);
+        capacity
+            .fork_refusals
+            .record_final(ForkRefusalOutcome::Again, false);
         capacity.record_fault_selection(FaultSelectionStep::Root);
         capacity.kernel_heap.publish(9 << 20, 3 << 20, 8 << 20);
-        capacity.kernel_heap.record_miss(4 << 20, 700 << 10);
+        capacity
+            .kernel_heap
+            .record_miss(4 << 20, 700 << 10, 8 << 20);
+        capacity.kernel_heap.record_exhausted(4 << 20);
         let census = snapshot_counters(
             None,
             Some(&counters),
@@ -1507,7 +1621,14 @@ mod tests {
             (9 << 20, 3 << 20, 8 << 20)
         );
         assert_eq!(heap.misses, [("le_4m".to_owned(), 1)].into());
+        assert_eq!(heap.exhausted, [("le_4m".to_owned(), 1)].into());
+        assert_eq!(heap.last_miss_live_bytes, 8 << 20);
         assert_eq!(heap.least_largest_free_at_miss, Some(700 << 10));
+        assert_eq!(
+            capacity.fork_finals,
+            [("eagain".to_owned(), 1), ("enomem".to_owned(), 1)].into()
+        );
+        assert_eq!(capacity.fork_untyped, [("eagain".to_owned(), 1)].into());
         let json = serde_json::to_string(&census).unwrap();
         let back: Census = serde_json::from_str(&json).unwrap();
         assert_eq!(back.capacity, census.capacity);

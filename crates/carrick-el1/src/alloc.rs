@@ -163,16 +163,21 @@ impl MetadataStorage {
         }
     }
 
-    /// Publish the core's levels, and on a miss its size and the largest
-    /// block then free (#3231). Counters only; the walk runs on a miss.
+    /// Publish the core's levels, and on a miss its size, the largest
+    /// block then free and the live bytes (#3231). Counters only; the walk
+    /// runs on a miss.
     fn publish_gauge(&self, core: &MetadataAllocatorCore, missed: Option<usize>) {
         let Some(gauge) = self.heap_gauge() else {
             return;
         };
-        if let Some(size) = missed {
-            gauge.record_miss(size, core.largest_free_block() as u64);
-        }
         let levels = core.diagnostics();
+        if let Some(size) = missed {
+            gauge.record_miss(
+                size,
+                core.largest_free_block() as u64,
+                levels.allocated_bytes as u64,
+            );
+        }
         gauge.publish(
             levels.total_capacity_bytes as u64,
             levels.allocated_bytes as u64,
@@ -419,8 +424,23 @@ impl MetadataStorage {
     }
 
     /// Allocate, or say why not (#3085): a grant request now in flight
-    /// for this requester's boundary, or memory no grant can add.
+    /// for this requester's boundary, or memory no grant can add. A miss
+    /// that fails (`Exhausted`) is counted apart from one a grant follows
+    /// (#3231).
     fn allocate_or_miss(
+        &self,
+        layout: Layout,
+    ) -> Result<*mut u8, carrick_core::mm::reservation::MetadataMiss> {
+        let result = self.allocate_or_miss_once(layout);
+        if let (Err(carrick_core::mm::reservation::MetadataMiss::Exhausted), Some(gauge)) =
+            (&result, self.heap_gauge())
+        {
+            gauge.record_exhausted(layout.size());
+        }
+        result
+    }
+
+    fn allocate_or_miss_once(
         &self,
         layout: Layout,
     ) -> Result<*mut u8, carrick_core::mm::reservation::MetadataMiss> {
@@ -823,6 +843,19 @@ mod tests {
         }
     }
 
+    fn gauged_storage_with_mailbox() -> (MetadataStorage, &'static carrick_el1_abi::KernelHeapGauge)
+    {
+        let gauge = Box::leak(Box::new(carrick_el1_abi::KernelHeapGauge::new()));
+        let mut storage = storage_with_mailbox();
+        storage.gauge = Some(gauge);
+        (storage, gauge)
+    }
+
+    fn heap_counts(row: &[core::sync::atomic::AtomicU64; 8]) -> [u64; 8] {
+        row.each_ref()
+            .map(|count| count.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
     /// #3231 heap gauge, through the allocator's `GlobalAlloc` entry: live
     /// bytes and the high-water mark follow each allocation and free, and a
     /// request no block holds counts one miss in its size bucket with the
@@ -860,7 +893,15 @@ mod tests {
         assert!(unsafe { storage.alloc(large) }.is_null());
         let misses = gauge.misses.each_ref().map(|count| count.load(Relaxed));
         assert_eq!(misses, [0, 0, 0, 0, 0, 1, 0, 0]);
+        // No grant source: the miss failed.
+        assert_eq!(heap_counts(&gauge.exhausted), [0, 0, 0, 0, 0, 1, 0, 0]);
         assert_eq!(gauge.last_miss_bytes.load(Relaxed), 2 << 20);
+        // The live bytes at the miss, not after it: `second` is still live.
+        assert_eq!(
+            gauge.last_miss_live_bytes.load(Relaxed),
+            gauge.live_bytes.load(Relaxed)
+        );
+        assert!(gauge.last_miss_live_bytes.load(Relaxed) >= 256 * 1024);
         let largest = gauge.last_miss_largest_free.load(Relaxed);
         let free = (1 << 20) - gauge.live_bytes.load(Relaxed);
         assert!(largest > 0 && largest < free, "{largest} of {free}");
@@ -888,7 +929,7 @@ mod tests {
             Some(MetadataMiss::Exhausted)
         );
 
-        let storage = storage_with_mailbox();
+        let (storage, gauge) = gauged_storage_with_mailbox();
         let mailbox = storage.mailbox.as_ref().unwrap();
         let mut bootstrap = vec![0u128; 1024];
         storage
@@ -903,6 +944,9 @@ mod tests {
             storage.allocate_with_extent(large).err(),
             Some(MetadataMiss::GrantPending)
         );
+        // #3231: both missed, and neither failed.
+        assert_eq!(heap_counts(&gauge.misses), [0, 0, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(heap_counts(&gauge.exhausted), [0; 8]);
         let request = mailbox.claim_request().unwrap();
         assert_eq!(request.op, carrick_el1_abi::METADATA_GRANT_OP_ALLOC);
         let mut granted = vec![0u128; 2048];
@@ -916,7 +960,7 @@ mod tests {
         let (_, receipt) = storage.allocate_with_extent(large).unwrap();
         assert_eq!(receipt.token, 76);
 
-        let denied = storage_with_mailbox();
+        let (denied, gauge) = gauged_storage_with_mailbox();
         let mailbox = denied.mailbox.as_ref().unwrap();
         let mut bootstrap = vec![0u128; 1024];
         denied
@@ -932,6 +976,9 @@ mod tests {
             denied.allocate_with_extent(large).err(),
             Some(MetadataMiss::Exhausted)
         );
+        // The denied rerun is the one failure.
+        assert_eq!(heap_counts(&gauge.misses), [0, 0, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(heap_counts(&gauge.exhausted), [0, 0, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]
