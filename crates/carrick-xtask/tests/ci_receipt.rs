@@ -4969,3 +4969,168 @@ fn retirement_scan_resolves_the_real_runtime_crate() {
         .expect("carrick-runtime sources must resolve for test retirement");
     assert!(!found);
 }
+
+/// #2818 known answer: a red gate's NEW keys stay blocking on the next push,
+/// whose newest receipted ancestor is that red receipt, until the base each
+/// key was NEW against no longer shows it. Every key class carries alike.
+#[test]
+fn a_red_gates_new_keys_stay_blocking_until_their_own_base_resolves_them() {
+    use carrick_xtask::ci_receipt::{CarriedVerdict, GateRecord, carry_unresolved};
+    use std::collections::BTreeMap;
+    const KEEP: &str = "cpl0_fork_e2e::keep_passing";
+    const BREAKS: &str = "cpl0_fork_e2e::breaks";
+    const GONE: &str = "cpl0_fork_e2e::gone";
+    let (m, a, b, c) = (
+        "m".repeat(40),
+        "a".repeat(40),
+        "b".repeat(40),
+        "c".repeat(40),
+    );
+    let receipts: BTreeMap<&str, AcceptReceipt> = [
+        // Green main.
+        (m.as_str(), cpl0_receipt(&[KEEP, BREAKS, GONE], &[])),
+        // A breaks one test and loses another with no retirement.
+        (a.as_str(), cpl0_receipt(&[KEEP, BREAKS], &[BREAKS])),
+        // B is unrelated: both are still broken.
+        (b.as_str(), cpl0_receipt(&[KEEP, BREAKS], &[BREAKS])),
+        // C fixes the failure and restores the test.
+        (c.as_str(), cpl0_receipt(&[KEEP, BREAKS, GONE], &[])),
+    ]
+    .into_iter()
+    .collect();
+    let gate = |base: &str, candidate: &str, prior: Option<&GateRecord>| {
+        let fresh = diff(&receipts[base], &receipts[candidate]).unwrap();
+        carry_unresolved(&fresh, base, prior, &[], |carried| {
+            diff(&receipts[carried], &receipts[candidate])
+        })
+        .unwrap()
+    };
+    let missing = format!("missing:{GONE}");
+    let failure = format!("test:kvm-tests:{BREAKS}");
+    let both = BTreeMap::from([(failure, m.clone()), (missing.clone(), m.clone())]);
+
+    // Gate A against main: two fresh keys, red.
+    let at_a = gate(&m, &a, None);
+    assert_eq!(at_a.fresh, both);
+    assert!(at_a.blocks());
+    let record_a = at_a.record(Lane::Kvm, &a);
+    assert_eq!(record_a.unresolved, both);
+
+    // Gate B's baseline is A's receipt, so its own comparison is clean: the
+    // defect. The carried keys, re-checked against main, keep it red.
+    assert!(
+        diff(&receipts[a.as_str()], &receipts[b.as_str()])
+            .unwrap()
+            .new
+            .is_empty()
+    );
+    let at_b = gate(&a, &b, Some(&record_a));
+    assert_eq!(
+        at_b,
+        CarriedVerdict {
+            carried: both.clone(),
+            ..CarriedVerdict::default()
+        }
+    );
+    assert!(at_b.blocks());
+    let record_b = at_b.record(Lane::Kvm, &b);
+    assert_eq!(record_b.unresolved, both, "each key keeps its first base");
+
+    // C fixes both: resolved against main, green, and nothing left to carry.
+    let at_c = gate(&b, &c, Some(&record_b));
+    assert_eq!(at_c.resolved, both);
+    assert!(!at_c.blocks());
+    assert!(at_c.record(Lane::Kvm, &c).unresolved.is_empty());
+
+    // The record round-trips as the artifact the next gate reads.
+    let json = serde_json::to_string(&record_b).unwrap();
+    assert!(json.contains("\"lane\":\"kvm\""), "{json}");
+    assert_eq!(serde_json::from_str::<GateRecord>(&json).unwrap(), record_b);
+    assert_eq!(
+        carrick_xtask::ci_receipt::gate_record_name(Lane::Kvm, &b),
+        format!("gate-kvm-{b}")
+    );
+}
+
+/// #2818: only an owner-reviewed entry removes a carried key; an entry that
+/// names nothing carried is reported, and too many carried bases fail closed.
+#[test]
+fn accepted_failures_remove_only_carried_keys_and_carried_bases_are_bounded() {
+    use carrick_xtask::ci_receipt::{
+        AcceptedFailure, GateRecord, MAX_CARRIED_BASES, ReceiptDiff, carry_unresolved,
+        parse_accepted_failures,
+    };
+    use std::collections::BTreeMap;
+    let accepted = parse_accepted_failures(
+        "[[accepted]]\nkey = \"kvm::carried\"\nissue = 2818\nreason = \"tracked\"\n\n[[accepted]]\nkey = \"kvm::inert\"\nissue = 2818\nreason = \"stale\"\n",
+        Path::new(".github/accepted-failures.toml"),
+    )
+    .unwrap();
+    assert_eq!(
+        accepted[0],
+        AcceptedFailure {
+            key: "kvm::carried".into(),
+            issue: 2818,
+            reason: "tracked".into(),
+        }
+    );
+    for bad in [
+        "[[accepted]]\nkey = \"\"\nissue = 1\nreason = \"r\"\n",
+        "[[accepted]]\nkey = \"k\"\nissue = 0\nreason = \"r\"\n",
+        "[[accepted]]\nkey = \"k\"\nissue = 1\nreason = \"r\"\n[[accepted]]\nkey = \"k\"\nissue = 2\nreason = \"r\"\n",
+        "[[accepted]]\nkey = \"k\"\nissue = 1\nreason = \"r\"\nextra = 1\n",
+    ] {
+        assert!(
+            parse_accepted_failures(bad, Path::new("a.toml")).is_err(),
+            "{bad}"
+        );
+    }
+    let base = "0".repeat(40);
+    let record = GateRecord {
+        lane: Lane::Kvm,
+        candidate: "1".repeat(40),
+        unresolved: BTreeMap::from([("kvm::carried".to_owned(), base.clone())]),
+    };
+    let still = ReceiptDiff {
+        new: vec!["kvm::carried".into(), "kvm::fresh".into()],
+        fixed: vec![],
+        warnings: vec![],
+    };
+    let verdict = carry_unresolved(&still, &base, Some(&record), &accepted, |_| {
+        unreachable!("the carried base is this gate's own base")
+    })
+    .unwrap();
+    assert_eq!(
+        verdict.accepted,
+        BTreeMap::from([("kvm::carried".to_owned(), base.clone())])
+    );
+    assert!(verdict.carried.is_empty());
+    assert_eq!(
+        verdict.fresh,
+        BTreeMap::from([
+            ("kvm::carried".to_owned(), base.clone()),
+            ("kvm::fresh".to_owned(), base.clone())
+        ]),
+        "an acceptance never hides a fresh NEW key"
+    );
+    assert_eq!(verdict.warnings.len(), 1);
+    assert!(verdict.warnings[0].contains("kvm::inert"));
+
+    let wide = GateRecord {
+        unresolved: (0..=MAX_CARRIED_BASES)
+            .map(|n| (format!("kvm::t{n}"), format!("{n}").repeat(40)))
+            .collect(),
+        ..record
+    };
+    let empty = ReceiptDiff {
+        new: vec![],
+        fixed: vec![],
+        warnings: vec![],
+    };
+    assert!(
+        carry_unresolved(&empty, &base, Some(&wide), &[], |_| Ok(empty.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("exceed the bound")
+    );
+}
