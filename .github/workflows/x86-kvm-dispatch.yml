@@ -496,7 +496,7 @@ jobs:
               # ran a test (the other binaries filter theirs out).
               # shellcheck disable=SC2016 # an awk program: its $ fields are awk's, not the shell's
               test_ms=$(awk '/^test result: / && $4 + $6 > 0 {
-                  for (f = 1; f <= NF; f++) if ($f == "in") { t = $(f + 1); sub(/s$/, "", t); printf "%d", t * 1000 + 0.5 }
+                  for (f = 1; f <= NF; f++) if ($f == "in") { t = $(f + 1); sub(/s$/, "", t); printf "%d", t * 1000 + 0.5; exit }
                 }' "$logs/$log" 2>/dev/null)
               printf '%s\t%s\t%s\t%s\t%s\n' "$i" "$side" "$result" "$ms" "${test_ms:--}" >> "$logs/ab.tsv"
               if [[ $result == infra ]]; then
