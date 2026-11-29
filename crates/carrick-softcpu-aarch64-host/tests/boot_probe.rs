@@ -2128,11 +2128,17 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
 /// `carrick-kernel` / `carrick-personality-linux` dispatch, with zero `HVC #2`
 /// syscalls answered by the test fixture.
 fn compile_static_musl_hello(tag: &str) -> Vec<u8> {
+    compile_static_musl_fixture("musl_hello.rs", tag)
+}
+
+/// Build `tests/fixtures/<source>` as a static aarch64 musl binary.
+fn compile_static_musl_fixture(source: &str, tag: &str) -> Vec<u8> {
     use std::process::Command;
 
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/musl_hello.rs");
-    let out = std::env::temp_dir().join(format!("carrick-musl-hello-{tag}-{}", std::process::id()));
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let out = std::env::temp_dir().join(format!("carrick-musl-{tag}-{}", std::process::id()));
     let mut rustc = Command::new("rustc");
     rustc.args([
         "--target",
@@ -2215,6 +2221,121 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
         "musl hello: the root's calls served in ring"
     );
 }
+
+/// Run `tests/fixtures/read_only_alias.rs` in `shape` as the soft root
+/// through production dispatch, and natively when the host is Linux arm64
+/// (the oracle), and assert both print Linux's line: the store faults
+/// `SIGSEGV`/`SEGV_ACCERR` (code 2) at the target, the mapping sits at its
+/// free high hint, and the byte the store aimed at is unchanged (`before`).
+fn run_read_only_alias(shape: &str, before: u8) {
+    let _carrier_lock = lock_soft_carrier_test();
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let user_elf = compile_static_musl_fixture("read_only_alias.rs", &format!("roa-{shape}"));
+    let expected =
+        format!("{shape} placed=hint signo=11 code=2 at_target=1 value={before}\n").into_bytes();
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path =
+            std::env::temp_dir().join(format!("carrick-roa-native-{shape}-{}", std::process::id()));
+        std::fs::write(&path, &user_elf).expect("write the native oracle binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the native oracle binary executable");
+        let native = std::process::Command::new(&path)
+            .arg(shape)
+            .output()
+            .expect("run the native oracle");
+        std::fs::remove_file(&path).expect("remove the native oracle binary");
+        println!(
+            "read-only alias {shape}: native status={} stdout={:?}",
+            native.status,
+            String::from_utf8_lossy(&native.stdout)
+        );
+        assert_eq!(
+            (native.status.code(), native.stdout.as_slice()),
+            (Some(0), expected.as_slice()),
+            "read-only alias {shape}: the native oracle disagrees with the known answer"
+        );
+    }
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &user_elf,
+        executable_path: "/read-only-alias",
+        argv: vec![b"/read-only-alias".to_vec(), shape.as_bytes().to_vec()],
+        envp: Vec::new(),
+        rootfs_dir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 4096,
+    };
+    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+        .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
+    println!(
+        "read-only alias {shape}: exit={} fault={:?} stdout={:?} stderr={:?} counted_enosys={:?}",
+        run.exit_code,
+        run.terminating_fault,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+        run.counted_enosys
+    );
+    assert_eq!(
+        (run.exit_code, run.terminating_fault.is_none(), run.stdout),
+        (0, true, expected),
+        "read-only alias {shape}: soft disagrees with Linux"
+    );
+}
+
+/// One #3299 witness per shape of `tests/fixtures/read_only_alias.rs`.
+macro_rules! read_only_alias_witness {
+    ($name:ident, $shape:literal, $before:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[test]
+        #[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+        fn $name() {
+            run_read_only_alias($shape, $before);
+        }
+    };
+}
+read_only_alias_witness!(
+    soft_cpu_store_to_fresh_shared_read_only_alias_faults_accerr,
+    "shared-read",
+    0,
+    "#3299: a fresh `MAP_SHARED|MAP_ANONYMOUS` `PROT_READ` page at a high hint (a host alias)."
+);
+read_only_alias_witness!(
+    soft_cpu_store_after_shared_alias_downgrade_faults_accerr,
+    "shared-downgrade",
+    17,
+    "#3299: a written shared anonymous alias page after `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_shared_reservation_committed_read_only_faults_accerr,
+    "shared-reserve-read",
+    0,
+    "#3299: a shared `PROT_NONE` reservation's head committed by `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_fresh_private_read_only_high_page_faults_accerr,
+    "private-read",
+    0,
+    "#3299: a fresh private anonymous `PROT_READ` page at a high hint."
+);
+read_only_alias_witness!(
+    soft_cpu_store_after_private_high_page_downgrade_faults_accerr,
+    "private-downgrade",
+    17,
+    "#3299: a written private anonymous high page after `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_private_reservation_committed_read_only_faults_accerr,
+    "private-reserve-read",
+    0,
+    "#3299: a private `PROT_NONE` high reservation's head committed by `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_private_read_only_memfd_alias_faults_accerr,
+    "memfd-private-read",
+    17,
+    "#3299: a `MAP_PRIVATE` `PROT_READ` memfd page at a high hint (a private file alias)."
+);
 
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and
 /// trap path (`CARRICK_A64_ELF`) with fixture syscall replies against a pinned
