@@ -2551,10 +2551,26 @@ impl MemView<'_> {
         } else {
             old_size
         };
-        if !range_within(old_address, decided, layout.mmap_base, layout.mmap_size) {
-            return Ok(None);
-        }
         let mappings = MemState::root_mappings(root, old_address, old_end);
+        // The venue is whoever maps the source. Outside the arena that is
+        // the root only for its typed out-of-layout reservations
+        // (`PLACED_OUTSIDE_LAYOUT`: a hinted private mapping above 1 TiB,
+        // #3294): no host row describes one, so the host could not serve
+        // it. The heap, and any other source outside the arena, stays
+        // host-served.
+        if !range_within(old_address, decided, layout.mmap_base, layout.mmap_size) {
+            let root_reservation = !mappings.is_empty()
+                && mappings.iter().all(|mapping| {
+                    mapping.anonymous
+                        && mapping.flags.root_editable()
+                        && mapping
+                            .flags
+                            .contains(ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT)
+                });
+            if !root_reservation {
+                return Ok(None);
+            }
+        }
         // A retained private file node is root-editable too: the root moves
         // it with its source offset, and no host row describes it (#1124).
         let retained_file =
