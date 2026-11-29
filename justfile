@@ -553,6 +553,7 @@ test *ARGS: _test-stdio
     set -euo pipefail
     just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
     {{_admit}} {{_xtask}} test-batch _test-unit-workspace -- {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-model {{ARGS}}
     if [ "{{_test_host}}" = "macos" ]; then
         # Integration targets (`tests/*.rs`) are invisible to `--lib --bins`;
         # a test moved out of `src/` used to leave every gate silently. The
@@ -585,6 +586,7 @@ test-shard-a *ARGS: _test-stdio
 test-shard-b *ARGS: _test-stdio
     just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
     {{_admit}} {{_xtask}} test-batch _test-unit-workspace -- {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-model {{ARGS}}
     just --justfile {{justfile()}} _test-unit-cli {{ARGS}}
     just --justfile {{justfile()}} _test-unit-host {{ARGS}}
     just --justfile {{justfile()}} _test-unit-vfs {{ARGS}}
@@ -594,6 +596,15 @@ test-shard-b *ARGS: _test-stdio
     just --justfile {{justfile()}} _test-unit-kernel {{ARGS}}
     just --justfile {{justfile()}} _test-unit-runtime {{ARGS}}
     just --justfile {{justfile()}} _test-unit-hvf {{ARGS}}
+
+# The protocol model harness (#3061, `crates/carrick-model`): its explorer,
+# ledger and known answers. It is only a dev-dependency of the crates whose
+# models use it, so `_platform_crates` (derived from carrick-cli's tree) never
+# selects it. Both feature sets: the `no_std` core and the `std` adapters.
+[private]
+_test-unit-model *ARGS:
+    {{_admit}} {{_cargo}} test --locked -p carrick-model --lib {{ARGS}}
+    {{_admit}} {{_cargo}} test --locked -p carrick-model --features std --lib {{ARGS}}
 
 # Run carrick-xtask unit and CI gate tests on Linux so ci-xtask changes are verified even when macos=false.
 test-xtask *ARGS:
