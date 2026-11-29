@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # usage: scripts/ci/test-claim-table-mutants.sh [MUTANT...]
 # The claim-table check's named mutants (#3288). Each one is applied alone to
-# a detached worktree of HEAD, and `claim_table` lib tests must then fail.
-# Prints one `KILLED <id>` or `SURVIVED <id>` line per mutant and exits 1 if
-# any survived.
+# a detached worktree of HEAD, and the `claim_table` lib tests must then fail
+# on an assertion: a mutant that doesn't compile, or fails no named test, is
+# an ERROR, not a kill. Prints one `KILLED`, `SURVIVED` or `ERROR` line per
+# mutant and exits 1 unless every mutant was killed.
 set -euo pipefail
-all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9)
+all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19)
 if (($# == 0)); then set -- "${all[@]}"; fi
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
@@ -41,8 +42,8 @@ if name == "CT1":    # every witness name greps
     replace("            Err(error) if error.status().and_then(|s| s.code()) == Some(1) => Ok(false),\n"
             "            Err(error) => Err(error.into()),\n", "")
 elif name == "CT2":  # a run on another head passes
-    replace("Some(sha) if sha != head_sha =>", "Some(sha) if sha.is_empty() && sha != head_sha =>")
-elif name == "CT3":  # owed rows pass
+    replace("Some(info) if info.head_sha != head_sha => {", "Some(info) if info.head_sha.is_empty() && info.head_sha != head_sha => {")
+elif name == "CT3":  # gap phrases pass
     replace("if let Some(phrase) = patterns.owed.find(&prose) {", "if let Some(phrase) = patterns.owed.find(\"\") {")
 elif name == "CT4":  # any mutant id passes
     replace("if named_script && !script_words.contains(id) {", "if named_script && id.is_empty() {")
@@ -50,28 +51,58 @@ elif name == "CT5":  # an old three-column table passes
     replace("        let missing = Column::ALL\n            .into_iter()\n            .filter(|&column| !has(column))\n            .collect();",
             "        let missing = Vec::new();")
 elif name == "CT6":  # base runs are checked against the head
-    replace("if !run.base && row_runs.insert(run.id) {", "if row_runs.insert(run.id) {")
+    replace("                            Some(_) if run.base => {}\n", "")
 elif name == "CT7":  # a backticked `|` splits the cell
-    replace("            '|' if !code =>", "            '|' =>")
+    replace("            '|' if !code => {", "            '|' => {")
 elif name == "CT8":  # an unknown run passes
     replace("None => findings.push(Finding::RunUnknown { line, run: run.id }),", "None => {}")
-elif name == "CT9":  # a backticked commit SHA reads as a test name
-    replace(" && !patterns.commit_sha.is_match(span)", "")
+elif name == "CT9":  # a leaf without an `_` (a commit SHA, `Forward`) is a test name
+    replace('leaf_name: Regex::new(r"^[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]*$")?,', 'leaf_name: Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$")?,')
+elif name == "CT10": # evidence that cites nothing passes
+    replace("if !blank(evidence) && !cites {", "if !blank(evidence) && cites && !cites {")
+elif name == "CT11": # a name anywhere (a comment, a doc) is a witness
+    replace('let pattern = format!("fn[[:space:]]+{name}([^A-Za-z0-9_]|$)");', 'let pattern = format!("{name}");')
+    replace('["grep", "-q", "-E", "-e", &pattern, self.rev, "--", "*.rs"]', '["grep", "-q", "-E", "-e", &pattern, self.rev, "--"]')
+elif name == "CT12": # a mutant script outside scripts/ is read
+    replace('if !path.starts_with("scripts/") || path.contains("..") {', 'if path.contains("..") {')
+elif name == "CT13": # an unfinished run passes
+    replace("Some(info) if info.conclusion.is_none() => {", "Some(info) if info.conclusion.is_none() && info.head_sha.is_empty() => {")
+elif name == "CT14": # a base run witnesses the head
+    replace("!patterns.cited_runs(witness).iter().any(|run| !run.base)", "patterns.cited_runs(witness).is_empty()")
+elif name == "CT15": # a fenced example is checked as a table
+    replace("                (Some(_), _) => String::new(),\n", "                (Some(_), _) => line.to_owned(),\n")
+elif name == "CT16": # a tree passes as the mutant script
+    replace('Ok(kind) if kind.stdout.trim() == "blob" => {}', 'Ok(_) => {}')
+    replace("            Ok(_) => return Ok(None),\n", "")
+elif name == "CT17": # backticked code reads as a mutant id
+    replace('mutant_id: Regex::new(r"^[A-Za-z][A-Za-z_.-]*[0-9][A-Za-z0-9_.-]*$")?,', 'mutant_id: Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]*$")?,')
+elif name == "CT18": # a duplicate column passes
+    replace("            .filter(|&column| columns.iter().filter(|c| **c == Some(column)).count() > 1)\n", "            .filter(|_| false)\n")
+elif name == "CT19": # an HTML comment's table is checked
+    replace("    without_comments(body)\n        .lines()", "    body.to_owned()\n        .lines()")
 else:
     raise SystemExit(f"unknown mutant {name}")
 path.write_text(text)
 PY
 }
 
-survived=0
+status=0
 for id in "$@"; do
   git checkout -q -- crates/carrick-xtask/src/claim_table.rs
   mutate "$id"
-  if cargo test -p carrick-xtask --lib claim_table >"$scratch/$id.log" 2>&1; then
+  log=$scratch/$id.log
+  if cargo test -p carrick-xtask --lib claim_table >"$log" 2>&1; then
     echo "SURVIVED $id"
-    survived=1
+    status=1
+    continue
+  fi
+  failed=$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | tr '\n' ' ')
+  if [[ -z $failed ]]; then
+    echo "ERROR $id (no named test failed; the mutant did not build or the run broke):"
+    tail -n 20 "$log"
+    status=1
   else
-    echo "KILLED $id ($(grep -c '^test .* FAILED$' "$scratch/$id.log" || true) failing tests: $(grep '^test .* FAILED$' "$scratch/$id.log" | sed 's/^test \(.*\) \.\.\. FAILED$/\1/' | tr '\n' ' '))"
+    echo "KILLED $id ($failed)"
   fi
 done
-exit "$survived"
+exit "$status"
