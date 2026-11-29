@@ -2321,9 +2321,8 @@ fn soft_cpu_store_after_shared_read_only_alias_upgrade_lands() {
 }
 
 /// One #3299 witness per shared shape of `tests/fixtures/read_only_alias.rs`
-/// (host aliases on the soft root). Its private high-hint shapes are served
-/// by the ring's external reservation, which the soft carrier cannot back
-/// yet (#3294); their rows land with that fix.
+/// (host aliases on the soft root), and per private shape (the ring's
+/// external root reservation, backed on first touch by #3294).
 macro_rules! read_only_alias_witness {
     ($name:ident, $shape:literal, $before:literal, $doc:literal) => {
         #[doc = $doc]
@@ -2351,6 +2350,24 @@ read_only_alias_witness!(
     "shared-reserve-read",
     0,
     "#3299: a shared `PROT_NONE` reservation's head committed by `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_fresh_private_read_only_high_page_faults_accerr,
+    "private-read",
+    0,
+    "#3294: a fresh `MAP_PRIVATE|MAP_ANONYMOUS` `PROT_READ` page at a high hint (a ring root reservation)."
+);
+read_only_alias_witness!(
+    soft_cpu_store_after_private_high_page_downgrade_faults_accerr,
+    "private-downgrade",
+    17,
+    "#3294: a written private high-hint page after `mprotect(PROT_READ)`."
+);
+read_only_alias_witness!(
+    soft_cpu_store_to_private_reservation_committed_read_only_faults_accerr,
+    "private-reserve-read",
+    0,
+    "#3294: a private `PROT_NONE` high reservation's head committed by `mprotect(PROT_READ)`."
 );
 
 /// The Go toolchain the soft go-hello row builds with: `CARRICK_GO`, else `go`
@@ -2473,6 +2490,27 @@ fn run_high_hint_mmap(shape: &str) {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
     let user_elf = compile_static_musl_fixture("high_hint_mmap.rs", &format!("high-hint-{shape}"));
+    let expected = format!("{shape} hint=0x641534000000 base=0x641534000000 value=0x5a\n");
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        let dir = tempfile::tempdir().expect("native oracle directory");
+        let path = dir.path().join("high-hint-mmap");
+        carrick_test_support::executable::write_executable_mode(&path, &user_elf, 0o755);
+        let native = std::process::Command::new(&path)
+            .arg(shape)
+            .output()
+            .expect("run the native oracle");
+        println!(
+            "high-hint {shape}: native status={} stdout={:?} stderr={:?}",
+            native.status,
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(
+            (native.status.code(), native.stdout.as_slice()),
+            (Some(0), expected.as_bytes()),
+            "high-hint {shape}: the native oracle disagrees with the known answer"
+        );
+    }
     let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
         elf_bytes: &user_elf,
         executable_path: "/high-hint-mmap",
@@ -2497,9 +2535,9 @@ fn run_high_hint_mmap(shape: &str) {
         "high-hint {shape}: guest fault"
     );
     assert_eq!(run.exit_code, 0, "high-hint {shape}: exit status");
-    assert!(
-        stdout.starts_with(&format!("{shape} hint=")) && stdout.ends_with(" value=0x5a\n"),
-        "high-hint {shape}: {stdout:?}"
+    assert_eq!(
+        stdout, expected,
+        "high-hint {shape}: soft disagrees with Linux"
     );
 }
 
@@ -2524,6 +2562,23 @@ fn soft_cpu_high_hint_mmap_reserve_fixed_first_touch() {
 #[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
 fn soft_cpu_high_hint_mmap_reserve_mprotect_first_touch() {
     run_high_hint_mmap("reserve-mprotect");
+}
+
+/// #3294 lifecycle: a high-hint page written, unmapped and mapped again at
+/// the same hint reads zero (the first-touch backing is withdrawn on
+/// `munmap`, never inherited by the next mapping).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_remap_reads_zero() {
+    run_high_hint_mmap("remap-zero");
+}
+
+/// #3294 lifecycle: `madvise(MADV_DONTNEED)` on a written private high-hint
+/// page makes it read zero, as on Linux.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_dontneed_reads_zero() {
+    run_high_hint_mmap("dontneed-zero");
 }
 
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and
