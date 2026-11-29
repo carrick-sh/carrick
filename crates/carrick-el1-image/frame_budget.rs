@@ -1301,6 +1301,49 @@ mod tests {
         }
     }
 
+    /// #3336 pre-review: the process entry calls each call site's dispatch
+    /// through one `with_admitted_process` adapter closure, into which the
+    /// dispatch closure inlines. That frame is live beneath the boundary, so
+    /// every chain that charges the boundary charges it too.
+    #[test]
+    fn process_entry_chains_charge_the_admitted_dispatch_adapter() {
+        let adapter = "x::aarch64_process::with_admitted_process::_$u7b$$u7b$closure$u7d$$u7d$::h1";
+        let mut frames = small_frames();
+        let before = frames.check(16384, 288).unwrap();
+        frames.0.insert(adapter.to_owned(), 336);
+        let after = frames.check(16384, 288).unwrap();
+        let value = |lines: &[String], chain: &str| -> usize {
+            let line = lines
+                .iter()
+                .find(|line| line.starts_with(&format!("EL1 stack {chain}: ")))
+                .unwrap_or_else(|| panic!("no {chain} line in {lines:?}"));
+            line.split(": ")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        for chain in [
+            "native admission",
+            "native service admission",
+            "native service refusal",
+            "native service signal delivery",
+            "declined fault signal",
+        ] {
+            assert_eq!(
+                value(&after, chain),
+                value(&before, chain) + 336,
+                "{chain}: {after:?}"
+            );
+        }
+        frames.0.insert(adapter.to_owned(), 12000);
+        let error = frames.check(16384, 288).unwrap_err();
+        assert!(error.contains("native admission"), "{error}");
+    }
+
     #[test]
     fn native_service_return_charges_its_signal_checkpoint() {
         let mut frames = small_frames();
