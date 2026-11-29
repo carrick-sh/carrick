@@ -17,6 +17,12 @@
 #   FB1: the frame budget charges the boundary without its adapter closure
 #        (the pre-review's gap): process_entry_chains_charge_the_admitted_
 #        dispatch_adapter must fail.
+#   FB2: the adapter term is optional again (`maximum` for `required`), so a
+#        renamed closure symbol would charge zero: a_missing_admitted_
+#        dispatch_adapter_fails_closed must fail.
+#   FB3: the `service` term stops charging the process entry:
+#        process_entry_chains_charge_the_admitted_dispatch_adapter must fail
+#        on the native service continuation and backing reply chains.
 # A test mutant counts as killed only when a test reads FAILED; a build
 # error is reported NOT RUN.
 set -uo pipefail
@@ -41,8 +47,16 @@ mutate() {
 fn with_process_entry' '// The frame budget charges this boundary as its own retained frame.
 #[inline(always)]
 fn with_process_entry' ;;
-    FB1) replace '            + self.maximum("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"))' \
+    FB1) replace '            + self.required("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure")?)' \
         '            + 0)' "$budget" ;;
+    FB2) replace '            + self.required("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure")?)' \
+        '            + self.maximum("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"))' "$budget" ;;
+    FB3) replace '        let service = (entry
+            + self.required("::dispatch::arm_native_service_exit::")?
+            + self.process_entry()?
+' '        let service = (entry
+            + self.required("::dispatch::arm_native_service_exit::")?
+' "$budget" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$repo" diff --quiet -- "$file" "$budget"; then
@@ -52,7 +66,7 @@ fn with_process_entry' ;;
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PE2 PE3 FB1); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PE2 PE3 FB1 FB2 FB3); fi
 for m in "${mutants[@]}"; do
     git -C "$repo" checkout -- "$file" "$budget"
     mutate "$m" || { status=1; continue; }
@@ -70,8 +84,10 @@ for m in "${mutants[@]}"; do
         fi
         continue
     fi
-    if [ "$m" = FB1 ]; then
+    if [ "$m" = FB1 ] || [ "$m" = FB3 ]; then
         (cd "$repo" && cargo test --locked -p carrick-el1-image --lib process_entry_chains_charge_the_admitted_dispatch_adapter) > "$log" 2>&1
+    elif [ "$m" = FB2 ]; then
+        (cd "$repo" && cargo test --locked -p carrick-el1-image --lib a_missing_admitted_dispatch_adapter_fails_closed) > "$log" 2>&1
     else
         (cd "$repo" && cargo test --locked -p carrick-el1-linux --lib aarch64_process_tests -- --test-threads 1) > "$log" 2>&1
     fi
