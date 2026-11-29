@@ -16,7 +16,8 @@
 #        passes the PC through:
 #        guest_visible_resume_pc_returns_a_staged_leaf_refusal must fail.
 #   CR5: capture's failure drops the refusal's reason:
-#        a_staged_leaf_refusal_fails_the_capture_and_never_waits must fail.
+#        a_staged_leaf_refusal_fails_the_capture_and_never_waits and
+#        capture_core_fails_on_a_staged_leaf_and_never_waits must fail.
 # A test mutant counts as killed only when a test reads FAILED; a build
 # error is reported NOT RUN.
 set -uo pipefail
@@ -27,6 +28,12 @@ terminal=$repo/crates/carrick-runtime/src/vcpu_loop/terminal.rs
 crash=$repo/crates/carrick-runtime/src/vcpu_loop/crash.rs
 out=${MUTANT_OUT:-$repo/target/mutants-3232}
 mkdir -p "$out"
+# The mutants restore these files with `git checkout`, so refuse to start
+# over uncommitted edits there rather than discard them.
+if ! git -C "$repo" diff --quiet HEAD -- "$engine" "$policy" "$terminal" "$crash"; then
+    echo "refusing: uncommitted edits in a mutated file; commit them first" >&2
+    exit 2
+fi
 trap 'git -C "$repo" checkout -- "$engine" "$policy" "$terminal" "$crash"' EXIT
 
 # Portable in-place edit; the pattern is literal.
@@ -48,7 +55,10 @@ mutate() {
     CR3) replace 'LeafRead::InFlight => return Err(CoreReadError::StagedUnderExclusion { va }),' \
         'LeafRead::InFlight => return Err(CoreReadError::Memory(unbacked)),' "$policy" ;;
     CR4) replace 'Err(carrick_hal::core_read::CoreReadError::Memory(_)) => return Ok(resume_pc),' \
-        'Err(_) => return Ok(resume_pc),' "$terminal" ;;
+        'Err(
+            carrick_hal::core_read::CoreReadError::Memory(_)
+            | carrick_hal::core_read::CoreReadError::StagedUnderExclusion { .. },
+        ) => return Ok(resume_pc),' "$terminal" ;;
     CR5) replace '                    "{}: {error}",
                     what()' '                    "{}: core read refused",
                     what()' "$crash" ;;
@@ -69,7 +79,7 @@ for m in "${mutants[@]}"; do
     case $m in
     CR1) (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1 ;;
     CR2 | CR3) (cd "$repo" && cargo test --locked -p carrick-hal --lib a_staged_leaf_under_exclusion_is_an_invariant_violation) > "$log" 2>&1 ;;
-    CR4 | CR5) (cd "$repo" && cargo test --locked -p carrick-runtime --no-default-features --features syscall-shim,platform-linux --lib -- guest_visible_resume_pc_returns_a_staged_leaf_refusal a_staged_leaf_refusal_fails_the_capture_and_never_waits) > "$log" 2>&1 ;;
+    CR4 | CR5) (cd "$repo" && cargo test --locked -p carrick-runtime --no-default-features --features syscall-shim,platform-linux --lib -- guest_visible_resume_pc_returns_a_staged_leaf_refusal staged_leaf) > "$log" 2>&1 ;;
     esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then

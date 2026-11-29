@@ -1965,6 +1965,30 @@ pub(crate) mod tests {
         assert_eq!(fixture.gate(), 0, "capture lowers every gate it raised");
     }
 
+    /// #3232: a staged relink leaf met under capture's own exclusion fails
+    /// the production capture with the refusal; it publishes nothing, is
+    /// never a wait to enrol on, and capture still lowers every gate.
+    #[test]
+    fn capture_core_fails_on_a_staged_leaf_and_never_waits() {
+        let fixture = core_gate_fixture(70_285);
+        let mut engine = fixture.engine();
+        engine.staged_page = Some(fixture.target);
+        let zone = fixture.zone;
+        let result = carrick_kernel::el1_zone::with_test_zone(zone, || {
+            fixture
+                .state
+                .capture_core_for_publication(&fixture.kernel, &mut engine, fixture.fatal)
+        });
+        let error = match result {
+            Err(CoreCaptureError::Runtime(error)) => error,
+            Err(other) => panic!("a staged leaf failed the capture as {other}"),
+            Ok(_) => panic!("a staged leaf must fail the capture, never publish or wait"),
+        };
+        let staged = format!("staged relink leaf at {:#x}", fixture.target);
+        assert!(error.to_string().contains(&staged), "{error}");
+        assert_eq!(fixture.gate(), 0, "capture lowers every gate it raised");
+    }
+
     /// Another holder's retained reader of one backing page: not ready until
     /// [`Self::release`], which wakes every enrolled waiter exactly once.
     #[derive(Default)]
