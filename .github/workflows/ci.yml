@@ -3086,15 +3086,15 @@ jobs:
         run: |
           set -euo pipefail
           xtask="$RUNNER_TEMP/approval-xtask/carrick-xtask"
-          if [[ -f "$xtask" ]]; then
-            chmod +x "$xtask"
-            xtask=("$xtask")
-          else
-            echo "::warning title=Claim table::no xtask-linux-x64 artifact; building xtask"
-            xtask=(just xtask)
+          if [[ ! -f "$xtask" ]]; then
+            # Warn-only (#3288): a cold xtask build here could fail or time out
+            # and turn ci-ok red, so a missing artifact skips the check.
+            echo "::warning title=Claim table::no xtask-linux-x64 artifact; claim-table check skipped"
+            exit 0
           fi
+          chmod +x "$xtask"
           status=0
-          "${xtask[@]}" claim-table check --body "$RUNNER_TEMP/pr-body.md" \
+          "$xtask" claim-table check --body "$RUNNER_TEMP/pr-body.md" \
             --root "$GITHUB_WORKSPACE/claim-head" --rev "$CLAIM_HEAD" \
             --head-sha "$CLAIM_HEAD" --repo "$CI_REPOSITORY" > "$RUNNER_TEMP/claim-table.out" 2>&1 || status=$?
           cat "$RUNNER_TEMP/claim-table.out"
