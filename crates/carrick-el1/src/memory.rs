@@ -1757,6 +1757,17 @@ pub fn probe_parked_anonymous_edit<
     origin: ServiceOrigin,
     metadata: &impl carrick_core::mm::reservation::ReservationMetadataAllocator,
 ) -> Option<Option<SpaceWaitCause>> {
+    // A settlement in flight on this MM parks the call before it takes the
+    // editor or the root (#3260): both guards publish their release when
+    // they drop, and the root's is the `Reservations` the coordinator
+    // observed before this probe, so classifying a held claim under the
+    // root would rerun the call on its own release until the settlement
+    // ends, waking every other waiter of the MM on each lap. The claim's
+    // epilogue clears the word and then publishes `Reservations`: a call
+    // that reads it held here sleeps on an observation that release moves.
+    if table.return_settlement_claimed_at(index.index()) {
+        return Some(Some(SpaceWaitCause::Reservations));
+    }
     // The editor word names the executing slot, as every admission does.
     let owner = NonZeroU64::new(u64::from(slot) + 1)?;
     let editor = match spaces
@@ -1921,6 +1932,12 @@ pub fn drive_return_settlement<
     let Some((mm, index)) = native_reservation_root(current, spaces, table) else {
         return SettlementProbe::Stale;
     };
+    // A sibling's doorbell in flight parks the call without the root, whose
+    // drop would publish the `Reservations` this park cites (#3260); that
+    // doorbell's epilogue publishes it.
+    if table.return_settlement_claimed_at(index.index()) {
+        return SettlementProbe::Park(SpaceWaitCause::Reservations);
+    }
     let claim = {
         let mut root = match table.lock_in(spaces, index.index(), mm, slot) {
             Ok(root) => root,
