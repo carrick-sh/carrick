@@ -4415,7 +4415,27 @@ mod tests {
             use carrick_sched_core::SlotId;
             use std::sync::mpsc::channel;
             use std::time::Duration;
-            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+            // The x86 staged-file `mmap` is the case that answered ENOSYS: its
+            // adapter turns any forward of a call with a retained source into
+            // that errno. A private file mapping with its source retained,
+            // beside the anonymous mapping.
+            let staged = NativeFileSource::Copied(carrick_el1_abi::HostBackingIdentity::new(
+                NonZeroU64::new(99).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+                0,
+            ));
+            let cases = [
+                ("anonymous", None, mmap_fixed(ARENA, 0x1000)),
+                (
+                    "staged file",
+                    Some(staged),
+                    [ARENA, 0x1000, RW, MAP_PRIVATE | MAP_FIXED, 3, 0],
+                ),
+            ];
+            for (isa, (what, file, args)) in [GuestIsa::Aarch64, GuestIsa::X86_64]
+                .into_iter()
+                .flat_map(|isa| cases.into_iter().map(move |case| (isa, case)))
+            {
                 let spaces = AddressSpaces::new();
                 let table = table();
                 let task = mm(&spaces, &table, 33, true);
@@ -4429,7 +4449,6 @@ mod tests {
                         .map(|leaf| leaf.load(Ordering::Relaxed))
                         .collect::<std::vec::Vec<_>>()
                 };
-                let args = mmap_fixed(ARENA, 0x1000);
                 let frame = || {
                     let native = AnonymousCall::new(
                         carrick_core::CallOrdinal::from_raw(SYS_MMAP),
@@ -4460,7 +4479,7 @@ mod tests {
                         &*table,
                         &mut Editor::over(RangeBacking::Empty),
                         NativeMapping {
-                            file: None,
+                            file,
                             origin: ServiceOrigin::Initial,
                         },
                         &storage,
@@ -4507,14 +4526,19 @@ mod tests {
                     assert_eq!(
                         invoke(),
                         DelegatedAnonymous::Contended(SpaceWaitCause::Metadata),
-                        "{isa:?}: a held window is not now, leaves={:?}",
+                        "{isa:?} {what}: a held window is not now, leaves={:?}",
                         leaves()
                     );
-                    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    // The anonymous reprobe decides, and meets MetadataRequired
+                    // again; the staged file's can't decide without its source,
+                    // and reads the held window instead.
+                    if file.is_none() {
+                        assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    }
                     assert_eq!(
                         reprobe(),
                         Some(Some(SpaceWaitCause::Metadata)),
-                        "{isa:?}: the reprobe parks on the window too"
+                        "{isa:?} {what}: the reprobe parks on the window too"
                     );
                     close_tx.send(()).unwrap();
                     peer.join().unwrap();
@@ -4523,13 +4547,13 @@ mod tests {
                 assert_eq!(
                     invoke(),
                     DelegatedAnonymous::Served,
-                    "{isa:?}: provisioned once the window closed, leaves={:?}",
+                    "{isa:?} {what}: provisioned once the window closed, leaves={:?}",
                     leaves()
                 );
                 assert_eq!(
                     leaves().iter().sum::<u64>(),
                     0,
-                    "{isa:?}: nothing left the ring"
+                    "{isa:?} {what}: nothing left the ring"
                 );
             }
         }

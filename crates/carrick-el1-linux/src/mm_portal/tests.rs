@@ -4593,6 +4593,54 @@ fn anonymous_munmap_busy_parks_once_then_completes_or_cancels() {
     }
 }
 
+/// Host-heap metadata extents for the bank provisioning witnesses; it
+/// frees what the table didn't publish, and the rest when dropped (declare
+/// it before the region).
+#[derive(Default)]
+struct HostBankAllocator(std::sync::Mutex<Vec<(usize, core::alloc::Layout)>>);
+unsafe impl carrick_core::mm::reservation::ReservationMetadataAllocator for HostBankAllocator {
+    fn allocate_with_extent(
+        &self,
+        layout: core::alloc::Layout,
+    ) -> Result<(*mut u8, carrick_core_abi::ExtentGrantReceipt), carrick_core_abi::MetadataMiss>
+    {
+        // SAFETY: the allocation is retained in self until after the table drops.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(carrick_core_abi::MetadataMiss::Exhausted);
+        }
+        self.0.lock().unwrap().push((ptr as usize, layout));
+        Ok((
+            ptr,
+            carrick_core_abi::ExtentGrantReceipt {
+                base_va: ptr as u64,
+                size: layout.size(),
+                token: ptr as u64,
+            },
+        ))
+    }
+    fn deallocate(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        let mut allocations = self.0.lock().unwrap();
+        if let Some(index) = allocations
+            .iter()
+            .position(|(candidate, _)| *candidate == ptr as usize)
+        {
+            allocations.swap_remove(index);
+        }
+        // SAFETY: the reservation owner returned this exact allocation.
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+impl Drop for HostBankAllocator {
+    fn drop(&mut self) {
+        for (ptr, layout) in self.0.get_mut().unwrap().drain(..) {
+            // SAFETY: the region and reservation table were declared after
+            // this allocator and have already dropped their references.
+            unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
+        }
+    }
+}
+
 #[test]
 fn anonymous_contention_then_metadata_provisions_without_park_serial_host() {
     use carrick_el1::memory::{DelegatedAnonymous, serve_delegated_anonymous};
@@ -4601,51 +4649,7 @@ fn anonymous_contention_then_metadata_provisions_without_park_serial_host() {
     use carrick_mmu_core::aarch64::descriptor_txn::TableWindow;
     use carrick_sched_core::spaces::notification::SpaceWaitCause;
 
-    struct BankAllocator(std::sync::Mutex<Vec<(usize, core::alloc::Layout)>>);
-    unsafe impl carrick_core::mm::reservation::ReservationMetadataAllocator for BankAllocator {
-        fn allocate_with_extent(
-            &self,
-            layout: core::alloc::Layout,
-        ) -> Result<(*mut u8, carrick_core_abi::ExtentGrantReceipt), carrick_core_abi::MetadataMiss>
-        {
-            // SAFETY: the allocation is retained in self until after the table drops.
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            if ptr.is_null() {
-                return Err(carrick_core_abi::MetadataMiss::Exhausted);
-            }
-            self.0.lock().unwrap().push((ptr as usize, layout));
-            Ok((
-                ptr,
-                carrick_core_abi::ExtentGrantReceipt {
-                    base_va: ptr as u64,
-                    size: layout.size(),
-                    token: ptr as u64,
-                },
-            ))
-        }
-        fn deallocate(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-            let mut allocations = self.0.lock().unwrap();
-            if let Some(index) = allocations
-                .iter()
-                .position(|(candidate, _)| *candidate == ptr as usize)
-            {
-                allocations.swap_remove(index);
-            }
-            // SAFETY: the reservation owner returned this exact allocation.
-            unsafe { std::alloc::dealloc(ptr, layout) };
-        }
-    }
-    impl Drop for BankAllocator {
-        fn drop(&mut self) {
-            for (ptr, layout) in self.0.get_mut().unwrap().drain(..) {
-                // SAFETY: the region and reservation table were declared after
-                // this allocator and have already dropped their references.
-                unsafe { std::alloc::dealloc(ptr as *mut u8, layout) };
-            }
-        }
-    }
-
-    let metadata = BankAllocator(std::sync::Mutex::new(Vec::new()));
+    let metadata = HostBankAllocator::default();
     let region = Region::new();
     let zone = region.zone();
     let mm = admit_notified(&region, 77, ROOT, 2, 0);
@@ -4741,28 +4745,176 @@ fn anonymous_contention_then_metadata_provisions_without_park_serial_host() {
     // The executing x86 binding below also proves the replayed syscall result.
 }
 
+/// #3259, on the ARM park venue: a delegated anonymous call whose metadata
+/// provisioning meets another supplier's held bank window parks on its
+/// space's `Metadata` release, never forwards or refuses. The window's real
+/// close (through the zone's release venue) wakes it; its replay provisions
+/// the bank it needed and is served: Busy once, then success.
 #[test]
-fn anonymous_edit_wait_never_parks_for_metadata_required() {
-    use carrick_core::wait::{EditWaitOutcome, coordinate_anonymous_edit_wait};
+fn anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host() {
+    use carrick_el1::memory::{DelegatedAnonymous, serve_delegated_anonymous};
+    use carrick_el1::substrate::sched::{FakeCpu, HardwareUserWord, Sched, Served, ThreadCpu};
+    use carrick_el1_abi::{AnonymousLeave, Counters, CurrentTask, El1TaskId, SlotId, TrapFrame};
+    use carrick_mmu_core::aarch64::descriptor_txn::TableWindow;
     use carrick_sched_core::spaces::notification::SpaceWaitCause;
 
+    let metadata = HostBankAllocator::default();
     let region = Region::new();
     let zone = region.zone();
     let mm = admit_notified(&region, 77, ROOT, 2, 0);
+    let slot = SlotId::from_index(0).unwrap();
+    zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(
+        slot,
+        mm.raw(),
+        None,
+        0,
+        &carrick_sched_core::OwedPasses::new(),
+    );
+    assert!(
+        zone.occupancy
+            .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, mm.raw())
+    );
+    zone.enter_guest(slot);
+    let task = CurrentTask::new();
+    task.set(
+        El1TaskId::from_linux_tid(101),
+        carrick_el1_abi::SnapshotGeneration::from_raw(1),
+        5,
+    );
+    task.mm.key.store(mm.raw(), Ordering::Release);
+    task.mm.thread_generation.store(1101, Ordering::Release);
+    task.linux.mark_pending_host_work();
+    let counters = Counters::default();
+    let tables = Tables::new(ROOT, IPA, 0);
+    let arenas = [&tables];
+    let mut editor = ForkAnonymousEditor {
+        arenas: &arenas,
+        pool: TableWindow {
+            words: tables.words.as_ptr().cast_mut(),
+            physical_base: tables.base,
+            byte_len: tables.words.len() * 8,
+        },
+    };
+    let mut frame = TrapFrame {
+        slot: 0,
+        elr: 0x1004,
+        ..TrapFrame::default()
+    };
+    frame.x[0] = VA;
+    frame.x[1] = 4096;
+    frame.x[8] = 215;
+    let access = carrick_el1::substrate::sched::object_wait::space_access(zone, slot);
+    let leaves = |counters: &Counters| {
+        counters
+            .anonymous_leaves
+            .each_ref()
+            .map(|counter| counter.load(Ordering::Relaxed))
+    };
     let source = zone
         .space_entry(NonZeroU64::new(mm.raw()).unwrap())
         .unwrap()
         .live_notifications()
         .unwrap();
-    // MetadataRequired is handled by the synchronous provision branch in
-    // serve_delegated_anonymous, never by this per-MM waiter.
-    let outcome: EditWaitOutcome<()> = coordinate_anonymous_edit_wait(
-        &source,
-        None,
-        || Some(Some(SpaceWaitCause::Metadata)),
-        |_, _, _| panic!("metadata has no per-MM release publisher"),
+    let key = source.key(SpaceWaitCause::Metadata);
+    // Another supplier holds the bank window; its close publishes through
+    // the zone's own release venue, as every production supplier's does.
+    let waiters = access.venue();
+    let window = region
+        .table()
+        .open_bank_window_for_test(&waiters)
+        .expect("the peer supplier opens the bank window");
+    let generation = region.table().storage_generation();
+
+    // The serving call needs a bank: not now, on the window's release.
+    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+    assert_eq!(
+        serve_delegated_anonymous(
+            &mut frame,
+            &counters,
+            &task,
+            access,
+            region.table(),
+            &mut editor,
+            None,
+        ),
+        DelegatedAnonymous::Contended(SpaceWaitCause::Metadata),
+        "a held bank window is not now, leaves={:?}",
+        leaves(&counters),
     );
-    assert_eq!(outcome, EditWaitOutcome::Refused);
+    let mut cpu = FakeCpu::default();
+    let mut sched = Sched {
+        handoff: None,
+        zone,
+        slot,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters: &counters,
+    };
+    // The venue's reprobe meets the same window and parks on Metadata,
+    // observed before it tried.
+    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+    assert!(matches!(
+        edit_wait::park_anonymous_edit_with_allocator(
+            &mut sched,
+            &mut frame,
+            region.table(),
+            SpaceWaitCause::Metadata,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+            None,
+        ),
+        Some(Served::Idle),
+    ));
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 1);
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 1);
+    assert_eq!(region.table().storage_generation(), generation);
+
+    // The window's close is the wake.
+    drop(window);
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 0);
+    let switched = zone
+        .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    // SAFETY: switch_in_full assigned this exact record to the execution slot.
+    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    assert_eq!(context.native.pc, 0x1000);
+    sched.cpu.load(&mut frame, context);
+
+    // The resumed replay provisions the bank it needed, and is served.
+    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+    assert_eq!(
+        edit_wait::park_anonymous_edit_with_allocator(
+            &mut sched,
+            &mut frame,
+            region.table(),
+            SpaceWaitCause::Metadata,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+            None,
+        ),
+        Some(Served::Returned { switched: false })
+    );
+    assert_eq!(region.table().storage_generation(), generation + 1);
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 1);
+    // Returned resumes the original SVC with the bank published. The
+    // replayed call's service after publication is witnessed on the neutral
+    // entry (`two_isa_held_bank_window_parks_the_call_on_metadata`): on a host
+    // build, a notified root lock reaches banks through a resolved view, not
+    // by identity as the image does, so it can't relock here.
+    assert_eq!(frame.elr, 0x1000);
+    assert_eq!(
+        leaves(&counters).iter().sum::<u64>(),
+        0,
+        "nothing left the ring"
+    );
+    assert_eq!(
+        counters.anonymous_leaves[AnonymousLeave::RootUnavailableMetadataRequired as usize]
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(counters.forwarded[215].load(Ordering::Relaxed), 0);
 }
 
 #[test]
