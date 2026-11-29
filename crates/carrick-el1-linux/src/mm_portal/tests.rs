@@ -4917,6 +4917,260 @@ fn anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host() {
     assert_eq!(counters.forwarded[215].load(Ordering::Relaxed), 0);
 }
 
+/// #3260, on the ARM park venue: a conflicting anonymous `mmap` over an
+/// owed return, while a peer's settlement doorbell holds the MM's claim,
+/// parks on `Reservations` with one reprobe that publishes nothing. Main's
+/// reprobe classified the claim under the root, and the root's drop
+/// published the `Reservations` release the coordinator had observed, so
+/// the park saw `Changed` and the call reprobed until the settlement ended.
+/// The claim's real epilogue (release, then publish) wakes it, and its
+/// replay is served: Busy once, then success.
+#[test]
+fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
+    use carrick_el1::memory::{DelegatedAnonymous, serve_delegated_anonymous};
+    use carrick_el1::substrate::sched::{FakeCpu, HardwareUserWord, Sched, Served, ThreadCpu};
+    use carrick_el1_abi::{Counters, CurrentTask, El1TaskId, SlotId, TrapFrame};
+    use carrick_mmu_core::aarch64::descriptor_txn::{
+        BackingIdentity, DescriptorOp, DescriptorOutcome, InlineJournal, PageSpan, TableGrants,
+        TableWindow, execute_descriptor_op,
+    };
+    use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+
+    const MUNMAP: u64 = 215;
+    const MMAP: u64 = 222;
+    let metadata = HostBankAllocator::default();
+    let region = Region::new();
+    let zone = region.zone();
+    let mm = admit_notified(&region, 77, ROOT, 2, 0);
+    let view = nodes(&region);
+    let slot = SlotId::from_index(0).unwrap();
+    zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(
+        slot,
+        mm.raw(),
+        None,
+        0,
+        &carrick_sched_core::OwedPasses::new(),
+    );
+    assert!(
+        zone.occupancy
+            .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, mm.raw())
+    );
+    zone.enter_guest(slot);
+    let task = CurrentTask::new();
+    task.set(
+        El1TaskId::from_linux_tid(101),
+        carrick_el1_abi::SnapshotGeneration::from_raw(1),
+        5,
+    );
+    task.mm.key.store(mm.raw(), Ordering::Release);
+    task.mm.thread_generation.store(1101, Ordering::Release);
+    task.linux.mark_pending_host_work();
+    let counters = Counters::default();
+    let tables = Tables::new(ROOT, IPA, 0);
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    // Two resident EL1-private pages at VA: the munmap below retires them
+    // in ring, which owes their return.
+    let prepared = execute_descriptor_op(
+        &tables.live(&CallerInvalidatesAsid),
+        SubstrateGpa(ROOT),
+        DescriptorOp::Prepare {
+            publication: GuestLeafPublication {
+                va: VA,
+                ipa: IPA,
+                len: 8192,
+                writable: true,
+                executable: false,
+            },
+            resident: PageSpan::new(VA, 8192),
+            backing: BackingIdentity {
+                frame_id: nz(1),
+                mapping_id: nz(2),
+                owner_generation: nz(3),
+                inventory_revision: nz(4),
+            },
+        },
+        &TableGrants::NONE,
+        &mut InlineJournal::new(),
+    );
+    assert!(
+        matches!(prepared, DescriptorOutcome::Applied(_)),
+        "{prepared:?}"
+    );
+    let arenas = [&tables];
+    let mut editor = ForkAnonymousEditor {
+        arenas: &arenas,
+        pool: TableWindow {
+            words: tables.words.as_ptr().cast_mut(),
+            physical_base: tables.base,
+            byte_len: tables.words.len() * 8,
+        },
+    };
+    let access = carrick_el1::substrate::sched::object_wait::space_access(zone, slot);
+    let call = |nr: u64, args: [u64; 6]| {
+        let mut frame = TrapFrame {
+            slot: 0,
+            elr: 0x1004,
+            ..TrapFrame::default()
+        };
+        frame.x[..6].copy_from_slice(&args);
+        frame.x[8] = nr;
+        frame
+    };
+    let index = zone.spaces.find(mm.raw()).unwrap();
+    // The root through the zone's release venue, as every notified holder
+    // locks it; these guards drop before the call observes anything.
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &zone.spaces, &view)
+        .with_zone(zone)
+        .unwrap();
+    let owed = || {
+        let root = portal.root(mm, 1).unwrap();
+        let mut rows = Vec::new();
+        root.observe_deferred_returns(&mut |row| rows.push(row.range));
+        rows
+    };
+    let mut munmap = call(MUNMAP, [VA, 8192, 0, 0, 0, 0]);
+    assert_eq!(
+        serve_delegated_anonymous(
+            &mut munmap,
+            &counters,
+            &task,
+            access,
+            region.table(),
+            &mut editor,
+            None,
+        ),
+        DelegatedAnonymous::Served
+    );
+    assert_eq!(owed(), [ReservationRange::new(VA, VA + 8192).unwrap()]);
+    // A peer's doorbell claims the MM's settlement and is out at its
+    // carrier: the claim is held, the root is free.
+    let claim = portal
+        .root(mm, 1)
+        .unwrap()
+        .claim_return_settlement(1)
+        .expect("the peer claims the settlement");
+    // MAP_FIXED anonymous over the owed range needs that return settled:
+    // the venue drives a settlement, which the peer already has in flight.
+    let mut frame = call(MMAP, [VA, 4096, 3, 0x32, u64::MAX, 0]);
+    assert!(matches!(
+        serve_delegated_anonymous(
+            &mut frame,
+            &counters,
+            &task,
+            access,
+            region.table(),
+            &mut editor,
+            None,
+        ),
+        DelegatedAnonymous::Settle(_)
+    ));
+    let ring = |_: &mut carrick_el1_abi::ReturnSettlementDoorbell| {
+        panic!("a held claim rings no second doorbell");
+    };
+    let source = zone
+        .space_entry(NonZeroU64::new(mm.raw()).unwrap())
+        .unwrap()
+        .live_notifications()
+        .unwrap();
+    let key = source.key(SpaceWaitCause::Reservations);
+    // The production probes, as both venues call them (the doorbell's on
+    // the first lap, the reprobe's after): each answers the settlement and
+    // publishes nothing, so the park's observation holds.
+    let observed = source.observe(SpaceWaitCause::Reservations);
+    assert_eq!(
+        carrick_el1::memory::drive_return_settlement(&task, access, region.table(), 0, ring),
+        carrick_el1::memory::SettlementProbe::Park(SpaceWaitCause::Reservations)
+    );
+    assert_eq!(
+        source.observe(SpaceWaitCause::Reservations),
+        observed,
+        "the doorbell's probe published the Reservations release it parks on: a self-funded rerun"
+    );
+    assert_eq!(
+        carrick_el1::memory::probe_parked_anonymous_edit(
+            &frame,
+            &task,
+            access,
+            region.table(),
+            index,
+            mm,
+            0,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+        ),
+        Some(Some(SpaceWaitCause::Reservations))
+    );
+    assert_eq!(
+        source.observe(SpaceWaitCause::Reservations),
+        observed,
+        "the reprobe published the Reservations release it parks on: a self-funded rerun"
+    );
+    // The venue, settlement first, parks it after one probe.
+    let mut cpu = FakeCpu::default();
+    let mut sched = Sched {
+        handoff: None,
+        zone,
+        slot,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters: &counters,
+    };
+    assert!(matches!(
+        edit_wait::park_anonymous_edit_with_allocator(
+            &mut sched,
+            &mut frame,
+            region.table(),
+            SpaceWaitCause::Reservations,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+            Some(&ring),
+        ),
+        Some(Served::Idle),
+    ));
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 1);
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 1);
+    assert_eq!(
+        source.observe(SpaceWaitCause::Reservations),
+        observed,
+        "the park's probe moved the release it cites"
+    );
+
+    // The peer's epilogue: the claim is released, then published through
+    // the zone's release venue. That is the wake.
+    assert!(region.table().release_return_settlement(claim));
+    access
+        .venue()
+        .unwrap()
+        .publish(source.reserve(SpaceWaitCause::Reservations));
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 0);
+    let switched = zone
+        .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    // SAFETY: switch_in_full assigned this exact record to the execution slot.
+    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    assert_eq!(context.native.pc, 0x1000);
+    sched.cpu.load(&mut frame, context);
+    // The replay's reprobe finds no settlement in flight and reruns the
+    // call, which drives the settlement itself.
+    assert_eq!(
+        edit_wait::park_anonymous_edit_with_allocator(
+            &mut sched,
+            &mut frame,
+            region.table(),
+            SpaceWaitCause::Reservations,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+            None,
+        ),
+        Some(Served::Returned { switched: false })
+    );
+    assert_eq!(frame.elr, 0x1000);
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_writes() {
     use carrick_el1::memory::{DelegatedAnonymous, serve_delegated_anonymous};
