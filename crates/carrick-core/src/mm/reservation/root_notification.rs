@@ -92,6 +92,9 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
         if let Some(venue) = spaces.venue() {
             return RootReleaseVenue::new(self, venue)?.lock_el1(index, mm, slot);
         }
+        // The source-free EL1 stand-in reaches published banks as the image
+        // does, by identity: a host test's metadata allocator hands out host
+        // addresses, so its table grows on the production provisioning path.
         #[cfg(any(test, feature = "host-test"))]
         {
             self.lock_using(
@@ -99,7 +102,7 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
                 mm,
                 RootStorageAccess {
                     banks: None,
-                    identity: cfg!(target_os = "none"),
+                    identity: true,
                 },
                 &NoRootWait,
                 RootHolder::El1Slot(slot).word(),
