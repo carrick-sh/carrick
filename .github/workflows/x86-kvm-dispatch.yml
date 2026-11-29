@@ -20,6 +20,13 @@ name: x86 KVM on demand
         description: Number of witness iterations
         type: number
         default: 20
+      base_ref:
+        description: >-
+          Witness only: a second branch or full SHA (the base). Both refs are
+          built on this one runner and the witness runs interleaved, one run
+          of each per round, for a paired A/B. Empty runs ref alone.
+        default: ""
+        type: string
   pull_request:
     paths:
       - .github/workflows/x86-kvm-dispatch.yml
@@ -28,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: x86-kvm-${{ github.event_name }}-${{ inputs.ref || github.event.pull_request.head.sha }}-${{ inputs.suite || 'test-kvm' }}-${{ inputs.filter }}
+  group: x86-kvm-${{ github.event_name }}-${{ inputs.ref || github.event.pull_request.head.sha }}-${{ inputs.suite || 'test-kvm' }}-${{ inputs.filter }}-${{ inputs.base_ref }}
   cancel-in-progress: false
 
 jobs:
@@ -50,6 +57,7 @@ jobs:
       SUITE: ${{ inputs.suite || 'test-kvm' }}
       FILTER: ${{ inputs.filter }}
       REPEAT: ${{ inputs.repeat }}
+      BASE_REF: ${{ inputs.base_ref }}
     steps:
       - name: Check hosted KVM
         run: |
@@ -90,6 +98,10 @@ jobs:
             } END {
               printf "CPU flags: vmx=%d svm=%d (logical CPUs)\n", count["vmx"], count["svm"]
             }' /proc/cpuinfo || return 75
+            # Hosted runners vary (AMD and Intel): name the CPU so two runs
+            # are compared only on like hosts.
+            awk -F': *' '/^vendor_id/ && !v { v = $2 } /^model name/ && !m { m = $2 }
+              END { printf "CPU vendor: %s\nCPU model: %s\n", v, m }' /proc/cpuinfo || return 75
             shopt -s nullglob
             local path
             for path in /sys/module/{kvm,kvm_intel,kvm_amd}/parameters/*; do
@@ -188,8 +200,24 @@ jobs:
                 ;;
               *) echo '::error::Unknown suite'; return 1 ;;
             esac
+            base=
+            if [[ -n "$BASE_REF" ]]; then
+              if [[ "$SUITE" != witness ]]; then
+                echo '::error::base_ref needs suite=witness (a paired A/B of one test)'
+                return 1
+              fi
+              if [[ "$BASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                base="$BASE_REF"
+              elif [[ "$BASE_REF" != -* ]] && git check-ref-format "refs/heads/$BASE_REF"; then
+                base="refs/heads/$BASE_REF"
+              else
+                echo '::error::Expected base_ref to be a branch name or full commit SHA in this repository'
+                return 1
+              fi
+            fi
             printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
-            printf 'Suite %s, checkout %s\n' "$SUITE" "$ref"
+            printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
+            printf 'Suite %s, checkout %s, base %s\n' "$SUITE" "$ref" "${base:-none}"
           }
           status=0
           record target.log validate || status=$?
@@ -210,6 +238,23 @@ jobs:
           timing Checkout "$(($(date +%s) - $(cat "$RUNNER_TEMP/kvm-action-start")))"
           if [[ -d .git ]]; then record head.log git rev-parse HEAD; fi
           date +%s > "$RUNNER_TEMP/kvm-action-start"
+
+      # The paired A/B's base: its own tree (and so its own target
+      # directory) inside the workspace, which the head's Cargo workspace
+      # does not include.
+      - name: Checkout base revision
+        id: checkout_base
+        if: steps.target.outputs.base != ''
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.target.outputs.base }}
+          path: .ab-base
+          persist-credentials: false
+      - name: Record base SHA
+        if: ${{ always() && steps.checkout_base.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          record base-head.log git -C .ab-base rev-parse HEAD
 
       - name: Install just
         id: install
@@ -253,6 +298,13 @@ jobs:
           timing 'Run KVM lane' "$SECONDS"
           exit "$status"
 
+      - name: Install the base's Rust toolchain
+        if: env.SUITE == 'witness' && env.BASE_REF != ''
+        working-directory: .ab-base
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          record toolchain.log just ci-toolchain
+
       - name: Build and select witness
         if: env.SUITE == 'witness'
         run: |
@@ -260,27 +312,40 @@ jobs:
           trap 'timing "Build and select witness" "$SECONDS"' EXIT
           record stress-install.log sudo apt-get update
           record stress-install.log sudo apt-get install -y stress-ng
-          # Same static musl hello fixture as just test-kvm (for M2).
-          RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie' \
-            record witness-build.log cargo build --release \
-              --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
-              --target x86_64-unknown-linux-musl
-          platform_features=$(just --evaluate _platform_features)
-          selections=$(just xtask test-lanes args --lane kvm --platform-features "$platform_features")
-          matches=0
-          while IFS= read -r selection; do
-            [[ -n "$selection" ]] || continue
-            read -r -a args <<< "$selection"
-            record witness-list.log cargo test --locked "${args[@]}" -- --list > "$RUNNER_TEMP/witness-list"
-            count=$(awk -v name="$FILTER: test" '$0 == name { count++ } END { print count+0 }' "$RUNNER_TEMP/witness-list")
-            if (( count > 0 )); then
-              matches=$((matches + count))
-              printf '%s\n' "$selection" > "$RUNNER_TEMP/witness-selection"
-            fi
-          done <<< "$selections"
-          if (( matches != 1 )); then
-            record witness-selection.log printf '::error::Witness name must select exactly one KVM test (found %s)\n' "$matches"
-            exit 1
+          # One side: its tree, and its name in the logs (head or base). The
+          # selection is the cargo test arguments that pick exactly one KVM
+          # test named $FILTER, built ahead of the timed runs.
+          select_side() {
+            local side=$1 tree=$2 platform_features selections selection count matches=0
+            local -a args
+            (
+              cd "$tree" || exit 1
+              # Same static musl hello fixture as just test-kvm (for M2).
+              RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie' \
+                record "witness-build-$side.log" cargo build --release \
+                  --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
+                  --target x86_64-unknown-linux-musl || exit 1
+              platform_features=$(just --evaluate _platform_features) || exit 1
+              selections=$(just xtask test-lanes args --lane kvm --platform-features "$platform_features") || exit 1
+              while IFS= read -r selection; do
+                [[ -n "$selection" ]] || continue
+                read -r -a args <<< "$selection"
+                record "witness-list-$side.log" cargo test --locked "${args[@]}" -- --list > "$RUNNER_TEMP/witness-list-$side" || exit 1
+                count=$(awk -v name="$FILTER: test" '$0 == name { count++ } END { print count+0 }' "$RUNNER_TEMP/witness-list-$side")
+                if (( count > 0 )); then
+                  matches=$((matches + count))
+                  printf '%s\n' "$selection" > "$RUNNER_TEMP/witness-selection-$side"
+                fi
+              done <<< "$selections"
+              if (( matches != 1 )); then
+                record witness-selection.log printf '::error::Witness name must select exactly one KVM test on %s (found %s)\n' "$side" "$matches"
+                exit 1
+              fi
+            )
+          }
+          select_side head . || exit 1
+          if [[ -n "$BASE_REF" ]]; then
+            select_side base .ab-base || exit 1
           fi
 
       - name: Repeat witness under CPU load
@@ -291,7 +356,9 @@ jobs:
           CARRICK_ALLOW_LOAD: "1"
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
-          read -r -a args < "$RUNNER_TEMP/witness-selection"
+          sides=(head)
+          declare -A tree=([head]=. [base]=.ab-base)
+          if [[ -n "$BASE_REF" ]]; then sides=(head base); fi
           fifo="$RUNNER_TEMP/kvm-stress.fifo"
           mkfifo "$fifo"
           tee -a "$logs/stress.log" < "$fifo" &
@@ -310,26 +377,58 @@ jobs:
           trap cleanup EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
-          passed=0
-          failed=0
+          declare -A passed=() failed=()
+          for side in "${sides[@]}"; do passed[$side]=0; failed[$side]=0; done
+          # Round i runs every side once. With a base the order alternates
+          # (head first on odd rounds, base first on even), so drift and
+          # load hit both sides alike.
+          printf 'round\tside\tresult\tms\n' > "$logs/ab.tsv"
           for ((i=1; i<=REPEAT; i++)); do
-            log="tests-witness-$i.log"
-            if kill -0 "$load" 2>/dev/null &&
-               record "$log" cargo test --locked "${args[@]}" \
-                 -- --exact --include-ignored "$FILTER" &&
-               awk '/^test result: / { passed += $4; failed += $6 }
-                    END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
-               kill -0 "$load" 2>/dev/null; then
-              ((passed+=1))
-              record iterations.log printf 'Iteration %s passed\n' "$i"
-            else
-              ((failed+=1))
-              record iterations.log printf 'Iteration %s failed\n' "$i"
-              if ! kill -0 "$load" 2>/dev/null; then break; fi
-            fi
+            order=("${sides[@]}")
+            if (( ${#sides[@]} == 2 && i % 2 == 0 )); then order=(base head); fi
+            for side in "${order[@]}"; do
+              read -r -a args < "$RUNNER_TEMP/witness-selection-$side"
+              if (( ${#sides[@]} == 1 )); then log="tests-witness-$i.log"; else log="tests-witness-$side-$i.log"; fi
+              started=$(date +%s%N)
+              if kill -0 "$load" 2>/dev/null &&
+                 (cd "${tree[$side]}" && record "$log" cargo test --locked "${args[@]}" \
+                   -- --exact --include-ignored "$FILTER") &&
+                 awk '/^test result: / { passed += $4; failed += $6 }
+                      END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
+                 kill -0 "$load" 2>/dev/null; then
+                result=pass
+                passed[$side]=$((passed[$side] + 1))
+              else
+                result=fail
+                failed[$side]=$((failed[$side] + 1))
+              fi
+              ms=$(( ($(date +%s%N) - started) / 1000000 ))
+              printf '%s\t%s\t%s\t%s\n' "$i" "$side" "$result" "$ms" >> "$logs/ab.tsv"
+              record iterations.log printf 'Iteration %s %s %sed (%s ms)\n' "$i" "$side" "$result" "$ms"
+              if [[ $result == fail ]] && ! kill -0 "$load" 2>/dev/null; then break 2; fi
+            done
           done
-          record iterations.log printf 'Iterations requested: %s, passed: %s, failed: %s\n' "$REPEAT" "$passed" "$failed"
-          (( passed == REPEAT && failed == 0 ))
+          status=0
+          for side in "${sides[@]}"; do
+            record iterations.log printf 'Iterations requested: %s, %s passed: %s, failed: %s\n' \
+              "$REPEAT" "$side" "${passed[$side]}" "${failed[$side]}"
+            # Wall time per run (cargo's test-binary start included), over
+            # every run of the side, pass or fail.
+            record iterations.log awk -F'\t' -v side="$side" '
+              NR > 1 && $2 == side { ms[++n] = $4 }
+              END {
+                if (!n) { printf "%s timing: no runs\n", side; exit }
+                for (i = 2; i <= n; i++) for (j = i; j > 1 && ms[j-1] > ms[j]; j--) { t = ms[j]; ms[j] = ms[j-1]; ms[j-1] = t }
+                p50 = ms[int((n + 1) / 2)]; k = int(0.9 * n + 0.999); if (k < 1) k = 1
+                printf "%s timing: runs %d, median %d ms, p90 %d ms\n", side, n, p50, ms[k]
+              }' "$logs/ab.tsv"
+            if (( passed[$side] != REPEAT || failed[$side] != 0 )); then status=1; fi
+          done
+          if (( ${#sides[@]} == 2 )); then
+            record iterations.log printf 'Paired A/B: head %s vs base %s, %s rounds, alternating order\n' \
+              "$(cat "$logs/head.log")" "$(cat "$logs/base-head.log")" "$REPEAT"
+          fi
+          exit "$status"
 
       - name: Summarize host and Cargo test population
         id: population
@@ -382,7 +481,7 @@ jobs:
           timing 'Summarize test population' "$SECONDS"
           {
             printf '## x86 KVM — %s\n\n```text\n' "$SUITE"
-            for file in host.log timing.log head.log population.log iterations.log; do
+            for file in host.log timing.log head.log base-head.log population.log iterations.log; do
               if [[ -f "$logs/$file" ]]; then cat "$logs/$file"; fi
             done
             printf '```\n'
