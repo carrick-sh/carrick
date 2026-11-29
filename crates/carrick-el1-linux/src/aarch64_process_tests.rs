@@ -4899,6 +4899,7 @@ fn a_bare_fork_errno_is_counted_at_the_boundary() {
 /// After the sibling's release, the rerun runs the owed abort first and
 /// then forks. Two live threads, through production `ProcessNative::fork`.
 #[test]
+#[allow(clippy::disallowed_methods)] // VM-free sibling holding the parent's editor.
 fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
     use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
     let fixture = Fixture::new(0x10000, asid(1));
