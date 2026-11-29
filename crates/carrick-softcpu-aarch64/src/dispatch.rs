@@ -160,6 +160,12 @@ pub trait ExecuteBlock {
     ) -> Result<usize, Self::Error>;
 }
 
+/// An [`ExecuteBlock`] implementation that can create a fresh sibling
+/// executor for an additional soft vCPU.
+pub trait SpawnExecutor: ExecuteBlock + Sized {
+    fn spawn(&self) -> Result<Self, Self::Error>;
+}
+
 /// Why `run` returned. `cpu` holds the exact state at that point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop<E> {
