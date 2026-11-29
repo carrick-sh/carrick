@@ -807,7 +807,7 @@ fn el1_wakes_any_count_and_exactly_that_many() {
 
 /// #3191: a wake delivers the waking entry's index verbatim, all 32 bits.
 /// An entry's index is the caller's word: the x86 child wait parks its
-/// wake result there (`ChildWaitResult::to_slot`, a negative errno has the
+/// wake result there (`WakeRetval::to_slot`, a negative errno has the
 /// top bit set). The wake chain once borrowed bit 31 as its waitv flag and
 /// panicked on such an index ("a futex_waitv index fits below the waitv
 /// flag"), a CPL0 kernel panic under `wait4` on KVM. Both the EL1 wake

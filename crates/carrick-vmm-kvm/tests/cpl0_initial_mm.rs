@@ -3212,16 +3212,26 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
                         match claim {
                             // Collected: the waker owns the waiter and is
                             // placing it, which waits for this lock.
+                            // Collection sets it under the bucket and then
+                            // releases the bucket, so only a state that lasts
+                            // 50 ms counts: the bucket still held then means
+                            // the waker is placing under it, which #3191
+                            // forbids.
                             Claim::Transferring { .. } => {
-                                if factory.fixture_futex_bucket_held(bucket).expect("bucket") {
-                                    // #3191: placement never runs under the
-                                    // waiter's futex bucket.
-                                    return Waited::UnderBucket;
-                                }
-                                let since = *held_since.get_or_insert(now);
+                                let state =
+                                    if factory.fixture_futex_bucket_held(bucket).expect("bucket") {
+                                        Waited::UnderBucket
+                                    } else {
+                                        Waited::BucketReleased
+                                    };
+                                let since = match &held_since {
+                                    Some((seen, since)) if *seen == state => *since,
+                                    _ => now,
+                                };
                                 if now - since >= std::time::Duration::from_millis(50) {
-                                    return Waited::BucketReleased;
+                                    return state;
                                 }
+                                held_since = Some((state, since));
                             }
                             Claim::Parked { .. } => held_since = None,
                             _ => return Waited::No,
