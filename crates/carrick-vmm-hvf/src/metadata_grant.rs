@@ -2122,6 +2122,18 @@ fn service_native_cow_supply(
     {
         return Ok(denied);
     }
+    // A native (ring-forked) child has no host task state: the native fault
+    // service supplies its pages at a service boundary, as it does the
+    // child's own writes (#2976). Only a root has the authority below.
+    {
+        let stock = custody.fork_stock.lock();
+        if stock.owner.is_quarantined(window.operation.mm) {
+            return Ok(denied);
+        }
+        if stock.owner.child_owner(window.operation.mm).is_some() {
+            return Ok([carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]);
+        }
+    }
     let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
         return Ok(denied);
     };

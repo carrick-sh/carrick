@@ -767,6 +767,12 @@ pub const METADATA_GRANT_ERR_OVERLAP: u64 = 4;
 /// Metadata grant hypercall outcome: extent alignment violation.
 pub const METADATA_GRANT_ERR_ALIGNMENT: u64 = 5;
 
+/// COW supply hypercall outcome: the MM is a native (ring-forked) child,
+/// whose copy-on-write pages the native fault service supplies at a service
+/// boundary, as it does the child's own writes. The host supplied nothing;
+/// the caller retains its copy and submits the published selection (#2976).
+pub const METADATA_GRANT_ERR_NATIVE_SERVICE: u64 = 6;
+
 // The guest-facing control syscall constants live in the dependency-free
 // leaf crate that signed fixtures build against (#891); this crate re-exports
 // them so host and EL1 code keep one spelling. The assertions pin the ABI

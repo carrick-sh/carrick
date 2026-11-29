@@ -1323,8 +1323,18 @@ impl ForkStockCrossing for HvcForkStockCrossing {
     fn cross_cow_supply(&self, address: UserVa, cpu: u64) -> Result<(), NativeProcessError> {
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {
-            carrick_el1::isa::aarch64::cross_hvc_cow_supply(address.raw(), cpu)
-                .map_err(|_| NativeProcessError::Fault)
+            // A native child's page is the native fault service's to supply:
+            // the copy needs that supply, it has not failed (#2976).
+            carrick_el1::isa::aarch64::cross_hvc_cow_supply(address.raw(), cpu).map_err(|refusal| {
+                match refusal {
+                    carrick_el1::isa::aarch64::CowSupplyRefusal::NativeService => {
+                        NativeProcessError::NeedsSupply
+                    }
+                    carrick_el1::isa::aarch64::CowSupplyRefusal::Denied => {
+                        NativeProcessError::Fault
+                    }
+                }
+            })
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {
@@ -1601,18 +1611,32 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         // selection, and a denial otherwise, which the crossing reads as
         // its own failure. So this venue has no `EditorHeld` (#3096), and
         // its refusal keeps the lane's one reading.
-        self.slots
+        let slot = self
+            .slots
             .grant(usize::from(self.slot.raw()))
-            .ok_or(NativeProcessError::Stale)?
+            .ok_or(NativeProcessError::Stale)?;
+        match slot
             .supply_cow_selection(window, || {
                 self.crossing
                     .cross_cow_supply(UserVa::new(window.fault_page), cpu)
             })
-            .map_err(|refusal| {
-                carrick_core::mm::transaction::VenueRefusal::Failed(
-                    NativeProcessError::from_cow_supply(refusal),
-                )
-            })
+            .map_err(NativeProcessError::from_cow_supply)
+        {
+            // A native child's page (#2976): the native fault service
+            // supplies it, as it does the child's own write. A copy that may
+            // not prepare asks for preparation; preparation publishes the
+            // selection, and the caller retains its operation while that
+            // service serves it, exactly as `supply_backing` does.
+            Err(NativeProcessError::NeedsSupply) if self.allow_backing => Err(if slot
+                .publish_cow_fault_selection(window.operation.sequence.get(), window)
+            {
+                NativeProcessError::SupplySelected
+            } else {
+                NativeProcessError::Busy
+            }
+            .into()),
+            result => result.map_err(carrick_core::mm::transaction::VenueRefusal::Failed),
+        }
     }
 
     fn supply_backing(
@@ -2994,12 +3018,21 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             };
             let slot = slots.grant(usize::from(self.slot.raw()))?;
             let mm = self.task.mm.key.load(Ordering::Acquire);
-            let (sequence, _) = slot.pending_fault_selection(mm, address.raw())?;
+            // A backing selection is a missing page; a COW selection (a
+            // native child's inherited page, #2976) is a write the live leaf
+            // refuses.
+            let (sequence, cause) = slot
+                .pending_fault_selection(mm, address.raw())
+                .map(|(sequence, _)| (sequence, carrick_guest_arch::FaultCause::Translation))
+                .or_else(|| {
+                    slot.pending_cow_fault_selection(mm, address.raw())
+                        .map(|(sequence, _)| (sequence, carrick_guest_arch::FaultCause::Permission))
+                })?;
             Some((
                 carrick_guest_arch::FaultInfo {
                     address,
                     access: carrick_guest_arch::Access::Write,
-                    cause: carrick_guest_arch::FaultCause::Translation,
+                    cause,
                 },
                 NonZeroU64::new(sequence)?,
             ))
