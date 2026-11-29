@@ -2770,6 +2770,76 @@ fn delegated_mremap_shapes_stay_root_owned() {
     );
 }
 
+/// #3294: a root reservation outside the mmap arena (a private mapping
+/// hinted above 1 TiB, Go's heap shape on arm64) has no host row, so the
+/// root, not the host, serves its `mremap`. The venue follows whoever maps
+/// the source, never the layout window: a shrink retires the tail from the
+/// root node and a same-size call keeps it; no host row appears. (Red
+/// before: the host served the shrink and demoted the root node into a
+/// host row.) In-place growth is refused by the root model's outside-layout
+/// rule; that is #3364, not claimed here.
+#[test]
+fn delegated_mremap_of_a_root_reservation_outside_the_arena_stays_root_owned() {
+    const HIGH: u64 = 0x6415_3400_0000;
+    const OUTSIDE_FLAGS: u32 =
+        ANON_FLAGS | carrick_el1_abi::ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT.bits();
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = Root::admit(&dispatcher);
+    let arena = dispatcher.mem().lock().layout;
+    assert!(
+        HIGH >= arena.mmap_base.saturating_add(arena.mmap_size),
+        "the witness's reservation must lie outside the arena"
+    );
+    let mut memory = CountingMmapMemory::new(HIGH, (8 * PAGE) as usize);
+    // The production placement: a free hint outside the arena becomes a
+    // root reservation, with no host row.
+    let high = anon_mmap(&mut dispatcher, &mut memory, HIGH, 4 * PAGE);
+    assert_eq!(high, HIGH);
+    assert_eq!(
+        root.node(high),
+        Some((high, high + 4 * PAGE, true, OUTSIDE_FLAGS))
+    );
+    assert!(host_owns_no_anonymous_row(
+        &dispatcher,
+        HIGH,
+        HIGH + 8 * PAGE
+    ));
+    memory.write_bytes(high, b"high").unwrap();
+
+    // Shrink: Linux returns `old_address` and the tail is gone.
+    assert_eq!(
+        mremap(
+            &mut dispatcher,
+            &mut memory,
+            [high, 4 * PAGE, 2 * PAGE, 0, 0]
+        ),
+        DispatchOutcome::Returned { value: high as i64 }
+    );
+    assert_eq!(
+        root.node(high),
+        Some((high, high + 2 * PAGE, true, OUTSIDE_FLAGS))
+    );
+    assert_eq!(root.node(high + 2 * PAGE), None);
+    // A same-size call returns `old_address` and leaves the node as it is.
+    assert_eq!(
+        mremap(
+            &mut dispatcher,
+            &mut memory,
+            [high, 2 * PAGE, 2 * PAGE, 0, 0]
+        ),
+        DispatchOutcome::Returned { value: high as i64 }
+    );
+    assert_eq!(
+        root.node(high),
+        Some((high, high + 2 * PAGE, true, OUTSIDE_FLAGS))
+    );
+    assert_eq!(memory.read_bytes(high, 4).unwrap(), b"high");
+    assert!(
+        host_owns_no_anonymous_row(&dispatcher, HIGH, HIGH + 8 * PAGE),
+        "mremap of a root reservation outside the arena demoted it into a host row"
+    );
+}
+
 /// mremap(2) shrinks before it asks for one mapping (#3171, the native
 /// oracle on #3165): a shrink whose old range spans mappings of different
 /// protections and a hole returns `old_address` and retires the whole tail;
