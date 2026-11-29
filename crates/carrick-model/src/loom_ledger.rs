@@ -5,8 +5,7 @@
 //! explorer step to account. Its actors tell the [`LoomLedger`] what they
 //! did instead, at the points that matter to I1: the read of the conditions
 //! a wait guards ([`LoomLedger::probe`]), a publication
-//! ([`LoomLedger::publish`]), a send ([`LoomLedger::notify`] or
-//! [`ModelIrq::send`]), and a park. Each is accounted on H0's
+//! ([`LoomLedger::publish`]), a send ([`ModelIrq::send`]), and a park. Each is accounted on H0's
 //! [`WaitLedger`] exactly as an explorer step is (`begin_step`, the
 //! production pair, then `account`), so the explorer's rules hold here
 //! unchanged: the ledger owns every epoch, a publication is a committed
@@ -23,8 +22,9 @@
 //!
 //! **Split sends go through this API only** (the #3181 ruling for S1). The
 //! publication is [`LoomLedger::publish`], and the send that delivers it is
-//! a bare wake between steps ([`ModelIrq::send`], [`LoomLedger::notify`]).
-//! A send with nothing owed is a spurious wake, and the send itself fails
+//! a bare wake between steps, [`ModelIrq::send`], the one send entry: it
+//! sets the target's pending bit as it wakes, so no send can pay a debt
+//! without the interrupt it stands for. A send with nothing owed is a spurious wake, and the send itself fails
 //! the execution (I4, `WakeWithoutPublication`), rather than leaving it to
 //! [`LoomLedger::finish`].
 //!
@@ -45,6 +45,14 @@
 //! the end state shows. A kick withdrawn before it publishes (a stealer
 //! that took the work it was for) owes nothing; one withdrawn after it
 //! published leaves its publication unsent, which I1 finds.
+//!
+//! **Stated limits.** The end check judges only what the actors report: a
+//! publisher that omits its ghost publication hides its own lost wake, so
+//! each model also asserts its production outcome directly (the scheduler's
+//! migration model does). Cycles are not judged here: H0's rejection of a
+//! two-step steal repeated forever (`a_two_step_steal_that_cancels_the_kick_starves_the_scan`)
+//! is its R4 over the explorer's graph, and a loom execution, being finite,
+//! can only show the lap that ends with a withdrawn send unpaid.
 //!
 //! It sits behind a `std` mutex, never a loom one: it is ghost state, so it
 //! adds no interleavings of its own, and each call is one indivisible step
@@ -143,8 +151,7 @@ impl LoomLedger {
     /// `actor` published what `wait` guards: the production call before it
     /// changed the shared state (so this is no heartbeat), and the wait's
     /// revision moves to the next one. The send that delivers it is
-    /// separate ([`Self::notify`], or a [`ModelIrq::send`]); one that never
-    /// comes is what I1 finds.
+    /// separate ([`ModelIrq::send`]); one that never comes is what I1 finds.
     pub fn publish(&self, actor: usize, wait: WaitId) {
         self.with(|inner| {
             let revision = inner.ledger.epoch(wait).saturating_add(1);
@@ -156,12 +163,6 @@ impl LoomLedger {
                 |ledger| ledger.advance_to(wait, revision),
             ));
         });
-    }
-
-    /// The production send of `wait`'s wake: every actor parked on it is
-    /// woken. It must deliver a publication still owed a send.
-    pub fn notify(&self, wait: WaitId) {
-        self.with(|inner| raise(inner.send(wait)));
     }
 
     /// I1 at the end of an execution: nobody sleeps past a publication with
@@ -393,72 +394,101 @@ mod tests {
         ledger.finish();
     }
 
-    // The two scheduler shapes H0 judges (#3181's R4 known answers
-    // `a_one_shot_steal_that_clears_a_moot_kick_is_live` and
-    // `a_two_step_steal_that_cancels_the_kick_starves_the_scan`), as a loom
-    // execution reports them. Actor 0 is the producer, 1 the idle scan, 2
-    // the stealer; the work is published on the scan's vector wait.
+    /// The kick shapes of H0's R4 answers, driven as a loom execution
+    /// reports them: the scan (actor 1) halts on its vector wait; a kick is
+    /// armed when a producer queues work for it and publishes and sends
+    /// only when it runs while still armed; a stealer (actor 2) that takes
+    /// the work disarms it.
+    struct Kick<'a> {
+        ledger: &'a LoomLedger,
+        irq: ModelIrq<'a>,
+        queued: bool,
+        armed: bool,
+    }
 
-    /// Accept: the scan halts on an empty queue; a producer queues a thread
-    /// and owes the scan a kick, a one-shot stealer takes the thread and
-    /// withdraws the kick before it publishes (moot: the work it was for is
-    /// gone), and a later put publishes and sends its own kick, which wakes
-    /// the scan. Nothing is left owed.
+    impl<'a> Kick<'a> {
+        fn new(ledger: &'a LoomLedger) -> Self {
+            Self {
+                ledger,
+                irq: ModelIrq::new(ledger),
+                queued: false,
+                armed: false,
+            }
+        }
+        /// The scan's pass on an empty queue: drain, probe, find nothing,
+        /// halt. Returns whether it sleeps.
+        fn scan_sleeps(&self) -> bool {
+            assert!(!self.queued, "the scan would take the queued work");
+            self.irq.drain(1);
+            self.irq.probe(1);
+            self.irq.halt(1)
+        }
+        /// A producer (actor 0) queues work and owes the scan a kick.
+        fn queue(&mut self) {
+            self.queued = true;
+            self.armed = true;
+        }
+        /// The kick runs: it publishes and sends only while still armed.
+        fn kick(&mut self, by: usize) {
+            if core::mem::take(&mut self.armed) {
+                self.ledger.publish(by, ModelIrq::wait(1));
+                self.irq.send(1);
+            }
+        }
+        /// A one-shot stealer takes the work and disarms its moot kick.
+        fn steal(&mut self) {
+            assert!(core::mem::take(&mut self.queued));
+            self.armed = false;
+        }
+    }
+
+    /// Accept (H0's `a_one_shot_steal_that_clears_a_moot_kick_is_live`):
+    /// the stealer takes the work and clears its kick before the kick
+    /// runs, so the kick publishes nothing and the scan sleeps on with
+    /// nothing owed; a later put brings its own kick, which wakes it.
     #[test]
     fn a_stealer_cancelling_a_moot_kick_is_accepted() {
         let ledger = LoomLedger::new();
-        let irq = ModelIrq::new(&ledger);
-        irq.drain(1);
-        irq.probe(1);
-        assert!(irq.halt(1));
-        // Producer: queue, owe a kick (not yet published). Stealer: take
-        // the thread and withdraw that kick. No ledger call: no
-        // publication was made, so none is owed.
+        let mut k = Kick::new(&ledger);
+        assert!(k.scan_sleeps());
+        k.queue();
+        k.steal();
+        k.kick(0);
+        assert!(!runnable(&ledger, 1), "the moot kick sent nothing");
         ledger.finish();
-        assert!(!runnable(&ledger, 1), "the moot kick woke nobody");
-        // The later put brings its own kick.
-        ledger.publish(0, ModelIrq::wait(1));
-        irq.send(1);
-        assert!(runnable(&ledger, 1));
-        ledger.finish();
-        // The scan's next pass: drained, probed at the new epoch, halted on
-        // an empty queue again (it took the put's thread).
-        irq.drain(1);
-        irq.probe(1);
-        assert!(irq.halt(1));
+        k.queue();
+        k.kick(0);
+        assert!(runnable(&ledger, 1), "the put's kick wakes the scan");
         ledger.finish();
     }
 
-    /// Reject: the scan halts; the producer requeues the thread and
-    /// publishes it for the scan; a stealer takes it, cancels the kick's
-    /// send, and restores the thread to the queue with no kick of its own.
-    /// The thread is queued, the scan sleeps past the publication, and no
-    /// send is left to wake it: I1 at the end of the execution.
+    /// Reject (the lap H0's `a_two_step_steal_that_cancels_the_kick_starves_the_scan`
+    /// repeats, and H0's `a_kick_withdrawn_before_it_runs_is_a_lost_wakeup`):
+    /// the producer's kick has published and its send is in flight; a
+    /// stealer takes the work, cancels that send, and restores the work to
+    /// the queue without paying a kick of its own. The work is queued, the
+    /// scan sleeps past the publication, and nothing is left to send: I1.
+    /// The same steal is live once the restore pays its kick.
     #[test]
     fn a_two_step_steal_is_rejected() {
         let message = panics_with(|| {
             let ledger = LoomLedger::new();
-            let irq = ModelIrq::new(&ledger);
-            irq.drain(1);
-            irq.probe(1);
-            assert!(irq.halt(1));
-            // Producer: the requeue made the thread visible, so it
-            // publishes it for the scan. Stealer: take, cancel the send,
-            // restore (no publication, no send).
+            let k = Kick::new(&ledger);
+            assert!(k.scan_sleeps());
+            // The producer's kick published; the stealer cancels its send
+            // (the `send` never happens), takes the work, and restores it.
             ledger.publish(0, ModelIrq::wait(1));
             ledger.finish();
         });
         assert!(message.starts_with("I1: "), "{message}");
-        // The restore's own kick, published and sent, wakes the scan: the
-        // same steal is live once the restore owes and pays its kick.
         let ledger = LoomLedger::new();
-        let irq = ModelIrq::new(&ledger);
-        irq.drain(1);
-        irq.probe(1);
-        assert!(irq.halt(1));
+        let mut k = Kick::new(&ledger);
+        assert!(k.scan_sleeps());
         ledger.publish(0, ModelIrq::wait(1));
-        ledger.publish(2, ModelIrq::wait(1));
-        irq.send(1);
+        // Take, cancel the producer's send, restore: the restore re-arms
+        // the kick, and it runs.
+        k.queue();
+        k.kick(2);
         assert!(runnable(&ledger, 1));
         ledger.finish();
     }
