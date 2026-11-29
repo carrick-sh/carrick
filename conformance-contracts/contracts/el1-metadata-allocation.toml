@@ -30,8 +30,10 @@
 # bin and two block budgets below are unchanged.
 # #3257 / #3262: the fit arithmetic is checked, so an alignment that runs past
 # the top of the address space (a 2 GiB alignment at the x86 CPL0 heap,
-# 0xffff_ffff_a800_0000) does not fit instead of wrapping; the split reuses
-# the prefix the selection computed. Two witnesses pin the two-head rule's
+# 0xffff_ffff_a800_0000) does not fit instead of wrapping; the arithmetic is
+# one function, fit_prefix, and the split reuses the prefix the selection
+# computed. Today's two-head search never reaches that case (the request's
+# class is above every block), so the witness calls fit_prefix directly. Two witnesses pin the two-head rule's
 # known misses (a fitting block behind a smaller head of its class, and one a
 # class below the worst-case class), each answering None in at most two
 # inspections; #3272 (exact small classes plus an ordered large set) is the

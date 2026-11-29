@@ -1230,9 +1230,10 @@ mod tests {
 
         let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
         assert_eq!(found, None, "the known miss (#3272)");
-        assert!(
-            metrics.blocks_inspected <= 2,
-            "a miss costs at most two inspections: {metrics:?}"
+        // Exactly the class's smaller head; no next class holds a block.
+        assert_eq!(
+            metrics.blocks_inspected, 1,
+            "the miss inspects only its class head: {metrics:?}"
         );
     }
 
@@ -1252,7 +1253,9 @@ mod tests {
 
         let (found, metrics) = alloc.allocate_with_metrics(REQUEST, 16);
         assert_eq!(found, None, "the known miss (#3272)");
-        assert!(metrics.blocks_inspected <= 2, "{metrics:?}");
+        // The fitting block's class is below the searched one: nothing is
+        // inspected.
+        assert_eq!(metrics.blocks_inspected, 0, "{metrics:?}");
     }
 
     /// While a larger class holds a block (which always fits), a request
@@ -1280,10 +1283,8 @@ mod tests {
         let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
         assert_eq!(found, Some(large));
         assert!(metrics.bins_checked <= 2, "bins_checked bound: {metrics:?}");
-        assert!(
-            metrics.blocks_inspected <= 2,
-            "blocks_inspected bound: {metrics:?}"
-        );
+        // The class head, which does not fit, then the larger class's head.
+        assert_eq!(metrics.blocks_inspected, 2, "blocks_inspected: {metrics:?}");
     }
 
     /// The fit arithmetic both allocation sites share answers "no fit" for
