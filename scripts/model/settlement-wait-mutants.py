@@ -4,10 +4,17 @@
 Usage: scripts/model/settlement-wait-mutants.py <mutant>
 Applies one exact, unique replacement to the checkout and prints the file it
 changed; restore it with `git checkout -- <file>`. Each mutant names the PR's
-claim it breaks; the witness that must catch it is
-`anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host`
-(carrick-el1-linux). The settlement-wait model's own mutants (the rejected
-constructions) are in `crates/carrick-model/src/settlement_wait.rs`.
+claim it breaks. The witnesses that must catch them:
+- ARM venue, every mutant:
+  `anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host`
+  (carrick-el1-linux --lib);
+- x86 venue on KVM, `doorbell-under-root` and `claim-any-root` (exit 96):
+  `production_anonymous_mmap_parks_on_a_held_settlement_claim_until_its_epilogue`
+  (carrick-vmm-kvm --test cpl0_initial_mm). x86 reruns a woken call from its
+  doorbell lap, so its reprobe is reached only after a failed park recheck,
+  and `reprobe-under-root` is the ARM witness's alone.
+The settlement-wait model's own mutants (the rejected constructions) are in
+`crates/carrick-model/src/settlement_wait.rs`.
 """
 import sys
 name = sys.argv[1]
