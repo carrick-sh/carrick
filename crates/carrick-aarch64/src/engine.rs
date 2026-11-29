@@ -37,6 +37,7 @@ use carrick_hal::{
     SyscallTrap, ThreadedEngine, TrapError,
 };
 use carrick_mem::memory::AddressSpace;
+use carrick_mmu_core::LeafRead;
 use carrick_mmu_core::aarch64::{
     LiveDescriptorOwner, PageTableApplyOutcome, PageTableError, PageTableManager, PtOp,
     TerminalRule, UserLeafAccess,
@@ -2963,7 +2964,10 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             return true;
         };
         let descriptor = carrick_mmu_core::aarch64::terminal_descriptor(walk);
-        carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(descriptor, access)
+        match ::carrick_mmu_core::aarch64::StableLeaf::read(descriptor) {
+            LeafRead::Settled(leaf) => leaf.permits_host_buffer(access),
+            LeafRead::InFlight => true,
+        }
     }
 
     fn el1_private_range_permits(
@@ -3058,7 +3062,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     engine
                         .diagnostic_fault_page_tables(page)
                         .map(|(_, walk)| carrick_mmu_core::aarch64::terminal_descriptor(walk))
-                        .is_some_and(host_buffer_leaf_has_no_live_output)
+                        .is_some_and(|word| {
+                            match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
+                                LeafRead::Settled(leaf) => leaf.is_absent() || leaf.is_retired(),
+                                LeafRead::InFlight => false,
+                            }
+                        })
                 },
                 |engine, start, len| {
                     authority
@@ -3084,16 +3093,17 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     .map(|(_, walk)| carrick_mmu_core::aarch64::terminal_descriptor(walk))
             };
             let live = descriptor(self);
-            let prepared = live
-                .is_some_and(carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private);
-            if (checked || prepared)
-                && live.is_some_and(|leaf| {
-                    !carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
-                        leaf,
-                        carrick_mmu_core::aarch64::LeafAccess::Write,
-                    )
-                })
-            {
+            let (prepared, permits) = match live {
+                Some(word) => match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
+                    LeafRead::Settled(leaf) => (
+                        leaf.is_prepared_private(),
+                        leaf.permits_host_buffer(carrick_mmu_core::aarch64::LeafAccess::Write),
+                    ),
+                    LeafRead::InFlight => (false, true),
+                },
+                None => (false, true),
+            };
+            if (checked || prepared) && !permits {
                 carrick_observability::probes::guest_internal_write_fault(
                     page,
                     4096,
@@ -3141,9 +3151,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 // read-only walk. Its completed publication needs no second
                 // plan; an unchanged prepared leaf still does.
                 if !committed
-                    && descriptor(self).is_some_and(
-                        carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private,
-                    )
+                    && descriptor(self).is_some_and(|word| {
+                        match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
+                            LeafRead::Settled(leaf) => leaf.is_prepared_private(),
+                            LeafRead::InFlight => false,
+                        }
+                    })
                 {
                     return Err(MemoryError::HostMap(
                         "prepared host write has no resident-fault plan".to_owned(),
@@ -3200,27 +3213,21 @@ fn prevalidate_host_write_page(
     backend: impl FnOnce() -> bool,
     untouched_root: impl FnOnce() -> bool,
 ) -> bool {
-    if live.is_some_and(|leaf| {
-        host_buffer_leaf_has_no_live_output(leaf)
-            || (carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private(leaf)
-                && carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
-                    leaf,
-                    carrick_mmu_core::aarch64::LeafAccess::Write,
-                ))
-    }) && untouched_root()
+    let Some(word) = live else {
+        return backend();
+    };
+    let leaf = match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
+        LeafRead::Settled(leaf) => leaf,
+        // The copy takes the exact-MM editor before using this leaf.
+        LeafRead::InFlight => return true,
+    };
+    let permits = leaf.permits_host_buffer(carrick_mmu_core::aarch64::LeafAccess::Write);
+    if (leaf.is_absent() || leaf.is_retired() || (leaf.is_prepared_private() && permits))
+        && untouched_root()
     {
         return true;
     }
-    if live.is_some_and(carrick_mmu_core::aarch64::terminal_descriptor_is_retired) {
-        return false;
-    }
-    backend()
-        && live.is_none_or(|leaf| {
-            carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
-                leaf,
-                carrick_mmu_core::aarch64::LeafAccess::Write,
-            )
-        })
+    !leaf.is_retired() && backend() && permits
 }
 
 /// Serve unbacked copyout pages with one grant per maximal contiguous run,
@@ -7297,6 +7304,21 @@ mod tests {
             assert!(prevalidate_host_write_page(Some(leaf), || false, || true));
             assert!(!prevalidate_host_write_page(Some(leaf), || false, || false));
         }
+    }
+
+    #[test]
+    fn relink_staged_copyout_leaves_validation_to_the_editor() {
+        // Invalid terminal with a retained output and the relink-staged tag.
+        let staged = (1_u64 << 60) | 0x8000;
+        assert_eq!(
+            ::carrick_mmu_core::aarch64::StableLeaf::read(staged),
+            LeafRead::InFlight
+        );
+        assert!(prevalidate_host_write_page(
+            Some(staged),
+            || panic!("staged leaf must bypass backend preflight"),
+            || panic!("staged leaf must bypass first-touch preflight"),
+        ));
     }
 
     #[test]
