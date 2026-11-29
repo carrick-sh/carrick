@@ -515,7 +515,7 @@ _test-loom-b *ARGS:
 # semantics signal beside the macOS job. Measured 2026-09-17 in the lima
 # aarch64 VM: 94 tests, 0 failures, ~5 s.
 test-kernel-semantics *ARGS:
-    {{_admit}} {{_cargo}} test -p carrick-kernel-example --tests {{ARGS}}
+    {{_admit}} {{_cargo}} test -p carrick-kernel-example --lib --tests {{ARGS}}
 
 # carrick-el1-linux's native-process tests (template, IPC wake, poll) are
 # gated off macOS, which refuses their EL1 metadata window, and the macOS

@@ -242,6 +242,21 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
         let mut declarations: BTreeMap<&str, (String, Option<String>)> = BTreeMap::new();
         if let Some(declared) = declared {
             for (key, value) in declared {
+                if key == "lib" {
+                    let valid = value.as_object().is_some_and(|table| {
+                        table.get("lane").and_then(Value::as_str) == Some("manual")
+                            && table
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .is_some_and(|r| !r.trim().is_empty())
+                    });
+                    if !valid {
+                        errors.push(format!(
+                            "{name}: test-lanes.lib must be {{ lane = \"manual\", reason }} with a non-empty reason"
+                        ));
+                    }
+                    continue;
+                }
                 let parsed = lane_declaration(value);
                 let Some((lane, reason)) = parsed else {
                     errors.push(format!(
@@ -582,22 +597,172 @@ pub fn linux_lib_errors(
     errors
 }
 
+/// Top-level justfile recipes (expanded via [`recipe_text`] alongside every
+/// `_test-unit-*` subrecipe) whose `-p <pkg> --lib` selections gate unit tests:
+/// - `test`: `linux-unit-arm` (`ubuntu-24.04-arm`), `linux-unit-x86` (`ubuntu-latest`) via `just test-shard-{a,b}`, and `macos-unit-{a,b}` (`macos-15`)
+/// - `test-kvm`: `x86-kvm-dispatch.yml` and `kernel-runtime.yml` (`kvm` profile)
+/// - `test-kernel-semantics`: `portable` (`ubuntu-latest`) and `kernel-linux-native` (`ubuntu-24.04-arm`)
+pub const UNIT_TEST_RECIPES: &[&str] = &["test", "test-kvm", "test-kernel-semantics"];
+
 /// Workspace packages that have a `lib` or `bin` target whose source directory
 /// contains `#[test]`, sorted by package name.
-pub fn unit_test_packages(_metadata: &Value) -> Vec<(String, PathBuf)> {
-    Vec::new()
+pub fn unit_test_packages(metadata: &Value) -> Vec<(String, PathBuf)> {
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for package in packages {
+        let name = package.get("name").and_then(Value::as_str).unwrap_or("");
+        let targets = package
+            .get("targets")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let target_has_tests = |kind: &str| {
+            targets.iter().find_map(|target| {
+                let is_kind = target
+                    .get("kind")
+                    .and_then(Value::as_array)
+                    .is_some_and(|kinds| kinds.iter().any(|k| k == kind));
+                if !is_kind {
+                    return None;
+                }
+                let src = target.get("src_path").and_then(Value::as_str)?;
+                let src_path = PathBuf::from(src);
+                let dir = match src_path.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir,
+                    _ => Path::new("."),
+                };
+                dir_has_test_attr(dir).then_some(src_path)
+            })
+        };
+        if let Some(src_path) = target_has_tests("lib").or_else(|| target_has_tests("bin")) {
+            found.push((name.to_owned(), src_path));
+        }
+    }
+    found.sort();
+    found
+}
+
+fn justfile_unit_subrecipes(justfile: &str) -> BTreeSet<&str> {
+    justfile
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix('@').unwrap_or(line);
+            if !line.starts_with("_test-unit-") {
+                return None;
+            }
+            let name = line.split([':', ' ', '\t']).next()?;
+            let rest = &line[name.len()..];
+            (rest.starts_with(':') || (rest.starts_with(' ') && rest.contains(':'))).then_some(name)
+        })
+        .collect()
 }
 
 /// Every package in `packages` whose lib/bin unit tests no lane runs.
 pub fn unit_test_errors(
-    _root: &Path,
-    _justfile: &str,
-    _workflow: &str,
-    _packages: &[(String, PathBuf)],
-    _platform_closure: &BTreeSet<String>,
-    _exempt: &BTreeSet<String>,
+    root: &Path,
+    justfile: &str,
+    workflow: &str,
+    packages: &[(String, PathBuf)],
+    platform_closure: &BTreeSet<String>,
+    exempt: &BTreeSet<String>,
 ) -> Vec<String> {
-    Vec::new()
+    let mut recipes: BTreeSet<&str> = UNIT_TEST_RECIPES.iter().copied().collect();
+    recipes.extend(justfile_unit_subrecipes(justfile));
+    let recipe_bodies: Vec<String> = recipes
+        .into_iter()
+        .filter_map(|recipe| recipe_text(root, justfile, recipe))
+        .collect();
+    let x86_commands = x86_job_commands(workflow).unwrap_or_default();
+    let mut errors = Vec::new();
+    for (package, src) in packages {
+        let in_closure = platform_closure.contains(package);
+        let in_recipe = recipe_bodies.iter().any(|text| {
+            text.lines().any(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                tokens
+                    .windows(2)
+                    .any(|w| w[0] == "-p" && w[1] == package.as_str())
+                    && tokens.contains(&"--lib")
+            })
+        });
+        let in_x86 = x86_commands.iter().any(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            tokens
+                .windows(2)
+                .any(|w| w[0] == "-p" && w[1] == package.as_str())
+        });
+        let is_exempt = exempt.contains(package);
+        if !in_closure && !in_recipe && !in_x86 && !is_exempt {
+            errors.push(format!(
+                "{package}: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `test-lanes.lib` manual exemption",
+                src.display()
+            ));
+        }
+    }
+    errors
+}
+
+fn lib_exemptions(metadata: &Value) -> BTreeMap<String, String> {
+    metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|package| {
+            let name = package.get("name").and_then(Value::as_str)?;
+            let lib = package
+                .pointer("/metadata/carrick/test-lanes/lib")
+                .and_then(Value::as_object)?;
+            if lib.get("lane").and_then(Value::as_str) != Some("manual") {
+                return None;
+            }
+            let reason = lib
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())?;
+            Some((name.to_owned(), reason.to_owned()))
+        })
+        .collect()
+}
+
+fn load_platform_closure(
+    root: &Path,
+    justfile_path: &Path,
+) -> Result<BTreeSet<String>, TestLanesError> {
+    let mut command = Command::new("just");
+    command
+        .current_dir(root)
+        .arg("--justfile")
+        .arg(justfile_path)
+        .arg("_platform_crates");
+    if std::env::var_os("CARRICK_XTASK_BIN").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        command.env("CARRICK_XTASK_BIN", exe);
+    }
+    let output = command.output().map_err(|source| TestLanesError::Io {
+        path: PathBuf::from("just"),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(TestLanesError::Check(format!(
+            "just _platform_crates failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tokens: Vec<&str> = stdout.split_whitespace().collect();
+    Ok(tokens
+        .windows(2)
+        .filter(|w| w[0] == "-p")
+        .map(|w| w[1].to_owned())
+        .collect())
 }
 
 /// The CI job that runs x86_64-only host tests (#1269): every other host-lane
@@ -874,8 +1039,10 @@ pub fn run(
         }
         TestLanesAction::Check { justfile } => {
             let path = root.join(&justfile);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|source| TestLanesError::Io { path, source })?;
+            let text = std::fs::read_to_string(&path).map_err(|source| TestLanesError::Io {
+                path: path.clone(),
+                source,
+            })?;
             errors.extend(coverage_errors(root, &text, &targets));
             let linux_libs = linux_only_libs(&metadata);
             errors.extend(linux_lib_errors(
@@ -892,6 +1059,18 @@ pub fn run(
                     source,
                 })?;
             errors.extend(x86_root_errors(&workflow, &x86_roots));
+            let unit_packages = unit_test_packages(&metadata);
+            let platform_closure = load_platform_closure(root, &path)?;
+            let lib_exempt = lib_exemptions(&metadata);
+            let exempt_names: BTreeSet<String> = lib_exempt.keys().cloned().collect();
+            errors.extend(unit_test_errors(
+                root,
+                &text,
+                &workflow,
+                &unit_packages,
+                &platform_closure,
+                &exempt_names,
+            ));
             let (bound, binding_errors) = contract_test_bindings(root, &targets);
             errors.extend(binding_errors);
             for (contract, binding, target) in &bound {
@@ -915,12 +1094,14 @@ pub fn run(
                 .collect();
             writeln!(
                 writer,
-                "test-lanes: {} test targets, all gated ({}); {} contract bindings name gated test targets; {} Linux-only libs in a Linux gate; {} x86_64-only roots in `{X86_HOST_JOB}`",
+                "test-lanes: {} test targets, all gated ({}); {} contract bindings name gated test targets; {} Linux-only libs in a Linux gate; {} x86_64-only roots in `{X86_HOST_JOB}`; {} unit-test packages ({} manual lib)",
                 targets.len(),
                 summary.join(" "),
                 bound.len(),
                 linux_libs.len(),
-                x86_roots.len()
+                x86_roots.len(),
+                unit_packages.len(),
+                lib_exempt.len(),
             )
             .map_err(io)?;
             for target in targets.iter().filter(|target| target.lane == "manual") {
@@ -930,6 +1111,13 @@ pub fn run(
                     target.package,
                     target.target,
                     target.reason.as_deref().unwrap_or("")
+                )
+                .map_err(io)?;
+            }
+            for (package, reason) in &lib_exempt {
+                writeln!(
+                    writer,
+                    "test-lanes: manual lib (no automated gate) {package}: {reason}"
                 )
                 .map_err(io)?;
             }
