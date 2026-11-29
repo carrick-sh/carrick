@@ -1524,7 +1524,17 @@ mod forward_execution_tests {
             Self::new_inner(true)
         }
 
-        fn new_inner(with_pod: bool) -> Self {
+        /// The custody up to and including the root's initial identity
+        /// binding, before any reservation or execution binding republishes
+        /// it.
+        fn bound_initial(
+            with_pod: bool,
+        ) -> (
+            Arc<FrameInventoryAuthority>,
+            BootstrapCustody<MemoryTestIo>,
+            InitialTaskBinding,
+            RootGpa,
+        ) {
             let nz = |v| NonZeroU64::new(v).unwrap();
             let mut ram = GuestRam::new();
             ram.add_window(0, 0x2_0000, WindowKind::Private).unwrap();
@@ -1639,10 +1649,18 @@ mod forward_execution_tests {
                     ..Default::default()
                 },
                 mm: initial_mm,
-                visible: VisibleRootIdentity::of_namespace(Some(41), Some(41))
+                // The root is PID 1 of its namespace over internal task 41.
+                visible: VisibleRootIdentity::of_namespace(Some(1), Some(1))
                     .expect("root namespace identity"),
             };
             custody.bind_initial_task_identity(initial).unwrap();
+            (authority, custody, initial, root_gpa)
+        }
+
+        fn new_inner(with_pod: bool) -> Self {
+            let nz = |v| NonZeroU64::new(v).unwrap();
+            let (authority, mut custody, initial, root_gpa) = Self::bound_initial(with_pod);
+            let initial_mm = initial.mm;
             custody
                 .memory_mut()
                 .install_root(
@@ -2092,6 +2110,48 @@ mod forward_execution_tests {
                 leader: issued,
                 stopped,
             }
+        );
+    }
+
+    /// #3339: every publication of the run root's identity writes its
+    /// namespace view (PID 1, TID 1), never internal task 41. The initial
+    /// binding's writes are checked before any later publication can
+    /// overwrite them, and the execution binding's after.
+    #[test]
+    fn root_identity_publications_carry_the_namespace_view_not_the_internal_id() {
+        for (pid, tid) in [
+            (Some(1), Some(2)),
+            (Some(0), Some(0)),
+            (None, Some(1)),
+            (Some(1), None),
+        ] {
+            assert_eq!(
+                VisibleRootIdentity::of_namespace(pid, tid),
+                None,
+                "a root leads its thread group with a nonzero id: {pid:?} {tid:?}"
+            );
+        }
+        let (_authority, custody, initial, _) = ForwardVenueFixture::bound_initial(false);
+        assert_eq!(
+            initial.thread.tid, 41,
+            "the internal id differs from the view"
+        );
+        assert_eq!(
+            (
+                custody.stopped_task(0).visible_pid(),
+                custody.stopped_slot(0).visible_tid()
+            ),
+            (Some(1), Some(1)),
+            "bind_initial_task_identity publishes the namespace view"
+        );
+        let fixture = ForwardVenueFixture::new();
+        assert_eq!(
+            (
+                fixture.custody.stopped_task(0).visible_pid(),
+                fixture.custody.stopped_slot(0).visible_tid()
+            ),
+            (Some(1), Some(1)),
+            "bind_execution keeps the root's namespace view"
         );
     }
 
@@ -6262,19 +6322,29 @@ pub struct InitialTaskBinding {
     ::core::cmp::Eq,
 )]
 pub struct VisibleRootIdentity {
-    pub pid: core::num::NonZeroU32,
-    pub tid: core::num::NonZeroU32,
+    /// The root is its thread group's leader, so its TID is its PID: one
+    /// value, and no way to build a root whose two answers differ.
+    leader: core::num::NonZeroU32,
 }
 
 impl VisibleRootIdentity {
     /// The namespace view's answers for the root task and thread; `None`
     /// when either is absent or zero (a root with no namespace identity is
-    /// a broken admission, never PID 0).
+    /// a broken admission, never PID 0), or when they differ (the root
+    /// leads its thread group, so `gettid() == getpid()`).
     pub fn of_namespace(pid: Option<u32>, tid: Option<u32>) -> Option<Self> {
-        Some(Self {
-            pid: core::num::NonZeroU32::new(pid?)?,
-            tid: core::num::NonZeroU32::new(tid?)?,
-        })
+        let leader = core::num::NonZeroU32::new(pid?)?;
+        (tid? == leader.get()).then_some(Self { leader })
+    }
+
+    /// What the root's `getpid` returns.
+    pub fn pid(self) -> core::num::NonZeroU32 {
+        self.leader
+    }
+
+    /// What the root's `gettid` returns: its PID.
+    pub fn tid(self) -> core::num::NonZeroU32 {
+        self.leader
     }
 }
 
@@ -9947,7 +10017,7 @@ fn publish_production_reservations<M: CarrierMemoryIo>(
     )?;
     custody
         .stopped_task(0)
-        .publish_visible_pid(task.map_or(tid as u32, |root| root.visible.pid.get()));
+        .publish_visible_pid(task.map_or(tid as u32, |root| root.visible.pid().get()));
     zone.current_or_new(
         slot,
         carrick_sched_core::ThreadIdentity {
@@ -10196,7 +10266,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         control
             .reset_for_host_birth(BlockedMask(0))
             .map_err(|_| fail("control slot still owned by graph"))?;
-        if !control.publish_visible_tid(identity.visible.tid.get()) {
+        if !control.publish_visible_tid(identity.visible.tid().get()) {
             return Err(fail("initial root control slot identity"));
         }
         control.publish_host_birth_identity(birth);
@@ -10225,7 +10295,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         task.mm
             .thread_generation
             .store(identity.thread.serial, Ordering::Release);
-        task.publish_visible_pid(identity.visible.pid.get());
+        task.publish_visible_pid(identity.visible.pid().get());
         self.set_initial_task(identity);
         Ok(())
     }
@@ -10321,7 +10391,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         }
         // The run root keeps its namespace TID; a fixture task's is its key.
         let visible_tid = match self.initial_task() {
-            Some(root) if index == 0 => root.visible.tid.get(),
+            Some(root) if index == 0 => root.visible.tid().get(),
             _ => tid as u32,
         };
         if !self.stopped_slot(index).publish_visible_tid(visible_tid) {
