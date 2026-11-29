@@ -2499,6 +2499,16 @@ fn spawn_godiag(tag: &'static str) {
                 d[diag::SAME_FAR_RUN],
                 d[diag::IDLE]
             );
+            {
+                use carrick_softcpu_aarch64_host::runner::{
+                    DIAG_FORWARDED, DIAG_SERVED, diag_counts,
+                };
+                println!(
+                    "GODIAG {tag} el1 served={:?} forwarded={:?}",
+                    diag_counts(&DIAG_SERVED),
+                    diag_counts(&DIAG_FORWARDED)
+                );
+            }
             if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
                 for task in tasks.flatten() {
                     let p = task.path();

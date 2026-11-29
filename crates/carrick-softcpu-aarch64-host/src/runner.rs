@@ -85,6 +85,23 @@ pub mod diag {
     pub const SAME_FAR_RUN: usize = 8;
     pub const IDLE: usize = 9;
 }
+/// DIAGNOSTICS ONLY: host addresses of EL1's served and forwarded arrays.
+pub static DIAG_SERVED: AtomicU64 = AtomicU64::new(0);
+pub static DIAG_FORWARDED: AtomicU64 = AtomicU64::new(0);
+/// DIAGNOSTICS ONLY: the nonzero `(nr, count)` of a 512-word array.
+pub fn diag_counts(at: &AtomicU64) -> Vec<(usize, u64)> {
+    let base = at.load(Ordering::Relaxed) as usize;
+    if base == 0 {
+        return Vec::new();
+    }
+    (0..512)
+        .filter_map(|nr| {
+            // SAFETY: diagnostics only: a racy read of EL1's live counter page.
+            let count = unsafe { core::ptr::read_volatile((base + nr * 8) as *const u64) };
+            (count != 0).then_some((nr, count))
+        })
+        .collect()
+}
 fn dset(i: usize, v: u64) {
     DIAG[i].store(v, Ordering::Relaxed);
 }
@@ -1394,6 +1411,17 @@ where
             .kernel(),
     );
 
+    for (at, offset) in [
+        (&DIAG_SERVED, offset_of!(Counters, served)),
+        (&DIAG_FORWARDED, offset_of!(Counters, forwarded)),
+    ] {
+        if let Some(ptr) = engine
+            .backend()
+            .diag_host_ptr(EL1_COUNTERS_BASE + offset as u64, 512 * 8)
+        {
+            at.store(ptr as u64, Ordering::Relaxed);
+        }
+    }
     while syscall_turns < max_syscalls {
         let pre_ctx = dispatcher
             .capture_one_task_context()

@@ -2395,6 +2395,12 @@ impl<X> SoftAarch64Vmm<X> {
         self.stage2.carrier
     }
 
+    /// DIAGNOSTICS ONLY (never lands): the host address of `gpa`.
+    pub fn diag_host_ptr(&self, gpa: u64, len: usize) -> Option<usize> {
+        let stage2 = self.stage2.try_borrow().ok()?;
+        stage2.host_ptr(gpa, len).map(|ptr| ptr as usize)
+    }
+
     pub fn stage2_geometry(&self) -> Result<MappingGeometry, TrapError> {
         Ok(self.stage2.try_borrow()?.geometry())
     }
