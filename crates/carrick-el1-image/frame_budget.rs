@@ -955,5 +955,5 @@ fn is_interior_offset(offset: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "frame_budget/tests.rs"]
+#[path = "frame_budget_tests.rs"]
 mod tests;
