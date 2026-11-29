@@ -434,6 +434,22 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     let live = heap["live_bytes"].as_u64().unwrap();
     let high_water = heap["high_water_bytes"].as_u64().unwrap();
     assert!(live > 0 && high_water >= live, "{heap}");
+    // A run whose one process never forks answers no fork errno, and no
+    // attempt was refused (#3231): the fork rows read zero, not absent.
+    let capacity = &census["capacity"];
+    for row in [
+        "fork_attempts",
+        "fork_finals",
+        "fork_untyped",
+        "fork_refusals",
+    ] {
+        assert!(
+            capacity[row]
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty),
+            "{row}: {capacity}"
+        );
+    }
 }
 
 #[test]
@@ -6258,6 +6274,40 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
     assert_eq!(
         drawn, FORK_LIFECYCLE_RESERVE_SLOTS,
         "every child past the boot records drew one reserve record: {fork}"
+    );
+    // #3231: the x86 CPL0 kernel counts the same refusal in its counters
+    // page: the `stock_crossing` stage row (the loan the carrier refused)
+    // names it with its rendering, and the one fork boundary answers
+    // exactly one typed EAGAIN, the errno the guest saw.
+    let kernel = &census["capacity"];
+    eprintln!("fork-until-refused: capacity={kernel}");
+    assert_eq!(
+        kernel["fork_refusals"]["stock_crossing/eagain"].as_u64(),
+        Some(capacity),
+        "each carrier loan refusal is the kernel's stock-crossing refusal: {kernel}"
+    );
+    assert!(
+        kernel["fork_refusal_samples"][0]
+            .as_str()
+            .is_some_and(|text| text.contains("stage: StockCrossing")
+                && text.contains("StockReservation(Capacity(Lifecycle))")),
+        "the kernel keeps the refusal's rendering: {kernel}"
+    );
+    assert_eq!(
+        kernel["fork_attempts"]["eagain"].as_u64(),
+        Some(capacity),
+        "the refused attempt is counted once: {kernel}"
+    );
+    assert_eq!(
+        kernel["fork_finals"],
+        serde_json::json!({ "eagain": 1 }),
+        "the guest was answered EAGAIN once: {kernel}"
+    );
+    assert!(
+        kernel["fork_untyped"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "the answer carried its stage: {kernel}"
     );
     let ranked = Command::new(&cli)
         .timeout(Duration::from_secs(5))
