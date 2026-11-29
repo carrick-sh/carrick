@@ -202,6 +202,18 @@ indirect calls and exclusive-branch maxima, rather than an observed backtrace.
 | `prepare_fork` | 1296 | — | — | — | 1 | — |
 | `setup_arm_signal_frame` | 288 | — | — | — | — | 1 |
 
+**Since #3336 (2026-11-29)** the table above is out of date for the process
+entry. `with_process_entry` takes its dispatch as `&mut dyn FnMut`, so every
+chain that charged it now also charges the `with_admitted_process` adapter
+closure the call lands in. Both are required frames (`Frames::process_entry`);
+a missing adapter symbol fails the build. Measured from the production
+image's prologues (`sub sp`) at `147507134`:
+
+| Frame | Bytes | Charged on |
+|---|---:|---|
+| `with_process_entry` | 304 | every chain that enters a process |
+| `with_admitted_process::{{closure}}` (largest of four) | 336 | the same chains, beneath `with_process_entry` |
+
 `GuestReservedExit::begin` now keeps the pending topology, reservation and
 member/resource effects in one box through `finish_exit`. Its rollback owner
 and drop behavior are unchanged. `GuestPendingExit::publish` returns the
