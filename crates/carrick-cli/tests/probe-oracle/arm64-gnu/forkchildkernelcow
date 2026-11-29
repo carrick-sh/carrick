@@ -1,0 +1,10 @@
+d99615a0d2c77f88
+map_ok=true
+pipe_ok=true
+copies=64
+copy_failures=Some(0)
+copy_errno=Some(0)
+handler_ran=Some(1)
+child_signal=0
+child_exit=0
+parent_bytes_kept=true

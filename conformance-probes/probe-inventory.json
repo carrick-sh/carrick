@@ -691,6 +691,11 @@
     "excluded": false,
     "runner": "generic"
   },
+  "forkchildkernelcow": {
+    "class": "conformance",
+    "excluded": false,
+    "runner": "generic"
+  },
   "forkcow": {
     "class": "conformance",
     "excluded": false,
