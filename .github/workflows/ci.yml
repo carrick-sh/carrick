@@ -3010,7 +3010,7 @@ jobs:
       # `just xtask` build here took minutes of this job's budget (#3234).
       - name: Download xtask for the owner-approval check
         id: approval-xtask
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -3038,6 +3038,64 @@ jobs:
           fi
           "${xtask[@]}" ci-owner-approval --files "$RUNNER_TEMP/pr-files.txt" \
             --reviews "$RUNNER_TEMP/pr-reviews.json" --head-sha "$CI_HEAD_SHA"
+      # A PR's claim table must describe its head (#3288,
+      # docs/ci/claim-table.md): witness fns at the PR head, mutant ids in
+      # the committed mutant script, cited runs finished and on the head, no
+      # owed row. Warn-only until the xtask's ENFORCE_FROM_UNIX cutoff. The
+      # body is read when the step runs: on a non-draft PR, and again in the
+      # merge group (the queue ref names the PR), so a body edited after a
+      # green PR run is checked before it lands.
+      - name: Find the PR a claim-table check reads
+        id: claim-pr
+        if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_EVENT: ${{ github.event_name }}
+          CI_PR: ${{ github.event.pull_request.number }}
+          CI_QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          pr="$CI_PR"
+          if [[ $CI_EVENT == merge_group ]]; then
+            [[ $CI_QUEUE_REF =~ /pr-([0-9]+)-[0-9a-f]+$ ]] || { echo "::error title=Claim table::queue ref $CI_QUEUE_REF names no PR"; exit 1; }
+            pr="${BASH_REMATCH[1]}"
+          fi
+          head=$(gh api "repos/$CI_REPOSITORY/pulls/$pr" --jq .head.sha)
+          [[ $head =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$CI_REPOSITORY/pulls/$pr" --jq '.body // ""' > "$RUNNER_TEMP/pr-body.md"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+      - name: Check out the PR head for the claim-table check
+        if: steps.claim-pr.outcome == 'success'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ steps.claim-pr.outputs.head }}
+          path: claim-head
+      - name: Check the PR body's claim table
+        if: steps.claim-pr.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CLAIM_HEAD: ${{ steps.claim-pr.outputs.head }}
+        run: |
+          set -euo pipefail
+          xtask="$RUNNER_TEMP/approval-xtask/carrick-xtask"
+          if [[ -f "$xtask" ]]; then
+            chmod +x "$xtask"
+            xtask=("$xtask")
+          else
+            echo "::warning title=Claim table::no xtask-linux-x64 artifact; building xtask"
+            xtask=(just xtask)
+          fi
+          status=0
+          "${xtask[@]}" claim-table check --body "$RUNNER_TEMP/pr-body.md" \
+            --root "$GITHUB_WORKSPACE/claim-head" --rev "$CLAIM_HEAD" \
+            --head-sha "$CLAIM_HEAD" --repo "$CI_REPOSITORY" > "$RUNNER_TEMP/claim-table.out" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/claim-table.out"
+          { echo '## Claim table'; echo; echo '```'; sed 's/^::warning title=Claim table:://' "$RUNNER_TEMP/claim-table.out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Require every applicable job to succeed
         env:
           CI_SUPERSEDED: ${{ steps.superseded.outputs.superseded }}
