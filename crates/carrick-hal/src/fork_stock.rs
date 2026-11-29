@@ -3611,6 +3611,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             return Err(ForkStockServiceError::MemoryAccessFailed);
         }
         if settlement.abort_matches(loan) {
+            // Refuse an answered record before anything moves: past this
+            // point the loan's lifecycle, tag and pages are returned.
+            if settlement.is_answered() {
+                return Err(ForkStockServiceError::InvalidRecord);
+            }
             if !is_clean(&pending.child_tables) || !is_clean(&pending.parent_tables) {
                 return Err(ForkStockServiceError::ExposedDirtyTable);
             }
