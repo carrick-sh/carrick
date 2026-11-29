@@ -28,6 +28,14 @@
 # 5575 KiB block free). Witness: carrick-core mm::capacity
 # large_request_reaches_a_fitting_block_behind_a_smaller_large_one. The two
 # bin and two block budgets below are unchanged.
+# #3257 / #3262: the fit arithmetic is checked, so an alignment that runs past
+# the top of the address space (a 2 GiB alignment at the x86 CPL0 heap,
+# 0xffff_ffff_a800_0000) does not fit instead of wrapping; the split reuses
+# the prefix the selection computed. Two witnesses pin the two-head rule's
+# known misses (a fitting block behind a smaller head of its class, and one a
+# class below the worst-case class), each answering None in at most two
+# inspections; #3272 (exact small classes plus an ordered large set) is the
+# owner's budget decision that would flip them. Every budget below is unchanged.
 schema_version = 1
 id = "kernel.el1.metadata-allocation"
 title = "EL1 elastic metadata allocation, bounded reclamation, authenticated extent grants, and exact-once return"
@@ -89,6 +97,10 @@ vm_free = [
   "carrick-el1::alloc::tests::progress_check_and_small_allocation_preserve_waiting_capacity",
   "carrick-core::mm::capacity::tests::return_selection_preserves_bootstrap_and_live_grants",
   "carrick-core::mm::capacity::tests::delayed_grant_after_last_deallocation_is_returned_exactly_once",
+  "carrick-core::mm::capacity::tests::a_huge_alignment_at_an_upper_half_block_does_not_fit",
+  "carrick-core::mm::capacity::tests::the_two_head_rule_misses_a_fitting_block_behind_a_smaller_head",
+  "carrick-core::mm::capacity::tests::the_two_head_rule_misses_a_fitting_block_one_class_below_the_worst_case",
+  "carrick-core::mm::capacity::tests::a_request_that_a_larger_class_serves_inspects_at_most_two_blocks",
   "carrick-vmm-hvf::metadata_grant::ownership_tests::serial_host_process_crossings_are_not_inline_allocator_waits",
   "carrick-vmm-hvf::metadata_grant::tests::deferred_metadata_service_reauthenticates_retired_generation",
   "carrick-sched-core::object_wait::host_tests::metadata_completion_follows_parked_record_after_slot_switch",
