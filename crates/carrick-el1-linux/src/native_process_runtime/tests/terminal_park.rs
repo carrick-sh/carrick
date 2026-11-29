@@ -1551,7 +1551,12 @@ fn resumed_raw_exit_runs_no_pending_signal_handler<C, B>(
         .runtime
         .current_signals(fixture.task)
         .unwrap()
-        .enqueue_thread(fixture.record, usr1, None);
+        .enqueue_thread(
+            fixture.record,
+            usr1,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
 
     let resumed = entry_leader.resume_checkpoint(|_| Ok(None)).unwrap();
     assert!(matches!(

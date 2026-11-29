@@ -3330,15 +3330,34 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         let reserve_for_claimed_member = claimed_by_member
             && !blocked.contains(event.signal())
             && carrick_signal_core::policy::action_interrupts_wait(event.signal(), action);
+        // A pumped host signal comes from the ancestor namespace; timers and
+        // in-zone completions from the target's own; a host fault is forced
+        // on the faulting member and stays lethal, as a ring fault does.
+        let origin = match event.source() {
+            carrick_el1_abi::ExternalSignalSource::Terminal => {
+                carrick_signal_core::policy::SignalOrigin::Ancestor
+            }
+            carrick_el1_abi::ExternalSignalSource::HostFault => {
+                carrick_signal_core::policy::SignalOrigin::Fault
+            }
+            carrick_el1_abi::ExternalSignalSource::IntervalTimer
+            | carrick_el1_abi::ExternalSignalSource::PosixTimer
+            | carrick_el1_abi::ExternalSignalSource::InZoneIpc => {
+                carrick_signal_core::policy::SignalOrigin::Namespace
+            }
+        };
         match event.scope() {
+            _ if origin == carrick_signal_core::policy::SignalOrigin::Fault => {
+                signals.force_fault(member.record, event.signal(), blocked, info);
+            }
             carrick_el1_abi::ExternalSignalScope::Process if !reserve_for_claimed_member => {
                 signals
-                    .enqueue(member.process, event.signal(), info)
+                    .enqueue(member.process, event.signal(), info, origin)
                     .map_err(|_| NativeProcessError::Stale)?;
             }
             carrick_el1_abi::ExternalSignalScope::Process
             | carrick_el1_abi::ExternalSignalScope::Thread => {
-                signals.enqueue_thread(member.record, event.signal(), info);
+                signals.enqueue_thread(member.record, event.signal(), info, origin);
             }
         }
         let interrupt = signals.has_deliverable(member.record, blocked);
@@ -4722,7 +4741,12 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         resources
             .signals()
             .after_next_empty_check(Box::new(move |signals| {
-                signals.enqueue_thread(record, signal, None);
+                let _ = signals.enqueue_thread(
+                    record,
+                    signal,
+                    None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
+                );
                 let _ = channel.generation.publish();
                 witness.store(true, Ordering::Release);
             }));
@@ -4867,7 +4891,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             host_loaded: !source.zone.record(record).has_native_execution_owner(),
         }];
         members.extend(imported.iter().map(|(member, _, _)| member.clone()));
-        let signals = NativeProcessSignals::fresh_root(key, page);
+        let signals = NativeProcessSignals::fresh_root(
+            key,
+            carrick_signal_core::policy::PidNamespaceRole::of_namespace_pid(visible.get()),
+            page,
+        );
         for member in &mut members {
             let pending = carrick_el1_abi::NativePendingCustody::try_admit(member.control.clone())
                 .map_err(|_| NativeProcessError::Busy)?;
@@ -5643,7 +5671,12 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
             let Some(signal) = carrick_signal_core::policy::Signal::from_number(number) else {
                 break;
             };
-            signals.enqueue_thread(self.record, signal, None);
+            let _ = signals.enqueue_thread(
+                self.record,
+                signal,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            );
             pending = pending.without(signal);
         }
         Ok(())
@@ -5893,7 +5926,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 0,
             )
         });
-        signals.enqueue_thread(signal_record, signal, Some(info));
+        // A discarded signal (the namespace init's protection) is
+        // delivered nowhere: tgkill still succeeds, as on Linux.
+        if signals
+            .enqueue_thread(
+                signal_record,
+                signal,
+                Some(info),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .is_none()
+        {
+            return Ok(());
+        }
         let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(control.blocked().0),
         );
@@ -9659,7 +9704,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     status,
                 );
                 signals
-                    .enqueue(notification.parent, signal, Some(info))
+                    .enqueue(
+                        notification.parent,
+                        signal,
+                        Some(info),
+                        carrick_signal_core::policy::SignalOrigin::Namespace,
+                    )
                     .map(|_| ())
                     .map_err(|_| NativeFailure::Stale)
             });
@@ -12885,6 +12935,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.record,
                 signal,
                 Some(carrick_syscall_abi::LinuxSiginfo::kernel(signal.number())),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
             );
     }
     fn rt_sigaction(
@@ -13054,14 +13105,28 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
 
         let mut wake_channels = Vec::new();
         let mut interrupts = Vec::new();
-        let mut fatal_signal_work = signal == carrick_signal_core::policy::Signal::KILL;
+        let mut fatal_signal_work = false;
         for (target_key, target_signals, _) in targets {
             let mut wake_target = false;
             // kill() is process-directed: the signal sits in the process inbox
             // and every member that could take it is kicked, whichever tid
             // was named. If one stops being eligible before its checkpoint
             // (blocks the signal, exits), another kicked member still takes it.
-            let _ = target_signals.enqueue(target_key, signal, Some(info));
+            // The namespace init discards what it has no handler for
+            // (`namespace_init_discards`): kill still succeeds, and nothing
+            // is woken or marked fatal for that target.
+            if !matches!(
+                target_signals.enqueue(
+                    target_key,
+                    signal,
+                    Some(info),
+                    carrick_signal_core::policy::SignalOrigin::Namespace
+                ),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
+            fatal_signal_work |= signal == carrick_signal_core::policy::Signal::KILL;
             if let Ok(row) = graph.owner.task(target_key) {
                 row.native().resources().for_each_live_signal_member(
                     target_key,
@@ -15632,6 +15697,7 @@ mod tests {
                     )
                     .unwrap(),
                     None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
                 )
                 .unwrap();
             wake_channel.generation.publish().unwrap();
@@ -15671,6 +15737,7 @@ mod tests {
                     key,
                     carrick_signal_core::policy::Signal::from_number(10).unwrap(),
                     None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
                 )
                 .unwrap();
             channel.generation.publish().unwrap();
@@ -15707,7 +15774,14 @@ mod tests {
             )
             .unwrap();
         *runtime.signal_check_hook.lock() = Some(Box::new(move || {
-            signals.enqueue(key, usr1, None).unwrap();
+            signals
+                .enqueue(
+                    key,
+                    usr1,
+                    None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
+                )
+                .unwrap();
             channel.generation.publish().unwrap();
         }));
         let mut entry = runtime
