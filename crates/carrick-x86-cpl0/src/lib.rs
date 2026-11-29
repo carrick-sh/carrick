@@ -1718,6 +1718,81 @@ mod test_support {
         BANK_HOLD.store(closed, Ordering::Release);
     }
 
+    /// #3260: hold the next owed-return settlement doorbell an anonymous edit
+    /// rings, after its claim and before its crossing, on the ringing CPU,
+    /// until two anonymous-edit parks have published in the zone since the
+    /// hold engaged. After the first, the holder takes and drops the MM's
+    /// reservation root once through the production guard, whose drop
+    /// publishes `Reservations`: a release that does not end the settlement.
+    /// Then the doorbell crosses, and the carrier's own epilogue releases the
+    /// claim and publishes `Reservations`.
+    pub const INJECT_HOLD_NEXT_RETURN_SETTLEMENT: u64 = 0xffff_ffff_ffff_fe71;
+    /// The hold's state, in the low byte: 0 idle, 1 armed, 2 held, 3 crossed
+    /// after the second park, 4 crossed at the hold's bound. Bits 8 and up:
+    /// the parks counted while the claim was held.
+    pub const INJECT_RETURN_SETTLEMENT_HOLD_STATE: u64 = 0xffff_ffff_ffff_fe72;
+    const SETTLE_ARMED: u8 = 1;
+    const SETTLE_HELD: u8 = 2;
+    const SETTLE_CROSSED_AFTER_PARKS: u8 = 3;
+    const SETTLE_CROSSED_AT_BOUND: u8 = 4;
+    /// The parks a held doorbell waits for.
+    const SETTLE_HOLD_PARKS: u64 = 2;
+    static SETTLE_HOLD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static SETTLE_HOLD_PARKED: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    /// A bound that turns a call that never parks (main's self-funded
+    /// reprobe) into a failure the fixture names, instead of a hang. It
+    /// orders nothing: the green run crosses on the second park.
+    const SETTLE_HOLD_SPINS: u64 = 1 << 28;
+
+    /// Called by the x86 anonymous venue between its settlement claim and the
+    /// doorbell's crossing. `unrelated_release` takes and drops the MM's
+    /// root through the production guard.
+    pub fn hold_armed_return_settlement(
+        slot: carrick_sched_core::SlotId,
+        unrelated_release: &dyn Fn(),
+    ) {
+        if SETTLE_HOLD
+            .compare_exchange(
+                SETTLE_ARMED,
+                SETTLE_HELD,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let parks = &carrick_x86_carrier::native_execution::source(slot)
+            .zone
+            .counters
+            .el1_parks;
+        let base = parks.load(Ordering::Acquire);
+        let mut released = false;
+        let mut spins = 0_u64;
+        let (end, parked) = loop {
+            let parked = parks.load(Ordering::Acquire).wrapping_sub(base);
+            if parked >= SETTLE_HOLD_PARKS {
+                break (SETTLE_CROSSED_AFTER_PARKS, parked);
+            }
+            if parked == 1 && !released {
+                released = true;
+                unrelated_release();
+            }
+            spins += 1;
+            if spins > SETTLE_HOLD_SPINS {
+                break (SETTLE_CROSSED_AT_BOUND, parked);
+            }
+            // A ring call away at its crossing still acknowledges shootdowns.
+            if carrick_el1::isa::x86::interrupt::sync_user_memory_generation().is_err() {
+                carrick_x86_carrier::entry::fatal_boot!();
+            }
+            core::hint::spin_loop();
+        };
+        SETTLE_HOLD_PARKED.store(parked, Ordering::Release);
+        SETTLE_HOLD.store(end, Ordering::Release);
+    }
+
     pub fn dispatch(
         native: u64,
         binding: &carrick_el1::isa::x86::context::native::CpuBinding,
@@ -2019,6 +2094,14 @@ mod test_support {
                 Some(0)
             }
             INJECT_BANK_WINDOW_STATE => Some(u64::from(BANK_HOLD.load(Ordering::Acquire))),
+            INJECT_HOLD_NEXT_RETURN_SETTLEMENT => SETTLE_HOLD
+                .compare_exchange(0, SETTLE_ARMED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                .then_some(0),
+            INJECT_RETURN_SETTLEMENT_HOLD_STATE => {
+                let state = SETTLE_HOLD.load(Ordering::Acquire);
+                Some(SETTLE_HOLD_PARKED.load(Ordering::Acquire) << 8 | u64::from(state))
+            }
             INJECT_CANCEL_BANK_WINDOW_HOLD => {
                 BANK_HOLD_CANCEL.store(true, Ordering::Release);
                 Some(0)

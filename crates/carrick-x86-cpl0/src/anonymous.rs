@@ -553,6 +553,13 @@ impl X86AnonymousVenue<'_> {
                         table,
                         slot.index() as u32,
                         |record| {
+                            // Test images: hold the claimed doorbell here, so
+                            // a sibling's call meets the claim in flight (#3260).
+                            #[cfg(feature = "test-support")]
+                            crate::test_support::hold_armed_return_settlement(slot, &|| {
+                                let _ =
+                                    table.lock_in(access, index.index(), mm, slot.index() as u32);
+                            });
                             carrick_x86_carrier::entry::cross_return_settlement(
                                 carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
                                 record,
