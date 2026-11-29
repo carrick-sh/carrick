@@ -1639,6 +1639,8 @@ mod forward_execution_tests {
                     ..Default::default()
                 },
                 mm: initial_mm,
+                visible: VisibleRootIdentity::of_namespace(Some(41), Some(41))
+                    .expect("root namespace identity"),
             };
             custody.bind_initial_task_identity(initial).unwrap();
             custody
@@ -2116,6 +2118,8 @@ mod forward_execution_tests {
                 ..Default::default()
             },
             mm: MmGeneration::new(nz(302)),
+            visible: VisibleRootIdentity::of_namespace(Some(41), Some(41))
+                .expect("root namespace identity"),
         };
         let task = |execution| carrick_guest_arch::TaskIdentity {
             carrier: carrick_guest_arch::CarrierGeneration::new(nz(1)),
@@ -6242,6 +6246,36 @@ pub struct InitialTaskBinding {
     pub task: carrick_sched_core::process::TaskKey,
     pub thread: carrick_sched_core::ThreadIdentity,
     pub mm: MmGeneration,
+    /// What the root sees of itself in its own PID namespace (#3339).
+    pub visible: VisibleRootIdentity,
+}
+
+/// The run root's identity in its own PID namespace: what its `getpid` and
+/// `gettid` return. It is the shared kernel's namespace view of the issued
+/// task (`namespace::pid::ns_visible_task_pid`), never the kernel's internal
+/// task id, so the root of a run is PID 1 as Docker's entrypoint is (#3339).
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub struct VisibleRootIdentity {
+    pub pid: core::num::NonZeroU32,
+    pub tid: core::num::NonZeroU32,
+}
+
+impl VisibleRootIdentity {
+    /// The namespace view's answers for the root task and thread; `None`
+    /// when either is absent or zero (a root with no namespace identity is
+    /// a broken admission, never PID 0).
+    pub fn of_namespace(pid: Option<u32>, tid: Option<u32>) -> Option<Self> {
+        Some(Self {
+            pid: core::num::NonZeroU32::new(pid?)?,
+            tid: core::num::NonZeroU32::new(tid?)?,
+        })
+    }
 }
 
 impl InitialTaskBinding {
@@ -6270,6 +6304,7 @@ impl InitialTaskBinding {
             task: self.task,
             thread,
             mm: successor.context().mm,
+            visible: self.visible,
         })
     }
 }
@@ -9910,7 +9945,9 @@ fn publish_production_reservations<M: CarrierMemoryIo>(
         },
         file_table,
     )?;
-    custody.stopped_task(0).publish_visible_pid(tid as u32);
+    custody
+        .stopped_task(0)
+        .publish_visible_pid(task.map_or(tid as u32, |root| root.visible.pid.get()));
     zone.current_or_new(
         slot,
         carrick_sched_core::ThreadIdentity {
@@ -10149,8 +10186,6 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         {
             return Err(fail("initial task binding requires stopped root admission"));
         }
-        let tid = u32::try_from(identity.thread.tid)
-            .map_err(|_| fail("initial task TID outside guest ABI"))?;
         let birth = carrick_core::terminal::ThreadBirthIdentity::from_parts(
             carrick_core_abi::EntryTaskKey::from_raw(identity.thread.tid),
             carrick_core_abi::BirthSerial::of_task(identity.task.serial),
@@ -10161,7 +10196,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         control
             .reset_for_host_birth(BlockedMask(0))
             .map_err(|_| fail("control slot still owned by graph"))?;
-        if !control.publish_visible_tid(tid) {
+        if !control.publish_visible_tid(identity.visible.tid.get()) {
             return Err(fail("initial root control slot identity"));
         }
         control.publish_host_birth_identity(birth);
@@ -10190,7 +10225,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         task.mm
             .thread_generation
             .store(identity.thread.serial, Ordering::Release);
-        task.publish_visible_pid(tid);
+        task.publish_visible_pid(identity.visible.pid.get());
         self.set_initial_task(identity);
         Ok(())
     }
@@ -10284,7 +10319,12 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             *self.metadata_mut(page_offset) = ThreadLifecyclePage::new();
             *self.metadata_mut(slot_offset) = ThreadControlSlot::new();
         }
-        if !self.stopped_slot(index).publish_visible_tid(tid as u32) {
+        // The run root keeps its namespace TID; a fixture task's is its key.
+        let visible_tid = match self.initial_task() {
+            Some(root) if index == 0 => root.visible.tid.get(),
+            _ => tid as u32,
+        };
+        if !self.stopped_slot(index).publish_visible_tid(visible_tid) {
             return Err(fail("fixture visible task publication"));
         }
         self.stopped_slot(index).publish_host_birth_identity(birth);

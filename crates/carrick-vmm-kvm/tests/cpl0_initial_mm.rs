@@ -83,6 +83,11 @@ fn boot_initial_mm_carrier(
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root.thread()),
+            )
+            .expect("root namespace identity"),
         })
         .expect("bind issued root");
     carrier
@@ -364,6 +369,11 @@ fn serial_host_native_terminal_table_exhaustion_signals_or_faults_and_keeps_carr
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root.thread()),
+            )
+            .expect("root namespace identity"),
         })
         .expect("bind issued root");
     carrier
@@ -2712,6 +2722,11 @@ fn native_exit_workers_in(
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(issued.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(issued.thread()),
+            )
+            .expect("root namespace identity"),
         })
         .expect("issued root binding");
     carrier
@@ -2770,6 +2785,11 @@ fn booted_production_carrier(
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(issued.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(issued.thread()),
+            )
+            .expect("root namespace identity"),
         })
         .expect("issued root binding");
     carrier
@@ -4258,6 +4278,11 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                Some(67),
+                Some(67),
+            )
+            .expect("root namespace identity"),
         })
         .expect("bind issued root");
     carrier
