@@ -2277,6 +2277,7 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
                 run.terminating_fault.is_none(),
                 run.stdout,
                 run.counted_enosys,
+                carrick_softcpu_aarch64_host::sample_el1_lifecycle_declines(&run.engine),
                 carrick_softcpu_aarch64_host::sample_el1_served(&run.engine),
             )
         });
@@ -2294,11 +2295,11 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
             std::process::exit(101);
         }
     };
-    let (exit_code, no_fault, stdout, counted_enosys, served) =
+    let (exit_code, no_fault, stdout, counted_enosys, declines, served) =
         ended.unwrap_or_else(|error| panic!("two-threads: the carrier failed: {error}"));
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     println!(
-        "two-threads: exit={exit_code} no_fault={no_fault} stdout={stdout:?} elapsed={:?} counted_enosys={counted_enosys:?} el1_served={served:?}",
+        "two-threads: exit={exit_code} no_fault={no_fault} stdout={stdout:?} elapsed={:?} declines={declines:?} counted_enosys={counted_enosys:?} el1_served={served:?}",
         started.elapsed()
     );
     assert!(no_fault, "two-threads: guest fault");
@@ -2306,6 +2307,11 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
         (exit_code, stdout.as_str()),
         (11, "spawn refused errno=11\n"),
         "two-threads: the guest sees EAGAIN from thread creation"
+    );
+    assert_eq!(
+        declines,
+        vec![(carrick_el1_abi::LifecycleDecline::CloneNoExecutor, 1)],
+        "two-threads: exactly one counted executor refusal, and no other decline"
     );
     assert!(
         served.iter().any(|&(nr, _, count)| nr == 220 && count == 1),

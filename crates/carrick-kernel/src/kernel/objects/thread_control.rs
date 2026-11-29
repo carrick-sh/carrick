@@ -245,6 +245,8 @@ impl ThreadLifecycleLease {
 
     pub(in crate::kernel) fn for_fork(&self) -> Self {
         let child = Self::in_pool(self.0.pool.clone(), self.1.clone());
+        // The child runs on its parent's carrier until one stamps it again.
+        child.publish_thread_executors(self.thread_executors());
         // Host-only service includes inherited seccomp authority. Terminal
         // close and temporary fork/exec custody belong only to the parent.
         if self.gate() == carrick_el1_abi::GateState::HostOnly {
@@ -653,6 +655,25 @@ mod tests {
             assert_eq!(other.blocked(), BlockedMask(0));
             assert_eq!(other_page.gate(), carrick_el1_abi::GateState::Open);
         }
+    }
+
+    /// #3352: a fork child's page runs on its parent's carrier, so it keeps
+    /// the parent's published executors until a carrier stamps it again.
+    #[test]
+    fn fork_child_page_inherits_the_parents_thread_executors() {
+        use carrick_el1_abi::ThreadExecutors;
+        let parent = ThreadLifecycleLease::new();
+        assert_eq!(parent.thread_executors(), ThreadExecutors::Siblings);
+        assert_eq!(
+            parent.for_fork().thread_executors(),
+            ThreadExecutors::Siblings
+        );
+        parent.publish_thread_executors(ThreadExecutors::RootOnly);
+        let child = parent.for_fork();
+        assert_eq!(child.thread_executors(), ThreadExecutors::RootOnly);
+        child.publish_thread_executors(ThreadExecutors::Siblings);
+        assert_eq!(child.thread_executors(), ThreadExecutors::Siblings);
+        assert_eq!(parent.thread_executors(), ThreadExecutors::RootOnly);
     }
 
     #[test]

@@ -780,6 +780,51 @@ fn clone_closed_gate_returns_eagain_and_threads_hatch_forwards() {
     run(&mut w, Action::Forward);
 }
 
+/// #3352: on a page whose carrier runs only the root's executor, every libc
+/// and Go thread clone is served in ring as a counted `EAGAIN` before any
+/// output, pool claim or queueing; a non-thread clone still forwards; and the
+/// same page restamped `Siblings` serves the thread.
+#[test]
+fn clone_on_a_root_only_carrier_returns_counted_eagain_before_any_effect() {
+    let mut w = World::new(LifecycleHatches::ON);
+    w.page()
+        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::RootOnly);
+    let entry = w.venue.stock(0, CHILD_TID, CHILD_VISIBLE);
+    let refusals = |w: &World| {
+        w.counters.lifecycle_declines[carrick_el1_abi::LifecycleDecline::CloneNoExecutor as usize]
+            .load(Ordering::Relaxed)
+    };
+    for (round, flags) in [GLIBC_FLAGS, MUSL_FLAGS, GO_FLAGS].into_iter().enumerate() {
+        let word = GuestUserValue::new(0xaaaa_u32);
+        let (action, frame) = w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
+        assert_eq!(action, Action::Served, "{flags:#x}");
+        assert_eq!(frame.x[0] as i64, -11, "{flags:#x}: EAGAIN");
+        assert_eq!(refusals(&w), round as u64 + 1, "{flags:#x}: counted once");
+        assert_eq!(word.get(), 0xaaaa, "{flags:#x}: no tid output");
+        assert_eq!(
+            w.page().state(0).unwrap(),
+            (entry.generation(), EntryState::Reserved),
+            "{flags:#x}: no pool claim"
+        );
+        assert_eq!(w.page().claimed_count(), 0);
+        assert_eq!(w.page().live(), 1);
+        assert_eq!(w.zone.slot(SLOT).queued(), 0, "{flags:#x}: nothing queued");
+    }
+    // A process clone (SIGCHLD) is not a thread: unchanged, it forwards.
+    let (action, _) = w.syscall(SYS_CLONE, &[17, 0, 0, 0, 0]);
+    assert_eq!(action, Action::Forward);
+    assert_eq!(refusals(&w), 3);
+    // Restamped by a carrier with siblings, the same page serves the thread.
+    w.page()
+        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
+    let word = GuestUserValue::new(0xaaaa_u32);
+    let (action, frame) = w.syscall(SYS_CLONE, &clone_args(GLIBC_FLAGS, word.arg(), word.arg()));
+    assert_eq!(action, Action::Served);
+    assert_eq!(frame.x[0], u64::from(CHILD_VISIBLE), "the thread is born");
+    assert_eq!(refusals(&w), 3);
+    assert_eq!(w.zone.slot(SLOT).queued(), 1);
+}
+
 #[test]
 fn clone_with_an_empty_pool_forwards() {
     let mut w = World::new(LifecycleHatches::ON);

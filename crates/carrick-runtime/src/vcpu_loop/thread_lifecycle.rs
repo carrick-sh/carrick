@@ -80,7 +80,11 @@ pub(super) type CarrierLifecycleMappings =
 pub(super) fn carrier_lifecycle_mappings(
     access: CarrierMetadataAccess,
 ) -> CarrierLifecycleMappings {
-    CarrierLifecycleMappings::new(HvfRetainedMetadata(access))
+    // An HVF carrier starts a sibling vCPU for every born thread.
+    CarrierLifecycleMappings::new(
+        HvfRetainedMetadata(access),
+        carrick_el1_abi::ThreadExecutors::Siblings,
+    )
 }
 
 /// The shared reservation provider over this carrier generation's metadata

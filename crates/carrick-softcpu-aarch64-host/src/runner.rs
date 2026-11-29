@@ -818,6 +818,37 @@ where
     )
 }
 
+/// Sample the nonzero EL1 lifecycle decline and refusal counts
+/// (`Counters::lifecycle_declines`), such as a thread clone refused for want
+/// of an executor (#3352).
+pub fn sample_el1_lifecycle_declines<X>(
+    engine: &SoftAarch64Engine<X>,
+) -> Vec<(carrick_el1_abi::LifecycleDecline, u64)>
+where
+    X: ExecuteBlock + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    use carrick_aarch64::Aarch64Vmm as _;
+    use carrick_el1_abi::LifecycleDecline;
+
+    let Ok(bytes) = engine.backend().read_gpa(
+        EL1_COUNTERS_BASE + offset_of!(Counters, lifecycle_declines) as u64,
+        LifecycleDecline::COUNT * 8,
+    ) else {
+        return Vec::new();
+    };
+    LifecycleDecline::ALL
+        .into_iter()
+        .zip(bytes.chunks_exact(8))
+        .map(|(reason, word)| {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(word);
+            (reason, u64::from_le_bytes(raw))
+        })
+        .filter(|&(_, count)| count != 0)
+        .collect()
+}
+
 /// Sample the syscalls the EL1 ring completed without leaving the guest
 /// (`Counters::served`), per native ordinal.
 pub fn sample_el1_served<X>(engine: &SoftAarch64Engine<X>) -> Vec<(u64, &'static str, u64)>
@@ -1271,11 +1302,14 @@ where
     X: ExecuteBlock + Send + 'static,
     X::Error: core::fmt::Debug,
 {
+    // The single-process facade has no sibling vCPU (#1236 M2): a thread
+    // clone is a counted EAGAIN in ring, never a thread that never runs (#3352).
     let mappings = CarrierLifecycleMappings::new(
         engine
             .backend()
             .retained_metadata()
             .map_err(|e| format!("retain the soft carrier's EL1 region: {e:?}"))?,
+        carrick_el1_abi::ThreadExecutors::RootOnly,
     );
     let control = root.thread().control_lease();
     if control.visible_tid().is_none() {
