@@ -371,6 +371,7 @@ jobs:
           logger=$!
           stress-ng --cpu "$(nproc)" --timeout 60m > "$fifo" 2>&1 &
           load=$!
+          # shellcheck disable=SC2329 # invoked indirectly, through `trap cleanup EXIT`
           cleanup() {
             local status=$? load_status=0
             # A load generator that already exited is a failure, unless the
@@ -450,6 +451,7 @@ jobs:
               "$REPEAT" "$side" "${passed[$side]}" "${failed[$side]}"
             # Wall time per run (cargo's test-binary start included), over
             # every run of the side, pass or fail.
+            # shellcheck disable=SC2016 # an awk program: its $ fields are awk's, not the shell's
             record iterations.log awk -F'\t' -v side="$side" '
               NR > 1 && $2 == side && $3 != "infra" { ms[++n] = $4 }
               END {
