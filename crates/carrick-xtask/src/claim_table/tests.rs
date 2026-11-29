@@ -609,3 +609,63 @@ fn an_infrastructure_error_warns_until_enforced() {
         Err(ClaimTableError::Command(_))
     ));
 }
+
+/// A PR body is untrusted input (a fork can write it), and `ci.yml` prints
+/// the report. No line of it may start a workflow command. A mutant script
+/// path is the one body string the report echoes whole (a witness prints
+/// only its leaf, a mutant id is word characters), so a bare `\r` there
+/// would let `::add-mask::` or `::error` follow it (#3328 item 3), warn-only
+/// and enforced alike.
+#[test]
+fn a_body_cannot_start_a_workflow_command_in_the_report() {
+    let body = format!(
+        "Mutant script: `scripts/x\r::add-mask::secret.sh`\n\n{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n"
+    );
+    let (tables, findings) = checked(&body);
+    for enforced in [false, true] {
+        let mut out = Vec::new();
+        let _ = report(
+            Ok((tables.clone(), findings.clone())),
+            HEAD,
+            enforced,
+            &mut out,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("secret.sh"), "{out:?}");
+        for line in out.split(['\n', '\r']) {
+            assert!(
+                line.is_empty()
+                    || line.starts_with("::warning title=Claim table::")
+                    || line.starts_with("claim-table: "),
+                "enforced {enforced}: line {line:?} in {out:?}"
+            );
+        }
+    }
+}
+
+/// A mutant script path is a plain repository path: anything outside
+/// `[A-Za-z0-9_./-]` is refused before it is read or printed.
+#[test]
+fn a_mutant_script_path_is_plain() {
+    for path in [
+        "scripts/a b.sh",
+        "scripts/a\tb.sh",
+        "scripts/a%0Ab.sh",
+        "scripts/a:b.sh",
+    ] {
+        let body = format!(
+            "Mutant script: `{path}`\n\n{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n"
+        );
+        assert_eq!(
+            findings(&body),
+            vec![
+                Finding::MutantScriptBadPath { path: path.into() },
+                Finding::MutantNotInScript {
+                    line: 5,
+                    id: "A1".into(),
+                },
+            ],
+            "{path:?}"
+        );
+    }
+}
