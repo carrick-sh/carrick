@@ -1789,6 +1789,15 @@ pub fn probe_parked_anonymous_edit<
                 FileMmapPreflight::Settle if root.return_settlement_claimed() => {
                     return Some(Some(SpaceWaitCause::Reservations));
                 }
+                // Without its source this probe can't decide, so it can't
+                // tell whether the call needs a bank. A held bank window is
+                // the one state in which its rerun meets `WindowHeld` again
+                // (#3259), so it waits for that window's close instead of
+                // rerunning into it; the close is bounded by the holder's
+                // install.
+                FileMmapPreflight::Proceed if table.bank_window_held() => {
+                    return Some(Some(SpaceWaitCause::Metadata));
+                }
                 FileMmapPreflight::Proceed
                 | FileMmapPreflight::Return(_)
                 | FileMmapPreflight::Settle => {}
@@ -1814,10 +1823,12 @@ pub fn probe_parked_anonymous_edit<
             // Provisioning releases the root itself before it allocates,
             // and must hold no editor while it does.
             drop(editor);
-            if root.provision_metadata(metadata).is_err() {
-                return None;
-            }
-            return Some(None);
+            // A refusal that names a release parks the call on it (a held
+            // bank window: `Metadata`, #3259); any other refuses it.
+            return match root.provision_metadata(metadata) {
+                Ok(()) => Some(None),
+                Err(refusal) => refusal.wait_cause().map(Some),
+            };
         }
         ReservationDisposition::Unavailable(_) => return None,
         ReservationDisposition::Work(pending) => {
@@ -2263,23 +2274,24 @@ fn serve_delegated_anonymous_attempt<
         decision,
         ReservationDisposition::Unavailable(reservations::Refusal::MetadataRequired)
     ) {
-        // A root pending edit has a per-MM release. Global bank publication
-        // currently has no Metadata producer on that source; do not park it.
-        let pending_edit = model.pending().is_some();
         // Provisioning releases the root itself before it allocates, and
         // must hold no editor while it does: release the editor, then
         // admit it again and retake the root under it, in the one order.
         drop(editor_guard);
         if let Err(refusal) = model.provision_metadata(metadata) {
-            return match refusal {
-                reservations::Refusal::Busy if pending_edit => {
-                    DelegatedAnonymous::Contended(SpaceWaitCause::PendingEdit)
-                }
-                reservations::Refusal::Busy => forward(Leave::MetadataBankBusy),
-                reservations::Refusal::MetadataRequired => {
-                    forward(Leave::RootUnavailableMetadataRequired)
-                }
-                _ => forward(Leave::RootUnavailableStale),
+            use carrick_core::mm::reservation::MetadataProvisionRefusal;
+            // Contention is "not now" on the release the refusal names: a
+            // pending edit's commit or cancel, or a held bank window's close,
+            // which publishes Metadata to every live space (#3259). The venue
+            // parks on it, observed before its reprobe tries again.
+            return match refusal.wait_cause() {
+                Some(cause) => DelegatedAnonymous::Contended(cause),
+                None => forward(match refusal {
+                    MetadataProvisionRefusal::Required => Leave::RootUnavailableMetadataRequired,
+                    MetadataProvisionRefusal::PendingEdit
+                    | MetadataProvisionRefusal::WindowHeld
+                    | MetadataProvisionRefusal::Invalid => Leave::RootUnavailableStale,
+                }),
             };
         }
         editor_guard = match admit() {

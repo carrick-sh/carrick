@@ -430,12 +430,23 @@ const fn operation_kind(index: u64) -> OperationKind {
     }
 }
 
+/// Whether `index` is one of an address space's cause queues: the
+/// `PreparedOverlap` lane, or the `EXTRA_CAUSE_QUEUES` lanes of every other
+/// cause through `Metadata`, the bank window's release (#3259). An anonymous
+/// edit may wait on each of them.
 const fn anonymous_edit_key(index: u32) -> bool {
     let index = index as usize;
     (index > ADDRESS_SPACE_WAIT_BASE && index < RESERVATION_POOL_WAIT_INDEX)
-        || (index >= ORIGINAL_OBJECT_WAIT_QUEUES
-            && index < cause_queue_index(0, spaces::notification::SpaceWaitCause::Metadata))
+        || (index >= ORIGINAL_OBJECT_WAIT_QUEUES && index < DELEGATED_FILE_WAIT_BASE)
 }
+// The cause lanes end exactly where the delegated file queues begin.
+const _: () = assert!(
+    cause_queue_index(
+        spaces::ADDRESS_SPACES - 1,
+        spaces::notification::SpaceWaitCause::Metadata
+    ) + 1
+        == DELEGATED_FILE_WAIT_BASE
+);
 
 /// Authentication of an operation held by a scheduler record; not ownership.
 #[derive(
@@ -470,7 +481,7 @@ impl OperationToken {
         operation_kind(self.index)
     }
 
-    /// An anonymous syscall replay on one of the five published MM causes.
+    /// An anonymous syscall replay on one of the six published MM causes.
     pub const fn anonymous_edit(key: ObjectWaitKey) -> Option<Self> {
         if !anonymous_edit_key(key.index) || key.generation == 0 {
             return None;
@@ -3580,12 +3591,8 @@ mod host_tests {
             cases.push((
                 "space",
                 key,
-                if cause == SpaceWaitCause::Metadata {
-                    OperationToken::new(key.index() as u64, 17).unwrap()
-                } else {
-                    OperationToken::anonymous_edit(key).unwrap()
-                },
-                cause != SpaceWaitCause::Metadata,
+                OperationToken::anonymous_edit(key).unwrap(),
+                true,
             ));
         }
         for index in [

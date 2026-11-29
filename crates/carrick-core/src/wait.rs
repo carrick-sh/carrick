@@ -419,15 +419,11 @@ where
         OperationToken,
     ) -> Result<T, (ObjectWaitError, OperationToken)>,
 {
-    // MetadataRequired is served by synchronous bank provisioning. There is
-    // no per-MM Metadata publisher, so it cannot be a parked wait cause.
-    const CAUSES: [SpaceWaitCause; 5] = [
-        SpaceWaitCause::PreparedOverlap,
-        SpaceWaitCause::Editor,
-        SpaceWaitCause::Reservations,
-        SpaceWaitCause::PendingEdit,
-        SpaceWaitCause::Gate,
-    ];
+    // Every cause has a release publisher on the exact MM. `Metadata` is the
+    // bank window's: MetadataRequired is served by synchronous provisioning,
+    // and a provisioning that meets another supplier's held window parks
+    // here until its close publishes `Metadata` to every live space (#3259).
+    const CAUSES: [SpaceWaitCause; 6] = SpaceWaitCause::ALL;
     loop {
         if !source.is_live() {
             return EditWaitOutcome::Refused;

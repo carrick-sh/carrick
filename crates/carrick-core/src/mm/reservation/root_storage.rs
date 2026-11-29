@@ -43,6 +43,47 @@ pub enum NodeBankShortfall {
     Invalid,
 }
 
+/// Why [`Reservations::provision_metadata`] left the pool without a bank for
+/// the root it consumed (#3259). Each answer names its own release, so a
+/// caller can't read a held window as a pending edit, or either as a
+/// refusal of the Linux operation.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub enum MetadataProvisionRefusal {
+    /// A proposal is pending on the root. Not now: its commit or cancel
+    /// publishes the space's `PendingEdit`.
+    PendingEdit,
+    /// Another supplier holds the bank append window. Not now: its close
+    /// publishes `Metadata` to every live space (`notify_metadata_waiters`),
+    /// which the caller observed before it tried.
+    WindowHeld,
+    /// No bank can come from this allocator now: the table is full, a grant
+    /// is in flight for the requester's boundary, or memory is exhausted.
+    Required,
+    /// A broken invariant: the allocator's receipt does not cover its bank.
+    Invalid,
+}
+
+impl MetadataProvisionRefusal {
+    /// The release a caller parks on, observed before it tried; `None` is
+    /// not contention.
+    pub const fn wait_cause(
+        self,
+    ) -> Option<carrick_sched_core::spaces::notification::SpaceWaitCause> {
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
+        match self {
+            Self::PendingEdit => Some(SpaceWaitCause::PendingEdit),
+            Self::WindowHeld => Some(SpaceWaitCause::Metadata),
+            Self::Required | Self::Invalid => None,
+        }
+    }
+}
+
 /// What [`SharedReservations::install_host_bank`] decided for a host venue
 /// whose root was refused `MetadataRequired` (#3085). Only `Published`
 /// consumes the grant; the caller retires it on either other answer.
@@ -382,6 +423,13 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
             Miss::Short
         }
     }
+    /// Whether a supplier holds the bank append window now. A caller that
+    /// observed its space's `Metadata` before this read parks on that
+    /// observation: the holder's close comes after the read, and publishes
+    /// it (#3259).
+    pub fn bank_window_held(&self) -> bool {
+        self.storage.publishing.load(Ordering::Acquire) != 0
+    }
     /// Published immutable bank generation; prepare a new pinned view only
     /// after this changes. The generation is monotonic for this table lifetime.
     pub fn storage_generation(&self) -> u32 {
@@ -456,14 +504,14 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
         allocator: &impl ReservationMetadataAllocator,
         expected_capacity: u32,
         waiters: &impl MetadataWaiters,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), MetadataProvisionRefusal> {
         self.supply_node_bank(allocator, NodeCapacity(expected_capacity), waiters)
             .map_err(|shortfall| match shortfall {
                 NodeBankShortfall::Full | NodeBankShortfall::Metadata(_) => {
-                    Refusal::MetadataRequired
+                    MetadataProvisionRefusal::Required
                 }
-                NodeBankShortfall::Publishing => Refusal::Busy,
-                NodeBankShortfall::Invalid => Refusal::Invalid,
+                NodeBankShortfall::Publishing => MetadataProvisionRefusal::WindowHeld,
+                NodeBankShortfall::Invalid => MetadataProvisionRefusal::Invalid,
             })
     }
 
@@ -648,12 +696,14 @@ impl<
     /// MetadataRequired leaves the Linux operation uncommitted; service the
     /// allocator request at the ordinary host boundary, then reacquire/redecide.
     /// Other MMs remain runnable throughout allocation and bank publication.
+    /// A refusal names the release the caller parks on
+    /// ([`MetadataProvisionRefusal::wait_cause`]).
     pub fn provision_metadata(
         self,
         allocator: &impl ReservationMetadataAllocator,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), MetadataProvisionRefusal> {
         if self.pending().is_some() {
-            return Err(Refusal::Busy);
+            return Err(MetadataProvisionRefusal::PendingEdit);
         }
         let table = self.table;
         let capacity = self.node_capacity;
