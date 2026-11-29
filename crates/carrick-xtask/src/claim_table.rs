@@ -782,6 +782,18 @@ pub fn check(
         };
         for path in patterns.backticked(rest.as_str()) {
             named_script = true;
+            // A plain repository path, before it is read or echoed: the
+            // body is untrusted, and a `\r` or `::` could start a workflow
+            // command in the report ci.yml prints (#3328).
+            if !path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+            {
+                findings.push(Finding::MutantScriptBadPath {
+                    path: path.to_owned(),
+                });
+                continue;
+            }
             if !path.starts_with("scripts/") || path.contains("..") {
                 findings.push(Finding::MutantScriptOutsideScripts {
                     path: path.to_owned(),
