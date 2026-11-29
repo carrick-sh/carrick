@@ -3,6 +3,9 @@
 # the handler is installed, then calls getppid forever. The test sends
 # SIGTERM from outside (the oracle's own process; under carrick, the carrier)
 # once it has read "R\n". The handler writes "T\n" and exits 0.
+# -DBLOCK_PAUSE waits in pause() instead, and -DBLOCK_READ in read(0, ..., 1)
+# on a pipe the test keeps open, so the root is blocked, not spinning, when
+# the signal arrives.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -35,9 +38,22 @@ _start:
     jne fail
 
 spin:
+#if defined(BLOCK_PAUSE)
+    mov $34, %rax                         # pause()
+    syscall
+#elif defined(BLOCK_READ)
+    xor %rax, %rax                        # read(0, byte, 1)
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    test %rax, %rax
+    jz fail                               # EOF: the pipe closed early
+#else
     # getppid(): a call carrick serves in ring.
     mov $110, %rax
     syscall
+#endif
     jmp spin
 
 handler:
@@ -67,3 +83,4 @@ msg_t: .ascii "T\n"
 .bss
 .align 8
 sa_act: .skip 32
+byte: .skip 8
