@@ -1714,6 +1714,14 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         self.idle_parks
     }
 
+    /// Cross-thread kick handle interrupting this vCPU's own seat.
+    #[must_use]
+    pub fn kick_handle(&self) -> SoftKickHandle {
+        SoftKickHandle {
+            seat: Arc::clone(&self.seat),
+        }
+    }
+
     /// Advance the virtual counter to the host's monotonic clock.
     fn sample_counter(&mut self) {
         self.cpu.sample_counter();
