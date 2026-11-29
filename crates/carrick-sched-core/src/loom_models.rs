@@ -1020,12 +1020,9 @@ fn migration_vs_idle_scan(judge: Judge) {
             zone.record(record).claim()
         );
         let slept = scan == Scan::Slept;
-        MIGRATION_LOST_WAKE.store(
-            slept && queued == 1 && !kicked,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        MIGRATION_LOST_WAKE.set(slept && queued == 1 && !kicked);
         ledger.finish();
-        MIGRATION_LOST_WAKE.store(false, std::sync::atomic::Ordering::SeqCst);
+        MIGRATION_LOST_WAKE.set(false);
         if judge == Judge::LedgerAndOutcome {
             // Main's outcome check (#3086): a scan that slept was kicked.
             assert!(
@@ -1057,12 +1054,17 @@ enum Judge {
     LedgerAndOutcome,
 }
 
-/// Set by [`migration_vs_idle_scan`] while the ledger judges an execution
-/// that ended in the #3053 lost wake (the scan asleep, the thread queued,
-/// no vector sent to it); it stays set only if that judgment failed. A std
-/// atomic: it is the test's own observation, outside the model.
-static MIGRATION_LOST_WAKE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+std::thread_local! {
+    /// Set by [`migration_vs_idle_scan`] while the ledger judges an
+    /// execution that ended in the #3053 lost wake (the scan asleep, the
+    /// thread queued, no vector sent to it); it stays set only if that
+    /// judgment failed. A std thread-local, outside the model: loom runs
+    /// every model thread on the test's own OS thread (the mutant switch
+    /// relies on the same), so each test sees only its own executions
+    /// while `cargo test` runs the three in parallel.
+    static MIGRATION_LOST_WAKE: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
 
 #[test]
 fn migration_and_idle_scan_never_lose_the_queued_thread() {
@@ -1075,7 +1077,7 @@ fn migration_and_idle_scan_never_lose_the_queued_thread() {
 /// no vector sent to it.
 #[test]
 fn put_back_with_no_kick_is_killed_by_i1() {
-    MIGRATION_LOST_WAKE.store(false, std::sync::atomic::Ordering::SeqCst);
+    MIGRATION_LOST_WAKE.set(false);
     let payload = std::panic::catch_unwind(|| {
         carrick_model::mutant::with(Mutant::PutBackNoKick, || {
             migration_vs_idle_scan(Judge::Ledger)
@@ -1092,7 +1094,7 @@ fn put_back_with_no_kick_is_killed_by_i1() {
         "mutant PutBackNoKick was killed by something other than I1: {message:?}"
     );
     assert!(
-        MIGRATION_LOST_WAKE.load(std::sync::atomic::Ordering::SeqCst),
+        MIGRATION_LOST_WAKE.get(),
         "the I1 came from an execution that did not end in the lost wake"
     );
 }
