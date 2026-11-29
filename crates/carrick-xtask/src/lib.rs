@@ -11,6 +11,7 @@ pub mod ci_changes;
 pub mod ci_receipt;
 pub mod ci_reclaim;
 pub mod ci_scaler;
+pub mod claim_table;
 pub mod claims;
 pub mod cli;
 pub mod command;

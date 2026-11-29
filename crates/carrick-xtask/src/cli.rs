@@ -191,6 +191,12 @@ pub enum Commands {
     TrustedSteps(crate::trusted_steps::TrustedStepsArgs),
 
     #[command(
+        name = "claim-table",
+        about = "Check that a PR body's claim table describes its head (#3288)"
+    )]
+    ClaimTable(crate::claim_table::ClaimTableArgs),
+
+    #[command(
         name = "guest-copy-debt",
         about = "Ratchet guest-copy error collapses and bool copy trait methods"
     )]
@@ -359,6 +365,8 @@ pub enum CliError {
     CommitTrailers(#[from] crate::commit_trailers::CommitTrailersError),
     #[error(transparent)]
     TrustedSteps(#[from] crate::trusted_steps::TrustedStepsError),
+    #[error(transparent)]
+    ClaimTable(#[from] crate::claim_table::ClaimTableError),
 }
 
 pub fn resolve_repo_info(root: Option<&Path>) -> Result<RepoInfo, CliError> {
@@ -860,6 +868,11 @@ where
         Commands::TrustedSteps(args) => {
             let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
             crate::trusted_steps::run(&root, &args, writer)?;
+            Ok(())
+        }
+        Commands::ClaimTable(args) => {
+            let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
+            crate::claim_table::run(&root, args, writer)?;
             Ok(())
         }
     }
