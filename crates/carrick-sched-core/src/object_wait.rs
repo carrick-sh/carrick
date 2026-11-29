@@ -2196,6 +2196,37 @@ pub enum ServiceParkCustody {
     /// refused park. The service parks under its own token, and its resume
     /// consumes exactly that token.
     Minted(OperationIdentity),
+    /// A scheduler replay receipt was installed: a metadata or mm-edit wait
+    /// woke, and the syscall it replays has not rerun yet (an IRQ landed at
+    /// the rewound `svc`, or a caught signal's frame copy runs first). The
+    /// service borrows the receipt: its take moves the receipt out of the
+    /// slot and parks under the service's own token, and its resume (or a
+    /// park that did not happen) consumes that token and puts the exact
+    /// receipt back, so the replayed syscall finds it (#3247, Fable P0-5).
+    Borrowed(BorrowedReplay),
+}
+
+/// A borrowed replay receipt, the service's own token, and the wait state
+/// the replay's wake left (as [`AdoptedOperation`]).
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+pub struct BorrowedReplay {
+    own: OperationIdentity,
+    replay: OperationIdentity,
+    handback: u32,
+    completion: u32,
+}
+
+impl BorrowedReplay {
+    /// The borrowed receipt's exact identity.
+    pub const fn replay(self) -> OperationIdentity {
+        self.replay
+    }
 }
 
 /// An adopted operation's exact identity, and the wait state its owner's
@@ -2239,9 +2270,6 @@ impl AdoptedOperation {
     ::core::cmp::PartialEq,
 )]
 pub enum ServiceCustodyError {
-    /// A scheduler replay receipt is installed. A service never adopts one:
-    /// the path that runs a service over it borrows it first.
-    Replay(OperationKind),
     /// The slot holds an operation this custody does not name: another
     /// request's native token at publication, or, at take or resume, any
     /// operation but the decided one. A broken invariant, never contention.
@@ -2260,17 +2288,38 @@ impl ServiceParkCustody {
         let Some(installed) = rec.installed_identity() else {
             return Ok(Self::Minted(own));
         };
+        let handback = rec.handback.load(Ordering::Acquire);
+        let completion = rec.object.expired.load(Ordering::Acquire);
         match installed.kind() {
             _ if installed == own => Ok(Self::Minted(own)),
             OperationKind::NativeService => Err(ServiceCustodyError::Foreign),
-            kind @ (OperationKind::Metadata
+            OperationKind::Metadata
             | OperationKind::PreparedEdit
-            | OperationKind::AnonymousEdit) => Err(ServiceCustodyError::Replay(kind)),
+            | OperationKind::AnonymousEdit => Ok(Self::Borrowed(BorrowedReplay {
+                own,
+                replay: installed,
+                handback,
+                completion,
+            })),
             OperationKind::Adapter => Ok(Self::Adopted(AdoptedOperation {
                 identity: installed,
-                handback: rec.handback.load(Ordering::Acquire),
-                completion: rec.object.expired.load(Ordering::Acquire),
+                handback,
+                completion,
             })),
+        }
+    }
+
+    /// The same custody for the next request of the same service row (a
+    /// fault repark publishes a new owner wait): a minted or borrowing
+    /// custody's own token names the current request's sequence. An adopted
+    /// operation belongs to its owner and keeps its identity.
+    #[must_use]
+    pub const fn for_request(self, record: RecordId, sequence: core::num::NonZeroU64) -> Self {
+        let own = OperationIdentity::native_service(record, sequence);
+        match self {
+            Self::Adopted(adopted) => Self::Adopted(adopted),
+            Self::Minted(_) => Self::Minted(own),
+            Self::Borrowed(borrowed) => Self::Borrowed(BorrowedReplay { own, ..borrowed }),
         }
     }
 
@@ -2280,6 +2329,7 @@ impl ServiceParkCustody {
         match self {
             Self::Adopted(adopted) => adopted.identity,
             Self::Minted(identity) => identity,
+            Self::Borrowed(borrowed) => borrowed.own,
         }
     }
 
@@ -2287,10 +2337,18 @@ impl ServiceParkCustody {
         matches!(self, Self::Adopted(_))
     }
 
+    /// Whether a finished service owes another owner its operation back
+    /// ([`Self::return_to_owner`]): an adopted operation or a borrowed
+    /// replay receipt.
+    pub const fn returns_to_owner(self) -> bool {
+        matches!(self, Self::Adopted(_) | Self::Borrowed(_))
+    }
+
     /// Take the park's token: the adopted operation, or this request's own
-    /// token (minted now, or retained by an earlier refused park). Any other
-    /// installed operation is [`ServiceCustodyError::Foreign`], so a second
-    /// token beside an installed one cannot be built.
+    /// token (minted now, or retained by an earlier refused park). A
+    /// borrowing custody first moves its replay receipt out of the slot.
+    /// Any other installed operation is [`ServiceCustodyError::Foreign`], so
+    /// a second token beside an installed one cannot be built.
     ///
     /// # Safety
     /// As [`ZoneRecord::take_object_operation`].
@@ -2299,24 +2357,62 @@ impl ServiceParkCustody {
         rec: &ZoneRecord<C>,
     ) -> Result<OperationToken, ServiceCustodyError> {
         let identity = self.identity();
-        match rec.installed_identity() {
-            None if !self.is_adopted() => Ok(OperationToken {
-                index: identity.index,
-                generation: identity.generation,
-            }),
+        let own = OperationToken {
+            index: identity.index,
+            generation: identity.generation,
+        };
+        match (self, rec.installed_identity()) {
+            (Self::Minted(_) | Self::Borrowed(_), None) => Ok(own),
+            (Self::Borrowed(borrowed), Some(installed)) if installed == borrowed.replay => {
+                // The receipt owns no pin: the custody's copy of its
+                // identity is the whole receipt until `give_back`.
+                // SAFETY: the caller's custody, as documented.
+                let _receipt = unsafe { rec.take_object_operation() }
+                    .filter(|token| token.identity() == borrowed.replay)
+                    .ok_or(ServiceCustodyError::Foreign)?;
+                Ok(own)
+            }
             // SAFETY: the caller's custody, as documented.
-            Some(installed) if installed == identity => unsafe { rec.take_object_operation() }
+            (_, Some(installed)) if installed == identity => unsafe { rec.take_object_operation() }
                 .filter(|token| token.identity() == identity)
                 .ok_or(ServiceCustodyError::Foreign),
             _ => Err(ServiceCustodyError::Foreign),
         }
     }
 
+    /// The take's park did not happen (its completion was ready, or the
+    /// park was refused with nothing retained): give `operation` back. An
+    /// adopted operation goes back on the slot, a minted token is dropped,
+    /// and a borrowing custody drops its own token and puts the replay
+    /// receipt back.
+    ///
+    /// # Safety
+    /// As [`Self::take`].
+    pub unsafe fn untake<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        self,
+        rec: &ZoneRecord<C>,
+        operation: OperationToken,
+    ) -> Result<(), ServiceCustodyError> {
+        if operation.identity() != self.identity() {
+            return Err(ServiceCustodyError::Foreign);
+        }
+        match self {
+            // SAFETY: the caller's custody, as documented.
+            Self::Adopted(_) => unsafe { rec.restore_object_operation(operation) }
+                .map_err(|_| ServiceCustodyError::Foreign),
+            Self::Minted(_) => Ok(()),
+            // SAFETY: the caller's custody, as documented.
+            Self::Borrowed(borrowed) => unsafe { borrowed.give_back(rec) },
+        }
+    }
+
     /// Settle custody when the service resumes. An adopted operation must
     /// still be installed and unlinked; a minted token is consumed, and must
-    /// be this request's. The owner's interruption comes back only when the
-    /// service finishes ([`Self::return_to_owner`]): until then the service's
-    /// own completion reads the record's wait state as its own park's.
+    /// be this request's; a borrowing custody consumes its own token and puts
+    /// its replay receipt back. The owner's interruption comes back only
+    /// when the service finishes ([`Self::return_to_owner`]): until then the
+    /// service's own completion reads the record's wait state as its own
+    /// park's.
     ///
     /// # Safety
     /// As [`ZoneRecord::take_object_operation`]: the caller exclusively owns
@@ -2344,14 +2440,20 @@ impl ServiceParkCustody {
                     _ => Err(ServiceCustodyError::Foreign),
                 }
             }
+            Self::Borrowed(borrowed) => {
+                // SAFETY: the caller's custody, as documented.
+                unsafe { Self::Minted(borrowed.own).resume(rec) }?;
+                // SAFETY: the caller's custody, as documented.
+                unsafe { borrowed.give_back(rec) }
+            }
         }
     }
 
-    /// A finished service returns an adopted operation to its owner as it
-    /// found it: still installed and unlinked, with the interruption and the
-    /// deadline marker its owner's wait ended with. A minted custody has
-    /// nothing to return. An empty slot means the owner already settled its
-    /// own operation inside the service's completion (a refused adapter's
+    /// A finished service returns another owner's operation as it found it:
+    /// still installed and unlinked, with the interruption and the deadline
+    /// marker its owner's wait ended with. A minted custody has nothing to
+    /// return. An empty slot means the owner already settled its own
+    /// operation inside the service's completion (a refused adapter's
     /// partial result, a retired readiness set): nothing is left to return.
     /// A handback set after publication by someone other than the service's
     /// own wake (`GroupStop`, `Control`, `Cancelled`) is newer than the
@@ -2363,14 +2465,15 @@ impl ServiceParkCustody {
         self,
         rec: &ZoneRecord<C>,
     ) -> Result<(), ServiceCustodyError> {
-        let Self::Adopted(adopted) = self else {
-            return Ok(());
+        let (identity, handback, completion) = match self {
+            Self::Minted(_) => return Ok(()),
+            Self::Adopted(adopted) => (adopted.identity, adopted.handback, adopted.completion),
+            Self::Borrowed(borrowed) => (borrowed.replay, borrowed.handback, borrowed.completion),
         };
         match rec.installed_identity() {
             None => return Ok(()),
             Some(installed)
-                if installed != adopted.identity
-                    || rec.object.queue.load(Ordering::Acquire) != 0 =>
+                if installed != identity || rec.object.queue.load(Ordering::Acquire) != 0 =>
             {
                 return Err(ServiceCustodyError::Foreign);
             }
@@ -2378,9 +2481,9 @@ impl ServiceParkCustody {
         }
         let current = rec.handback.load(Ordering::Acquire);
         if matches!(Handback::from_raw(current), None | Some(Handback::Resumed)) {
-            rec.handback.store(adopted.handback, Ordering::Release);
+            rec.handback.store(handback, Ordering::Release);
         }
-        if adopted.completion & OBJECT_EXPIRED != 0 {
+        if completion & OBJECT_EXPIRED != 0 {
             rec.object
                 .expired
                 .fetch_or(OBJECT_EXPIRED, Ordering::Release);
@@ -2390,6 +2493,26 @@ impl ServiceParkCustody {
                 .fetch_and(!OBJECT_EXPIRED, Ordering::Release);
         }
         Ok(())
+    }
+}
+
+impl BorrowedReplay {
+    /// Put the exact borrowed receipt back on the slot.
+    ///
+    /// # Safety
+    /// As [`ZoneRecord::restore_object_operation`].
+    unsafe fn give_back<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        self,
+        rec: &ZoneRecord<C>,
+    ) -> Result<(), ServiceCustodyError> {
+        // A replay receipt owns no adapter pin: its identity is the whole
+        // token (`take_object_operation` decodes the same words).
+        let receipt = OperationToken {
+            index: self.replay.index,
+            generation: self.replay.generation,
+        };
+        // SAFETY: the caller's custody, as documented.
+        unsafe { rec.restore_object_operation(receipt) }.map_err(|_| ServiceCustodyError::Foreign)
     }
 }
 
@@ -5357,13 +5480,193 @@ mod host_tests {
             "consumed once"
         );
 
+        // A replay receipt is borrowed, never adopted.
         let replay = OperationToken::metadata_request(17).unwrap();
         // SAFETY: the test owns the switched-in record.
         unsafe { rec.restore_object_operation(replay) }.unwrap();
-        assert_eq!(
+        assert!(matches!(
             ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE),
-            Err(ServiceCustodyError::Replay(OperationKind::Metadata))
+            Ok(ServiceParkCustody::Borrowed(_))
+        ));
+    }
+
+    /// #3247 (Fable P0-5): a replay receipt (here a prepared mm edit's) left
+    /// on a woken record is borrowed by a service that runs before the
+    /// replayed syscall. The service parks under its own token through the
+    /// production owner park, and its resume puts back the exact receipt,
+    /// unlinked, with the replay's wake state. A park that did not happen
+    /// gives the receipt back too.
+    #[test]
+    fn borrowed_service_park_gives_the_replay_receipt_back() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        // SAFETY: the test owns the switched-in record.
+        let _ = unsafe { rec.take_object_operation() }.unwrap();
+        let receipt = OperationToken::prepared_edit(key(3)).unwrap();
+        let replay = receipt.identity();
+        // SAFETY: the test owns the switched-in record.
+        unsafe { rec.restore_object_operation(receipt) }.unwrap();
+        rec.handback
+            .store(Handback::Resumed as u32, Ordering::Release);
+        let custody = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
+        let ServiceParkCustody::Borrowed(borrowed) = custody else {
+            panic!("a replay receipt is borrowed: {custody:?}");
+        };
+        assert_eq!(borrowed.replay(), replay);
+        assert!(custody.returns_to_owner() && !custody.is_adopted());
+
+        // A park that did not happen gives the receipt back.
+        // SAFETY: the test owns the switched-in record.
+        let token = unsafe { custody.take(rec) }.unwrap();
+        assert_eq!(token.kind(), OperationKind::NativeService);
+        assert!(!rec.has_object_operation(), "the receipt left the slot");
+        // SAFETY: the test owns the switched-in record.
+        unsafe { custody.untake(rec, token) }.unwrap();
+        assert_eq!(rec.installed_identity(), Some(replay));
+
+        // The service parks under its own token and resumes.
+        // SAFETY: the test owns the switched-in record.
+        let token = unsafe { custody.take(rec) }.unwrap();
+        assert_eq!(token.identity(), custody.identity());
+        let guard = zone
+            .object_wait(key(2), &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        guard
+            .park_owner_until(guard.snapshot(), record, token, 0, OwnerEntry::Exception)
+            .unwrap();
+        drop(guard);
+        zone.clear_current(SLOT);
+        assert_eq!(
+            rec.installed_identity(),
+            Some(custody.identity()),
+            "parked under the service's own token, not beside the receipt"
         );
+        assert_eq!(notify(&zone, 2).0.queued, 1);
+        assert_eq!(
+            zone.switch_in_full(SLOT, &OwedPasses::new())
+                .unwrap()
+                .record,
+            record
+        );
+        // SAFETY: the test owns the switched-in record.
+        unsafe { custody.resume(rec) }.unwrap();
+        let census = rec.object_wait_census().unwrap();
+        assert_eq!(census.queue, 0);
+        assert!(
+            replay.is_installed_in(&census),
+            "the exact receipt is back for the replayed syscall"
+        );
+        // SAFETY: the test owns the switched-in record.
+        unsafe { custody.return_to_owner(rec) }.unwrap();
+        assert_eq!(rec.handback(), Some(Handback::Resumed));
+        // SAFETY: the test owns the switched-in record.
+        assert_eq!(
+            unsafe { custody.resume(rec) },
+            Err(ServiceCustodyError::Foreign),
+            "the service's own token was consumed once"
+        );
+    }
+
+    /// Codex P1 on #3256: a fault repark publishes a new request, and the
+    /// custody's own token names it; an adopted owner's operation keeps its
+    /// identity.
+    #[test]
+    fn service_custody_for_the_next_request_names_its_sequence() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let next = SERVICE_SEQUENCE.checked_add(1).unwrap();
+        let adopted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
+        assert_eq!(adopted.for_request(record, next), adopted);
+        // SAFETY: the test owns the switched-in record.
+        let _ = unsafe { rec.take_object_operation() }.unwrap();
+        let minted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
+        let reparked = minted.for_request(record, next);
+        assert_eq!(
+            reparked,
+            ServiceParkCustody::decide(rec, record, next).unwrap()
+        );
+        // SAFETY: the test owns the switched-in record.
+        let token = unsafe { reparked.take(rec) }.unwrap();
+        assert_eq!(token.generation(), next.get());
+    }
+
+    /// #3247 (Fable P0-3, Codex P0-3 on #3256): the scheduler's cancelled-
+    /// record readers treat a retained native service token as the owned
+    /// operation it is, exactly as an adapter's: the cancelled, queued
+    /// record is not swept or skipped, it needs its host owner, and the host
+    /// takes it back with `Cancelled` and the token still installed, so the
+    /// service row can settle its own cancellation. An anonymous replay,
+    /// which no owner settles, is swept (`anonymous_cancel_after_wake_...`).
+    #[test]
+    fn a_cancelled_record_keeps_its_retained_native_service_token_for_its_owner() {
+        for native in [false, true] {
+            let zone = fixture(true);
+            let record = switched_in_expired_operation(&zone);
+            let rec = zone.record(record);
+            let reference = zone.record_ref(record);
+            if native {
+                // A refused service park retains its own minted token.
+                // SAFETY: the test owns the switched-in record.
+                let _ = unsafe { rec.take_object_operation() }.unwrap();
+                let minted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
+                // SAFETY: the test owns the switched-in record.
+                let token = unsafe { minted.take(rec) }.unwrap();
+                // SAFETY: the test owns the switched-in record.
+                unsafe { rec.restore_object_operation(token) }.unwrap();
+                assert_eq!(
+                    rec.object_operation_kind(),
+                    Some(OperationKind::NativeService)
+                );
+                assert!(!rec.has_adapter_operation());
+            }
+            let installed = rec.installed_identity().unwrap();
+            assert_eq!(
+                zone.claim_for_host(
+                    reference,
+                    None,
+                    Handback::Cancelled,
+                    &SpinForever,
+                    &|owned| {
+                        let _ = owned.into_parts();
+                    },
+                    &OwedPasses::new()
+                ),
+                HostClaim::El1Held { slot: SLOT }
+            );
+            assert_eq!(
+                zone.release_current(SLOT, record, &SpinForever, &OwedPasses::new()),
+                CurrentRelease::Requeued
+            );
+            assert!(rec.is_cancelled() && rec.has_owned_operation());
+            assert!(rec.needs_host(), "native={native}: its owner settles it");
+            assert_eq!(
+                zone.runnable_head(SLOT),
+                Some(record),
+                "native={native}: not skipped as a dead record"
+            );
+            assert_eq!(
+                zone.sweep_cancelled(SLOT, &OwedPasses::new()),
+                0,
+                "native={native}: never freed under its owner's token"
+            );
+            assert!(zone.live(reference).is_some());
+            let mut handed = Vec::new();
+            assert_eq!(
+                zone.take_host_wanted(SLOT, &mut |r| handed.push(r), &OwedPasses::new()),
+                1,
+                "native={native}: the host takes it back"
+            );
+            assert_eq!(rec.handback(), Some(Handback::Cancelled));
+            assert_eq!(
+                rec.installed_identity(),
+                Some(installed),
+                "native={native}: with its exact token"
+            );
+        }
     }
 
     /// #2660: a record whose space refused its install parks on the release

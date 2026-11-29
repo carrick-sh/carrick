@@ -3185,3 +3185,206 @@ fn x86_carrier_work_bridge_adopts_the_installed_ipc_operation() {
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
     >(words);
 }
+
+/// #3247 (Fable P0-3 on #3256): the leader's `exit_group` lands inside a
+/// sibling's service park, between the take of its token and its park,
+/// where the slot no longer names the park's operation and nothing is
+/// linked to wake. The close must be "not now" for the sibling, never
+/// `Stale` or a fatal: the sibling's park enrols under its own minted token
+/// on the cancellation that stays sticky in its service cell, the carrier's
+/// acknowledgment wakes it, and its owner entry retires it through the
+/// production close.
+fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    use crate::native_process_runtime::service::take_to_park_window;
+    use carrick_core_abi::service::ServiceOperation;
+
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_signal_sibling(&fixture, None, false);
+    assert!(fixture.zone.mark_native_owned(sibling.record.id));
+    assert_eq!(fixture.page.live(), 2);
+    let mut sibling_service = fixture.service();
+    sibling_service.waker_slot = sibling.slot;
+    let mut member = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling.slot,
+            },
+            sibling.task,
+            fixture.address,
+            &(fixture.make_words)(fixture.address),
+            &mut sibling_service,
+        )
+        .unwrap();
+    let mut root_service = fixture.service();
+    let ran = core::cell::Cell::new(false);
+    let (settled, phase) = take_to_park_window::with(
+        || {
+            ran.set(true);
+            let mut root = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    BornInZoneSource {
+                        zone: fixture.zone,
+                        slot: fixture.slot,
+                    },
+                    fixture.task,
+                    fixture.address,
+                    &(fixture.make_words)(fixture.address),
+                    &mut root_service,
+                )
+                .unwrap();
+            assert!(
+                matches!(root.exit_group(7), LifecycleOutcome::Transferred { .. }),
+                "the leader's exit_group transfers"
+            );
+            assert!(root.take_run_failure().is_none());
+        },
+        || {
+            let result = member.begin_service(
+                ServiceOperation::CarrierWork {
+                    entry: OwnerEntry::Exception,
+                    demand: carrick_core_abi::service::CarrierDemand::Work,
+                },
+                None,
+            );
+            let phase = member.native_service_phase();
+            (member.settle_service_exit(result), phase)
+        },
+    );
+    assert!(
+        ran.get(),
+        "the exit_group ran inside the take-to-park window"
+    );
+    let left = crate::dispatch::native_service_completion(settled, phase)
+        .unwrap_or_else(|fatal| panic!("the window's close became {fatal:?}"));
+    assert!(
+        matches!(left, NativeResume::Left(None)),
+        "the sibling leaves, not now: {}",
+        resume_name(&Ok::<_, ()>(left))
+    );
+    assert!(member.take_run_failure().is_none());
+    drop(member);
+    let record = fixture.zone.record(sibling.record.id);
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::gate(fixture.page),
+        carrick_el1_abi::GateState::Closed
+    );
+    // The close found nothing linked to wake: the cancellation is sticky
+    // in the service cell, and the park enrolled under the service's own
+    // token, waiting for the carrier's acknowledgment of the cancelled
+    // ticket (the wake edge), never a slot read that fails `Stale`.
+    let service_key =
+        carrick_sched_core::object_wait::ObjectWaitKey::native_service(sibling.record).unwrap();
+    let census = record
+        .object_wait_census()
+        .expect("the sibling parks its own token");
+    assert!(matches!(
+        record.claim(),
+        carrick_sched_core::Claim::Parked { .. }
+    ));
+    assert_eq!(census.queue, service_key.index());
+    assert_eq!(
+        record.object_operation_kind(),
+        Some(carrick_sched_core::object_wait::OperationKind::NativeService)
+    );
+    assert!(record.has_owned_operation() && !record.has_adapter_operation());
+    let notice = sibling.task.service_notice.take().unwrap().unwrap();
+    {
+        let queue = fixture
+            .zone
+            .object_wait(service_key, &carrick_sched_core::ShortLockSpin, &|owned| {
+                crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+            })
+            .unwrap();
+        // SAFETY: the fixture retains this exact member and its service queue.
+        let ticket = unsafe {
+            carrick_core_abi::service::ServiceCell::claim_notice(
+                &sibling.control.service,
+                notice,
+                NonZeroU64::MIN,
+                record.identity(),
+            )
+        }
+        .unwrap();
+        assert!(
+            ticket.complete(true).is_ok(),
+            "the carrier settles the cancelled service ticket"
+        );
+        queue
+            .notify_object(fixture.slot, &mut WakeEffects::default())
+            .unwrap();
+    }
+    let slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+        .expect("the settled ticket wakes its exact member");
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap()
+            .record,
+        sibling.record.id
+    );
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    let mut resumed_service = fixture.service();
+    resumed_service.waker_slot = slot;
+    let mut resumed = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot,
+            },
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut resumed_service,
+        )
+        .unwrap();
+    let outcome = resumed.resume_checkpoint(|_| Ok(None));
+    assert!(
+        matches!(outcome, Ok(NativeResume::Left(None))),
+        "the sibling retires: {}",
+        resume_name(&outcome)
+    );
+    assert!(resumed.take_run_failure().is_none());
+    drop(resumed);
+    assert!(fixture.zone.live(sibling.record).is_none());
+    assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
+    assert!(
+        !fixture
+            .runtime
+            .graph
+            .lock()
+            .has_member_wait(&sibling.record)
+    );
+}
+
+#[test]
+fn arm_exit_group_in_a_siblings_take_to_park_window_retires_it() {
+    exit_group_in_a_siblings_take_to_park_window_retires_it_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
+#[test]
+fn x86_exit_group_in_a_siblings_take_to_park_window_retires_it() {
+    exit_group_in_a_siblings_take_to_park_window_retires_it_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
