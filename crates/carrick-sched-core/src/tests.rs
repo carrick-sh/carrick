@@ -6337,6 +6337,222 @@ fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
     );
 }
 
+/// #3191, the delivery window: a wake collected under its bucket keeps the
+/// record in `Transferring` custody, with the bucket free, until delivery
+/// places it. A host claimant (a signal, a group stop, a cancel) that comes
+/// in that window only records its request (`Deferred`); delivery must then
+/// hand the thread to the host rather than drop it (a lost wake: the thread
+/// never runs again). Runs `deliver` on its own thread, stopped at its first
+/// lock of `held`'s run queue (which a delivery takes only after it released
+/// the bucket), and claims `record` for the host with `kind` there.
+fn overtake_delivery<R: Send>(
+    zone: &ZoneTables,
+    record: RecordId,
+    held: SlotId,
+    kind: Handback,
+    deliver: impl FnOnce() -> R + Send,
+) -> R {
+    let bucket = ZoneTables::bucket_of(MM, 0x4000);
+    let held_passes = OwedPasses::new();
+    let (attempted, probe) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        // Held inside the scope, so a failed assertion releases it before
+        // the scope joins the delivering thread.
+        let guard = zone.slot_lock(held, &HostWait, &held_passes).unwrap();
+        let delivery = scope.spawn(move || {
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| {
+                *observer = Some(Box::new(move |slot| {
+                    if slot == held {
+                        let _ = attempted.try_send(());
+                    }
+                }));
+            });
+            let delivered = deliver();
+            SLOT_LOCK_OBSERVER.with_borrow_mut(|observer| *observer = None);
+            delivered
+        });
+        probe
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the delivery reaches the run queue");
+        assert!(
+            zone.lock(bucket, &BoundedSpin(0)).is_some(),
+            "the delivery runs with the futex bucket released"
+        );
+        assert!(
+            matches!(zone.record(record).claim(), Claim::Transferring { .. }),
+            "the collected park waits in transfer custody: {:?}",
+            zone.record(record).claim()
+        );
+        assert_eq!(
+            zone.claim_for_host(
+                zone.record_ref(record),
+                None,
+                kind,
+                &HostWait,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            ),
+            HostClaim::Deferred,
+            "the delivery owns the collected park"
+        );
+        drop(guard);
+        delivery.join().unwrap()
+    })
+}
+
+/// What an overtaken delivery must leave: never queued in the guest; for a
+/// signal (or any host request), the thread handed to the host once, host
+/// owned, resuming with its wake's `result`; for a cancel, the record
+/// retired by the hand-off, never handed to a continuation.
+#[track_caller]
+fn assert_overtaken_handed_over(
+    zone: &ZoneTables,
+    record: RecordId,
+    seq: u32,
+    kind: Handback,
+    result: u64,
+    handed: &[RecordId],
+) {
+    for slot in [SLOT, OTHER] {
+        assert_eq!(
+            zone.slot(slot).queued(),
+            0,
+            "never queued once the host claimed it"
+        );
+    }
+    if kind == Handback::Cancelled {
+        assert_eq!(handed, [], "a cancelled transfer has no continuation");
+        assert_eq!(
+            zone.record(record).claim(),
+            Claim::Free,
+            "the hand-off retires the cancelled record"
+        );
+        return;
+    }
+    assert_eq!(handed, [record], "the hand-off hands it over once");
+    assert_eq!(zone.record(record).claim(), Claim::Host { seq });
+    assert_eq!(zone.record(record).handback(), Some(Handback::Woken));
+    assert_eq!(zone.record(record).result.load(Ordering::Relaxed), result);
+}
+
+/// An EL1 futex wake ([`ZoneTables::wake_placed`]) that a host claim of
+/// `kind` overtakes between its bucket and its run-queue lock.
+fn overtaken_el1_wake(kind: Handback) {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let parked = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    let seq = zone.record(parked).claim().seq();
+    zone.record(parked).result.store(0x5a5a, Ordering::Relaxed);
+    let (woken, effects) = overtake_delivery(&zone, parked, SLOT, kind, || {
+        let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x4000), &crate::ShortLockSpin);
+        let mut effects = WakeEffects::default();
+        let woken = zone.wake_placed(guard, MM, 0x4000, u32::MAX, 1, SLOT, &mut effects);
+        (woken, effects)
+    });
+    assert_eq!(woken, 1);
+    assert!(
+        effects.handed_to_host && effects.owes_host_boundary(),
+        "the wake reports the host boundary it owes: {effects:?}"
+    );
+    assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
+    let mut handed = Vec::new();
+    zone.take_completion_handbacks(&HostWait, &mut |r| handed.push(r.id));
+    assert_overtaken_handed_over(&zone, parked, seq, kind, 0, &handed);
+}
+
+/// #3191 audit P0 (`deliver_collected_owing`): a signal that claims a park
+/// an EL1 wake collected, before the wake placed it, gets the woken thread
+/// handed to the host (with `FUTEX_WAIT`'s 0), never dropped.
+#[test]
+fn an_el1_wake_a_signal_overtakes_hands_the_thread_to_the_host() {
+    overtaken_el1_wake(Handback::Signal);
+}
+
+/// The same, for a cancel: the hand-off retires the record.
+#[test]
+fn an_el1_wake_a_cancel_overtakes_retires_the_record() {
+    overtaken_el1_wake(Handback::Cancelled);
+}
+
+/// The carrier's placing futex wake ([`ZoneTables::wake_host`]) that a host
+/// claim of `kind` overtakes between its bucket and its run-queue lock.
+fn overtaken_host_wake(kind: Handback) {
+    let zone = zone();
+    enter(&zone, OTHER, 1);
+    let parked = el1_park(&zone, OTHER, 1, 0x4000, 500);
+    let seq = zone.record(parked).claim().seq();
+    zone.record(parked).result.store(0x5a5a, Ordering::Relaxed);
+    let (woken, handed, placed) = overtake_delivery(&zone, parked, OTHER, kind, || {
+        host_wake(&zone, 0x4000, 1, true)
+    });
+    assert_eq!(woken, 1);
+    assert_eq!(placed, [], "never placed once the host claimed it");
+    assert_eq!(zone.timer_deadline(OTHER), None, "the park's timer is gone");
+    assert_overtaken_handed_over(&zone, parked, seq, kind, 0, &handed);
+}
+
+/// #3191 audit P0 (`deliver_host_wake`'s `Placement::Lost`): a signal that
+/// claims a park the carrier's wake collected, before the wake placed it in
+/// the guest, gets the woken thread handed to the host, never dropped.
+#[test]
+fn a_host_wake_a_signal_overtakes_hands_the_thread_to_the_host() {
+    overtaken_host_wake(Handback::Signal);
+}
+
+/// The same, for a cancel: the hand-off retires the record.
+#[test]
+fn a_host_wake_a_cancel_overtakes_retires_the_record() {
+    overtaken_host_wake(Handback::Cancelled);
+}
+
+/// A signal's futex interruption ([`ZoneTables::interrupt_parked_futex`])
+/// that a second host claim of `kind` overtakes between the park's bucket
+/// and its run-queue lock.
+fn overtaken_interruption(kind: Handback) {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let parked = el1_park(&zone, SLOT, 1, 0x4000, 500);
+    let seq = zone.record(parked).claim().seq();
+    let eintr = (-4i64) as u64;
+    let (interrupted, effects) = overtake_delivery(&zone, parked, SLOT, kind, || {
+        let mut effects = WakeEffects::default();
+        let interrupted = zone.interrupt_parked_futex(
+            zone.record_ref(parked),
+            SLOT,
+            eintr,
+            &ShortLockSpin,
+            &mut effects,
+            &OwedPasses::new(),
+        );
+        (interrupted, effects)
+    });
+    assert!(interrupted);
+    assert!(
+        effects.handed_to_host && effects.owes_host_boundary(),
+        "the interruption reports the host boundary it owes: {effects:?}"
+    );
+    assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
+    let mut handed = Vec::new();
+    zone.take_completion_handbacks(&HostWait, &mut |r| handed.push(r.id));
+    assert_overtaken_handed_over(&zone, parked, seq, kind, eintr, &handed);
+}
+
+/// #3191 audit P0 (`interrupt_parked_futex`): a group stop that claims a
+/// park a signal's interruption collected, before it placed the thread,
+/// gets the thread handed to the host with `-EINTR`, never dropped.
+#[test]
+fn a_futex_interruption_a_group_stop_overtakes_hands_the_thread_to_the_host() {
+    overtaken_interruption(Handback::GroupStop);
+}
+
+/// The same, for a cancel: the hand-off retires the record.
+#[test]
+fn a_futex_interruption_a_cancel_overtakes_retires_the_record() {
+    overtaken_interruption(Handback::Cancelled);
+}
+
 /// An EL1 futex wake through the production entry ([`ZoneTables::wake_placed`],
 /// which ARM's `wake_word` and x86's CPL0 futex wake call), of up to `count`
 /// waiters on `0x4000`, by the thread on `waker`.
