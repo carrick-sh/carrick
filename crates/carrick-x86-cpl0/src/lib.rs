@@ -1640,6 +1640,84 @@ mod test_support {
         }
     }
 
+    /// The peer CPU opens the shared reservation-node bank append window
+    /// through the production guard, as another supplier's install does, and
+    /// holds it until the calling member is parked; then it closes it, which
+    /// publishes `Metadata` to every live space (#3259). Its idle pass holds
+    /// it, out of the idle map, so the parked member's wake is placed by the
+    /// close, never by this hold.
+    pub const INJECT_HOLD_BANK_WINDOW_ON_PEER: u64 = 0xffff_ffff_ffff_fe6d;
+    /// The hold's state: 0 idle, 1 armed, 2 held, 3 closed after the armed
+    /// member parked, 4 closed by [`INJECT_CANCEL_BANK_WINDOW_HOLD`].
+    pub const INJECT_BANK_WINDOW_STATE: u64 = 0xffff_ffff_ffff_fe6e;
+    /// End the hold without a park: a witness whose call never parks (main's
+    /// forward) still exits instead of spinning out the hold's bound.
+    pub const INJECT_CANCEL_BANK_WINDOW_HOLD: u64 = 0xffff_ffff_ffff_fe6f;
+    const BANK_ARMED: u8 = 1;
+    const BANK_HELD: u8 = 2;
+    const BANK_CLOSED_AFTER_PARK: u8 = 3;
+    const BANK_CLOSED_BY_CANCEL: u8 = 4;
+    static BANK_HOLD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static BANK_HOLD_CANCEL: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    /// The holding slot, plus one (0: none).
+    static BANK_HOLD_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static BANK_HOLD_WAITER: carrick_el1::lock::SpinLock<Option<carrick_sched_core::RecordRef>> =
+        carrick_el1::lock::SpinLock::new(None);
+    /// About seconds of spinning: a member that never parks or cancels fails
+    /// the run instead of hanging it.
+    const BANK_HOLD_SPINS: u64 = 1 << 32;
+
+    /// Called on each idle pass: the armed peer holds the bank window.
+    pub fn hold_bank_window_on_peer(slot: carrick_sched_core::SlotId) {
+        if BANK_HOLD_SLOT.load(Ordering::Acquire) != slot.raw() + 1
+            || BANK_HOLD.load(Ordering::Acquire) != BANK_ARMED
+        {
+            return;
+        }
+        let source = carrick_x86_carrier::native_execution::source(slot);
+        // Out of the idle map before the hold, as `hold_idle_scan` does: no
+        // placement queues work on a CPU that is only holding.
+        source.zone.leave_idle(slot);
+        let zone_address = carrick_el1::isa::x86_kernel_layout().zone.raw();
+        // SAFETY: boot retains the compact zone throughout execution.
+        let zone =
+            unsafe { &*(zone_address as *const carrick_el1::memory::reservations::X86Cpl0Zone) };
+        let venue =
+            carrick_core::wait::space_access(zone, slot, crate::native_process::release).venue();
+        let table = carrick_el1::memory::reservations::shared_x86_cpl0_guest();
+        let Some(window) = table.open_bank_window_for_test(&venue) else {
+            carrick_x86_carrier::entry::fatal_boot!();
+        };
+        BANK_HOLD.store(BANK_HELD, Ordering::Release);
+        let mut spins = 0_u64;
+        let closed = loop {
+            if BANK_HOLD_CANCEL.load(Ordering::Acquire) {
+                break BANK_CLOSED_BY_CANCEL;
+            }
+            let waiter = *BANK_HOLD_WAITER.lock();
+            if let Some(record) = waiter
+                && matches!(
+                    source.zone.record(record.id).claim(),
+                    carrick_sched_core::Claim::Parked { .. }
+                )
+            {
+                break BANK_CLOSED_AFTER_PARK;
+            }
+            spins += 1;
+            if spins > BANK_HOLD_SPINS {
+                carrick_x86_carrier::entry::fatal_boot!();
+            }
+            core::hint::spin_loop();
+        };
+        // The holder's real close: the flag clears, then `Metadata` is
+        // published to every live space through the zone venue.
+        drop(window);
+        *BANK_HOLD_WAITER.lock() = None;
+        BANK_HOLD_SLOT.store(0, Ordering::Release);
+        BANK_HOLD.store(closed, Ordering::Release);
+    }
+
     pub fn dispatch(
         native: u64,
         binding: &carrick_el1::isa::x86::context::native::CpuBinding,
@@ -1920,6 +1998,30 @@ mod test_support {
             }
             INJECT_PEER_SCAN_HELD => {
                 Some(u64::from(SCAN_HOLD.load(Ordering::Acquire) >= SCAN_HELD))
+            }
+            INJECT_HOLD_BANK_WINDOW_ON_PEER => {
+                let slot = carrick_el1::isa::x86::context::native::checked_scheduler_slot(
+                    carrick_guest_arch::CpuId::new(binding.cpu_slot),
+                )?;
+                let zone = carrick_x86_carrier::native_execution::source(slot).zone;
+                let record = zone.record_ref(zone.slot(slot).current()?);
+                let peer = carrick_sched_core::SlotId::new(u8::from(binding.cpu_slot == 0));
+                if BANK_HOLD
+                    .compare_exchange(0, BANK_ARMED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return None;
+                }
+                *BANK_HOLD_WAITER.lock() = Some(record);
+                BANK_HOLD_SLOT.store(peer.raw() + 1, Ordering::Release);
+                carrick_el1::isa::x86::interrupt::send_resched(peer)
+                    .unwrap_or_else(|_| carrick_x86_carrier::entry::fatal_boot!());
+                Some(0)
+            }
+            INJECT_BANK_WINDOW_STATE => Some(u64::from(BANK_HOLD.load(Ordering::Acquire))),
+            INJECT_CANCEL_BANK_WINDOW_HOLD => {
+                BANK_HOLD_CANCEL.store(true, Ordering::Release);
+                Some(0)
             }
             INJECT_STOP_PEER_SCAN => {
                 let peer = carrick_sched_core::SlotId::new(u8::from(binding.cpu_slot == 0));
