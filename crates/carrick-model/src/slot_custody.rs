@@ -1,41 +1,56 @@
 //! A model of a scheduler record's one operation slot under a native
 //! service park (#3247, #3256): `ServiceParkCustody`'s decide, take, park,
-//! resume and return-to-owner, with a sibling's cancellation and the
-//! carrier's completion racing them.
+//! resume and discharge, with a sibling's cancellation and the carrier's
+//! completion racing them.
 //!
 //! The member's record may enter the service holding another owner's
 //! operation (an IPC adapter's, which a refused completion may settle
 //! itself), a scheduler replay receipt (a woken mm edit's), or nothing. The
 //! member publishes its service (decide), takes the park's token, parks
-//! ("not now" on its service wait), resumes once the carrier completes,
-//! finishes its completion, and then the interrupted owner reruns. A
-//! sibling's cancellation (an `exit_group`) may land anywhere, including
-//! between the take and the park, where the slot no longer names the
-//! park's operation.
+//! ("not now" on its service wait), resumes once the carrier completes, and
+//! finishes its completion. A sibling's cancellation (an `exit_group`, or for
+//! a losing exec the winning sibling's exec) may land anywhere before the
+//! finish, including between the take and the park, where the slot no longer
+//! names the park's operation, and after the carrier delivered an
+//! `ExecPrepared`.
+//!
+//! **One custody obligation, discharged exactly once (#3256 round 22).** The
+//! resume mints the obligation (`owed`), and the finish discharges it on
+//! every branch, before any handoff, in one of two ways:
+//! - **return** it to its owner, whose syscall reruns (a finished plain
+//!   service): an adopted operation stays installed, a borrowed replay
+//!   receipt is back on the slot, a minted token is gone;
+//! - **settle** it for good, because the old image never returns to EL0:
+//!   a prepared exec (the successor runs or the process closes), a cancelled
+//!   exec (it retires or exits by its fatal signal), and any service whose
+//!   group is exiting (the terminal checkpoint retires it). A borrowed
+//!   receipt is dropped, an adopted operation is cancelled (its endpoint pin
+//!   released), a minted custody has nothing left.
+//!
+//! A park again keeps the obligation in its row; nothing else consumes it.
+//! The adopted cancel needs the endpoint's backing lock. Another party's
+//! short section may hold it: "Busy once, then success" is the accepting
+//! protocol (enrol on the holder's release, probe once), a spin is rejected.
 //!
 //! Each seeded mutant restores one review P0 found on #3256 (Codex and the
 //! Fable audits) and must be killed: a second token beside an installed
-//! operation, a cancellation waker that authenticates the slot (`Stale`
-//! between take and park), a resume that consumes an adopted operation
-//! (the stranding `Returned`), a finish that refuses an owner-settled empty
-//! slot (retire, then return), a replay receipt the service will not take
-//! (the mm-edit-wait variant), and a borrowed receipt never given back.
-//!
-//! An `execve` is a service too (#3256 round 21, Codex P0-1 on
-//! `e995a2a8e`). Past `ExecPrepared` the old image never returns to EL0:
-//! the successor runs, or the process closes. So the exec settles whatever
-//! the old image's owner left on the slot (a borrowed replay receipt is
-//! dropped, an adopted operation is cancelled) while it still holds the
-//! record, before the close handoff, and nothing returns custody after it.
-//! With a sibling to drain, the handoff gives the record to the close owner
-//! and the lane no longer holds it; with none, the successor is adopted at
-//! once. Two more mutants restore the round-20 code: an exec that returns
-//! custody after its handoff (the `Stale`), and an exec that never settles
-//! (the old image's operation reaches the successor).
+//! operation; a cancellation waker that authenticates the slot (`Stale`
+//! between take and park); a resume that consumes an adopted operation (the
+//! stranding `Returned`); a finish that refuses an owner-settled empty slot;
+//! a replay receipt the service will not take; a borrowed receipt never
+//! given back; an exec that returns custody after its close handoff (round
+//! 20's `Stale`, or a second discharge); an exec that never settles (the
+//! old image's operation reaches the successor); and round 21's three
+//! terminal P0s (Codex on `99ab6bdd7`): an already-delivered `ExecPrepared`
+//! that survives `exit_group` and gives the receipt back to a terminal
+//! release; a cancelled exec that hands off and then returns custody (or
+//! never discharges it); a losing exec that meets the winner's exec row at
+//! `resume_checkpoint` (`Stale`); and an adopted cancel that spins on the
+//! backing lock.
 
 use std::vec::Vec;
 
-use crate::explore::{Bound, Protocol, explore, mutants_killed};
+use crate::explore::{Bound, Protocol, explore, mutants_killed, replay_to};
 use crate::ledger::WaitLedger;
 use crate::{Class, Effects, InvariantId, ObjectId, OpKind, WaitId};
 
@@ -52,6 +67,11 @@ pub(super) enum Mutant {
     BorrowNeverGivenBack,
     ExecReturnsAfterHandoff,
     ExecSkipsSettle,
+    PreparedSurvivesExit,
+    CancelledExecReturnsAfterHandoff,
+    CancelledExecNeverDischarges,
+    LoserStaleAtCheckpoint,
+    AdoptedCancelSpins,
 }
 crate::mutants!(Mutant {
     MintBeside,
@@ -62,21 +82,31 @@ crate::mutants!(Mutant {
     BorrowNeverGivenBack,
     ExecReturnsAfterHandoff,
     ExecSkipsSettle,
+    PreparedSurvivesExit,
+    CancelledExecReturnsAfterHandoff,
+    CancelledExecNeverDischarges,
+    LoserStaleAtCheckpoint,
+    AdoptedCancelSpins,
 });
 
 const SERVICE: WaitId = WaitId::software(1);
 /// The exec's close wait: the draining sibling's exit publishes it.
 const DRAIN: WaitId = WaitId::software(2);
+/// The endpoint backing's lock release: its holder's short section ends.
+const BACKING: WaitId = WaitId::software(3);
 const MEMBER: usize = 0;
 const SIBLING: usize = 1;
 const CARRIER: usize = 2;
+const HOLDER: usize = 3;
 
 /// What the record held when the service began.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Start {
     /// An IPC adapter's operation; `refused` makes the carrier refuse, and
     /// the owner settle its own operation inside the completion.
-    Adapter { refused: bool },
+    /// `contended`: another party's short section holds the endpoint's
+    /// backing lock when the service begins.
+    Adapter { refused: bool, contended: bool },
     /// A woken mm edit's replay receipt.
     Replay,
     /// Nothing.
@@ -91,6 +121,16 @@ pub(super) enum Service {
     /// An `execve` the carrier prepares. `draining`: a sibling must leave
     /// first, so the lane hands the record to the close owner.
     Exec { draining: bool },
+    /// An `execve` that loses to a sibling's concurrent exec: the sibling's
+    /// cancellation is that exec, and publishes the process's exec row,
+    /// which is not this member's.
+    LosingExec,
+}
+
+impl Service {
+    const fn is_exec(self) -> bool {
+        matches!(self, Self::Exec { .. } | Self::LosingExec)
+    }
 }
 
 /// One token in the slot or in hand.
@@ -109,6 +149,19 @@ enum Custody {
     Borrowed,
 }
 
+/// Why the old image never returns to EL0: the finish's settling branches.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Terminal {
+    /// The carrier's answer was a cancellation: the exec retires (a lost
+    /// race) or exits by its fatal signal, handing the record off.
+    CancelledExec,
+    /// The group is exiting: the terminal continuation is published and the
+    /// terminal checkpoint retires the member.
+    Exiting,
+    /// `ExecPrepared` with no exit: the close handoff, then the successor.
+    Prepared,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Phase {
     Running,
@@ -116,18 +169,23 @@ enum Phase {
     /// Between the take and the park, and parked: the park's token is in
     /// hand (the park installs it).
     Taken(Custody, Token),
-    /// Resumed: the service's completion runs.
+    /// Resumed: the obligation is owed and the service's completion runs.
     Completing(Custody),
+    /// A settling branch cancels the adopted operation: it needs the
+    /// endpoint's backing lock.
+    Releasing(Custody, Terminal),
     /// The service finished; the owner's rerun is next.
     Finished,
     Rerun,
-    /// The exec is prepared and past its close handoff; `resume_service`'s
-    /// tail runs next.
-    ExecClosing(Custody),
-    /// The tail ran; the successor is adopted once no sibling is left.
+    /// The exec settled and closed; the successor is adopted once no
+    /// sibling is left.
     ExecClosed,
     /// The successor image runs.
     Successor,
+    /// The terminal owner holds the member; its release is next.
+    Terminal,
+    /// The terminal release retired the record.
+    Released,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -142,12 +200,22 @@ pub(super) struct Record {
     owner_settled: bool,
     cancelled: bool,
     completed: bool,
-    /// The lane holds the record (the exec's close handoff gives it up).
+    /// The carrier's answer was `ExecPrepared` (an exec it completed before
+    /// any cancellation).
+    prepared: bool,
+    /// A sibling's exec published the process's exec row.
+    foreign_exec: bool,
+    /// The resume's custody obligation, not yet discharged.
+    owed: bool,
+    /// The lane holds the record (a handoff gives it up).
     held: bool,
     /// The draining sibling left.
     drained: bool,
+    /// Another party's short section holds the endpoint's backing lock.
+    backing_held: bool,
     revision: u64,
     drain_revision: u64,
+    backing_revision: u64,
 }
 
 #[derive(Debug)]
@@ -159,6 +227,12 @@ pub(super) enum Violation {
     /// The successor image started with the old image's operation on its
     /// record.
     SuccessorInherits,
+    /// The terminal release found an operation still installed.
+    TerminalStranded,
+    /// A branch left the finish with the obligation owed.
+    Undischarged,
+    /// The obligation was discharged twice.
+    DoubleDischarge,
     RevisionOverflow,
 }
 
@@ -175,10 +249,10 @@ impl SlotCustody {
         Ok(())
     }
 
-    /// Give a take back when its park does not happen, or settle custody
-    /// at resume: an adopted operation stays, a minted token is consumed,
-    /// and a borrowed receipt comes back.
-    fn settle(s: &mut Record, custody: Custody) {
+    /// Settle custody at resume (or give a take back when its park does not
+    /// happen): an adopted operation stays, a minted token is consumed, and
+    /// a borrowed receipt comes back. The resume mints the obligation.
+    fn resume(s: &mut Record, custody: Custody) {
         match custody {
             Custody::Adopted if mutant::is(Mutant::ResumeConsumesAdopted) => s.slot = None,
             Custody::Adopted => s.slot = Some(Token::Owner),
@@ -192,6 +266,77 @@ impl SlotCustody {
                 };
             }
         }
+        s.owed = true;
+    }
+
+    /// Consume the obligation: once.
+    fn consume(s: &mut Record) -> Result<(), Violation> {
+        if !s.owed {
+            return Err(Violation::DoubleDischarge);
+        }
+        s.owed = false;
+        Ok(())
+    }
+
+    /// Discharge by return to owner: it needs the lane's exact record, and an
+    /// empty slot is the owner's own settlement.
+    fn give_back(s: &mut Record, custody: Custody) -> Result<Class, Violation> {
+        if custody != Custody::Minted && !s.held {
+            return Ok(Class::Broken);
+        }
+        if custody != Custody::Minted
+            && s.slot.is_none()
+            && mutant::is(Mutant::EmptyReturnIsForeign)
+        {
+            return Ok(Class::Broken);
+        }
+        Self::consume(s)?;
+        Ok(Class::Done)
+    }
+
+    /// Discharge by settling for good: a borrowed receipt is dropped, a
+    /// minted custody has nothing left, and an installed adopted operation
+    /// is cancelled under the backing lock (`Releasing`).
+    fn settle(&self, s: &mut Record, custody: Custody, why: Terminal) -> Result<Class, Violation> {
+        match custody {
+            Custody::Adopted if s.slot == Some(Token::Owner) => {
+                s.phase = Phase::Releasing(custody, why);
+                return Ok(Class::Done);
+            }
+            Custody::Borrowed => s.slot = None,
+            Custody::Adopted | Custody::Minted => {}
+        }
+        Self::consume(s)?;
+        self.after_settle(s, custody, why)
+    }
+
+    /// The settling branch's handoff, once the obligation is discharged.
+    fn after_settle(
+        &self,
+        s: &mut Record,
+        custody: Custody,
+        why: Terminal,
+    ) -> Result<Class, Violation> {
+        match why {
+            Terminal::CancelledExec => {
+                s.held = false;
+                s.phase = Phase::Terminal;
+            }
+            Terminal::Exiting => s.phase = Phase::Terminal,
+            Terminal::Prepared => {
+                // With a sibling to drain, the close handoff gives the
+                // record to the close owner.
+                if matches!(self.1, Service::Exec { draining: true }) {
+                    s.held = false;
+                }
+                s.phase = Phase::ExecClosed;
+                if mutant::is(Mutant::ExecReturnsAfterHandoff) {
+                    // The round-20 tail, after the settle.
+                    return Self::give_back(s, custody);
+                }
+            }
+        }
+        Ok(Class::Done)
     }
 }
 
@@ -202,15 +347,19 @@ pub(super) enum Op {
     Park,
     Resume,
     Finish,
+    /// Cancel the adopted operation under the backing lock.
+    Release,
     Rerun,
-    Cancel,
-    Complete,
-    /// `resume_service`'s tail after an exec's finish.
-    Tail,
     /// The draining sibling leaves (its exit publishes the close wait).
     Drain,
     /// The close owner adopts the successor.
     Adopt,
+    /// The terminal owner releases the record.
+    TerminalRelease,
+    Cancel,
+    Complete,
+    /// The backing lock's holder ends its short section.
+    Unlock,
 }
 
 impl Protocol for SlotCustody {
@@ -235,10 +384,21 @@ impl Protocol for SlotCustody {
             owner_settled: false,
             cancelled: false,
             completed: false,
+            prepared: false,
+            foreign_exec: false,
+            owed: false,
             held: true,
             drained: false,
+            backing_held: matches!(
+                self.0,
+                Start::Adapter {
+                    contended: true,
+                    ..
+                }
+            ),
             revision: 0,
             drain_revision: 0,
+            backing_revision: 0,
         }
     }
 
@@ -249,13 +409,14 @@ impl Protocol for SlotCustody {
             Phase::Taken(..) if s.completed => out.push(Op::Resume),
             Phase::Taken(..) => out.push(Op::Park),
             Phase::Completing(_) => out.push(Op::Finish),
+            Phase::Releasing(..) => out.push(Op::Release),
             Phase::Finished => out.push(Op::Rerun),
-            Phase::Rerun | Phase::Successor => {}
-            Phase::ExecClosing(_) => out.push(Op::Tail),
             Phase::ExecClosed => out.push(Op::Adopt),
+            Phase::Terminal => out.push(Op::TerminalRelease),
+            Phase::Rerun | Phase::Successor | Phase::Released => {}
         }
-        // Past `ExecPrepared` a racing `exit_group` belongs to the close
-        // owner, not to this slot protocol.
+        // Once the finish chose its branch, a racing `exit_group` belongs to
+        // the close or terminal owner, not to this slot protocol.
         if !s.cancelled
             && matches!(
                 s.phase,
@@ -267,12 +428,15 @@ impl Protocol for SlotCustody {
         // The exec's close asks the sibling to leave; it leaves once.
         if matches!(self.1, Service::Exec { draining: true })
             && !s.drained
-            && matches!(s.phase, Phase::ExecClosing(_) | Phase::ExecClosed)
+            && matches!(s.phase, Phase::ExecClosed)
         {
             out.push(Op::Drain);
         }
         if !s.completed && !matches!(s.phase, Phase::Running) {
             out.push(Op::Complete);
+        }
+        if s.backing_held {
+            out.push(Op::Unlock);
         }
     }
 
@@ -280,6 +444,7 @@ impl Protocol for SlotCustody {
         match op {
             Op::Cancel | Op::Drain => SIBLING,
             Op::Complete => CARRIER,
+            Op::Unlock => HOLDER,
             _ => MEMBER,
         }
     }
@@ -287,6 +452,7 @@ impl Protocol for SlotCustody {
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::Complete => OpKind::Finish(Effects::publish(SERVICE)),
+            Op::Unlock => OpKind::Finish(Effects::publish(BACKING)),
             Op::Cancel => OpKind::Commit(Effects::publish(SERVICE)),
             Op::Drain => OpKind::Commit(Effects::publish(DRAIN)),
             _ => OpKind::Begin,
@@ -340,68 +506,100 @@ impl Protocol for SlotCustody {
                 };
                 Class::NotNow(SERVICE.at(ledger.epoch(SERVICE)))
             }
+            // `resume_checkpoint`: the exec-close continuation is only the
+            // exec row's caller's; any other member resumes its service.
             Op::Resume => {
                 let Phase::Taken(custody, _) = s.phase else {
                     unreachable!()
                 };
-                Self::settle(s, custody);
+                if s.foreign_exec && mutant::is(Mutant::LoserStaleAtCheckpoint) {
+                    return Ok(Class::Broken);
+                }
+                Self::resume(s, custody);
                 s.phase = Phase::Completing(custody);
                 Class::Done
             }
+            // `finish_service`: every branch discharges the obligation once,
+            // before its handoff.
             Op::Finish => {
                 let Phase::Completing(custody) = s.phase else {
                     unreachable!()
                 };
                 // A refused adapter result: the owner settles (retires) its
                 // own operation inside the service's completion.
-                if matches!(self.0, Start::Adapter { refused: true })
+                if matches!(self.0, Start::Adapter { refused: true, .. })
                     && custody == Custody::Adopted
                     && s.slot == Some(Token::Owner)
                 {
                     s.slot = None;
                     s.owner_settled = true;
                 }
-                // return_to_owner: an empty slot is the owner's own
-                // settlement; another operation there is broken custody.
-                if custody != Custody::Minted
-                    && s.slot.is_none()
-                    && mutant::is(Mutant::EmptyReturnIsForeign)
-                {
-                    return Ok(Class::Broken);
-                }
-                // A cancelled exec takes the closing path: the terminal
-                // checkpoint, never a successor.
-                if let Service::Exec { draining } = self.1
-                    && !s.cancelled
-                {
-                    // Settle for exec while the lane still holds the record:
-                    // the old image's operation dies with it.
-                    if !mutant::is(Mutant::ExecSkipsSettle) {
-                        s.slot = None;
-                    }
-                    if draining {
+                if self.1.is_exec() && !s.prepared {
+                    // The carrier answered the exec's cancellation.
+                    if mutant::is(Mutant::CancelledExecNeverDischarges) {
                         s.held = false;
+                        s.phase = Phase::Terminal;
+                        return Ok(Class::Done);
                     }
-                    s.phase = Phase::ExecClosing(custody);
-                    return Ok(Class::Done);
+                    if mutant::is(Mutant::CancelledExecReturnsAfterHandoff) {
+                        // Round 21: retire or exit first, then the tail.
+                        s.held = false;
+                        let class = Self::give_back(s, custody)?;
+                        if class == Class::Done {
+                            s.phase = Phase::Terminal;
+                        }
+                        return Ok(class);
+                    }
+                    return self.settle(s, custody, Terminal::CancelledExec);
                 }
-                s.phase = Phase::Finished;
-                Class::Done
+                if s.cancelled {
+                    // The group is exiting (`has_exit`): an exec's delivered
+                    // `ExecPrepared` included.
+                    if mutant::is(Mutant::PreparedSurvivesExit) {
+                        // Round 21: the tail gives the receipt back.
+                        let class = Self::give_back(s, custody)?;
+                        if class == Class::Done {
+                            s.phase = Phase::Terminal;
+                        }
+                        return Ok(class);
+                    }
+                    return self.settle(s, custody, Terminal::Exiting);
+                }
+                if self.1.is_exec() {
+                    // `ExecPrepared`, uncontested (a losing exec whose
+                    // sibling never ran is a sole member's).
+                    if mutant::is(Mutant::ExecSkipsSettle) {
+                        Self::consume(s)?;
+                        if matches!(self.1, Service::Exec { draining: true }) {
+                            s.held = false;
+                        }
+                        s.phase = Phase::ExecClosed;
+                        return Ok(Class::Done);
+                    }
+                    return self.settle(s, custody, Terminal::Prepared);
+                }
+                let class = Self::give_back(s, custody)?;
+                if class == Class::Done {
+                    s.phase = Phase::Finished;
+                }
+                class
             }
-            Op::Tail => {
-                let Phase::ExecClosing(custody) = s.phase else {
+            Op::Release => {
+                let Phase::Releasing(custody, why) = s.phase else {
                     unreachable!()
                 };
-                // The round-20 tail: return custody to its owner. It needs
-                // the lane's exact record.
-                if mutant::is(Mutant::ExecReturnsAfterHandoff)
-                    && custody != Custody::Minted
-                    && !s.held
-                {
-                    return Ok(Class::Broken);
+                if s.backing_held {
+                    let observed = BACKING.at(ledger.epoch(BACKING));
+                    return Ok(if mutant::is(Mutant::AdoptedCancelSpins) {
+                        Class::Rerun(observed)
+                    } else {
+                        Class::NotNow(observed)
+                    });
                 }
-                s.phase = Phase::ExecClosed;
-                Class::Done
+                // The adopted operation is cancelled and its pin released.
+                s.slot = None;
+                Self::consume(s)?;
+                self.after_settle(s, custody, why)?
             }
             Op::Drain => {
                 s.drained = true;
@@ -422,6 +620,20 @@ impl Protocol for SlotCustody {
                     return Err(Violation::SuccessorInherits);
                 }
                 s.phase = Phase::Successor;
+                Class::Done
+            }
+            // The terminal checkpoint cancels an installed IPC adapter (as
+            // `resume_pending_lifecycle` does), then the record retires:
+            // anything else installed strands.
+            Op::TerminalRelease => {
+                if matches!(self.0, Start::Adapter { .. }) && s.slot == Some(Token::Owner) {
+                    s.slot = None;
+                }
+                if s.slot.is_some() || s.beside || s.borrowed {
+                    return Err(Violation::TerminalStranded);
+                }
+                s.held = false;
+                s.phase = Phase::Released;
                 Class::Done
             }
             Op::Rerun => {
@@ -447,12 +659,26 @@ impl Protocol for SlotCustody {
                     return Ok(Class::Broken);
                 }
                 s.cancelled = true;
+                if matches!(self.1, Service::LosingExec) {
+                    s.foreign_exec = true;
+                }
                 Self::publish(s, ledger)?;
                 Class::Done
             }
             Op::Complete => {
                 s.completed = true;
+                s.prepared = self.1.is_exec() && !s.cancelled;
                 Self::publish(s, ledger)?;
+                Class::Done
+            }
+            Op::Unlock => {
+                s.backing_held = false;
+                s.backing_revision = s
+                    .backing_revision
+                    .checked_add(1)
+                    .ok_or(Violation::RevisionOverflow)?;
+                ledger.advance_to(BACKING, s.backing_revision);
+                ledger.wake(BACKING);
                 Class::Done
             }
         })
@@ -462,6 +688,20 @@ impl Protocol for SlotCustody {
         if s.beside {
             return Err(Violation::SecondToken);
         }
+        // Past the finish, nothing is owed: every branch discharged once.
+        if s.owed
+            && matches!(
+                s.phase,
+                Phase::Finished
+                    | Phase::Rerun
+                    | Phase::ExecClosed
+                    | Phase::Successor
+                    | Phase::Terminal
+                    | Phase::Released
+            )
+        {
+            return Err(Violation::Undischarged);
+        }
         Ok(())
     }
 
@@ -470,6 +710,8 @@ impl Protocol for SlotCustody {
             Violation::SecondToken => "one-slot",
             Violation::Stranded => "owner-rerun",
             Violation::SuccessorInherits => "successor-clean",
+            Violation::TerminalStranded => "terminal-release",
+            Violation::Undischarged | Violation::DoubleDischarge => "one-discharge",
             Violation::RevisionOverflow => "revision-overflow",
         }
     }
@@ -479,41 +721,54 @@ impl Protocol for SlotCustody {
     }
 }
 
-const STARTS: [Start; 4] = [
-    Start::Adapter { refused: false },
-    Start::Adapter { refused: true },
+const ADAPTER: Start = Start::Adapter {
+    refused: false,
+    contended: false,
+};
+const CONTENDED: Start = Start::Adapter {
+    refused: false,
+    contended: true,
+};
+
+const STARTS: [Start; 5] = [
+    ADAPTER,
+    Start::Adapter {
+        refused: true,
+        contended: false,
+    },
+    CONTENDED,
     Start::Replay,
     Start::Empty,
 ];
 
-/// An exec's starts: an adopted operation, a borrowed replay receipt (a
-/// caught signal's handler calling `execve` over an interrupted munmap,
-/// #3043), or nothing. An exec's carrier result is never an adapter
-/// refusal, so the refused start does not apply.
-const EXEC_STARTS: [Start; 3] = [
-    Start::Adapter { refused: false },
-    Start::Replay,
-    Start::Empty,
-];
+/// An exec's starts: an adopted operation (its backing free or held), a
+/// borrowed replay receipt (a caught signal's handler calling `execve` over
+/// an interrupted munmap, #3043), or nothing. An exec's carrier result is
+/// never an adapter refusal, so the refused start does not apply.
+const EXEC_STARTS: [Start; 4] = [ADAPTER, CONTENDED, Start::Replay, Start::Empty];
 
 /// Every protocol instance: each start under a plain service, and each exec
-/// start with a sibling to drain and without.
+/// start with a sibling to drain, without, and losing to a sibling's exec.
 fn instances() -> Vec<SlotCustody> {
     let mut all: Vec<SlotCustody> = STARTS
         .into_iter()
         .map(|start| SlotCustody(start, Service::Plain))
         .collect();
-    for draining in [false, true] {
+    for service in [
+        Service::Exec { draining: false },
+        Service::Exec { draining: true },
+        Service::LosingExec,
+    ] {
         for start in EXEC_STARTS {
-            all.push(SlotCustody(start, Service::Exec { draining }));
+            all.push(SlotCustody(start, service));
         }
     }
     all
 }
 
-/// A depth past the longest trace (eight member steps, a cancellation, a
-/// completion, a drain, and reparks after each publication).
-const DEPTH: usize = 28;
+/// A depth past the longest trace (nine member steps, a cancellation, a
+/// completion, a drain, an unlock, and reparks after each publication).
+const DEPTH: usize = 32;
 
 #[test]
 fn the_slot_custody_protocol_is_live_and_keeps_one_slot_from_every_start() {
@@ -538,7 +793,115 @@ fn the_slot_custody_protocol_is_live_and_keeps_one_slot_from_every_start() {
 
 /// Each instance's distinct states, explored to closure, in
 /// [`instances`] order. A pin.
-const SLOT_CUSTODY_STATES: [usize; 10] = [28, 28, 28, 28, 29, 29, 29, 33, 33, 33];
+const SLOT_CUSTODY_STATES: [usize; 17] = [
+    30, 28, 60, 28, 28, 31, 62, 28, 28, 34, 65, 31, 31, 31, 62, 28, 28,
+];
+
+/// The ops' path through the protocol, as `replay` indexes it.
+fn path_of(protocol: &SlotCustody, ops: &[Op]) -> Vec<usize> {
+    let mut path = Vec::new();
+    for &op in ops {
+        let (_, state, ledger) = replay_to(protocol, &path, Bound::depth(DEPTH))
+            .unwrap_or_else(|counterexample| panic!("{ops:?}: {counterexample:?}"));
+        let mut enabled = Vec::new();
+        protocol.enabled(&state, &mut enabled);
+        enabled.retain(|&next| ledger.is_runnable(protocol.actor(next)));
+        let index = enabled
+            .iter()
+            .position(|&next| next == op)
+            .unwrap_or_else(|| panic!("{op:?} is not enabled after {path:?}: {enabled:?}"));
+        path.push(index);
+    }
+    path
+}
+
+/// The accepting known answers: each terminal transition Codex found on
+/// `99ab6bdd7`, run by the correct protocol, ends with the slot clean and
+/// the obligation discharged once. The adopted cancel meets the held
+/// backing lock once, parks on its release, and then succeeds.
+#[test]
+fn each_terminal_transition_settles_once_and_the_adopted_cancel_is_busy_once() {
+    use Op::*;
+    let cases: [(Start, Service, &[Op], Phase); 4] = [
+        // P0-1: the carrier delivers ExecPrepared, then `exit_group`, then
+        // the member resumes.
+        (
+            Start::Replay,
+            Service::Exec { draining: false },
+            &[
+                Publish,
+                Take,
+                Park,
+                Complete,
+                Cancel,
+                Resume,
+                Finish,
+                TerminalRelease,
+            ],
+            Phase::Released,
+        ),
+        // P0-1: the cancellation lands before preparation.
+        (
+            Start::Replay,
+            Service::Exec { draining: false },
+            &[
+                Publish,
+                Take,
+                Park,
+                Cancel,
+                Complete,
+                Resume,
+                Finish,
+                TerminalRelease,
+            ],
+            Phase::Released,
+        ),
+        // P0-2: the losing exec resumes through the checkpoint.
+        (
+            Start::Empty,
+            Service::LosingExec,
+            &[
+                Publish,
+                Take,
+                Park,
+                Cancel,
+                Complete,
+                Resume,
+                Finish,
+                TerminalRelease,
+            ],
+            Phase::Released,
+        ),
+        // P0-3: Busy once, then success.
+        (
+            CONTENDED,
+            Service::Exec { draining: false },
+            &[
+                Publish, Take, Park, Complete, Resume, Finish, Release, Unlock, Release, Adopt,
+            ],
+            Phase::Successor,
+        ),
+    ];
+    for (start, service, ops, last) in cases {
+        let protocol = SlotCustody(start, service);
+        let path = path_of(&protocol, ops);
+        let (trace, state, _) = replay_to(&protocol, &path, Bound::depth(DEPTH))
+            .unwrap_or_else(|counterexample| panic!("{start:?} {service:?}: {counterexample:?}"));
+        assert_eq!(state.phase, last, "{start:?} {service:?}: {trace:?}");
+        assert!(!state.owed && state.slot.is_none() && !state.borrowed);
+        if start == CONTENDED {
+            let releases: Vec<Class> = trace
+                .iter()
+                .filter(|step| step.op == Release)
+                .map(|step| step.class)
+                .collect();
+            assert!(
+                matches!(releases[..], [Class::NotNow(_), Class::Done]),
+                "{releases:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn each_review_p0_is_killed_from_its_start() {
@@ -548,20 +911,23 @@ fn each_review_p0_is_killed_from_its_start() {
     let cases = [
         (
             Mutant::MintBeside,
-            Start::Adapter { refused: false },
+            ADAPTER,
             plain,
             InvariantId::Protocol("one-slot"),
         ),
         (Mutant::WakerReadsSlot, Start::Empty, plain, InvariantId::I5),
         (
             Mutant::ResumeConsumesAdopted,
-            Start::Adapter { refused: false },
+            ADAPTER,
             plain,
             InvariantId::Protocol("owner-rerun"),
         ),
         (
             Mutant::EmptyReturnIsForeign,
-            Start::Adapter { refused: true },
+            Start::Adapter {
+                refused: true,
+                contended: false,
+            },
             plain,
             InvariantId::I5,
         ),
@@ -593,6 +959,43 @@ fn each_review_p0_is_killed_from_its_start() {
             ready,
             InvariantId::Protocol("successor-clean"),
         ),
+        // Codex P0-1 on 99ab6bdd7: a delivered ExecPrepared survives
+        // `exit_group`, and the tail gives the receipt back to a terminal
+        // release.
+        (
+            Mutant::PreparedSurvivesExit,
+            Start::Replay,
+            ready,
+            InvariantId::Protocol("terminal-release"),
+        ),
+        // The cancellation before preparation: a handoff, then the tail.
+        (
+            Mutant::CancelledExecReturnsAfterHandoff,
+            Start::Replay,
+            ready,
+            InvariantId::I5,
+        ),
+        (
+            Mutant::CancelledExecNeverDischarges,
+            Start::Replay,
+            ready,
+            InvariantId::Protocol("one-discharge"),
+        ),
+        // Codex P0-2: the losing exec meets the winner's row at the
+        // checkpoint.
+        (
+            Mutant::LoserStaleAtCheckpoint,
+            Start::Empty,
+            Service::LosingExec,
+            InvariantId::I5,
+        ),
+        // Codex P0-3: the adopted cancel spins on the held backing lock.
+        (
+            Mutant::AdoptedCancelSpins,
+            CONTENDED,
+            ready,
+            InvariantId::I4,
+        ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
     for (which, start, service, invariant) in cases {
@@ -606,28 +1009,56 @@ fn each_review_p0_is_killed_from_its_start() {
     }
 }
 
-/// The adopted exec has the same two holes: an IPC operation's exec that
-/// returns custody after its handoff, or never cancels the operation.
+/// The exec mutants from the other starts: an adopted exec that returns
+/// custody after its handoff, or never cancels the operation; a ready exec
+/// whose round-20 tail discharges a second time; and the plain service's
+/// own exit, which round 21's tail also handed back.
 #[test]
-fn the_exec_mutants_are_killed_from_an_adopted_start_too() {
-    for (which, service, invariant) in [
+fn the_exec_and_exit_mutants_are_killed_from_every_start_they_reach() {
+    for (which, start, service, invariant) in [
         (
             Mutant::ExecReturnsAfterHandoff,
+            ADAPTER,
             Service::Exec { draining: true },
             InvariantId::I5,
         ),
         (
+            Mutant::ExecReturnsAfterHandoff,
+            Start::Replay,
+            Service::Exec { draining: false },
+            InvariantId::Protocol("one-discharge"),
+        ),
+        (
             Mutant::ExecSkipsSettle,
+            ADAPTER,
             Service::Exec { draining: false },
             InvariantId::Protocol("successor-clean"),
         ),
         (
             Mutant::ExecSkipsSettle,
+            ADAPTER,
             Service::Exec { draining: true },
             InvariantId::Protocol("successor-clean"),
         ),
+        (
+            Mutant::PreparedSurvivesExit,
+            Start::Replay,
+            Service::Plain,
+            InvariantId::Protocol("terminal-release"),
+        ),
+        (
+            Mutant::CancelledExecReturnsAfterHandoff,
+            ADAPTER,
+            Service::LosingExec,
+            InvariantId::I5,
+        ),
+        (
+            Mutant::AdoptedCancelSpins,
+            CONTENDED,
+            Service::Plain,
+            InvariantId::I4,
+        ),
     ] {
-        let start = Start::Adapter { refused: false };
         mutants_killed(&[(which, which.name(), invariant)], |m| {
             mutant::with(m, || {
                 explore(&SlotCustody(start, service), Bound::depth(DEPTH))
