@@ -2128,11 +2128,17 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
 /// `carrick-kernel` / `carrick-personality-linux` dispatch, with zero `HVC #2`
 /// syscalls answered by the test fixture.
 fn compile_static_musl_hello(tag: &str) -> Vec<u8> {
+    compile_static_musl_fixture("musl_hello.rs", tag)
+}
+
+/// Build `tests/fixtures/<source>` as a static aarch64 musl binary.
+fn compile_static_musl_fixture(source: &str, tag: &str) -> Vec<u8> {
     use std::process::Command;
 
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/musl_hello.rs");
-    let out = std::env::temp_dir().join(format!("carrick-musl-hello-{tag}-{}", std::process::id()));
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let out = std::env::temp_dir().join(format!("carrick-musl-{tag}-{}", std::process::id()));
     let mut rustc = Command::new("rustc");
     rustc.args([
         "--target",
@@ -2326,6 +2332,67 @@ fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
     );
     assert_eq!(run.exit_code, 0, "go hello's exit status");
     assert_eq!(run.stdout, b"hello, go\n");
+}
+
+/// Run `tests/fixtures/high_hint_mmap.rs` in `shape` as the soft root through
+/// production dispatch and assert Linux's result: the hinted mapping is
+/// placed, its first touch is served, and the store reads back.
+fn run_high_hint_mmap(shape: &str) {
+    let _carrier_lock = lock_soft_carrier_test();
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let user_elf = compile_static_musl_fixture("high_hint_mmap.rs", &format!("high-hint-{shape}"));
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &user_elf,
+        executable_path: "/high-hint-mmap",
+        argv: vec![b"/high-hint-mmap".to_vec(), shape.as_bytes().to_vec()],
+        envp: Vec::new(),
+        rootfs_dir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 4096,
+    };
+    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+        .unwrap_or_else(|error| panic!("high-hint {shape}: the carrier failed: {error}"));
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    println!(
+        "high-hint {shape}: exit={} fault={:?} stdout={stdout:?} stderr={:?} counted_enosys={:?}",
+        run.exit_code,
+        run.terminating_fault,
+        String::from_utf8_lossy(&run.stderr),
+        run.counted_enosys
+    );
+    assert!(
+        run.terminating_fault.is_none(),
+        "high-hint {shape}: guest fault"
+    );
+    assert_eq!(run.exit_code, 0, "high-hint {shape}: exit status");
+    assert!(
+        stdout.starts_with(&format!("{shape} hint=")) && stdout.ends_with(" value=0x5a\n"),
+        "high-hint {shape}: {stdout:?}"
+    );
+}
+
+/// #2976 soft lane: a read/write anonymous mapping hinted above 1 TiB.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_rw_first_touch() {
+    run_high_hint_mmap("rw");
+}
+
+/// #2976 soft lane: a `PROT_NONE` reservation hinted above 1 TiB, committed
+/// by `MAP_FIXED` read/write (Go's reserve-then-map shape).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_reserve_fixed_first_touch() {
+    run_high_hint_mmap("reserve-fixed");
+}
+
+/// #2976 soft lane: a `PROT_NONE` reservation hinted above 1 TiB, committed
+/// by `mprotect` read/write.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_reserve_mprotect_first_touch() {
+    run_high_hint_mmap("reserve-mprotect");
 }
 
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and
