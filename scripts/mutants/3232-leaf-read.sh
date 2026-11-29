@@ -12,15 +12,22 @@
 #   CR3: the neutral policy refuses a staged leaf with the wrong error (an
 #        ordinary OutOfBounds, which a resume-PC probe treats as unreadable):
 #        a_staged_leaf_under_exclusion_is_an_invariant_violation must fail.
+#   CR4: the resume-PC probe reads every refusal as an unreadable PC and
+#        passes the PC through:
+#        guest_visible_resume_pc_returns_a_staged_leaf_refusal must fail.
+#   CR5: capture's failure drops the refusal's reason:
+#        a_staged_leaf_refusal_fails_the_capture_and_never_waits must fail.
 # A test mutant counts as killed only when a test reads FAILED; a build
 # error is reported NOT RUN.
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel)
 engine=$repo/crates/carrick-aarch64/src/engine.rs
 policy=$repo/crates/carrick-hal/src/core_read.rs
+terminal=$repo/crates/carrick-runtime/src/vcpu_loop/terminal.rs
+crash=$repo/crates/carrick-runtime/src/vcpu_loop/crash.rs
 out=${MUTANT_OUT:-$repo/target/mutants-3232}
 mkdir -p "$out"
-trap 'git -C "$repo" checkout -- "$engine" "$policy"' EXIT
+trap 'git -C "$repo" checkout -- "$engine" "$policy" "$terminal" "$crash"' EXIT
 
 # Portable in-place edit; the pattern is literal.
 replace() {
@@ -40,23 +47,29 @@ mutate() {
         'LeafRead::InFlight => None,' "$policy" ;;
     CR3) replace 'LeafRead::InFlight => return Err(CoreReadError::StagedUnderExclusion { va }),' \
         'LeafRead::InFlight => return Err(CoreReadError::Memory(unbacked)),' "$policy" ;;
+    CR4) replace 'Err(carrick_hal::core_read::CoreReadError::Memory(_)) => return Ok(resume_pc),' \
+        'Err(_) => return Ok(resume_pc),' "$terminal" ;;
+    CR5) replace '                    "{}: {error}",
+                    what()' '                    "{}: core read refused",
+                    what()' "$crash" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
-    if git -C "$repo" diff --quiet -- "$engine" "$policy"; then
+    if git -C "$repo" diff --quiet -- "$engine" "$policy" "$terminal" "$crash"; then
         echo "mutant $1 did not apply" >&2
         return 2
     fi
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(CR1 CR2 CR3); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(CR1 CR2 CR3 CR4 CR5); fi
 for m in "${mutants[@]}"; do
-    git -C "$repo" checkout -- "$engine" "$policy"
+    git -C "$repo" checkout -- "$engine" "$policy" "$terminal" "$crash"
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
     case $m in
     CR1) (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1 ;;
     CR2 | CR3) (cd "$repo" && cargo test --locked -p carrick-hal --lib a_staged_leaf_under_exclusion_is_an_invariant_violation) > "$log" 2>&1 ;;
+    CR4 | CR5) (cd "$repo" && cargo test --locked -p carrick-runtime --no-default-features --features syscall-shim,platform-linux --lib -- guest_visible_resume_pc_returns_a_staged_leaf_refusal a_staged_leaf_refusal_fails_the_capture_and_never_waits) > "$log" 2>&1 ;;
     esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then

@@ -3707,6 +3707,8 @@ pub(crate) mod tests {
         pub(crate) guest_memory: std::collections::BTreeMap<u64, Vec<u8>>,
         pub(crate) read_tracker: Option<CrashReadTracker>,
         pub(crate) fail_read_at: Option<u64>,
+        /// A page whose live leaf a move holds staged (#3232).
+        pub(crate) staged_page: Option<u64>,
         pub(crate) atomic_word: Option<AtomicWordLoad>,
         pub(crate) fail_execve_into: Option<String>,
         pub(crate) terminal_continuation_discards: usize,
@@ -3957,6 +3959,9 @@ pub(crate) mod tests {
             carrick_guest_arch::LeafRead<Option<carrick_guest_mem::Gpa>>,
             carrick_guest_mem::MemoryError,
         > {
+            if self.staged_page == Some(va.raw() & !0xfff) {
+                return Ok(carrick_guest_arch::LeafRead::InFlight);
+            }
             Ok(carrick_guest_arch::LeafRead::Settled(Some(
                 carrick_guest_mem::Gpa::new(va.raw()),
             )))
