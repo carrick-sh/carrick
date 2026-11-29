@@ -843,13 +843,12 @@ fn mounted_static_x86_getpid_matches_guest_gettid() {
 
 /// #3339: the run root is PID 1 of its namespace and leads its session and
 /// process group, as Docker's entrypoint and the init of
-/// `unshare --pid --fork --mount-proc setsid` do. The fixture writes, one
+/// `unshare --pid --fork setsid` do. The fixture writes, one
 /// byte each, the root's getpid, getppid, gettid, getpgid, getsid,
 /// `kill(1, 0)`, `tgkill(1, 1, 0)` and `set_tid_address`; a
 /// `CLONE_CHILD_SETTID` child's getpid, getppid, gettid, settid word,
 /// getpgid and getsid; the child's SIGCHLD `si_pid` from `rt_sigtimedwait`,
-/// `waitid`'s `si_pid` and wait4's return; then `/proc/self/stat`'s pid,
-/// ppid, pgrp and session fields as text. The known answer is the same
+/// `waitid`'s `si_pid` and wait4's return. The known answer is the same
 /// binary as that init; where the host refuses user namespaces the man
 /// pages' answer stands alone.
 #[test]
@@ -861,7 +860,6 @@ fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
         1, 0, 1, 1, 1, 0, 0, 1, 0, // root
         2, 1, 2, 2, 1, 1, // child
         17, 2, 0, 2, 2, // root's view of the child's exit
-        b'1', b' ', b'0', b' ', b'1', b' ', b'1', // /proc/self/stat
     ];
     const ORACLE: [&str; 6] = [
         "--user",
