@@ -6,7 +6,7 @@
 # an ERROR, not a kill. Prints one `KILLED`, `SURVIVED` or `ERROR` line per
 # mutant and exits 1 unless every mutant was killed.
 set -euo pipefail
-all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19 CT20 CT21 CT22 CT23 CT24)
+all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19 CT20 CT21 CT22 CT23 CT24 CT25)
 if (($# == 0)); then set -- "${all[@]}"; fi
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
@@ -89,6 +89,8 @@ elif name == "CT23": # a path span beside a resolved test is dropped
     replace(".filter(|(_, path)| *path || !resolved_fn)", ".filter(|_| !resolved_fn)")
 elif name == "CT24": # a digitless word is never a mutant id
     replace("                if ids.is_empty() && !named_word {", "                if ids.is_empty() {")
+elif name == "CT25": # any mutant script path is read and echoed whole
+    replace('.all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))', '.all(|_| true)')
 else:
     raise SystemExit(f"unknown mutant {name}")
 path.write_text(text)
