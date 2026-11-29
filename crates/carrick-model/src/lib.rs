@@ -202,6 +202,10 @@ pub mod loom_ledger;
 #[cfg(any(test, feature = "std"))]
 pub mod mutant;
 #[cfg(test)]
+mod ring_root_lifecycle;
+#[cfg(test)]
+mod service_park_slot;
+#[cfg(test)]
 mod settlement_wait;
 #[cfg(test)]
 mod toy;
