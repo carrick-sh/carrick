@@ -348,6 +348,18 @@ pub fn return_adopted_service_operation<C: carrick_core_abi::EntryContext>(
     unsafe { custody.return_to_owner(rec) }.map_err(ServiceCustodyRefusal::Custody)
 }
 
+/// Drop a scheduler replay receipt from the closing lane's exact record
+/// ([`carrick_sched_core::ZoneRecord::drop_closing_replay_receipt`]).
+pub fn drop_closing_replay_receipt<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+) -> Result<(), ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { rec.drop_closing_replay_receipt() }.map_err(ServiceCustodyRefusal::Custody)
+}
+
 /// Authenticate an adopting custody's exact operation under the lane's exact
 /// record before its owner cancels it.
 pub fn authenticate_adopted_service_operation<C: carrick_core_abi::EntryContext>(

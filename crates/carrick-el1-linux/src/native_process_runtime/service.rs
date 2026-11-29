@@ -329,42 +329,163 @@ pub(super) enum ClosingAdapterCustody {
     ForbidInstalled(NativeServiceQuarantine),
 }
 
-/// A finished service's custody, owed exactly once (#3256 round 22, the
-/// `slot-custody` model's one obligation). `finish_service` takes it from
-/// the service's row as the row is removed, and every branch discharges it
-/// before any handoff, by one of three moves: give it back to its owner,
-/// whose syscall reruns; settle it for good, because the old image never
-/// returns to EL0 (a prepared or cancelled exec, an exiting group); or keep
-/// it in a row parked again. Each move consumes the obligation and mints the
-/// only [`custody_obligation::Discharged`] proof, which the finish returns
-/// with its resume: a branch that discharges twice does not compile (the
-/// obligation moved), and one that discharges nothing has no proof.
+/// A removed service row's custody, owed exactly once (#3256 rounds 22 and
+/// 24, the `slot-custody` model's one obligation). Only removing the row
+/// yields an [`custody_obligation::Owed`], naming the row; only two moves
+/// discharge it, each a fixed slot action: give it back to its owner
+/// ([`custody_obligation::Owed::return_to_owner`]), before any follow-on
+/// can begin, or reinsert it with the row parked again. A broken invariant
+/// carries it out as [`custody_obligation::Abandoned`], and only a broken
+/// invariant can: contention (`Busy`) is not one.
 pub(super) mod custody_obligation {
+    use super::NativeProcessError;
     use carrick_sched_core::object_wait::ServiceParkCustody;
 
-    /// The row's custody, not yet discharged.
-    #[must_use = "a finished service's custody is discharged exactly once"]
-    pub(in crate::native_process_runtime) struct Owed(ServiceParkCustody);
+    /// The row an obligation belongs to: its record and its request's
+    /// sequence (the row's own token; only the custody mints the token).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(in crate::native_process_runtime) struct RowId(
+        carrick_sched_core::RecordId,
+        core::num::NonZeroU64,
+    );
 
-    /// The proof of the one discharge.
-    #[must_use = "`finish_service` returns the proof of its one discharge"]
-    pub(in crate::native_process_runtime) struct Discharged(());
+    impl RowId {
+        pub(in crate::native_process_runtime) const fn of(
+            record: carrick_sched_core::RecordId,
+            sequence: core::num::NonZeroU64,
+        ) -> Self {
+            Self(record, sequence)
+        }
+    }
+
+    /// A removed row's custody, not yet accounted. Not `Copy`.
+    #[must_use = "a removed service row's custody is discharged exactly once"]
+    pub(in crate::native_process_runtime) struct Owed {
+        custody: ServiceParkCustody,
+        row: RowId,
+    }
+
+    /// The proof of the one discharge, naming its row.
+    #[must_use = "a finish returns the proof of its row's one discharge"]
+    pub(in crate::native_process_runtime) struct Discharged {
+        row: RowId,
+    }
+
+    /// A broken invariant: `Stale` or a quarantine, never contention.
+    pub(in crate::native_process_runtime) struct BrokenInvariant(NativeProcessError);
+
+    impl BrokenInvariant {
+        pub(in crate::native_process_runtime) const fn stale() -> Self {
+            Self(NativeProcessError::Stale)
+        }
+    }
+
+    /// A broken invariant ended the finish; it carries the obligation out.
+    #[must_use = "an abandoned obligation ends its finish with its error"]
+    pub(in crate::native_process_runtime) struct Abandoned {
+        error: NativeProcessError,
+    }
+
+    impl Abandoned {
+        pub(in crate::native_process_runtime) fn into_error(self) -> NativeProcessError {
+            self.error
+        }
+    }
+
+    impl Discharged {
+        pub(in crate::native_process_runtime) const fn row(&self) -> RowId {
+            self.row
+        }
+    }
 
     impl Owed {
-        /// The custody the removed row held.
-        pub(in crate::native_process_runtime) const fn from_row(
+        /// The obligation of a row just taken out of the graph. Only the
+        /// graph's row removal calls this.
+        pub(in crate::native_process_runtime) const fn of_removed_row(
             custody: ServiceParkCustody,
+            row: RowId,
         ) -> Self {
-            Self(custody)
+            Self { custody, row }
         }
 
-        /// Consume the obligation. Only the three discharges call this.
-        pub(super) fn consume(self) -> (ServiceParkCustody, Discharged) {
-            (self.0, Discharged(()))
+        pub(in crate::native_process_runtime) const fn row(&self) -> RowId {
+            self.row
+        }
+
+        /// Discharge by giving the custody back to its owner, as the
+        /// service found it: an adopted operation or a borrowed replay
+        /// receipt with the interruption and expiry its wait ended with.
+        /// The proof is minted only once the slot action succeeded.
+        pub(in crate::native_process_runtime) fn return_to_owner<
+            C: carrick_core_abi::EntryContext,
+        >(
+            self,
+            zone: &carrick_sched_core::ZoneTables<C>,
+            slot: carrick_sched_core::SlotId,
+            expected: carrick_sched_core::ThreadIdentity,
+        ) -> Result<Discharged, Abandoned> {
+            match carrick_core::wait::return_adopted_service_operation(
+                zone,
+                slot,
+                expected,
+                self.custody,
+            ) {
+                Ok(()) => Ok(Discharged { row: self.row }),
+                Err(_) => Err(self.abandon(BrokenInvariant::stale())),
+            }
+        }
+
+        /// Discharge into the row parked again: the graph's reinsertion is
+        /// the only caller, as it inserts the row that now holds the
+        /// custody for its next request.
+        pub(in crate::native_process_runtime) fn reinsert(
+            self,
+            record: carrick_sched_core::RecordId,
+            next: core::num::NonZeroU64,
+        ) -> (ServiceParkCustody, Discharged) {
+            (
+                self.custody.for_request(record, next),
+                Discharged { row: self.row },
+            )
+        }
+
+        /// A broken invariant ends the finish and carries the obligation.
+        pub(in crate::native_process_runtime) fn abandon(
+            self,
+            error: BrokenInvariant,
+        ) -> Abandoned {
+            Abandoned { error: error.0 }
         }
     }
 }
-use custody_obligation::{Discharged, Owed};
+use custody_obligation::{Abandoned, Discharged, Owed, RowId};
+
+impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
+    /// The one removal of a member's service row: the row comes out with
+    /// its obligation, naming it.
+    fn take_service_row(&mut self, record: &RecordRef) -> Option<(Box<PendingService<'a>>, Owed)> {
+        let pending = self.remove_service_wait(record)?;
+        let owed = Owed::of_removed_row(
+            pending.custody,
+            RowId::of(record.id, pending.request.identity.sequence),
+        );
+        Some((pending, owed))
+    }
+
+    /// Keep and reinsert as one operation: the removed row's obligation is
+    /// discharged into the row parked again for its next request.
+    fn reinsert_service_wait(
+        &mut self,
+        record: RecordRef,
+        mut pending: Box<PendingService<'a>>,
+        owed: Owed,
+    ) -> Discharged {
+        let (custody, kept) = owed.reinsert(record.id, pending.request.identity.sequence);
+        pending.custody = custody;
+        self.insert_member_wait(record, MemberWait::Service(pending));
+        kept
+    }
+}
 
 enum PendingServiceReply {
     Fault(Box<carrick_el1_abi::PortalGrantSlot>),
@@ -2946,7 +3067,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     // retained IPC owner before terminal retirement: the
                     // scheduler deliberately requeues records with operations
                     // still attached, and their endpoint pins must not leak.
-                    self.settle_closing_adapter_operation(ClosingAdapterCustody::CancelInstalled)?;
+                    self.settle_closing_slot()?;
                     return self.retire_closing_entry().map(PreparedService::Retired);
                 }
                 return Err(error);
@@ -3335,7 +3456,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                 pending.wait = Some(wait);
                             } else {
                                 completed_pending =
-                                    self.runtime.graph.lock().remove_service_wait(&self.record);
+                                    self.runtime.graph.lock().take_service_row(&self.record);
                             }
                             completion = Some(result);
                             return Err(ObjectWaitError::Changed);
@@ -3397,11 +3518,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(result) = completion {
             return match result {
                 ServiceResult::Wait(wait) => self.park_owner_wait(request, wait),
-                _ => self.finish_service(
-                    request,
-                    result,
-                    completed_pending.ok_or(NativeProcessError::Stale)?,
-                ),
+                _ => {
+                    let (pending, owed) = completed_pending.ok_or(NativeProcessError::Stale)?;
+                    self.finish_service(request, result, pending, owed)
+                }
             };
         }
         let mut parked = parked.ok_or(NativeProcessError::ServiceQuarantined(
@@ -3770,14 +3890,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 service_protocol_error(error, NativeServiceQuarantine::OwnerWaitFinishBusy)
             })?;
         // Remove the phase under the service queue before cancellation observes IDLE.
-        let pending = self
+        let (pending, owed) = self
             .runtime
             .graph
             .lock()
-            .remove_service_wait(&self.record)
+            .take_service_row(&self.record)
             .ok_or(NativeProcessError::Stale)?;
         drop(queue);
-        self.finish_service(request, result, pending)
+        self.finish_service(request, result, pending, owed)
     }
 
     #[inline(never)]
@@ -3808,15 +3928,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .map_err(|err| {
                 service_protocol_error(err, NativeServiceQuarantine::NoticeConsumeBusy)
             })?;
-        let pending = self
+        let (pending, owed) = self
             .runtime
             .graph
             .lock()
-            .remove_service_wait(&self.record)
+            .take_service_row(&self.record)
             .ok_or(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::DuplicateNoticeCleanup,
             ))?;
         drop(guard);
+        // Nothing was taken: the give-back leaves the slot as the owner
+        // left it, and accounts the row (#3256 round 24).
+        let _returned = self.return_custody_to_owner(owed)?;
         self.release_service_claim(pending.claim)?;
         self.cancel_unpublished_fault(request.operation, request.fault_sequence);
         Err(error)
@@ -3846,14 +3969,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .map_err(|err| {
                 service_protocol_error(err, NativeServiceQuarantine::NoticeConsumeBusy)
             })?;
-        let pending = self
+        let (pending, owed) = self
             .runtime
             .graph
             .lock()
-            .remove_service_wait(&self.record)
+            .take_service_row(&self.record)
             .ok_or(NativeProcessError::Stale)?;
         drop(guard);
-        self.finish_service(request, result, pending)
+        self.finish_service(request, result, pending, owed)
     }
 
     fn service_owner_entry(&self, request: &ServiceRequest) -> OwnerEntry {
@@ -4647,63 +4770,47 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// releases its endpoint pin (#3256 round 22, Codex P0-1 on `99ab6bdd7`).
     #[inline(never)]
     fn settle_custody_for_good(&mut self, owed: Owed) -> Result<Discharged, NativeProcessError> {
-        let custody_refused = |refusal| match refusal {
+        // One discharge form: give the custody back as the service found
+        // it, then settle the slot as every closing entry does (#3256 round
+        // 24, the design check's simplification).
+        let returned = self.return_custody_to_owner(owed)?;
+        self.settle_closing_slot()?;
+        Ok(returned)
+    }
+
+    /// The closing entry settles the slot for good: it cancels an
+    /// installed adapter operation through its owner and drops a scheduler
+    /// replay receipt, which has no syscall left to replay.
+    #[inline(never)]
+    pub(super) fn settle_closing_slot(&mut self) -> Result<(), NativeProcessError> {
+        self.settle_closing_adapter_operation(ClosingAdapterCustody::CancelInstalled)?;
+        carrick_core::wait::drop_closing_replay_receipt(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+        )
+        .map_err(|refusal| match refusal {
             carrick_core::wait::ServiceCustodyRefusal::Binding => NativeProcessError::Stale,
             carrick_core::wait::ServiceCustodyRefusal::Custody(_) => {
                 NativeProcessError::ServiceQuarantined(
                     NativeServiceQuarantine::TerminalCustodySettle,
                 )
             }
-        };
-        let (custody, discharged) = owed.consume();
-        let identity = self.source.zone.record(self.record.id).identity();
-        if custody.is_adopted() {
-            carrick_core::wait::authenticate_adopted_service_operation(
-                self.source.zone,
-                self.source.slot,
-                identity,
-                custody,
-            )
-            .map_err(custody_refused)?;
-            self.settle_closing_adapter_operation(ClosingAdapterCustody::CancelInstalled)?;
-        }
-        carrick_core::wait::settle_terminal_service_operation(
-            self.source.zone,
-            self.source.slot,
-            identity,
-            custody,
-        )
-        .map_err(custody_refused)?;
-        Ok(discharged)
+        })
     }
 
     /// Discharge by giving the custody back to its owner, whose syscall
     /// reruns: an adopted operation or a borrowed replay receipt goes back
-    /// with the interruption its wait ended with (Codex P0-2 on #3256). A
-    /// service that parked again keeps its row, and the row keeps the
-    /// custody.
+    /// with the interruption its wait ended with (Codex P0-2 on #3256).
+    /// It runs before any follow-on can begin (#3256 round 24).
     #[inline(never)]
     fn return_custody_to_owner(&mut self, owed: Owed) -> Result<Discharged, NativeProcessError> {
-        if self.runtime.graph.lock().has_member_wait(&self.record) {
-            return Ok(Self::keep_custody_in_row(owed));
-        }
-        let (custody, discharged) = owed.consume();
-        if custody.returns_to_owner() {
-            carrick_core::wait::return_adopted_service_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                custody,
-            )
-            .map_err(|_| NativeProcessError::Stale)?;
-        }
-        Ok(discharged)
-    }
-
-    /// Discharge into a row parked again: the new row's pending service
-    /// carries the same custody to its own finish.
-    fn keep_custody_in_row(owed: Owed) -> Discharged {
-        owed.consume().1
+        owed.return_to_owner(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+        )
+        .map_err(Abandoned::into_error)
     }
 
     #[inline(never)]
@@ -5019,10 +5126,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         request: &ServiceRequest,
         result: ServiceResult,
         pending: Box<PendingService<'a>>,
+        owed: Owed,
     ) -> Result<NativeResume, NativeProcessError> {
-        let owed = Owed::from_row(pending.custody);
-        self.finish_owed_service(request, result, pending, owed)
-            .map(|(resume, _discharged)| resume)
+        let row = owed.row();
+        let (resume, discharged) = self.finish_owed_service(request, result, pending, owed)?;
+        // The proof names the row this finish removed, or none was given.
+        if discharged.row() != row {
+            return Err(NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::CompletionRequestMismatch,
+            ));
+        }
+        Ok(resume)
     }
 
     /// Every branch discharges `owed` once, before its handoff: a park again
@@ -5063,8 +5177,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             {
                 Ok(()) => {}
                 Err(carrick_core::mm::transaction::MmError::Wait(wait)) => {
-                    let next = self.prepare_fault_repark(request, pending, wait)?;
-                    let kept = Self::keep_custody_in_row(owed);
+                    let (next, kept) = self.prepare_fault_repark(request, pending, wait, owed)?;
                     return self
                         .park_owner_wait(&next, wait)
                         .map(|resume| (resume, kept));
@@ -5162,8 +5275,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             {
                 Ok(()) => {}
                 Err(carrick_core::mm::transaction::MmError::Wait(wait)) => {
-                    let next = self.prepare_fault_repark(request, pending, wait)?;
-                    let kept = Self::keep_custody_in_row(owed);
+                    let (next, kept) = self.prepare_fault_repark(request, pending, wait, owed)?;
                     return self
                         .park_owner_wait(&next, wait)
                         .map(|resume| (resume, kept));
@@ -5180,7 +5292,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         request: &ServiceRequest,
         mut pending: Box<PendingService<'a>>,
         wait: carrick_core_abi::PortalOwnerWait,
-    ) -> Result<ServiceRequest, NativeProcessError> {
+        owed: Owed,
+    ) -> Result<(ServiceRequest, Discharged), NativeProcessError> {
         // Pending already owns the reply and lifecycle claim outside the graph.
         // Return the small request by value so allocation failure cannot
         // discard that custody before its replacement wait is published.
@@ -5205,17 +5318,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 service_protocol_error(error, NativeServiceQuarantine::WaitCompletionBusy)
             })?;
         pending.request = next;
-        // The custody's own token names the request it now parks for.
-        pending.custody = pending
-            .custody
-            .for_request(self.record.id, next.identity.sequence);
         pending.wait = Some(wait);
-        self.runtime
+        // The row keeps the custody, and its snapshot of the owner's wait
+        // state, for the request it now parks for: it never decides again.
+        let kept = self
+            .runtime
             .graph
             .lock()
-            .insert_member_wait(self.record, MemberWait::Service(pending));
+            .reinsert_service_wait(self.record, pending, owed);
         drop(queue);
-        Ok(next)
+        Ok((next, kept))
     }
 
     // Fault application above must not retain exec-close or host-file result
@@ -5239,11 +5351,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .finish_prepared_exec(request, receipt, pending)
                 .map(|resume| (resume, settled));
         }
-        let resume =
-            self.finish_returning_service(request, result, pending, retry_syscall_after_supply)?;
-        // A finished service gives its custody back to its owner, whose
-        // syscall reruns; one that parked again keeps it in its new row.
+        // The custody goes back to its owner before anything below can
+        // begin a follow-on service (a host-file continuation, a staged
+        // prefix, an entropy restart) or redrive the owner's wait: each of
+        // those decides from the slot as the owner left it (#3256 round
+        // 24, Codex P0-1 on `68f632d94`).
         let returned = self.return_custody_to_owner(owed)?;
+        let resume = self.finish_returning_service(
+            request,
+            result,
+            pending,
+            retry_syscall_after_supply,
+            &returned,
+        )?;
         Ok((resume, returned))
     }
 
@@ -5302,6 +5422,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         result: ServiceResult,
         mut pending: Box<PendingService<'a>>,
         retry_syscall_after_supply: bool,
+        _returned: &Discharged,
     ) -> Result<NativeResume, NativeProcessError> {
         // SAFETY: completion belongs to this exact selected record.
         unsafe {

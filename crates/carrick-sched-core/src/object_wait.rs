@@ -2563,6 +2563,38 @@ impl ServiceParkCustody {
     }
 }
 
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
+    /// The closing entry settles the slot for good: the old image never
+    /// returns to EL0, so a scheduler replay receipt (a metadata, prepared
+    /// or anonymous edit's, which owns no pin) has no syscall left to
+    /// replay, and is dropped. An adapter operation owns an endpoint pin
+    /// and stays for its adapter's cancel; anything linked is not a
+    /// receipt (#3256 round 24, the model's `ClosedGateKeepsReceipt`).
+    ///
+    /// # Safety
+    /// As [`ZoneRecord::take_object_operation`]: the caller exclusively
+    /// owns the running record.
+    pub unsafe fn drop_closing_replay_receipt(&self) -> Result<(), ServiceCustodyError> {
+        let Some(installed) = self.installed_identity() else {
+            return Ok(());
+        };
+        if !matches!(
+            installed.kind(),
+            OperationKind::Metadata | OperationKind::PreparedEdit | OperationKind::AnonymousEdit
+        ) {
+            return Ok(());
+        }
+        if self.object.queue.load(Ordering::Acquire) != 0 {
+            return Err(ServiceCustodyError::Foreign);
+        }
+        // SAFETY: the caller's custody, as documented.
+        unsafe { self.take_object_operation() }
+            .filter(|token| token.identity() == installed)
+            .map(drop)
+            .ok_or(ServiceCustodyError::Foreign)
+    }
+}
+
 impl BorrowedReplay {
     /// Put the exact borrowed receipt back on the slot.
     ///
