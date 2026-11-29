@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use carrick_host_jit::JitCodeBuffer;
-use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Report, Stop, run};
+use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Report, SpawnExecutor, Stop, run};
 use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor, GuestMemory, MemoryFault};
 use carrick_softcpu_aarch64::state::{
     CpuState, ExceptionLevel, ProgramCounter, RegisterValue, StackPointer, StackSelect,
@@ -84,6 +84,15 @@ impl ExecuteBlock for Recording {
     ) -> Result<usize, HostError> {
         self.starts.push(block.guest().start().0);
         self.runner.execute(block, code, cpu)
+    }
+}
+
+impl SpawnExecutor for Recording {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            runner: self.runner.spawn()?,
+            starts: Vec::new(),
+        })
     }
 }
 

@@ -14,7 +14,7 @@ use carrick_guest_arch::FrameGpa;
 use carrick_guest_mem::GuestMemory as _;
 use carrick_hal::{GuestVmBackend, MemPerms};
 use carrick_mem::memory::{LINUX_EL1_VECTORS_BASE, LINUX_SYSCALL_MAILBOX_BASE};
-use carrick_softcpu_aarch64::dispatch::{AARCH64_RESIDENCY, ExecuteBlock};
+use carrick_softcpu_aarch64::dispatch::{AARCH64_RESIDENCY, ExecuteBlock, SpawnExecutor};
 use carrick_softcpu_aarch64::handler::GuestMemory as SoftGuestMemory;
 use carrick_softcpu_aarch64::state::{CpuState, ExceptionLevel, RegisterValue, VirtualAddress};
 use carrick_softcpu_aarch64::translate::{Terminator, TranslatedBlock};
@@ -472,6 +472,16 @@ impl ExecuteBlock for ScriptedHvc2Executor {
                 cpu.pc.0
             )),
         }
+    }
+}
+
+impl SpawnExecutor for ScriptedHvc2Executor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&self.mailbox),
+            obs: Arc::clone(&self.obs),
+            next_seq: 1,
+        })
     }
 }
 
@@ -979,6 +989,17 @@ impl ExecuteBlock for SequenceHvc2Executor {
     }
 }
 
+impl SpawnExecutor for SequenceHvc2Executor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&self.mailbox),
+            calls: self.calls.clone(),
+            returns: Arc::clone(&self.returns),
+            next_seq: 1,
+        })
+    }
+}
+
 /// A kernel-raised `SIGPIPE` with its default disposition must take its
 /// default action (terminate) at the guest's return from `write`, never be
 /// left pending while the guest runs on (#2696).
@@ -1382,6 +1403,7 @@ fn soft_root_reservation_root_is_admitted_at_its_first_load() {
     assert_ne!(roots[0], roots[1], "the second root is a new MM");
 }
 
+#[derive(Clone, Copy)]
 enum NegativeMmCase {
     StoreAfterMprotectReadOnly,
     LoadAfterMunmap,
@@ -1589,6 +1611,18 @@ impl ExecuteBlock for NegativeMmExecutor {
             }
             Terminator::Conditional { .. } => Err("unexpected conditional terminator".to_owned()),
         }
+    }
+}
+
+impl SpawnExecutor for NegativeMmExecutor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&self.mailbox),
+            case: self.case,
+            mapped_va: Arc::clone(&self.mapped_va),
+            shm_id: 0,
+            next_seq: 1,
+        })
     }
 }
 
@@ -2227,6 +2261,21 @@ impl ExecuteBlock for ResidencyExecutor {
     }
 }
 
+impl SpawnExecutor for ResidencyExecutor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bridge: self.bridge.spawn()?,
+            plan: self.plan,
+            svc_visits: 0,
+            fd: 0,
+            mapped: Arc::clone(&self.mapped),
+            mapped_visits: 0,
+            prepared: Arc::clone(&self.prepared),
+            served: Arc::clone(&self.served),
+        })
+    }
+}
+
 /// Route the EL0 `svc` vector through `hvc #2; eret` and bind the mailbox
 /// the [`SequenceHvc2Executor`] bridge publishes into.
 fn install_hvc2_bridge<X>(
@@ -2234,7 +2283,7 @@ fn install_hvc2_bridge<X>(
     mailbox: &AtomicPtr<Aarch64SyscallMailbox>,
 ) -> Result<(), String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let mut vec_stub = [0u8; 8];
@@ -2659,6 +2708,20 @@ impl ExecuteBlock for WorkingSetExecutor {
             }
             Terminator::Conditional { .. } => Err("unexpected conditional terminator".to_owned()),
         }
+    }
+}
+
+impl SpawnExecutor for WorkingSetExecutor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bridge: self.bridge.spawn()?,
+            plan: self.plan,
+            svc_visits: 0,
+            chunks_entered: 0,
+            emitted: Arc::clone(&self.emitted),
+            code: Arc::clone(&self.code),
+            code_bytes: self.code_bytes,
+        })
     }
 }
 
