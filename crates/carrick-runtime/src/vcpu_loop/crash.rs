@@ -907,6 +907,25 @@ pub(crate) mod tests {
     use parking_lot::Mutex;
     use std::time::Duration;
 
+    /// #3232: a staged leaf under capture's own exclusion fails the
+    /// capture; it is never the wait that would release, enrol and rerun.
+    #[test]
+    fn a_staged_leaf_refusal_fails_the_capture_and_never_waits() {
+        let stop = CaptureStop::from_core_read(
+            carrick_hal::core_read::CoreReadError::StagedUnderExclusion {
+                va: carrick_guest_mem::GuestVa::new(0x4000),
+            },
+            || "read core page".to_owned(),
+        );
+        let CaptureStop::Failed(CoreCaptureError::Runtime(error)) = stop else {
+            panic!("a staged leaf must fail the capture")
+        };
+        assert!(
+            error.to_string().contains("staged relink leaf at 0x4000"),
+            "{error}"
+        );
+    }
+
     fn register_crash_test_vcpu(
         registry: &dyn VcpuRegistry,
         tid: ThreadId,

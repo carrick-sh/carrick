@@ -875,6 +875,43 @@ mod tests {
         );
     }
 
+    /// #3232: a staged relink leaf under capture's exclusion is a broken
+    /// invariant, not an unreadable PC. The probe must not pass the PC
+    /// through as it does for an unreadable one; it returns the refusal,
+    /// which capture turns into a failed capture, never a wait.
+    #[test]
+    fn guest_visible_resume_pc_returns_a_staged_leaf_refusal() {
+        use super::super::tests::CrashCaptureTestEngine;
+
+        const MM: u64 = 1;
+        let live_pc = 0x210300_u64;
+        let engine = CrashCaptureTestEngine {
+            core_owner: Some(MM),
+            staged_page: Some((live_pc - 4) & !0xfff),
+            ..CrashCaptureTestEngine::default()
+        };
+        let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+        let excluded = spaces.unpublished(MM).unwrap();
+        let refused = guest_visible_resume_pc(&engine, &excluded, live_pc);
+        assert!(
+            matches!(
+                refused,
+                Err(carrick_hal::core_read::CoreReadError::StagedUnderExclusion { va })
+                    if va == carrick_guest_mem::GuestVa::new(live_pc - 4)
+            ),
+            "{refused:?}"
+        );
+        // The same PC on a settled leaf passes through.
+        let settled = CrashCaptureTestEngine {
+            core_owner: Some(MM),
+            ..CrashCaptureTestEngine::default()
+        };
+        assert_eq!(
+            guest_visible_resume_pc(&settled, &excluded, live_pc).unwrap(),
+            live_pc
+        );
+    }
+
     #[test]
     fn fatal_core_authority_rebinds_at_exec_and_rejects_late_old_image_signal() {
         let context = alias_context(67_106);

@@ -4057,6 +4057,8 @@ pub(crate) mod tests {
         pub(crate) authority: Stage1Authority,
         resolver: Arc<BufferResolver>,
         pub(crate) dst: u64,
+        /// The frame the moved page maps.
+        pub(crate) ipa: u64,
     }
 
     impl StagedRelink {
@@ -4092,15 +4094,17 @@ pub(crate) mod tests {
             }
             authority.select_live_descriptor_owner(LiveDescriptorOwner::Guest);
             resolver.buf.lock().unwrap()[at..at + 8].fill(0);
+            let ipa = LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000;
             let staged = Self {
                 authority,
                 resolver,
                 dst,
+                ipa,
             };
             let prepare = DescriptorOp::Prepare {
                 publication: carrick_mmu_core::aarch64::GuestLeafPublication {
                     va: src,
-                    ipa: LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000,
+                    ipa,
                     len: 4096,
                     writable: true,
                     executable: false,

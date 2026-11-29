@@ -9701,7 +9701,11 @@ mod transfer_service_tests {
             let read = carrick_hal::core_read::read_core_bytes(&engine, &excluded, staged.dst, 16)
                 .expect("the exposed page reads");
             assert_eq!(read, vec![CORE_BACKING_BYTE; 16]);
-            assert_eq!(engine.vm.translated_reads.lock().unwrap().len(), 1);
+            assert_eq!(
+                engine.vm.translated_reads.lock().unwrap().as_slice(),
+                &[(staged.dst, staged.ipa)],
+                "the exposed page reads the moved frame"
+            );
         }
         spaces.lower(index);
     }
