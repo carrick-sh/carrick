@@ -3194,13 +3194,21 @@ fn x86_carrier_work_bridge_adopts_the_installed_ipc_operation() {
 /// on the cancellation that stays sticky in its service cell, the carrier's
 /// acknowledgment wakes it, and its owner entry retires it through the
 /// production close.
-fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
+///
+/// `PublishToRow` (#3256 round 21, mutant MP): the `exit_group` lands after
+/// the sibling published its service cell but before its service row
+/// exists, so the close's sweep has nothing to cancel. The sibling's park
+/// must cancel its own request on the pending exit: the carrier then finds
+/// the ticket cancelled, so the close never waits on the host operation's
+/// own completion.
+fn exit_group_in_a_siblings_service_window_retires_it_for<
     C: ProcessContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
+    window: crate::native_process_runtime::service::service_park_window::Window,
 ) {
-    use crate::native_process_runtime::service::take_to_park_window;
+    use crate::native_process_runtime::service::service_park_window;
     use carrick_core_abi::service::ServiceOperation;
 
     let fixture = native_exec_fixture_for::<C, B>(make_words);
@@ -3225,7 +3233,8 @@ fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
         .unwrap();
     let mut root_service = fixture.service();
     let ran = core::cell::Cell::new(false);
-    let (settled, phase) = take_to_park_window::with(
+    let (settled, phase) = service_park_window::with(
+        window,
         || {
             ran.set(true);
             let mut root = fixture
@@ -3260,10 +3269,7 @@ fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
             (member.settle_service_exit(result), phase)
         },
     );
-    assert!(
-        ran.get(),
-        "the exit_group ran inside the take-to-park window"
-    );
+    assert!(ran.get(), "the exit_group ran inside the {window:?} window");
     let left = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("the window's close became {fatal:?}"));
     assert!(
@@ -3315,6 +3321,11 @@ fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
             )
         }
         .unwrap();
+        assert_eq!(
+            ticket.cancellation_requested(),
+            Ok(true),
+            "the exit cancelled the sibling's request before the carrier ran it"
+        );
         assert!(
             ticket.complete(true).is_ok(),
             "the carrier settles the cancelled service ticket"
@@ -3375,16 +3386,44 @@ fn exit_group_in_a_siblings_take_to_park_window_retires_it_for<
 
 #[test]
 fn arm_exit_group_in_a_siblings_take_to_park_window_retires_it() {
-    exit_group_in_a_siblings_take_to_park_window_retires_it_for::<
+    exit_group_in_a_siblings_service_window_retires_it_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words);
+    >(
+        arm_words,
+        crate::native_process_runtime::service::service_park_window::Window::TakeToPark,
+    );
 }
 
 #[test]
 fn x86_exit_group_in_a_siblings_take_to_park_window_retires_it() {
-    exit_group_in_a_siblings_take_to_park_window_retires_it_for::<
+    exit_group_in_a_siblings_service_window_retires_it_for::<
         ParkedContextWords,
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
-    >(words);
+    >(
+        words,
+        crate::native_process_runtime::service::service_park_window::Window::TakeToPark,
+    );
+}
+
+#[test]
+fn arm_exit_group_before_a_siblings_service_row_cancels_it() {
+    exit_group_in_a_siblings_service_window_retires_it_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_words,
+        crate::native_process_runtime::service::service_park_window::Window::PublishToRow,
+    );
+}
+
+#[test]
+fn x86_exit_group_before_a_siblings_service_row_cancels_it() {
+    exit_group_in_a_siblings_service_window_retires_it_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        crate::native_process_runtime::service::service_park_window::Window::PublishToRow,
+    );
 }
