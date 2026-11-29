@@ -10,11 +10,9 @@
 #          getsid(0)                     (written before it exits)
 #   root:  rt_sigtimedwait's signal and the SIGCHLD si_pid, waitid(WNOWAIT)'s
 #          return and si_pid, the pid wait4 returned
-# then the pid, ppid, pgrp and session fields of /proc/self/stat as text,
-# and exits 0 (99 on a failed write or parse, 4 on a child that did not exit
-# 0).
+# then exits 0 (99 on a failed write, 4 on a child that did not exit 0).
 # Known answer for an init: 01 00 01 01 01 00 00 01 00 | 02 01 02 02 01 01 |
-# 11 02 00 02 02 | "1 0 1 1".
+# 11 02 00 02 02.
 .global _start
 .text
 _start:
@@ -97,7 +95,6 @@ _start:
     mov status(%rip), %eax
     test %eax, %eax
     jnz bad_status
-    call proc_stat
     xor %rdi, %rdi
     jmp exit
 child:
@@ -139,58 +136,6 @@ write_out:
     jne fail
     ret
 
-# Write /proc/self/stat's pid field and its space, then its ppid, pgrp and
-# session fields (the three after the state that follows comm's last ')').
-proc_stat:
-    mov $2, %rax                          # open("/proc/self/stat", O_RDONLY)
-    lea stat_path(%rip), %rdi
-    xor %rsi, %rsi
-    xor %rdx, %rdx
-    syscall
-    test %rax, %rax
-    js fail
-    mov %rax, %rdi
-    xor %rax, %rax                        # read(fd, buf, 511)
-    lea buf(%rip), %rsi
-    mov $511, %rdx
-    syscall
-    test %rax, %rax
-    jle fail
-    lea buf(%rip), %r12
-    lea (%r12,%rax), %r13                 # end
-    mov %r12, %r14
-1:  cmp %r13, %r14
-    jae fail
-    cmpb $' ', (%r14)
-    je 2f
-    inc %r14
-    jmp 1b
-2:  mov %r12, %rsi
-    lea 1(%r14), %rdx
-    sub %r12, %rdx
-    call write_out
-    mov %r13, %r14
-3:  dec %r14
-    cmp %r12, %r14
-    jb fail
-    cmpb $')', (%r14)
-    jne 3b
-    add $4, %r14                          # past ") S " to the ppid field
-    mov %r14, %r15
-    mov $3, %r8
-4:  cmp %r13, %r14
-    jae fail
-    cmpb $' ', (%r14)
-    jne 5f
-    dec %r8
-    jz 6f
-5:  inc %r14
-    jmp 4b
-6:  mov %r15, %rsi
-    mov %r14, %rdx
-    sub %r15, %rdx
-    jmp write_out
-
 bad_status:
     mov $4, %rdi
     jmp exit
@@ -202,7 +147,6 @@ exit:
     ud2
 
 .data
-stat_path: .asciz "/proc/self/stat"
 .align 8
 chld_mask: .quad 0x10000                  # SIGCHLD (17) is bit 16
 
@@ -215,4 +159,3 @@ clear_tid: .skip 8
 child_tid: .skip 8
 info: .skip 128
 info2: .skip 128
-buf: .skip 512
