@@ -5845,12 +5845,18 @@ fn unshare_init_pid(unshare: i32) -> i32 {
 ///   the root's `wait4` sees it killed by 15 (`K`, exit 0): only init is
 ///   protected, and the host signal left both processes running.
 ///
+/// - `MEMBER` (two processes, in zone): the root forks a child that sends
+///   `kill(1, SIGTERM)` to the SIG_DFL init and exits 0. A member's signal
+///   reaches init only through a handler, so the root survives its `wait4`,
+///   then writes `R` and `M` (exit 0);
+/// - SIGKILL from the host is forced on init: the run ends killed by 9.
+///
 /// The oracle is the same binary as init of a new PID namespace (`unshare
 /// --user --map-root-user --pid --fork`); where the host refuses user
 /// namespaces it is skipped and the rows are checked against the man page's
 /// answer alone. A non-init native process dies 143 on every row.
 #[test]
-#[ignore = "#3321: the ring delivers a default-action signal to namespace init"]
+#[ignore = "#3339: the x86 ring root sees getpid() == 3, so it is not its namespace's init"]
 fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespace_init() {
     if skip_without_kvm() {
         return;
@@ -5867,6 +5873,7 @@ fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespa
         ("ROOT", libc::SIGQUIT, libc::SIGHUP, &b"R\nH\n"[..]),
         ("ROOT", libc::SIGHUP, libc::SIGTERM, &b"R\nH\n"[..]),
         ("CHILD", libc::SIGTERM, libc::SIGHUP, &b"R\nK\n"[..]),
+        ("MEMBER", libc::SIGTERM, libc::SIGHUP, &b"R\nM\n"[..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let elf = dir.path().join(format!("init-{mode}-{signo}"));
@@ -5927,6 +5934,67 @@ fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespa
                 String::from_utf8_lossy(&err).lines().last().unwrap_or("")
             ));
         }
+    }
+    // SIGKILL from the ancestor namespace is forced: init dies by 9.
+    let killed_by_9 = |status: Option<std::process::ExitStatus>| {
+        use std::os::unix::process::ExitStatusExt;
+        status.is_some_and(|s| s.signal() == Some(libc::SIGKILL) || s.code() == Some(137))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("init-ROOT-kill");
+    let flags = [
+        "-DMODE_ROOT".to_string(),
+        format!("-DSIGNO={}", libc::SIGKILL),
+        format!("-DRELEASE={}", libc::SIGHUP),
+    ];
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    compile_assembly_with_flags("x86_signal_host_init_default.S", &elf, &flags);
+    if oracle_ns {
+        let mut native = std::process::Command::new("unshare");
+        native
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(&elf)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (status, out, _) = signal_sequence_once_ready(
+            native,
+            b"R\n",
+            unshare_init_pid,
+            &[libc::SIGKILL],
+            Duration::from_secs(10),
+        );
+        assert!(
+            killed_by_9(status) && out == b"R\n",
+            "known answer: the pid-namespace oracle's init dies of a host SIGKILL \
+             ({status:?}, {:?})",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "init-dfl-ROOT-kill",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command.stdin(Stdio::null());
+    let (status, out, _) = signal_sequence_once_ready(
+        command,
+        b"R\n",
+        |pid| pid,
+        &[libc::SIGKILL],
+        Duration::from_secs(10),
+    );
+    if !(killed_by_9(status) && out == b"R\n") {
+        differences.push(format!(
+            "ROOT signal 9: carrick {status:?} {:?} (run {run_id}), want killed by 9",
+            String::from_utf8_lossy(&out)
+        ));
     }
     assert!(
         differences.is_empty(),
