@@ -2199,12 +2199,11 @@ pub enum ServiceParkCustody {
 }
 
 /// An adopted operation's exact identity, and the wait state its owner's
-/// rerun reads: the handback (a `Signal` or `Timeout` interruption, or none),
-/// the completion flags (the deadline marker) and the deadline. A service
-/// park publishes a new park, which clears the record's handback and rewrites
-/// its completion flags and deadline; the finished service puts all three
-/// back exactly, so the owner's rerun settles EINTR, a partial transfer or an
-/// expired wait as it would have without the service.
+/// rerun reads: the handback (a `Signal` or `Timeout` interruption, or none)
+/// and the deadline marker. A service park publishes a new park, which clears
+/// the record's handback and rewrites its completion flags; the finished
+/// service puts both back, so the owner's rerun settles EINTR, a partial
+/// transfer or an expired wait as it would have without the service.
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -2216,7 +2215,6 @@ pub struct AdoptedOperation {
     identity: OperationIdentity,
     handback: u32,
     completion: u32,
-    deadline: u64,
 }
 
 impl AdoptedOperation {
@@ -2272,7 +2270,6 @@ impl ServiceParkCustody {
                 identity: installed,
                 handback: rec.handback.load(Ordering::Acquire),
                 completion: rec.object.expired.load(Ordering::Acquire),
-                deadline: rec.deadline.load(Ordering::Acquire),
             })),
         }
     }
@@ -2350,10 +2347,15 @@ impl ServiceParkCustody {
         }
     }
 
-    /// A finished service returns an adopted operation to its owner exactly
-    /// as it found it: still installed and unlinked, with the handback,
-    /// completion flags and deadline its owner's wait ended with. A minted
-    /// custody has nothing to return.
+    /// A finished service returns an adopted operation to its owner as it
+    /// found it: still installed and unlinked, with the interruption and the
+    /// deadline marker its owner's wait ended with. A minted custody has
+    /// nothing to return. An empty slot means the owner already settled its
+    /// own operation inside the service's completion (a refused adapter's
+    /// partial result, a retired readiness set): nothing is left to return.
+    /// A handback set after publication by someone other than the service's
+    /// own wake (`GroupStop`, `Control`, `Cancelled`) is newer than the
+    /// owner's and is kept.
     ///
     /// # Safety
     /// As [`Self::resume`].
@@ -2364,16 +2366,29 @@ impl ServiceParkCustody {
         let Self::Adopted(adopted) = self else {
             return Ok(());
         };
-        if rec.object.queue.load(Ordering::Acquire) != 0
-            || rec.installed_identity() != Some(adopted.identity)
-        {
-            return Err(ServiceCustodyError::Foreign);
+        match rec.installed_identity() {
+            None => return Ok(()),
+            Some(installed)
+                if installed != adopted.identity
+                    || rec.object.queue.load(Ordering::Acquire) != 0 =>
+            {
+                return Err(ServiceCustodyError::Foreign);
+            }
+            Some(_) => {}
         }
-        rec.handback.store(adopted.handback, Ordering::Release);
-        rec.object
-            .expired
-            .store(adopted.completion, Ordering::Release);
-        rec.deadline.store(adopted.deadline, Ordering::Release);
+        let current = rec.handback.load(Ordering::Acquire);
+        if matches!(Handback::from_raw(current), None | Some(Handback::Resumed)) {
+            rec.handback.store(adopted.handback, Ordering::Release);
+        }
+        if adopted.completion & OBJECT_EXPIRED != 0 {
+            rec.object
+                .expired
+                .fetch_or(OBJECT_EXPIRED, Ordering::Release);
+        } else {
+            rec.object
+                .expired
+                .fetch_and(!OBJECT_EXPIRED, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -5216,7 +5231,6 @@ mod host_tests {
         rec.handback
             .store(Handback::Signal as u32, Ordering::Release);
         let owner = rec.object_wait_census().unwrap();
-        let owner_deadline = rec.deadline();
         let custody = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
         let ServiceParkCustody::Adopted(adopted) = custody else {
             panic!("an installed adapter operation is adopted, never minted: {custody:?}");
@@ -5263,7 +5277,6 @@ mod host_tests {
         unsafe { custody.return_to_owner(rec) }.unwrap();
         assert_eq!(rec.handback(), Some(Handback::Signal));
         assert!(rec.object_wait_expired());
-        assert_eq!(rec.deadline(), owner_deadline, "and its deadline");
         let census = rec.object_wait_census().unwrap();
         assert_eq!(census.queue, 0);
         assert_eq!(
