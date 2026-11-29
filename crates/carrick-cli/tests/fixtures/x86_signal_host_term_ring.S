@@ -1,0 +1,69 @@
+# Native x86 Linux oracle for a host-sent signal reaching a thread that stays
+# in ring-served system calls (#3258). It catches SIGTERM, writes "R\n" once
+# the handler is installed, then calls getppid forever. The test sends
+# SIGTERM from outside (the oracle's own process; under carrick, the carrier)
+# once it has read "R\n". The handler writes "T\n" and exits 0.
+# Expected stdout: R\nT\n; expected exit: 0.
+.global _start
+.text
+_start:
+    # struct sigaction: handler, SA_RESTORER (0x04000000), restorer, mask 0.
+    lea handler(%rip), %rax
+    mov %rax, sa_act(%rip)
+    movq $0x04000000, sa_act+8(%rip)
+    lea restorer(%rip), %rax
+    mov %rax, sa_act+16(%rip)
+    movq $0, sa_act+24(%rip)
+
+    # rt_sigaction(SIGTERM=15, &sa_act, NULL, 8)
+    mov $13, %rax
+    mov $15, %rdi
+    lea sa_act(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    test %rax, %rax
+    jnz fail
+
+    # write(1, "R\n", 2): the handler is installed.
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_r(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+
+spin:
+    # getppid(): a call carrick serves in ring.
+    mov $110, %rax
+    syscall
+    jmp spin
+
+handler:
+    # write(1, "T\n", 2), then exit_group(0) from the handler.
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_t(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    xor %rdi, %rdi
+    jmp exit
+
+restorer:
+    mov $15, %rax
+    syscall
+    ud2
+
+fail:
+    mov $99, %rdi
+exit:
+    mov $231, %rax
+    syscall
+
+.data
+msg_r: .ascii "R\n"
+msg_t: .ascii "T\n"
+.bss
+.align 8
+sa_act: .skip 32
