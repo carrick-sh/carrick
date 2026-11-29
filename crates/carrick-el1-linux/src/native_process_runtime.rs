@@ -5180,7 +5180,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             accepted_epoll_pending,
             thread_stock_pending,
         } = self.authenticate_registered(registry, source, current, address, words)?;
-        Ok(Box::new(NativeProcessEntry {
+        let mut entry = Box::new(NativeProcessEntry {
             runtime: self,
             source,
             current,
@@ -5214,7 +5214,12 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             adapter_ready: None,
             service_phase: NativeServicePhase::Unspecified,
             exit_venue: service::EntryExitVenue::DirectCarrierExit,
-        }))
+        });
+        // Every registered entry, on either ISA, imports the standard
+        // signals an in-zone host completion admitted on its control before
+        // it serves or resumes anything: the one carrier-to-native transfer.
+        entry.import_in_zone_standard_signals()?;
+        Ok(entry)
     }
 
     #[inline(never)]

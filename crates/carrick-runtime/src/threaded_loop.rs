@@ -85,15 +85,6 @@ pub trait HostBackend: Send + Sync + 'static {
         Box::new(())
     }
 
-    /// Whether to start the signal pump EAGERLY at loop start. Default `true`
-    /// (kick+futex backends keep the pump always-on). HVF overrides to gate on a
-    /// tty — its pump is lazy, so a non-interactive guest starts pump-free and
-    /// requests one only when a guest installs a handler / forks a caught-exit
-    /// child.
-    fn start_pump_eagerly(&self) -> bool {
-        true
-    }
-
     /// Wire the kicker for this host's process-directed POSIX-timer fallback. The
     /// kick+futex backends register the kicker for the wall-clock `deliver` thread;
     /// macOS HVF uses a kqueue `EVFILT_TIMER` instead (no kicker wiring), so this
@@ -492,14 +483,14 @@ where
     // worker is mid-flight; joined after the main thread finishes.
     let threads: Arc<parking_lot::Mutex<Vec<crate::vcpu_loop::VcpuThreadHandle>>> =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
-    // Install the kick handler / start the host's signal pump up front via the
-    // controller, so a process-directed signal is observable regardless of
-    // whether a guest has forked yet. HVF gates this on a tty (lazy pump).
-    if host_for_factory.start_pump_eagerly() {
-        kernel
-            .signal_pump
-            .start_signal_pump(&kicker, &platform_futex);
-    }
+    // Install the kick handler and start the host's signal pump before the
+    // guest's first instruction, on every backend and with or without a tty
+    // (#3258). Guest `rt_sigaction` is served in ring, so no host syscall
+    // could start a pump later; a host SIGTERM must never take the carrier's
+    // default action while the guest decides its disposition in ring.
+    kernel
+        .signal_pump
+        .start_signal_pump(&kicker, &platform_futex);
 
     // Wire wall-clock timer signals (setitimer/alarm/timer_settime): the
     // firing thread publishes the timer signal then kicks through this registry.

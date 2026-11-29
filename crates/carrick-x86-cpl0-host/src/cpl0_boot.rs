@@ -4137,6 +4137,26 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     /// takes it (#2142).
     root_exec: Option<exec_service::RootExecSettled>,
 }
+/// The ring owner's own control slot for the task loaded on a production CPU,
+/// with the execution binding its `CurrentTask` published. Only
+/// [`ProductionCpuLease::loaded_ring_owner_control`] constructs it, after
+/// authenticating the address against retained supervisor storage.
+#[derive(::core::clone::Clone, ::core::marker::Copy)]
+pub struct LoadedRingOwnerControl<'a> {
+    binding: carrick_el1_abi::ExecutionBinding,
+    control: &'a ThreadControlSlot,
+}
+
+impl<'a> LoadedRingOwnerControl<'a> {
+    pub const fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
+        self.binding
+    }
+
+    pub const fn control(&self) -> &'a ThreadControlSlot {
+        self.control
+    }
+}
+
 /// A forwarded frame copied out of a physical CPU's private CPL0 stack.
 /// Another task may reuse that stack while this one waits; the frame is
 /// restored only after its exact task and MM binding is loaded again.
@@ -4305,13 +4325,76 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             ._custody
             .lock()
             .map_err(|_| fail("CPL0 signal ingress custody poisoned"))?;
-        let queue = custody.metadata::<carrick_el1_abi::SharedSignalIngressQueue>(
-            carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET,
-        ) as *const _;
+        // The queue boot initialized (`initialize_fault_records`) and the
+        // ring drains (`signal_ingress_guest`) sits in the kernel region, not
+        // the retained metadata window (#3258).
+        // SAFETY: boot initialized this aligned retained record before any
+        // vCPU existed; the carrier's memory retains it.
+        let queue = unsafe {
+            custody
+                ._vm
+                .retained_record::<carrick_el1_abi::SharedSignalIngressQueue>(FrameGpa::new(
+                    KERNEL_REGION_GPA + carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET,
+                ))
+        }
+        .map_err(|error| fail(format!("CPL0 signal ingress: {error}")))?
+            as *const carrick_el1_abi::SharedSignalIngressQueue;
         drop(custody);
         // SAFETY: this lease retains the carrier custody and its mapped ABI
         // region through the returned borrow; queue access is atomic.
         Ok(unsafe { &*queue })
+    }
+
+    /// The control slot the ring owner of this lease's loaded task actually
+    /// uses (#3258). On x86 a ring member's control lives in retained
+    /// supervisor metadata, published in its `CurrentTask`, never in the host
+    /// thread's arena slot. The address is authenticated against this
+    /// carrier's retained storage and the task's live translation, exactly as
+    /// a native-service claim authenticates `member.control_slot`. `None`
+    /// means no ring owner is loaded on this CPU: no physical slot, another
+    /// task loaded, no issued binding, or a control that has not committed
+    /// its native signal ownership.
+    pub fn loaded_ring_owner_control(
+        &self,
+        task: carrick_guest_arch::TaskIdentity,
+    ) -> Result<Option<LoadedRingOwnerControl<'_>>, TrapError> {
+        if self.cpu.loaded_binding().map(|binding| binding.task()) != Some(task) {
+            return Ok(None);
+        }
+        let Some(slot) = self.physical_slot() else {
+            return Ok(None);
+        };
+        let custody = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("CPL0 ring owner custody poisoned"))?;
+        let current = custody.task(slot);
+        let binding = carrick_core::entry::binding(&current.execution, &current.mm);
+        let address = current.metadata.control_slot.load(Ordering::Acquire);
+        let Some(mm) = NonZeroU64::new(binding.mm.raw()) else {
+            return Ok(None);
+        };
+        if !binding.issued() || address == 0 {
+            return Ok(None);
+        }
+        let context = custody
+            ._vm
+            .root(mm)
+            .ok_or_else(|| fail("CPL0 ring owner root"))?;
+        let pointer = custody.native_service_pointer(
+            context,
+            carrick_guest_arch::KernelVa::new(address),
+            size_of::<ThreadControlSlot>(),
+            align_of::<ThreadControlSlot>(),
+        )? as *const ThreadControlSlot;
+        drop(custody);
+        // SAFETY: the complete aligned control is in authenticated retained
+        // supervisor storage, which this lease's custody pins through the
+        // returned borrow. Every field read through it is atomic.
+        let control = unsafe { &*pointer };
+        Ok(control
+            .native_signal_owner()
+            .then_some(LoadedRingOwnerControl { binding, control }))
     }
 
     pub fn fixture_run_until_native_kick(

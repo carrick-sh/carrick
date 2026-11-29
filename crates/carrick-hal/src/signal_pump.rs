@@ -250,7 +250,7 @@ fn make_self_pipe() -> i32 {
 
 /// Spawn the pump daemon thread: block in `poll`, drain on wake, reap exited
 /// watches, then kick every vCPU + nudge the futex.
-fn spawn_pump_thread(read_fd: i32, registry: Arc<dyn VcpuRegistry>, futex: Arc<dyn PlatformFutex>) {
+fn spawn_pump_thread(read_fd: i32) {
     let handle = std::thread::Builder::new()
         .name("carrick-sig-pump".to_string())
         .spawn(move || {
@@ -292,8 +292,7 @@ fn spawn_pump_thread(read_fd: i32, registry: Arc<dyn VcpuRegistry>, futex: Arc<d
                 }
                 #[cfg(test)]
                 publish_exited_child_watches();
-                registry.kick_all();
-                futex.notify_signal_pending();
+                wake_bound_executors();
             }
         });
     if let Ok(h) = handle {
@@ -337,21 +336,75 @@ pub fn start_pump<G: HostSignalGlue>(
     registry: &Arc<dyn VcpuRegistry>,
     futex: &Arc<dyn PlatformFutex>,
 ) {
+    let (registry, futex) = (Arc::clone(registry), Arc::clone(futex));
+    // The threaded loop's registry lives for the process: its wake binding
+    // is never withdrawn.
+    core::mem::forget(bind_pump_wake::<G>(Arc::new(move || {
+        registry.kick_all();
+        futex.notify_signal_pending();
+    })));
+}
+
+/// What the pump thread wakes after each drain: every executor that may be
+/// running or waiting in the guest, so it re-checks host pending at its next
+/// boundary. One binding at a time; a later binding replaces an earlier one.
+pub type PumpWake = Arc<dyn Fn() + Send + Sync>;
+
+/// The pump's current wake target. A plain std Mutex: only the pump thread
+/// and binding owners take it, never a signal handler.
+static PUMP_WAKE: Mutex<Option<PumpWake>> = Mutex::new(None);
+
+fn wake_bound_executors() {
+    let wake = PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// The owner of the pump's wake target. Dropping it withdraws exactly its own
+/// target, so a retired executor pool is never kicked after it is gone.
+#[must_use = "the pump wakes this target only while the binding lives"]
+pub struct PumpWakeBinding(PumpWake);
+
+impl Drop for PumpWakeBinding {
+    fn drop(&mut self) {
+        let mut bound = PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if bound
+            .as_ref()
+            .is_some_and(|wake| Arc::ptr_eq(wake, &self.0))
+        {
+            *bound = None;
+        }
+    }
+}
+
+/// Start the async host-signal pump (idempotent) and bind `wake` as the
+/// executors it kicks: install the sigactions (`pump_handler::<G>`), make the
+/// self-pipe and spawn ONE daemon thread on the first call. Every production
+/// start binds here before the guest's first instruction, so a host
+/// SIGHUP/SIGINT/QUIT/TERM is always the guest's to decide (#3258).
+pub fn bind_pump_wake<G: HostSignalGlue>(wake: PumpWake) -> PumpWakeBinding {
     install_handlers::<G>();
+    *PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+    let binding = PumpWakeBinding(wake);
     if PUMP_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return;
+        // A running pump wakes the new target from its next drain; one pass
+        // now covers a signal that arrived before the binding.
+        poke();
+        return binding;
     }
     let read_fd = make_self_pipe();
     if read_fd < 0 {
-        return;
+        return binding;
     }
-    spawn_pump_thread(read_fd, Arc::clone(registry), Arc::clone(futex));
+    spawn_pump_thread(read_fd);
     // Kick-start one pass so pending carrier-local signals immediately wake the
-    // vCPU registry. Harmless when idle.
+    // bound executors. Harmless when idle.
     poke();
+    binding
 }
 
 /// Re-arm the pump in a freshly forked CHILD: the child inherited `PUMP_STARTED`

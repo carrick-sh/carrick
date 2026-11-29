@@ -434,6 +434,23 @@ impl WorkerKick {
         drop(guest_idle);
     }
 
+    /// Make a pending host signal observable to this worker (#3258). A
+    /// worker waiting in the guest's scheduler gets durable host work on its
+    /// zone slot first, exactly as a scheduler wake does; a worker in a
+    /// loaded or physical run gets its armed hardware kick, which latches
+    /// for the next entry. Either way its next boundary publishes the
+    /// signal through the loaded lane's ingress. A worker in host code needs
+    /// nothing: it reaches that boundary on its own.
+    pub(crate) fn interrupt_for_host_signal(&self) {
+        let guest_idle = self.guest_idle.lock();
+        if let Some(GuestIdleTarget::Zone(slot)) = *guest_idle {
+            carrick_kernel::el1_zone::kick_slot(slot);
+        } else if let Some(hardware) = self.hardware.lock().as_ref() {
+            hardware.handle.kick();
+        }
+        drop(guest_idle);
+    }
+
     pub(crate) fn is_shutdown_interrupted(&self) -> bool {
         self.run_state.shutdown_requested()
     }
@@ -1273,6 +1290,22 @@ where
             control,
             #[cfg(test)]
             skip_shutdown_kick: false,
+        })
+    }
+
+    /// The host signal pump's wake for this pool: every worker re-checks
+    /// host pending at its next boundary. It holds the workers weakly, so a
+    /// wake racing pool retirement reaches no retired worker.
+    pub(crate) fn host_signal_wake(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let kicks: Vec<std::sync::Weak<WorkerKick>> = self
+            .handles
+            .iter()
+            .filter_map(|handle| handle.kick.as_ref().map(Arc::downgrade))
+            .collect();
+        Arc::new(move || {
+            for kick in kicks.iter().filter_map(std::sync::Weak::upgrade) {
+                kick.interrupt_for_host_signal();
+            }
         })
     }
 
