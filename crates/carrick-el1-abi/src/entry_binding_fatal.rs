@@ -201,9 +201,9 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedNoticeParkChanged = 181,
     NativeServiceQuarantinedNoticeParkOccupied = 182,
     NativeServiceQuarantinedNoticeParkExhausted = 183,
-    /// A prepared exec found an operation on its record it could not settle
-    /// before its close handoff (#3256).
-    NativeServiceQuarantinedExecCustodySettle = 184,
+    /// A service whose old image never returns to EL0 found an operation on
+    /// its record it could not settle before its handoff (#3256).
+    NativeServiceQuarantinedTerminalCustodySettle = 184,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
 }
@@ -382,7 +382,7 @@ impl EntryBindingFatalReason {
             181 => Some(Self::NativeServiceQuarantinedNoticeParkChanged),
             182 => Some(Self::NativeServiceQuarantinedNoticeParkOccupied),
             183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
-            184 => Some(Self::NativeServiceQuarantinedExecCustodySettle),
+            184 => Some(Self::NativeServiceQuarantinedTerminalCustodySettle),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
 
