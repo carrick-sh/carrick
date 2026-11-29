@@ -3575,6 +3575,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // with the interruption its wait ended with (Codex P0-2 on #3256);
         // one that parked again keeps its row and its custody.
         if result.is_ok()
+            && custody.is_adopted()
             && !self.runtime.graph.lock().has_member_wait(&self.record)
             && carrick_core::wait::return_adopted_service_operation(
                 self.source.zone,

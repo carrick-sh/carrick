@@ -1222,11 +1222,25 @@ fn serial_host_irq_carrier_work_before_a_retried_pipe_read_returns_its_byte_once
     let mut entry = runtime
         .enter(source, &fixture.task, saved, &mut service)
         .unwrap();
-    let resumed = entry.resume_checkpoint(|_| Ok(None));
-    assert!(
-        resumed.is_ok(),
-        "the adopted bridge's resume failed: {:?}",
-        resumed.err()
+    let resumed = entry
+        .resume_checkpoint(|_| Ok(None))
+        .unwrap_or_else(|failure| panic!("the adopted bridge's resume failed: {failure:?}"));
+    // The exception's work is done. An exception entry completes with the
+    // interrupted context's own return register, which the ARM scheduler
+    // writes back into x0 (`sched.rs`, `ResumeAction::Returned`): it must be
+    // the read's fd, unchanged, never a result over its arguments.
+    use crate::native_process_runtime::NativeResume;
+    let written_x0 = match resumed {
+        NativeResume::Returned(result) => Some(result.raw() as u64),
+        NativeResume::NoPending | NativeResume::RetrySavedSyscall => None,
+        NativeResume::RetrySyscall | NativeResume::Left(_) | NativeResume::Invalid => {
+            panic!("the bridge must resume the interrupted svc")
+        }
+    };
+    assert_eq!(
+        written_x0.unwrap_or(3),
+        3,
+        "the resume writes the interrupted x0 back, never a result"
     );
     assert!(entry.take_run_failure().is_none());
     drop(entry);
@@ -1241,8 +1255,27 @@ fn serial_host_irq_carrier_work_before_a_retried_pipe_read_returns_its_byte_once
         (pipe_op.operation, pipe_op.operation_generation)
     );
 
-    // 5. The re-executed svc runs the IPC owner's rerun: the byte, once.
-    let mut svc = read_frame(0x4004);
+    // 5. The record's own context runs next: still the read's svc with its
+    // arguments. Executing that svc runs the IPC owner's rerun: the byte,
+    // exactly once.
+    let mut svc = carrick_el1_abi::TrapFrame {
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    // SAFETY: activate_target's selection still owns this OnCpu record.
+    let context = unsafe { fixture.zone.record(child.record.id).ctx_mut() };
+    crate::sched::ThreadCpu::load(&mut cpu, &mut svc, context);
+    // Apply the resume's disposition exactly as the scheduler does.
+    if let Some(x0) = written_x0 {
+        svc.x[0] = x0;
+    }
+    assert_eq!(
+        (svc.elr, svc.x[0], svc.x[1], svc.x[2], svc.x[8]),
+        (0x4000, 3, 0x4000, 8, 63),
+        "the bridge leaves the read's svc and arguments intact"
+    );
+    // Executing the svc traps through the EL1 SVC hook (#2900).
+    svc.elr += 4;
     svc.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
         carrick_sched_core::SavedSyscallPc::AfterSyscall,
     );
