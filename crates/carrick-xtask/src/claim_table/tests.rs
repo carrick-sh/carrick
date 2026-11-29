@@ -3,22 +3,26 @@ use super::*;
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
 
-/// A committed tree: one test source and one mutant script.
+/// A committed tree: one test source, a doc naming a test it doesn't
+/// define, and one mutant script.
 fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("crates/demo/src")).unwrap();
     std::fs::create_dir_all(root.join("scripts/mutants")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
     std::fs::write(
         root.join("crates/demo/src/lib.rs"),
-        "#[test]\nfn a_sibling_never_reaches_a_staged_leaf() {}\n#[test]\nfn expose_restores_the_word() {}\n",
+        "#[test]\nfn a_sibling_never_reaches_a_staged_leaf() {}\n#[test]\nfn expose_restores_the_word() {}\n// only_in_a_comment\n",
     )
     .unwrap();
+    std::fs::write(root.join("notes/notes.md"), "fn only_in_docs\n").unwrap();
     std::fs::write(
         root.join("scripts/mutants/3232.sh"),
         "#!/bin/sh\ncase \"$1\" in\n  A1) sed -i s/x/y/ f ;;\n  X2-live) sed -i s/y/z/ f ;;\nesac\n",
     )
     .unwrap();
+    std::fs::write(root.join("notes/mutants.sh"), "A1\n").unwrap();
     for argv in [
         &["init", "-q"][..],
         &["-c", "user.name=t", "-c", "user.email=t@t", "add", "."],
@@ -38,21 +42,42 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+fn info(head: &str, conclusion: Option<&str>) -> RunInfo {
+    RunInfo {
+        head_sha: head.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+    }
+}
+
 fn runs() -> FileRunHeads {
     FileRunHeads(BTreeMap::from([
-        (46221565793, HEAD.to_owned()),
-        (46221563994, HEAD.to_owned()),
-        (46208427285, OTHER.to_owned()),
+        (46221565793, info(HEAD, Some("success"))),
+        (46221563994, info(HEAD, Some("failure"))),
+        (46208427285, info(OTHER, Some("failure"))),
+        (46200000001, info(HEAD, None)),
     ]))
 }
 
-fn findings(body: &str) -> Vec<Finding> {
+fn checked(body: &str) -> (Vec<ClaimTable>, Vec<Finding>) {
     let dir = repo();
     let tree = GitTree {
         root: dir.path(),
         rev: "HEAD",
     };
-    check(body, HEAD, &tree, &runs()).unwrap().1
+    check(body, HEAD, &tree, &runs()).unwrap()
+}
+
+fn findings(body: &str) -> Vec<Finding> {
+    checked(body).1
+}
+
+const TABLE: &str =
+    "| # | Claim | Witness | Mutant | Lane | Evidence |\n|---|---|---|---|---|---|\n";
+
+/// One row under the standard header, after a `Mutant script:` line; the
+/// row is on line 5.
+fn row(cells: &str) -> String {
+    format!("Mutant script: `scripts/mutants/3232.sh`\n\n{TABLE}| 1 | {cells} |\n")
 }
 
 /// The known answer's fixed body: every row describes the head.
@@ -80,8 +105,11 @@ Mutant script: `scripts/mutants/3232.sh`
 ";
 
 #[test]
-fn a_fixed_body_passes() {
-    assert_eq!(findings(FIXED), Vec::<Finding>::new());
+fn a_fixed_body_passes_with_every_row_checked() {
+    let (tables, found) = checked(FIXED);
+    assert_eq!(found, Vec::<Finding>::new());
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].rows.len(), 2);
 }
 
 #[test]
@@ -117,6 +145,7 @@ fn a_stale_body_names_every_gap() {
                 column: Column::Evidence,
                 phrase: "owed".into(),
             },
+            Finding::EvidenceCitesNothing { line: 7 },
             Finding::NoWitness { line: 7 },
             Finding::NoMutantId { line: 7 },
         ]
@@ -124,14 +153,22 @@ fn a_stale_body_names_every_gap() {
 }
 
 #[test]
+fn a_run_on_an_earlier_head_is_advisory_and_the_rest_are_not() {
+    let found = findings(STALE);
+    let advisory: Vec<&Finding> = found.iter().filter(|f| f.advisory()).collect();
+    assert_eq!(
+        advisory,
+        vec![&Finding::RunNotOnHead {
+            line: 5,
+            run: 46208427285,
+            head_sha: OTHER.into(),
+        }]
+    );
+}
+
+#[test]
 fn a_body_with_no_claim_table_has_nothing_to_check() {
-    let body = "| Step | Result |\n|---|---|\n| fmt | ok |\n";
-    let dir = repo();
-    let tree = GitTree {
-        root: dir.path(),
-        rev: "HEAD",
-    };
-    let (tables, found) = check(body, HEAD, &tree, &runs()).unwrap();
+    let (tables, found) = checked("| Step | Result |\n|---|---|\n| fmt | ok |\n");
     assert!(tables.is_empty());
     assert!(found.is_empty());
 }
@@ -161,10 +198,31 @@ Mutant script: `scripts/mutants/3232.sh`
 }
 
 #[test]
-fn a_mutant_script_must_be_named_and_committed() {
-    let row = "| # | Claim | Witness | Mutant | Lane | Evidence |\n|---|---|---|---|---|---|\n| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n";
-    assert_eq!(findings(row), vec![Finding::NoMutantScript]);
-    let missing = format!("Mutant script: `scripts/mutants/9999.sh`\n\n{row}");
+fn headers_match_by_word() {
+    let body = "\
+Mutant script: `scripts/mutants/3232.sh`
+
+| Claim | Witness | Mutation the witness catches | ISA / Lane | Evidence | Evidence (more) |
+|---|---|---|---|---|---|
+| c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 | run 46208427285 |
+";
+    assert_eq!(
+        findings(body),
+        vec![Finding::DuplicateColumn {
+            line: 3,
+            column: Column::Evidence,
+        }]
+    );
+    assert_eq!(Column::of_header("Claimant"), None);
+    assert_eq!(Column::of_header("Witnesses"), Some(Column::Witness));
+}
+
+#[test]
+fn a_mutant_script_must_be_a_committed_file_under_scripts() {
+    let rows =
+        format!("{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n");
+    assert_eq!(findings(&rows), vec![Finding::NoMutantScript]);
+    let missing = format!("Mutant script: `scripts/mutants/9999.sh`\n\n{rows}");
     assert_eq!(
         findings(&missing),
         vec![
@@ -177,19 +235,86 @@ fn a_mutant_script_must_be_named_and_committed() {
             },
         ]
     );
+    // A directory's listing would read as mutant ids.
+    let directory = format!("Mutant script: `scripts/mutants`\n\n{rows}");
+    assert_eq!(
+        findings(&directory),
+        vec![
+            Finding::MutantScriptMissing {
+                path: "scripts/mutants".into(),
+            },
+            Finding::MutantNotInScript {
+                line: 5,
+                id: "A1".into(),
+            },
+        ]
+    );
+    let outside = format!("Mutant script: `notes/mutants.sh`\n\n{rows}");
+    assert_eq!(
+        findings(&outside),
+        vec![
+            Finding::MutantScriptOutsideScripts {
+                path: "notes/mutants.sh".into(),
+            },
+            Finding::MutantNotInScript {
+                line: 5,
+                id: "A1".into(),
+            },
+        ]
+    );
 }
 
 #[test]
-fn an_unknown_run_and_an_empty_lane_are_findings() {
-    let body = "\
-Mutant script: `scripts/mutants/3232.sh`
-
-| # | Claim | Witness | Mutant | Lane | Evidence |
-|---|---|---|---|---|---|
-| 1 | c | `expose_restores_the_word` | `A1` | — | https://github.com/carrick-sh/carrick/actions/runs/40000000001 |
-";
+fn a_witness_must_be_a_rust_fn_not_a_comment_or_doc() {
     assert_eq!(
-        findings(body),
+        findings(&row(
+            "c | `only_in_a_comment`, `only_in_docs` | `A1` | x86 | run 46221565793"
+        )),
+        vec![
+            Finding::WitnessNotAtHead {
+                line: 5,
+                name: "only_in_a_comment".into(),
+            },
+            Finding::WitnessNotAtHead {
+                line: 5,
+                name: "only_in_docs".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn brace_and_path_witnesses_name_each_test() {
+    assert_eq!(
+        findings(&row(
+            "c | `crates/demo/src/lib.rs::{expose_restores_the_word, renamed_away}` | `A1` | x86 | run 46221565793"
+        )),
+        vec![Finding::WitnessNotAtHead {
+            line: 5,
+            name: "renamed_away".into(),
+        }]
+    );
+}
+
+#[test]
+fn backticked_code_is_neither_a_witness_nor_a_mutant_id() {
+    assert_eq!(
+        findings(&row(
+            "c | `Forward` and `T` | `Forward` | x86 | run 46221565793"
+        )),
+        vec![
+            Finding::NoWitness { line: 5 },
+            Finding::NoMutantId { line: 5 }
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_or_unfinished_run_and_an_empty_lane_are_findings() {
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `A1` | — | https://github.com/carrick-sh/carrick/actions/runs/40000000001, run 46200000001"
+        )),
         vec![
             Finding::EmptyCell {
                 line: 5,
@@ -199,39 +324,166 @@ Mutant script: `scripts/mutants/3232.sh`
                 line: 5,
                 run: 40000000001,
             },
+            Finding::RunNotFinished {
+                line: 5,
+                run: 46200000001,
+            },
         ]
     );
 }
 
 #[test]
+fn evidence_must_cite_something() {
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `A1` | x86 | it passed"
+        )),
+        vec![Finding::EvidenceCitesNothing { line: 5 }]
+    );
+    for cites in [
+        "the comment https://github.com/carrick-sh/carrick/pull/1#issuecomment-1",
+        "green at `a4a0ec89b`",
+    ] {
+        assert_eq!(
+            findings(&row(&format!(
+                "c | `expose_restores_the_word` | `A1` | x86 | {cites}"
+            ))),
+            Vec::<Finding>::new()
+        );
+    }
+}
+
+#[test]
 fn a_witness_may_be_a_run_on_the_head() {
+    assert_eq!(
+        findings(&row(
+            "The dispatch interleaves | run 46221565793 `ab.tsv` | `A1` | hosted x86 | run 46221565793"
+        )),
+        Vec::<Finding>::new()
+    );
+}
+
+/// A `base run` shows another commit: it never stands in for the witness,
+/// and it must exist. A linked base run keeps its exemption.
+#[test]
+fn a_base_run_never_witnesses_the_head_and_must_exist() {
     let body = "\
 Mutant script: `scripts/mutants/3232.sh`
 
 | # | Claim | Witness | Mutant | Lane | Evidence |
 |---|---|---|---|---|---|
-| 1 | The dispatch interleaves | run 46221565793 `ab.tsv` | `A1` | hosted x86 | the `ab.tsv` round order |
+| 1 | c | base run 46208427285 | `A1` | x86 | see base run 46208427285 |
+| 2 | c | `expose_restores_the_word` | `A1` | x86 | red on base run 40000000002 |
+| 3 | c | `expose_restores_the_word` | `A1` | x86 | base run [46208427285](https://github.com/carrick-sh/carrick/actions/runs/46208427285) |
 ";
-    assert_eq!(findings(body), Vec::<Finding>::new());
+    assert_eq!(
+        findings(body),
+        vec![
+            Finding::NoWitness { line: 5 },
+            Finding::RunUnknown {
+                line: 6,
+                run: 40000000002,
+            },
+        ]
+    );
+}
+
+#[test]
+fn owed_as_a_status_is_a_finding_and_as_a_domain_word_is_not() {
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 settles the owed return"
+        )),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `A1` | x86 | run 46221565793; ARM half still owed"
+        )),
+        vec![Finding::Owed {
+            line: 5,
+            column: Column::Evidence,
+            phrase: "still owed".into(),
+        }]
+    );
 }
 
 #[test]
 fn backticked_owed_names_and_pipes_stay_in_their_cell() {
-    let body = "\
+    assert_eq!(
+        findings(&row(
+            "`a | b` stays one cell | `expose_restores_the_word` | `A1` | `owed` lane | run 46221565793"
+        )),
+        Vec::<Finding>::new()
+    );
+}
+
+/// GitHub renders a table with no outer pipes, and one in a blockquote, so
+/// both are checked; a fenced example is not a table.
+#[test]
+fn unpiped_and_quoted_tables_are_checked_and_fenced_examples_are_not() {
+    let unpiped = "\
 Mutant script: `scripts/mutants/3232.sh`
 
-| # | Claim | Witness | Mutant | Lane | Evidence |
-|---|---|---|---|---|---|
-| 1 | `a | b` stays one cell | `expose_restores_the_word` | `A1` | `owed_retired_terminals` lane | run 46221565793 |
+Claim | Witness | Mutant | Lane | Evidence
+---|---|---|---|---
+A sibling never reaches a staged leaf | `renamed_away` | `A1` | aarch64 | run 46221565793
 ";
-    assert_eq!(findings(body), Vec::<Finding>::new());
+    assert_eq!(
+        findings(unpiped),
+        vec![Finding::WitnessNotAtHead {
+            line: 5,
+            name: "renamed_away".into(),
+        }]
+    );
+    let quoted = unpiped
+        .replace("\nClaim", "\n> Claim")
+        .replace("\n---", "\n> ---")
+        .replace("\nA sibling", "\n> A sibling");
+    assert_eq!(findings(&quoted), findings(unpiped));
+    let (tables, found) = checked(&format!("```markdown\n{unpiped}```\n"));
+    assert!(tables.is_empty());
+    assert!(found.is_empty());
+    // The PR template's example sits in an HTML comment, which GitHub
+    // doesn't render; a table after it keeps its line numbers.
+    let (tables, found) = checked(&format!("<!-- example:\n{unpiped}-->\n{unpiped}"));
+    assert_eq!(tables.len(), 1);
+    assert_eq!(
+        found,
+        vec![Finding::WitnessNotAtHead {
+            line: 12,
+            name: "renamed_away".into(),
+        }]
+    );
+}
+
+#[test]
+fn too_many_runs_stop_before_any_lookup() {
+    let many: Vec<String> = (0..=MAX_RUNS)
+        .map(|i| format!("run {}", 40000000100 + i))
+        .collect();
+    assert_eq!(
+        findings(&row(&format!(
+            "c | `expose_restores_the_word` | `A1` | x86 | {}",
+            many.join("; ")
+        ))),
+        vec![Finding::TooManyRuns { runs: MAX_RUNS + 1 }]
+    );
+}
+
+#[test]
+fn findings_are_warnings_until_the_announced_cutoff() {
+    assert_eq!(ENFORCE_FROM_UNIX, None);
+    assert!(!enforced_at(u64::MAX));
 }
 
 #[test]
 fn cited_runs_reads_lists_links_and_base_runs() {
     let patterns = Patterns::new().unwrap();
     assert_eq!(
-        patterns.cited_runs("runs 46221565793, 46221563994 and 46208427285; base run 46210122531"),
+        patterns.cited_runs(
+            "runs 46221565793, 46221563994 and 46208427285; base run 46210122531; [the A/B](https://github.com/carrick-sh/carrick/actions/runs/46210125106)"
+        ),
         vec![
             CitedRun {
                 id: 46221565793,
@@ -248,6 +500,10 @@ fn cited_runs_reads_lists_links_and_base_runs() {
             CitedRun {
                 id: 46210122531,
                 base: true
+            },
+            CitedRun {
+                id: 46210125106,
+                base: false
             },
         ]
     );

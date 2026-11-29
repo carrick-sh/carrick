@@ -9,7 +9,9 @@
 //! script, when a cited run was not on the PR head, or when a row admits a
 //! gap ("owed", "no witness yet").
 //!
-//! A body with no claim table passes with a notice. A table with a `Claim`
+//! A body with no claim table passes with a notice. Until
+//! [`ENFORCE_FROM_UNIX`] findings are warnings and the check passes, and an
+//! advisory finding ([`Finding::advisory`]) never fails it. A table with a `Claim`
 //! and a `Witness` column is a claim table, and it must carry all five
 //! columns.
 
@@ -75,6 +77,19 @@ pub enum ClaimTableError {
     Io(#[from] std::io::Error),
 }
 
+/// Findings fail the check from this unix time on. `None` until the director
+/// announces the cutoff on #231, after the open PRs' bodies are rewritten:
+/// until then every finding prints as a warning and the check passes.
+pub const ENFORCE_FROM_UNIX: Option<u64> = None;
+
+/// Whether findings fail the check at `now_unix`.
+pub fn enforced_at(now_unix: u64) -> bool {
+    ENFORCE_FROM_UNIX.is_some_and(|from| now_unix >= from)
+}
+
+/// At most this many distinct runs are looked up per body.
+pub const MAX_RUNS: usize = 40;
+
 /// The five columns, matched by the start of each header cell's letters
 /// (`Mutant it catches` is the mutant column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,15 +120,25 @@ impl Column {
         }
     }
 
+    /// The column a header cell names, by its words: `Mutant it catches`,
+    /// `Mutation the witness catches` and `ISA / Lane` all match, and
+    /// `Claimant` doesn't.
     fn of_header(cell: &str) -> Option<Column> {
-        let letters: String = cell
-            .chars()
-            .filter(char::is_ascii_alphabetic)
-            .map(|c| c.to_ascii_lowercase())
+        let words: Vec<String> = cell
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
             .collect();
-        Column::ALL
-            .into_iter()
-            .find(|column| letters.starts_with(&column.name().to_ascii_lowercase()))
+        let first = words.first().map(String::as_str);
+        let any = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
+        match first {
+            Some("claim" | "claims") => Some(Column::Claim),
+            Some("witness" | "witnesses") => Some(Column::Witness),
+            Some("mutant" | "mutants" | "mutation" | "mutations") => Some(Column::Mutant),
+            Some("evidence") => Some(Column::Evidence),
+            _ if any(&["lane", "lanes"]) => Some(Column::Lane),
+            _ => None,
+        }
     }
 }
 
@@ -136,6 +161,7 @@ impl ClaimRow {
 pub struct ClaimTable {
     pub line: usize,
     pub missing: Vec<Column>,
+    pub duplicate: Vec<Column>,
     pub rows: Vec<ClaimRow>,
 }
 
@@ -145,6 +171,25 @@ pub enum Finding {
     MissingColumn {
         line: usize,
         column: Column,
+    },
+    /// Two header cells name one column, so one of them would go unchecked.
+    DuplicateColumn {
+        line: usize,
+        column: Column,
+    },
+    /// The Evidence cell cites no run, link or commit.
+    EvidenceCitesNothing {
+        line: usize,
+    },
+    MutantScriptOutsideScripts {
+        path: String,
+    },
+    RunNotFinished {
+        line: usize,
+        run: u64,
+    },
+    TooManyRuns {
+        runs: usize,
     },
     EmptyCell {
         line: usize,
@@ -187,6 +232,15 @@ pub enum Finding {
     },
 }
 
+impl Finding {
+    /// Whether the finding only warns. A run on an earlier head is advisory
+    /// until a fix-round push with an identical patch can carry its runs
+    /// (#3288): today every push would need a body edit and a ci-ok re-run.
+    pub fn advisory(&self) -> bool {
+        matches!(self, Finding::RunNotOnHead { .. })
+    }
+}
+
 impl std::fmt::Display for Finding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -197,6 +251,27 @@ impl std::fmt::Display for Finding {
                     column.name()
                 )
             }
+            Finding::DuplicateColumn { line, column } => {
+                write!(
+                    f,
+                    "line {line}: the claim table has two {} columns",
+                    column.name()
+                )
+            }
+            Finding::EvidenceCitesNothing { line } => write!(
+                f,
+                "line {line}: the Evidence cell cites no run, link or backticked commit"
+            ),
+            Finding::MutantScriptOutsideScripts { path } => {
+                write!(f, "mutant script `{path}` is not under scripts/")
+            }
+            Finding::RunNotFinished { line, run } => {
+                write!(f, "line {line}: run {run} has not finished")
+            }
+            Finding::TooManyRuns { runs } => write!(
+                f,
+                "the body cites {runs} distinct runs; at most {MAX_RUNS} are looked up"
+            ),
             Finding::EmptyCell { line, column } => {
                 write!(f, "line {line}: the {} cell is empty", column.name())
             }
@@ -249,16 +324,25 @@ impl std::fmt::Display for Finding {
 
 /// The tree witness names and the mutant script are read from.
 pub trait HeadTree {
-    /// Whether `word` occurs as a whole word in any tracked file.
-    fn has_word(&self, word: &str) -> Result<bool, ClaimTableError>;
+    /// Whether a tracked `*.rs` file defines `fn <name>`. `name` is an
+    /// identifier.
+    fn has_test_fn(&self, name: &str) -> Result<bool, ClaimTableError>;
     /// The committed file's text, or `None` when it isn't committed.
     fn file(&self, path: &str) -> Result<Option<String>, ClaimTableError>;
 }
 
-/// Where a cited run's head SHA comes from.
+/// A run's head and conclusion (`None` while it runs).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RunInfo {
+    pub head_sha: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+}
+
+/// Where a cited run's head and conclusion come from.
 pub trait RunHeads {
-    /// The run's head SHA, or `None` when there is no such run.
-    fn head_sha(&self, run: u64) -> Result<Option<String>, ClaimTableError>;
+    /// The run, or `None` when there is no such run.
+    fn run(&self, run: u64) -> Result<Option<RunInfo>, ClaimTableError>;
 }
 
 /// A git revision of a checkout.
@@ -268,10 +352,11 @@ pub struct GitTree<'a> {
 }
 
 impl HeadTree for GitTree<'_> {
-    fn has_word(&self, word: &str) -> Result<bool, ClaimTableError> {
+    fn has_test_fn(&self, name: &str) -> Result<bool, ClaimTableError> {
+        let pattern = format!("fn[[:space:]]+{name}([^A-Za-z0-9_]|$)");
         match command::run_checked(
             "git",
-            ["grep", "-q", "-w", "-F", "-e", word, self.rev, "--"],
+            ["grep", "-q", "-E", "-e", &pattern, self.rev, "--", "*.rs"],
             Some(self.root),
         ) {
             Ok(_) => Ok(true),
@@ -283,11 +368,17 @@ impl HeadTree for GitTree<'_> {
 
     fn file(&self, path: &str) -> Result<Option<String>, ClaimTableError> {
         let object = format!("{}:{path}", self.rev);
-        if command::run_checked("git", ["cat-file", "-e", &object], Some(self.root)).is_err() {
-            return Ok(None);
+        // Only a blob is a committed file: `git show` of a tree prints its
+        // listing, whose names would read as mutant ids.
+        match command::run_checked("git", ["cat-file", "-t", &object], Some(self.root)) {
+            Ok(kind) if kind.stdout.trim() == "blob" => {}
+            Ok(_) => return Ok(None),
+            // `cat-file -t` exits 128 for a path missing at the revision.
+            Err(error) if error.status().and_then(|s| s.code()) == Some(128) => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
         Ok(Some(
-            command::run_checked("git", ["show", &object], Some(self.root))?.stdout,
+            command::run_checked("git", ["cat-file", "blob", &object], Some(self.root))?.stdout,
         ))
     }
 }
@@ -298,23 +389,28 @@ pub struct GhRunHeads<'a> {
 }
 
 impl RunHeads for GhRunHeads<'_> {
-    fn head_sha(&self, run: u64) -> Result<Option<String>, ClaimTableError> {
+    fn run(&self, run: u64) -> Result<Option<RunInfo>, ClaimTableError> {
         let path = format!("repos/{}/actions/runs/{run}", self.repo);
-        match command::run_checked("gh", ["api", &path, "--jq", ".head_sha"], None) {
-            Ok(output) => Ok(Some(output.stdout.trim().to_owned())),
-            Err(error)
-                if error.stdout().is_some_and(|out| out.contains("Not Found"))
-                    || error.stderr().is_some_and(|err| err.contains("404")) =>
-            {
-                Ok(None)
+        let jq = "[.head_sha, (.conclusion // \"\")] | @tsv";
+        match command::run_checked("gh", ["api", &path, "--jq", jq], None) {
+            Ok(output) => {
+                let line = output.stdout.trim();
+                let (head_sha, conclusion) = line.split_once('\t').unwrap_or((line, ""));
+                Ok(Some(RunInfo {
+                    head_sha: head_sha.to_owned(),
+                    conclusion: (!conclusion.is_empty()).then(|| conclusion.to_owned()),
+                }))
             }
+            // Only a 404 means no such run; anything else (a 5xx, a rate
+            // limit) is infrastructure and fails the step, not the table.
+            Err(error) if error.stderr().is_some_and(|err| err.contains("(HTTP 404)")) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 }
 
-/// Run heads read from a JSON object of run id to head SHA.
-pub struct FileRunHeads(pub BTreeMap<u64, String>);
+/// Runs read from a JSON object of run id to `{head_sha, conclusion}`.
+pub struct FileRunHeads(pub BTreeMap<u64, RunInfo>);
 
 impl FileRunHeads {
     pub fn read(path: &Path) -> Result<Self, ClaimTableError> {
@@ -322,33 +418,38 @@ impl FileRunHeads {
             path: path.to_owned(),
             source,
         })?;
-        let raw: BTreeMap<String, String> =
+        let raw: BTreeMap<String, RunInfo> =
             serde_json::from_str(&text).map_err(|source| ClaimTableError::RunHeads {
                 path: path.to_owned(),
                 source,
             })?;
         Ok(Self(
             raw.into_iter()
-                .filter_map(|(id, sha)| id.parse().ok().map(|id| (id, sha)))
+                .filter_map(|(id, info)| id.parse().ok().map(|id| (id, info)))
                 .collect(),
         ))
     }
 }
 
 impl RunHeads for FileRunHeads {
-    fn head_sha(&self, run: u64) -> Result<Option<String>, ClaimTableError> {
+    fn run(&self, run: u64) -> Result<Option<RunInfo>, ClaimTableError> {
         Ok(self.0.get(&run).cloned())
     }
 }
 
-/// Split one markdown table line into its cells. A `|` inside a backticked
-/// span or escaped as `\|` stays in its cell.
+/// Split one markdown table line into its cells, or `None` when the line
+/// has no cell delimiter (GFM tables may omit the outer pipes). A `|`
+/// inside a backticked span or escaped as `\|` stays in its cell.
 fn split_cells(line: &str) -> Option<Vec<String>> {
-    let inner = line.trim().strip_prefix('|')?;
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut code = false;
-    let mut chars = inner.chars().peekable();
+    let mut delimited = false;
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' if chars.peek() == Some(&'|') => {
@@ -359,14 +460,70 @@ fn split_cells(line: &str) -> Option<Vec<String>> {
                 code = !code;
                 cell.push(c);
             }
-            '|' if !code => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            '|' if !code => {
+                delimited = true;
+                cells.push(std::mem::take(&mut cell).trim().to_owned());
+            }
             _ => cell.push(c),
         }
     }
-    if !cell.trim().is_empty() {
-        cells.push(cell.trim().to_owned());
+    if !delimited {
+        return None;
+    }
+    cells.push(cell.trim().to_owned());
+    // The outer pipes, when present, delimit nothing.
+    if line.starts_with('|') {
+        cells.remove(0);
+    }
+    if line.ends_with('|') && !line.ends_with("\\|") && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
     }
     Some(cells)
+}
+
+/// `body` with each HTML comment, which GitHub doesn't render (the PR
+/// template's example table), blanked but for its line breaks.
+fn without_comments(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(open) = rest.find("<!--") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        let close = after.find("-->").map_or(after.len(), |close| close + 3);
+        out.extend(after[..close].chars().filter(|&c| c == '\n'));
+        rest = &after[close..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The body's lines as GitHub renders them for tables: HTML comments and
+/// fenced code blocks (an example table) are blanked, and blockquote
+/// markers are stripped.
+fn table_lines(body: &str) -> Vec<String> {
+    let mut fence: Option<&str> = None;
+    without_comments(body)
+        .lines()
+        .map(|raw| {
+            let mut line = raw.trim_start();
+            while let Some(rest) = line.strip_prefix('>') {
+                line = rest.trim_start();
+            }
+            let marker = ["```", "~~~"].into_iter().find(|m| line.starts_with(m));
+            match (fence, marker) {
+                (None, Some(marker)) => {
+                    fence = Some(marker);
+                    String::new()
+                }
+                (Some(open), Some(marker)) if open == marker => {
+                    fence = None;
+                    String::new()
+                }
+                (Some(_), _) => String::new(),
+                (None, None) => line.to_owned(),
+            }
+        })
+        .collect()
 }
 
 fn is_separator(cells: &[String]) -> bool {
@@ -379,12 +536,12 @@ fn is_separator(cells: &[String]) -> bool {
 
 /// Every claim table in `body`.
 pub fn parse_tables(body: &str) -> Vec<ClaimTable> {
-    let lines: Vec<&str> = body.lines().collect();
+    let lines = table_lines(body);
     let mut tables = Vec::new();
     let mut index = 0;
     while index + 1 < lines.len() {
         let (Some(header), Some(separator)) =
-            (split_cells(lines[index]), split_cells(lines[index + 1]))
+            (split_cells(&lines[index]), split_cells(&lines[index + 1]))
         else {
             index += 1;
             continue;
@@ -403,6 +560,10 @@ pub fn parse_tables(body: &str) -> Vec<ClaimTable> {
         let missing = Column::ALL
             .into_iter()
             .filter(|&column| !has(column))
+            .collect();
+        let duplicate = Column::ALL
+            .into_iter()
+            .filter(|&column| columns.iter().filter(|c| **c == Some(column)).count() > 1)
             .collect();
         let line = index + 1;
         let mut rows = Vec::new();
@@ -423,6 +584,7 @@ pub fn parse_tables(body: &str) -> Vec<ClaimTable> {
         tables.push(ClaimTable {
             line,
             missing,
+            duplicate,
             rows,
         });
     }
@@ -432,7 +594,10 @@ pub fn parse_tables(body: &str) -> Vec<ClaimTable> {
 /// The check's patterns, compiled once per check.
 pub struct Patterns {
     backticked: Regex,
-    test_name: Regex,
+    /// A markdown link, `[label](url)`.
+    link: Regex,
+    /// The test-name leaf of a witness span: an identifier with an `_`.
+    leaf_name: Regex,
     /// A commit SHA in a witness cell (`red on `f465a701f`'s parent`) is
     /// not a test name.
     commit_sha: Regex,
@@ -450,16 +615,21 @@ impl Patterns {
     pub fn new() -> Result<Self, ClaimTableError> {
         Ok(Self {
             backticked: Regex::new(r"`([^`]+)`")?,
-            test_name: Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$")?,
+            link: Regex::new(r"\[([^\]]*)\]\(([^)\s]*)\)")?,
+            leaf_name: Regex::new(r"^[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]*$")?,
             commit_sha: Regex::new(r"^[0-9a-f]{7,40}$")?,
-            mutant_id: Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]*$")?,
+            // An id carries a digit (`A1`, `CT3`, `X2-live`), so backticked
+            // code such as `Forward` isn't one.
+            mutant_id: Regex::new(r"^[A-Za-z][A-Za-z_.-]*[0-9][A-Za-z0-9_.-]*$")?,
             mutant_script: Regex::new(r"(?im)^[\s>*_-]*mutant scripts?[*_]*\s*:[*_]*\s*(.*)$")?,
             run: Regex::new(
                 r"(?i)(?:\b(base|main)\s+)?(?:\bruns?(?:\s+ids?)?:?\s+#?|actions/runs/)(\d{7,}(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)#?\d{7,})*)",
             )?,
             run_id: Regex::new(r"\d{7,}")?,
+            // "owed" as a status (`owed`, `still owed`, `owed:`), not the
+            // domain word (an owed return).
             owed: Regex::new(
-                r"(?i)\b(owed|no witness yet|none yet|still to add|not yet run|to be added|tbd|todo)\b",
+                r"(?i)(?:^\W*owed\b|\b(?:still|is|are|left|row)\s+owed\b|\bowed\s*:|\bno\s+witness\s+yet\b|\bnone\s+yet\b|\bstill\s+to\s+add\b|\bnot\s+yet\s+run\b|\bto\s+be\s+added\b|\btbd\b|\btodo\b)",
             )?,
         })
     }
@@ -473,10 +643,48 @@ impl Patterns {
             .into_iter()
     }
 
+    /// A cell with each link read as its label when the label carries a
+    /// run id (`base run [4622…](…/runs/4622…)`), else as its label and URL.
+    fn unlinked(&self, cell: &str) -> String {
+        self.link
+            .replace_all(cell, |captures: &regex::Captures<'_>| {
+                let label = captures.get(1).map_or("", |m| m.as_str());
+                let url = captures.get(2).map_or("", |m| m.as_str());
+                if self.run_id.is_match(label) {
+                    label.to_owned()
+                } else {
+                    format!("{label} {url}")
+                }
+            })
+            .into_owned()
+    }
+
+    /// The test names a witness span names: `path::name`, or
+    /// `path::{a, b}` for several.
+    fn witness_names(&self, span: &str) -> Vec<String> {
+        let candidates: Vec<String> = match (span.find('{'), span.strip_suffix('}')) {
+            (Some(open), Some(inner)) => inner[open + 1..]
+                .split(',')
+                .map(|item| format!("{}{}", &span[..open], item.trim()))
+                .collect(),
+            _ => vec![span.to_owned()],
+        };
+        candidates
+            .into_iter()
+            .filter_map(|name| {
+                let leaf = name.rsplit("::").next().unwrap_or(&name).to_owned();
+                // The `_` it needs also keeps commit SHAs and code such as
+                // `Forward` out.
+                self.leaf_name.is_match(&leaf).then_some(leaf)
+            })
+            .collect()
+    }
+
     /// Every run a cell cites.
     pub fn cited_runs(&self, cell: &str) -> Vec<CitedRun> {
+        let cell = self.unlinked(cell);
         let mut runs = Vec::new();
-        for captures in self.run.captures_iter(cell) {
+        for captures in self.run.captures_iter(&cell) {
             let base = captures.get(1).is_some();
             let Some(list) = captures.get(2) else {
                 continue;
@@ -527,6 +735,12 @@ pub fn check(
         };
         for path in patterns.backticked(rest.as_str()) {
             named_script = true;
+            if !path.starts_with("scripts/") || path.contains("..") {
+                findings.push(Finding::MutantScriptOutsideScripts {
+                    path: path.to_owned(),
+                });
+                continue;
+            }
             match tree.file(path)? {
                 Some(text) => {
                     script.push_str(&text);
@@ -545,10 +759,29 @@ pub fn check(
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
         .filter(|word| !word.is_empty())
         .collect();
-    let mut heads: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    let mut heads: BTreeMap<u64, Option<RunInfo>> = BTreeMap::new();
+    let distinct: BTreeSet<u64> = tables
+        .iter()
+        .flat_map(|table| &table.rows)
+        .flat_map(|row| row.cells.values())
+        .flat_map(|cell| patterns.cited_runs(cell))
+        .map(|run| run.id)
+        .collect();
+    if distinct.len() > MAX_RUNS {
+        findings.push(Finding::TooManyRuns {
+            runs: distinct.len(),
+        });
+        return Ok((tables, findings));
+    }
     for table in &tables {
         for &column in &table.missing {
             findings.push(Finding::MissingColumn {
+                line: table.line,
+                column,
+            });
+        }
+        for &column in &table.duplicate {
+            findings.push(Finding::DuplicateColumn {
                 line: table.line,
                 column,
             });
@@ -578,23 +811,29 @@ pub fn check(
                     });
                 }
             }
+            if !table.missing.contains(&Column::Evidence) {
+                let evidence = row.cell(Column::Evidence);
+                let cites = !patterns.cited_runs(evidence).is_empty()
+                    || evidence.contains("https://")
+                    || patterns
+                        .backticked(evidence)
+                        .any(|span| patterns.commit_sha.is_match(span));
+                if !blank(evidence) && !cites {
+                    findings.push(Finding::EvidenceCitesNothing { line });
+                }
+            }
             let witness = row.cell(Column::Witness);
-            let names: Vec<&str> = patterns
+            let names: Vec<String> = patterns
                 .backticked(witness)
-                .filter(|span| {
-                    patterns.test_name.is_match(span) && !patterns.commit_sha.is_match(span)
-                })
+                .flat_map(|span| patterns.witness_names(span))
                 .collect();
-            if names.is_empty() && patterns.cited_runs(witness).is_empty() {
+            // A `base run` shows another commit, so it never witnesses the head.
+            if names.is_empty() && !patterns.cited_runs(witness).iter().any(|run| !run.base) {
                 findings.push(Finding::NoWitness { line });
             }
             for name in names {
-                let leaf = name.rsplit("::").next().unwrap_or(name);
-                if !tree.has_word(leaf)? {
-                    findings.push(Finding::WitnessNotAtHead {
-                        line,
-                        name: name.to_owned(),
-                    });
+                if !tree.has_test_fn(&name)? {
+                    findings.push(Finding::WitnessNotAtHead { line, name });
                 }
             }
             if !table.missing.contains(&Column::Mutant) {
@@ -617,22 +856,28 @@ pub fn check(
             let mut row_runs = BTreeSet::new();
             for cell in row.cells.values() {
                 for run in patterns.cited_runs(cell) {
-                    if !run.base && row_runs.insert(run.id) {
-                        let head = match heads.get(&run.id) {
-                            Some(head) => head.clone(),
+                    if row_runs.insert((run.id, run.base)) {
+                        let info = match heads.get(&run.id) {
+                            Some(info) => info.clone(),
                             None => {
-                                let head = runs.head_sha(run.id)?;
-                                heads.insert(run.id, head.clone());
-                                head
+                                let info = runs.run(run.id)?;
+                                heads.insert(run.id, info.clone());
+                                info
                             }
                         };
-                        match head {
+                        match info {
                             None => findings.push(Finding::RunUnknown { line, run: run.id }),
-                            Some(sha) if sha != head_sha => findings.push(Finding::RunNotOnHead {
-                                line,
-                                run: run.id,
-                                head_sha: sha,
-                            }),
+                            Some(info) if info.conclusion.is_none() => {
+                                findings.push(Finding::RunNotFinished { line, run: run.id })
+                            }
+                            Some(_) if run.base => {}
+                            Some(info) if info.head_sha != head_sha => {
+                                findings.push(Finding::RunNotOnHead {
+                                    line,
+                                    run: run.id,
+                                    head_sha: info.head_sha,
+                                })
+                            }
                             Some(_) => {}
                         }
                     }
@@ -682,8 +927,28 @@ pub fn run<W: Write>(
                 return Ok(());
             }
             let rows: usize = tables.iter().map(|table| table.rows.len()).sum();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let enforced = enforced_at(now);
+            let failing = findings
+                .iter()
+                .filter(|finding| enforced && !finding.advisory())
+                .count();
             for finding in &findings {
-                writeln!(writer, "claim-table: {finding}")?;
+                if enforced && !finding.advisory() {
+                    writeln!(writer, "claim-table: {finding}")?;
+                } else {
+                    writeln!(writer, "::warning title=Claim table::{finding}")?;
+                }
+            }
+            if failing == 0 && !findings.is_empty() {
+                writeln!(
+                    writer,
+                    "claim-table: {} finding(s), all warnings (enforced from unix {ENFORCE_FROM_UNIX:?}).",
+                    findings.len()
+                )?;
+                return Ok(());
             }
             if findings.is_empty() {
                 writeln!(
@@ -693,7 +958,7 @@ pub fn run<W: Write>(
                 )?;
                 Ok(())
             } else {
-                Err(ClaimTableError::Findings(findings.len()))
+                Err(ClaimTableError::Findings(failing))
             }
         }
     }
