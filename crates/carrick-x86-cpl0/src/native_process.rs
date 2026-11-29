@@ -1472,6 +1472,13 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         core::mem::forget(p);
         fatal();
     }
+    fn quarantine_owed_abort(
+        &mut self,
+        owed: carrick_el1_linux::native_process_runtime::OwedForkAbort,
+    ) {
+        core::mem::forget(owed);
+        fatal();
+    }
     fn quarantine_fork(
         &mut self,
         p: NativeForkPreparation<'static, Mm, Prepared, ParkedContextWords>,

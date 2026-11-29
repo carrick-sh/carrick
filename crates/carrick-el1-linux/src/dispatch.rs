@@ -3433,6 +3433,9 @@ pub enum PhysicalCustodyInvariant {
     /// The memory-ownership core was dropped holding a grant or an open
     /// host edit (#3061, V6).
     CoreDroppedHolding,
+    /// A fork's owed abort (#3250) whose prepared child the running service
+    /// can't name: a foreign type, another parent, or a second owed abort.
+    OwedForkAbortForeign,
     NativeRunFailure(carrick_core_abi::NativeRunFailureReason),
 }
 
@@ -3447,6 +3450,7 @@ impl PhysicalCustodyInvariant {
             }
             Self::InventoryRollbackFailed => "unexposed physical inventory rollback failed",
             Self::CoreDroppedHolding => "memory-ownership core dropped holding custody",
+            Self::OwedForkAbortForeign => "owed fork abort names a foreign prepared child",
             Self::NativeRunFailure(reason) => reason.as_str(),
         }
     }
@@ -3505,6 +3509,7 @@ impl NativeInvariant {
                 PhysicalCustodyInvariant::AffinityTopologyMissing => Fatal::AffinityTopologyMissing,
                 PhysicalCustodyInvariant::InventoryRollbackFailed
                 | PhysicalCustodyInvariant::CoreDroppedHolding
+                | PhysicalCustodyInvariant::OwedForkAbortForeign
                 | PhysicalCustodyInvariant::NativeRunFailure(_) => Fatal::PhysicalCustody,
             },
             NativeInvariant::MissingNativeFrame => Fatal::MissingNativeFrame,

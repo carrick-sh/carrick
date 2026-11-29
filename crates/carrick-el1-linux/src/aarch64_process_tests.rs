@@ -5019,6 +5019,206 @@ fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
     assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0]);
 }
 
+/// #3250: an owed abort whose slot names another parent (here another
+/// incarnation of the root's pid) is a broken invariant. A real contended
+/// abort leaves the root owing its prepared child, the slot is re-keyed,
+/// and the production rerun quarantines it (fatal) without aborting it or
+/// borrowing a second loan.
+#[test]
+#[allow(clippy::disallowed_methods)] // VM-free sibling holding the parent's editor.
+fn an_owed_fork_abort_naming_another_parent_is_fatal_through_fork_owned() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let initial_stock = [
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ];
+    let crossing = TestStockCrossing::new(&initial_stock);
+    // The sibling vCPU: takes the parent's editor when the fork's
+    // reservation crossing tells it to, says so, and holds it until told
+    // to release.
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let region = core::ptr::from_ref(fixture.region) as usize;
+    let zone = core::ptr::from_ref(fixture.zone) as usize;
+    let sibling = std::thread::spawn(move || {
+        take_rx.recv().unwrap();
+        // SAFETY: the fixture leaks both for the life of the test.
+        let region: &'static crate::mm_portal::test_support::Region =
+            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+        // SAFETY: as above.
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+        let index = zone.spaces.find(1).unwrap();
+        let access = owner.space_access(0).unwrap();
+        let editor = access
+            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .expect("the parent's editor is free once the child is published");
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(editor);
+    });
+    *crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
+        take_tx.send(()).unwrap();
+        held_rx.recv().unwrap();
+    }));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    super::native_diagnostic::count_into(counters);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    // No free record: `fork_publish` fails at `alloc_record`, after the
+    // child MM was prepared, and aborts it.
+    let mut records = Vec::new();
+    while let Ok(record) = fixture.zone.alloc_record(fixture.leader) {
+        records.push(record);
+    }
+    assert!(!records.is_empty());
+
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.fork(ProcessForkChildTid::NONE)
+    }));
+    release_tx.send(()).unwrap();
+    sibling.join().unwrap();
+    let Ok(first) = first else {
+        panic!("#3250: the abort met the sibling's editor and quarantined the prepared MM (fatal)")
+    };
+    assert_eq!(
+        super::native_process_runtime::host_test_support::outcome_kind(&first),
+        "Transferred",
+        "a contended abort is \"not now\": the fork is retained, never answered"
+    );
+    assert!(runtime.root_owes_fork_abort_for_test());
+    // The slot now names another incarnation of the root's pid: the rerun
+    // must refuse it as a broken invariant, never abort it as its own.
+    runtime.reparent_root_owed_fork_abort_for_test(|root| TaskKey {
+        id: root.id,
+        serial: TaskSerial::from_raw_u64(root.serial.raw() + 1).unwrap(),
+    });
+    for record in records {
+        fixture.zone.free_record(record);
+    }
+    let rerun = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.fork(ProcessForkChildTid::NONE)
+    }));
+    let Err(payload) = rerun else {
+        panic!("an owed abort naming another parent must be fatal");
+    };
+    assert_eq!(
+        panic_text(&*payload),
+        "native aarch64 process service failure"
+    );
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 0);
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+}
+
+/// The root's fresh fork harness for the owed-abort witnesses: a runtime,
+/// a stock crossing and a service with the parent's live words.
+fn owed_abort_harness<'f>(
+    fixture: &'f Fixture,
+) -> (
+    NativeProcessRuntime<'f, AddressContext<RootGpa>, Aarch64ParkedContext>,
+    &'static TestStockCrossing,
+) {
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let crossing: &'static TestStockCrossing = Box::leak(Box::new(TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ])));
+    (runtime, crossing)
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("")
+}
+
+/// #3250: an owed abort whose prepared child is not the running service's
+/// type is a broken invariant. Through production `ProcessNative::fork`,
+/// the fork's owed-abort-first step quarantines it (the ARM service's
+/// fatal), and no loan is borrowed: never an errno, never a fresh fork.
+#[test]
+fn an_owed_fork_abort_of_a_foreign_type_is_fatal_through_fork_owned() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let words = fixture.tables.live(&fixture.maintenance);
+    let (runtime, crossing) = owed_abort_harness(&fixture);
+    runtime.owe_root_fork_abort_for_test(|root| {
+        super::native_process_runtime::OwedForkAbort::for_test(root, 7_u32)
+    });
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(&words);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    let forked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.fork(ProcessForkChildTid::NONE)
+    }));
+    let Err(payload) = forked else {
+        panic!("a foreign owed abort must be fatal, not answered");
+    };
+    assert_eq!(
+        panic_text(&*payload),
+        "native aarch64 process service failure"
+    );
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 0);
+}
+
 #[test]
 fn native_fork_busy_diagnostic_names_parent_space_editor() {
     let fixture = Fixture::new(0x10000, asid(1));

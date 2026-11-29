@@ -760,7 +760,10 @@ pub enum EntrylessRetirement {
 /// work. A failed settlement retains the closed child and never queues it.
 pub trait NativeProcessService<'a, C: ProcessContext> {
     type Mm: Clone;
-    type PreparedMm;
+    /// A prepared, unpublished child. It outlives the call that prepared it
+    /// when its abort meets contention (an [`OwedForkAbort`], #3250), so it
+    /// holds no borrow of that call.
+    type PreparedMm: Send + 'static;
     type Born;
     fn prepare_exec_successor_slot(
         &self,
@@ -874,6 +877,15 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         status: LinuxWaitStatus,
     ) -> Result<(), NativeProcessError>;
     fn quarantine_prepared(&mut self, prepared: Self::PreparedMm);
+    /// An owed fork abort (#3250) this service can't run as its own: a
+    /// foreign prepared type, another parent, or a second owed abort. A
+    /// broken invariant, so it never returns an errno.
+    fn quarantine_owed_abort(&mut self, owed: OwedForkAbort) {
+        core::mem::forget(owed);
+        super::dispatch::invalid_completion(super::dispatch::NativeInvariant::PhysicalCustody(
+            super::dispatch::PhysicalCustodyInvariant::OwedForkAbortForeign,
+        ))
+    }
     /// Preserve both guest admission and MM preparation if rollback refuses.
     fn quarantine_fork(
         &mut self,
@@ -1481,6 +1493,85 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     usage: TaskRusage,
     cpu: Box<ProcessCpuState>,
     file_table: u64,
+    /// #3250: a prepared fork child whose abort met contention. This process
+    /// owes its abort: the next fork of any of its threads runs it first,
+    /// exactly once, and its exit runs it before the MM retires.
+    owed_fork_abort: Option<OwedForkAbort>,
+}
+
+/// A prepared fork child whose abort met contention (#3250), owed by its
+/// parent process. The neutral runtime hosts more than one service type, so
+/// the prepared child is held as `Any`; [`NativeProcessEntry::run_owed_fork_abort`]
+/// downcasts it to the running service's `PreparedMm`, and a foreign type or
+/// another parent is a broken invariant (fatal), never an errno.
+pub struct OwedForkAbort {
+    parent: TaskKey,
+    prepared: Box<dyn core::any::Any + Send>,
+}
+
+impl OwedForkAbort {
+    fn owe<P: Send + 'static>(parent: TaskKey, prepared: P) -> Self {
+        Self {
+            parent,
+            prepared: Box::new(prepared),
+        }
+    }
+
+    /// The owed child as `P`, if this parent owes a `P`.
+    fn take_as<P: Send + 'static>(self, parent: TaskKey) -> Result<P, Self> {
+        if self.parent != parent {
+            return Err(self);
+        }
+        match self.prepared.downcast::<P>() {
+            Ok(prepared) => Ok(*prepared),
+            Err(prepared) => Err(Self {
+                parent: self.parent,
+                prepared,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+impl OwedForkAbort {
+    /// A slot holding `prepared` for `parent`, to witness the foreign-type
+    /// and foreign-parent refusals.
+    pub(crate) fn for_test<P: Send + 'static>(parent: TaskKey, prepared: P) -> Self {
+        Self::owe(parent, prepared)
+    }
+}
+
+#[cfg(test)]
+impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
+    /// #3250 witness: name another parent in the root's owed abort, as a
+    /// slot moved to the wrong process would.
+    pub(crate) fn reparent_root_owed_fork_abort_for_test(
+        &self,
+        parent: impl FnOnce(TaskKey) -> TaskKey,
+    ) {
+        let mut graph = self.graph.lock();
+        let root = graph.root_key;
+        let owed = graph
+            .owner
+            .task_mut(root)
+            .expect("the root's row")
+            .native_mut()
+            .resources_mut()
+            .owed_fork_abort
+            .as_mut()
+            .expect("the root owes an abort");
+        owed.parent = parent(root);
+    }
+
+    /// #3250 witness: whether the root process owes a fork abort.
+    pub(crate) fn root_owes_fork_abort_for_test(&self) -> bool {
+        let mut graph = self.graph.lock();
+        let root = graph.root_key;
+        graph
+            .owner
+            .task_mut(root)
+            .is_ok_and(|row| row.native_mut().resources_mut().owed_fork_abort.is_some())
+    }
 }
 fn live_cpu_now<C: ProcessContext>(
     zone: &ZoneTables<C>,
@@ -4699,6 +4790,22 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         }
     }
 
+    /// #3250 witnesses: put the abort `owed` builds from the root's key in
+    /// the root process's owed-abort slot, as a contended abort leaves it.
+    #[cfg(test)]
+    pub(crate) fn owe_root_fork_abort_for_test(&self, owed: impl FnOnce(TaskKey) -> OwedForkAbort) {
+        let mut graph = self.graph.lock();
+        let root = graph.root_key;
+        let owed = owed(root);
+        graph
+            .owner
+            .task_mut(root)
+            .expect("the root's row")
+            .native_mut()
+            .resources_mut()
+            .owed_fork_abort = Some(owed);
+    }
+
     /// Race one unrelated publication on `process`'s signal wake channel
     /// against the next signal-wait enrollment: the owner's pre-park check
     /// has passed, so enrollment must observe a stale generation and rescan.
@@ -4920,6 +5027,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             usage: TaskRusage::default(),
             cpu: Box::default(),
             file_table,
+            owed_fork_abort: None,
         };
         let mut owner = Owner::new();
         let mut initial = GuestTask::new(
@@ -9787,6 +9895,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// must not be emitted on its own.
     #[inline(always)]
     fn fork_reserved(&mut self, child_tid: ProcessForkChildTid) -> Result<u32, NativeProcessError> {
+        // #3250: an abort this process owes runs before any new fork.
+        self.run_owed_fork_abort()?;
         let reservation = self.fork_reserve()?;
         let prepared =
             match self
@@ -9804,6 +9914,76 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
             };
         self.fork_publish(child_tid, reservation, prepared)
+    }
+    /// Abort `prepared`, a child this fork could not publish (#3250).
+    /// `None`: the abort ran, and the caller answers its own refusal.
+    /// `Some(contention)`: the abort met contention ("not now"), and this
+    /// process now owes it; the caller answers that contention, so the
+    /// syscall parks on its release and reruns, and the rerun's
+    /// [`Self::run_owed_fork_abort`] aborts first. Any other refusal is a
+    /// broken invariant: the service quarantines the child (fatal).
+    #[inline(never)]
+    fn abort_unpublished(&mut self, prepared: S::PreparedMm) -> Option<NativeProcessError> {
+        let (error, prepared) = self.service.abort_mm(prepared).err()?;
+        if error.failure().is_ok() {
+            self.service.quarantine_prepared(prepared);
+            return None;
+        }
+        let owed = OwedForkAbort::owe(self.key, prepared);
+        let refused = {
+            let mut graph = self.runtime.graph.lock();
+            match graph.owner.task_mut(self.key) {
+                Ok(row) => {
+                    let slot = &mut row.native_mut().resources_mut().owed_fork_abort;
+                    // A process owes at most one abort: a fork runs the owed
+                    // abort before it prepares another child.
+                    if slot.is_some() {
+                        Some(owed)
+                    } else {
+                        *slot = Some(owed);
+                        None
+                    }
+                }
+                Err(_) => Some(owed),
+            }
+        };
+        if let Some(owed) = refused {
+            self.quarantine_owed(owed);
+        }
+        Some(error)
+    }
+    /// Run the abort this process owes, if any (#3250), exactly once, on
+    /// whichever CPU this entry runs. Contention puts it back and answers
+    /// "not now"; the rerun tries again.
+    #[inline(never)]
+    fn run_owed_fork_abort(&mut self) -> Result<(), NativeProcessError> {
+        let owed = {
+            let mut graph = self.runtime.graph.lock();
+            let Ok(row) = graph.owner.task_mut(self.key) else {
+                return Ok(());
+            };
+            row.native_mut().resources_mut().owed_fork_abort.take()
+        };
+        let Some(owed) = owed else {
+            return Ok(());
+        };
+        let prepared = match owed.take_as::<S::PreparedMm>(self.key) {
+            Ok(prepared) => prepared,
+            Err(owed) => self.quarantine_owed(owed),
+        };
+        match self.abort_unpublished(prepared) {
+            None => Ok(()),
+            Some(contention) => Err(contention),
+        }
+    }
+    /// An owed abort this entry can't run as its own: a foreign prepared
+    /// type, another parent, or a second owed abort. A broken invariant.
+    fn quarantine_owed(&mut self, owed: OwedForkAbort) -> ! {
+        self.service.quarantine_owed_abort(owed);
+        // Every service's quarantine is terminal; this one returned.
+        super::dispatch::invalid_completion(super::dispatch::NativeInvariant::PhysicalCustody(
+            super::dispatch::PhysicalCustodyInvariant::OwedForkAbortForeign,
+        ))
     }
     /// Reserve the child's identity and capture everything it inherits.
     #[inline(never)]
@@ -10108,9 +10288,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let address = self.service.prepared_context(&prepared);
         if address.mm != child_mm {
             self.runtime.graph.lock().owner.rollback_birth(&permit);
-            if let Err((_, p)) = self.service.abort_mm(prepared) {
-                self.service.quarantine_prepared(p)
-            };
+            if let Some(not_now) = self.abort_unpublished(prepared) {
+                return Err(not_now);
+            }
             return Err(NativeProcessError::Stale);
         }
         let lifecycle = self.service.child_lifecycle(&prepared);
@@ -10219,8 +10399,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(control) => control,
             Err(error) => {
                 self.runtime.graph.lock().owner.rollback_birth(&permit);
-                // The exact prepared MM retains potentially partially admitted
-                // metadata. It must never be published or reused after refusal.
+                // A contended claim or control reset is "not now" (#3250):
+                // nothing was published, so the child backs out through its
+                // abort, which returns the loan's lifecycle page to be
+                // cleared, and the fork reruns.
+                if error.failure().is_err() {
+                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                        return Err(not_now);
+                    }
+                    return Err(error);
+                }
+                // Any other refusal leaves the exact prepared MM with
+                // partially admitted metadata. It must never be published or
+                // reused after refusal.
                 self.service.quarantine_prepared(prepared);
                 return Err(error);
             }
@@ -10243,8 +10434,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(retained) => retained,
             Err(error) => {
                 self.runtime.graph.lock().owner.rollback_birth(&permit);
-                if let Err((_, p)) = self.service.abort_mm(prepared) {
-                    self.service.quarantine_prepared(p);
+                if let Some(not_now) = self.abort_unpublished(prepared) {
+                    return Err(not_now);
                 }
                 return Err(error);
             }
@@ -10272,9 +10463,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(pending);
                 drop(member_custody);
                 drop(leader_custody);
-                if let Err((_, p)) = self.service.abort_mm(prepared) {
-                    self.service.quarantine_prepared(p)
-                };
+                if let Some(not_now) = self.abort_unpublished(prepared) {
+                    return Err(not_now);
+                }
                 return Err(NativeProcessError::Exhausted);
             }
         };
@@ -10287,9 +10478,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             drop(pending);
             drop(member_custody);
             drop(leader_custody);
-            if let Err((_, p)) = self.service.abort_mm(prepared) {
-                self.service.quarantine_prepared(p)
-            };
+            if let Some(not_now) = self.abort_unpublished(prepared) {
+                return Err(not_now);
+            }
             return Err(at_busy_site(NativeForkStage::ForkFileTable, error));
         }
         let mut child_words = self
@@ -10314,8 +10505,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(member_custody);
                 drop(leader_custody);
                 self.service.retire_fd_table(child_file_table);
-                if let Err((_, p)) = self.service.abort_mm(prepared) {
-                    self.service.quarantine_prepared(p);
+                if let Some(not_now) = self.abort_unpublished(prepared) {
+                    return Err(not_now);
                 }
                 return Err(error);
             }
@@ -10352,6 +10543,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             usage: TaskRusage::default(),
             cpu: Box::default(),
             file_table: child_file_table,
+            owed_fork_abort: None,
         };
         let mut child = GuestTask::new(
             GuestTaskMetadata {
@@ -10421,8 +10613,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         self.source.zone.free_record(record);
                         drop(child);
                         self.service.retire_fd_table(child_file_table);
-                        if let Err((_, p)) = self.service.abort_mm(prepared) {
-                            self.service.quarantine_prepared(p)
+                        if let Some(not_now) = self.abort_unpublished(prepared) {
+                            return Err(not_now);
                         }
                     }
                     Err(prepared) => {
