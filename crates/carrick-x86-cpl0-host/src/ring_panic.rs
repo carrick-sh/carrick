@@ -59,6 +59,33 @@ fn read_supervisor_word<M: CarrierMemoryIo>(
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// DIAGNOSTIC ONLY (#3249, never lands): the ring return addresses of a
+/// stopped CPU whose frame pointer is `rbp`, read through `cr3`, and through
+/// `fallback` when `cr3` names a root whose tables are gone.
+pub fn diag_ring_backtrace<M: CarrierMemoryIo>(
+    memory: &CarrierMemory<M>,
+    cr3: u64,
+    rbp: u64,
+    fallback: Option<RootGpa>,
+) -> String {
+    let mut out = String::new();
+    for (label, root) in [
+        ("cr3", RootGpa::page_aligned(FrameGpa::new(cr3 & !0xfff))),
+        ("fallback", fallback),
+    ] {
+        let Some(root) = root else { continue };
+        let returns = walk_ring_frames(rbp, |va| read_supervisor_word(memory, root, va));
+        out.push_str(&format!(" {label}-walk({:#x}):", root.address().raw()));
+        if returns.is_empty() {
+            out.push_str(" unavailable");
+        }
+        for address in returns {
+            out.push_str(&format!(" {address:#x}"));
+        }
+    }
+    out
+}
+
 /// The failure text of a ring panic at a stopped fatal-port exit, or `None`
 /// when the exit carries no panic record. The backtrace is best effort: a
 /// stack the host cannot read leaves it empty and keeps the record.

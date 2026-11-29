@@ -4178,6 +4178,28 @@ fn exec_owner_census_of<Mem: CarrierMemoryIo>(
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
+    /// DIAGNOSTIC ONLY (#3249, never lands): walk the ring frames named by a
+    /// `DIAG3249` boundary error's `cr3=` and `rbp=`.
+    pub fn diag3249_ring(&self, message: &str) -> String {
+        let field = |name: &str| {
+            message
+                .split(name)
+                .nth(1)
+                .and_then(|rest| rest.split([' ', ',']).next())
+                .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+        };
+        let (Some(cr3), Some(rbp)) = (field("cr3="), field("rbp=")) else {
+            return " ring: no cr3/rbp".into();
+        };
+        let Ok(custody) = self._custody.try_lock() else {
+            return " ring: custody held".into();
+        };
+        let fallback = custody.maintenance_root;
+        format!(
+            " ring:{}",
+            crate::ring_panic::diag_ring_backtrace(&custody._vm, cr3, rbp, fallback)
+        )
+    }
     pub const fn cpu(&self) -> &CarrierCpu<M> {
         &self.cpu
     }

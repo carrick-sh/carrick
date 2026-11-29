@@ -256,6 +256,60 @@ enum Custody {
     Poisoned,
 }
 
+/// DIAGNOSTIC ONLY (#3249, never lands): the last child-root registry events.
+pub(crate) mod diag3249 {
+    use carrick_guest_arch::RootGpa;
+    use std::backtrace::Backtrace;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    type Event = (u64, RootGpa, String, Option<Backtrace>);
+    static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub(crate) fn note(root: RootGpa, event: String, trace: bool) {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Unresolved until rendered: capture is an unwind, never a symbol lookup.
+        let bt = trace.then(Backtrace::force_capture);
+        if let Ok(mut events) = EVENTS.lock() {
+            if events.len() == 4096 {
+                events.pop_front();
+            }
+            events.push_back((seq, root, event, bt));
+        }
+    }
+    fn frames(bt: &Option<Backtrace>) -> String {
+        let Some(bt) = bt else { return String::new() };
+        let text = bt.to_string();
+        let mut frames = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if line.contains("carrick") && !line.contains("diag3249") && !line.starts_with("at ") {
+                frames.push(line.to_owned());
+            }
+            if frames.len() == 8 {
+                break;
+            }
+        }
+        format!(" bt={}", frames.join(" < "))
+    }
+    pub(crate) fn render(root: RootGpa) -> String {
+        let Ok(events) = EVENTS.lock() else {
+            return " poisoned".into();
+        };
+        let mut out = String::new();
+        for (seq, at, event, bt) in events.iter().filter(|(_, at, _, _)| *at == root) {
+            out.push_str(&format!(
+                " [{seq} {:#x} {event}{}]",
+                at.address().raw(),
+                frames(bt)
+            ));
+        }
+        out.push_str(" | last:");
+        for (seq, at, event, _) in events.iter().rev().take(8) {
+            out.push_str(&format!(" [{seq} {:#x} {event}]", at.address().raw()));
+        }
+        out
+    }
+}
+
 /// Live descendants belong to the carrier, independently of which CPU served
 /// their birth or currently holds the root task's executor lease.
 type ChildBindingRecord = (GuestArchBinding, Option<carrick_el1_abi::EntryTaskKey>);
@@ -638,6 +692,15 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             ));
         }
         children.insert(root, (binding, None));
+        diag3249::note(
+            root,
+            format!(
+                "reg mm={} task={:?}",
+                binding.context().mm.raw(),
+                binding.task()
+            ),
+            false,
+        );
         Ok(())
     }
     pub fn register_child_binding_with_entry_task(
@@ -663,6 +726,16 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             ));
         }
         children.insert(root, (binding, Some(entry_task)));
+        diag3249::note(
+            root,
+            format!(
+                "reg-entry mm={} task={:?} entry={}",
+                binding.context().mm.raw(),
+                binding.task(),
+                entry_task.raw()
+            ),
+            false,
+        );
         Ok(())
     }
     pub fn registered_child_entry_task(
@@ -705,15 +778,28 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         &mut self,
         root: RootGpa,
     ) -> Result<Option<GuestArchBinding>, TrapError> {
-        Ok(self
+        let removed = self
             .child_bindings
             .0
             .lock()
             .map_err(|_| boundary_error("child binding authority poisoned"))?
             .remove(&root)
-            .map(|(binding, _)| binding))
+            .map(|(binding, _)| binding);
+        diag3249::note(
+            root,
+            format!(
+                "unreg found={} task={:?}",
+                removed.is_some(),
+                removed.map(|b| b.task()),
+            ),
+            true,
+        );
+        Ok(removed)
     }
     pub fn clear_child_bindings(&mut self) -> Result<(), TrapError> {
+        if let Some(all) = RootGpa::page_aligned(FrameGpa::new(0x1000)) {
+            diag3249::note(all, "clear-all".into(), true);
+        }
         self.child_bindings
             .0
             .lock()
@@ -925,10 +1011,22 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             return Ok(loaded);
         }
         self.child_bindings.get(root_gpa)?.ok_or_else(|| {
+            let loaded_context = loaded.context();
             boundary_error(&format!(
-                "unregistered {what} CR3: root {:#x}, rip {:#x}",
+                "unregistered {what} CR3: root {:#x}, rip {:#x}; DIAG3249 cr3={:#x} rbp={:#x} rsp={:#x} rax={:#x} rdi={:#x} rsi={:#x} rdx={:#x} loaded_root={:#x} loaded_mm={} loaded_task={:?} history:{}",
                 root_gpa.address().raw(),
                 image.rip,
+                image.cr3,
+                image.gprs[6],
+                image.rsp,
+                image.gprs[0],
+                image.gprs[5],
+                image.gprs[4],
+                image.gprs[3],
+                loaded_context.root.address().raw(),
+                loaded_context.mm.raw(),
+                loaded.task(),
+                diag3249::render(root_gpa),
             ))
         })
     }

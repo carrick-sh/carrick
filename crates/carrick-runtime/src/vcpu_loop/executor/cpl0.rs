@@ -1430,8 +1430,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         };
         let stopped = self.physical.cpu_mut().run_loaded(task);
         M::disarm_run_kick(&self.idle_kick);
-        let stopped = stopped
-            .map_err(|error| TrapError::Hypervisor(format!("KVM stopped run boundary: {error}")))?;
+        let stopped = stopped.map_err(|error| {
+            let text = error.to_string();
+            let ring = if text.contains("DIAG3249") {
+                self.physical.diag3249_ring(&text)
+            } else {
+                String::new()
+            };
+            TrapError::Hypervisor(format!("KVM stopped run boundary: {text}{ring}"))
+        })?;
         #[cfg(feature = "kvm-pool-test-control")]
         if let Some(armed) = armed_off_root {
             self.observe_off_root_kick(task, armed, &stopped)?;
