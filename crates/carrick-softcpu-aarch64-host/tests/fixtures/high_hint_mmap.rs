@@ -72,6 +72,8 @@ fn main() {
         }
         other => panic!("unknown shape {other}"),
     };
+    // A free hint in a fresh process: Linux places the mapping exactly there.
+    assert_eq!(base, HINT, "{shape}: the free high hint was not honoured");
     let target = (base + TOUCH) as *mut u8;
     // SAFETY: `target` lies in the read/write head committed above.
     let value = unsafe {
