@@ -15385,7 +15385,12 @@ fn native_descriptor_argument_witness(
         let _reset = ResetAccess;
         if let Some(timeout_page) = prepared_timeout {
             let descriptor = fixture.tables.words[1536].load(Ordering::Acquire);
-            assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private(descriptor));
+            assert!(
+                carrick_mmu_core::aarch64::StableLeaf::read(descriptor)
+                    .settled()
+                    .expect("settled leaf")
+                    .is_prepared_private()
+            );
             assert_ne!(
                 descriptor & (1 << 59),
                 0,
