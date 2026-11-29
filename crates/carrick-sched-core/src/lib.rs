@@ -1128,7 +1128,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                             | Handback::Timeout
                     )
                 ))
-            || (self.is_cancelled() && self.has_adapter_operation())
+            || (self.is_cancelled() && self.has_owned_operation())
     }
 
     /// The host asked for the thread back while EL1 held its record.
@@ -2965,7 +2965,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let identity = self.record_ref(record);
         let transfer = self.begin_host_transfer(identity, Claim::Queued { slot, seq })?;
         self.remove_locked(&guard, record);
-        if rec.is_cancelled() && rec.has_adapter_operation() {
+        if rec.is_cancelled() && rec.has_owned_operation() {
             rec.handback
                 .store(Handback::Cancelled as u32, Ordering::Release);
         }
@@ -3004,7 +3004,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let transfer = self.begin_host_transfer(identity, Claim::Queued { slot, seq })?;
         self.remove_locked(&guard, record);
         let first_entry = rec.needs_host_first_entry();
-        if !first_entry && rec.is_cancelled() && rec.has_adapter_operation() {
+        if !first_entry && rec.is_cancelled() && rec.has_owned_operation() {
             rec.handback
                 .store(Handback::Cancelled as u32, Ordering::Release);
         }
@@ -3376,8 +3376,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let record = RecordId(cursor);
             let rec = self.record(record);
             cursor = rec.next.load(Ordering::Relaxed);
-            if !(rec.host_wanted() || rec.is_cancelled() && rec.has_adapter_operation())
-                || (rec.is_cancelled() && !rec.has_adapter_operation())
+            if !(rec.host_wanted() || rec.is_cancelled() && rec.has_owned_operation())
+                || (rec.is_cancelled() && !rec.has_owned_operation())
             {
                 continue;
             }
@@ -3418,7 +3418,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let record = RecordId(cursor);
             let rec = self.record(record);
             cursor = rec.next.load(Ordering::Relaxed);
-            if !rec.is_cancelled() || rec.has_adapter_operation() {
+            if !rec.is_cancelled() || rec.has_owned_operation() {
                 continue;
             }
             let Claim::Queued { slot: owner, seq } = rec.claim() else {
@@ -4659,7 +4659,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         while cursor != NIL {
             let record = RecordId(cursor);
             let rec = self.record(record);
-            if !rec.is_cancelled() || rec.has_adapter_operation() {
+            if !rec.is_cancelled() || rec.has_owned_operation() {
                 return matches!(rec.claim(), Claim::Queued { slot: owner, .. } if owner == slot)
                     .then_some(record);
             }

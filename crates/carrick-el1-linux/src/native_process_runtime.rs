@@ -7851,13 +7851,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// Who settles this member's installed IPC adapter operation, if any,
-    /// when its process closes.
+    /// when its process closes. A native service's own retained token is its
+    /// row's (#3247), so it routes like an adopted one: the row settles it.
     fn closing_adapter_owner(&self) -> ClosingAdapterOwner {
         if !self
             .source
             .zone
             .record(self.record.id)
-            .has_adapter_operation()
+            .has_owned_operation()
         {
             ClosingAdapterOwner::None
         } else if self.runtime.graph.lock().has_member_wait(&self.record) {
