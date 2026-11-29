@@ -1509,9 +1509,20 @@ pub(super) fn take(
                     .ok_or_else(|| stale())?;
                 // SAFETY: initialized portal in the retained carrier ABI region.
                 let portal = unsafe { &*portal };
-                let cow = ticket
-                    .take_fault_selection(portal.grant(cpu.raw() as usize).ok_or_else(|| stale())?)
-                    .map_err(|_| stale())?;
+                let slot = portal.grant(cpu.raw() as usize).ok_or_else(|| stale())?;
+                // Diagnostic (#3326): a refused selection names the lane slot
+                // and the retained request with real values, on the failure
+                // path only. The snapshot is read-only and grants nothing.
+                let before = slot.selection_snapshot();
+                let cow = ticket.take_fault_selection(slot).map_err(|error| {
+                    TrapError::Hypervisor(format!(
+                        "native service fault selection refused ({error:?}) cpu={} \
+                         before={before:?} after={:?} request={:?}",
+                        cpu.raw(),
+                        slot.selection_snapshot(),
+                        ticket.request(),
+                    ))
+                })?;
                 let (reply, reply_pin) = if let Some(address) = ticket.reply_address() {
                     match ticket.request().operation {
                         carrick_core_abi::service::ServiceOperation::Fault(fault)
