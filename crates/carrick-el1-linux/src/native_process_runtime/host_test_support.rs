@@ -15088,6 +15088,84 @@ fn wait4_status_owner_released_before_enrolment(direct: bool) {
     assert_eq!(service.copies, vec![LinuxWaitStatus::exited(7)]);
 }
 
+/// #3326: a wait's status copy that meets an output page needing supply
+/// (one shared copy-on-write with a live child) is not EFAULT. The wait
+/// prepares the output and, when the preparation finds it ready at once,
+/// answers `Redispatch` with the zombie still unreaped; the rerun reaps it
+/// and writes its status. On main the copy answered EFAULT (-14).
+#[cfg(test)]
+#[test]
+fn wait4_status_copy_needing_supply_reruns_and_reaps() {
+    let capacity = NativeServiceCapacityFixture::new(1);
+    let fixture = &capacity.fixture;
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let (_, address, saved) = capacity.select().unwrap();
+    let child_pid = fixture.task.visible_pid().unwrap();
+    let mut service = fixture.service();
+    {
+        let mut child = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            child.exit_group(7),
+            LifecycleOutcome::Transferred { .. }
+        ));
+    }
+    let (_, address, saved) = capacity.select().unwrap();
+    STATUS_COPY_ERRORS.with(|errors| {
+        errors
+            .borrow_mut()
+            .push_back(NativeProcessError::NeedsSupply)
+    });
+    let mut parent = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let outcome = parent.wait4(
+        ProcessWaitPid::from_syscall_argument(u64::MAX),
+        UserVa::new(0x1000),
+        LinuxWaitOptions::empty(),
+        UserVa::new(0),
+    );
+    assert!(
+        matches!(outcome, LifecycleOutcome::Redispatch),
+        "a status copy needing supply reruns once its output is ready: {}",
+        outcome_kind(&outcome)
+    );
+    assert!(STATUS_COPY_ERRORS.with(|errors| errors.borrow().is_empty()));
+    let outcome = parent.wait4(
+        ProcessWaitPid::from_syscall_argument(u64::MAX),
+        UserVa::new(0x1000),
+        LinuxWaitOptions::empty(),
+        UserVa::new(0),
+    );
+    assert!(
+        matches!(outcome, LifecycleOutcome::Returned { result, .. } if result.raw() == i64::from(child_pid)),
+        "the rerun reaps the zombie the first pass left: {}",
+        outcome_kind(&outcome)
+    );
+    drop(parent);
+    assert_eq!(service.copies, vec![LinuxWaitStatus::exited(7)]);
+}
+
 #[cfg(test)]
 #[test]
 fn wait4_blocking_status_owner_released_before_enrolment_rescans() {
