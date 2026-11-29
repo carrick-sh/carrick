@@ -10509,7 +10509,7 @@ fn arm_native_service_exit_readiness_record_busy_retains_its_set_operation() {
 #[test]
 fn native_readiness_record_cancelled_reruns_with_its_set_operation() {
     readiness_record_cancelled_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
-        words,
+        words, true,
     );
 }
 
@@ -10519,7 +10519,29 @@ fn arm_native_readiness_record_cancelled_reruns_with_its_set_operation() {
     readiness_record_cancelled_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words);
+    >(arm_words, true);
+}
+
+/// #3247 (Fable P0-1 on #3256): a readiness set's host record that the
+/// carrier refuses (a counted ENOSYS) retires the set's operation inside the
+/// service's completion. The finished service, which adopted that
+/// operation, must find the slot settled by its owner and return the
+/// errno, never `Stale` (pre-fix: a carrier fatal).
+#[cfg(test)]
+#[test]
+fn native_readiness_record_refused_retires_its_set_operation() {
+    readiness_record_cancelled_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+        words, false,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn arm_native_readiness_record_refused_retires_its_set_operation() {
+    readiness_record_cancelled_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, false);
 }
 
 #[cfg(test)]
@@ -10528,6 +10550,7 @@ fn readiness_record_cancelled_for<
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
+    cancelled: bool,
 ) {
     use carrick_core_abi::service::ServiceCell;
     use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
@@ -10633,13 +10656,16 @@ fn readiness_record_cancelled_for<
         )
     }
     .unwrap();
-    // A caught signal cancels the registration before the carrier answers.
-    fixture
-        .control
-        .service
-        .cancel(ticket.request().identity)
-        .unwrap();
-    assert!(ticket.complete(true).is_ok());
+    if cancelled {
+        // A caught signal cancels the registration before the carrier answers.
+        fixture
+            .control
+            .service
+            .cancel(ticket.request().identity)
+            .unwrap();
+    }
+    // A refusal is the carrier declining the set's host members.
+    assert!(ticket.complete(cancelled).is_ok());
     queue
         .notify_object(fixture.slot, &mut WakeEffects::default())
         .unwrap();
@@ -10664,6 +10690,23 @@ fn readiness_record_cancelled_for<
         )
         .unwrap();
     let resumed = entry.resume_checkpoint(|_| Ok(None));
+    if !cancelled {
+        assert!(
+            matches!(resumed, Ok(NativeResume::Returned(result))
+                if result.raw() == carrick_syscall_abi::LINUX_ENOSYS.guest_retval()),
+            "a refused set record answers the counted ENOSYS: {}",
+            resume_name(&resumed)
+        );
+        assert!(entry.take_run_failure().is_none());
+        assert!(
+            !fixture
+                .zone
+                .record(fixture.record.id)
+                .has_object_operation(),
+            "the refusal retired the set's operation"
+        );
+        return;
+    }
     assert!(
         matches!(resumed, Ok(NativeResume::RetrySyscall)),
         "a cancelled set record reruns its call for the ring's interrupted wait: {}",
