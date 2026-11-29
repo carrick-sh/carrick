@@ -2548,9 +2548,12 @@ mod tests {
             carrick_el1_abi::PortalGrantWindow,
             carrick_mmu_core::descriptor_refusal::DescriptorRefusal,
         > {
-            assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_retired(
-                self.descriptor
-            ));
+            assert!(
+                carrick_mmu_core::aarch64::StableLeaf::read(self.descriptor)
+                    .settled()
+                    .expect("settled leaf")
+                    .is_retired()
+            );
             assert_eq!(self.descriptor & 1, 0);
             assert_eq!(self.descriptor & 0x0000_ffff_ffff_f000, 0x009c_452c_1000);
             self.selections += 1;
@@ -2564,9 +2567,12 @@ mod tests {
             _expected_ipa: u64,
             _access: LeafAccess,
         ) -> Result<GuestPreparedCommit, GuestPreparedCommitError> {
-            assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_retired(
-                self.descriptor
-            ));
+            assert!(
+                carrick_mmu_core::aarch64::StableLeaf::read(self.descriptor)
+                    .settled()
+                    .expect("settled leaf")
+                    .is_retired()
+            );
             Err(GuestPreparedCommitError::NotPrepared)
         }
     }
@@ -3458,8 +3464,7 @@ mod tests {
             apply_submitted_descriptor_txn,
         };
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, GuestLeafPublication, SubstrateGpa, el1_private_leaf_state,
-            indices,
+            El1PrivateLeafState, GuestLeafPublication, SubstrateGpa, indices,
         };
         use core::cell::RefCell;
 
@@ -3631,7 +3636,10 @@ mod tests {
                     El1PrivateLeafState::Prepared
                 };
                 assert_eq!(
-                    el1_private_leaf_state(arena.leaf(VA + page * 4096)),
+                    carrick_mmu_core::aarch64::StableLeaf::read(arena.leaf(VA + page * 4096))
+                        .settled()
+                        .expect("settled leaf")
+                        .private_leaf_state(),
                     expected
                 );
             }
@@ -4114,7 +4122,11 @@ mod tests {
                 DrainOutcome::Drained(2)
             );
             for page in 0..4 {
-                let state = el1_private_leaf_state(arena.leaf(VA + page * 4096));
+                let state =
+                    carrick_mmu_core::aarch64::StableLeaf::read(arena.leaf(VA + page * 4096))
+                        .settled()
+                        .expect("settled leaf")
+                        .private_leaf_state();
                 assert!(
                     !matches!(
                         state,
