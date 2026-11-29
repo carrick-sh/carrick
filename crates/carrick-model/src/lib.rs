@@ -198,6 +198,8 @@ pub mod ledger;
 #[cfg(any(test, feature = "std"))]
 pub mod mutant;
 #[cfg(test)]
+mod slot_custody;
+#[cfg(test)]
 mod toy;
 
 /// How one step of a protocol ended.
