@@ -2174,6 +2174,7 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
     let user_elf = compile_static_musl_hello("full");
+    spawn_godiag("musl");
 
     let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
         elf_bytes: &user_elf,
@@ -2438,6 +2439,7 @@ fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
     let user_elf = compile_static_go_hello(&go);
+    spawn_godiag("go");
 
     let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
         elf_bytes: &user_elf,
@@ -2470,6 +2472,54 @@ fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
     );
     assert_eq!(run.exit_code, 0, "go hello's exit status");
     assert_eq!(run.stdout, b"hello, go\n");
+}
+
+/// DIAGNOSTICS ONLY (never lands).
+fn spawn_godiag(tag: &'static str) {
+    // DIAGNOSTICS ONLY (never lands): report the loop's state while it runs,
+    // and end the binary with the values if it is still running at 240 s.
+    std::thread::spawn(move || {
+        use carrick_softcpu_aarch64_host::runner::{DIAG, diag};
+        use std::sync::atomic::Ordering::Relaxed;
+        let started = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let d: Vec<u64> = DIAG.iter().map(|v| v.load(Relaxed)).collect();
+            println!(
+                "GODIAG {tag} t={}s turns={} faults={} resolved={} far={:#x} esr={:#x} elr={:#x} nr={} phase={} same_far_run={} idle={}",
+                started.elapsed().as_secs(),
+                d[diag::TURNS],
+                d[diag::FAULTS],
+                d[diag::RESOLVED],
+                d[diag::FAR],
+                d[diag::ESR],
+                d[diag::ELR],
+                d[diag::NR],
+                d[diag::PHASE],
+                d[diag::SAME_FAR_RUN],
+                d[diag::IDLE]
+            );
+            if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+                for task in tasks.flatten() {
+                    let p = task.path();
+                    let stat = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
+                    let sc = std::fs::read_to_string(p.join("syscall")).unwrap_or_default();
+                    let wchan = std::fs::read_to_string(p.join("wchan")).unwrap_or_default();
+                    println!(
+                        "GODIAG {tag} task {:?} stat={} syscall={} wchan={}",
+                        task.file_name(),
+                        stat.trim(),
+                        sc.trim(),
+                        wchan.trim()
+                    );
+                }
+            }
+            if started.elapsed().as_secs() >= 240 {
+                println!("GODIAG {tag} still running at 240 s: exiting the test binary");
+                std::process::exit(99);
+            }
+        }
+    });
 }
 
 /// Run `tests/fixtures/high_hint_mmap.rs` in `shape` as the soft root through

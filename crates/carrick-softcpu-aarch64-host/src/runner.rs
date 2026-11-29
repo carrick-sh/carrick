@@ -68,6 +68,29 @@ use carrick_softcpu_aarch64::dispatch::ExecuteBlock;
 use carrick_vfs::rootfs::RootFs;
 
 use crate::HostBlockRunner;
+
+/// DIAGNOSTICS ONLY (#3294 go-hello hang discovery; never lands): the
+/// single-process loop's last event, read by a test watchdog.
+pub static DIAG: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Indices into [`DIAG`].
+pub mod diag {
+    pub const TURNS: usize = 0;
+    pub const FAULTS: usize = 1;
+    pub const RESOLVED: usize = 2;
+    pub const FAR: usize = 3;
+    pub const ESR: usize = 4;
+    pub const ELR: usize = 5;
+    pub const NR: usize = 6;
+    pub const PHASE: usize = 7;
+    pub const SAME_FAR_RUN: usize = 8;
+    pub const IDLE: usize = 9;
+}
+fn dset(i: usize, v: u64) {
+    DIAG[i].store(v, Ordering::Relaxed);
+}
+fn dinc(i: usize) {
+    DIAG[i].fetch_add(1, Ordering::Relaxed);
+}
 use crate::facade::{GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm, SoftRetainedMetadata};
 
 /// Fail-closed signal bridge for single-process soft-CPU bring-up before
@@ -1396,9 +1419,12 @@ where
             pre_ctx.resources().files().id().raw(),
         );
 
+        dset(diag::TURNS, syscall_turns as u64);
+        dset(diag::PHASE, 1);
         let next = match zone.as_deref() {
             Some(zone) => {
                 let next = zone.run_guest(pre_ctx.thread(), || engine.next_syscall());
+                dset(diag::PHASE, 2);
                 if zone.settle_exit()? == SoftZoneExit::IdleWithRootParked {
                     if !matches!(next, Ok(None)) {
                         return Err(format!(
@@ -1406,6 +1432,8 @@ where
                         ));
                     }
                     syscall_turns += 1;
+                    dinc(diag::IDLE);
+                    dset(diag::PHASE, 3);
                     zone.serve_idle_exit(engine, dispatcher)?;
                     continue;
                 }
@@ -1427,6 +1455,16 @@ where
                     syndrome, elr, far, ..
                 },
             ) => {
+                dinc(diag::FAULTS);
+                if DIAG[diag::FAR].load(Ordering::Relaxed) == far {
+                    dinc(diag::SAME_FAR_RUN);
+                } else {
+                    dset(diag::SAME_FAR_RUN, 0);
+                }
+                dset(diag::FAR, far);
+                dset(diag::ESR, syndrome);
+                dset(diag::ELR, elr);
+                dset(diag::PHASE, 4);
                 let access = carrick_aarch64::esr::el0_fault_access(syndrome);
                 let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
                 let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
@@ -1440,7 +1478,9 @@ where
                     access,
                     fault_kind,
                 )?;
+                dset(diag::PHASE, 5);
                 if resolved {
+                    dinc(diag::RESOLVED);
                     continue;
                 }
                 if let Some((signum, si_code, fault_addr)) =
@@ -1510,6 +1550,8 @@ where
         }
 
         let nr = raw.number.raw();
+        dset(diag::NR, nr);
+        dset(diag::PHASE, 6);
         if should_refuse_single_process_timer_or_signal_syscall(engine, raw.number, &raw.args) {
             syscalls_dispatched += 1;
             reply_census.runner_refused += 1;
