@@ -586,37 +586,39 @@ fn soft_root_set_tid_address_returns_its_own_tid_in_ring() {
 const NR_GETPPID: u16 = 173;
 
 /// #3339 on ARM: the soft root is PID 1 of its namespace, as Docker's
-/// entrypoint and the init of `unshare --pid --fork` are, so `getpid` is 1,
-/// `getppid` 0 and `gettid` 1. Exits a mask: bit 2 `getpid != 1`, bit 1
-/// `getppid != 0`, bit 0 `gettid != 1`; 0 iff the root sees init's view.
+/// entrypoint and the init of `unshare --user --map-root-user --pid --fork`
+/// are, so `getpid` is 1, `getppid` 0 and `gettid` 1 (the oracle writes
+/// `1 0 1`). One run per call, each exiting with the call's raw return, so a
+/// wrong answer reads as the value the root saw rather than as a mask, and no
+/// register has to survive a `svc`.
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_root_is_pid_1_of_its_namespace() {
     let _carrier_lock = lock_soft_carrier_test();
-    let mut code = Vec::new();
-    code.push(movz(23, 0, 0));
-    code.push(movz(9, 1, 0));
-    for (nr, want) in [(NR_GETPID, 9), (NR_GETPPID, 31), (NR_GETTID, 9)] {
+    let mut seen = Vec::new();
+    for (nr, name) in [
+        (NR_GETPID, "getpid"),
+        (NR_GETPPID, "getppid"),
+        (NR_GETTID, "gettid"),
+    ] {
+        let mut code = Vec::new();
         code.push(movz(8, nr, 0));
         code.push(A64_SVC_0);
-        code.push(cmp(0, want));
-        code.push(cset_ne(10));
-        push_mismatch(&mut code, 10);
+        exit_with_x0(&mut code);
+        let (run, _) = run(&build_elf(&code, &[]), "/pid-1", None);
+        println!(
+            "pid view {name}: exit={} fault={:?} census={:?} served={:?} counted_enosys={:?}",
+            run.exit_code,
+            run.terminating_fault,
+            run.reply_census,
+            sample_el1_served(&run.engine),
+            run.counted_enosys
+        );
+        assert_eq!(run.terminating_fault, None, "{name} exits cleanly");
+        assert_root_served_in_ring(&run, &[nr, NR_EXIT_GROUP]);
+        seen.push(run.exit_code);
     }
-    code.push(mov(0, 23));
-    exit_with_x0(&mut code);
-    let (run, _) = run(&build_elf(&code, &[]), "/pid-1", None);
-    println!(
-        "pid view: exit={} census={:?} served={:?} counted_enosys={:?}",
-        run.exit_code,
-        run.reply_census,
-        sample_el1_served(&run.engine),
-        run.counted_enosys
-    );
-    assert_eq!(
-        run.exit_code, 0,
-        "mask of getpid != 1, getppid != 0, gettid != 1"
-    );
+    assert_eq!(seen, [1, 0, 1], "getpid, getppid, gettid of the soft root");
 }
 
 /// `prlimit64` queries the root's `RLIMIT_STACK` in the ring and copies it
