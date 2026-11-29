@@ -1960,8 +1960,7 @@ pub(crate) fn service_native_fork_stock(
                     })
                     .map(crate::fork_stock::NativeChildPhysical::fork_sources)
                     .unwrap_or_default();
-                if let Some((seed, executable)) = stock.root_executables.get(&execution.cpu)
-                    && *seed == execution
+                if let Some(executable) = stock.root_executable(execution)
                     && inherited.executable().is_none()
                 {
                     inherited.bind_executable(Arc::clone(executable));
@@ -2007,7 +2006,7 @@ pub(crate) fn service_native_fork_stock(
                 }
                 let accepted = result.is_ok();
                 if accepted {
-                    stock.root_executables.remove(&execution.cpu);
+                    stock.take_root_executable(execution);
                 }
                 accepted
             } else {
@@ -2029,7 +2028,7 @@ pub(crate) fn service_native_fork_stock(
                     |life| lifecycle_window(custody, life).is_some_and(|window| window.clear(life)),
                 ) {
                     Ok(()) => {
-                        stock.root_executables.remove(&execution.cpu);
+                        stock.take_root_executable(execution);
                         true
                     }
                     Err(error) => {
@@ -2246,12 +2245,12 @@ fn service_root_fork_seed(
                 return refused;
             };
             let mut stock = custody.fork_stock.lock();
-            stock.root_executables.remove(&cpu);
+            stock.take_root_executable(execution);
             if let Some(executable) = executable {
                 if let Some(admitted) = stock.owner.pending_admitted_physical_mut(execution) {
                     admitted.sources.bind_executable(executable);
                 } else {
-                    stock.root_executables.insert(cpu, (execution, executable));
+                    stock.seed_root_executable(execution, Some(executable));
                 }
             }
             [METADATA_GRANT_SUCCESS, 0, 0, 0]
