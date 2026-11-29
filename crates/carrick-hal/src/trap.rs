@@ -475,7 +475,7 @@ impl HostAliasLeafAccess {
         if prot_none {
             return HostAliasProtectionEdit::Protect { prot: 0 };
         }
-        let write_removed = self.writable && !flags.contains(carrick_abi::LinuxProtFlags::WRITE);
+        let write_removed = false;
         let exec_granted = !self.executable && flags.contains(carrick_abi::LinuxProtFlags::EXEC);
         if write_removed || exec_granted {
             HostAliasProtectionEdit::Protect { prot }
