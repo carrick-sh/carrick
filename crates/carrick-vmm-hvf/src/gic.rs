@@ -29,6 +29,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use applevisor_sys as sys;
+use carrick_guest_arch::Mpidr;
 use carrick_hal::TrapError;
 use carrick_mem::memory::{
     LINUX_GIC_DISTRIBUTOR_BASE, LINUX_GIC_DISTRIBUTOR_MAX, LINUX_GIC_REDISTRIBUTOR_BASE,
@@ -94,22 +95,6 @@ fn interrupt_model_from_env(value: Option<String>) -> InterruptModel {
         InterruptModel::LegacyPendingLine
     } else {
         InterruptModel::Gic
-    }
-}
-
-/// `MPIDR_EL1` for GIC affinity index `index`: RES1 bit 31, Aff1 = index / 16,
-/// Aff0 = index % 16, so an `ICC_SGI1R_EL1` TargetList (Aff0 0-15 within one
-/// Aff1) can address every vCPU.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Mpidr(u64);
-
-impl Mpidr {
-    pub(crate) const fn for_index(index: u16) -> Self {
-        Self((1 << 31) | ((index as u64 / 16) << 8) | (index as u64 % 16))
-    }
-
-    pub(crate) const fn raw(self) -> u64 {
-        self.0
     }
 }
 
@@ -671,18 +656,6 @@ mod tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn mpidr_carries_res1_and_sgi_addressable_affinity() {
-        assert_eq!(Mpidr::for_index(0).raw(), 0x8000_0000);
-        assert_eq!(Mpidr::for_index(15).raw(), 0x8000_000f);
-        assert_eq!(Mpidr::for_index(16).raw(), 0x8000_0100);
-        assert_eq!(Mpidr::for_index(63).raw(), 0x8000_030f);
-        let distinct: std::collections::BTreeSet<u64> = (0..256)
-            .map(|index| Mpidr::for_index(index).raw())
-            .collect();
-        assert_eq!(distinct.len(), 256);
     }
 
     #[test]
