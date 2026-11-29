@@ -2321,8 +2321,10 @@ fn soft_cpu_store_after_shared_read_only_alias_upgrade_lands() {
 }
 
 /// One #3299 witness per shared shape of `tests/fixtures/read_only_alias.rs`
-/// (host aliases on the soft root), and per private shape (the ring's
-/// external root reservation, backed on first touch by #3294).
+/// (host aliases on the soft root), and for a written private high page (the
+/// ring's external root reservation, backed on first touch by #3294). A
+/// store to an untouched private `PROT_READ` page reports `SEGV_MAPERR`
+/// where Linux reports `SEGV_ACCERR` (#3330); its rows land with #3330.
 macro_rules! read_only_alias_witness {
     ($name:ident, $shape:literal, $before:literal, $doc:literal) => {
         #[doc = $doc]
@@ -2352,22 +2354,10 @@ read_only_alias_witness!(
     "#3299: a shared `PROT_NONE` reservation's head committed by `mprotect(PROT_READ)`."
 );
 read_only_alias_witness!(
-    soft_cpu_store_to_fresh_private_read_only_high_page_faults_accerr,
-    "private-read",
-    0,
-    "#3294: a fresh `MAP_PRIVATE|MAP_ANONYMOUS` `PROT_READ` page at a high hint (a ring root reservation)."
-);
-read_only_alias_witness!(
     soft_cpu_store_after_private_high_page_downgrade_faults_accerr,
     "private-downgrade",
     17,
     "#3294: a written private high-hint page after `mprotect(PROT_READ)`."
-);
-read_only_alias_witness!(
-    soft_cpu_store_to_private_reservation_committed_read_only_faults_accerr,
-    "private-reserve-read",
-    0,
-    "#3294: a private `PROT_NONE` high reservation's head committed by `mprotect(PROT_READ)`."
 );
 
 /// The Go toolchain the soft go-hello row builds with: `CARRICK_GO`, else `go`
@@ -2579,6 +2569,33 @@ fn soft_cpu_high_hint_mmap_remap_reads_zero() {
 #[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
 fn soft_cpu_high_hint_mmap_dontneed_reads_zero() {
     run_high_hint_mmap("dontneed-zero");
+}
+
+/// #3294 lifecycle: `MAP_FIXED` over a written private high-hint page makes
+/// it read zero, as on Linux (the replaced first-touch backing is withdrawn).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_fixed_over_written_reads_zero() {
+    run_high_hint_mmap("fixed-over-written");
+}
+
+/// #3294 lifecycle: `mremap(MREMAP_MAYMOVE|MREMAP_FIXED)` of a touched and
+/// an untouched high-hint page onto a mapping the kernel placed keeps the
+/// touched byte, reads the untouched page as zero, and leaves a source that
+/// maps again as zero, as on Linux.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_mremap_partly_touched_moves() {
+    run_high_hint_mmap("mremap-partial");
+}
+
+/// #3294 lifecycle: `mremap(MREMAP_MAYMOVE|MREMAP_DONTUNMAP)` of a written
+/// high-hint page moves its byte and keeps the source as a zero page, as on
+/// Linux.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_mremap_dontunmap_keeps_zero_source() {
+    run_high_hint_mmap("mremap-dontunmap");
 }
 
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and
