@@ -575,7 +575,7 @@ pub(crate) fn settle_one(
                     terminal_descriptor(manager.debug_walk(completion.span_va + index * PAGE));
                 match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
                     LeafRead::Settled(leaf) => leaf.permits_host_buffer(LeafAccess::Write),
-                    LeafRead::InFlight => true,
+                    LeafRead::InFlight(_) => true,
                 }
             })
         })

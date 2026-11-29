@@ -50,6 +50,7 @@ parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+carrick-guest-arch = { path = "../carrick-guest-arch", features = ["test-support"] }
 carrick-conformance-contract = { path = "../carrick-conformance-contract" }
 carrick-test-support = { path = "../carrick-test-support" }
 serde_json.workspace = true

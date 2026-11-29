@@ -1439,7 +1439,7 @@ impl HvfTaskState {
                 let leaf = terminal_descriptor(page_tables.debug_walk(mapping.start));
                 let (private_state, retired) = match ::carrick_mmu_core::aarch64::StableLeaf::read(leaf) {
                     LeafRead::Settled(word) => (Some(word.private_leaf_state()), Some(word.is_retired())),
-                    LeafRead::InFlight => (None, None),
+                    LeafRead::InFlight(_) => (None, None),
                 };
                 TrapError::Hypervisor(format!(
                     "repoint untouched child alias at VA 0x{:x} to IPA 0x{:x}: {error:?}; leaf=0x{leaf:x} private_state={private_state:?} retired={retired:?} retained={:?} child_target_inventory={}",
@@ -2179,8 +2179,7 @@ mod tests {
             carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                 child.debug_walk(prepared_va)
             ))
-            .settled()
-            .expect("settled leaf")
+            .settled_in_test()
             .private_leaf_state(),
             El1PrivateLeafState::Prepared
         );
@@ -2283,8 +2282,7 @@ mod tests {
             carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                 child.debug_walk(alias_va)
             ))
-            .settled()
-            .expect("settled leaf")
+            .settled_in_test()
             .private_leaf_state(),
             El1PrivateLeafState::Prepared
         );
@@ -2296,8 +2294,7 @@ mod tests {
             carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                 child.debug_walk(alias_va)
             ))
-            .settled()
-            .expect("settled leaf")
+            .settled_in_test()
             .private_leaf_state(),
             El1PrivateLeafState::Unowned
         );

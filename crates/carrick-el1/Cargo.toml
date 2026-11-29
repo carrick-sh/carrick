@@ -27,6 +27,7 @@ test-support = []
 path = "src/lib.rs"
 
 [dev-dependencies]
+carrick-guest-arch = { path = "../carrick-guest-arch", features = ["test-support"] }
 carrick-test-support = { path = "../carrick-test-support" }
 # `test-support` arms the one-shot metadata injection the provisioning
 # witness drives (#3225).

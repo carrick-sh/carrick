@@ -2585,8 +2585,7 @@ mod tests {
         > {
             assert!(
                 carrick_mmu_core::aarch64::StableLeaf::read(self.descriptor)
-                    .settled()
-                    .expect("settled leaf")
+                    .settled_in_test()
                     .is_retired()
             );
             assert_eq!(self.descriptor & 1, 0);
@@ -2604,8 +2603,7 @@ mod tests {
         ) -> Result<GuestPreparedCommit, GuestPreparedCommitError> {
             assert!(
                 carrick_mmu_core::aarch64::StableLeaf::read(self.descriptor)
-                    .settled()
-                    .expect("settled leaf")
+                    .settled_in_test()
                     .is_retired()
             );
             Err(GuestPreparedCommitError::NotPrepared)
@@ -3672,8 +3670,7 @@ mod tests {
                 };
                 assert_eq!(
                     carrick_mmu_core::aarch64::StableLeaf::read(arena.leaf(VA + page * 4096))
-                        .settled()
-                        .expect("settled leaf")
+                        .settled_in_test()
                         .private_leaf_state(),
                     expected
                 );
@@ -4159,8 +4156,7 @@ mod tests {
             for page in 0..4 {
                 let state =
                     carrick_mmu_core::aarch64::StableLeaf::read(arena.leaf(VA + page * 4096))
-                        .settled()
-                        .expect("settled leaf")
+                        .settled_in_test()
                         .private_leaf_state();
                 assert!(
                     !matches!(

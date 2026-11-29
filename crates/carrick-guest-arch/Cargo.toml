@@ -10,8 +10,13 @@ workspace = true
 
 [features]
 serde = ["dep:serde"]
+# `LeafRead::settled_in_test`, for dev-dependencies only.
+test-support = []
 
 [dependencies]
 zerocopy.workspace = true
 serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+carrick-model = { path = "../carrick-model", features = ["std"] }
 

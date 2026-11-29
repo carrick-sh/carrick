@@ -16,7 +16,7 @@ pub mod live_descriptor_words;
 pub mod stage1;
 /// The one read of a terminal leaf outside the exact-MM editor (#3232); each
 /// ISA's `StableLeaf::read` produces it.
-pub use carrick_guest_arch::LeafRead;
+pub use carrick_guest_arch::{LeafMoveRelease, LeafRead};
 
 mod host_backing;
 pub mod x86;
