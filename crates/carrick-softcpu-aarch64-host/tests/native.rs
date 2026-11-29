@@ -88,9 +88,15 @@ impl ExecuteBlock for Recording {
 }
 
 impl SpawnExecutor for Recording {
-    fn spawn(&self) -> Result<Self, Self::Error> {
+    type Spawner = <HostBlockRunner as SpawnExecutor>::Spawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        self.runner.spawner()
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
         Ok(Self {
-            runner: self.runner.spawn()?,
+            runner: HostBlockRunner::spawn(spawner)?,
             starts: Vec::new(),
         })
     }

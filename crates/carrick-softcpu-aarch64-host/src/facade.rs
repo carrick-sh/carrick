@@ -2328,20 +2328,22 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
 }
 
 /// Soft AArch64 VM backend implementing [`Aarch64Vmm`] over [`SoftStage2`].
-pub struct SoftAarch64Vmm<X = HostBlockRunner> {
+pub struct SoftAarch64Vmm<X: SpawnExecutor = HostBlockRunner> {
     stage2: Arc<ExclusiveStage2>,
     protections: Arc<MemoryProtections>,
     seat: Arc<SoftRunSeat>,
     next_alias_gpa: u64,
     pending_alias_inventory: Option<PendingAliasInventory>,
     next_inventory_generation: u64,
-    spawn_template: Mutex<X>,
+    spawner: Mutex<X::Spawner>,
     next_slot: u64,
     boot_count: u64,
 }
 
 /// Shared AArch64 trap/stage-1 engine parameterized over [`SoftAarch64Vmm`].
-pub type SoftAarch64Engine<X = HostBlockRunner> = Aarch64EngineCore<SoftAarch64Vmm<X>>;
+#[allow(type_alias_bounds)]
+pub type SoftAarch64Engine<X: SpawnExecutor = HostBlockRunner> =
+    Aarch64EngineCore<SoftAarch64Vmm<X>>;
 
 impl SoftAarch64Vmm<HostBlockRunner> {
     /// Bring up a [`SoftAarch64Engine`] using the native Linux arm64 [`HostBlockRunner`].
@@ -2367,11 +2369,7 @@ where
         ipc: Option<Arc<dyn IpcWindowBacking>>,
         executor: X,
     ) -> Result<SoftAarch64Engine<X>, TrapError> {
-        let spawn_template = Mutex::new(
-            executor
-                .spawn()
-                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?,
-        );
+        let spawner = Mutex::new(executor.spawner());
         let stage2 = populate_stage2_for_image(image, el1_elf_override, ipc)?;
         let mailbox_ptr = stage2
             .host_ptr(
@@ -2417,7 +2415,7 @@ where
             next_alias_gpa: SOFT_ALIAS_GPA_BASE,
             pending_alias_inventory: None,
             next_inventory_generation: 1,
-            spawn_template,
+            spawner,
             next_slot: 1,
             boot_count,
         };
@@ -2425,7 +2423,7 @@ where
     }
 }
 
-impl<X> SoftAarch64Vmm<X> {
+impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// This carrier's one identity, minted once with its stage 2's core.
     /// The MM portal and the birth source bind to it, so nothing mints a
     /// second one for the same carrier.
@@ -2721,7 +2719,7 @@ fn overlay_el1_elf(stage2: &mut SoftStage2, el1_elf: &[u8]) -> Result<(), TrapEr
     Ok(())
 }
 
-impl<X> GuestVmBackend for SoftAarch64Vmm<X> {
+impl<X: SpawnExecutor> GuestVmBackend for SoftAarch64Vmm<X> {
     fn host_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
         self.stage2.try_borrow().ok()?.host_ptr(gpa, len)
     }
@@ -3016,12 +3014,11 @@ where
                 "soft carrier: every vCPU slot is seated".into(),
             ));
         }
-        let executor = self
-            .spawn_template
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .spawn()
-            .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
+        let executor = {
+            let spawner = self.spawner.lock().unwrap_or_else(|p| p.into_inner());
+            X::spawn(&*spawner)
+        }
+        .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
         let vcpu = SoftAarch64Vcpu::new_seated(
             boot_cpu(n, self.boot_count),
             executor,

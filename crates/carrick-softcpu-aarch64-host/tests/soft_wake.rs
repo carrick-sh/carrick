@@ -129,7 +129,11 @@ impl ExecuteBlock for TerminatorExecutor {
 }
 
 impl SpawnExecutor for TerminatorExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
         Ok(Self)
     }
 }
@@ -422,11 +426,25 @@ impl ExecuteBlock for EnteredExecutor {
     }
 }
 
+struct EnteredSpawner {
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entered: std::sync::Arc<(Mutex<u32>, std::sync::Condvar)>,
+}
+
 impl SpawnExecutor for EnteredExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
+    type Spawner = EnteredSpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        EnteredSpawner {
             armed: std::sync::Arc::clone(&self.armed),
             entered: std::sync::Arc::clone(&self.entered),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            armed: std::sync::Arc::clone(&spawner.armed),
+            entered: std::sync::Arc::clone(&spawner.entered),
         })
     }
 }

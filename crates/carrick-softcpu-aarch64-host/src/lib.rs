@@ -215,7 +215,11 @@ impl HostBlockRunner {
 }
 
 impl SpawnExecutor for HostBlockRunner {
-    fn spawn(&self) -> Result<Self, Self::Error> {
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
         Self::new()
     }
 }
