@@ -2607,12 +2607,20 @@ pub(crate) fn owner_fork_child_has_live_private_cow_and_parent_stays_unchanged_o
     );
     let original = parent_tables.words[1536].load(Ordering::Acquire);
     let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
-    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
-        parent_tables.words[1536].load(Ordering::Acquire)
-    ));
-    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
-        child.words[1536].load(Ordering::Acquire)
-    ));
+    assert!(
+        carrick_mmu_core::aarch64::StableLeaf::read(
+            parent_tables.words[1536].load(Ordering::Acquire)
+        )
+        .settled()
+        .expect("settled leaf")
+        .is_fork_cow()
+    );
+    assert!(
+        carrick_mmu_core::aarch64::StableLeaf::read(child.words[1536].load(Ordering::Acquire))
+            .settled()
+            .expect("settled leaf")
+            .is_fork_cow()
+    );
     assert!(spaces.grant(spaces.find(78).unwrap(), 78).is_none());
     assert!(
         portal
@@ -5259,8 +5267,7 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
         PageSpan, TableGrants, TableWindow, execute_descriptor_op,
     };
     use carrick_mmu_core::aarch64::{
-        GuestLeafPublication, LeafAccess, SubstrateGpa, terminal_descriptor_is_fork_cow,
-        terminal_descriptor_permits_el0, terminal_descriptor_permits_host_buffer,
+        GuestLeafPublication, LeafAccess, SubstrateGpa, terminal_descriptor_permits_el0,
     };
     use carrick_sched_core::spaces::notification::SpaceAccess;
 
@@ -5371,10 +5378,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
         let leaf = fork_leaf(ROOT, VA + page * 4096);
         assert_ne!(leaf & 1, 0, "guest PROT_NONE keeps resident leaf valid");
         assert!(!terminal_descriptor_permits_el0(leaf, LeafAccess::Read));
-        assert!(!terminal_descriptor_permits_host_buffer(
-            leaf,
-            LeafAccess::Read
-        ));
+        assert!(
+            !carrick_mmu_core::aarch64::StableLeaf::read(leaf)
+                .settled()
+                .expect("settled leaf")
+                .permits_host_buffer(LeafAccess::Read)
+        );
     }
 
     let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
@@ -5396,7 +5405,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     for root in [ROOT, child.base] {
         for page in 0..2 {
             let leaf = fork_leaf(root, VA + page * 4096);
-            assert!(terminal_descriptor_is_fork_cow(leaf));
+            assert!(
+                carrick_mmu_core::aarch64::StableLeaf::read(leaf)
+                    .settled()
+                    .expect("settled leaf")
+                    .is_fork_cow()
+            );
             assert!(!terminal_descriptor_permits_el0(leaf, LeafAccess::Read));
             assert!(!terminal_descriptor_permits_el0(leaf, LeafAccess::Write));
         }
@@ -5409,7 +5423,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     );
     for page in 0..2 {
         let leaf = fork_leaf(child.base, VA + page * 4096);
-        assert!(terminal_descriptor_is_fork_cow(leaf));
+        assert!(
+            carrick_mmu_core::aarch64::StableLeaf::read(leaf)
+                .settled()
+                .expect("settled leaf")
+                .is_fork_cow()
+        );
         assert!(terminal_descriptor_permits_el0(leaf, LeafAccess::Read));
         assert!(!terminal_descriptor_permits_el0(leaf, LeafAccess::Write));
         assert!(
@@ -5427,7 +5446,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     );
     for page in 0..2 {
         let leaf = fork_leaf(child.base, VA + page * 4096);
-        assert!(terminal_descriptor_is_fork_cow(leaf));
+        assert!(
+            carrick_mmu_core::aarch64::StableLeaf::read(leaf)
+                .settled()
+                .expect("settled leaf")
+                .is_fork_cow()
+        );
         assert!(
             !terminal_descriptor_permits_el0(leaf, LeafAccess::Write),
             "COW leaf must never grant EL0 write before COW copy"
@@ -5443,7 +5467,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
         guest_mprotect(77, VA + 4096, 4096, 0),
         (DelegatedAnonymous::Served, 0)
     );
-    assert!(terminal_descriptor_is_fork_cow(fork_leaf(ROOT, VA)));
+    assert!(
+        carrick_mmu_core::aarch64::StableLeaf::read(fork_leaf(ROOT, VA))
+            .settled()
+            .expect("settled leaf")
+            .is_fork_cow()
+    );
     assert!(!terminal_descriptor_permits_el0(
         fork_leaf(ROOT, VA),
         LeafAccess::Write
@@ -5709,7 +5738,12 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     unsafe {
         host_live.sync_to_host(*resolver).unwrap();
     }
-    assert!(!terminal_descriptor_is_fork_cow(fork_leaf(ROOT, VA + 4096)));
+    assert!(
+        !carrick_mmu_core::aarch64::StableLeaf::read(fork_leaf(ROOT, VA + 4096))
+            .settled()
+            .expect("settled leaf")
+            .is_fork_cow()
+    );
     assert!(!terminal_descriptor_permits_el0(
         fork_leaf(ROOT, VA + 4096),
         LeafAccess::Write
@@ -6248,12 +6282,20 @@ fn owner_fork_census_allocates_for_live_graph_not_physical_arena_capacity() {
     );
     let original = parent_tables.words[1536].load(Ordering::Acquire);
     let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
-    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
-        parent_tables.words[1536].load(Ordering::Acquire)
-    ));
-    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
-        child.words[1536].load(Ordering::Acquire)
-    ));
+    assert!(
+        carrick_mmu_core::aarch64::StableLeaf::read(
+            parent_tables.words[1536].load(Ordering::Acquire)
+        )
+        .settled()
+        .expect("settled leaf")
+        .is_fork_cow()
+    );
+    assert!(
+        carrick_mmu_core::aarch64::StableLeaf::read(child.words[1536].load(Ordering::Acquire))
+            .settled()
+            .expect("settled leaf")
+            .is_fork_cow()
+    );
     assert!(spaces.grant(spaces.find(78).unwrap(), 78).is_none());
     assert!(
         portal

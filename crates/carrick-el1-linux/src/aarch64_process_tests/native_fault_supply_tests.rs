@@ -2309,9 +2309,12 @@ fn composed_native_supply_with_prepared(
             fixture.tables.words[1536]
                 .store((descriptor & !1) | (1 << 56) | (1 << 57), Ordering::Relaxed);
             assert!(
-                carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private(
+                carrick_mmu_core::aarch64::StableLeaf::read(
                     fixture.tables.words[1536].load(Ordering::Relaxed)
                 )
+                .settled()
+                .expect("settled leaf")
+                .is_prepared_private()
             );
         }
         PreparedScenario::ProtNoneAcrossFork | PreparedScenario::ProtNoneAcrossForkWritable => {
@@ -2323,9 +2326,12 @@ fn composed_native_supply_with_prepared(
                 Some(carrick_el1_abi::ReservationProtection::NONE),
             );
             assert!(
-                carrick_mmu_core::aarch64::terminal_descriptor_is_prepared_private(
+                carrick_mmu_core::aarch64::StableLeaf::read(
                     fixture.tables.words[1536].load(Ordering::Relaxed)
                 )
+                .settled()
+                .expect("settled leaf")
+                .is_prepared_private()
             );
         }
     }
