@@ -63,7 +63,8 @@ pub const THREAD_POOL_ENTRIES: usize = 8;
 /// Pool entries, and their thread controls, in one extension segment.
 pub const THREAD_POOL_SEGMENT_ENTRIES: usize = 16;
 
-/// Why a lifecycle service leaves its unchanged syscall to the host.
+/// Why a lifecycle service leaves its unchanged syscall to the host, or
+/// (`CloneNoExecutor`) refuses it in ring.
 #[repr(usize)]
 #[derive(
     ::core::clone::Clone,
@@ -96,10 +97,14 @@ pub enum LifecycleDecline {
     CloneDispatchHostWork,
     ClonePoolEmpty,
     ExitHostAdopted,
+    /// Not a decline: a valid thread `clone` refused in ring with `EAGAIN`
+    /// because the carrier has no executor for the thread
+    /// ([`ThreadExecutors::RootOnly`], #3352).
+    CloneNoExecutor,
 }
 
 impl LifecycleDecline {
-    pub const COUNT: usize = Self::ExitHostAdopted as usize + 1;
+    pub const COUNT: usize = Self::CloneNoExecutor as usize + 1;
     pub const ALL: [Self; Self::COUNT] = [
         Self::ExitDisabled,
         Self::ExitGate,
@@ -124,6 +129,7 @@ impl LifecycleDecline {
         Self::CloneDispatchHostWork,
         Self::ClonePoolEmpty,
         Self::ExitHostAdopted,
+        Self::CloneNoExecutor,
     ];
 }
 
@@ -1636,6 +1642,33 @@ pub struct LifecycleHatches {
 
 const SERVING_THREADS: u32 = 1;
 const SERVING_SIGMASK: u32 = 2;
+/// The carrier publishing this page runs only its root's executor
+/// ([`ThreadExecutors::RootOnly`]). Never a hatch: the carrier sets it.
+const SERVING_ROOT_EXECUTOR_ONLY: u32 = 4;
+
+/// Whether the carrier that runs a process can execute a second thread of it.
+///
+/// A carrier publishes this on every lifecycle page it maps
+/// ([`ThreadLifecyclePage::publish_thread_executors`]). EL1 serves
+/// `clone(CLONE_THREAD)` in ring only on a page whose carrier has sibling
+/// executors; on a root-only carrier the clone is a counted `EAGAIN`
+/// ([`LifecycleDecline::CloneNoExecutor`]), never a born thread that nothing
+/// runs (#3352). A page no carrier has stamped reads `Siblings`, as every
+/// HVF and KVM carrier publishes.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub enum ThreadExecutors {
+    /// The carrier starts a sibling executor for every born thread.
+    Siblings,
+    /// The carrier has one executor, the root's (the soft CPU facade until
+    /// #1236 M2).
+    RootOnly,
+}
 
 impl LifecycleHatches {
     pub const ON: Self = Self {
@@ -2138,6 +2171,29 @@ impl ThreadLifecyclePage {
     /// (`CARRICK_EL1_SIGMASK`).
     pub fn serves_sigmask(&self) -> bool {
         self.serving.load(Ordering::Relaxed) & SERVING_SIGMASK != 0
+    }
+
+    /// Stamp the executors of the carrier that maps this page. The carrier
+    /// stamps before it publishes the page to EL1 (whose acquire of the page
+    /// address orders this store), and a fork child inherits its parent's.
+    pub fn publish_thread_executors(&self, executors: ThreadExecutors) {
+        match executors {
+            ThreadExecutors::Siblings => self
+                .serving
+                .fetch_and(!SERVING_ROOT_EXECUTOR_ONLY, Ordering::Release),
+            ThreadExecutors::RootOnly => self
+                .serving
+                .fetch_or(SERVING_ROOT_EXECUTOR_ONLY, Ordering::Release),
+        };
+    }
+
+    /// The executors the mapping carrier published; `Siblings` when none did.
+    pub fn thread_executors(&self) -> ThreadExecutors {
+        if self.serving.load(Ordering::Acquire) & SERVING_ROOT_EXECUTOR_ONLY != 0 {
+            ThreadExecutors::RootOnly
+        } else {
+            ThreadExecutors::Siblings
+        }
     }
 
     pub fn pending(&self) -> &PendingSummary {
