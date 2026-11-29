@@ -84,10 +84,17 @@ fn map(addr: usize, len: usize, prot: i32, flags: i32) -> usize {
     };
     let got = got as usize;
     assert_ne!(
-        got, MAP_FAILED,
-        "mmap({addr:#x}, {len:#x}, {prot}, {flags:#x}) failed"
+        got,
+        MAP_FAILED,
+        "mmap({addr:#x}, {len:#x}, {prot}, {flags:#x}) failed: errno={}",
+        errno()
     );
     got
+}
+
+/// The calling thread's errno, as a number (the oracle compares numbers).
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 fn main() {
@@ -155,7 +162,12 @@ fn main() {
                     low as *mut u8,
                 )
             } as usize;
-            assert_eq!(moved, low, "mremap-partial: mremap returned {moved:#x}");
+            assert_eq!(
+                moved,
+                low,
+                "mremap-partial: mremap returned {moved:#x} errno={}",
+                errno()
+            );
             assert_eq!(peek(low), 0x77, "mremap-partial: the touched page lost its byte");
             assert_eq!(peek(low + PAGE), 0, "mremap-partial: the untouched page is not zero");
             // The source left a hole: map it again; it reads zero.
@@ -180,7 +192,7 @@ fn main() {
                     core::ptr::null_mut::<u8>(),
                 )
             } as usize;
-            assert_ne!(moved, MAP_FAILED, "mremap-dontunmap failed");
+            assert_ne!(moved, MAP_FAILED, "mremap-dontunmap failed: errno={}", errno());
             assert_ne!(moved, base + TOUCH, "mremap-dontunmap did not move");
             assert_eq!(peek(moved), 0x77, "mremap-dontunmap: the moved page lost its byte");
             assert_eq!(peek(base + TOUCH), 0, "mremap-dontunmap: the kept source is not zero");
