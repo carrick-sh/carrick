@@ -2,7 +2,7 @@
 use crate::abi::entry::SyscallResult;
 use crate::abi::thread::{
     AltStack, BlockedMask, BornRecord, EntryRef, EntryState, GateState, Lifecycle,
-    LifecycleDecline, ThreadControlSlot, ThreadLifecyclePage, TransitionError,
+    LifecycleDecline, ThreadControlSlot, ThreadExecutors, ThreadLifecyclePage, TransitionError,
 };
 use carrick_personality_api::{NativeRunFailureCause, NativeRunFailureReason};
 use carrick_sched_core::process::{TerminationKind, TerminationStatus};
@@ -1497,6 +1497,13 @@ fn serve_clone<'a>(
         || stack == 0
     {
         return None;
+    }
+    // A thread its carrier can never run is not a thread: Linux's answer
+    // when it cannot create one is EAGAIN, before any output or pool claim
+    // (#3352). Accepting it would park its waiters forever.
+    if page.thread_executors() == ThreadExecutors::RootOnly {
+        native.record_decline(LifecycleDecline::CloneNoExecutor);
+        return Some(returned(SyscallResult::new(-11), false));
     }
     let placement_stack = UserVa::new(stack);
     let placement_tls = (flags & CLONE_SETTLS != 0).then_some(UserVa::new(tls));
