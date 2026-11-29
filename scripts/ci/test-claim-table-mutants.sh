@@ -6,7 +6,7 @@
 # an ERROR, not a kill. Prints one `KILLED`, `SURVIVED` or `ERROR` line per
 # mutant and exits 1 unless every mutant was killed.
 set -euo pipefail
-all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19)
+all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19 CT20 CT21 CT22 CT23 CT24)
 if (($# == 0)); then set -- "${all[@]}"; fi
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
@@ -38,9 +38,8 @@ def replace(old, new):
     text = text.replace(old, new)
 
 if name == "CT1":    # every witness name greps
-    replace("            Ok(_) => Ok(true),\n", "            Ok(_) | Err(_) => Ok(true),\n")
-    replace("            Err(error) if error.status().and_then(|s| s.code()) == Some(1) => Ok(false),\n"
-            "            Err(error) => Err(error.into()),\n", "")
+    replace('let pattern = format!("fn[[:space:]]+{name}([^A-Za-z0-9_]|$)");',
+            'if !name.is_empty() { return Ok(true); }\n        let pattern = format!("fn[[:space:]]+{name}([^A-Za-z0-9_]|$)");')
 elif name == "CT2":  # a run on another head passes
     replace("Some(info) if info.head_sha != head_sha => {", "Some(info) if info.head_sha.is_empty() && info.head_sha != head_sha => {")
 elif name == "CT3":  # gap phrases pass
@@ -80,6 +79,16 @@ elif name == "CT18": # a duplicate column passes
     replace("            .filter(|&column| columns.iter().filter(|c| **c == Some(column)).count() > 1)\n", "            .filter(|_| false)\n")
 elif name == "CT19": # an HTML comment's table is checked
     replace("    without_comments(body)\n        .lines()", "    body.to_owned()\n        .lines()")
+elif name == "CT20": # the template's commented `Mutant script:` line is read
+    replace("captures_iter(&rendered)", "captures_iter(body)")
+elif name == "CT21": # an infrastructure error fails the warn-only step
+    replace("        Err(error) if !enforced => {", "        Err(error) if !enforced && enforced => {")
+elif name == "CT22": # a helper beside a resolved test is reported
+    replace(".filter(|(_, path)| *path || !resolved_fn)", ".filter(|_| true)")
+elif name == "CT23": # a path span beside a resolved test is dropped
+    replace(".filter(|(_, path)| *path || !resolved_fn)", ".filter(|_| !resolved_fn)")
+elif name == "CT24": # a digitless word is never a mutant id
+    replace("                if ids.is_empty() && !named_word {", "                if ids.is_empty() {")
 else:
     raise SystemExit(f"unknown mutant {name}")
 path.write_text(text)

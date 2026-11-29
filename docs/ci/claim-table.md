@@ -30,11 +30,18 @@ Mutant script: `scripts/mutants/3232.sh`
   be defined as `fn <name>` in a tracked `*.rs` file at the checked
   revision: a mention in a comment, a doc or `retired-tests.toml` doesn't
   count. Backticked code without an `_` (`Forward`) and commit SHAs are
-  skipped. A witness can be a run on the head instead (`run 46221565793`),
-  never a `base run`. A cell with neither is a finding.
+  skipped. A module or test binary (`x86_kvm_run`: a tracked `<name>.rs`
+  or `<name>/mod.rs`, or a `mod <name>`) says where a test lives and is
+  never reported. Once the cell names one test `fn`, a bare span that is no
+  `fn` (a helper or field such as `refused_ops`) is context; a path span
+  (`path::name`) is always checked. A witness can be a run on the head
+  instead (`run 46221565793`), never a `base run`. A cell with neither a
+  test `fn` nor a head run is a finding.
 - **Mutant:** at least one backticked mutant id, a word that carries a digit
-  (`A1`, `CT3`, `X2-live`). Each must be a whole word in the mutant script
-  that the body names on a `` Mutant script: `scripts/...` `` line. That
+  (`A1`, `CT3`, `X2-live`), or any backticked whole word the script has
+  (`serving-forward`). Each id with a digit must be a whole word in the
+  mutant script that the body names on a `` Mutant script: `scripts/...` ``
+  line outside an HTML comment (the PR template's example is one). That
   script must be a file committed under `scripts/` at the checked revision.
   Prose after the id is free.
 - **Lane:** the ISA and lane, for example `aarch64 soft`, `x86 KVM`, `HVF`.
@@ -58,7 +65,9 @@ A body with no claim table passes with a notice.
 
 Until `ENFORCE_FROM_UNIX` in `crates/carrick-xtask/src/claim_table.rs` is
 set (the director announces the cutoff on #231, once the open PRs' bodies
-use this format), every finding is a `::warning` and the check passes.
+use this format), every finding is a `::warning` and the check passes. So is an
+infrastructure error (a `gh` 5xx or rate limit, a `git` failure): in
+warn-only mode one API blip must not turn `ci-ok` red.
 
 A run that isn't on the head (`RunNotOnHead`) stays a warning even after
 the cutoff. A fix-round push or a rebase changes the head, and nothing yet
@@ -79,6 +88,7 @@ just xtask claim-table check --body body.md \
 Witness names and the mutant script are read at `--rev` (default `HEAD`).
 Pass the PR head, so that a test that only main added doesn't count. Runs
 are looked up through `gh api`. A 404 is an unknown run; any other API
-error fails the command as infrastructure. `--run-heads <json>` takes an
+error is infrastructure, which fails the command once findings are
+enforced and is a warning before. `--run-heads <json>` takes an
 object of run id to `{"head_sha": ..., "conclusion": ...}` instead, for
 offline known answers.
