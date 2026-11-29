@@ -1137,6 +1137,10 @@ mod tests {
         assert!(Frames::parse(input).is_err());
     }
 
+    /// The `with_admitted_process` dispatch adapter as the image emits it.
+    const ADMITTED_PROCESS_ADAPTER: &str =
+        "x::aarch64_process::with_admitted_process::_$u7b$$u7b$closure$u7d$$u7d$::h0";
+
     fn small_frames() -> Frames {
         let mut values = BTreeMap::new();
         for name in [
@@ -1148,6 +1152,7 @@ mod tests {
             "x::dispatch::arm_deliver_declined_fault_signal::h0",
             "x::dispatch::arm_signal_user_return::h0",
             "x::aarch64_process::with_process_entry::h0",
+            ADMITTED_PROCESS_ADAPTER,
             "x::aarch64_process::resume_unregistered::h0",
             "x::copy_signal_bytes::h0",
             "x::finish_copyout::h0",
@@ -1316,10 +1321,11 @@ mod tests {
     /// every chain that charges the boundary charges it too.
     #[test]
     fn process_entry_chains_charge_the_admitted_dispatch_adapter() {
-        let adapter = "x::aarch64_process::with_admitted_process::_$u7b$$u7b$closure$u7d$$u7d$::h1";
         let mut frames = small_frames();
         let before = frames.check(16384, 288).unwrap();
-        frames.0.insert(adapter.to_owned(), 336);
+        frames
+            .0
+            .insert(ADMITTED_PROCESS_ADAPTER.to_owned(), 128 + 336);
         let after = frames.check(16384, 288).unwrap();
         let value = |lines: &[String], chain: &str| -> usize {
             let line = lines
@@ -1341,6 +1347,9 @@ mod tests {
             "native service refusal",
             "native service signal delivery",
             "declined fault signal",
+            // The `service` term: its admission arm enters the process.
+            "native service continuation",
+            "native backing reply",
         ] {
             assert_eq!(
                 value(&after, chain),
@@ -1348,9 +1357,20 @@ mod tests {
                 "{chain}: {after:?}"
             );
         }
-        frames.0.insert(adapter.to_owned(), 12000);
+        frames.0.insert(ADMITTED_PROCESS_ADAPTER.to_owned(), 12000);
         let error = frames.check(16384, 288).unwrap_err();
         assert!(error.contains("native admission"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_admitted_dispatch_adapter_fails_closed() {
+        let mut frames = small_frames();
+        frames.0.remove(ADMITTED_PROCESS_ADAPTER);
+        assert_eq!(
+            frames.check(16384, 288).unwrap_err(),
+            "missing retained EL1 frame \
+             ::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"
+        );
     }
 
     #[test]
