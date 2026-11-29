@@ -116,15 +116,13 @@ mod tests {
         );
     }
 
-    /// #2818 seeded red-path known answer, step 1 of 3 (owner-approved on
-    /// #231): this test fails on purpose, so the EL1-native main gate reports
-    /// it as a fresh NEW key. It sits beside a test that gate's receipt lists
-    /// as run (`fault_verdict_record_names_the_deciding_branch`), in the lib
-    /// target the lane runs. Step 2 is an unrelated push that must stay red
-    /// with the key carried; step 3 makes the test pass and the key resolves.
+    /// #2818 seeded red-path known answer (owner-approved on #231): step 1
+    /// made this test fail, step 2 kept it carried, and step 3 makes it pass,
+    /// so the carried key resolves on positive evidence (it ran and passed),
+    /// never on the test's absence.
     #[test]
     fn carried_gate_known_answer_seeded_red() {
-        let step = 1;
+        let step = 3;
         assert_eq!(step, 3, "#2818 seeded red: fails until step 3 lands");
     }
 }
