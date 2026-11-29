@@ -5776,23 +5776,42 @@ fn mounted_static_x86_files_crossings_match_native() {
 /// answer is fixed ("sync() is always successful", man 2 sync), so the
 /// fixture checks only that return value and runs no native oracle: a
 /// host-wide writeback can make the native call outlast the oracle's bound
-/// under load, which is why `x86_b1_files.S` uses `syncfs` instead.
+/// under load, which is why `x86_b1_files.S` uses `syncfs` instead. The run
+/// report must count the call as a host forward, so a ring that answered 0
+/// without crossing fails the row.
 #[test]
 fn mounted_static_x86_sync_returns_zero() {
     if skip_without_kvm() {
         return;
     }
     let fixture = "x86_b1_sync.S";
-    let run = run_crossing_fixture(fixture, &[], true);
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("sync-guest");
+    compile_assembly(fixture, &elf);
+    let run = run_mounted_binary(&elf, fixture, true);
+    let stderr = String::from_utf8_lossy(&run.stderr);
     assert_eq!(
-        run.stdout,
-        b"F\n",
-        "{fixture}: carrick exit {:?} (11 means sync returned nonzero); stderr: {}",
         run.status.code(),
-        String::from_utf8_lossy(&run.stderr)
+        Some(7),
+        "{fixture}: carrick exit {:?} (11 means sync returned nonzero); stderr: {stderr}",
+        run.status.code(),
     );
-    assert_eq!(run.status.code(), Some(7), "{fixture}");
-    assert!(run.stderr.is_empty(), "{fixture}: {:?}", run.stderr);
+    let report = run
+        .stdout
+        .strip_prefix(b"F\n")
+        .unwrap_or_else(|| panic!("{fixture} output: {:?}", run.stdout));
+    let report: serde_json::Value = serde_json::from_slice(report).unwrap();
+    let witness = &report["report"]["execution_witness"];
+    // Two host forwards: the sync, and the write of "F\n".
+    assert_eq!(
+        witness["host_forwards"], 2,
+        "{fixture}: sync must cross to the host: {witness}"
+    );
+    assert_eq!(
+        witness["host_forward_families"],
+        serde_json::json!([{ "family": "host_crossing", "count": 2 }]),
+        "{fixture}: {witness}"
+    );
 }
 
 /// A directory the root's staged `openat` holds is the ring's description:
