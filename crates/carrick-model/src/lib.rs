@@ -198,7 +198,7 @@ pub mod ledger;
 #[cfg(any(test, feature = "std"))]
 pub mod mutant;
 #[cfg(test)]
-mod slot_custody;
+mod service_park_slot;
 #[cfg(test)]
 mod toy;
 
