@@ -302,6 +302,11 @@ fn boot_program_carrier_with_inventory(
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_vmm_kvm::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root.thread()),
+            )
+            .expect("issued root namespace identity"),
         })
         .expect("bind issued root");
     carrier

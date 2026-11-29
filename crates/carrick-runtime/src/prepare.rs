@@ -2191,6 +2191,19 @@ impl PreparedRun {
                                 lifecycle_page: 0,
                                 control_slot: 0,
                             },
+                            visible: carrick_vmm_kvm::cpl0_boot::VisibleRootIdentity::of_namespace(
+                                carrick_kernel::namespace::pid::ns_visible_task_pid(
+                                    root_context.task(),
+                                ),
+                                carrick_kernel::namespace::pid::ns_visible_thread_tid(
+                                    root_context.thread(),
+                                ),
+                            )
+                            .ok_or_else(|| {
+                                RuntimeError::Unsupported(
+                                    "x86 run root has no PID-namespace identity".into(),
+                                )
+                            })?,
                         },
                     )?;
                     let limits = carrick_vmm_kvm::cpl0_boot::InitialReservationLimits {

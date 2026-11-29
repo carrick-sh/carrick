@@ -94,6 +94,11 @@ pub fn bind_issued_root(
                 lifecycle_page: 0,
                 control_slot: 0,
             },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root.thread()),
+            )
+            .expect("root namespace identity"),
         })
         .map_err(|error| error.to_string())
 }
