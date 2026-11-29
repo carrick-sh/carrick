@@ -44,9 +44,25 @@ pub struct RunControl(AtomicU8);
 impl RunControl {
     const KICK: u8 = 1;
     const IRQ: u8 = 2;
+    const HANDOFF: u8 = 4;
 
     pub fn kick(&self) {
         self.0.fetch_or(Self::KICK, Ordering::Release);
+    }
+
+    /// Ask the run to give up what it holds at its next block boundary once
+    /// it has run a block in this call, stopping as [`Stop::Kicked`]. A run
+    /// that waits for what this run holds asks; the "has run a block" rule
+    /// is what keeps two runs that ask each other from both stopping before
+    /// either runs (a livelock with no progress).
+    pub fn request_handoff(&self) {
+        self.0.fetch_or(Self::HANDOFF, Ordering::Release);
+    }
+
+    /// Drop a hand-off request a run no longer holds anything for: the
+    /// run that takes what was asked for withdraws the stale request first.
+    pub fn withdraw_handoff(&self) {
+        self.0.fetch_and(!Self::HANDOFF, Ordering::AcqRel);
     }
 
     pub fn request_irq(&self) {
@@ -637,7 +653,7 @@ fn run_inner<X: ExecuteBlock>(
             break Stop::Budget;
         }
         if let Some(control) = control
-            && control.take(RunControl::KICK)
+            && (control.take(RunControl::KICK) || (blocks > 0 && control.take(RunControl::HANDOFF)))
         {
             break Stop::Kicked;
         }
@@ -764,7 +780,10 @@ fn run_inner<X: ExecuteBlock>(
                 BlockMemory::default()
             };
         let result = if chain_exit {
+            // A chained launch runs at least one block, so a hand-off
+            // request may end it too.
             let poll_mask = RunControl::KICK
+                | RunControl::HANDOFF
                 | if cpu.pstate.daif.irq_masked() {
                     0
                 } else {
