@@ -43,31 +43,48 @@ impl GuestProcessTarget {
     }
 }
 
-/// Bootstrap the sole initial task in either an ordinary adapter container
-/// or the exact already prepared launch container. Host identity observation
-/// remains at this one existing root-bootstrap boundary.
+/// Which container the sole initial task boots into.
+pub(crate) enum OneTaskRoot {
+    /// An ordinary adapter root in the reference-model container.
+    ReferenceModel,
+    /// An ordinary adapter root in the caller's container, so the root takes
+    /// that container's namespaces (its PID namespace makes it PID 1).
+    AdapterIn(Arc<crate::kernel::Container>),
+    /// The exact already prepared CPL0 launch container.
+    PreparedLaunch(Arc<crate::kernel::Container>),
+}
+
+/// Bootstrap the sole initial task in an ordinary adapter container, the
+/// caller's container, or the exact already prepared launch container. Host
+/// identity observation remains at this one existing root-bootstrap boundary.
 pub(crate) fn try_bootstrap_one_task_binding(
     host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
-    container: Option<Arc<crate::kernel::Container>>,
+    root: OneTaskRoot,
 ) -> Result<(crate::kernel::KernelTaskBinding, crate::kernel::MmId), crate::run_result::RuntimeError>
 {
     let observed_pid = i32::try_from(std::process::id())
         .map_err(|error| crate::run_result::RuntimeError::Configuration(error.to_string()))?;
     let registry_id = crate::thread::ThreadId::main_from_host_pid();
-    let bootstrap = match container {
-        Some(container) => crate::kernel::RootBootstrap::for_prepared_launch(
-            observed_pid,
-            registry_id,
-            "cpl0-prepared-launch".to_owned(),
-            container,
-            host_signal,
-        ),
-        None => crate::kernel::RootBootstrap::for_one_task_adapter(
+    let bootstrap = match root {
+        OneTaskRoot::PreparedLaunch(container) => {
+            crate::kernel::RootBootstrap::for_prepared_launch(
+                observed_pid,
+                registry_id,
+                "cpl0-prepared-launch".to_owned(),
+                container,
+                host_signal,
+            )
+        }
+        adapter => crate::kernel::RootBootstrap::for_one_task_adapter(
             observed_pid,
             registry_id,
             "one-task-dispatch-adapter".to_owned(),
             host_signal,
-        ),
+        )
+        .map(|bootstrap| match adapter {
+            OneTaskRoot::AdapterIn(container) => bootstrap.with_container(container),
+            OneTaskRoot::ReferenceModel | OneTaskRoot::PreparedLaunch(_) => bootstrap,
+        }),
     }
     .map_err(|error| {
         tracing::error!(%error, "cannot build initial kernel binding");
@@ -89,7 +106,8 @@ pub(crate) fn try_bootstrap_one_task_binding(
 pub(crate) fn bootstrap_one_task_binding(
     host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
 ) -> (crate::kernel::KernelTaskBinding, crate::kernel::MmId) {
-    try_bootstrap_one_task_binding(host_signal, None).expect("mandatory one-task kernel adapter")
+    try_bootstrap_one_task_binding(host_signal, OneTaskRoot::ReferenceModel)
+        .expect("mandatory one-task kernel adapter")
 }
 
 impl SyscallDispatcher {
@@ -1240,7 +1258,7 @@ mod tests {
     fn try_bootstrap_one_task_binding_succeeds() {
         let res = try_bootstrap_one_task_binding(
             Arc::new(carrick_hal::NullHostSignalBridge::default()),
-            None,
+            OneTaskRoot::ReferenceModel,
         );
         assert!(res.is_ok());
     }

@@ -1428,6 +1428,24 @@ impl Container {
         result
     }
 
+    /// Give this container its own PID namespace (`PidMode::Private`, the
+    /// `carrick run` default): claim a region in the carrier's kernel arena
+    /// and install it, so the root task that boots here is PID 1. Before
+    /// any task of the container runs.
+    pub fn install_private_pid_ns(&self) -> Result<(), crate::run_result::RuntimeError> {
+        let region = crate::namespace::pid::NsSharedRegion::allocate(
+            carrick_kernel_arena::arena::KernelArena::global(),
+        )
+        .map_err(|e| {
+            crate::run_result::RuntimeError::Configuration(format!(
+                "all 64 arena PID namespace slots are claimed: {e:?}"
+            ))
+        })?;
+        self.install_pid_ns(region).map_err(|_| {
+            crate::run_result::RuntimeError::Configuration("pid namespace already installed".into())
+        })
+    }
+
     /// The container's PID namespace region, `None` under `PidMode::Host`.
     pub fn pid_region(&self) -> Option<Arc<crate::namespace::pid::NsSharedRegion>> {
         self.pid_ns.get().cloned()

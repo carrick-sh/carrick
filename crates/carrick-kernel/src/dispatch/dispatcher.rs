@@ -193,6 +193,24 @@ impl SyscallDispatcher {
         Self::new_with_host_resolver(None, bridges)
     }
 
+    /// A dispatcher whose sole initial task boots inside `container`, so the
+    /// root takes that container's namespaces from its first instruction:
+    /// under a private PID namespace it is PID 1, as a `carrick run` root
+    /// and Docker's entrypoint are (#3339). The soft single-process carrier
+    /// boots its root through this.
+    pub fn with_bridges_in_container(
+        bridges: CarrierBridges,
+        container: Arc<crate::kernel::Container>,
+    ) -> Result<Self, crate::run_result::RuntimeError> {
+        let (kernel_binding, mm_id) = super::kernel_context::try_bootstrap_one_task_binding(
+            Arc::clone(&bridges.host_signal),
+            super::kernel_context::OneTaskRoot::AdapterIn(Arc::clone(&container)),
+        )?;
+        let mut dispatcher = Self::new_with_kernel_binding(None, bridges, kernel_binding, mm_id);
+        dispatcher.set_container(container);
+        Ok(dispatcher)
+    }
+
     fn new_with_host_resolver(
         snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
         bridges: CarrierBridges,
@@ -288,7 +306,7 @@ impl SyscallDispatcher {
     ) -> Result<Self, crate::run_result::RuntimeError> {
         let (kernel_binding, mm_id) = super::kernel_context::try_bootstrap_one_task_binding(
             Arc::clone(&bridges.host_signal),
-            Some(Arc::clone(&container)),
+            super::kernel_context::OneTaskRoot::PreparedLaunch(Arc::clone(&container)),
         )?;
         let mut dispatcher =
             Self::new_with_kernel_binding(snapshot, bridges, kernel_binding, mm_id);
