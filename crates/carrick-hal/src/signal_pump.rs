@@ -16,7 +16,7 @@
 //!     signal's bit into `PROC_PENDING` and `write()` one byte to a self-pipe.
 //!   - the **pump thread** (a normal daemon): blocks in `poll`/`read` on the
 //!     self-pipe; on each wake it drains and, only when a host signal or an
-//!     xsignal entry is pending ([`HostSignalWork`]), wakes the bound executors
+//!     xsignal entry is pending ([`HostSignalWork`](crate::signal_pump::HostSignalWork)), wakes the bound executors
 //!     so every in-guest vCPU leaves its run and re-checks host pending. A pass
 //!     that finds nothing (a host SIGCHLD, a binding's start) wakes nobody.
 //!
