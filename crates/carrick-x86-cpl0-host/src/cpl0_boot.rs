@@ -2113,12 +2113,13 @@ mod forward_execution_tests {
         );
     }
 
-    /// #3339: every publication of the run root's identity writes its
+    /// #3339: the initial and execution bindings write the run root's
     /// namespace view (PID 1, TID 1), never internal task 41. The initial
     /// binding's writes are checked before any later publication can
-    /// overwrite them, and the execution binding's after.
+    /// overwrite them, and the execution binding's after. The reservation
+    /// publication's write is witnessed by the mounted x86 row (M2).
     #[test]
-    fn root_identity_publications_carry_the_namespace_view_not_the_internal_id() {
+    fn root_identity_bind_writes_carry_the_namespace_view_not_the_internal_id() {
         for (pid, tid) in [
             (Some(1), Some(2)),
             (Some(0), Some(0)),

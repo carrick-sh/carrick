@@ -691,12 +691,10 @@ fn soft_cpu_runs_root_lifecycle_and_portal_through_production_dispatch() {
         "the MM portal must be bound to the carrier's one identity"
     );
     assert_eq!(entry.carrier, run.engine.vm().carrier().raw());
-    // The mapped control slot names the task loaded on the slot.
-    assert_eq!(
-        entry.control_visible_tid.map(u64::from),
-        Some(entry.task_tid),
-        "{entry:?}"
-    );
+    // The mapped control slot names the task loaded on the slot as its own
+    // PID namespace sees it: the root is TID 1 there (#3339), whatever its
+    // internal task key.
+    assert_eq!(entry.control_visible_tid, Some(1), "{entry:?}");
 
     // Teardown cleared the publication and retired both mappings: the
     // aperture holds no stage-2 window of this run's root any more.

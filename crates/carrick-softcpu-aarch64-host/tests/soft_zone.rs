@@ -101,6 +101,11 @@ const fn mov(rd: u32, rm: u32) -> u32 {
     0xaa00_0000 | (rm << 16) | (31 << 5) | rd
 }
 
+/// C6.2.240 ORR (shifted register): `orr xd, xn, xm`.
+const fn orr(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xaa00_0000 | (rm << 16) | (rn << 5) | rd
+}
+
 /// C6.2.4 ADD (shifted register): `add xd, xn, xm`.
 const fn add(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8b00_0000 | (rm << 16) | (rn << 5) | rd
@@ -590,7 +595,8 @@ const NR_GETPPID: u16 = 173;
 /// are, so `getpid` is 1, `getppid` 0 and `gettid` 1 (the oracle writes
 /// `1 0 1`). One run per call, each exiting with the call's raw return, so a
 /// wrong answer reads as the value the root saw rather than as a mask, and no
-/// register has to survive a `svc`.
+/// register has to survive a `svc`. `exit_group` keeps only the low byte, so
+/// a return above 255 exits 255 instead (a host-pid 257 must not read as 1).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_root_is_pid_1_of_its_namespace() {
@@ -601,9 +607,16 @@ fn soft_root_is_pid_1_of_its_namespace() {
         (NR_GETPPID, "getppid"),
         (NR_GETTID, "gettid"),
     ] {
-        let mut code = Vec::new();
-        code.push(movz(8, nr, 0));
-        code.push(A64_SVC_0);
+        let mut code = vec![
+            movz(8, nr, 0),
+            A64_SVC_0,
+            // x0 |= -(x0 >> 8 != 0): any return above 255 exits 255.
+            lsr(1, 0, 8),
+            cmp(1, 31),
+            cset_ne(2),
+            neg(3, 2),
+            orr(0, 0, 3),
+        ];
         exit_with_x0(&mut code);
         let (run, _) = run(&build_elf(&code, &[]), "/pid-1", None);
         println!(
