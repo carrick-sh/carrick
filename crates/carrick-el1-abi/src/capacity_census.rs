@@ -153,10 +153,14 @@ const SAMPLE_WORDS: usize = 1 + FORK_REFUSAL_SAMPLE_BYTES / 8;
 pub struct ForkRefusalCensus {
     /// Refusals by `[stage ordinal][outcome]`.
     pub counts: [[AtomicU64; ForkRefusalOutcome::COUNT]; NativeForkStage::COUNT],
-    /// Every fork error that reached the guest-facing boundary, by outcome:
-    /// typed refusals and bare errors alike. A stage row may later be
-    /// rerun (a grown table answers `Busy`), so this, not the stage rows,
-    /// is the population of fork answers.
+    /// Every failed fork attempt, by outcome: typed refusals and bare
+    /// errors alike, including the "not now" attempts the fork retains and
+    /// reruns.
+    pub attempts: [AtomicU64; ForkRefusalOutcome::COUNT],
+    /// Every errno a fork answered the guest, by outcome, counted once at
+    /// the one return that answers it. A retained attempt that later
+    /// succeeds counts here never, so this, not the stage rows or
+    /// [`Self::attempts`], is the population of fork errnos.
     pub finals: [AtomicU64; ForkRefusalOutcome::COUNT],
     /// The part of [`Self::finals`] that carried no typed refusal, so no
     /// stage row names it.
@@ -192,6 +196,7 @@ impl ForkRefusalCensus {
         Self {
             counts: [const { [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT] };
                 NativeForkStage::COUNT],
+            attempts: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
             finals: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
             untyped: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
             rows: [const { [const { AtomicU64::new(0) }; SAMPLE_WORDS] }; FORK_REFUSAL_SAMPLES],
@@ -226,8 +231,13 @@ impl ForkRefusalCensus {
         row[0].store(writer.len as u64 + 1, Ordering::Release);
     }
 
-    /// Count one fork answer at the guest-facing boundary; `typed` is false
-    /// when it carried no stage.
+    /// Count one failed fork attempt, retained or answered.
+    pub fn record_attempt(&self, outcome: ForkRefusalOutcome) {
+        self.attempts[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one errno a fork answered the guest; `typed` is false when it
+    /// carried no stage.
     pub fn record_final(&self, outcome: ForkRefusalOutcome, typed: bool) {
         self.finals[outcome as usize].fetch_add(1, Ordering::Relaxed);
         if !typed {
@@ -264,10 +274,17 @@ impl ForkRefusalCensus {
             target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         for (target, source) in self
-            .finals
+            .attempts
             .iter()
+            .chain(&self.finals)
             .chain(&self.untyped)
-            .zip(source.finals.iter().chain(&source.untyped))
+            .zip(
+                source
+                    .attempts
+                    .iter()
+                    .chain(&source.finals)
+                    .chain(&source.untyped),
+            )
         {
             target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -661,15 +678,18 @@ mod tests {
         let census = ForkRefusalCensus::new();
         census.record_final(ForkRefusalOutcome::NoMemory, true);
         census.record_final(ForkRefusalOutcome::Again, false);
-        census.record_final(ForkRefusalOutcome::NotNow, true);
+        census.record_attempt(ForkRefusalOutcome::NotNow);
+        census.record_attempt(ForkRefusalOutcome::Other);
         let load = |row: &[AtomicU64; ForkRefusalOutcome::COUNT]| {
             row.each_ref().map(|count| count.load(Ordering::Relaxed))
         };
-        assert_eq!(load(&census.finals), [1, 1, 1, 0]);
+        assert_eq!(load(&census.attempts), [1, 0, 0, 1]);
+        assert_eq!(load(&census.finals), [0, 1, 1, 0]);
         assert_eq!(load(&census.untyped), [0, 1, 0, 0]);
         let copy = ForkRefusalCensus::new();
         copy.copy_from(&census);
-        assert_eq!(load(&copy.finals), [1, 1, 1, 0]);
+        assert_eq!(load(&copy.attempts), [1, 0, 0, 1]);
+        assert_eq!(load(&copy.finals), [0, 1, 1, 0]);
         assert_eq!(load(&copy.untyped), [0, 1, 0, 0]);
     }
 
