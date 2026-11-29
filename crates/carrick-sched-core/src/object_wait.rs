@@ -2506,20 +2506,43 @@ impl ServiceParkCustody {
         Ok(())
     }
 
-    /// An `execve` service reached `ExecPrepared`: from here the old image
-    /// never returns to EL0 (the successor runs, or the process closes), so
-    /// nothing is owed back to the old image's owner. Settle the slot while
-    /// the exec still owns the record, before its close handoff: a borrowed
-    /// replay receipt (a caught signal's handler calling `execve` over an
-    /// interrupted munmap, #3043) is dropped, and must be the exact receipt;
-    /// it owns no pin. A minted custody has nothing left. An adopted
-    /// operation owns an endpoint pin only its adapter can release, so its
-    /// owner cancels it first and this only checks the slot is empty. After
-    /// this, no caller returns custody (#3256 round 21, Codex P0-1).
+    /// Whether the slot still holds the exact operation an adopting custody
+    /// adopted, installed and unlinked: its owner may then cancel it. Any
+    /// other custody adopted nothing, and answers `Ok`.
     ///
     /// # Safety
     /// As [`Self::resume`].
-    pub unsafe fn settle_for_exec<C: Copy + Send + Sync + zerocopy::FromZeros>(
+    pub unsafe fn authenticate_adopted<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        self,
+        rec: &ZoneRecord<C>,
+    ) -> Result<(), ServiceCustodyError> {
+        match self {
+            Self::Adopted(adopted)
+                if rec.object.queue.load(Ordering::Acquire) != 0
+                    || rec.installed_identity() != Some(adopted.identity) =>
+            {
+                Err(ServiceCustodyError::Foreign)
+            }
+            Self::Adopted(_) | Self::Minted(_) | Self::Borrowed(_) => Ok(()),
+        }
+    }
+
+    /// The old image never returns to EL0: an `execve` service reached
+    /// `ExecPrepared` (the successor runs, or the process closes), an exec
+    /// was cancelled (it retires or exits by its fatal signal), or the
+    /// service's group is exiting. Nothing is owed back to the old image's
+    /// owner. Settle the slot while the lane still owns the record, before
+    /// any handoff: a borrowed replay receipt (a caught signal's handler
+    /// calling `execve` over an interrupted munmap, #3043, or any service an
+    /// `exit_group` ends) is dropped, and must be the exact receipt; it owns
+    /// no pin. A minted custody has nothing left. An adopted operation owns
+    /// an endpoint pin only its adapter can release, so its owner cancels it
+    /// first ([`Self::authenticate_adopted`]) and this only checks the slot
+    /// is empty. After this, no caller returns custody (#3256 round 22).
+    ///
+    /// # Safety
+    /// As [`Self::resume`].
+    pub unsafe fn settle_terminal<C: Copy + Send + Sync + zerocopy::FromZeros>(
         self,
         rec: &ZoneRecord<C>,
     ) -> Result<(), ServiceCustodyError> {

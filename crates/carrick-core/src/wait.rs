@@ -345,10 +345,9 @@ pub fn return_adopted_service_operation<C: carrick_core_abi::EntryContext>(
     unsafe { custody.return_to_owner(rec) }.map_err(ServiceCustodyRefusal::Custody)
 }
 
-/// Settle a prepared exec's custody under the lane's exact record, before
-/// its close handoff: the old image's borrowed replay receipt is dropped,
-/// and an adopted operation (cancelled by its owner first) is gone.
-pub fn settle_exec_service_operation<C: carrick_core_abi::EntryContext>(
+/// Authenticate an adopting custody's exact operation under the lane's exact
+/// record before its owner cancels it.
+pub fn authenticate_adopted_service_operation<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
     slot: SlotId,
     expected: ThreadIdentity,
@@ -356,7 +355,23 @@ pub fn settle_exec_service_operation<C: carrick_core_abi::EntryContext>(
 ) -> Result<(), ServiceCustodyRefusal> {
     let rec = lane_record(zone, slot, expected)?;
     // SAFETY: the lane's exact record/MM custody was checked above.
-    unsafe { custody.settle_for_exec(rec) }.map_err(ServiceCustodyRefusal::Custody)
+    unsafe { custody.authenticate_adopted(rec) }.map_err(ServiceCustodyRefusal::Custody)
+}
+
+/// Settle a service's custody for good under the lane's exact record, before
+/// any handoff, when the old image never returns to EL0 (a prepared or
+/// cancelled exec, an exiting group): the old image's borrowed replay
+/// receipt is dropped, and an adopted operation (cancelled by its owner
+/// first) is gone.
+pub fn settle_terminal_service_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    custody: carrick_sched_core::object_wait::ServiceParkCustody,
+) -> Result<(), ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { custody.settle_terminal(rec) }.map_err(ServiceCustodyRefusal::Custody)
 }
 
 /// Restore an owned adapter token while the execution lane exclusively owns
