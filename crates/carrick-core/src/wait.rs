@@ -303,9 +303,24 @@ pub fn take_service_park_operation<C: carrick_core_abi::EntryContext>(
     unsafe { custody.take(rec) }.map_err(ServiceCustodyRefusal::Custody)
 }
 
+/// Give back a native service park's token whose park did not happen, under
+/// the lane's exact record: an adopted operation goes back on the slot, a
+/// minted token is dropped, and a borrowed replay receipt is put back.
+pub fn untake_service_park_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    custody: carrick_sched_core::object_wait::ServiceParkCustody,
+    operation: OperationToken,
+) -> Result<(), ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { custody.untake(rec, operation) }.map_err(ServiceCustodyRefusal::Custody)
+}
+
 /// Settle a resumed native service's custody under the lane's exact record:
-/// an adopted operation stays installed with its owner's interruption, and a
-/// minted token is consumed.
+/// an adopted operation stays installed with its owner's interruption, a
+/// minted token is consumed, and a borrowed replay receipt is put back.
 pub fn resume_service_park_operation<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
     slot: SlotId,

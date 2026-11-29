@@ -1404,9 +1404,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(outcome)
     }
 
-    /// Take this record's retained delivery, putting back on the record the
-    /// operation the delivery held while its frame copy was parked. A record
-    /// that cannot take it back is broken custody (`Stale`).
+    /// Take this record's retained delivery. The replay receipt its frame
+    /// copy's service borrowed is already back on the record.
     #[inline(never)]
     pub(crate) fn take_pending_signal_delivery(
         &mut self,
@@ -1416,18 +1415,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(None);
         };
         let resources = task.native_mut().resources_mut();
-        let Some(mut pending) = resources.pending_signal_deliveries.remove(&self.record) else {
+        let Some(pending) = resources.pending_signal_deliveries.remove(&self.record) else {
             return Ok(None);
         };
-        if let Some(operation) = pending.borrowed_operation.take() {
-            carrick_core::wait::restore_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                operation,
-            )
-            .map_err(|_| NativeProcessError::Stale)?;
-        }
         // A terminal cancellation outranks a delivery retained for its frame
         // supply (#3018). Replaying it would skip the fatal signal's own
         // selection and request again the supply the cancellation discards,
@@ -1496,7 +1486,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 return Err(NativeProcessError::Stale);
             };
-            let mut retained = Box::new(PendingSignalDelivery::new(
+            let retained = Box::new(PendingSignalDelivery::new(
                 expected_host,
                 sig,
                 info.take(),
@@ -1504,35 +1494,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 saved_mask,
                 thread_blocked,
             ));
-            // A caught signal's handler borrows execution while the wait it
-            // interrupted keeps its replay operation on the record. The frame
-            // copy's park needs the record's operation slot for its own
-            // service token, so the retained delivery holds the borrowed one
-            // until it reruns. Custody moves under the graph lock that
-            // publishes the delivery: a sibling's close then drops both
-            // together. An adapter's operation (an IPC pin) is not borrowed:
-            // its owner retires it, and the frame copy's service parks under
-            // it (`ServiceParkCustody::Adopted`, #3247).
-            let record = self.source.zone.record(self.record.id);
-            if record
-                .object_operation_kind()
-                .is_some_and(carrick_sched_core::object_wait::OperationKind::replays_syscall)
-            {
-                match carrick_core::wait::take_object_operation(
-                    self.source.zone,
-                    self.source.slot,
-                    record.identity(),
-                ) {
-                    Ok(operation) => retained.borrowed_operation = operation,
-                    Err(_) => {
-                        drop(graph);
-                        if let SignalCopyDeferral::Supply { fault, sequence } = deferral {
-                            self.service.cancel_copyout_fault(fault.address, sequence);
-                        }
-                        return Err(NativeProcessError::Stale);
-                    }
-                }
-            }
+            // A wait the caught signal interrupted may keep its replay
+            // receipt on the record. The frame copy's service borrows it in
+            // its own custody (`ServiceParkCustody::Borrowed`, #3247) and
+            // gives it back at resume, as for any service that runs before
+            // a replayed syscall.
             resources
                 .pending_signal_deliveries
                 .insert(self.record, retained);
@@ -2963,10 +2929,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             );
         }
         // The running record's slot decides the park's custody; nothing else
-        // installs an operation on it while this lane holds it. A replay
-        // receipt or another request's token here is broken custody: the
-        // signal frame borrows replays before it publishes, and one row
-        // owns a member's service token.
+        // installs an operation on it while this lane holds it. Another
+        // owner's operation is adopted, a replay receipt is borrowed, and
+        // another request's native token is broken custody: one row owns a
+        // member's service token.
         let custody = ServiceParkCustody::decide(
             self.source.zone.record(self.record.id),
             self.record.id,
@@ -3177,21 +3143,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .map(|pending| pending.custody)
     }
 
-    /// Whether this member's pending service parks under the operation that
-    /// was already installed on its record when the row was published.
-    fn adopts_installed_operation(&self) -> bool {
-        self.service_custody()
-            .is_some_and(ServiceParkCustody::is_adopted)
-    }
-
     /// The park's token, from the one take-or-mint owner: the adopted
     /// operation, or this request's own token. Anything else installed is
-    /// broken custody, never a second token.
+    /// broken custody, never a second token. The custody comes back with it:
+    /// a completion consumed under the park removes the row, and a park that
+    /// did not happen still gives its take back to that custody.
     #[inline(never)]
     fn take_preparation_operation(
         &self,
         _request: &ServiceRequest,
-    ) -> Result<OperationToken, NativeProcessError> {
+    ) -> Result<(OperationToken, ServiceParkCustody), NativeProcessError> {
         let custody = self.service_custody().ok_or(NativeProcessError::Stale)?;
         carrick_core::wait::take_service_park_operation(
             self.source.zone,
@@ -3199,6 +3160,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.source.zone.record(self.record.id).identity(),
             custody,
         )
+        .map(|token| (token, custody))
         .map_err(|refusal| match refusal {
             carrick_core::wait::ServiceCustodyRefusal::Binding => NativeProcessError::Stale,
             carrick_core::wait::ServiceCustodyRefusal::Custody(_) => {
@@ -3211,22 +3173,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     #[inline(never)]
     fn restore_preparation_operation(
         &self,
+        custody: ServiceParkCustody,
         operation: OperationToken,
     ) -> Result<(), NativeProcessError> {
-        if self.adopts_installed_operation() {
-            carrick_core::wait::restore_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                operation,
-            )
-            .map_err(|_| {
-                NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::AdapterOperationRestore,
-                )
-            })?;
-        }
-        Ok(())
+        // The one custody owner gives the take back: an adopted operation
+        // returns to the slot, a minted token is dropped, and a borrowed
+        // replay receipt is put back for its syscall's rerun.
+        carrick_core::wait::untake_service_park_operation(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+            custody,
+            operation,
+        )
+        .map_err(|_| {
+            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::AdapterOperationRestore)
+        })
     }
 
     // The caller retains the request snapshot through nested completion. Borrow
@@ -3248,8 +3210,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 NativeServiceQuarantine::HostCompletionQueue,
             ));
         }
-        let adopted = self.adopts_installed_operation();
-        let token = self.take_preparation_operation(request)?;
+        let (token, custody) = self.take_preparation_operation(request)?;
+        #[cfg(test)]
+        take_to_park_window::run();
         let entry = match request.operation {
             _ if self
                 .runtime
@@ -3368,8 +3331,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     && completion.is_none()
                     && !deferred
                     && self.host_requested_current();
-                if adopted || host_contended || deferred {
+                if host_contended || deferred {
                     self.retain_record_operation(operation)?;
+                } else {
+                    // No park and nothing retained: an adopted operation or
+                    // a borrowed replay receipt goes back to its owner.
+                    self.restore_preparation_operation(custody, operation)?;
                 }
                 if host_contended {
                     return Ok(self.yield_service_checkpoint_as(entry)?);
@@ -3571,11 +3538,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         } else {
             self.park_service(&request, false)
         };
-        // A finished service hands an adopted operation back to its owner
-        // with the interruption its wait ended with (Codex P0-2 on #3256);
-        // one that parked again keeps its row and its custody.
+        // A finished service hands an adopted operation or a borrowed replay
+        // receipt back to its owner with the interruption its wait ended
+        // with (Codex P0-2 on #3256); one that parked again keeps its row
+        // and its custody.
         if result.is_ok()
-            && custody.is_adopted()
+            && custody.returns_to_owner()
             && !self.runtime.graph.lock().has_member_wait(&self.record)
             && carrick_core::wait::return_adopted_service_operation(
                 self.source.zone,
@@ -3641,7 +3609,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .map_err(|_| NativeProcessError::Stale)?,
             ),
         };
-        let operation = self.take_preparation_operation(request)?;
+        let (operation, custody) = self.take_preparation_operation(request)?;
         let park = match &enrollment {
             Some(enrollment) => enrollment.owner_request(operation),
             None => match wait.cause() {
@@ -3654,7 +3622,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     ) {
                         Ok(park) => park,
                         Err(operation) => {
-                            self.restore_preparation_operation(operation)?;
+                            self.restore_preparation_operation(custody, operation)?;
                             return Err(NativeProcessError::Stale);
                         }
                     }
@@ -3667,13 +3635,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     ) {
                         Ok(park) => park,
                         Err(operation) => {
-                            self.restore_preparation_operation(operation)?;
+                            self.restore_preparation_operation(custody, operation)?;
                             return Err(NativeProcessError::Stale);
                         }
                     }
                 }
                 _ => {
-                    self.restore_preparation_operation(operation)?;
+                    self.restore_preparation_operation(custody, operation)?;
                     return Err(NativeProcessError::Stale);
                 }
             },
@@ -3740,7 +3708,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(NativeResume::Left(None))
             }
             Err((ObjectWaitError::Changed, operation)) => {
-                self.restore_preparation_operation(operation)?;
+                self.restore_preparation_operation(custody, operation)?;
                 self.finish_owner_wait(request)
             }
             Err((ObjectWaitError::Occupied, operation)) if self.host_requested_current() => {
@@ -3750,7 +3718,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(self.yield_service_checkpoint()?)
             }
             Err((_, operation)) => {
-                self.restore_preparation_operation(operation)?;
+                self.restore_preparation_operation(custody, operation)?;
                 Err(NativeProcessError::ServiceQuarantined(
                     NativeServiceQuarantine::OwnerWaitParkRefused,
                 ))
@@ -3935,7 +3903,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ),
             );
         }
-        let token = self.take_preparation_operation(request)?;
+        let (token, custody) = self.take_preparation_operation(request)?;
         let entry = self.service_owner_entry(request);
         let mut save_context_ran = false;
         let mut cancelled = false;
@@ -4002,14 +3970,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
             Err((error, operation)) => {
                 if let Some(reason) = failure {
-                    self.restore_preparation_operation(operation)?;
+                    self.restore_preparation_operation(custody, operation)?;
                     return self.abort_unpublished_service(
                         *request,
                         NativeProcessError::ServiceQuarantined(reason),
                     );
                 }
                 if cancelled {
-                    self.restore_preparation_operation(operation)?;
+                    self.restore_preparation_operation(custody, operation)?;
                     return self
                         .cancel_unpublished_service(request)
                         .map(NoticeParkOutcome::Resumed);
@@ -4019,7 +3987,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     {
                         pending.notice_wait = None;
                     }
-                    if let Err(error) = self.restore_preparation_operation(operation) {
+                    if let Err(error) = self.restore_preparation_operation(custody, operation) {
                         notice.abort_on_error();
                         return Err(error);
                     }
@@ -4039,7 +4007,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         self.yield_service_checkpoint_as(entry)?,
                     ));
                 }
-                self.restore_preparation_operation(operation)?;
+                self.restore_preparation_operation(custody, operation)?;
                 Err(NativeProcessError::ServiceQuarantined(
                     NativeServiceQuarantine::NoticeParkRefused(error),
                 ))
@@ -5100,6 +5068,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 service_protocol_error(error, NativeServiceQuarantine::WaitCompletionBusy)
             })?;
         pending.request = next;
+        // The custody's own token names the request it now parks for.
+        pending.custody = pending
+            .custody
+            .for_request(self.record.id, next.identity.sequence);
         pending.wait = Some(wait);
         self.runtime
             .graph
@@ -5699,6 +5671,44 @@ mod exception_tests {
             ),
         ] {
             assert_eq!(native_exception_signal(kind), expected);
+        }
+    }
+}
+
+/// A test hook between a service park's take and its park (#3247, Fable P0-3
+/// on #3256): the window in which the record's slot no longer names the
+/// park's operation and nothing is linked yet.
+#[cfg(test)]
+pub(crate) mod take_to_park_window {
+    use std::boxed::Box;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+    std::thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` inside the next take-to-park window on this thread, then
+    /// `body`. The hook is cleared before this returns.
+    pub(crate) fn with<'a, R>(hook: impl FnOnce() + 'a, body: impl FnOnce() -> R) -> R {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                HOOK.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        let hook: Box<dyn FnOnce() + 'a> = Box::new(hook);
+        // SAFETY: `Clear` drops the hook before `'a` ends, whether `body`
+        // ran it or not, so it never outlives what it borrows.
+        let hook: Hook = unsafe { core::mem::transmute(hook) };
+        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+        let _clear = Clear;
+        body()
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
         }
     }
 }
