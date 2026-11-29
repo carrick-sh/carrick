@@ -166,6 +166,15 @@ impl Frames {
         Ok(size)
     }
 
+    /// The process entry boundary plus the adapter closure it calls through
+    /// `&mut dyn FnMut` (#3336). Each call site's dispatch closure inlines
+    /// into its `with_admitted_process` adapter, so that frame is live
+    /// beneath the boundary on every chain that enters a process.
+    fn process_entry(&self) -> Result<usize, String> {
+        Ok(self.required("::aarch64_process::with_process_entry::")?
+            + self.maximum("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"))
+    }
+
     fn sum(&self, fragments: &[&str]) -> usize {
         fragments
             .iter()
@@ -190,7 +199,7 @@ impl Frames {
             + self
                 .required("::dispatch::dispatch_syscall::")?
                 .max(self.required("::dispatch::arm_signal_user_return::")?)
-            + self.required("::aarch64_process::with_process_entry::")?
+            + self.process_entry()?
             + self
                 .maximum("::dispatch_arm_syscall_with_native_process::_$u7b$$u7b$closure")
                 .max(self.maximum("::dispatch::fallback_or_refuse_arm_process_call::"))
@@ -279,12 +288,12 @@ impl Frames {
             + self.required("::dispatch::arm_native_service_exit::")?
             + self.maximum("::dispatch::native_service_user_return::")
             + self.required("::dispatch::arm_signal_user_return::")?
-            + self.required("::aarch64_process::with_process_entry::")?
+            + self.process_entry()?
             + delivery;
         let _copyout = self.required("::finish_copyout::")?;
         let service = (entry
             + self.required("::dispatch::arm_native_service_exit::")?
-            + self.required("::aarch64_process::with_process_entry::")?
+            + self.process_entry()?
             + self.maximum("::begin_service::")
             + self.required("::begin_service_inner::")?)
         .max(resume + self.maximum("::resume_service::"))
@@ -410,7 +419,7 @@ impl Frames {
             + self.maximum("::dispatch::arm_deliver_declined_fault_signal::")
             + self.maximum("::dispatch::arm_deliver_declined_fault_signal_with::")
             + self.maximum("::aarch64_process::deliver_declined_fault_signal_with::")
-            + self.required("::aarch64_process::with_process_entry::")?;
+            + self.process_entry()?;
         // `fork_reserved` folds into `fork_owned`; should it ever be emitted
         // on its own, both frames are live across every fork callee.
         let fork = self.required("::fork_owned::")? + self.maximum("::fork_reserved::");
@@ -502,7 +511,7 @@ impl Frames {
                 "native service admission",
                 entry
                     + self.required("::dispatch::arm_native_service_exit::")?
-                    + self.required("::aarch64_process::with_process_entry::")?
+                    + self.process_entry()?
                     + self.maximum("::begin_service::")
                     + self.required("::begin_service_inner::")?
                     + self.required("::prepare_service_inner::")?
@@ -559,7 +568,7 @@ impl Frames {
                 "native service refusal",
                 entry
                     + self.required("::dispatch::arm_native_service_exit::")?
-                    + self.required("::aarch64_process::with_process_entry::")?
+                    + self.process_entry()?
                     + self.maximum("::arm_native_service_exit::_$u7b$$u7b$closure")
                     + self.required("::settle_service_exit::")?
                     + self.maximum("::yield_service_checkpoint::").max(
