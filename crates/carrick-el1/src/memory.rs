@@ -4402,6 +4402,138 @@ mod tests {
             }
         }
 
+        /// #3259: a delegated anonymous call whose metadata provisioning
+        /// meets a live peer thread holding the bank publication window is
+        /// "not now" on that window: the serving call answers
+        /// `Contended(Metadata)` and the parked call's reprobe names the same
+        /// cause, never a forward (which the x86 staged-file adapter answers
+        /// as ENOSYS) or a refusal. Once the peer closes the window, the
+        /// call provisions a bank and is served. Both ISAs' call views.
+        #[test]
+        fn two_isa_held_bank_window_parks_the_call_on_metadata() {
+            use carrick_guest_arch::{GuestIsa, UserVa};
+            use carrick_sched_core::SlotId;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+                let spaces = AddressSpaces::new();
+                let table = table();
+                let task = mm(&spaces, &table, 33, true);
+                let counters = Counters::new();
+                let key = task.key;
+                let storage = one_bank_storage();
+                let leaves = || {
+                    counters
+                        .anonymous_leaves
+                        .iter()
+                        .map(|leaf| leaf.load(Ordering::Relaxed))
+                        .collect::<std::vec::Vec<_>>()
+                };
+                let args = mmap_fixed(ARENA, 0x1000);
+                let frame = || {
+                    let native = AnonymousCall::new(
+                        carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                        args,
+                        0,
+                        SlotId::from_index(7).unwrap(),
+                        UserVa::new(0x40004),
+                    );
+                    let mut arm = TrapFrame {
+                        elr: 0x40004,
+                        ..TrapFrame::default()
+                    };
+                    arm.x[8] = SYS_MMAP;
+                    arm.x[..6].copy_from_slice(&args);
+                    (native, arm)
+                };
+                let invoke = || {
+                    let (mut native, mut arm) = frame();
+                    let call: &mut dyn AnonymousCallView = match isa {
+                        GuestIsa::Aarch64 => &mut arm,
+                        GuestIsa::X86_64 => &mut native,
+                    };
+                    serve_delegated_anonymous_for_origin(
+                        call,
+                        &counters,
+                        &task.task,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                        &*table,
+                        &mut Editor::over(RangeBacking::Empty),
+                        NativeMapping {
+                            file: None,
+                            origin: ServiceOrigin::Initial,
+                        },
+                        &storage,
+                    )
+                };
+                let reprobe = || {
+                    let (native, arm) = frame();
+                    let call: &dyn AnonymousCallView = match isa {
+                        GuestIsa::Aarch64 => &arm,
+                        GuestIsa::X86_64 => &native,
+                    };
+                    probe_parked_anonymous_edit(
+                        call,
+                        &task.task,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                        &*table,
+                        spaces.find(key).unwrap(),
+                        ReservationMm::new(key).unwrap(),
+                        7,
+                        ServiceOrigin::Initial,
+                        &storage,
+                    )
+                };
+                let (held_tx, held_rx) = channel::<()>();
+                let (close_tx, close_rx) = channel::<()>();
+                std::thread::scope(|scope| {
+                    let peer_table = &*table;
+                    let peer = scope.spawn(move || {
+                        let waiters = None::<
+                            carrick_sched_core::spaces::notification::SpaceReleaseVenue<
+                                '_,
+                                carrick_sched_core::ThreadCtx,
+                            >,
+                        >;
+                        let window = peer_table
+                            .open_bank_window_for_test(&waiters)
+                            .expect("the peer opens the bank window");
+                        held_tx.send(()).unwrap();
+                        close_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(window);
+                    });
+                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Metadata),
+                        "{isa:?}: a held window is not now, leaves={:?}",
+                        leaves()
+                    );
+                    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    assert_eq!(
+                        reprobe(),
+                        Some(Some(SpaceWaitCause::Metadata)),
+                        "{isa:?}: the reprobe parks on the window too"
+                    );
+                    close_tx.send(()).unwrap();
+                    peer.join().unwrap();
+                });
+                assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                assert_eq!(
+                    invoke(),
+                    DelegatedAnonymous::Served,
+                    "{isa:?}: provisioned once the window closed, leaves={:?}",
+                    leaves()
+                );
+                assert_eq!(
+                    leaves().iter().sum::<u64>(),
+                    0,
+                    "{isa:?}: nothing left the ring"
+                );
+            }
+        }
+
         /// Both native call views enter the same reservation transaction. The
         /// peer observes committed permissions/ranges, not a copied VMA model.
         #[test]
