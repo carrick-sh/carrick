@@ -121,9 +121,17 @@ pub use notification::{inject_root_busy_once, release_injected_root_busy};
 static INJECT_PREPARED_CONFLICT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
-#[cfg(feature = "test-support")]
+// The image arms the next proposal on any slot (its hypercall knows no MM).
+#[cfg(all(feature = "test-support", target_os = "none"))]
 static INJECT_METADATA_REQUIRED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+// A host test arms only the proposals of its own thread: host tests share
+// one process, and a global flag is taken by whichever test proposes next.
+#[cfg(all(feature = "test-support", not(target_os = "none")))]
+std::thread_local! {
+    static INJECT_METADATA_REQUIRED: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
 
 /// Hold the next proposal at the shared prepared-conflict check.
 #[cfg(feature = "test-support")]
@@ -150,16 +158,28 @@ pub fn release_injected_prepared_conflict() -> bool {
 }
 
 /// Make the next shared proposal request synchronous metadata provision.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", target_os = "none"))]
 pub fn inject_metadata_required_once() -> bool {
     INJECT_METADATA_REQUIRED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
 }
 
-#[cfg(feature = "test-support")]
+/// Make this thread's next shared proposal request synchronous metadata
+/// provision.
+#[cfg(all(feature = "test-support", not(target_os = "none")))]
+pub fn inject_metadata_required_once() -> bool {
+    !INJECT_METADATA_REQUIRED.with(|armed| armed.replace(true))
+}
+
+#[cfg(all(feature = "test-support", target_os = "none"))]
 fn take_injected_metadata_required() -> bool {
     INJECT_METADATA_REQUIRED.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(all(feature = "test-support", not(target_os = "none")))]
+fn take_injected_metadata_required() -> bool {
+    INJECT_METADATA_REQUIRED.with(|armed| armed.replace(false))
 }
 
 const ROOTS: usize = carrick_sched_core::spaces::ADDRESS_SPACES;

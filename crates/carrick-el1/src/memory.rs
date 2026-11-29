@@ -1998,7 +1998,14 @@ pub fn serve_delegated_mapping<
 ) -> DelegatedAnonymous {
     let slot = frame.slot().map_or(u32::MAX, |slot| slot.index() as u32);
     let served = serve_delegated_anonymous_for_origin(
-        frame, counters, current, spaces, table, editor, mapping,
+        frame,
+        counters,
+        current,
+        spaces,
+        table,
+        editor,
+        mapping,
+        &crate::alloc::GLOBAL_ALLOCATOR,
     );
     // A retained private-copy source this call did not consume (an errno, a
     // refusal or a forward) is retired now; one a committed node holds is
@@ -2108,6 +2115,7 @@ pub fn serve_delegated_anonymous<
             file: file.map(NativeFileSource::Copied),
             origin: ServiceOrigin::Initial,
         },
+        &crate::alloc::GLOBAL_ALLOCATOR,
     )
 }
 
@@ -2122,7 +2130,10 @@ enum ResidencyGrowth {
     Refused,
 }
 
+/// `metadata` supplies a bank when the root answers `MetadataRequired`
+/// (the EL1 image's global allocator; a host witness passes its own).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn serve_delegated_anonymous_for_origin<
     E: AnonymousDescriptorEditor,
     G: ReservationGeometry,
@@ -2135,6 +2146,7 @@ fn serve_delegated_anonymous_for_origin<
     table: &carrick_core::mm::reservation::SharedReservations<LinuxReservationPolicy, G>,
     editor: &mut E,
     mapping: NativeMapping,
+    metadata: &impl carrick_core::mm::reservation::ReservationMetadataAllocator,
 ) -> DelegatedAnonymous {
     let mut growth = ResidencyGrowth::Available;
     loop {
@@ -2146,6 +2158,7 @@ fn serve_delegated_anonymous_for_origin<
             table,
             editor,
             mapping,
+            metadata,
             &mut growth,
         );
         // The attempt changed nothing and holds no guard (its outcome is
@@ -2176,6 +2189,7 @@ fn serve_delegated_anonymous_attempt<
     table: &carrick_core::mm::reservation::SharedReservations<LinuxReservationPolicy, G>,
     editor: &mut E,
     mapping: NativeMapping,
+    metadata: &impl carrick_core::mm::reservation::ReservationMetadataAllocator,
     growth: &mut ResidencyGrowth,
 ) -> DelegatedAnonymous {
     let nr = frame.canonical().raw();
@@ -2217,8 +2231,7 @@ fn serve_delegated_anonymous_attempt<
             }),
         }),
     };
-    // Reassigned only on the EL1 image's metadata path.
-    #[cfg_attr(not(target_os = "none"), allow(unused_mut))]
+    // Reassigned on the metadata path.
     let mut editor_guard = match admit() {
         Ok(editor_guard) => editor_guard,
         Err(refused) => return refused,
@@ -2246,7 +2259,6 @@ fn serve_delegated_anonymous_attempt<
     // One bank supplies more than the maximum nodes any one proposal needs;
     // a further refusal follows the existing host-service path, without a
     // retry loop or a second file-source staging operation.
-    #[cfg(target_os = "none")]
     let decision = if matches!(
         decision,
         ReservationDisposition::Unavailable(reservations::Refusal::MetadataRequired)
@@ -2258,7 +2270,7 @@ fn serve_delegated_anonymous_attempt<
         // must hold no editor while it does: release the editor, then
         // admit it again and retake the root under it, in the one order.
         drop(editor_guard);
-        if let Err(refusal) = model.provision_metadata(&crate::alloc::GLOBAL_ALLOCATOR) {
+        if let Err(refusal) = model.provision_metadata(metadata) {
             return match refusal {
                 reservations::Refusal::Busy if pending_edit => {
                     DelegatedAnonymous::Contended(SpaceWaitCause::PendingEdit)
@@ -4055,6 +4067,338 @@ mod tests {
                     (DelegatedAnonymous::Served, SAME_PAGE),
                     "{isa:?}"
                 );
+            }
+        }
+
+        /// A metadata allocator that runs `inside` before each allocation of
+        /// the production allocator it wraps: the window in which
+        /// provisioning must hold no editor and no root.
+        struct Window<'a, F: Fn()> {
+            inner: &'a crate::alloc::MetadataStorage,
+            inside: F,
+        }
+        // SAFETY: allocation is the inner storage's, unchanged.
+        unsafe impl<F: Fn()> carrick_core::mm::reservation::ReservationMetadataAllocator for Window<'_, F> {
+            fn allocate_with_extent(
+                &self,
+                layout: core::alloc::Layout,
+            ) -> Result<
+                (*mut u8, carrick_core_abi::ExtentGrantReceipt),
+                carrick_core::mm::reservation::MetadataMiss,
+            > {
+                (self.inside)();
+                carrick_core::mm::reservation::ReservationMetadataAllocator::allocate_with_extent(
+                    self.inner, layout,
+                )
+            }
+            fn deallocate(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+                carrick_core::mm::reservation::ReservationMetadataAllocator::deallocate(
+                    self.inner, ptr, layout,
+                )
+            }
+        }
+
+        /// The production metadata allocator over a host extent with room
+        /// for one bank, so provisioning publishes a real bank. The extent
+        /// outlives the table that publishes it.
+        fn one_bank_storage() -> crate::alloc::MetadataStorage {
+            let bank = SharedReservations::metadata_bank_layout();
+            let extent: &'static mut [u128] =
+                std::vec![0u128; (2 * bank.size()).div_ceil(16)].leak();
+            let storage = crate::alloc::MetadataStorage::new();
+            storage
+                .admit_bootstrap_region(extent.as_mut_ptr() as u64, extent.len() * 16)
+                .unwrap();
+            storage
+        }
+
+        /// #3225 (witness audit P0): a parked call's reprobe that meets
+        /// `MetadataRequired` provisions holding neither its editor nor its
+        /// root. Inside the allocator, a check admits the exact-MM editor and
+        /// takes the root (both must succeed: nothing of the reprobe's is
+        /// held), and then a live peer thread takes the editor and keeps it.
+        /// The reprobe reruns the call (`Some(None)`); the replay meets the
+        /// peer's editor once (`Contended(Editor)`), then is served once the
+        /// peer lets go. Both ISAs' call views.
+        #[test]
+        fn two_isa_parked_reprobe_provisions_metadata_holding_no_guard() {
+            use carrick_guest_arch::{GuestIsa, UserVa};
+            use carrick_sched_core::SlotId;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+                let spaces = AddressSpaces::new();
+                let table = table();
+                let task = mm(&spaces, &table, 29, true);
+                let counters = Counters::new();
+                let key = task.key;
+                let args = mmap_fixed(ARENA, 0x1000);
+                let frame = || {
+                    let native = AnonymousCall::new(
+                        carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                        args,
+                        0,
+                        SlotId::from_index(7).unwrap(),
+                        UserVa::new(0x40004),
+                    );
+                    let mut arm = TrapFrame {
+                        elr: 0x40004,
+                        ..TrapFrame::default()
+                    };
+                    arm.x[8] = SYS_MMAP;
+                    arm.x[..6].copy_from_slice(&args);
+                    (native, arm)
+                };
+                let invoke = || {
+                    let (mut native, mut arm) = frame();
+                    let call: &mut dyn AnonymousCallView = match isa {
+                        GuestIsa::Aarch64 => &mut arm,
+                        GuestIsa::X86_64 => &mut native,
+                    };
+                    serve_delegated_anonymous(
+                        call,
+                        &counters,
+                        &task.task,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                        &*table,
+                        &mut Editor::over(RangeBacking::Empty),
+                        None,
+                    )
+                };
+                let (take_tx, take_rx) = channel::<()>();
+                let (held_tx, held_rx) = channel::<()>();
+                let (go_tx, go_rx) = channel::<()>();
+                let windows = core::cell::Cell::new(0);
+                // The reprobe's provisioning publishes a real bank, so the
+                // table grows and the call reruns.
+                let storage = one_bank_storage();
+                std::thread::scope(|scope| {
+                    let peer_spaces = &spaces;
+                    scope.spawn(move || {
+                        take_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let index = peer_spaces.find(key).unwrap();
+                        let editor = peer_spaces
+                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .expect("the peer admits the editor inside the window");
+                        held_tx.send(()).unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(editor);
+                        held_tx.send(()).unwrap();
+                    });
+                    let window = Window {
+                        inner: &storage,
+                        inside: || {
+                            windows.set(windows.get() + 1);
+                            let index = spaces.find(key).unwrap();
+                            drop(
+                                spaces
+                                    .try_begin_edit(index, key, NonZeroU64::new(98).unwrap())
+                                    .expect("provisioning holds no editor"),
+                            );
+                            drop(
+                                table
+                                    .lock_with_context::<carrick_sched_core::ThreadCtx>(
+                                        index.index(),
+                                        ReservationMm::new(key).unwrap(),
+                                    )
+                                    .expect("provisioning holds no root"),
+                            );
+                            if windows.get() == 1 {
+                                take_tx.send(()).unwrap();
+                                held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
+                        },
+                    };
+                    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    let (native, arm) = frame();
+                    let call: &dyn AnonymousCallView = match isa {
+                        GuestIsa::Aarch64 => &arm,
+                        GuestIsa::X86_64 => &native,
+                    };
+                    assert_eq!(
+                        probe_parked_anonymous_edit(
+                            call,
+                            &task.task,
+                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
+                                &spaces
+                            ),
+                            &*table,
+                            spaces.find(key).unwrap(),
+                            ReservationMm::new(key).unwrap(),
+                            7,
+                            ServiceOrigin::Initial,
+                            &window,
+                        ),
+                        Some(None),
+                        "{isa:?}: provisioned, the call reruns"
+                    );
+                    assert!(windows.get() >= 1, "{isa:?}: the reprobe provisioned");
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Editor),
+                        "{isa:?}: the replay meets the peer's editor once"
+                    );
+                    go_tx.send(()).unwrap();
+                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Served,
+                        "{isa:?} leaves={:?}",
+                        counters
+                            .anonymous_leaves
+                            .iter()
+                            .map(|leaf| leaf.load(Ordering::Relaxed))
+                            .collect::<std::vec::Vec<_>>()
+                    );
+                });
+            }
+        }
+
+        /// #3225 (witness audit P0): a serving call that meets
+        /// `MetadataRequired` provisions holding neither its editor nor its
+        /// root, then retakes them in the one order. Inside the allocator a
+        /// check admits the exact-MM editor and takes the root (both must
+        /// succeed), and then a live peer thread takes both and keeps them.
+        /// After provisioning the call meets the peer's editor first
+        /// (`Contended(Editor)`, not the root); its replay meets the root once
+        /// the editor is free (Busy once), and is served once the root is.
+        /// Both ISAs' call views.
+        #[test]
+        fn two_isa_serving_call_provisions_metadata_then_retakes_in_order() {
+            use carrick_guest_arch::{GuestIsa, UserVa};
+            use carrick_sched_core::SlotId;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+            for isa in [GuestIsa::Aarch64, GuestIsa::X86_64] {
+                let spaces = AddressSpaces::new();
+                let table = table();
+                let task = mm(&spaces, &table, 31, true);
+                let counters = Counters::new();
+                let key = task.key;
+                let storage = one_bank_storage();
+                let windows = core::cell::Cell::new(0);
+                let (take_tx, take_rx) = channel::<()>();
+                let (held_tx, held_rx) = channel::<&str>();
+                let (go_tx, go_rx) = channel::<()>();
+                std::thread::scope(|scope| {
+                    let peer_spaces = &spaces;
+                    let peer_table = &*table;
+                    scope.spawn(move || {
+                        take_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let index = peer_spaces.find(key).unwrap();
+                        let editor = peer_spaces
+                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .expect("the peer admits the editor inside the window");
+                        let root = peer_table
+                            .lock_with_context::<carrick_sched_core::ThreadCtx>(
+                                index.index(),
+                                ReservationMm::new(key).unwrap(),
+                            )
+                            .expect("the peer takes the root inside the window");
+                        held_tx.send("both").unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(editor);
+                        held_tx.send("root").unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        drop(root);
+                        held_tx.send("none").unwrap();
+                    });
+                    let window = Window {
+                        inner: &storage,
+                        inside: || {
+                            windows.set(windows.get() + 1);
+                            let index = spaces.find(key).unwrap();
+                            drop(
+                                spaces
+                                    .try_begin_edit(index, key, NonZeroU64::new(98).unwrap())
+                                    .expect("provisioning holds no editor"),
+                            );
+                            drop(
+                                table
+                                    .lock_with_context::<carrick_sched_core::ThreadCtx>(
+                                        index.index(),
+                                        ReservationMm::new(key).unwrap(),
+                                    )
+                                    .expect("provisioning holds no root"),
+                            );
+                            if windows.get() == 1 {
+                                take_tx.send(()).unwrap();
+                                assert_eq!(
+                                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                                    "both"
+                                );
+                            }
+                        },
+                    };
+                    let invoke = || {
+                        let args = mmap_fixed(ARENA, 0x1000);
+                        let mut native = AnonymousCall::new(
+                            carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                            args,
+                            0,
+                            SlotId::from_index(7).unwrap(),
+                            UserVa::new(0x40004),
+                        );
+                        let mut arm = TrapFrame {
+                            elr: 0x40004,
+                            ..TrapFrame::default()
+                        };
+                        arm.x[8] = SYS_MMAP;
+                        arm.x[..6].copy_from_slice(&args);
+                        let call: &mut dyn AnonymousCallView = match isa {
+                            GuestIsa::Aarch64 => &mut arm,
+                            GuestIsa::X86_64 => &mut native,
+                        };
+                        serve_delegated_anonymous_for_origin(
+                            call,
+                            &counters,
+                            &task.task,
+                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
+                                &spaces,
+                            ),
+                            &*table,
+                            &mut Editor::over(RangeBacking::Empty),
+                            NativeMapping {
+                                file: None,
+                                origin: ServiceOrigin::Initial,
+                            },
+                            &window,
+                        )
+                    };
+                    assert!(carrick_core::mm::reservation::inject_metadata_required_once());
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Editor),
+                        "{isa:?}: provisioned, the call retakes the editor first"
+                    );
+                    assert_eq!(windows.get(), 1, "{isa:?}: the call provisioned once");
+                    go_tx.send(()).unwrap();
+                    assert_eq!(
+                        held_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                        "root"
+                    );
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Contended(SpaceWaitCause::Reservations),
+                        "{isa:?}: the replay meets the peer's root once"
+                    );
+                    go_tx.send(()).unwrap();
+                    assert_eq!(
+                        held_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                        "none"
+                    );
+                    assert_eq!(
+                        invoke(),
+                        DelegatedAnonymous::Served,
+                        "{isa:?} leaves={:?}",
+                        counters
+                            .anonymous_leaves
+                            .iter()
+                            .map(|leaf| leaf.load(Ordering::Relaxed))
+                            .collect::<std::vec::Vec<_>>()
+                    );
+                    assert_eq!(windows.get(), 1, "{isa:?}: one bank served the replay");
+                });
             }
         }
 
