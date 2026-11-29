@@ -1017,6 +1017,26 @@ pub fn run<W: Write>(
     }
 }
 
+/// One line of report text, safe for the runner to read: the body is
+/// untrusted, so a finding (or an error naming body text) must not end the
+/// line it is printed on, and a workflow command's data must not decode into
+/// one. `%`, `\r` and `\n` are escaped as the runner's command data encoding
+/// (`%25`, `%0D`, `%0A`) on every line, so no report line can start with
+/// anything but the check's own prefix (#3328).
+fn report_text(text: impl std::fmt::Display) -> String {
+    let text = text.to_string();
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Print a check's outcome. Findings fail only when `enforced`, and so does
 /// an infrastructure error (a `gh` 5xx or rate limit, a `git` failure): in
 /// warn-only mode one API blip must not turn `ci-ok` red.
@@ -1031,7 +1051,8 @@ pub fn report<W: Write>(
         Err(error) if !enforced => {
             writeln!(
                 writer,
-                "::warning title=Claim table::the check could not run: {error}"
+                "::warning title=Claim table::the check could not run: {}",
+                report_text(&error)
             )?;
             return Ok(());
         }
@@ -1050,10 +1071,11 @@ pub fn report<W: Write>(
         .filter(|finding| enforced && !finding.advisory())
         .count();
     for finding in &findings {
+        let finding_text = report_text(finding);
         if enforced && !finding.advisory() {
-            writeln!(writer, "claim-table: {finding}")?;
+            writeln!(writer, "claim-table: {finding_text}")?;
         } else {
-            writeln!(writer, "::warning title=Claim table::{finding}")?;
+            writeln!(writer, "::warning title=Claim table::{finding_text}")?;
         }
     }
     if failing == 0 && !findings.is_empty() {
