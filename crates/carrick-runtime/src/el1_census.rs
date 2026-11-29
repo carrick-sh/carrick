@@ -210,8 +210,12 @@ pub struct CapacityCensus {
     /// The first fork refusals that answered an errno, as rendered.
     #[serde(default)]
     pub fork_refusal_samples: Vec<String>,
-    /// Every fork answer at the guest-facing boundary, by outcome (nonzero
-    /// only): the population the stage rows are drawn from.
+    /// Every failed fork attempt, by outcome (nonzero only), including the
+    /// "not now" attempts the fork retained and reran.
+    #[serde(default)]
+    pub fork_attempts: std::collections::BTreeMap<String, u64>,
+    /// Every errno a fork answered the guest, by outcome (nonzero only),
+    /// each counted once: the population of fork errnos.
     #[serde(default)]
     pub fork_finals: std::collections::BTreeMap<String, u64>,
     /// The part of `fork_finals` no stage row names (nonzero only).
@@ -276,6 +280,7 @@ impl CapacityCensus {
                 })
                 .collect()
         };
+        let fork_attempts = outcomes(&forks.attempts);
         let fork_finals = outcomes(&forks.finals);
         let fork_untyped = outcomes(&forks.untyped);
         let fault_selection_steps = FaultSelectionStep::ALL
@@ -314,6 +319,7 @@ impl CapacityCensus {
         Self {
             fork_refusals,
             fork_refusal_samples,
+            fork_attempts,
             fork_finals,
             fork_untyped,
             fault_selection_steps,
@@ -1590,6 +1596,9 @@ mod tests {
         capacity
             .fork_refusals
             .record_final(ForkRefusalOutcome::Again, false);
+        capacity
+            .fork_refusals
+            .record_attempt(ForkRefusalOutcome::NotNow);
         capacity.record_fault_selection(FaultSelectionStep::Root);
         capacity.kernel_heap.publish(9 << 20, 3 << 20, 8 << 20);
         capacity
@@ -1632,6 +1641,7 @@ mod tests {
             [("eagain".to_owned(), 1), ("enomem".to_owned(), 1)].into()
         );
         assert_eq!(capacity.fork_untyped, [("eagain".to_owned(), 1)].into());
+        assert_eq!(capacity.fork_attempts, [("not_now".to_owned(), 1)].into());
         let json = serde_json::to_string(&census).unwrap();
         let back: Census = serde_json::from_str(&json).unwrap();
         assert_eq!(back.capacity, census.capacity);

@@ -281,14 +281,67 @@ pub fn refused(
 fn outcome(
     error: super::native_process_runtime::NativeProcessError,
 ) -> carrick_el1_abi::ForkRefusalOutcome {
+    match error.failure() {
+        Err(_) => carrick_el1_abi::ForkRefusalOutcome::NotNow,
+        Ok(failure) => answer_outcome(failure),
+    }
+}
+
+fn answer_outcome(
+    failure: super::native_process_runtime::NativeFailure,
+) -> carrick_el1_abi::ForkRefusalOutcome {
     use super::native_process_runtime::NativeFailure as F;
     use carrick_el1_abi::ForkRefusalOutcome as O;
-    match error.failure() {
-        Err(_) => O::NotNow,
-        Ok(F::Exhausted) => O::Again,
-        Ok(F::NoMemory) => O::NoMemory,
-        Ok(_) => O::Other,
+    match failure {
+        F::Exhausted => O::Again,
+        F::NoMemory => O::NoMemory,
+        _ => O::Other,
     }
+}
+
+/// An errno a fork answers the guest, and whether a typed refusal (a stage
+/// row) carried it. Built only where `fork` gives up, and spent only by
+/// [`answered`], so the census counts each answer once (#3231).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForkAnswer {
+    failure: super::native_process_runtime::NativeFailure,
+    typed: bool,
+}
+
+impl ForkAnswer {
+    /// The answer to a refused attempt: typed when a stage refused it.
+    pub fn of(
+        error: super::native_process_runtime::NativeProcessError,
+        failure: super::native_process_runtime::NativeFailure,
+    ) -> Self {
+        Self {
+            failure,
+            typed: matches!(
+                error,
+                super::native_process_runtime::NativeProcessError::ForkRefused(_)
+            ),
+        }
+    }
+
+    /// A failure no stage names: a retained or parked fork that could not
+    /// rerun, or a vfork parent that could not suspend.
+    pub fn bare(failure: super::native_process_runtime::NativeFailure) -> Self {
+        Self {
+            failure,
+            typed: false,
+        }
+    }
+}
+
+/// Count the fork's answer in the census and give back its failure.
+pub fn answered(answer: ForkAnswer) -> super::native_process_runtime::NativeFailure {
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters
+            .capacity
+            .fork_refusals
+            .record_final(answer_outcome(answer.failure), answer.typed);
+    }
+    answer.failure
 }
 
 /// Count `refusal` in the capacity census by stage and outcome, on both
@@ -392,13 +445,13 @@ fn observe_process_error_with(
         error,
         super::native_process_runtime::NativeProcessError::ForkRefused(_)
     );
-    // #3231: every fork answer is counted here, typed or bare, so the census
-    // holds the whole population of fork errnos.
+    // #3231: every failed attempt is counted here, typed or bare, retained
+    // or answered; [`answered`] counts the answers.
     if let Some(counters) = super::native_diagnostic::counters() {
         counters
             .capacity
             .fork_refusals
-            .record_final(outcome(error), typed);
+            .record_attempt(outcome(error));
     }
     // Typed MM refusals already emitted the more specific owner operation.
     if !typed {

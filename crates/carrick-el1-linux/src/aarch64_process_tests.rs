@@ -4809,6 +4809,7 @@ fn a_fork_refused_enomem_at_reserve_is_counted_by_stage_through_fork_owned() {
         text,
         "NativeForkRefusal { stage: Reserve, cause: StockReservation(NoMemory) }"
     );
+    assert_eq!(fork_outcomes(&forks.attempts), [0, 0, 1, 0]);
     assert_eq!(fork_outcomes(&forks.finals), [0, 0, 1, 0]);
     assert_eq!(fork_outcomes(&forks.untyped), [0, 0, 0, 0]);
 }
@@ -4816,7 +4817,8 @@ fn a_fork_refused_enomem_at_reserve_is_counted_by_stage_through_fork_owned() {
 /// #3231 audit P1-1: `refused_prepare` counts. A sibling's edit lands while
 /// the fork's editor is released for the stock crossing, so production
 /// `prepare_fork` refuses `ParentChanged` through `refused_prepare`: one
-/// `prepare/not_now`, no sample, and the fork is retained, not answered.
+/// `prepare/not_now`, no sample, and the fork is retained, not answered:
+/// one attempt, and no final answer.
 #[test]
 fn a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned() {
     use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
@@ -4851,7 +4853,10 @@ fn a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned() {
     );
     let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
     assert_eq!(forks.sample(0, &mut sample), None);
-    assert_eq!(fork_outcomes(&forks.finals), [1, 0, 0, 0]);
+    // One retained attempt, and no answer: the guest has not been answered.
+    assert_eq!(fork_outcomes(&forks.attempts), [1, 0, 0, 0]);
+    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0]);
+    assert_eq!(fork_outcomes(&forks.untyped), [0, 0, 0, 0]);
 }
 
 /// #3231 audit P1-2: a fork answer with no typed refusal is still counted.
@@ -4863,6 +4868,7 @@ fn a_bare_fork_errno_is_counted_at_the_boundary() {
     let (answer, counters) = census_of_one_fork(|_, _| {}, true);
     assert_eq!(answer, Some(-11));
     let forks = &counters.capacity.fork_refusals;
+    assert_eq!(fork_outcomes(&forks.attempts), [0, 1, 0, 0]);
     assert_eq!(fork_outcomes(&forks.finals), [0, 1, 0, 0]);
     assert_eq!(fork_outcomes(&forks.untyped), [0, 1, 0, 0]);
     let typed: u64 = forks

@@ -5984,6 +5984,56 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .task(self.key)
                 .is_ok_and(|row| row.parent().is_none())
     }
+    /// [`ProcessNative::fork`]'s body: every errno it answers leaves as an
+    /// `Err`, so the caller counts it once.
+    fn fork_answer(
+        &mut self,
+        mut child_tid: ProcessForkChildTid,
+    ) -> Result<LifecycleOutcome, super::native_fork_refusal::ForkAnswer> {
+        use super::native_fork_refusal::ForkAnswer;
+        // A suspended parent is woken by the child's in-ring release, which
+        // an EL1 waker can place only for a native-owned record. A
+        // host-loaded caller (the root's host thread) is not placeable from
+        // the child's slot, and the carrier admits such wakes only from a
+        // terminal child, so its suspension could outlive the child's exec.
+        // The child is a copy-on-write fork, so suspension only orders
+        // execution: such a caller returns the pid at once instead.
+        if child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit
+            && !self.source.zone.record(self.record.id).is_native_owned()
+        {
+            child_tid.parent = ProcessForkParent::Runs;
+        }
+        let pid = loop {
+            let forked = self.fork_owned(child_tid);
+            // A sibling's birth holds the reservation and this fork enrolled
+            // on its release: park on that release, not on carrier work.
+            if let Some(observed) = super::native_fork_refusal::sibling_birth(&forked) {
+                match self.park_contended_fork(observed) {
+                    // The release already published: rerun at once.
+                    Ok(None) => continue,
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Err(failure) => return Err(ForkAnswer::bare(failure)),
+                }
+            }
+            let error = match forked {
+                Ok(pid) => break pid,
+                Err(error) => super::native_fork_refusal::observe_process_error(error),
+            };
+            match error.failure() {
+                Ok(failure) => return Err(ForkAnswer::of(error, failure)),
+                // A refused fork has published no child: contention reruns it.
+                Err(contention) => match self.retain_syscall(contention) {
+                    Ok(None) => continue,
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Err(failure) => return Err(ForkAnswer::bare(failure)),
+                },
+            }
+        };
+        if child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit {
+            return self.vfork_suspend(pid).map_err(ForkAnswer::bare);
+        }
+        Ok(returned(i64::from(pid)))
+    }
     fn fail(&self, failure: NativeFailure) -> LifecycleOutcome {
         returned(failure.errno())
     }
@@ -11065,51 +11115,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
             *self.source.zone.record(self.record.id).ctx_mut() = *self.words;
         }
     }
-    fn fork(&mut self, mut child_tid: ProcessForkChildTid) -> LifecycleOutcome {
-        // A suspended parent is woken by the child's in-ring release, which
-        // an EL1 waker can place only for a native-owned record. A
-        // host-loaded caller (the root's host thread) is not placeable from
-        // the child's slot, and the carrier admits such wakes only from a
-        // terminal child, so its suspension could outlive the child's exec.
-        // The child is a copy-on-write fork, so suspension only orders
-        // execution: such a caller returns the pid at once instead.
-        if child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit
-            && !self.source.zone.record(self.record.id).is_native_owned()
-        {
-            child_tid.parent = ProcessForkParent::Runs;
+    fn fork(&mut self, child_tid: ProcessForkChildTid) -> LifecycleOutcome {
+        // #3231: the one return that answers a fork errno, so the census
+        // counts each answer exactly once, whichever step failed.
+        match self.fork_answer(child_tid) {
+            Ok(outcome) => outcome,
+            Err(answer) => self.fail(super::native_fork_refusal::answered(answer)),
         }
-        let pid = loop {
-            let forked = self.fork_owned(child_tid);
-            // A sibling's birth holds the reservation and this fork enrolled
-            // on its release: park on that release, not on carrier work.
-            if let Some(observed) = super::native_fork_refusal::sibling_birth(&forked) {
-                match self.park_contended_fork(observed) {
-                    // The release already published: rerun at once.
-                    Ok(None) => continue,
-                    Ok(Some(outcome)) => return outcome,
-                    Err(failure) => return self.fail(failure),
-                }
-            }
-            let error = match forked {
-                Ok(pid) => break pid,
-                Err(error) => super::native_fork_refusal::observe_process_error(error),
-            };
-            match error.failure() {
-                Ok(failure) => return self.fail(failure),
-                // A refused fork has published no child: contention reruns it.
-                Err(contention) => match self.retain_syscall(contention) {
-                    Ok(None) => continue,
-                    Ok(Some(outcome)) => return outcome,
-                    Err(failure) => return self.fail(failure),
-                },
-            }
-        };
-        if child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit {
-            return self
-                .vfork_suspend(pid)
-                .unwrap_or_else(|failure| self.fail(failure));
-        }
-        returned(i64::from(pid))
     }
     fn wait4(
         &mut self,
