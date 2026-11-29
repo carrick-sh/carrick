@@ -52,6 +52,7 @@ surfaces = [
   { path = "crates/carrick-cli/src/debug_zonedump.rs", contracts = [] },
   { path = "crates/carrick-cli/src/venue_gaps.rs", contracts = [] },
   { path = "crates/carrick-cli/tests/fixtures/x86_b1_files.S", contract = "kernel.native.host-file-venue" },
+  { path = "crates/carrick-cli/tests/fixtures/x86_b1_sync.S", contract = "kernel.native.host-file-venue" },
   { path = "crates/carrick-cli/tests/fixtures/x86_empty_select_sleep.c", contract = "kernel.el1.poll-select-owner" },
   { path = "crates/carrick-cli/tests/fixtures/x86_entrypoint_argv.S", contract = "runtime.image-entrypoint" },
   { path = "crates/carrick-cli/tests/fixtures/x86_fork_exec_host_read.S", contract = "x86.carrier.cli-run" },

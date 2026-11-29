@@ -5772,6 +5772,29 @@ fn mounted_static_x86_files_crossings_match_native() {
     compare_root_crossings_with_native("x86_b1_files.S");
 }
 
+/// The run root's `sync(2)` crosses to the host and returns 0. Linux's
+/// answer is fixed ("sync() is always successful", man 2 sync), so the
+/// fixture checks only that return value and runs no native oracle: a
+/// host-wide writeback can make the native call outlast the oracle's bound
+/// under load, which is why `x86_b1_files.S` uses `syncfs` instead.
+#[test]
+fn mounted_static_x86_sync_returns_zero() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_b1_sync.S";
+    let run = run_crossing_fixture(fixture, &[], true);
+    assert_eq!(
+        run.stdout,
+        b"F\n",
+        "{fixture}: carrick exit {:?} (11 means sync returned nonzero); stderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(run.status.code(), Some(7), "{fixture}");
+    assert!(run.stderr.is_empty(), "{fixture}: {:?}", run.stderr);
+}
+
 /// A directory the root's staged `openat` holds is the ring's description:
 /// its number names nothing in the root's host task. A relative pathname
 /// resolves through that description on both Linux and Carrick (#2216).
