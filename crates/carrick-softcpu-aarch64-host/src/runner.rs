@@ -1053,7 +1053,19 @@ where
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
-    let mut dispatcher = SyscallDispatcher::with_bridges(refusing_soft_bridges());
+    // The root boots in its own PID namespace, as a `carrick run` root does
+    // by default (`PidMode::Private`), so it is PID 1 there (#3339).
+    let container = Arc::new(carrick_kernel::kernel::Container::new(
+        carrick_kernel::kernel::LaunchContext::unmanaged(carrick_kernel::kernel::RunId::new(
+            "soft-single-process",
+        )),
+    ));
+    container
+        .install_private_pid_ns()
+        .map_err(|e| format!("soft root PID namespace: {e}"))?;
+    let mut dispatcher =
+        SyscallDispatcher::with_bridges_in_container(refusing_soft_bridges(), container)
+            .map_err(|e| format!("soft root bootstrap: {e}"))?;
     if let Some(root_dir) = config.rootfs_dir {
         let rootfs = RootFs::from_immutable_host_dir(root_dir).map_err(|e| {
             format!(

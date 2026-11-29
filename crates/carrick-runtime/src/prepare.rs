@@ -1873,19 +1873,7 @@ fn prepare_with_lease(
 
     match spec.process.pid {
         PidMode::Host => {}
-        PidMode::Private => {
-            let region = carrick_kernel::namespace::pid::NsSharedRegion::allocate(
-                carrick_kernel_arena::arena::KernelArena::global(),
-            )
-            .map_err(|e| {
-                RuntimeError::Configuration(format!(
-                    "all 64 arena PID namespace slots are claimed: {e:?}"
-                ))
-            })?;
-            container.install_pid_ns(region).map_err(|_| {
-                RuntimeError::Configuration("pid namespace already installed".into())
-            })?;
-        }
+        PidMode::Private => container.install_private_pid_ns()?,
     }
 
     let (mut dispatcher, root) = match spec.mounts.fs_backend {
