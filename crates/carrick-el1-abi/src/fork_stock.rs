@@ -1256,8 +1256,14 @@ impl ForkStockSettlement {
             && self.words[2..8] == [0; 6]
     }
 
+    /// The record already carries an answer (accepted, refused or taken):
+    /// settling it again is invalid.
+    pub fn is_answered(&self) -> bool {
+        self.words[8] != 0
+    }
+
     pub fn accept(&mut self, loan: ForkStockLoan) -> bool {
-        if self.words[8] != 0
+        if self.is_answered()
             || (self.request(loan).is_none()
                 && self.reservation(loan).is_none()
                 && !self.abort_matches(loan))
