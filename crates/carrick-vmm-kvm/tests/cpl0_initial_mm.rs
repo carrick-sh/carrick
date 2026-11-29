@@ -5771,9 +5771,7 @@ fn loaded_lane_shutdown_kick_between_check_and_entry_is_sticky() {
 ///
 /// `serial_host`: the signal is process-directed host state
 /// (`PROC_PENDING`), so any concurrent pool run in this binary could take
-/// it at its own boundary (it moved `production_user_page_fault_*`'s trap
-/// count, 3 of 3 runs with this test in the parallel partition, 0 of 3
-/// without it).
+/// it at its own boundary.
 #[test]
 fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_the_ring() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5810,6 +5808,66 @@ fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_th
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
         (0, &b"R\nT\n"[..])
+    );
+}
+
+/// #3297: the host signal pump's self-pipe is a shared doorbell. A host
+/// SIGCHLD rings it too (any host child's exit, here the test binary's own
+/// tooling), and so does every pump binding. A pass that finds no host signal
+/// and no xsignal entry pending must wake nobody: before, every pass kicked
+/// the bound pool, so a loaded lane armed for entry took a hardware `Kick` as
+/// one extra guest exit. That is what moved
+/// `production_user_page_fault_terminates_with_sigsegv_in_ring` to three exits
+/// in the parallel partition (the exit kinds read `[Kick, SyscallTrap,
+/// doorbell(0xd3)]` against `[SyscallTrap, doorbell(0xd3)]`).
+///
+/// The hook runs on the loaded lane after its kick is armed. It raises a real
+/// host SIGCHLD with nothing pending and orders on two completed pump passes,
+/// then lets the lane enter. The run must keep exactly the fault fixture's two
+/// exits. `serial_host`: the pump and its binding are process-global.
+#[test]
+fn serial_host_pump_pass_with_nothing_pending_never_kicks_the_loaded_lane() {
+    use carrick_hal::signal_pump::pump_passes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let elf = production_fault_elf();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let passes_seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let (hook_calls, hook_passes) = (
+        std::sync::Arc::clone(&calls),
+        std::sync::Arc::clone(&passes_seen),
+    );
+    let outcome = try_run_pool_fixture_with_loaded_pre_entry_hook(
+        &elf,
+        32,
+        32,
+        ROOT_AFFINITY_LOADED,
+        move |_, _| {
+            if hook_calls.fetch_add(1, Ordering::AcqRel) != 0 {
+                return;
+            }
+            assert!(
+                !carrick_signal_linux::has_process_pending(),
+                "precondition: no host signal pending"
+            );
+            for _ in 0..2 {
+                let before = pump_passes();
+                // SAFETY: a process-directed SIGCHLD to this test process,
+                // caught by the pump's SIGCHLD handler.
+                assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGCHLD) }, 0);
+                while pump_passes() <= before {
+                    std::thread::yield_now();
+                }
+                hook_passes.fetch_add(1, Ordering::AcqRel);
+            }
+        },
+    )
+    .expect("fault run beside an empty pump pass");
+    assert_eq!(passes_seen.load(Ordering::Acquire), 2, "the pump never ran");
+    assert_eq!(outcome.run.terminating_signal, Some(libc::SIGSEGV));
+    assert_eq!(
+        outcome.run.traps, 2,
+        "an empty pump pass kicked the loaded lane into an extra exit"
     );
 }
 

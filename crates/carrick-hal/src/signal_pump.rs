@@ -15,9 +15,10 @@
 //!   - the **handler** (async-signal-safe ONLY): `proc_pending_fetch_or` the
 //!     signal's bit into `PROC_PENDING` and `write()` one byte to a self-pipe.
 //!   - the **pump thread** (a normal daemon): blocks in `poll`/`read` on the
-//!     self-pipe; on each wake it drains, runs the child-exit reaper, then
-//!     `registry.kick_all()` + `futex.notify_signal_pending()` so every in-guest
-//!     vCPU returns from its run-loop ioctl and re-checks `has_process_pending()`.
+//!     self-pipe; on each wake it drains and, only when a host signal or an
+//!     xsignal entry is pending ([`HostSignalWork`]), wakes the bound executors
+//!     so every in-guest vCPU leaves its run and re-checks host pending. A pass
+//!     that finds nothing (a host SIGCHLD, a binding's start) wakes nobody.
 //!
 //! ## Statics are process-global
 //!
@@ -28,7 +29,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use carrick_signal_linux::HostSignalGlue;
@@ -137,7 +138,8 @@ pub fn restore_pump_signals_after_fork() {
 /// `waitid` + the child-watch locks are safe. `WNOWAIT` PEEKS the zombie WITHOUT
 /// reaping it, so the guest's own later `wait4` still returns the status.
 #[cfg(test)]
-pub fn publish_exited_child_watches() {
+pub fn publish_exited_child_watches() -> HostSignalWork {
+    let mut published = HostSignalWork::Nothing;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_DUMPED: i32 = 3;
@@ -183,8 +185,10 @@ pub fn publish_exited_child_watches() {
                 },
             );
             carrick_signal_linux::publish_pending_for(parent_tid, exit_signal);
+            published = HostSignalWork::Observable;
         }
     }
+    published
 }
 
 /// Async-signal-safe handler for the pumped host signals: `proc_pending_fetch_or`
@@ -248,8 +252,8 @@ fn make_self_pipe() -> i32 {
     fds[0]
 }
 
-/// Spawn the pump daemon thread: block in `poll`, drain on wake, reap exited
-/// watches, then kick every vCPU + nudge the futex.
+/// Spawn the pump daemon thread: block in `poll`, drain on wake, then wake the
+/// bound executors only when the pass found [`HostSignalWork::Observable`].
 fn spawn_pump_thread(read_fd: i32) {
     let handle = std::thread::Builder::new()
         .name("carrick-sig-pump".to_string())
@@ -290,9 +294,13 @@ fn spawn_pump_thread(read_fd: i32) {
                         break;
                     }
                 }
+                let work = HostSignalWork::sample();
                 #[cfg(test)]
-                publish_exited_child_watches();
-                wake_bound_executors();
+                let work = work.or(publish_exited_child_watches());
+                if work == HostSignalWork::Observable {
+                    wake_bound_executors();
+                }
+                PUMP_PASSES.fetch_add(1, Ordering::SeqCst);
             }
         });
     if let Ok(h) = handle {
@@ -349,6 +357,53 @@ pub fn start_pump<G: HostSignalGlue>(
 /// running or waiting in the guest, so it re-checks host pending at its next
 /// boundary. One binding at a time; a later binding replaces an earlier one.
 pub type PumpWake = Arc<dyn Fn() + Send + Sync>;
+
+/// What one pump pass found for the bound executors to observe. The self-pipe
+/// is a shared doorbell: a pumped host signal, a routed host signal, an xsignal
+/// nudge, a host SIGCHLD and every binding all ring it, and only the first two
+/// and the nudge leave anything an executor's boundary can take. A pass that
+/// finds nothing wakes nobody, so a host child's exit or another binding's
+/// start never preempts a running guest (#3297: a parallel test's SIGCHLD
+/// kicked a loaded lane into an extra exit).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostSignalWork {
+    /// Nothing pending: no executor has anything to take.
+    Nothing,
+    /// A process-directed signal or an xsignal entry is pending.
+    Observable,
+}
+
+impl HostSignalWork {
+    /// Sample after the drain. The handler publishes before it writes the
+    /// pipe, so a pass that read a signal's byte sees its bit; a bit an
+    /// executor already took needs no wake.
+    pub fn sample() -> Self {
+        if carrick_signal_linux::has_process_pending()
+            || carrick_signal_linux::xsig::xsig_has_pending()
+        {
+            Self::Observable
+        } else {
+            Self::Nothing
+        }
+    }
+
+    #[cfg(test)]
+    fn or(self, other: Self) -> Self {
+        if self == Self::Observable {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Completed pump passes, for a witness that orders on a pass having run.
+static PUMP_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// How many drain passes the pump thread has completed in this process.
+pub fn pump_passes() -> u64 {
+    PUMP_PASSES.load(Ordering::SeqCst)
+}
 
 /// The pump's current wake target. A plain std Mutex: only the pump thread
 /// and binding owners take it, never a signal handler.
