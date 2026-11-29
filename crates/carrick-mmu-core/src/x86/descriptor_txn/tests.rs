@@ -3249,11 +3249,14 @@ fn a_stable_read_sees_a_staged_leaf_as_in_flight_and_any_other_as_settled() {
             crate::LeafRead::Settled(LeafWord(word))
         );
         let staged = stage_relink(word);
-        assert_eq!(StableLeaf::read(staged), crate::LeafRead::InFlight);
+        assert_eq!(
+            StableLeaf::read(staged),
+            crate::LeafRead::InFlight(crate::LeafMoveRelease::of_staged_leaf())
+        );
         let exposed = expose_relink(staged).unwrap();
         assert_eq!(
-            StableLeaf::read(exposed).settled().map(LeafWord::raw),
-            Some(word)
+            StableLeaf::read(exposed).map(LeafWord::raw),
+            crate::LeafRead::Settled(word)
         );
     }
 }

@@ -3370,8 +3370,7 @@ mod persistent_worker_tests {
                         carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                             parent.debug_walk(va + 0x1000)
                         ))
-                        .settled()
-                        .expect("settled leaf")
+                        .settled_in_test()
                         .private_leaf_state(),
                         El1PrivateLeafState::Retired
                     );
@@ -3379,8 +3378,7 @@ mod persistent_worker_tests {
                         carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                             child.debug_walk(va + 0x1000)
                         ))
-                        .settled()
-                        .expect("settled leaf")
+                        .settled_in_test()
                         .private_leaf_state(),
                         El1PrivateLeafState::Resident
                     );
@@ -3388,8 +3386,7 @@ mod persistent_worker_tests {
                         carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                             child.debug_walk(va + len as u64 - 0x1000)
                         ))
-                        .settled()
-                        .expect("settled leaf")
+                        .settled_in_test()
                         .private_leaf_state(),
                         El1PrivateLeafState::Prepared
                     );

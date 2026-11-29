@@ -3546,7 +3546,7 @@ impl HvfTaskState {
                                     | (u32::from(word.is_fork_cow()) << 2),
                             )
                         }
-                        LeafRead::InFlight => None,
+                        LeafRead::InFlight(_) => None,
                     };
                     if let Some(flags) = flags {
                         carrick_observability::probes::hvpatch_frame_cow_inventory_miss(

@@ -573,8 +573,7 @@ fn anonymous_mapping_retires_prepared_backing(flags: u64, prot: u64) {
     let target = base + LINUX_PAGE_SIZE;
     assert_eq!(
         carrick_mmu_core::aarch64::StableLeaf::read(memory.terminal_descriptor(target))
-            .settled()
-            .expect("settled leaf")
+            .settled_in_test()
             .private_leaf_state(),
         El1PrivateLeafState::Prepared
     );

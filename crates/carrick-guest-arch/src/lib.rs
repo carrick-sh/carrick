@@ -1390,6 +1390,10 @@ pub enum El1PrivateLeafState {
 /// commit; to any other reader that leaf is a move in flight, never a state
 /// to decode. Each ISA's `StableLeaf::read` (`carrick-mmu-core`) is the one
 /// read that produces this.
+///
+/// There is deliberately no `Option` view: a reader matches both arms, so
+/// none can erase a move in flight into `None`, `false` or an errno. The
+/// protocol is model-checked in `leaf_read_model`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum LeafRead<W> {
@@ -1397,20 +1401,62 @@ pub enum LeafRead<W> {
     Settled(W),
     /// A move holds this leaf staged under the exact-MM editor. This is
     /// contention ("not now"), never an errno, an EFAULT or a COW
-    /// decision: keep the operation, enrol on the editor's release, probe
-    /// once, and rerun.
-    InFlight,
+    /// decision: keep the operation, enrol on the release the token names,
+    /// probe the leaf once, and rerun.
+    InFlight(LeafMoveRelease),
 }
 
 impl<W> LeafRead<W> {
-    /// The settled word, or `None` while a move holds the leaf.
-    pub fn settled(self) -> Option<W> {
+    /// Apply `f` to a settled word; a move in flight stays in flight.
+    pub fn map<V>(self, f: impl FnOnce(W) -> V) -> LeafRead<V> {
         match self {
-            LeafRead::Settled(word) => Some(word),
-            LeafRead::InFlight => None,
+            LeafRead::Settled(word) => LeafRead::Settled(f(word)),
+            LeafRead::InFlight(release) => LeafRead::InFlight(release),
+        }
+    }
+
+    /// A test's read of a leaf it knows is settled. Test builds only (the
+    /// `test-support` feature, which only dev-dependencies enable): a
+    /// production reader matches both arms, and nothing in production may
+    /// turn a move in flight into a panic.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::panic)] // test support: a leaf the test staged by mistake fails loud
+    #[track_caller]
+    pub fn settled_in_test(self) -> W {
+        match self {
+            LeafRead::Settled(word) => word,
+            LeafRead::InFlight(_) => panic!("the test's leaf is in flight"),
         }
     }
 }
+
+/// The release a leaf read as [`LeafRead::InFlight`] waits on: the exact-MM
+/// editor's release of the MM that holds the leaf (`NotNow::EditorRelease`
+/// in the core, `PortalWaitCause::Editor` across the portal), which the
+/// move's commit or rollback publishes.
+///
+/// It carries no revision on purpose. A staged word can't carry the move's
+/// journal generation, and a revision copied at the read goes stale when
+/// the move completes before the reader enrols (`leaf_read_model`'s
+/// `StaleTokenParks`). The waiter snapshots the release when it enrols,
+/// then probes the leaf once: still staged parks on that snapshot, settled
+/// reruns the read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafMoveRelease {
+    _staged: (),
+}
+
+impl LeafMoveRelease {
+    /// The token for a staged leaf. Only an ISA's `StableLeaf::read` calls
+    /// this, on a word it has decoded as relink-staged.
+    #[doc(hidden)]
+    pub const fn of_staged_leaf() -> Self {
+        Self { _staged: () }
+    }
+}
+
+#[cfg(test)]
+mod leaf_read_model;
 
 /// Architecture decoding for the shared anonymous backing walk.
 /// Decoding conveys custody only; it does not authorize descriptor writes.
