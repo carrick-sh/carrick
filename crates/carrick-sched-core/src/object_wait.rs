@@ -2505,6 +2505,39 @@ impl ServiceParkCustody {
         }
         Ok(())
     }
+
+    /// An `execve` service reached `ExecPrepared`: from here the old image
+    /// never returns to EL0 (the successor runs, or the process closes), so
+    /// nothing is owed back to the old image's owner. Settle the slot while
+    /// the exec still owns the record, before its close handoff: a borrowed
+    /// replay receipt (a caught signal's handler calling `execve` over an
+    /// interrupted munmap, #3043) is dropped, and must be the exact receipt;
+    /// it owns no pin. A minted custody has nothing left. An adopted
+    /// operation owns an endpoint pin only its adapter can release, so its
+    /// owner cancels it first and this only checks the slot is empty. After
+    /// this, no caller returns custody (#3256 round 21, Codex P0-1).
+    ///
+    /// # Safety
+    /// As [`Self::resume`].
+    pub unsafe fn settle_for_exec<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        self,
+        rec: &ZoneRecord<C>,
+    ) -> Result<(), ServiceCustodyError> {
+        if rec.object.queue.load(Ordering::Acquire) != 0 {
+            return Err(ServiceCustodyError::Foreign);
+        }
+        match (self, rec.installed_identity()) {
+            (_, None) => Ok(()),
+            (Self::Borrowed(borrowed), Some(installed)) if installed == borrowed.replay => {
+                // SAFETY: the caller's custody, as documented.
+                unsafe { rec.take_object_operation() }
+                    .filter(|token| token.identity() == borrowed.replay)
+                    .map(drop)
+                    .ok_or(ServiceCustodyError::Foreign)
+            }
+            _ => Err(ServiceCustodyError::Foreign),
+        }
+    }
 }
 
 impl BorrowedReplay {
@@ -5673,6 +5706,78 @@ mod host_tests {
                 Some(installed),
                 "native={native}: with its exact token"
             );
+        }
+    }
+
+    /// The two host-transfer readers of a cancelled record's operation
+    /// (`take_service_head`, `take_service_head_for_executor`, Codex P1 on
+    /// e995a2a8e): a cancelled record holding a refused park's own native
+    /// token is the owner's to settle, exactly like an adapter's, so the
+    /// executor takes it with `Cancelled` and its exact token still
+    /// installed. The only producer of a cancelled record (a host claim
+    /// that found EL1 holding it) publishes `Cancelled` itself, so the
+    /// readers' own store restates it: their `has_owned_operation` mutant is
+    /// equivalent today, and this pins the readers' custody.
+    #[test]
+    fn the_service_head_readers_mark_a_cancelled_native_token_cancelled() {
+        for executor in [false, true] {
+            for native in [false, true] {
+                let zone = fixture(true);
+                let record = switched_in_expired_operation(&zone);
+                let rec = zone.record(record);
+                let reference = zone.record_ref(record);
+                if native {
+                    // SAFETY: the test owns the switched-in record.
+                    let _ = unsafe { rec.take_object_operation() }.unwrap();
+                    let minted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
+                    // SAFETY: the test owns the switched-in record.
+                    let token = unsafe { minted.take(rec) }.unwrap();
+                    // SAFETY: the test owns the switched-in record.
+                    unsafe { rec.restore_object_operation(token) }.unwrap();
+                    assert_eq!(
+                        rec.object_operation_kind(),
+                        Some(OperationKind::NativeService)
+                    );
+                }
+                let installed = rec.installed_identity().unwrap();
+                assert_eq!(
+                    zone.claim_for_host(
+                        reference,
+                        None,
+                        Handback::Cancelled,
+                        &SpinForever,
+                        &|owned| {
+                            let _ = owned.into_parts();
+                        },
+                        &OwedPasses::new()
+                    ),
+                    HostClaim::El1Held { slot: SLOT }
+                );
+                assert_eq!(
+                    zone.release_current(SLOT, record, &SpinForever, &OwedPasses::new()),
+                    CurrentRelease::Requeued
+                );
+                assert!(rec.is_cancelled() && rec.has_owned_operation());
+                let taken = if executor {
+                    match zone.take_service_head_for_executor(SLOT, &OwedPasses::new()) {
+                        Some(crate::ServiceHead::Record(taken)) => Some(taken),
+                        _ => None,
+                    }
+                } else {
+                    zone.take_service_head(SLOT, &OwedPasses::new())
+                };
+                assert_eq!(
+                    taken,
+                    Some(reference),
+                    "executor={executor} native={native}"
+                );
+                assert_eq!(
+                    rec.handback(),
+                    Some(Handback::Cancelled),
+                    "executor={executor} native={native}: its owner settles it cancelled"
+                );
+                assert_eq!(rec.installed_identity(), Some(installed));
+            }
         }
     }
 
