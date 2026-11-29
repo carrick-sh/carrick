@@ -47,6 +47,29 @@
 //! never discharges it); a losing exec that meets the winner's exec row at
 //! `resume_checkpoint` (`Stale`); and an adopted cancel that spins on the
 //! backing lock.
+//!
+//! **Follow-on services and the obligation's identity (#3256 round 24,
+//! Codex on `68f632d94`).** A finished service's own finish can begin a
+//! second service on the same record: a host-file continuation
+//! (`publish_pending_host_file`), a staged call's gathered prefix
+//! (`begin_host_file_service`), or an entropy restart
+//! (`begin_entropy_service`). All three begin through the one
+//! `prepare_service_inner`, which decides the new row's custody from the
+//! slot, so the model has one follow-on transition for the three. A
+//! sibling's `exit_group` may land before the follow-on publishes, when the
+//! closing gate retires the member instead. The record's handback (the
+//! interruption the owner's wait ended with) is modelled: the service's
+//! take clears it, and only the give-back restores it. Every row a publish
+//! inserts is discharged exactly once (`rows == discharges`), on every
+//! branch, an error return and an unpublished abort included.
+//!
+//! The accepting protocol gives custody back before any follow-on can
+//! begin, so the follow-on decides from the slot as its owner left it. The
+//! rejecting known answers restore Codex's P0s: a follow-on that begins
+//! before the give-back (the owner's handback is lost, or the late give-back
+//! meets a retired record); a proof minted with no row (a discharge that
+//! keeps custody in a row nobody inserted); an error return that drops the
+//! obligation; and an unpublished abort that removes its row without one.
 
 use std::vec::Vec;
 
@@ -72,6 +95,11 @@ pub(super) enum Mutant {
     CancelledExecNeverDischarges,
     LoserStaleAtCheckpoint,
     AdoptedCancelSpins,
+    FollowOnBeforeGiveBack,
+    KeepWithoutRow,
+    ErrorDropsObligation,
+    AbortBypassesObligation,
+    ClosedGateKeepsReceipt,
 }
 crate::mutants!(Mutant {
     MintBeside,
@@ -87,6 +115,11 @@ crate::mutants!(Mutant {
     CancelledExecNeverDischarges,
     LoserStaleAtCheckpoint,
     AdoptedCancelSpins,
+    FollowOnBeforeGiveBack,
+    KeepWithoutRow,
+    ErrorDropsObligation,
+    AbortBypassesObligation,
+    ClosedGateKeepsReceipt,
 });
 
 const SERVICE: WaitId = WaitId::software(1);
@@ -125,6 +158,18 @@ pub(super) enum Service {
     /// cancellation is that exec, and publishes the process's exec row,
     /// which is not this member's.
     LosingExec,
+    /// A service whose finish begins one follow-on service on the same
+    /// record (a host-file continuation, a staged prefix, an entropy
+    /// restart), which then finishes plainly.
+    FollowOn,
+}
+
+/// The record's handback: the interruption the owner's wait ended with, or
+/// the service park's own (the take clears the owner's).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Handback {
+    Owner,
+    Cleared,
 }
 
 impl Service {
@@ -186,6 +231,10 @@ enum Phase {
     Terminal,
     /// The terminal release retired the record.
     Released,
+    /// The finish or an unpublished abort returned a broken invariant
+    /// (`Stale`, a quarantine): the run fails, and its teardown is not this
+    /// protocol's. The obligation must still have been accounted.
+    Failed,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -213,6 +262,18 @@ pub(super) struct Record {
     drained: bool,
     /// Another party's short section holds the endpoint's backing lock.
     backing_held: bool,
+    /// Which service runs: 1, or 2 for a follow-on.
+    round: u8,
+    /// The record's handback.
+    handback: Handback,
+    /// The handback the current row's custody snapshotted at its publish.
+    snapshot: Handback,
+    /// A finished service's obligation still owed after its follow-on
+    /// began: only a mutant leaves one.
+    tail: Option<(Custody, Handback)>,
+    /// Rows the publishes inserted, and discharges of their obligations.
+    rows: u8,
+    discharges: u8,
     revision: u64,
     drain_revision: u64,
     backing_revision: u64,
@@ -233,6 +294,9 @@ pub(super) enum Violation {
     Undischarged,
     /// The obligation was discharged twice.
     DoubleDischarge,
+    /// The owner's rerun found its operation but not the interruption its
+    /// wait ended with.
+    HandbackLost,
     RevisionOverflow,
 }
 
@@ -275,11 +339,20 @@ impl SlotCustody {
             return Err(Violation::DoubleDischarge);
         }
         s.owed = false;
+        Self::count_discharge(s)
+    }
+
+    fn count_discharge(s: &mut Record) -> Result<(), Violation> {
+        s.discharges = s
+            .discharges
+            .checked_add(1)
+            .ok_or(Violation::RevisionOverflow)?;
         Ok(())
     }
 
     /// Discharge by return to owner: it needs the lane's exact record, and an
-    /// empty slot is the owner's own settlement.
+    /// empty slot is the owner's own settlement. The owner's handback comes
+    /// back with its operation.
     fn give_back(s: &mut Record, custody: Custody) -> Result<Class, Violation> {
         if custody != Custody::Minted && !s.held {
             return Ok(Class::Broken);
@@ -291,6 +364,35 @@ impl SlotCustody {
             return Ok(Class::Broken);
         }
         Self::consume(s)?;
+        if custody != Custody::Minted && !mutant::is(Mutant::KeepWithoutRow) {
+            s.handback = s.snapshot;
+        }
+        Ok(Class::Done)
+    }
+
+    /// The finished service's tail when its follow-on began first (only a
+    /// mutant, round 23's order): production's `return_custody_to_owner`
+    /// keeps the custody "in the row" when any member wait exists, which is
+    /// the follow-on's own, and otherwise gives back after the follow-on's
+    /// publish, retirement or finish.
+    fn late_tail(s: &mut Record) -> Result<Class, Violation> {
+        let Some((custody, snapshot)) = s.tail else {
+            unreachable!()
+        };
+        let row = s.round == 2
+            && matches!(
+                s.phase,
+                Phase::Published(_) | Phase::Taken(..) | Phase::Completing(_)
+            );
+        if !row && custody != Custody::Minted && !s.held {
+            // The lane check reads the retired record: `Stale`.
+            return Ok(Class::Broken);
+        }
+        s.tail = None;
+        if !row && custody != Custody::Minted {
+            s.handback = snapshot;
+        }
+        Self::count_discharge(s)?;
         Ok(Class::Done)
     }
 
@@ -360,6 +462,14 @@ pub(super) enum Op {
     Complete,
     /// The backing lock's holder ends its short section.
     Unlock,
+    /// The finished service's late tail (only a mutant has one).
+    Tail,
+    /// The finish returns a broken invariant (a reply that does not decode,
+    /// a lane check that reads `Stale`).
+    Fail,
+    /// The notice's publication fails (`Duplicate`, `Corrupt`, or the
+    /// `Held` row gone): `abort_unpublished_service` removes the row.
+    Abort,
 }
 
 impl Protocol for SlotCustody {
@@ -396,6 +506,12 @@ impl Protocol for SlotCustody {
                     ..
                 }
             ),
+            round: 1,
+            handback: Handback::Owner,
+            snapshot: Handback::Owner,
+            tail: None,
+            rows: 0,
+            discharges: 0,
             revision: 0,
             drain_revision: 0,
             backing_revision: 0,
@@ -405,15 +521,26 @@ impl Protocol for SlotCustody {
     fn enabled(&self, s: &Record, out: &mut Vec<Op>) {
         match s.phase {
             Phase::Running => out.push(Op::Publish),
-            Phase::Published(_) => out.push(Op::Take),
+            Phase::Published(_) => {
+                out.push(Op::Take);
+                out.push(Op::Abort);
+            }
             Phase::Taken(..) if s.completed => out.push(Op::Resume),
             Phase::Taken(..) => out.push(Op::Park),
-            Phase::Completing(_) => out.push(Op::Finish),
+            Phase::Completing(_) => {
+                out.push(Op::Finish);
+                out.push(Op::Fail);
+            }
             Phase::Releasing(..) => out.push(Op::Release),
             Phase::Finished => out.push(Op::Rerun),
             Phase::ExecClosed => out.push(Op::Adopt),
             Phase::Terminal => out.push(Op::TerminalRelease),
-            Phase::Rerun | Phase::Successor | Phase::Released => {}
+            Phase::Rerun | Phase::Successor | Phase::Released | Phase::Failed => {}
+        }
+        // The late tail runs once the follow-on's begin returns: after its
+        // publish, its park, its inline finish or its closed-gate retirement.
+        if s.tail.is_some() && !matches!(s.phase, Phase::Running) {
+            out.push(Op::Tail);
         }
         // Once the finish chose its branch, a racing `exit_group` belongs to
         // the close or terminal owner, not to this slot protocol.
@@ -461,7 +588,25 @@ impl Protocol for SlotCustody {
 
     fn step(&self, s: &mut Record, op: Op, ledger: &mut WaitLedger) -> Result<Class, Violation> {
         Ok(match op {
+            Op::Publish if s.round == 2 && s.cancelled => {
+                // The follow-on meets the closed gate: no row; the closing
+                // entry settles the slot for good (the old image never
+                // returns): it cancels an installed adapter and drops a
+                // replay receipt (`settle_closing_slot`), then retires.
+                // Round 23's closing entry cancelled only the adapter.
+                if s.slot == Some(Token::Owner)
+                    && (matches!(self.0, Start::Adapter { .. })
+                        || !mutant::is(Mutant::ClosedGateKeepsReceipt))
+                {
+                    s.slot = None;
+                }
+                s.held = false;
+                s.phase = Phase::Terminal;
+                Class::Done
+            }
             Op::Publish => {
+                s.snapshot = s.handback;
+                s.rows = s.rows.checked_add(1).ok_or(Violation::RevisionOverflow)?;
                 let custody = match (s.slot, self.0) {
                     (None, _) => Custody::Minted,
                     (Some(_), _) if mutant::is(Mutant::MintBeside) => Custody::Minted,
@@ -492,6 +637,8 @@ impl Protocol for SlotCustody {
                         Token::Own
                     }
                 };
+                // The service's park publishes its own wait state.
+                s.handback = Handback::Cleared;
                 s.phase = Phase::Taken(custody, token);
                 Class::Done
             }
@@ -578,11 +725,55 @@ impl Protocol for SlotCustody {
                     }
                     return self.settle(s, custody, Terminal::Prepared);
                 }
+                if matches!(self.1, Service::FollowOn) && s.round == 1 {
+                    // The finish begins its follow-on service.
+                    if mutant::is(Mutant::FollowOnBeforeGiveBack) {
+                        // Round 23's order: the follow-on begins first, and
+                        // the finished service's tail gives back later.
+                        s.owed = false;
+                        s.tail = Some((custody, s.snapshot));
+                    } else {
+                        let class = Self::give_back(s, custody)?;
+                        if class != Class::Done {
+                            return Ok(class);
+                        }
+                    }
+                    s.round = 2;
+                    s.completed = false;
+                    s.phase = Phase::Running;
+                    return Ok(Class::Done);
+                }
                 let class = Self::give_back(s, custody)?;
                 if class == Class::Done {
                     s.phase = Phase::Finished;
                 }
                 class
+            }
+            Op::Tail => Self::late_tail(s)?,
+            Op::Fail => {
+                // The error carries the obligation out (`Owed::abandon`):
+                // the run's failure is its one account.
+                if !mutant::is(Mutant::ErrorDropsObligation) {
+                    Self::consume(s)?;
+                }
+                s.phase = Phase::Failed;
+                Class::Done
+            }
+            Op::Abort => {
+                let Phase::Published(custody) = s.phase else {
+                    unreachable!()
+                };
+                // Removing the row mints its obligation; nothing was taken,
+                // so giving it back leaves the slot as the owner left it.
+                if !mutant::is(Mutant::AbortBypassesObligation) {
+                    s.owed = true;
+                    let class = Self::give_back(s, custody)?;
+                    if class != Class::Done {
+                        return Ok(class);
+                    }
+                }
+                s.phase = Phase::Failed;
+                Class::Done
             }
             Op::Release => {
                 let Phase::Releasing(custody, why) = s.phase else {
@@ -645,6 +836,11 @@ impl Protocol for SlotCustody {
                 if s.slot != expected || s.beside || s.borrowed {
                     return Err(Violation::Stranded);
                 }
+                // The owner reruns with the interruption its wait ended with
+                // (EINTR, a partial transfer, an expiry).
+                if expected.is_some() && s.handback != Handback::Owner {
+                    return Err(Violation::HandbackLost);
+                }
                 s.slot = None;
                 s.phase = Phase::Rerun;
                 Class::Done
@@ -688,19 +884,23 @@ impl Protocol for SlotCustody {
         if s.beside {
             return Err(Violation::SecondToken);
         }
-        // Past the finish, nothing is owed: every branch discharged once.
-        if s.owed
-            && matches!(
-                s.phase,
-                Phase::Finished
-                    | Phase::Rerun
-                    | Phase::ExecClosed
-                    | Phase::Successor
-                    | Phase::Terminal
-                    | Phase::Released
-            )
+        // Past the finish, nothing is owed: every branch discharged once,
+        // and every row a publish inserted was discharged.
+        if matches!(
+            s.phase,
+            Phase::Finished
+                | Phase::Rerun
+                | Phase::ExecClosed
+                | Phase::Successor
+                | Phase::Terminal
+                | Phase::Released
+                | Phase::Failed
+        ) && (s.owed || (s.tail.is_none() && s.discharges != s.rows))
         {
             return Err(Violation::Undischarged);
+        }
+        if s.discharges > s.rows {
+            return Err(Violation::DoubleDischarge);
         }
         Ok(())
     }
@@ -712,6 +912,7 @@ impl Protocol for SlotCustody {
             Violation::SuccessorInherits => "successor-clean",
             Violation::TerminalStranded => "terminal-release",
             Violation::Undischarged | Violation::DoubleDischarge => "one-discharge",
+            Violation::HandbackLost => "owner-handback",
             Violation::RevisionOverflow => "revision-overflow",
         }
     }
@@ -763,12 +964,18 @@ fn instances() -> Vec<SlotCustody> {
             all.push(SlotCustody(start, service));
         }
     }
+    all.extend(
+        STARTS
+            .into_iter()
+            .map(|start| SlotCustody(start, Service::FollowOn)),
+    );
     all
 }
 
-/// A depth past the longest trace (nine member steps, a cancellation, a
-/// completion, a drain, an unlock, and reparks after each publication).
-const DEPTH: usize = 32;
+/// A depth past the longest trace (nine member steps, twice for a
+/// follow-on, a cancellation, two completions, a drain, an unlock, and
+/// reparks after each publication).
+const DEPTH: usize = 48;
 
 #[test]
 fn the_slot_custody_protocol_is_live_and_keeps_one_slot_from_every_start() {
@@ -793,8 +1000,8 @@ fn the_slot_custody_protocol_is_live_and_keeps_one_slot_from_every_start() {
 
 /// Each instance's distinct states, explored to closure, in
 /// [`instances`] order. A pin.
-const SLOT_CUSTODY_STATES: [usize; 17] = [
-    30, 28, 60, 28, 28, 31, 62, 28, 28, 34, 65, 31, 31, 31, 62, 28, 28,
+const SLOT_CUSTODY_STATES: [usize; 22] = [
+    38, 36, 76, 36, 36, 39, 78, 36, 36, 42, 81, 39, 39, 39, 78, 36, 36, 78, 74, 156, 74, 71,
 ];
 
 /// The ops' path through the protocol, as `replay` indexes it.
@@ -997,7 +1204,9 @@ fn each_review_p0_is_killed_from_its_start() {
             InvariantId::I4,
         ),
     ];
-    assert_eq!(cases.len(), Mutant::ALL.len());
+    // The five follow-on and obligation mutants are killed in
+    // `each_follow_on_and_obligation_p0_is_killed`.
+    assert_eq!(cases.len() + FOLLOW_ON_MUTANTS.len(), Mutant::ALL.len());
     for (which, start, service, invariant) in cases {
         let found = mutants_killed(&[(which, which.name(), invariant)], |m| {
             mutant::with(m, || {
@@ -1066,4 +1275,181 @@ fn the_exec_and_exit_mutants_are_killed_from_every_start_they_reach() {
         })
         .unwrap_or_else(|why| panic!("{start:?} {service:?}: {why}"));
     }
+}
+
+/// The accepting follow-on protocol (#3256 round 24): custody goes back
+/// before the follow-on begins, so the follow-on decides from the slot as
+/// its owner left it and the owner reruns with its own interruption, and a
+/// racing `exit_group` that closes the gate before the follow-on publishes
+/// meets a record that owes nothing.
+#[test]
+fn a_follow_on_begins_only_after_the_give_back_and_survives_exit_group() {
+    use Op::*;
+    let served: &[Op] = &[
+        Publish, Take, Park, Complete, Resume, Finish, Publish, Take, Park, Complete, Resume,
+        Finish, Rerun,
+    ];
+    let exiting: &[Op] = &[
+        Publish,
+        Take,
+        Park,
+        Complete,
+        Resume,
+        Finish,
+        Cancel,
+        Publish,
+        TerminalRelease,
+    ];
+    for start in [ADAPTER, Start::Replay, Start::Empty] {
+        for (ops, last) in [(served, Phase::Rerun), (exiting, Phase::Released)] {
+            if start == Start::Replay && last == Phase::Released {
+                continue;
+            }
+            let protocol = SlotCustody(start, Service::FollowOn);
+            let path = path_of(&protocol, ops);
+            let (trace, state, _) = replay_to(&protocol, &path, Bound::depth(DEPTH))
+                .unwrap_or_else(|counterexample| panic!("{start:?}: {counterexample:?}"));
+            assert_eq!(state.phase, last, "{start:?}: {trace:?}");
+            assert_eq!(
+                (state.owed, state.tail, state.rows, state.discharges),
+                (
+                    false,
+                    None,
+                    if last == Phase::Rerun { 2 } else { 1 },
+                    if last == Phase::Rerun { 2 } else { 1 }
+                ),
+                "{start:?}: {trace:?}"
+            );
+        }
+    }
+}
+
+/// Codex's P0s on `68f632d94`, each restored as a mutant and killed: the
+/// follow-on before the give-back (the owner's handback is lost under a
+/// served follow-on, and the late give-back meets a retired record under
+/// `exit_group`); a proof minted with no row; an error that drops the
+/// obligation; an unpublished abort that bypasses it.
+const FOLLOW_ON_MUTANTS: [Mutant; 5] = [
+    Mutant::FollowOnBeforeGiveBack,
+    Mutant::KeepWithoutRow,
+    Mutant::ErrorDropsObligation,
+    Mutant::AbortBypassesObligation,
+    Mutant::ClosedGateKeepsReceipt,
+];
+
+#[test]
+fn each_follow_on_and_obligation_p0_is_killed() {
+    for (which, start, service, invariant) in [
+        (
+            Mutant::FollowOnBeforeGiveBack,
+            ADAPTER,
+            Service::FollowOn,
+            InvariantId::I5,
+        ),
+        (
+            Mutant::FollowOnBeforeGiveBack,
+            Start::Replay,
+            Service::FollowOn,
+            InvariantId::I5,
+        ),
+        (
+            Mutant::KeepWithoutRow,
+            ADAPTER,
+            Service::Plain,
+            InvariantId::Protocol("owner-handback"),
+        ),
+        (
+            Mutant::KeepWithoutRow,
+            Start::Replay,
+            Service::Plain,
+            InvariantId::Protocol("owner-handback"),
+        ),
+        (
+            Mutant::ErrorDropsObligation,
+            Start::Empty,
+            Service::Plain,
+            InvariantId::Protocol("one-discharge"),
+        ),
+        (
+            Mutant::AbortBypassesObligation,
+            ADAPTER,
+            Service::Plain,
+            InvariantId::Protocol("one-discharge"),
+        ),
+        (
+            Mutant::ClosedGateKeepsReceipt,
+            Start::Replay,
+            Service::FollowOn,
+            InvariantId::Protocol("terminal-release"),
+        ),
+    ] {
+        assert!(FOLLOW_ON_MUTANTS.contains(&which));
+        let found = mutants_killed(&[(which, which.name(), invariant)], |m| {
+            mutant::with(m, || {
+                explore(&SlotCustody(start, service), Bound::depth(DEPTH))
+            })
+        })
+        .unwrap_or_else(|why| panic!("{which:?} {start:?} {service:?}: {why}"));
+        std::println!("{:?}", found[0]);
+    }
+}
+
+/// The follow-on under `exit_group` in round 23's order: the late tail
+/// meets the record the follow-on's closed gate retired (`Stale`, I5).
+#[test]
+fn a_follow_on_before_the_give_back_meets_a_retired_record_under_exit_group() {
+    use Op::*;
+    let protocol = SlotCustody(ADAPTER, Service::FollowOn);
+    let ops = [
+        Publish, Take, Park, Complete, Resume, Finish, Cancel, Publish, Tail,
+    ];
+    mutant::with(Mutant::FollowOnBeforeGiveBack, || {
+        let mut path = path_of(&protocol, &ops[..ops.len() - 1]);
+        let (_, state, ledger) = replay_to(&protocol, &path, Bound::depth(DEPTH))
+            .unwrap_or_else(|counterexample| panic!("{counterexample:?}"));
+        assert_eq!(state.phase, Phase::Terminal);
+        let mut enabled = Vec::new();
+        protocol.enabled(&state, &mut enabled);
+        enabled.retain(|&next| ledger.is_runnable(protocol.actor(next)));
+        path.push(enabled.iter().position(|&op| op == Tail).unwrap());
+        let Err(counterexample) = replay_to(&protocol, &path, Bound::depth(DEPTH)) else {
+            panic!("the late tail on a retired record must break");
+        };
+        assert_eq!(
+            counterexample.invariant,
+            InvariantId::I5,
+            "{counterexample:?}"
+        );
+    });
+}
+
+/// A served follow-on in round 23's order: the follow-on's row snapshots
+/// the service park's handback, not the owner's, and the owner reruns
+/// without the interruption its wait ended with.
+#[test]
+fn a_follow_on_before_the_give_back_loses_the_owners_handback() {
+    use Op::*;
+    let protocol = SlotCustody(ADAPTER, Service::FollowOn);
+    let served = [
+        Publish, Take, Park, Complete, Resume, Finish, Publish, Take, Tail, Park, Complete, Resume,
+        Finish,
+    ];
+    mutant::with(Mutant::FollowOnBeforeGiveBack, || {
+        let mut path = path_of(&protocol, &served);
+        let (_, state, ledger) = replay_to(&protocol, &path, Bound::depth(DEPTH))
+            .unwrap_or_else(|counterexample| panic!("{counterexample:?}"));
+        assert_eq!(state.phase, Phase::Finished);
+        let mut enabled = Vec::new();
+        protocol.enabled(&state, &mut enabled);
+        enabled.retain(|&next| ledger.is_runnable(protocol.actor(next)));
+        path.push(enabled.iter().position(|&op| op == Rerun).unwrap());
+        let Err(counterexample) = replay_to(&protocol, &path, Bound::depth(DEPTH)) else {
+            panic!("the owner's rerun must miss its handback");
+        };
+        assert_eq!(
+            counterexample.invariant,
+            InvariantId::Protocol("owner-handback"),
+            "{counterexample:?}"
+        );
+    });
 }
