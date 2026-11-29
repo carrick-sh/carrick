@@ -3028,6 +3028,11 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         fatal();
     }
 
+    fn quarantine_owed_abort(&mut self, owed: super::native_process_runtime::OwedForkAbort) {
+        core::mem::forget(owed);
+        fatal();
+    }
+
     fn quarantine_fork(
         &mut self,
         prepared: NativeForkPreparation<'a, Self::Mm, Self::PreparedMm, Aarch64ParkedContext>,
