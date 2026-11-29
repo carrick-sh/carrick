@@ -200,6 +200,8 @@ pub mod loom_ledger;
 #[cfg(any(test, feature = "std"))]
 pub mod mutant;
 #[cfg(test)]
+mod settlement_wait;
+#[cfg(test)]
 mod toy;
 
 /// How one step of a protocol ended.
