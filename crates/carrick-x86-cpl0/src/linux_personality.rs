@@ -596,7 +596,7 @@ pub fn signal_user_return(
             }
             true
         } else {
-            false
+            crate::test_support::take_terminal_window(control)
         }
     });
     // The shared return-work word, read here at the return boundary after

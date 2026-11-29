@@ -197,7 +197,8 @@ fn assert_window_delivered(run: &WindowRun, what: &str) {
 /// owner's pending set still empty and the queue checked empty first. The
 /// return-work word, read after the doorbell, owes `INGRESS`, so the
 /// checkpoint drains it and the handler runs at this return. A gate that
-/// skipped the ingress queue delivers it one syscall late (exit 61). The
+/// skipped the ingress queue delivers it late (exit 61) or, as measured,
+/// not even by the next syscall's return (exit 62). The
 /// source is guest-injected queue ingress: host targeting and producer
 /// notification are outside this witness (#3258).
 #[test]
@@ -282,17 +283,19 @@ fn serial_host_pending_default_stop_owes_no_return_entry() {
 }
 
 /// #3229: a closing group owes its running members `TERMINAL` at their
-/// return. Two live members: the worker waits inside a ring syscall (in
-/// dispatch, before any process entry) until the leader's `exit_group` has
-/// requested its terminal exit, so the request certainly lands while it is
-/// in the kernel. Its syscall return then owes `TERMINAL`, enters the
-/// process, and the terminal owner retires it there: the run ends with the
-/// leader's 42, and the run's only owing return, the worker's, took the one
-/// syscall-return entry. A gate that dropped `TERMINAL` returns the worker
-/// to user code (it then loops in ring `getppid`, whose returns owe nothing
-/// either), so the run takes no syscall-return entry: measured, the mutant
-/// retires the worker later at an IRQ-return checkpoint (exit 42,
-/// syscall-return 0, IRQ-return 1), so the guest status alone cannot tell.
+/// return. The root forks a child group with two live members. The worker
+/// enters a ring syscall that publishes its readiness from inside dispatch
+/// (before any process entry, holding no lock) and stays there until its
+/// terminal exit is requested; the leader waits for that readiness, then
+/// calls `exit_group(42)`, so the request lands while the worker is
+/// certainly inside that syscall. Its return then owes `TERMINAL`, enters
+/// the process, and the terminal owner retires it there. The root reaps
+/// the child (status 42) and reads back what the worker's own return of
+/// that syscall did. A gate that dropped `TERMINAL` returns the worker to
+/// user code (exit 64): measured, that mutant retires the worker later at
+/// an IRQ-return checkpoint, so the child's status alone cannot tell. The
+/// worker's spin holds its vCPU, so the leader runs on the carrier's
+/// second vCPU.
 #[test]
 fn serial_host_exit_group_retires_a_sibling_at_its_syscall_return() {
     const TEST: &str = "serial_host_exit_group_retires_a_sibling_at_its_syscall_return";
@@ -319,13 +322,13 @@ fn serial_host_exit_group_retires_a_sibling_at_its_syscall_return() {
         "FixtureFailed: the worker's terminal exit was never requested within the bound"
     );
     assert_eq!(
-        outcome.run.exit_code, 42,
-        "the group must end with the leader's exit_group status (91 = a syscall failed)"
+        outcome.run.exit_code, 0,
+        "the worker, inside a ring syscall when its group closed, must retire at that syscall's \
+         own return entry (64 = that return took no process entry, 67 = no window return was \
+         recorded, 68 = the child's status was not the leader's 42, 91 = a syscall failed)"
     );
-    assert_eq!(
-        syscall_return, 1,
-        "the worker, in a ring syscall when the group closed, must retire at that syscall's \
-         return entry (the run's only return that owes work); saw {syscall_return} \
-         syscall-return entries"
+    assert!(
+        syscall_return >= 1,
+        "IncompleteMeasurement: the run took no syscall-return process entry at all"
     );
 }
