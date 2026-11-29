@@ -46,6 +46,18 @@
 //!   still funds its own rerun (I4).
 //! - **`SilentRelease`**: the epilogue releases the claim and publishes
 //!   nothing: a call parked on it is never woken (I1).
+//! - **`PublishBeforeRelease`**: the epilogue publishes, then clears the
+//!   word: a call that observes between the two reads the claim held and
+//!   sleeps on an observation nothing moves again (I1).
+//! - **`CheckBeforeObserve`**: the probe reads the claim word before the
+//!   coordinator samples the revision: a claimant's root drop between the
+//!   two lands before the sample, so the call's own root drop is all that
+//!   moves what it cites (I4, self-funded).
+//!
+//! The two orders the check depends on are separate steps, so the
+//! explorer interleaves peers between them: the epilogue clears the word,
+//! then publishes; the coordinator samples the revision, then the probe
+//! reads the word.
 //!
 //! The correct protocol is explored to closure, so its liveness is judged,
 //! and its state count is pinned.
@@ -62,12 +74,16 @@ pub(super) enum Mutant {
     ReobserveAfterUnlock,
     WaitersBit,
     SilentRelease,
+    PublishBeforeRelease,
+    CheckBeforeObserve,
 }
 crate::mutants!(Mutant {
     UnderRootOnly,
     ReobserveAfterUnlock,
     WaitersBit,
     SilentRelease,
+    PublishBeforeRelease,
+    CheckBeforeObserve,
 });
 
 use crate::Mutant as _;
@@ -95,14 +111,19 @@ enum Holder {
 enum Peer {
     Idle,
     Claimed,
+    /// The epilogue's first half is done: the word cleared (or, under
+    /// `PublishBeforeRelease`, the release published).
+    Half,
     Released,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Phase {
-    /// The coordinator's observation, then the probe's claim check, are
-    /// next.
+    /// The coordinator's observation is next.
     Observe,
+    /// Observed at `seen` (or, under `CheckBeforeObserve`, read the claim
+    /// word as `held`); the probe's claim check is next.
+    Check { seen: u64, held: bool },
     /// Observed at `seen`; the root lock is next.
     Lock { seen: u64 },
     /// Holds the root; the classification and the root's drop are next.
@@ -140,9 +161,12 @@ pub(super) enum Op {
     Claim {
         publish: bool,
     },
-    /// The peer's epilogue: the claim is released, then published.
+    /// The peer's epilogue, first half: the word cleared.
     Release,
+    /// The peer's epilogue, second half: `Reservations` published.
+    ReleasePublish,
     Observe(usize),
+    Check(usize),
     Lock(usize),
     /// `WaitersBit` only: a locker that met the root held sets the bit.
     Contend(usize),
@@ -180,7 +204,7 @@ impl SettlementWait {
             if let Some(park) = ledger.parked(call + 1)
                 && park.woken.is_none()
             {
-                if s.calls[call] == Phase::Observe && s.claim.is_some() {
+                if matches!(s.calls[call], Phase::Check { .. }) && s.claim.is_some() {
                     s.parked_on_claim_woken = true;
                 }
                 if matches!(s.calls[call], Phase::Lock { .. }) {
@@ -274,11 +298,13 @@ impl Protocol for SettlementWait {
                 });
             }
             Peer::Claimed => out.push(Op::Release),
+            Peer::Half => out.push(Op::ReleasePublish),
             Peer::Idle | Peer::Released => {}
         }
         for (call, phase) in s.calls.iter().enumerate() {
             match phase {
                 Phase::Observe => out.push(Op::Observe(call)),
+                Phase::Check { .. } => out.push(Op::Check(call)),
                 Phase::Lock { .. } => {
                     if mutant::is(Mutant::WaitersBit) && s.root.is_some() && !s.waiters {
                         out.push(Op::Contend(call));
@@ -299,8 +325,9 @@ impl Protocol for SettlementWait {
 
     fn actor(&self, op: Op) -> usize {
         match op {
-            Op::Claim { .. } | Op::Release => PEER,
+            Op::Claim { .. } | Op::Release | Op::ReleasePublish => PEER,
             Op::Observe(call)
+            | Op::Check(call)
             | Op::Lock(call)
             | Op::Contend(call)
             | Op::Classify { call, .. }
@@ -312,8 +339,21 @@ impl Protocol for SettlementWait {
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::Claim { publish } => OpKind::Commit(Self::effects(publish)),
-            Op::Release => OpKind::Finish(Self::effects(!mutant::is(Mutant::SilentRelease))),
-            Op::Observe(_) | Op::Lock(_) | Op::Contend(_) | Op::Park(_) => OpKind::Begin,
+            // The half that publishes is the one the explorer drains.
+            Op::Release if mutant::is(Mutant::PublishBeforeRelease) => {
+                OpKind::Finish(Effects::publish(RESERVATIONS))
+            }
+            Op::Release => OpKind::Begin,
+            Op::ReleasePublish
+                if mutant::is(Mutant::SilentRelease)
+                    || mutant::is(Mutant::PublishBeforeRelease) =>
+            {
+                OpKind::Finish(Effects::NONE)
+            }
+            Op::ReleasePublish => OpKind::Finish(Effects::publish(RESERVATIONS)),
+            Op::Observe(_) | Op::Check(_) | Op::Lock(_) | Op::Contend(_) | Op::Park(_) => {
+                OpKind::Begin
+            }
             Op::Classify { publish, .. } => OpKind::Finish(Self::effects(publish)),
             Op::Drive(_) => OpKind::Finish(Effects::publish(RESERVATIONS)),
         }
@@ -331,21 +371,51 @@ impl Protocol for SettlementWait {
                 Class::Done
             }
             Op::Release => {
-                s.claim = None;
-                s.settled = true;
+                s.peer = Peer::Half;
+                if mutant::is(Mutant::PublishBeforeRelease) {
+                    Self::publish(s, ledger)?;
+                } else {
+                    s.claim = None;
+                    s.settled = true;
+                    Self::claim_changed(s);
+                }
+                Class::Done
+            }
+            Op::ReleasePublish => {
                 s.peer = Peer::Released;
-                Self::claim_changed(s);
-                if !mutant::is(Mutant::SilentRelease) {
+                if mutant::is(Mutant::PublishBeforeRelease) {
+                    s.claim = None;
+                    s.settled = true;
+                    Self::claim_changed(s);
+                } else if !mutant::is(Mutant::SilentRelease) {
                     Self::publish(s, ledger)?;
                 }
                 Class::Done
             }
             Op::Observe(call) => {
-                let seen = ledger.epoch(RESERVATIONS);
-                if Self::checks_claim_first() && s.claim.is_some() {
+                // The coordinator samples the revision (or, under
+                // `CheckBeforeObserve`, the probe reads the word first).
+                s.calls[call] = Phase::Check {
+                    seen: ledger.epoch(RESERVATIONS),
+                    held: s.claim.is_some(),
+                };
+                Class::Done
+            }
+            Op::Check(call) => {
+                let Phase::Check { seen, held } = s.calls[call] else {
+                    unreachable!("a check follows an observation");
+                };
+                let (seen, held) = if mutant::is(Mutant::CheckBeforeObserve) {
+                    (ledger.epoch(RESERVATIONS), held)
+                } else {
+                    (seen, s.claim.is_some())
+                };
+                if Self::checks_claim_first() && held {
                     // Nothing taken, nothing published: the claim's
-                    // release is the wake.
-                    return Ok(Class::NotNow(RESERVATIONS.at(seen)));
+                    // release is the wake. The park rechecks what it
+                    // cites, so a claimant's root drop since the sample
+                    // reruns the call (the claimant pays).
+                    return Ok(Self::park(s, call, seen, ledger));
                 }
                 s.calls[call] = Phase::Lock { seen };
                 Class::Done
@@ -500,8 +570,8 @@ fn the_settlement_wait_closes_live_with_its_known_state_count_and_coverage() {
 
 /// The closed protocol's distinct states and quiescent states. A pin: a
 /// change that moves either must say why.
-const SETTLEMENT_WAIT_STATES: usize = 1956;
-const SETTLEMENT_WAIT_QUIESCENT: usize = 168;
+const SETTLEMENT_WAIT_STATES: usize = 12641;
+const SETTLEMENT_WAIT_QUIESCENT: usize = 664;
 
 #[test]
 fn each_rejected_settlement_wait_is_killed_by_its_invariant_at_its_shortest_depth() {
@@ -526,6 +596,16 @@ fn each_rejected_settlement_wait_is_killed_by_its_invariant_at_its_shortest_dept
             Mutant::SilentRelease.name(),
             InvariantId::I1,
         ),
+        (
+            Mutant::PublishBeforeRelease,
+            Mutant::PublishBeforeRelease.name(),
+            InvariantId::I1,
+        ),
+        (
+            Mutant::CheckBeforeObserve,
+            Mutant::CheckBeforeObserve.name(),
+            InvariantId::I4,
+        ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
     let found = mutants_killed(&cases, |which| {
@@ -549,21 +629,28 @@ fn each_rejected_settlement_wait_is_killed_by_its_invariant_at_its_shortest_dept
     );
 }
 
-/// Each rejected construction's shortest kill, derived by hand before the
-/// first run, then measured:
-/// - UnderRootOnly: the peer claims, a call observes, locks, classifies
-///   (its drop publishes), and its park reruns on its own publication: 5
-///   (I4, self-funded), as derived;
+/// Each rejected construction's shortest kill. Derived by hand before the
+/// first run with one observe-and-check step, then measured; splitting the
+/// coordinator's sample from the probe's read (and the epilogue's clear
+/// from its publish) adds one step to each:
+/// - UnderRootOnly: the peer claims, a call observes, checks nothing,
+///   locks, classifies (its drop publishes), and its park reruns on its
+///   own publication: 6 (I4, self-funded);
 /// - ReobserveAfterUnlock: the two calls alternate root holds while the
 ///   claim stays held, each drop waking the other, until one call takes
-///   its third wake on one claim word: derived as "about 20", measured 22
-///   (reprobe-cycle);
+///   its third wake on one claim word: 28 (reprobe-cycle);
 /// - WaitersBit: the peer claims (no waiter, no publication), both calls
 ///   observe, one locks, the other sets the bit, and the holder classifies
 ///   (its drop publishes for the bit) and its park reruns on its own
-///   publication: derived as 8 with the contender's park, measured 7 (the
-///   bit alone makes the drop publish) (I4);
-/// - SilentRelease: the peer claims, a call parks on the claim, the
-///   release publishes nothing: derived as I4 (stranded), measured I1 at 3
-///   (R1: the parked call's claim check now answers, and nothing wakes it).
-const SETTLEMENT_WAIT_KILL_LENGTHS: [usize; 4] = [5, 22, 7, 3];
+///   publication: 9 (I4);
+/// - SilentRelease: the peer claims, a call observes and parks on the
+///   claim, the release clears it and publishes nothing: 4 (I1, R1: the
+///   parked call's check now answers, and nothing wakes it);
+/// - PublishBeforeRelease: the peer claims and publishes first, a call
+///   observes after the publication and parks on the still-held claim,
+///   and the clear publishes nothing: 5 (I1);
+/// - CheckBeforeObserve: a call reads the word free, the peer claims (its
+///   drop publishes), the call samples after that, locks, meets the claim
+///   under the root and parks citing a revision only its own drop moved:
+///   6 (I4, self-funded).
+const SETTLEMENT_WAIT_KILL_LENGTHS: [usize; 6] = [6, 28, 9, 4, 5, 6];
