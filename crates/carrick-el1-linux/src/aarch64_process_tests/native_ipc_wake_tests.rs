@@ -888,6 +888,398 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
     assert_eq!(fixture.zone.counters.el1_parks.load(Ordering::Relaxed), 2);
 }
 
+/// Counts what a read publishes: the re-issued read must return the peer's
+/// byte exactly once.
+struct CountedCopy(usize);
+impl UserCopy for CountedCopy {
+    fn copy_in(&mut self, _: &mut [u8], _: u64) -> bool {
+        panic!("read copies only output")
+    }
+    fn copy_out(&mut self, _: u64, bytes: &[u8]) -> bool {
+        assert_eq!(bytes, b"q");
+        self.0 += 1;
+        true
+    }
+}
+
+/// #3247, the arm64 shell row's real sequence through production code. A
+/// native child's pipe read parks on an empty pipe (the shipping adapter, its
+/// IPC operation on the record). The parent writes a byte, which wakes the
+/// child with that operation still installed and no service row. The child
+/// is reselected at its rewound `svc`, and an IRQ lands first: the
+/// production classifier (`native_service_operation`, `esr == 0` with host
+/// work pending) begins the exception's `CarrierWork` bridge on the member
+/// that holds the pipe operation. The bridge must park under that exact
+/// operation (pre-fix: `ServiceParkOccupied`), its completion must resume
+/// it, and the re-executed `svc` must run the IPC owner's rerun: the read
+/// returns the peer's byte exactly once and consumes its operation.
+#[test]
+fn serial_host_irq_carrier_work_before_a_retried_pipe_read_returns_its_byte_once() {
+    use carrick_core_abi::service::ServiceOperation;
+    let fixture = Fixture::new(0x10000, asid(1));
+    let metadata_scope = MetadataScope::new(&fixture);
+    struct RestoreRegion(usize);
+    impl Drop for RestoreRegion {
+        fn drop(&mut self) {
+            carrick_el1_abi::record_el1_region_host_ptr(self.0);
+        }
+    }
+    let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
+    carrick_el1_abi::record_el1_region_host_ptr(fixture.region.ptr.as_ptr() as usize);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let owner = Arc::new(
+        HostIpc::with_limits(
+            1 << 20,
+            IpcLimits {
+                descriptions: carrick_el1_abi::ipc::IPC_OFD_SEGMENT,
+                ..IpcLimits::ZONE
+            },
+        )
+        .unwrap(),
+    );
+    let table = Arc::new(HostTable::create(Arc::clone(&owner), 64, 64).unwrap());
+    let object = owner.create_pipe(65536).unwrap();
+    for (end, mode, fd_number) in [
+        (End::Reader, fd::AccessMode::ReadOnly, 3),
+        (End::Writer, fd::AccessMode::WriteOnly, 4),
+    ] {
+        owner
+            .admit_description(fd::Description::new(
+                IpcBacking::Pipe { object, end }.encode(),
+                mode,
+                fd::StatusFlags::default(),
+            ))
+            .unwrap()
+            .install(table.id(), fd::Fd(fd_number), false)
+            .unwrap();
+    }
+    let region =
+        carrick_zeroed_pages::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+    // SAFETY: aligned ABI storage retained for all inherited table bindings.
+    let map = unsafe {
+        &*region
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_IPC_TABLE_MAP_OFFSET as usize)
+            .cast::<carrick_el1_abi::ipc_tables::IpcTableMap>()
+    };
+    map.publish(5, table.id().to_raw()).unwrap();
+    let pages: Vec<_> = (0..32).map(|n| 0x20000 + n * 0x1000).collect();
+    let mut crossing = TestStockCrossing::new(&pages);
+    crossing.metadata_in_el1_window = true;
+    crossing.metadata_allocations = Arc::clone(&metadata_scope.allocations);
+    crossing.ipc = Some((Arc::clone(&owner), map));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let parent = TaskKey {
+        id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
+        serial: TaskSerial::from_raw_u64(11).unwrap(),
+    };
+    let child = {
+        let mut entry = runtime
+            .enter(source, &fixture.task, parked, &mut service)
+            .unwrap();
+        let LifecycleOutcome::Returned { result, .. } = entry.fork(ProcessForkChildTid::NONE)
+        else {
+            panic!("native fork must return");
+        };
+        assert!(result.raw() > 0, "fork errno: {}", -result.raw());
+        let child = runtime
+            .namespace_child_key(parent, result.raw() as u32)
+            .unwrap();
+        runtime.task_binding(child).unwrap()
+    };
+    let parent_binding = runtime.task_binding(parent).unwrap();
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                parent_binding.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    let tables = crate::ipc::MapTables(map);
+    let venue = crate::ipc::IpcVenue {
+        region: owner.region(),
+        tables: &tables,
+    };
+    let counters = carrick_el1_abi::Counters::new();
+    let mut cpu = crate::sched::FakeCpu::default();
+    let read_frame = |elr: u64| {
+        let mut frame = carrick_el1_abi::TrapFrame {
+            elr,
+            slot: u64::from(fixture.slot.raw()),
+            ..Default::default()
+        };
+        frame.x[8] = 63;
+        frame.x[0] = 3;
+        frame.x[1] = 0x4000;
+        frame.x[2] = 8;
+        frame
+    };
+
+    // 1. The child's read parks on the empty pipe under its IPC operation.
+    activate_target(source, &fixture.task, &child);
+    fixture.task.linux.mark_pending_host_work();
+    let mut frame = read_frame(0x4004);
+    {
+        let mut sched = crate::sched::Sched {
+            handoff: None,
+            zone: fixture.zone,
+            slot: fixture.slot,
+            task: &fixture.task,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+            counters: &counters,
+        };
+        assert_eq!(
+            crate::ipc::serve_ipc(&mut sched, &mut frame, &venue, &mut CountedCopy(0)),
+            crate::ipc::IpcServed::Idle
+        );
+    }
+    let pipe_op = fixture
+        .zone
+        .record(child.record.id)
+        .object_wait_census()
+        .unwrap();
+    assert_eq!(
+        fixture.zone.record(child.record.id).object_operation_kind(),
+        Some(carrick_sched_core::object_wait::OperationKind::Adapter),
+        "the pipe read's IPC operation"
+    );
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+
+    // 2. The parent writes one byte: the child wakes with the operation
+    // still installed and no service row.
+    activate_target(source, &fixture.task, &parent_binding);
+    {
+        let mut sched = crate::sched::Sched {
+            handoff: None,
+            zone: fixture.zone,
+            slot: fixture.slot,
+            task: &fixture.task,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+            counters: &counters,
+        };
+        let mut write = carrick_el1_abi::TrapFrame {
+            elr: 0x5004,
+            slot: u64::from(fixture.slot.raw()),
+            ..Default::default()
+        };
+        write.x[8] = 64;
+        write.x[0] = 4;
+        write.x[1] = 0x8000;
+        write.x[2] = 1;
+        assert_eq!(
+            crate::ipc::serve_ipc(&mut sched, &mut write, &venue, &mut ByteCopy),
+            crate::ipc::IpcServed::Returned { switched: false }
+        );
+        assert_eq!(write.x[0], 1, "the parent writes one byte");
+    }
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                parent_binding.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    let woken = fixture
+        .zone
+        .record(child.record.id)
+        .object_wait_census()
+        .unwrap();
+    assert_eq!(woken.queue, 0, "the write unlinks the reader");
+    assert_eq!(
+        (woken.operation, woken.operation_generation),
+        (pipe_op.operation, pipe_op.operation_generation)
+    );
+
+    // 3. The child is reselected at its rewound `svc`, and an IRQ lands
+    // before it executes: the production classifier begins CarrierWork.
+    activate_target(source, &fixture.task, &child);
+    let mut irq = carrick_el1_abi::TrapFrame {
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    // SAFETY: activate_target owns this child's OnCpu record.
+    let context = unsafe { fixture.zone.record(child.record.id).ctx_mut() };
+    crate::sched::ThreadCpu::load(&mut cpu, &mut irq, context);
+    assert_eq!(irq.elr, 0x4000, "the parked read resumes on its svc");
+    irq.esr = 0;
+    fixture.task.linux.mark_pending_host_work();
+    let operation = crate::dispatch::native_service_operation(
+        &mut irq,
+        &fixture.task.linux,
+        carrick_el1_abi::Action::Forward,
+        crate::cow_resolver::FaultExit::default(),
+    )
+    .expect("an IRQ with host work pending is the exception's CarrierWork");
+    assert!(matches!(
+        operation,
+        ServiceOperation::CarrierWork {
+            entry: carrick_sched_core::object_wait::OwnerEntry::Exception,
+            ..
+        }
+    ));
+    let mut irq_context = child.words;
+    crate::sched::ThreadCpu::save(&mut cpu, &irq, &mut irq_context);
+    let mut entry = runtime
+        .enter(source, &fixture.task, irq_context, &mut service)
+        .unwrap();
+    let result = entry.begin_service(operation, None);
+    let phase = entry.native_service_phase();
+    let settled = entry.settle_service_exit(result);
+    let parked = crate::dispatch::native_service_completion(settled, phase)
+        .unwrap_or_else(|fatal| panic!("the IRQ's CarrierWork bridge became {fatal:?}"));
+    assert!(matches!(
+        parked,
+        crate::native_process_runtime::NativeResume::Left(None)
+    ));
+    assert!(entry.take_run_failure().is_none());
+    drop(entry);
+    let service_key =
+        carrick_sched_core::object_wait::ObjectWaitKey::native_service(child.record).unwrap();
+    let census = fixture
+        .zone
+        .record(child.record.id)
+        .object_wait_census()
+        .unwrap();
+    assert_eq!(census.queue, service_key.index(), "parked on its service");
+    assert_eq!(
+        (census.operation, census.operation_generation),
+        (pipe_op.operation, pipe_op.operation_generation),
+        "under the adopted pipe operation, never a second token"
+    );
+
+    // 4. The carrier completes the work and wakes the member.
+    let notice = fixture.task.service_notice.take().unwrap().unwrap();
+    let identity = fixture.zone.record(child.record.id).identity();
+    // SAFETY: production fork retained this exact child's control.
+    let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+    {
+        let queue = fixture
+            .zone
+            .object_wait(service_key, &ShortLockSpin, &|owned| {
+                crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+            })
+            .unwrap();
+        // SAFETY: the exact member's service queue authenticates its notice.
+        let ticket = unsafe {
+            carrick_core_abi::service::ServiceCell::claim_notice(
+                &control.service,
+                notice,
+                NonZeroU64::MIN,
+                identity,
+            )
+        }
+        .unwrap();
+        assert!(ticket.complete(true).is_ok());
+        queue
+            .notify_object(
+                fixture.slot,
+                &mut carrick_sched_core::WakeEffects::default(),
+            )
+            .unwrap();
+    }
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    activate_target(source, &fixture.task, &child);
+    // SAFETY: activate_target owns this child's OnCpu record.
+    let saved = unsafe { *fixture.zone.record(child.record.id).ctx_mut() };
+    let mut entry = runtime
+        .enter(source, &fixture.task, saved, &mut service)
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    assert!(
+        resumed.is_ok(),
+        "the adopted bridge's resume failed: {:?}",
+        resumed.err()
+    );
+    assert!(entry.take_run_failure().is_none());
+    drop(entry);
+    let census = fixture
+        .zone
+        .record(child.record.id)
+        .object_wait_census()
+        .expect("the pipe operation stays for its owner");
+    assert_eq!(census.queue, 0);
+    assert_eq!(
+        (census.operation, census.operation_generation),
+        (pipe_op.operation, pipe_op.operation_generation)
+    );
+
+    // 5. The re-executed svc runs the IPC owner's rerun: the byte, once.
+    let mut svc = read_frame(0x4004);
+    svc.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    let mut copy = CountedCopy(0);
+    {
+        let mut sched = crate::sched::Sched {
+            handoff: None,
+            zone: fixture.zone,
+            slot: fixture.slot,
+            task: &fixture.task,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+            counters: &counters,
+        };
+        assert_eq!(
+            crate::ipc::serve_ipc(&mut sched, &mut svc, &venue, &mut copy),
+            crate::ipc::IpcServed::Returned { switched: false }
+        );
+    }
+    assert_eq!(svc.x[0], 1, "the re-issued read returns the peer's byte");
+    assert_eq!(copy.0, 1, "exactly once");
+    assert!(
+        !fixture.zone.record(child.record.id).has_object_operation(),
+        "the rerun consumes the pipe operation"
+    );
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                child.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+}
+
 #[test]
 fn serial_host_deliverable_signal_does_not_cancel_mm_edit_conflict() {
     use crate::mm_portal::{TransferIntent, prepare_transfer, test_support};

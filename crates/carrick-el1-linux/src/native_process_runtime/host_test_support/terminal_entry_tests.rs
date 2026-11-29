@@ -3052,6 +3052,11 @@ fn carrier_work_bridge_adopts_the_installed_ipc_operation_for<
             .lock()
             .has_member_wait(&sibling.record)
     );
+    // Why the owner's wait ended, as its rerun will read it.
+    let owner_wait_end = {
+        let record = fixture.zone.record(sibling.record.id);
+        (record.handback(), record.object_wait_expired())
+    };
 
     let result = member.begin_service(
         ServiceOperation::CarrierWork {
@@ -3158,6 +3163,11 @@ fn carrier_work_bridge_adopts_the_installed_ipc_operation_for<
     let census = record.object_wait_census().expect("the retained operation");
     assert_eq!(census.queue, 0);
     assert_eq!((census.operation, census.operation_generation), installed);
+    assert_eq!(
+        (record.handback(), record.object_wait_expired()),
+        owner_wait_end,
+        "the owner gets back why its wait ended"
+    );
 }
 
 #[test]
