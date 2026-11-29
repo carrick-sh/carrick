@@ -429,7 +429,7 @@ mod execve_tests {
         // 2 MiB into the alias VA span (2 MiB-aligned -> map_aliased block path).
         let va = LINUX_HIGH_VA_THRESHOLD + 0x20_0000;
         let payload = b"carrick alias payload".to_vec();
-        engine
+        let _published = engine
             .map_host_alias(
                 GuestVa::new(va),
                 Gpa::new(0),
@@ -469,7 +469,7 @@ mod execve_tests {
         let dup = unsafe { libc::dup(fd) };
         assert!(dup >= 0, "dup");
         let va = LINUX_HIGH_VA_THRESHOLD + 0x40_0000;
-        engine
+        let _published = engine
             .map_host_alias(
                 GuestVa::new(va),
                 Gpa::new(0),

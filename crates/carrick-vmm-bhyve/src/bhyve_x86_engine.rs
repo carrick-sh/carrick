@@ -2550,7 +2550,7 @@ mod tests {
         let mut initial = vec![0x44; 2 * GRANULE];
         initial[..PAGE].fill(0x11);
         initial[2 * PAGE..3 * PAGE].fill(0x33);
-        engine
+        let _published = engine
             .map_host_alias(
                 GuestVa::new(shared),
                 Gpa::new(0),
@@ -2611,7 +2611,7 @@ mod tests {
             .reserve_private_range(source, 2 * GRANULE as u64)
             .expect("private reservation");
         let shared_stale = vec![0x55; 2 * GRANULE];
-        engine
+        let _published = engine
             .map_host_alias(
                 GuestVa::new(source),
                 Gpa::new(0),

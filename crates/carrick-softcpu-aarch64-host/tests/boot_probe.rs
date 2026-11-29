@@ -2228,12 +2228,23 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
 /// `SIGSEGV`/`SEGV_ACCERR` (code 2) at the target, the mapping sits at its
 /// free high hint, and the byte the store aimed at is unchanged (`before`).
 fn run_read_only_alias(shape: &str, before: u8) {
+    run_alias_fixture(
+        shape,
+        &format!("{shape} placed=hint signo=11 code=2 at_target=1 value={before}\n"),
+        true,
+    );
+}
+
+/// Run `read_only_alias.rs` in `shape` natively (on Linux arm64) and as the
+/// soft root, and assert both print `expected` and exit 0. When
+/// `may_end_on_the_fault`, the soft root may instead end on a `SIGSEGV`
+/// with `SEGV_ACCERR` at the hint without running the handler (#3305).
+fn run_alias_fixture(shape: &str, expected: &str, may_end_on_the_fault: bool) {
     let _carrier_lock = lock_soft_carrier_test();
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
     let user_elf = compile_static_musl_fixture("read_only_alias.rs", &format!("roa-{shape}"));
-    let expected =
-        format!("{shape} placed=hint signo=11 code=2 at_target=1 value={before}\n").into_bytes();
+    let expected = expected.as_bytes().to_vec();
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         let dir = tempfile::tempdir().expect("native oracle directory");
         let path = dir.path().join("read-only-alias");
@@ -2277,7 +2288,8 @@ fn run_read_only_alias(shape: &str, before: u8) {
     // SEGV_ACCERR at the target and nothing printed, so this witness holds
     // #3299's claim (the store faults and does not land) apart from #3305.
     let handled = run.exit_code == 0 && run.terminating_fault.is_none() && run.stdout == expected;
-    let terminated_on_the_fault = run.exit_code == 139
+    let terminated_on_the_fault = may_end_on_the_fault
+        && run.exit_code == 139
         && run.stdout.is_empty()
         && run.terminating_fault.as_ref().is_some_and(|fault| {
             (fault.signum, fault.si_code, fault.fault_addr) == (11, 2, READ_ONLY_ALIAS_HINT)
@@ -2293,6 +2305,20 @@ fn run_read_only_alias(shape: &str, before: u8) {
 
 /// `HINT` in `tests/fixtures/read_only_alias.rs`: the page every shape stores to.
 const READ_ONLY_ALIAS_HINT: u64 = 0x2100_0000_0000;
+
+/// #3299 converse: a shared `PROT_READ` alias widened by
+/// `mprotect(PROT_READ|PROT_WRITE)` takes the store and reads it back, as
+/// on Linux. Its leaves are now published read-only, so this holds only if
+/// the widening restores the write.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_store_after_shared_read_only_alias_upgrade_lands() {
+    run_alias_fixture(
+        "shared-upgrade",
+        "shared-upgrade placed=hint stored value=90\n",
+        false,
+    );
+}
 
 /// One #3299 witness per shared shape of `tests/fixtures/read_only_alias.rs`
 /// (host aliases on the soft root). Its private high-hint shapes are served
