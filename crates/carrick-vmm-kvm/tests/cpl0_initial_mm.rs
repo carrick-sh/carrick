@@ -3186,8 +3186,8 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
     let (misplaced_before, _) = factory.fixture_native_wake_debt(cpu1).expect("debt");
     // The host holds CPU 0's run queue while CPU 1 resumes the waker. It
     // lets go once it sees the collected waiter in `Transferring` custody
-    // with its futex bucket already released (#3191), the waker waiting on
-    // this lock; at its deadline, with the bucket still held; or once the
+    // with its futex bucket already released (#3191), so the waker must
+    // still take this lock to place it; at its deadline, with the bucket still held; or once the
     // waiter left its park without it.
     #[derive(Debug, PartialEq)]
     enum Waited {
