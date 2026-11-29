@@ -2562,6 +2562,82 @@ impl Protocol for Fairness {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum CorruptibleOp {
+    Model(FairOp),
+    Corrupt,
+}
+
+/// [`Fairness::TwoStepSteal`] beside a shell that may corrupt an object no
+/// one reads: its `Corrupt` is enabled in every clean state.
+struct CorruptibleSteal;
+
+impl Protocol for CorruptibleSteal {
+    type State = (FairState, bool);
+    type Op = CorruptibleOp;
+    type Violation = Never;
+    const NAME: &'static str = "adversarial-corruptible-steal";
+
+    fn nonblocking(&self, _: Self::Op) -> bool {
+        false
+    }
+    fn init(&self) -> Self::State {
+        (FairState::default(), false)
+    }
+    fn enabled(&self, s: &Self::State, out: &mut Vec<CorruptibleOp>) {
+        let mut ops = Vec::new();
+        Fairness::TwoStepSteal.enabled(&s.0, &mut ops);
+        out.extend(ops.into_iter().map(CorruptibleOp::Model));
+        if !s.1 {
+            out.push(CorruptibleOp::Corrupt);
+        }
+    }
+    fn actor(&self, op: CorruptibleOp) -> usize {
+        match op {
+            CorruptibleOp::Model(op) => Fairness::TwoStepSteal.actor(op),
+            CorruptibleOp::Corrupt => 8,
+        }
+    }
+    fn kind(&self, op: CorruptibleOp) -> OpKind {
+        match op {
+            CorruptibleOp::Model(op) => Fairness::TwoStepSteal.kind(op),
+            CorruptibleOp::Corrupt => OpKind::Corrupt(STATS),
+        }
+    }
+    fn step(
+        &self,
+        s: &mut Self::State,
+        op: CorruptibleOp,
+        ledger: &mut WaitLedger,
+    ) -> Result<Class, Never> {
+        match op {
+            CorruptibleOp::Model(op) => Fairness::TwoStepSteal.step(&mut s.0, op, ledger),
+            CorruptibleOp::Corrupt => {
+                s.1 = true;
+                Ok(Class::Done)
+            }
+        }
+    }
+    fn check(&self, _: &Self::State) -> Result<(), Never> {
+        Ok(())
+    }
+    fn invariant(&self, v: &Never) -> &'static str {
+        match *v {}
+    }
+    fn reads(&self, _: &Self::State, _: CorruptibleOp, _: ObjectId) -> bool {
+        false
+    }
+}
+
+/// Fable re-check of `f00705589`, the R4 twin of P0-A (mutant `m43d`).
+/// Expect I4 after Scan, Requeue: an always-enabled `Corrupt` leads only to
+/// corrupted worlds, so it is no fairness constraint on the clean
+/// `Take`, `Cancel`, `Restore` cycle, and the scan still starves there.
+#[test]
+fn an_always_enabled_corruption_does_not_make_a_starving_cycle_unfair() {
+    assert_eq!(killed_by(&CorruptibleSteal, Bound::depth(12), I4), 2);
+}
+
 /// Fable re-check P0-1. Expect I4 by a fair cycle: `Take`, `Cancel`,
 /// `Restore` forever with the scan parked; its item is back once per lap,
 /// and the kick is disabled once per lap, so weak fairness forces nothing.
