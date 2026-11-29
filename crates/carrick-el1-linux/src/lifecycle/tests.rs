@@ -1963,6 +1963,117 @@ fn process_native_hooks_require_every_execution_identity_component() {
     }
 }
 
+/// #3326 review: a wait whose output page needed supply prepares it and
+/// may find it ready at once (a sibling supplied it meanwhile). Its answer
+/// is then `Redispatch`: nothing was reaped, so the call reruns. The
+/// lifecycle must put the frame back on the syscall instruction, as clone
+/// and clear-child-tid do. Left past the SVC with x0 still holding the pid
+/// argument, wait4 would "return" that pid with the status unwritten and
+/// the child unreaped.
+#[test]
+fn a_wait_answered_redispatch_reruns_its_syscall() {
+    use carrick_personality_linux::lifecycle::ProcessWaitId;
+    struct Rerun {
+        binding: carrick_el1_abi::ExecutionBinding,
+        calls: usize,
+    }
+    impl ProcessNative<'_> for Rerun {
+        fn wait_guest_copy(
+            &mut self,
+            _: carrick_core::user_copy::GuestCopyRequest,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("eager test venue cannot suspend guest memory")
+        }
+        fn is_root_process(&self) -> bool {
+            true
+        }
+        fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
+            self.binding
+        }
+        fn fork(&mut self, _child_tid: ProcessForkChildTid) -> LifecycleOutcome {
+            panic!("unexpected fork")
+        }
+        fn wait4(
+            &mut self,
+            _: ProcessWaitPid,
+            _: UserVa,
+            _: LinuxWaitOptions,
+            _: UserVa,
+        ) -> LifecycleOutcome {
+            self.calls += 1;
+            LifecycleOutcome::Redispatch
+        }
+        fn waitid(&mut self, _: ProcessWaitId, _: UserVa, _: LinuxWaitOptions) -> LifecycleOutcome {
+            self.calls += 1;
+            LifecycleOutcome::Redispatch
+        }
+        fn exit_group(&mut self, _: u8) -> LifecycleOutcome {
+            panic!("unexpected exit")
+        }
+    }
+    const SVC_PC: u64 = 0x5000;
+    const CHILD: u64 = 77;
+    let mut world = World::new(LifecycleHatches::ON);
+    let binding = crate::common_entry::execution_binding(world.task());
+    for waitid in [false, true] {
+        let mut rerun = Rerun { binding, calls: 0 };
+        let mut frame = TrapFrame {
+            slot: SLOT_IDX as u64,
+            elr: SVC_PC + 4,
+            ..Default::default()
+        };
+        frame.x[0] = CHILD;
+        let names = InotifyNameCache::new();
+        let mut native = crate::dispatch::El1PendingFamilies {
+            futex_argument0: None,
+            handoff: None,
+            lifecycle_user: None,
+            frame: &mut frame,
+            counters: &world.counters,
+            current_tasks: &world.tasks,
+            fd_map: &[],
+            object_table: &[],
+            open_table: &[],
+            inotify_table: &[],
+            name_cache: &names,
+            zone: Some(Zone {
+                tables: &world.zone,
+                cpu: &mut world.cpu,
+                user: &HardwareUserWord,
+            }),
+            ipc: None,
+            lifecycle: Some(&*world.venue),
+            process: Some(&mut rerun),
+            source: None,
+            anonymous: None,
+            cache_lookup: |_| core::ptr::null_mut(),
+        };
+        let outcome = if waitid {
+            LifecycleNative::process_waitid(
+                &mut native,
+                ProcessWaitId::Pid(CHILD as u32),
+                UserVa::new(0x1000),
+                LinuxWaitOptions::WEXITED,
+            )
+        } else {
+            LifecycleNative::process_wait4(
+                &mut native,
+                ProcessWaitPid::from_syscall_argument(CHILD),
+                UserVa::new(0x1000),
+                LinuxWaitOptions::empty(),
+                UserVa::new(0),
+            )
+        };
+        assert!(matches!(outcome, Some(LifecycleOutcome::Redispatch)));
+        assert_eq!(rerun.calls, 1);
+        assert_eq!(
+            frame.elr, SVC_PC,
+            "a rerun wait (waitid={waitid}) re-enters its syscall instruction"
+        );
+        assert_eq!(frame.x[0], CHILD, "the rerun keeps its arguments");
+    }
+}
+
 #[test]
 fn x86_split_result_does_not_read_argument_zero() {
     use crate::dispatch::{El1PendingFamilies, GuestDispatchFrame};
