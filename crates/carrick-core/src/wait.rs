@@ -1,3 +1,4 @@
+// SPIKE (#3247): never merge
 //! Neutral wait mechanisms: queue observation, one-winner wake/cancel,
 //! release-before-enrollment edit coordination, and owned park continuations.
 
@@ -257,6 +258,19 @@ pub fn take_object_operation<C: carrick_core_abi::EntryContext>(
     // SAFETY: the common entry owner authenticated this executing or host-loaded
     // record and exact MM; a waker detached any prior queue registration.
     Ok(unsafe { rec.take_object_operation() })
+}
+
+/// Consume the synthetic service token without taking an unrelated owner token.
+pub fn consume_spike_service_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    record: RecordId,
+    generation: u64,
+) -> bool {
+    (zone.slot(slot).current().or_else(|| zone.slot(slot).host_record()) == Some(record))
+        && owns_operation_record(zone, slot, record, zone.record(record).identity())
+        // SAFETY: the same entry check as take_object_operation authenticated custody.
+        && unsafe { zone.record(record).consume_spike_service_operation(record, generation) }
 }
 
 /// Restore an owned adapter token while the execution lane exclusively owns

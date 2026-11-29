@@ -1,3 +1,4 @@
+// SPIKE (#3247): never merge
 //! Native-member service continuations. Slot custody ends at park; semantic
 //! process/MM custody ends only after the exact external acknowledgment.
 use super::*;
@@ -750,6 +751,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         let member = self.zone.record(record.id);
         if let Some(census) = member.object_wait_census()
             && census.is_anonymous_edit()
+            && !member.has_spike_service_operation()
         {
             let terminal = {
                 let graph = self.graph.lock();
@@ -1009,7 +1011,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                         .ok_or(NativeFailure::Stale)?;
                     OperationToken::new(census.operation, census.operation_generation)
                 } else {
-                    OperationToken::new(u64::from(record.id.raw()), request.identity.sequence.get())
+                    OperationToken::spike_service(record.id, request.identity.sequence.get())
                 }
                 .ok_or(NativeFailure::Stale)?;
                 let passes = carrick_sched_core::OwedPasses::new();
@@ -1065,10 +1067,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                             .ok_or(NativeFailure::Stale)?;
                         OperationToken::new(census.operation, census.operation_generation)
                     } else {
-                        OperationToken::new(
-                            u64::from(record.id.raw()),
-                            request.identity.sequence.get(),
-                        )
+                        OperationToken::spike_service(record.id, request.identity.sequence.get())
                     }
                     .ok_or(NativeFailure::Stale)?;
                     let passes = carrick_sched_core::OwedPasses::new();
@@ -3186,11 +3185,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .ok_or(NativeProcessError::Stale)?;
             Ok(token)
         } else {
-            OperationToken::new(
-                u64::from(self.record.id.raw()),
-                request.identity.sequence.get(),
-            )
-            .ok_or(NativeProcessError::Stale)
+            OperationToken::spike_service(self.record.id, request.identity.sequence.get())
+                .ok_or(NativeProcessError::Stale)
         }
     }
     #[inline(never)]
@@ -3516,18 +3512,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }) {
                 return Some(Err(NativeProcessError::Stale));
             }
-        } else {
-            let operation = carrick_core::wait::take_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-            );
-            match operation {
-                Ok(Some(token))
-                    if token.index() == u64::from(self.record.id.raw())
-                        && token.generation() == request.identity.sequence.get() => {}
-                _ => return Some(Err(NativeProcessError::Stale)),
-            }
+        } else if !carrick_core::wait::consume_spike_service_operation(
+            self.source.zone,
+            self.source.slot,
+            self.record.id,
+            request.identity.sequence.get(),
+        ) {
+            return Some(Err(NativeProcessError::Stale));
         }
         let (wait, notice_wait, checkpoints_owner, adapter) =
             self.runtime.graph.lock().service_wait(&self.record).map_or(

@@ -1,3 +1,4 @@
+// SPIKE (#3247): never merge
 //! Neutral object readiness waits. No private-futex address or numeric fd is
 //! an object identity. T1 assigns a queue index per readiness class, binds its
 //! strictly increasing object generation, and owns the pinned operation arena.
@@ -391,6 +392,7 @@ pub struct OperationToken {
 
 const PREPARED_EDIT_OPERATION_TAG: u64 = 1 << 63;
 const ANONYMOUS_EDIT_OPERATION_TAG: u64 = 1 << 62;
+const SPIKE_SERVICE_TAG: u64 = 1 << 61;
 const EDIT_OPERATION_TAGS: u64 = PREPARED_EDIT_OPERATION_TAG | ANONYMOUS_EDIT_OPERATION_TAG;
 
 /// The operation authority, independent of the queue it currently waits on.
@@ -469,8 +471,32 @@ impl OperationToken {
         }
     }
 
+    pub fn spike_service(record: RecordId, generation: u64) -> Option<Self> {
+        let mut token = Self::new(u64::from(record.raw()), generation)?;
+        if cfg!(target_arch = "aarch64") {
+            token.index |= SPIKE_SERVICE_TAG;
+        }
+        Some(token)
+    }
+
+    fn is_spike_service(&self) -> bool {
+        self.index != u64::MAX && self.index & SPIKE_SERVICE_TAG != 0
+    }
+
+    fn park_index(&self) -> u64 {
+        if self.is_spike_service() {
+            self.index & !SPIKE_SERVICE_TAG
+        } else {
+            self.index
+        }
+    }
+
     pub const fn new(index: u64, generation: u64) -> Option<Self> {
-        if index == 0 || index == u64::MAX || index & EDIT_OPERATION_TAGS != 0 || generation == 0 {
+        if index == 0
+            || index == u64::MAX
+            || index & (EDIT_OPERATION_TAGS | SPIKE_SERVICE_TAG) != 0
+            || generation == 0
+        {
             None
         } else {
             Some(Self { index, generation })
@@ -1188,13 +1214,16 @@ struct EnrollmentRollback<'g, 'z, C: Copy + Send + Sync + zerocopy::FromZeros = 
     armed: bool,
     /// The park installed its operation (a retained park installed none).
     installed_operation: bool,
+    spike_service: bool,
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_, '_, C> {
     fn drop(&mut self) {
         if self.armed {
             self.queue.unlink(self.record);
             let rec = self.queue.zone.record(self.record);
-            if self.installed_operation {
+            if self.spike_service {
+                rec.spike_service_generation.store(0, Ordering::Release);
+            } else if self.installed_operation {
                 rec.object.operation.store(0, Ordering::Release);
             } else {
                 rec.end_retained_wait();
@@ -1619,6 +1648,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             record,
             armed: true,
             installed_operation: false,
+            spike_service: false,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err(ObjectWaitError::Changed);
@@ -1653,19 +1683,16 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         }
         let rec = self.zone.record(record);
         let observed = rec.claim();
-        if rec.has_object_operation()
+        let spike_service = operation.is_spike_service() && rec.has_object_operation();
+        if (rec.has_object_operation() && !spike_service)
+            || rec.has_spike_service_operation()
             || rec.object.queue.load(Ordering::Relaxed) != 0
             || rec.entry_count() != 0
             || !matches!(observed, Claim::Free | Claim::OnCpu { .. })
         {
             return Err((ObjectWaitError::Occupied, operation));
         }
-        rec.object
-            .operation_generation
-            .store(operation.generation, Ordering::Relaxed);
-        rec.object
-            .operation
-            .store(operation.index, Ordering::Release);
+        rec.install_spike_park_operation(&operation, spike_service);
         rec.object
             .generation
             .store(self.key.generation, Ordering::Relaxed);
@@ -1688,6 +1715,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             record,
             armed: true,
             installed_operation: true,
+            spike_service,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err((ObjectWaitError::Changed, operation));
@@ -1768,8 +1796,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         let rec = self.zone.live(record)?;
         if rec.object.queue.load(Ordering::Acquire) != self.key.index
             || rec.object.generation.load(Ordering::Relaxed) != self.key.generation
-            || rec.object.operation.load(Ordering::Acquire) != operation.index()
-            || rec.object.operation_generation.load(Ordering::Relaxed) != operation.generation()
+            || !rec.matches_spike_park_operation(record.id, operation)
         {
             return None;
         }
@@ -1990,6 +2017,58 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         true
     }
 
+    pub fn has_spike_service_operation(&self) -> bool {
+        self.spike_service_generation.load(Ordering::Acquire) != 0
+    }
+
+    fn install_spike_park_operation(&self, operation: &OperationToken, spike_service: bool) {
+        if spike_service {
+            self.spike_service_generation
+                .store(operation.generation(), Ordering::Release);
+        } else {
+            self.object
+                .operation_generation
+                .store(operation.generation(), Ordering::Relaxed);
+            self.object
+                .operation
+                .store(operation.park_index(), Ordering::Release);
+        }
+    }
+
+    fn matches_spike_park_operation(&self, record: RecordId, operation: &OperationToken) -> bool {
+        let service_generation = self.spike_service_generation.load(Ordering::Acquire);
+        if service_generation != 0 {
+            operation.is_spike_service()
+                && operation.park_index() == u64::from(record.raw())
+                && operation.generation() == service_generation
+        } else {
+            self.object.operation.load(Ordering::Acquire) == operation.park_index()
+                && self.object.operation_generation.load(Ordering::Relaxed)
+                    == operation.generation()
+        }
+    }
+
+    /// # Safety
+    /// The caller owns the current record and has authenticated its MM.
+    pub unsafe fn consume_spike_service_operation(
+        &self,
+        record: RecordId,
+        generation: u64,
+    ) -> bool {
+        let Some(operation) = OperationToken::spike_service(record, generation) else {
+            return false;
+        };
+        if !self.matches_spike_park_operation(record, &operation) {
+            return false;
+        }
+        if self.has_spike_service_operation() {
+            self.spike_service_generation.store(0, Ordering::Release);
+        } else {
+            self.object.operation.store(0, Ordering::Release);
+        }
+        true
+    }
+
     pub fn has_object_operation(&self) -> bool {
         self.object.operation.load(Ordering::Acquire) != 0
     }
@@ -2101,15 +2180,14 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         &self,
         operation: OperationToken,
     ) -> Result<(), (ObjectWaitError, OperationToken)> {
-        if self.object.queue.load(Ordering::Acquire) != 0 || self.has_object_operation() {
+        let spike_service = operation.is_spike_service() && self.has_object_operation();
+        if self.object.queue.load(Ordering::Acquire) != 0
+            || self.has_spike_service_operation()
+            || (self.has_object_operation() && !spike_service)
+        {
             return Err((ObjectWaitError::Occupied, operation));
         }
-        self.object
-            .operation_generation
-            .store(operation.generation(), Ordering::Relaxed);
-        self.object
-            .operation
-            .store(operation.index(), Ordering::Release);
+        self.install_spike_park_operation(&operation, spike_service);
         Ok(())
     }
 

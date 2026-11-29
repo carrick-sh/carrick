@@ -1,3 +1,4 @@
+// SPIKE (#3247): never merge
 //! The in-guest scheduler's shared objects (EL1 plan 1b): private futex wait
 //! queues and the per-vCPU run queues through which guest EL1 hands a CPU
 //! from one guest thread to another without a host exit.
@@ -928,6 +929,8 @@ pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     /// The futex wake holding this record's `Transferring` custody chains it
     /// here, between collection and delivery ([`WakeLink`]).
     wake: WakeLink,
+    // Use tail padding so the context and record stride keep their ABI offsets.
+    spike_service_generation: AtomicU64,
 }
 
 #[cfg(not(all(test, feature = "loom")))]
@@ -3077,6 +3080,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record.host_wanted.clear();
         record.deadline.store(0, Ordering::Relaxed);
         record.object.reset_completion_flags();
+        record.spike_service_generation.store(0, Ordering::Relaxed);
         record.native_owned.store(0, Ordering::Relaxed);
         self.cpu_ledger.reset_record(id, record.incarnation());
         record.claim.store(Claim::Free.encode(), Ordering::Release);
@@ -7745,6 +7749,7 @@ mod layout_manifest {
                      native_owned: _,
                      ctx: _,
                      wake: _,
+                     spike_service_generation: _,
                  }: ZoneRecord| {};
         field!(ZoneRecord, claim, AtomicU64, 0, 8, 8);
         field!(ZoneRecord, incarnation, AtomicU64, 8, 8, 8);
@@ -7772,5 +7777,6 @@ mod layout_manifest {
         field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
         field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
         field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
+        field!(ZoneRecord, spike_service_generation, AtomicU64, 1048, 8, 8);
     }
 }
