@@ -10,7 +10,16 @@
 //! - `remap-zero`: `rw`, store 0x77, `munmap` the whole mapping, map it
 //!   again at the same hint: the page must read zero before the store;
 //! - `dontneed-zero`: `rw`, store 0x77, `madvise(MADV_DONTNEED)` the page:
-//!   it must read zero before the store.
+//!   it must read zero before the store;
+//! - `fixed-over-written`: `rw`, store 0x77, then `mmap(MAP_FIXED,
+//!   PROT_READ|PROT_WRITE)` over the whole mapping: the page must read zero;
+//! - `mremap-partial`: `rw`, store 0x77 to one page only, then
+//!   `mremap(MREMAP_MAYMOVE|MREMAP_FIXED)` that page and the untouched page
+//!   after it onto a mapping the kernel placed: the destination reads 0x77 then zero, and
+//!   the vacated source, mapped again with `MAP_FIXED`, reads zero;
+//! - `mremap-dontunmap`: `rw`, store 0x77, then
+//!   `mremap(MREMAP_MAYMOVE|MREMAP_DONTUNMAP)` the page: the new page reads
+//!   0x77 and the kept source page reads zero.
 //!
 //! It prints one line with the address the kernel chose and the value it
 //! read back, and exits 0. On Linux every shape prints `value=0x5a`.
@@ -25,6 +34,10 @@ const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FAILED: usize = usize::MAX;
 const MADV_DONTNEED: i32 = 4;
+const MREMAP_MAYMOVE: i32 = 1;
+const MREMAP_FIXED: i32 = 2;
+const MREMAP_DONTUNMAP: i32 = 4;
+const PAGE: usize = 4096;
 
 /// Above `LINUX_HIGH_VA_THRESHOLD` (1 TiB) and below the 48-bit user end.
 const HINT: usize = 0x6415_3400_0000;
@@ -38,6 +51,19 @@ extern "C" {
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn mremap(old: *mut u8, old_len: usize, new_len: usize, flags: i32, ...) -> *mut u8;
+}
+
+/// Read the byte at `addr`.
+fn peek(addr: usize) -> u8 {
+    // SAFETY: every caller passes an address inside a live readable mapping.
+    unsafe { (addr as *const u8).read_volatile() }
+}
+
+/// Store `value` at `addr`.
+fn poke(addr: usize, value: u8) {
+    // SAFETY: every caller passes an address inside a live writable mapping.
+    unsafe { (addr as *mut u8).write_volatile(value) }
 }
 
 fn map(addr: usize, len: usize, prot: i32, flags: i32) -> usize {
@@ -99,6 +125,62 @@ fn main() {
             // SAFETY: the same page, still mapped read/write.
             let stale = unsafe { page.read_volatile() };
             assert_eq!(stale, 0, "dontneed-zero: MADV_DONTNEED kept the old byte");
+            base
+        }
+        "fixed-over-written" => {
+            let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            poke(base + TOUCH, 0x77);
+            assert_eq!(map(base, RESERVE, PROT_READ | PROT_WRITE, MAP_FIXED), base);
+            let stale = peek(base + TOUCH);
+            assert_eq!(stale, 0, "fixed-over-written: MAP_FIXED kept the old byte");
+            base
+        }
+        "mremap-partial" => {
+            let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            poke(base + TOUCH, 0x77);
+            // A destination the kernel placed (the soft root's own arena,
+            // below the high hint); the move replaces it.
+            let low = map(0, 2 * PAGE, PROT_READ | PROT_WRITE, 0);
+            // SAFETY: two pages of the mapping above (only the first was
+            // touched) moved over the low mapping this process owns.
+            let moved = unsafe {
+                mremap(
+                    (base + TOUCH) as *mut u8,
+                    2 * PAGE,
+                    2 * PAGE,
+                    MREMAP_MAYMOVE | MREMAP_FIXED,
+                    low as *mut u8,
+                )
+            } as usize;
+            assert_eq!(moved, low, "mremap-partial: mremap returned {moved:#x}");
+            assert_eq!(peek(low), 0x77, "mremap-partial: the touched page lost its byte");
+            assert_eq!(peek(low + PAGE), 0, "mremap-partial: the untouched page is not zero");
+            // The source left a hole: map it again; it reads zero.
+            assert_eq!(
+                map(base + TOUCH, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_FIXED),
+                base + TOUCH
+            );
+            assert_eq!(peek(base + TOUCH), 0, "mremap-partial: the source kept its byte");
+            base
+        }
+        "mremap-dontunmap" => {
+            let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            poke(base + TOUCH, 0x77);
+            // SAFETY: one touched page of the private mapping above.
+            let moved = unsafe {
+                mremap(
+                    (base + TOUCH) as *mut u8,
+                    PAGE,
+                    PAGE,
+                    MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+                    // No MREMAP_FIXED: the kernel still reads a new address.
+                    core::ptr::null_mut::<u8>(),
+                )
+            } as usize;
+            assert_ne!(moved, MAP_FAILED, "mremap-dontunmap failed");
+            assert_ne!(moved, base + TOUCH, "mremap-dontunmap did not move");
+            assert_eq!(peek(moved), 0x77, "mremap-dontunmap: the moved page lost its byte");
+            assert_eq!(peek(base + TOUCH), 0, "mremap-dontunmap: the kept source is not zero");
             base
         }
         other => panic!("unknown shape {other}"),
