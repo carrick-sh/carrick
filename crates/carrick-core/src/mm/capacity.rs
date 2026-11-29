@@ -7,8 +7,6 @@ pub const HEADER_SIZE: usize = 32;
 /// above a request's class fits it: the two-head search below never misses
 /// a fitting block because a smaller one in a catch-all class was freed
 /// last (#1715: with 28 classes, everything from 768 KiB up shared one).
-/// Blocks in the request's own class (and the one below) may not fit; when
-/// no larger class holds a block, those classes are walked in full (#3257).
 pub const NUM_BINS: usize = 64;
 pub const MAX_EXTENTS: usize = 128;
 pub const BLOCK_MAGIC: u16 = 0xCA77;
@@ -238,39 +236,6 @@ impl MetadataAllocatorCore {
         }
     }
 
-    /// The first free block that fits `size` at `align`, in every class from
-    /// the smallest a fitting block can be in through `last_bin`. A block
-    /// fits only if it holds a header and the payload, so no smaller class
-    /// can hold one.
-    fn first_fit_up_to(
-        &self,
-        size: usize,
-        align: usize,
-        last_bin: usize,
-        metrics: &mut AllocMetrics,
-    ) -> *mut BlockHeader {
-        let Some(smallest) = size.checked_add(HEADER_SIZE) else {
-            return core::ptr::null_mut();
-        };
-        for bin in Self::bin_for_size(smallest)..=last_bin {
-            if self.active_bins & (1u64 << bin) == 0 {
-                continue;
-            }
-            metrics.bins_checked += 1;
-            let mut block = self.bins[bin];
-            while !block.is_null() {
-                metrics.blocks_inspected += 1;
-                if self.can_fit(block, size, align) {
-                    return block;
-                }
-                // SAFETY: free-list links point at free blocks in admitted
-                // extents; the caller holds the allocator exclusively.
-                block = unsafe { (*block).next_free };
-            }
-        }
-        core::ptr::null_mut()
-    }
-
     /// Calculate required host grant size to satisfy layout requirements.
     pub fn needed_grant_size(&self, size: usize, align: usize) -> Option<usize> {
         let max_block_req = size
@@ -398,16 +363,6 @@ impl MetadataAllocatorCore {
                     }
                 }
             }
-        }
-
-        // 3. No larger class holds a block. A fitting one can still sit
-        //    behind the head of the request's class, or in the class below
-        //    it (the class above is chosen for the worst-case alignment
-        //    slack). Walk those classes in full, so a fitting block is never
-        //    missed (#3257). Only what would otherwise be a miss pays for the
-        //    walk: every hit above is unchanged.
-        if chosen_block.is_null() {
-            chosen_block = self.first_fit_up_to(aligned_size, align, target_bin, &mut metrics);
         }
 
         if chosen_block.is_null() {
@@ -1250,11 +1205,16 @@ mod tests {
         (backing, alloc, payloads)
     }
 
-    /// A request whose class holds a fitting free block behind a smaller
-    /// head gets that block. Cobra's fork scratch (737,280 bytes) missed
-    /// with a 737,312-byte block free in its class (#3257).
+    /// The two-head rule's known miss, pinned (#3257, #3272): a request
+    /// inspects only the head of its worst-case class and the head of the
+    /// next non-empty class, so a fitting block behind a smaller head of
+    /// its own class is not used. Cobra's fork scratch (737,280 bytes)
+    /// missed this way with a 737,312-byte block free. Removing the miss
+    /// needs exact small classes and an ordered large set (#3272, an owner
+    /// budget decision); until then the allocator answers `None` in two
+    /// inspections, never a walk.
     #[test]
-    fn a_fitting_block_behind_a_smaller_head_of_its_class_is_found() {
+    fn the_two_head_rule_misses_a_fitting_block_behind_a_smaller_head() {
         const SCRATCH: usize = 737_280;
         let (_backing, mut alloc, payloads) =
             exact_arena(&[SCRATCH, 64, 600_000, 64, 4096 - HEADER_SIZE]);
@@ -1268,17 +1228,18 @@ mod tests {
         alloc.deallocate(payloads[2], 16);
 
         let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
-        assert_eq!(found, Some(payloads[0]), "the 737,312-byte hole fits");
-        assert_eq!(
-            metrics.blocks_inspected, 3,
-            "head, then the walk: {metrics:?}"
+        assert_eq!(found, None, "the known miss (#3272)");
+        assert!(
+            metrics.blocks_inspected <= 2,
+            "a miss costs at most two inspections: {metrics:?}"
         );
     }
 
-    /// A request's worst-case size (alignment slack included) can name the
-    /// class above the one its fitting block sits in. That block is found too.
+    /// The other pinned miss (#3272): a request's worst-case size
+    /// (alignment slack included) names the class above the one its
+    /// fitting block sits in, so that block is not inspected.
     #[test]
-    fn a_fitting_block_one_class_below_the_worst_case_class_is_found() {
+    fn the_two_head_rule_misses_a_fitting_block_one_class_below_the_worst_case() {
         // 786,384 + 32 is the last size of its class; + 16 + 32 is the next.
         const REQUEST: usize = 786_384;
         let (_backing, mut alloc, payloads) = exact_arena(&[REQUEST, 64, 4096 - HEADER_SIZE]);
@@ -1288,14 +1249,16 @@ mod tests {
         assert_eq!(worst, exact + 1, "the fixture straddles a class boundary");
         alloc.deallocate(payloads[0], 16);
 
-        assert_eq!(alloc.allocate(REQUEST, 16), Some(payloads[0]));
+        let (found, metrics) = alloc.allocate_with_metrics(REQUEST, 16);
+        assert_eq!(found, None, "the known miss (#3272)");
+        assert!(metrics.blocks_inspected <= 2, "{metrics:?}");
     }
 
-    /// The walk is the miss path's alone: while a larger class holds a block
-    /// (which always fits), a request inspects at most two blocks, however
-    /// many non-fitting ones its own class holds.
+    /// While a larger class holds a block (which always fits), a request
+    /// inspects at most two blocks, however many non-fitting ones its own
+    /// class holds.
     #[test]
-    fn a_request_that_a_larger_class_serves_never_walks_its_own_class() {
+    fn a_request_that_a_larger_class_serves_inspects_at_most_two_blocks() {
         const SCRATCH: usize = 737_280;
         let mut sizes = Vec::new();
         for _ in 0..4 {
