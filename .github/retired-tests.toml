@@ -482,3 +482,4 @@ pr = 3185
 test = "carrick_el1_linux::mm_portal::tests::anonymous_edit_wait_never_parks_for_metadata_required"
 reason = "#3259: a delegated anonymous call that meets another supplier's held bank window now parks on its space's Metadata release (the window's close publishes it to every live space), so the witness that the coordinator refuses Metadata became the witness that the ARM venue parks on it and its close wakes the call."
 replaced_by = "carrick_el1_linux::mm_portal::tests::anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host"
+pr = 3301
