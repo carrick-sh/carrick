@@ -47,7 +47,9 @@ pub enum NativeForkStage {
 }
 
 impl NativeForkStage {
-    pub const COUNT: usize = 27;
+    /// One row per stage: the last stage's ordinal plus one. A new stage
+    /// goes last, and the census drops (never panics on) an ordinal past it.
+    pub const COUNT: usize = Self::Custody.ordinal() + 1;
 
     /// The census row: one per stage, whatever a stage carries.
     pub const fn ordinal(self) -> usize {
@@ -213,7 +215,11 @@ impl ForkRefusalCensus {
         outcome: ForkRefusalOutcome,
         render: impl FnOnce(&mut dyn core::fmt::Write),
     ) {
-        self.counts[stage.ordinal()][outcome as usize].fetch_add(1, Ordering::Relaxed);
+        // A stage past `COUNT` (a new stage whose row was not added) is
+        // dropped, never a kernel panic on a fork's refusal path.
+        if let Some(row) = self.counts.get(stage.ordinal()) {
+            row[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        }
         if outcome == ForkRefusalOutcome::NotNow
             || self.claimed.load(Ordering::Relaxed) as usize >= FORK_REFUSAL_SAMPLES
         {
@@ -246,7 +252,9 @@ impl ForkRefusalCensus {
     }
 
     pub fn count(&self, stage: NativeForkStage, outcome: ForkRefusalOutcome) -> u64 {
-        self.counts[stage.ordinal()][outcome as usize].load(Ordering::Relaxed)
+        self.counts
+            .get(stage.ordinal())
+            .map_or(0, |row| row[outcome as usize].load(Ordering::Relaxed))
     }
 
     /// The committed sample in row `index`, as bytes into `out`.
