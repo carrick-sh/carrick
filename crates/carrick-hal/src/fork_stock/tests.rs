@@ -1137,6 +1137,40 @@ fn another_task_on_the_borrowing_cpu_cannot_return_the_loan() {
     assert!(stock.pending(parent()).is_none());
 }
 
+/// #3250: loans are keyed by execution, so two executions that ran on one
+/// CPU each hold their own (an owed abort keeps its loan while the CPU runs
+/// another task's fork), and each returns only its own. The same execution
+/// still holds at most one loan.
+#[test]
+fn two_executions_on_one_cpu_each_hold_their_own_loan() {
+    let mut stock = stock(UntaggedRoots, 8, 2);
+    let first = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let sibling = execution(42, 0, PARENT_MM, 0x1000);
+    let second = loan(&mut stock, sibling, 303, 2, 1).unwrap();
+    assert_eq!(stock.pending(parent()).map(|p| p.loan), Some(first));
+    assert_eq!(stock.pending(sibling).map(|p| p.loan), Some(second));
+    assert_eq!(
+        loan(&mut stock, sibling, 304, 1, 1),
+        Err(ForkStockRefusal::Capacity(
+            ForkCapacityResource::PendingLoan
+        ))
+    );
+    let mut abort = ForkStockSettlement::abort(second);
+    assert_eq!(
+        stock.settle(
+            &mut NoTableLedger,
+            sibling,
+            &mut abort,
+            |_| true,
+            |_| true,
+            |_| true,
+        ),
+        Ok(())
+    );
+    assert!(stock.pending(sibling).is_none());
+    assert_eq!(stock.pending(parent()).map(|p| p.loan), Some(first));
+}
+
 /// #3250: the same binding with a moved address context (another root) is
 /// a stale execution, not the borrower, on any CPU.
 #[test]
