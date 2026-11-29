@@ -5708,8 +5708,14 @@ fn loaded_lane_shutdown_kick_between_check_and_entry_is_sticky() {
 /// that lost kick leaves it. The root then sits in a ring-served `getppid`
 /// spin with no host exit, so only the pre-entry recheck can deliver it: the
 /// handler writes `T` and exits 0. Without the recheck the run never exits.
+///
+/// `serial_host`: the signal is process-directed host state
+/// (`PROC_PENDING`), so any concurrent pool run in this binary could take
+/// it at its own boundary (it moved `production_user_page_fault_*`'s trap
+/// count, 3 of 3 runs with this test in the parallel partition, 0 of 3
+/// without it).
 #[test]
-fn loaded_lane_host_signal_pending_before_its_armed_entry_reaches_the_ring() {
+fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_the_ring() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let elf =
