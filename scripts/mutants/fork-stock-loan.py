@@ -6,11 +6,13 @@ Usage: scripts/mutants/fork-stock-loan.py <worktree> <outdir> [only-name ...]
 Each mutant is a list of exact, unique (file, old, new) replacements and the
 witness that must fail under it. The script applies one mutant, runs
 `cargo test -p carrick-hal --lib <witness>`, restores the file, and writes one
-summary line per mutant to <outdir>/summary: `KILLED` when the witness fails,
-`SURVIVED` when it passes. The exit status is the number of survivors.
+summary line per mutant to <outdir>/summary: `KILLED` only when the build
+succeeds and the named witness itself fails (`test ...::<witness> ... FAILED`
+with a panic), `SURVIVED` otherwise, including a mutant that doesn't build.
+The exit status is the number of survivors.
 Run it in a worktree you can dirty: it edits sources in place.
 """
-import os, subprocess, sys
+import os, re, subprocess, sys
 
 wt, out = sys.argv[1:3]
 only = set(sys.argv[3:])
@@ -32,6 +34,15 @@ M = [
     ("m3-validate-binding-only",
      "a_loan_refuses_its_binding_under_another_context",
      [(F, SAME, "self.binding == current.binding")]),
+    # The lookup keys the task alone, not the whole binding.
+    ("m5-lookup-by-task-only",
+     "a_new_generation_of_the_borrowing_task_is_another_execution",
+     [(F, ".position(|loan| loan.execution.binding == execution.binding)",
+          ".position(|loan| loan.execution.binding.task == execution.binding.task)")]),
+    # The pending accessor answers by binding alone, ignoring the context.
+    ("m6-pending-ignores-context",
+     "a_loan_refuses_its_binding_under_another_context_on_the_borrowing_cpu",
+     [(F, "            .filter(|pending| pending.execution.is_execution(execution))\n", "")]),
     # One loan per CPU again: any pending loan refuses the next.
     ("m4-one-loan-per-cpu",
      "two_executions_on_one_cpu_each_hold_their_own_loan",
@@ -60,8 +71,12 @@ with open(os.path.join(out, "summary"), "w") as summary:
         for full, text in saved.items():
             open(full, "w").write(text)
             os.utime(full)
-        verdict = "KILLED" if rc != 0 else "SURVIVED"
-        survivors += rc == 0
+        text_log = open(log).read()
+        failed = re.search(r"^test \S*::" + re.escape(witness) + r" \.\.\. FAILED$",
+                           text_log, re.M) is not None
+        killed = rc != 0 and failed and "panicked at" in text_log
+        verdict = "KILLED" if killed else "SURVIVED"
+        survivors += not killed
         summary.write(f"{name} {witness} rc={rc} {verdict}\n")
         summary.flush()
 sys.exit(survivors)
