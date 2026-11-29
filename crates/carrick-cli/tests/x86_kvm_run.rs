@@ -5772,22 +5772,36 @@ fn mounted_static_x86_files_crossings_match_native() {
     compare_root_crossings_with_native("x86_b1_files.S");
 }
 
-/// The run root's `sync(2)` crosses to the host and returns 0. Linux's
-/// answer is fixed ("sync() is always successful", man 2 sync), so the
-/// fixture checks only that return value and runs no native oracle: a
-/// host-wide writeback can make the native call outlast the oracle's bound
-/// under load, which is why `x86_b1_files.S` uses `syncfs` instead. The run
-/// report must count the call as a host forward, so a ring that answered 0
-/// without crossing fails the row.
+/// The run root's `sync(2)` crosses to the host and returns 0, as Linux's
+/// does ("sync() is always successful", man 2 sync); the fixture checks only
+/// that return value. Its native oracle waits for the whole host's
+/// writeback, which a loaded host can stretch past seconds, so the oracle's
+/// bound is an environment allowance sized for that writeback
+/// (`SYNC_ORACLE_BOUND`); carrick's own run keeps the harness budget. This
+/// is why `x86_b1_files.S` uses `syncfs`. The run report must count the call
+/// as a host forward, so a ring that answered 0 without crossing fails.
 #[test]
 fn mounted_static_x86_sync_returns_zero() {
     if skip_without_kvm() {
         return;
     }
+    /// The native oracle's bound: Linux's `sync(2)` waits for every dirty
+    /// page on the host, not only the oracle's, so this sizes for host
+    /// writeback under load. It bounds Linux, never carrick.
+    const SYNC_ORACLE_BOUND: Duration = Duration::from_secs(60);
     let fixture = "x86_b1_sync.S";
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("sync-guest");
     compile_assembly(fixture, &elf);
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let native = Command::new(&elf)
+        .current_dir(&work)
+        .timeout(SYNC_ORACLE_BOUND)
+        .output()
+        .expect("run native x86 Linux sync oracle");
+    assert_eq!(native.stdout, b"F\n", "native oracle {fixture}: {native:?}");
+    assert_eq!(native.status.code(), Some(7), "native oracle {fixture}");
     let run = run_mounted_binary(&elf, fixture, true);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert_eq!(
