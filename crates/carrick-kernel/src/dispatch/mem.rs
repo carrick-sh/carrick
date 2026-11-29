@@ -2217,13 +2217,12 @@ impl<'a> MemView<'a> {
         let copied = if copy == 0 {
             Vec::new()
         } else {
-            let read = match source_kind {
+            match match source_kind {
                 RelocationSource::PrivateAnonymous => {
                     memory.read_mapped_private_anonymous(source, copy)
                 }
                 RelocationSource::Other => memory.read_bytes_raw(source, copy),
-            };
-            match read {
+            } {
                 Ok(bytes) => bytes,
                 Err(_) => return Err(rollback(self, memory, LINUX_EFAULT)),
             }
