@@ -45,4 +45,5 @@ libc.workspace = true
 
 # Test gate lanes (`just xtask test-lanes check`; carrick-xtask src/test_lanes.rs).
 [package.metadata.carrick.test-lanes]
+lib = { lane = "manual", reason = "NetBSD x86_64 NVMM host only (cfg(all(target_os = \"netbsd\", target_arch = \"x86_64\"))): no CI lane has a NetBSD runner; cross-check-netbsd compiles it (#3338)" }
 "*" = { lane = "manual", reason = "needs a NetBSD x86_64 host with /dev/nvmm as root; no runner or recipe provides one" }
