@@ -64,6 +64,9 @@
 # native_files::tests::native_child_write_serves_parent_redirected_stdout_after_host_close
 # proves cursor progress and lifetime after host close. The kernel's 205
 # serial-host tests pass; signed owner-wait evidence remains unchanged.
+# #3225: a parked delegated anonymous call's reprobe classifies in the
+# editor-then-root order: a held editor parks it on Editor without touching
+# the root, and its decision commits nothing. Expectations are unchanged.
 schema_version = 1
 id = "kernel.memory.owner-wait"
 title = "Owner-memory waits have one killable settlement owner"
@@ -181,6 +184,8 @@ vm_free = [
   "carrick-el1-linux::aarch64_process_tests::serial_host_zone_poll_output_owner_wait_preserves_ready_answer",
   "carrick-runtime::vcpu_loop::binding::tests::terminal_core_capture_parks_on_another_holder_then_publishes (#1733: a Busy core capture enrols through the retained-memory wait path (a physical dependency here), blocks with nothing queued, wakes once on release and reruns; red when the enrolment is skipped)",
   "carrick-sched-core::edit_admission_closure::{editor_admission_classifies_closure_apart_from_a_counted_pause,source_free_admission_classifies_closure_apart_from_a_counted_pause} (#2986: EditAdmissionRefusal::wait_cause is the one reading of an admission refusal for a parking caller: Editor and Gate wait on their release, Stale and Closed wait on nothing)",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: the reprobe parks on the held editor (Editor), then on the held root (Reservations), then reruns)",
+  "carrick-el1::memory::tests::delegated::two_isa_parked_brk_reprobe_commits_nothing_before_its_replay (#3225: the reprobe of a parked same-page brk commits nothing; only the replay does)",
 ]
 
 embed = [

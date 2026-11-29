@@ -24,6 +24,9 @@
 # serial_host_ipc_mapping_projection_shares_live_delegation_identity and
 # native_files::tests::published_private_map_source_survives_host_close_without_a_publication_cycle
 # pass. Mapping budgets and signed bindings remain unchanged.
+# #3225: mm/frames.rs loses the unused root-then-editor grant target;
+# the fixed replacement keeps editor-then-root. Expectations and budgets
+# are unchanged.
 schema_version = 1
 id = "kernel.mm.private-file-fixed-replacement"
 title = "Private fixed file segments replace loader reservations"
@@ -47,6 +50,7 @@ vm_free = [
   "carrick-kernel::dispatch::mem::tests::private_file_mmap_self_held_gate_is_an_invariant_only_with_custody",
   "carrick-kernel::el1_delegation::tests::serial_host::published_private_mapping_waits_for_recall_before_source_read (production host-file service, IPC projection, in-flight recall and retained source bytes)",
   "carrick-kernel::dispatch::native_files::tests::{published_private_map_source_survives_host_close_without_a_publication_cycle,published_private_source_rechecks_eof_after_truncation}; production exported physical resource, mapping-only lifetime and live EOF revalidation",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: one editor-then-root order; the root-first grant target is deleted)",
 ]
 
 [bindings.unresolved]

@@ -44,6 +44,8 @@
 # pause already holds; HVF implements translated_read_excluded. Only
 # core capture's read path changes; this contract's semantics and work
 # budgets are unchanged and its existing bindings remain the evidence.
+# #3225: SpaceEditor exposes its MM key and space index for the
+# editor-derived root lock. Stage-1 publication is unchanged.
 schema_version = 1
 id = "kernel.el1.stage1-publication"
 title = "One rollback-capable stage-1 publication authority across guest EL1 and the host"
@@ -92,6 +94,7 @@ vm_free = [
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused",
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-sched-core::edit_admission_closure::{editor_admission_classifies_closure_apart_from_a_counted_pause,source_free_admission_classifies_closure_apart_from_a_counted_pause} (#2986: a closed space refuses a stage-1 editor as Closed; only a counted pause of an open space is a gate wait)",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: the root is taken under the admitted editor's own key and index, both ISAs)",
 ]
 
 [bindings.unresolved]

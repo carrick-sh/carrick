@@ -304,6 +304,7 @@ fn admit(
 fn commit(root: &mut Reservations<'_>, decision: Decision) -> u64 {
     match decision {
         Decision::Complete(value) => value,
+        Decision::Policy(change) => root.commit_policy(change).unwrap(),
         Decision::Work(request) => {
             let completion = unsafe {
                 ReservationCompletion::after_descriptor_and_backing_commit(

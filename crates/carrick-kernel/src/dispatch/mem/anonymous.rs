@@ -1920,7 +1920,7 @@ impl MemView<'_> {
                 Ok(Ok(request))
             }
             // mmap/munmap/mprotect proposals always carry work.
-            Ok(Decision::Complete(_)) => Err(root_refusal(Refusal::Invalid)),
+            Ok(Decision::Complete(_) | Decision::Policy(_)) => Err(root_refusal(Refusal::Invalid)),
             Err(RootAccessRefusal::Refused(
                 refusal @ (Refusal::Limit
                 | Refusal::Collision
@@ -2675,6 +2675,8 @@ impl MemView<'_> {
                 Ok(Decision::Complete(value)) => {
                     return Ok(Some(DispatchOutcome::returned_u64_or_errno(value)));
                 }
+                // Only `brk` decides a policy change.
+                Ok(Decision::Policy(_)) => return Err(root_refusal(Refusal::Invalid)),
                 // Growth over a limit, nothing in place and no room, or no
                 // root node left to record it.
                 Err(RootAccessRefusal::Refused(Refusal::Limit | Refusal::MetadataRequired)) => {

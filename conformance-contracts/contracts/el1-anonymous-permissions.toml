@@ -1,3 +1,6 @@
+# #3225: mprotect and madvise on the delegated path take the editor
+# before the root; witness bound below. Expectations and budgets are
+# unchanged.
 schema_version = 1
 id = "kernel.el1.anonymous-permissions"
 title = "Guest EL1 owns resident anonymous protection transitions and permission faults"
@@ -47,6 +50,7 @@ vm_free = [
   "carrick-el1::memory::tests::delegated::delegated_edit_over_sparse_residency_is_one_step_over_the_backed_span (#3073: an mprotect PROT_NONE or a munmap over a private range resident in 2 or 32 separate runs is one descriptor step over the backed span, served in ring; the hole takes the new protection from the root model)",
   "carrick-mmu-core::aarch64::descriptor_txn::tests::executor::protect_skips_absent_entries_between_resident_runs (#3073: ARM's permission transaction changes every terminal of a sparse range and leaves every hole absent)",
   "carrick-mmu-core::x86::descriptor_txn::tests::guest_protect_skips_absent_entries_between_resident_runs (#3073: the x86 permission transaction does the same)",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225 editor-then-root order on the delegated path, both ISAs)",
 ]
 embed = [
   "carrick-embed::el1_sched::el1_anonymous_permission_transitions_stay_in_guest",

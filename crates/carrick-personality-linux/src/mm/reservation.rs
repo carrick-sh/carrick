@@ -334,8 +334,12 @@ pub(super) fn brk<M: ReservationPolicyAccess>(
     let old_end = old.checked_add(4095).ok_or(Refusal::Invalid)? & !4095;
     let new_end = requested.checked_add(4095).ok_or(Refusal::Invalid)? & !4095;
     if old_end == new_end {
+        // Decided, not committed (#3225): the caller that serves the call
+        // commits it; a parked call's reprobe drops it.
         if old != requested {
-            root.set_byte_break(UserVa::new(requested))?;
+            return Ok(Decision::Policy(
+                root.byte_break_change(UserVa::new(requested)),
+            ));
         }
         return Ok(Decision::Complete(requested));
     }

@@ -11,7 +11,9 @@ use super::{
     ReservationNodePayload as NodePayload,
 };
 use carrick_core_abi::*;
-pub use carrick_core_abi::{Decision, DeferredReturn, Layout, MoveTarget, Placement, Refusal};
+pub use carrick_core_abi::{
+    Decision, DeferredReturn, Layout, MoveTarget, Placement, PolicyChange, Refusal,
+};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -2948,8 +2950,28 @@ impl<
         Policy::mremap(self, source, GuestLen::new(new_len), target)
     }
 
+    /// The policy's `brk` decision. A [`Decision::Policy`] is not
+    /// committed: the caller serving the call commits it with
+    /// [`Self::commit_policy`] under this guard.
     pub fn brk(&mut self, requested: u64) -> Result<Decision, Refusal> {
         Policy::brk(self, UserVa::new(requested))
+    }
+    /// Commit a policy-value change this root decided, and answer its
+    /// result. `Stale` if the root's generation moved since the decision
+    /// (another change committed in between, or this one already did), so a
+    /// decision commits at most once.
+    pub fn commit_policy(&mut self, change: PolicyChange) -> Result<u64, Refusal> {
+        if change.generation() != self.state().generation {
+            return Err(Refusal::Stale);
+        }
+        let generation = self
+            .state()
+            .generation
+            .checked_next()
+            .ok_or(Refusal::Stale)?;
+        Policy::apply_value(&mut self.state_mut().layout.policy, change.value().raw());
+        self.state_mut().generation = generation;
+        Ok(change.result())
     }
     /// Split the node straddling `address`, both halves keeping its attributes.
     fn split_at(&mut self, address: u64, spares: &mut Spares) -> Result<(), Refusal> {
@@ -4143,15 +4165,8 @@ impl<
         );
         Ok(())
     }
-    fn set_byte_break(&mut self, requested: UserVa) -> Result<(), Refusal> {
-        let generation = self
-            .state()
-            .generation
-            .checked_next()
-            .ok_or(Refusal::Stale)?;
-        Policy::apply_value(&mut self.state_mut().layout.policy, requested.raw());
-        self.state_mut().generation = generation;
-        Ok(())
+    fn byte_break_change(&self, requested: UserVa) -> PolicyChange {
+        PolicyChange::decided(requested, requested.raw(), self.state().generation)
     }
     fn refuse(&mut self, request: ReservationRequest) -> Result<(), Refusal> {
         self.refuse(request)
@@ -5900,7 +5915,19 @@ mod tests {
         assert_eq!(g.brk_current(), 0x1000);
         complete(&mut g, d);
         assert_eq!(g.brk_current(), 0x2001);
-        assert_eq!(g.brk(0x2002), Ok(Decision::Complete(0x2002)));
+        // A same-page change is decided, not committed (#3225): the break
+        // moves only when the decision is committed, and only once.
+        let Ok(Decision::Policy(change)) = g.brk(0x2002) else {
+            panic!("a same-page brk is a policy change")
+        };
+        assert_eq!(g.brk_current(), 0x2001, "deciding commits nothing");
+        assert_eq!(g.commit_policy(change), Ok(0x2002));
+        assert_eq!(g.brk_current(), 0x2002);
+        assert_eq!(
+            g.commit_policy(change),
+            Err(Refusal::Stale),
+            "a decision commits at most once"
+        );
         assert_eq!(g.brk(0x7000), Ok(Decision::Complete(0x2002)));
         let d = g.brk(0x1001).unwrap();
         let Decision::Work(request) = d else { panic!() };

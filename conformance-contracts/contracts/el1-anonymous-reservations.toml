@@ -7,6 +7,12 @@
 # gone cannot skip the drain. Witness bound under kernel.vcpu.vm-lifetime:
 # carrick-vmm-hvf::trap::carrier_custody::carrier_vm_custody_tests::carrier_exit_after_vm_destroy_drains_a_sealed_exec_preparation
 # This contract's expectations, bindings and budgets are unchanged.
+# #3225: the delegated anonymous path (mmap, munmap, mprotect, madvise,
+# mremap, brk) takes the exact-MM editor, then the reservation root, the
+# one order fault supply and transfer use, and a parked call's reprobe
+# decides without committing: a same-page brk is an uncommitted
+# Decision::Policy that only the serving call commits, once. Witnesses
+# bound below. This contract's expectations and budgets are unchanged.
 schema_version = 1
 id = "kernel.el1.anonymous-reservations"
 title = "Guest EL1 authoritative anonymous reservations and brk/mmap semantics"
@@ -77,6 +83,9 @@ vm_free = [
   "carrick-hal::return_settlement::tests (#1480 neutral routine: fail 2 of 3 then idempotent retry, commit order, stale settlement has no effect, reused slot keeps its successor owed; no ring-owned retirement yet)",
   "carrick-hal::return_settlement::tests::{one_exclusion_settles_and_acknowledges_only_its_chunk,a_gib_extent_settles_one_chunk_per_exclusion_in_one_drive,a_refused_reraise_keeps_the_settled_cursor_for_the_next_drive,a_skipped_settlement_ends_the_drive} (#1482 P0-2, the one neutral drive both carriers run: one exclusion settles and acknowledges at most 512 pages, a GiB settles in 512 exclusions within one drive, each continuing from the slot cursor the previous chunk acknowledged; a refused re-raise ends the drive and the next resumes from the cursor)",
   "carrick-core-abi::mm::return_settlement::bound_tests (#1482 P0-2: the chunk bound covers at most 512 pages across every extent of one exclusion, cuts on the 2 MiB grid, always advances the first extent; the host venue alone keeps the whole request)",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225, both ISAs' call views through serve_delegated_anonymous: a live peer holding the editor and root makes the call answer Contended(Editor), then Busy once on the root, then Served; red on main as Contended(Reservations))",
+  "carrick-el1::memory::tests::delegated::two_isa_parked_brk_reprobe_commits_nothing_before_its_replay (#3225 pre-review 2 P0, both ISAs: with a live peer's editor released, the parked same-page brk's reprobe commits nothing (brk(0) still reads the old break) and only the replay sets it; red on c611b0169 with the break already moved)",
+  "carrick-core::mm::reservation::root::tests::reservation_holes_limits_byte_break_and_prepared_protection (#3225: a decided policy change commits only through commit_policy, and a second commit of the same decision is Stale)",
 ]
 embed = [
   "carrick-embed::el1_sched::el1_anonymous_reservations_stay_in_guest",

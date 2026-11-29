@@ -326,6 +326,11 @@ pub fn dispatch_anonymous_with_reservations(
     let decision = match memory::decide_anonymous_syscall(frame, current, model) {
         memory::ReservationDisposition::Forward => ReservationDecision::Forward,
         memory::ReservationDisposition::Return(value) => ReservationDecision::Return(value),
+        // The serving call commits its own decision under this guard.
+        memory::ReservationDisposition::Policy(change) => match model.commit_policy(change) {
+            Ok(value) => ReservationDecision::Return(value as i64),
+            Err(reason) => ReservationDecision::Unavailable(reason),
+        },
         memory::ReservationDisposition::Work(work) => ReservationDecision::Work(work),
         memory::ReservationDisposition::Unavailable(reason) => {
             ReservationDecision::Unavailable(reason)
