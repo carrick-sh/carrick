@@ -507,11 +507,6 @@ impl<'a> SignalView<'a> {
         self.cross.effective_resource_limit(resource)
     }
 
-    #[inline]
-    pub(crate) fn request_signal_pump(&self) {
-        self.cross.request_signal_pump();
-    }
-
     // Test fixture reachable through `test-support`, so `cfg(test)` is not set
     // for it and clippy's `allow-{unwrap,expect}-in-tests` does not apply.
     #[cfg(any(test, feature = "test-support"))]
@@ -2198,7 +2193,6 @@ impl<'a> SignalView<'a> {
                     h != crate::linux_abi::LINUX_SIG_DFL && h != crate::linux_abi::LINUX_SIG_IGN;
                 if real_handler {
                     this.cross.host_signal().ensure_host_handler(signum);
-                    this.request_signal_pump();
                 } else if h == crate::linux_abi::LINUX_SIG_IGN {
                     // Mirror SIG_IGN to the host disposition so a CROSS-PROCESS
                     // kill from a sibling guest process is dropped instead of

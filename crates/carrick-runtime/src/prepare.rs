@@ -981,6 +981,13 @@ fn run_prepared_kvm_pool_with_debug(
         executor::ExecutorBoundaryAudit,
     )
     .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+    // The carrier owns host signal ingress before the guest's first
+    // instruction (#3258): a host SIGHUP/SIGINT/QUIT/TERM is the guest's to
+    // decide, in ring, never the carrier's default action. The pump kicks
+    // this pool's workers; the binding is withdrawn before the pool retires.
+    let pump_wake = carrick_hal::signal_pump::bind_pump_wake::<carrick_vmm_kvm::KvmGlue>(
+        pool.host_signal_wake(),
+    );
     let start_gate = root_context
         .thread()
         .take_opened_start_gate(generation)
@@ -1021,6 +1028,7 @@ fn run_prepared_kvm_pool_with_debug(
     } else {
         Ok(())
     };
+    drop(pump_wake);
     let shutdown = pool
         .shutdown()
         .map(|_| ())

@@ -60,7 +60,9 @@ use super::{
     TaskBindingDirectory, TaskBindingResolver, TaskLoadIdentity,
 };
 
-use super::super::signal_ingress_producer::{HostIngressTarget, HostSignalIngressProducer};
+use super::super::signal_ingress_producer::{
+    HostIngressTarget, HostSignalIngressProducer, RingOwnerControl,
+};
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
@@ -1264,7 +1266,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         )
         .admit(lease.thread_key(), lease.generation(), self.task)?;
         let context = binding.fresh_context()?;
-        let target = HostIngressTarget::from_context(&context);
+        // The ring owner's control is retained supervisor metadata here, not
+        // the host thread's arena slot (#3258).
+        let target = self
+            .physical
+            .loaded_ring_owner_control(task)?
+            .and_then(|owner| {
+                HostIngressTarget::for_ring_owner(&context, RingOwnerControl::retained(owner))
+            });
         let host_signal = Arc::clone(
             &self
                 .dispatcher
@@ -1419,6 +1428,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                 decision?;
                 return Ok(ExecutorExit::Preempted);
             }
+        }
+        // The host signal pump kicks this lane only once its kick is armed.
+        // A host signal that arrived after this boundary's ingress publication
+        // but before the arm would otherwise wait for an unrelated exit: take
+        // it now, through the same publication, before entering (#3258).
+        if let Some(target) = target
+            && self.external_signals.pending_event().is_none()
+            && host_signal.has_unblocked_pending_for(
+                target.bridge_thread().raw(),
+                carrick_abi::SigBlockMask::NONE,
+            )
+        {
+            M::disarm_run_kick(&self.idle_kick);
+            return Ok(ExecutorExit::ResumeEl1);
         }
         #[cfg(feature = "kvm-pool-test-control")]
         let armed_off_root = match self.arm_pending_off_root_kick_on_entry() {

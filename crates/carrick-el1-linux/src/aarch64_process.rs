@@ -264,9 +264,6 @@ pub(super) fn resume_selected<'a, X: ForkStockCrossing>(
             .enter_registered(owner_registry, source, task, address, &words, service)
             .unwrap_or_else(|_| fatal())
     };
-    entry
-        .import_in_zone_standard_signals()
-        .unwrap_or_else(|_| fatal());
     let outcome = entry
         .resume_checkpoint(|entry| super::arm_signal::checkpoint_saved_user_return(task, entry))
         .unwrap_or_else(|reason| {
@@ -835,7 +832,6 @@ fn with_process_entry<X: ForkStockCrossing>(
             drain_native_signal_ingress(registry(), source, service);
             runtime.enter_registered(registry(), source, task, address, &words, service)?
         };
-        process.import_in_zone_standard_signals()?;
         dispatch(&mut process);
         process.take_root_exit()
     };

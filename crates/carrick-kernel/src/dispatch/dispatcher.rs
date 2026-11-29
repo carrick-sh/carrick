@@ -111,11 +111,6 @@ pub struct SyscallDispatcher {
     /// Linux/host page geometry selected for this run. Default dispatch stays
     /// 4 KiB Linux pages; native-only lanes can override before first syscall.
     pub(crate) page_geometry: crate::page_profile::PageGeometry,
-    /// Set by syscall handlers that make process-directed async signal delivery
-    /// observable while guest userspace is spinning. The threaded runtime drains
-    /// this after completing the syscall and starts the signal pump before
-    /// re-entering guest code.
-    pub(crate) signal_pump_requested: std::sync::atomic::AtomicBool,
     /// Backend-selected owner for out-of-band signal wakes. Plain Copy state
     /// is fixed before the first guest instruction, inherited through host
     /// fork, and retained across emulated execve with the dispatcher.
@@ -254,7 +249,6 @@ impl SyscallDispatcher {
                 linux_page_size: crate::page_profile::DEFAULT_LINUX_PAGE_SIZE,
                 native_profile: None,
             },
-            signal_pump_requested: std::sync::atomic::AtomicBool::new(false),
             async_signal_wake_owner: AsyncSignalWakeOwner::SignalPump,
             // Default: bare run-elf boot — allow the host-fs execve fallback.
             // Container constructors flip this off (see `with_rootfs*` /
@@ -445,16 +439,6 @@ impl SyscallDispatcher {
 
     pub fn linux_page_size(&self) -> u64 {
         self.page_geometry.linux_page_size
-    }
-
-    pub(crate) fn request_signal_pump(&self) {
-        self.signal_pump_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub fn take_signal_pump_request(&self) -> bool {
-        self.signal_pump_requested
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -704,7 +688,6 @@ impl SyscallDispatcher {
             mqueue: Arc::clone(&self.mqueue),
             network: Arc::clone(&self.network),
             page_geometry: self.page_geometry,
-            signal_pump_requested: std::sync::atomic::AtomicBool::new(false),
             async_signal_wake_owner: self.async_signal_wake_owner,
             exec_host_fs_fallback: self.exec_host_fs_fallback,
             work_scope: parking_lot::RwLock::new(self.work_scope.read().clone()),
@@ -1780,7 +1763,6 @@ pub(in crate::dispatch) trait SignalCrossSubsystem: Send + Sync {
     ) -> super::DispatchOutcome;
     fn effective_resource_limit(&self, resource: u64) -> carrick_abi::LinuxRlimit;
     fn stop_for_ptrace_signal(&self, signum: i32) -> bool;
-    fn request_signal_pump(&self);
 }
 
 impl SignalCrossSubsystem for SyscallDispatcher {
@@ -1816,17 +1798,12 @@ impl SignalCrossSubsystem for SyscallDispatcher {
     fn stop_for_ptrace_signal(&self, signum: i32) -> bool {
         crate::exec_helpers::stop_for_ptrace_signal(self, signum)
     }
-    fn request_signal_pump(&self) {
-        self.request_signal_pump();
-    }
 }
 
 /// Subsystem view for signal operations.
 pub struct SignalView<'a> {
     #[allow(dead_code)]
     pub(in crate::dispatch) kernel_binding: &'a RwLock<crate::kernel::KernelTaskBinding>,
-    #[allow(dead_code)]
-    pub(in crate::dispatch) signal_pump_requested: &'a std::sync::atomic::AtomicBool,
     #[allow(dead_code)]
     pub(in crate::dispatch) async_signal_wake_owner: AsyncSignalWakeOwner,
     pub(in crate::dispatch) cross: &'a (dyn SignalCrossSubsystem + 'a),
@@ -2431,7 +2408,6 @@ impl SyscallDispatcher {
     pub fn signal_view(&self) -> SignalView<'_> {
         SignalView {
             kernel_binding: &self.kernel_binding,
-            signal_pump_requested: &self.signal_pump_requested,
             async_signal_wake_owner: self.async_signal_wake_owner,
             cross: self,
         }
