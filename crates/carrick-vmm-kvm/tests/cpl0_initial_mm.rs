@@ -8115,6 +8115,59 @@ fn production_full_owed_return_table_parks_on_its_busy_holder_until_release() {
     );
 }
 
+/// #3260, on the x86 venue: an anonymous `mmap` that needs an owed return
+/// settled, while its sibling's settlement doorbell holds the MM's claim,
+/// parks on `Reservations` without funding its own wake, parks again after a
+/// release that does not end the settlement, and is served once the
+/// carrier's epilogue releases the claim and publishes. Two live threads on
+/// two CPUs, ordered on the fixture image's hold of the sibling's claimed
+/// doorbell. Before, the call classified the held claim under the root and
+/// the root's drop published the release it had observed, so it reprobed on
+/// its own release and never parked: the hold reached its bound (exit 96).
+#[test]
+fn production_anonymous_mmap_parks_on_a_held_settlement_claim_until_its_epilogue() {
+    // The holds order every step and the polls have no bound, so a
+    // regression can hang; this reporting bound names it. It orders nothing.
+    const REPORT_HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+    let elf = native_exit_fixture("native_settlement_claim_held_park.S");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("settlement-claim-held-park".into())
+        .spawn(move || {
+            let _ = done_tx.send(
+                kvm_pool_fixture::try_run_instrumented_pool_fixture(&elf, 4096)
+                    .map_err(|failure| failure.error),
+            );
+        })
+        .expect("spawn the fixture run");
+    let outcome = match done_rx.recv_timeout(REPORT_HANG_AFTER) {
+        Ok(run) => run.expect("mmap beside a held settlement claim run"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+            "the mmap beside a held settlement claim never finished in {REPORT_HANG_AFTER:?} \
+             (see native_settlement_claim_held_park.S)"
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the fixture run panicked before reporting an outcome")
+        }
+    };
+    let counts = outcome
+        .physical
+        .return_settlement_counters()
+        .expect("settlement counts");
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.terminating_signal),
+        (7, None),
+        "96 = the call never parked on the held claim (a self-funded reprobe); \
+         see native_settlement_claim_held_park.S for the failed step: {counts:?}, {:?}",
+        outcome.run
+    );
+    assert_eq!(
+        counts.doorbells, 1,
+        "a held claim rings no second doorbell, and its one settlement serves both calls: \
+         {counts:?}"
+    );
+}
+
 /// #1482 P0-3: a sibling retires a COW replacement leaf while the COW's
 /// completion is outstanding. The fixture image holds the leader's user-fault
 /// COW after its guest copy and repoint completed, before its settlement
