@@ -639,6 +639,21 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
         }
     }
 
+    /// Whether a settlement doorbell for root `index` is in flight: a claim
+    /// held under that index. It takes no root: a claim word is taken under
+    /// its root ([`Reservations::claim_return_settlement`]) and released
+    /// without it ([`Self::release_return_settlement`]), and the release's
+    /// caller then publishes the MM's `Reservations`. So a parked call that
+    /// observed `Reservations` before this read, and reads a claim, parks on
+    /// that observation with nothing taken. Reading it under the root
+    /// instead would publish the very release it observed when the root
+    /// drops: a self-funded reprobe until the settlement ends (#3260).
+    pub fn return_settlement_claimed_at(&self, index: usize) -> bool {
+        self.settlement_claims
+            .iter()
+            .any(|word| SettlementClaim::held_for(word.load(Ordering::Acquire), index))
+    }
+
     /// The carrier's exit epilogue for a settlement doorbell: release the
     /// claim from the exact word it names ([`Reservations::claim_return_settlement`]).
     /// `false`: that claim is no longer held (a duplicate or stale epilogue),
@@ -3237,11 +3252,7 @@ impl<
     /// Whether a settlement doorbell for this root is in flight: a claim
     /// held under this root's index.
     pub fn return_settlement_claimed(&self) -> bool {
-        let index = self.index();
-        self.table
-            .settlement_claims
-            .iter()
-            .any(|word| SettlementClaim::held_for(word.load(Ordering::Acquire), index))
+        self.table.return_settlement_claimed_at(self.index())
     }
     /// Claim the single flight of this root's owed-return settlement doorbell
     /// for the ring thread on vCPU `slot` (#1369 slice 3), under this guard,
