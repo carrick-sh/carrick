@@ -12,7 +12,8 @@ use carrick_sched_core::process::{LinuxSignal, TaskKey};
 use carrick_signal_core::SignalSet;
 use carrick_signal_core::policy::{
     Action, ActionError, ActionInheritance, ActionTable, ChildEvent, ChildInterest, Disposition,
-    SigBlockMask, SighandSharing, Signal, child_decision,
+    PidNamespaceRole, SigBlockMask, SighandSharing, Signal, SignalOrigin, child_decision,
+    namespace_init_discards,
 };
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,9 @@ use alloc::vec::Vec;
 use carrick_personality_linux::signal::PendingSignals;
 
 struct SignalResources<'a, T> {
+    /// Fixed at admission: a fresh root at namespace pid 1 is the init, and a
+    /// fork child is always a member. Exec keeps it.
+    role: PidNamespaceRole,
     actions: ActionTable,
     inbox: SignalInbox<TaskKey, T>,
     thread_pending: Vec<(carrick_sched_core::RecordRef, PendingSignals<T>)>,
@@ -51,6 +55,28 @@ struct SignalResources<'a, T> {
 }
 
 impl<T> SignalResources<'_, T> {
+    /// The one init-protection decision (`namespace_init_discards`) against
+    /// this sighand's current action.
+    fn init_discards(&self, signal: Signal, origin: SignalOrigin) -> bool {
+        namespace_init_discards(
+            self.role,
+            signal,
+            self.actions.action(signal).disposition,
+            origin,
+        )
+    }
+    /// Delivery-time origin: a forced fault pending on `record` stays lethal.
+    fn delivery_origin(
+        &self,
+        record: carrick_sched_core::RecordRef,
+        signal: Signal,
+    ) -> SignalOrigin {
+        if self.forced_faults.contains(&(record, signal)) {
+            SignalOrigin::Fault
+        } else {
+            SignalOrigin::Admitted
+        }
+    }
     fn thread_pending_set(&self, record: carrick_sched_core::RecordRef) -> SignalSet {
         self.thread_pending
             .binary_search_by_key(&record, |(record, _)| *record)
@@ -358,6 +384,7 @@ impl<T> NativeForkSignals<T> {
             resources: Arc::new(SignalShared::new(
                 page,
                 SignalResources {
+                    role: PidNamespaceRole::Member,
                     actions: self.actions,
                     inbox: self.inbox,
                     thread_pending: Vec::new(),
@@ -372,12 +399,15 @@ impl<T> NativeForkSignals<T> {
 impl<'a, T> NativeProcessSignals<'a, T> {
     /// Fresh native-root admission owns the initial default actions and empty
     /// pending queue. This does not claim to import another launcher's sighand.
-    pub fn fresh_root(key: TaskKey, page: &'a ThreadLifecyclePage) -> Self {
+    /// `role` comes from the root's namespace pid
+    /// (`PidNamespaceRole::of_namespace_pid`).
+    pub fn fresh_root(key: TaskKey, role: PidNamespaceRole, page: &'a ThreadLifecyclePage) -> Self {
         Self {
             key,
             resources: Arc::new(SignalShared::new(
                 page,
                 SignalResources {
+                    role,
                     actions: ActionTable::default(),
                     inbox: SignalInbox::new(key),
                     thread_pending: Vec::new(),
@@ -497,34 +527,47 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         }
         set
     }
+    /// Admit a process-directed signal from `origin`. `Ok(None)`: the
+    /// namespace init discards it (`namespace_init_discards`), so nothing is
+    /// queued, no wait is interrupted and no fatal cancellation is published.
     pub fn enqueue(
         &self,
         key: TaskKey,
         signal: Signal,
         info: Option<T>,
-    ) -> Result<EnqueueOutcome, StaleTarget> {
+        origin: SignalOrigin,
+    ) -> Result<Option<EnqueueOutcome>, StaleTarget> {
         if key != self.key {
             return Err(StaleTarget);
         }
-        self.publish_fatal(signal);
         let mut resources = self.resources.lock();
-        let outcome = resources.inbox.enqueue_for(key, signal, info);
+        if resources.init_discards(signal, origin) {
+            return Ok(None);
+        }
+        self.publish_fatal(signal);
+        let outcome = resources.inbox.enqueue_for(key, signal, info)?;
         self.resources
             .refresh_summary(&resources, ProjectionUpdate::None);
-        outcome
+        Ok(Some(outcome))
     }
+    /// Admit a thread-directed signal from `origin`; `None` when the
+    /// namespace init discards it, as for [`Self::enqueue`].
     pub fn enqueue_thread(
         &self,
         tid: carrick_sched_core::RecordRef,
         signal: Signal,
         info: Option<T>,
-    ) -> EnqueueOutcome {
-        self.publish_fatal(signal);
+        origin: SignalOrigin,
+    ) -> Option<EnqueueOutcome> {
         let mut res = self.resources.lock();
+        if res.init_discards(signal, origin) {
+            return None;
+        }
+        self.publish_fatal(signal);
         let outcome = res.thread_pending_mut(tid).enqueue(signal, info);
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
-        outcome
+        Some(outcome)
     }
     fn publish_fatal(&self, signal: Signal) {
         if signal == Signal::KILL {
@@ -540,12 +583,15 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         tid: carrick_sched_core::RecordRef,
         signal: Signal,
         info: Option<T>,
+        origin: SignalOrigin,
     ) -> Option<EnqueueOutcome> {
-        self.publish_fatal(signal);
         let mut res = self.resources.lock();
-        if res.actions.action(signal).disposition == Disposition::Ignore {
+        if res.actions.action(signal).disposition == Disposition::Ignore
+            || res.init_discards(signal, origin)
+        {
             return None;
         }
+        self.publish_fatal(signal);
         let outcome = res.thread_pending_mut(tid).enqueue(signal, info);
         self.resources
             .refresh_summary(&res, ProjectionUpdate::Member(tid));
@@ -601,6 +647,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 break;
             };
             if resources.actions.action(signal).disposition == Disposition::Default
+                && !resources.init_discards(signal, resources.delivery_origin(tid, signal))
                 && matches!(
                     carrick_signal_core::policy::default_delivery(signal),
                     carrick_signal_core::policy::Delivery::Terminate { .. }
@@ -629,6 +676,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let action = resources.actions.action(signal);
             if carrick_signal_core::policy::action_interrupts_wait(signal, action)
                 && !awaits_stop_custody(action, signal)
+                && !resources.init_discards(signal, resources.delivery_origin(tid, signal))
             {
                 return true;
             }
@@ -694,6 +742,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .refresh_summary(&resources, ProjectionUpdate::Member(tid));
             let delivery = delivery?;
             let signal = delivery.entry.signal;
+            let origin = resources.delivery_origin(tid, signal);
             if resources.forced_faults.contains(&(tid, signal)) {
                 resources
                     .forced_faults
@@ -706,6 +755,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 || (action.disposition == Disposition::Default
                     && carrick_signal_core::policy::default_delivery(signal)
                         == carrick_signal_core::policy::Delivery::Ignore)
+                || resources.init_discards(signal, origin)
             {
                 continue;
             }
@@ -822,6 +872,7 @@ mod tests {
     fn fresh<'a, T>(key: TaskKey) -> NativeProcessSignals<'a, T> {
         NativeProcessSignals::fresh_root(
             key,
+            carrick_signal_core::policy::PidNamespaceRole::Member,
             alloc::boxed::Box::leak(alloc::boxed::Box::new(ThreadLifecyclePage::new())),
         )
     }
@@ -830,10 +881,30 @@ mod tests {
     fn fatal_cancellation_survives_native_dequeue_and_fork_gets_fresh_authority() {
         let page = ThreadLifecyclePage::new();
         let task = key(41, 11);
-        let signals = NativeProcessSignals::<()>::fresh_root(task, &page);
-        assert!(signals.enqueue(key(42, 12), Signal::KILL, None).is_err());
+        let signals = NativeProcessSignals::<()>::fresh_root(
+            task,
+            carrick_signal_core::policy::PidNamespaceRole::Member,
+            &page,
+        );
+        assert!(
+            signals
+                .enqueue(
+                    key(42, 12),
+                    Signal::KILL,
+                    None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace
+                )
+                .is_err()
+        );
         assert_eq!(page.process_exit_custody().cancellation(), None);
-        signals.enqueue(task, Signal::KILL, None).unwrap();
+        signals
+            .enqueue(
+                task,
+                Signal::KILL,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         // The recipient takes delivery; cancellation remains process-wide.
         let recipient = carrick_sched_core::RecordRef {
             id: carrick_sched_core::RecordId::from_raw(1).unwrap(),
@@ -890,7 +961,12 @@ mod tests {
                 .projection_stores
                 .store(0, Ordering::Relaxed);
             let target = population / 2;
-            signals.enqueue_thread(record(target), Signal::ALRM, None);
+            signals.enqueue_thread(
+                record(target),
+                Signal::ALRM,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            );
             for (index, control) in controls.iter().enumerate() {
                 assert_eq!(
                     control.pending().load().0,
@@ -943,7 +1019,14 @@ mod tests {
             ))
             .unwrap(),
         );
-        signals.enqueue(task, Signal::KILL, None).unwrap();
+        signals
+            .enqueue(
+                task,
+                Signal::KILL,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         let _second_projection = signals.project_member(
             record(2),
             carrick_el1_abi::NativePendingCustody::try_admit(Arc::new(
@@ -965,8 +1048,20 @@ mod tests {
         assert_eq!(second.pending().load().0, 0);
 
         // Ordinary process and per-thread signals retain full pending words.
-        signals.enqueue_thread(record(3), Signal::STOP, None);
-        signals.enqueue(task, Signal::ALRM, None).unwrap();
+        signals.enqueue_thread(
+            record(3),
+            Signal::STOP,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
+        signals
+            .enqueue(
+                task,
+                Signal::ALRM,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         assert_eq!(
             first.pending().load().0,
             Signal::STOP.bit() | Signal::ALRM.bit()
@@ -1007,15 +1102,32 @@ mod tests {
             record(2),
             carrick_el1_abi::NativePendingCustody::try_admit(second_custody).unwrap(),
         );
-        signals.enqueue_thread(record(1), Signal::STOP, None);
+        signals.enqueue_thread(
+            record(1),
+            Signal::STOP,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
         assert_eq!(first.pending().load().0, Signal::STOP.bit());
         assert_eq!(second.pending().load().0, 0);
-        signals.enqueue(key(41, 11), Signal::ALRM, None).unwrap();
+        signals
+            .enqueue(
+                key(41, 11),
+                Signal::ALRM,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         assert_eq!(second.pending().load().0, Signal::ALRM.bit());
         first_projection.rehome(record(3));
         assert!(signals.pending_set(record(3)).contains(Signal::STOP));
         assert!(!signals.pending_set(record(1)).contains(Signal::STOP));
-        signals.enqueue_thread(record(2), Signal::KILL, None);
+        signals.enqueue_thread(
+            record(2),
+            Signal::KILL,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
         assert_eq!(first.pending().load().0 & Signal::KILL.bit(), 0);
         assert_ne!(second.pending().load().0 & Signal::KILL.bit(), 0);
         assert_eq!(
@@ -1044,7 +1156,12 @@ mod tests {
             record,
             carrick_el1_abi::NativePendingCustody::try_admit(custody.clone()).unwrap(),
         );
-        signals.enqueue_thread(record, Signal::KILL, None);
+        signals.enqueue_thread(
+            record,
+            Signal::KILL,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
         let duplicate = carrick_el1_abi::NativePendingCustody::try_admit(custody);
         assert_eq!(
             duplicate.err(),
@@ -1071,7 +1188,14 @@ mod tests {
             incarnation: 9,
         };
         let sigint = Signal::from_number(2).unwrap();
-        signals.enqueue(task, sigint, Some(77)).unwrap();
+        signals
+            .enqueue(
+                task,
+                sigint,
+                Some(77),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         let blocked_main = SigBlockMask::blocking_all_of(SignalSet::EMPTY.with(sigint));
         assert!(!signals.has_deliverable(main, blocked_main));
         assert!(signals.take_deliverable(main, blocked_main).is_none());
@@ -1084,6 +1208,89 @@ mod tests {
         assert_eq!((selected.0, selected.1), (sigint, Some(77)));
         assert_eq!(signals.pending_count(), 0);
     }
+    /// #3321: the root admitted at namespace pid 1 discards what it has left
+    /// at SIG_DFL, at admission and at delivery; SIGKILL from an ancestor and
+    /// a forced fault still act; a member (pid 2) is unprotected.
+    #[test]
+    fn namespace_init_discards_default_signals_at_admission_and_delivery() {
+        use carrick_signal_core::policy::{PidNamespaceRole, SignalOrigin};
+        let page = ThreadLifecyclePage::new();
+        let task = key(1, 11);
+        let init = NativeProcessSignals::<u32>::fresh_root(
+            task,
+            PidNamespaceRole::of_namespace_pid(1),
+            &page,
+        );
+        let record = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(1).unwrap(),
+            incarnation: 1,
+        };
+        let term = Signal::from_number(15).unwrap();
+        // Admission: nothing queued, nothing deliverable, no fatal published.
+        assert_eq!(
+            init.enqueue(task, term, Some(1), SignalOrigin::Ancestor),
+            Ok(None)
+        );
+        assert_eq!(
+            init.enqueue_thread(record, term, Some(2), SignalOrigin::Namespace),
+            None
+        );
+        assert_eq!(
+            init.enqueue(task, Signal::KILL, None, SignalOrigin::Namespace),
+            Ok(None)
+        );
+        assert_eq!(page.process_exit_custody().cancellation(), None);
+        assert!(!init.has_deliverable(record, SigBlockMask::NONE));
+        assert_eq!(init.pending_count(), 0);
+        // Delivery: queued under a handler, then reset to SIG_DFL, discarded.
+        let handler = Action {
+            disposition: Disposition::Handler(HandlerAddress(0x1000)),
+            ..Action::default()
+        };
+        init.install_action(task, term, handler).unwrap();
+        assert!(matches!(
+            init.enqueue(task, term, Some(3), SignalOrigin::Ancestor),
+            Ok(Some(_))
+        ));
+        init.install_action(task, term, Action::default()).unwrap();
+        assert!(!init.has_deliverable(record, SigBlockMask::NONE));
+        assert_eq!(
+            init.default_terminating_deliverable(record, SigBlockMask::NONE),
+            None
+        );
+        assert_eq!(init.take_deliverable(record, SigBlockMask::NONE), None);
+        // A forced fault and an ancestor's SIGKILL still act on init.
+        init.force_fault(record, Signal::SEGV, SigBlockMask::NONE, Some(4));
+        assert_eq!(
+            init.take_deliverable(record, SigBlockMask::NONE)
+                .map(|d| d.0),
+            Some(Signal::SEGV)
+        );
+        assert!(matches!(
+            init.enqueue(task, Signal::KILL, None, SignalOrigin::Ancestor),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            page.process_exit_custody().cancellation(),
+            Some(carrick_core::terminal::ProcessCancellation::FatalSignal)
+        );
+        // A member takes the default action.
+        let member_task = key(2, 12);
+        let member = NativeProcessSignals::<u32>::fresh_root(
+            member_task,
+            PidNamespaceRole::of_namespace_pid(2),
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(ThreadLifecyclePage::new())),
+        );
+        assert!(matches!(
+            member.enqueue(member_task, term, Some(5), SignalOrigin::Namespace),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            member.default_terminating_deliverable(record, SigBlockMask::NONE),
+            Some(term)
+        );
+    }
+
     #[test]
     fn installing_ignore_discards_process_and_thread_pending() {
         let task = key(41, 11);
@@ -1093,8 +1300,20 @@ mod tests {
             incarnation: 7,
         };
         let usr1 = Signal::from_number(10).unwrap();
-        signals.enqueue(task, usr1, Some(41)).unwrap();
-        signals.enqueue_thread(record, usr1, Some(42));
+        signals
+            .enqueue(
+                task,
+                usr1,
+                Some(41),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
+        signals.enqueue_thread(
+            record,
+            usr1,
+            Some(42),
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
         signals
             .install_action(
                 task,
@@ -1106,7 +1325,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(signals.pending_set(record), SignalSet::EMPTY);
-        signals.enqueue(task, usr1, Some(43)).unwrap();
+        signals
+            .enqueue(
+                task,
+                usr1,
+                Some(43),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         assert_eq!(
             signals.take_timedwait(record, SignalSet::EMPTY.with(usr1)),
             Some((usr1, Some(43))),
@@ -1126,7 +1352,12 @@ mod tests {
             ..old
         };
         let usr1 = Signal::from_number(10).unwrap();
-        signals.enqueue_thread(old, usr1, Some(41));
+        signals.enqueue_thread(
+            old,
+            usr1,
+            Some(41),
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
         assert_eq!(signals.pending_set(replacement), SignalSet::EMPTY);
         assert!(
             signals
@@ -1149,7 +1380,14 @@ mod tests {
         };
         for number in [19, 20, 21, 22] {
             let stop = Signal::from_number(number).unwrap();
-            signals.enqueue(task, stop, None).unwrap();
+            signals
+                .enqueue(
+                    task,
+                    stop,
+                    None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
+                )
+                .unwrap();
             // wait4, sigsuspend and sigtimedwait use this same interruption
             // predicate: an unowned default stop must leave each wait parked.
             assert!(!signals.has_deliverable(record, SigBlockMask::NONE));
@@ -1160,7 +1398,14 @@ mod tests {
                 .is_none()
         );
         assert!(signals.pending_set(record).contains(Signal::STOP));
-        signals.enqueue(task, Signal::KILL, None).unwrap();
+        signals
+            .enqueue(
+                task,
+                Signal::KILL,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         assert_eq!(
             signals
                 .take_deliverable(record, SigBlockMask::NONE)
@@ -1185,7 +1430,14 @@ mod tests {
         };
         let usr1 = Signal::from_number(10).unwrap();
         signals.install_action(task, usr1, caught).unwrap();
-        signals.enqueue(task, usr1, None).unwrap();
+        signals
+            .enqueue(
+                task,
+                usr1,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         let (_, _, snapshot) = signals
             .take_deliverable(
                 carrick_sched_core::RecordRef {
@@ -1301,7 +1553,14 @@ mod tests {
         parent
             .install_action(parent_key, Signal::CHLD, caught)
             .unwrap();
-        parent.enqueue(parent_key, Signal::CHLD, Some(7)).unwrap();
+        parent
+            .enqueue(
+                parent_key,
+                Signal::CHLD,
+                Some(7),
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         let child = parent
             .for_fork(child_key)
             .unwrap()
@@ -1322,12 +1581,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(child.action(Signal::CHLD), caught);
-        assert!(child.enqueue(parent_key, Signal::CHLD, None).is_err());
+        assert!(
+            child
+                .enqueue(
+                    parent_key,
+                    Signal::CHLD,
+                    None,
+                    carrick_signal_core::policy::SignalOrigin::Namespace
+                )
+                .is_err()
+        );
         assert_eq!(
             child.install_action(parent_key, Signal::CHLD, Action::default()),
             Err(SignalActionError::Stale)
         );
-        child.enqueue(child_key, Signal::CHLD, None).unwrap();
+        child
+            .enqueue(
+                child_key,
+                Signal::CHLD,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         assert_eq!(child.pending_count(), 1);
         assert_eq!(
             parent.pending_count(),

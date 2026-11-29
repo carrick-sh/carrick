@@ -1178,7 +1178,14 @@ impl NativeSignalFixture {
             .unwrap()
             .process;
         let signal = carrick_signal_core::policy::Signal::from_number(signum).unwrap();
-        signals.enqueue(process_key, signal, None).unwrap();
+        signals
+            .enqueue(
+                process_key,
+                signal,
+                None,
+                carrick_signal_core::policy::SignalOrigin::Namespace,
+            )
+            .unwrap();
         let sibling_record = RecordRef {
             id: carrick_sched_core::RecordId::from_raw(self.record.id.raw() + 1).unwrap(),
             incarnation: 1,
@@ -1396,7 +1403,14 @@ pub fn empty_signal_checkpoint_lock_witness() {
         .init_blocked(carrick_el1_abi::BlockedMask(signal.bit()));
     let signals = fixture.runtime.current_signals(fixture.task).unwrap();
     let process = fixture.runtime.graph.lock().root_key;
-    signals.enqueue(process, signal, None).unwrap();
+    signals
+        .enqueue(
+            process,
+            signal,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        )
+        .unwrap();
     let registry_guard = fixture.registry.state.lock();
     let graph_guard = fixture.runtime.graph.lock();
     std::thread::scope(|scope| {
@@ -13990,7 +14004,12 @@ fn native_zone_poll_signal_before_enrolment_completes_eintr_and_delivers_once() 
         .runtime
         .current_signals(fixture.task)
         .unwrap()
-        .enqueue_thread(fixture.record, sigint, None);
+        .enqueue_thread(
+            fixture.record,
+            sigint,
+            None,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        );
     assert!(fixture.registry_signal_checkpoint_needed());
 
     let source = BornInZoneSource {
