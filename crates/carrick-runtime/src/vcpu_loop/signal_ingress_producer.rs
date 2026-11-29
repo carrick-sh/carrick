@@ -109,6 +109,7 @@ impl HostIngressTarget {
     }
 
     /// The host bridge's registry key for this target's thread.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     pub(crate) const fn bridge_thread(self) -> carrick_hal::ThreadId {
         self.bridge_thread
     }
