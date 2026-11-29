@@ -441,6 +441,7 @@ impl WorkerKick {
     /// for the next entry. Either way its next boundary publishes the
     /// signal through the loaded lane's ingress. A worker in host code needs
     /// nothing: it reaches that boundary on its own.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     pub(crate) fn interrupt_for_host_signal(&self) {
         let guest_idle = self.guest_idle.lock();
         if let Some(GuestIdleTarget::Zone(slot)) = *guest_idle {
@@ -1296,6 +1297,7 @@ where
     /// The host signal pump's wake for this pool: every worker re-checks
     /// host pending at its next boundary. It holds the workers weakly, so a
     /// wake racing pool retirement reaches no retired worker.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     pub(crate) fn host_signal_wake(&self) -> Arc<dyn Fn() + Send + Sync> {
         let kicks: Vec<std::sync::Weak<WorkerKick>> = self
             .handles
