@@ -112,6 +112,15 @@ impl Drop for CowSelectionLease<'_> {
     }
 }
 
+/// The kind of a lane's published native fault demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeDemand {
+    /// A missing page the native fault service backs.
+    Backing,
+    /// An inherited page the native fault service copies.
+    Cow,
+}
+
 #[repr(C, align(64))]
 #[derive(zerocopy::FromZeros)]
 pub struct PortalGrantSlot {
@@ -424,6 +433,44 @@ impl PortalGrantSlot {
         Some((generation, window))
     }
 
+    /// The demand this lane published for `mm`, a missing page (backing) or
+    /// a write the live leaf refuses (copy-on-write), named by its selection
+    /// and not by a caller's address: a copy that spans two pages selects
+    /// the page it needs, which may be the later one (#2976). Grants no
+    /// authority; intake claims the exact ticket and takes this same window.
+    pub fn pending_native_demand(&self, mm: u64) -> Option<(u64, PortalGrantWindow, NativeDemand)> {
+        let generation = self.fault_generation.load(Ordering::Relaxed);
+        match self.state.load(Ordering::Acquire) {
+            3 => self
+                .fault_selection(mm, generation)
+                .map(|window| (generation, window, NativeDemand::Backing)),
+            4 => PortalGrantWindow::decode(core::array::from_fn(|i| {
+                self.window[i].load(Ordering::Relaxed)
+            }))
+            .filter(|window| window.operation.mm.raw() == mm)
+            .map(|window| (generation, window, NativeDemand::Cow)),
+            _ => None,
+        }
+    }
+    /// Withdraw exactly the demand stamped `request_generation` for `mm`, of
+    /// either kind, that this lane published and will not submit (admission
+    /// refused it, or the operation ended). A selection of another request
+    /// is left as it is. A COW demand left published would make every later
+    /// publication on this CPU meet an occupied slot (#2976).
+    pub fn withdraw_native_demand(&self, mm: u64, request_generation: u64) -> bool {
+        match self.pending_native_demand(mm) {
+            Some((generation, window, NativeDemand::Backing))
+                if generation == request_generation =>
+            {
+                self.cancel_fault_selection(window, generation)
+            }
+            Some((generation, window, NativeDemand::Cow)) if generation == request_generation => {
+                self.take_cow_fault_selection(window)
+            }
+            _ => false,
+        }
+    }
+
     pub fn pending_fault_selection(
         &self,
         mm_key: u64,
@@ -715,6 +762,60 @@ mod layout_manifest {
                 concat!(stringify!($record), "::", stringify!($field))
             );
         };
+    }
+
+    /// #2976: a copy's COW demand that admission refused (or whose
+    /// operation ended) is withdrawn exactly, so the CPU's next publication
+    /// meets an empty slot: "Busy once, then success". A demand of another
+    /// request is left. Withdrawing only a backing demand (state 3) leaves the
+    /// COW demand published, and the rerun's publication then fails forever.
+    #[test]
+    fn withdrawn_cow_demand_frees_the_slot_for_the_rerun() {
+        let window =
+            PortalGrantWindow::decode([1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0])
+                .unwrap();
+        let slot = PortalGrantSlot::new();
+        assert!(slot.publish_cow_fault_selection(3, window));
+        assert_eq!(
+            slot.pending_native_demand(77),
+            Some((3, window, NativeDemand::Cow))
+        );
+        // Another MM, or another request's stamp, withdraws nothing.
+        assert!(!slot.withdraw_native_demand(78, 3));
+        assert!(!slot.withdraw_native_demand(77, 4));
+        assert!(
+            !slot.publish_cow_fault_selection(3, window),
+            "slot still held"
+        );
+        // The exact request's withdrawal empties the slot; the rerun publishes.
+        assert!(slot.withdraw_native_demand(77, 3));
+        assert_eq!(slot.selection_snapshot().0, 0);
+        assert!(slot.publish_cow_fault_selection(3, window));
+        assert!(slot.take_cow_fault_selection(window));
+        // A backing demand is withdrawn by the same call.
+        assert!(slot.publish_fault_selection(3, window));
+        assert_eq!(
+            slot.pending_native_demand(77),
+            Some((3, window, NativeDemand::Backing))
+        );
+        assert!(slot.withdraw_native_demand(77, 3));
+        assert_eq!(slot.selection_snapshot().0, 0);
+    }
+
+    /// #2976: the demand is named by the selected page, not the caller's
+    /// address, so a copy that straddles into a later page finds it.
+    #[test]
+    fn native_demand_names_the_selected_page() {
+        let window =
+            PortalGrantWindow::decode([1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0])
+                .unwrap();
+        let slot = PortalGrantSlot::new();
+        assert!(slot.publish_cow_fault_selection(3, window));
+        // A copy that starts on the page before still names this demand.
+        assert!(slot.pending_cow_fault_selection(77, 0x3ff8).is_none());
+        let (_, selected, _) = slot.pending_native_demand(77).unwrap();
+        assert_eq!(selected.fault_page, 0x4000);
+        assert!(slot.withdraw_native_demand(77, 3));
     }
 
     #[test]
