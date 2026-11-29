@@ -7,8 +7,9 @@ pub const HEADER_SIZE: usize = 32;
 /// above a request's class fits it: the two-head search below never misses
 /// a fitting block because a smaller one in a catch-all class was freed
 /// last (#1715: with 28 classes, everything from 768 KiB up shared one).
-/// Blocks in the request's own class (and the one below) may not fit; when
-/// no larger class holds a block, those classes are walked in full (#3257).
+/// Blocks in the request's own class, and in the classes between its exact
+/// size's class and it, may not fit; when no larger class holds a block,
+/// those classes are walked in full (#3257).
 pub const NUM_BINS: usize = 64;
 pub const MAX_EXTENTS: usize = 128;
 pub const BLOCK_MAGIC: u16 = 0xCA77;
@@ -121,6 +122,9 @@ pub struct MetadataAllocatorCore {
     active_extents_count: usize,
     total_capacity_bytes: usize,
     allocated_bytes: usize,
+    miss_walks: u64,
+    miss_walk_blocks: u64,
+    miss_walk_max: usize,
     #[cfg(any(target_os = "none", test, feature = "host-test"))]
     grant_denied_pending: bool,
 }
@@ -145,6 +149,9 @@ impl MetadataAllocatorCore {
             active_extents_count: 0,
             total_capacity_bytes: 0,
             allocated_bytes: 0,
+            miss_walks: 0,
+            miss_walk_blocks: 0,
+            miss_walk_max: 0,
             #[cfg(any(target_os = "none", test, feature = "host-test"))]
             grant_denied_pending: false,
         }
@@ -239,14 +246,33 @@ impl MetadataAllocatorCore {
     }
 
     /// The first free block that fits `size` at `align`, in every class from
-    /// the smallest a fitting block can be in through `last_bin`. A block
-    /// fits only if it holds a header and the payload, so no smaller class
-    /// can hold one.
+    /// the smallest a fitting block can be in through `last_bin`, past
+    /// `inspected` (the head the caller already refused). A block fits only
+    /// if it holds a header and the payload, so no smaller class can hold
+    /// one. The walk's length is recorded for the census (#3257).
     fn first_fit_up_to(
+        &mut self,
+        size: usize,
+        align: usize,
+        last_bin: usize,
+        inspected: *mut BlockHeader,
+        metrics: &mut AllocMetrics,
+    ) -> *mut BlockHeader {
+        let before = metrics.blocks_inspected;
+        let found = self.walk_classes(size, align, last_bin, inspected, metrics);
+        let walked = metrics.blocks_inspected - before;
+        self.miss_walks += 1;
+        self.miss_walk_blocks += walked as u64;
+        self.miss_walk_max = self.miss_walk_max.max(walked);
+        found
+    }
+
+    fn walk_classes(
         &self,
         size: usize,
         align: usize,
         last_bin: usize,
+        inspected: *mut BlockHeader,
         metrics: &mut AllocMetrics,
     ) -> *mut BlockHeader {
         let Some(smallest) = size.checked_add(HEADER_SIZE) else {
@@ -259,9 +285,11 @@ impl MetadataAllocatorCore {
             metrics.bins_checked += 1;
             let mut block = self.bins[bin];
             while !block.is_null() {
-                metrics.blocks_inspected += 1;
-                if self.can_fit(block, size, align) {
-                    return block;
+                if block != inspected {
+                    metrics.blocks_inspected += 1;
+                    if self.can_fit(block, size, align) {
+                        return block;
+                    }
                 }
                 // SAFETY: free-list links point at free blocks in admitted
                 // extents; the caller holds the allocator exclusively.
@@ -370,6 +398,7 @@ impl MetadataAllocatorCore {
 
         let mut metrics = metrics;
         let mut chosen_block: *mut BlockHeader = core::ptr::null_mut();
+        let mut inspected_head: *mut BlockHeader = core::ptr::null_mut();
 
         // 1. Try head of target bin
         if (self.active_bins & (1u64 << target_bin)) != 0 {
@@ -377,6 +406,7 @@ impl MetadataAllocatorCore {
             let head = self.bins[target_bin];
             if !head.is_null() {
                 metrics.blocks_inspected += 1;
+                inspected_head = head;
                 if self.can_fit(head, aligned_size, align) {
                     chosen_block = head;
                 }
@@ -401,13 +431,20 @@ impl MetadataAllocatorCore {
         }
 
         // 3. No larger class holds a block. A fitting one can still sit
-        //    behind the head of the request's class, or in the class below
-        //    it (the class above is chosen for the worst-case alignment
-        //    slack). Walk those classes in full, so a fitting block is never
-        //    missed (#3257). Only what would otherwise be a miss pays for the
-        //    walk: every hit above is unchanged.
+        //    behind the head of the request's class, or in any class from
+        //    the one its exact size names up to the one its worst-case size
+        //    (alignment slack included) names. Walk those classes in full,
+        //    so a fitting block is never missed (#3257). Only what would
+        //    otherwise be a miss pays for the walk: every hit above is
+        //    unchanged.
         if chosen_block.is_null() {
-            chosen_block = self.first_fit_up_to(aligned_size, align, target_bin, &mut metrics);
+            chosen_block = self.first_fit_up_to(
+                aligned_size,
+                align,
+                target_bin,
+                inspected_head,
+                &mut metrics,
+            );
         }
 
         if chosen_block.is_null() {
@@ -736,6 +773,9 @@ impl MetadataAllocatorCore {
             total_capacity_bytes: self.total_capacity_bytes,
             allocated_bytes: self.allocated_bytes,
             active_bins_mask: self.active_bins,
+            miss_walks: self.miss_walks,
+            miss_walk_blocks: self.miss_walk_blocks,
+            miss_walk_max: self.miss_walk_max,
         }
     }
 }
@@ -748,6 +788,12 @@ pub struct AllocatorDiagnostics {
     pub total_capacity_bytes: usize,
     pub allocated_bytes: usize,
     pub active_bins_mask: u64,
+    /// Would-be misses that walked the request's classes (#3257).
+    pub miss_walks: u64,
+    /// Blocks those walks inspected, in total.
+    pub miss_walk_blocks: u64,
+    /// The most blocks one walk inspected.
+    pub miss_walk_max: usize,
 }
 
 #[cfg(test)]
@@ -1267,11 +1313,21 @@ mod tests {
         alloc.deallocate(payloads[0], 16);
         alloc.deallocate(payloads[2], 16);
 
+        let before = alloc.diagnostics();
         let (found, metrics) = alloc.allocate_with_metrics(SCRATCH, 16);
         assert_eq!(found, Some(payloads[0]), "the 737,312-byte hole fits");
+        // The refused head is inspected once, then the walk finds the hole.
+        assert_eq!(metrics.blocks_inspected, 2, "{metrics:?}");
+        // The smaller block still heads the class, and the walk is counted.
+        let class = 1u64 << MetadataAllocatorCore::bin_for_size(SCRATCH + HEADER_SIZE);
+        let diagnostics = alloc.diagnostics();
+        assert_ne!(diagnostics.active_bins_mask & class, 0);
         assert_eq!(
-            metrics.blocks_inspected, 3,
-            "head, then the walk: {metrics:?}"
+            (
+                diagnostics.miss_walks - before.miss_walks,
+                diagnostics.miss_walk_blocks - before.miss_walk_blocks,
+            ),
+            (1, 1)
         );
     }
 
@@ -1289,6 +1345,110 @@ mod tests {
         alloc.deallocate(payloads[0], 16);
 
         assert_eq!(alloc.allocate(REQUEST, 16), Some(payloads[0]));
+    }
+
+    #[repr(C, align(4096))]
+    struct PageAlignedArena([u8; 16384]);
+
+    /// An aligned request spans several classes. The walk passes a block too
+    /// small for it in the lowest class and a block large enough by size
+    /// whose alignment prefix overflows it, and takes the block that fits
+    /// with the prefix, two active classes later. It inspects no class
+    /// below the request's exact size.
+    #[test]
+    fn an_aligned_request_takes_the_block_that_fits_with_its_prefix() {
+        const REQUEST: usize = 1024;
+        const ALIGN: usize = 4096;
+        // Block sizes in address order. Free: 0 (the class below the walk),
+        // 2 (the lowest class, too small), 4 (fits by size, not with its
+        // prefix), 7 (fits, its payload on a page boundary).
+        let blocks = [800, 96, 1040, 96, 2048, 96, 3984, 3200, 96, 4096];
+        let mut backing = std::boxed::Box::new(PageAlignedArena([0; 16384]));
+        let base = backing.0.as_mut_ptr() as usize;
+        let total: usize = blocks.iter().sum();
+        let mut alloc = MetadataAllocatorCore::new();
+        alloc
+            .admit_extent(base as u64, total, ExtentKind::Bootstrap)
+            .expect("admit");
+        let payloads: Vec<*mut u8> = blocks
+            .iter()
+            .map(|block| {
+                alloc
+                    .allocate(block - HEADER_SIZE, 16)
+                    .expect("exact block")
+            })
+            .collect();
+        assert_eq!(
+            alloc.diagnostics().allocated_bytes,
+            total,
+            "no free remainder"
+        );
+        let bin = MetadataAllocatorCore::bin_for_size;
+        let lowest = bin(REQUEST + HEADER_SIZE);
+        let worst = bin(REQUEST + HEADER_SIZE + ALIGN + MIN_BLOCK_SIZE);
+        assert!(
+            worst >= lowest + 3,
+            "the request spans at least three classes"
+        );
+        assert_eq!(bin(blocks[0]), lowest - 1);
+        assert_eq!(bin(blocks[2]), lowest);
+        assert!(bin(blocks[4]) > lowest && bin(blocks[7]) > bin(blocks[4]));
+        assert!(bin(blocks[7]) <= worst);
+        assert_eq!(
+            payloads[7] as usize % ALIGN,
+            0,
+            "the fitting hole is aligned"
+        );
+        assert_ne!(payloads[4] as usize % ALIGN, 0, "the size-fit hole is not");
+        for index in [0, 2, 4, 7] {
+            alloc.deallocate(payloads[index], 16);
+        }
+
+        let (found, metrics) = alloc.allocate_with_metrics(REQUEST, ALIGN);
+        let found = found.expect("the page-aligned hole fits");
+        assert_eq!(found, payloads[7]);
+        assert_eq!(found as usize % ALIGN, 0);
+        // SAFETY: `found` is a live allocation; its header precedes it.
+        let block = unsafe { (*found.sub(HEADER_SIZE).cast::<BlockHeader>()).size };
+        assert!(
+            block >= HEADER_SIZE + REQUEST,
+            "the block covers the payload: {block}"
+        );
+        assert_eq!(
+            metrics.blocks_inspected, 3,
+            "the too-small, the misaligned, then the fitting block: {metrics:?}"
+        );
+        drop(backing);
+    }
+
+    /// The walk's cost is the population of the classes it spans, and it is
+    /// counted: a small request that no block fits inspects every sliver of
+    /// its class once.
+    #[test]
+    fn a_missing_small_request_walks_its_class_once_and_counts_it() {
+        const SLIVERS: usize = 64;
+        let mut sizes = Vec::new();
+        for _ in 0..SLIVERS {
+            sizes.extend([64, 64]);
+        }
+        let (_backing, mut alloc, payloads) = exact_arena(&sizes);
+        for index in (0..2 * SLIVERS).step_by(2) {
+            alloc.deallocate(payloads[index], 16);
+        }
+        let before = alloc.diagnostics();
+        let (found, metrics) = alloc.allocate_with_metrics(80, 16);
+        assert_eq!(found, None);
+        assert_eq!(metrics.blocks_inspected, SLIVERS, "{metrics:?}");
+        let diagnostics = alloc.diagnostics();
+        assert_eq!(diagnostics.miss_walks - before.miss_walks, 1);
+        assert_eq!(diagnostics.miss_walk_max, SLIVERS, "the largest walk");
+        // A later, shorter walk keeps the largest.
+        assert_eq!(alloc.allocate(2000, 16), None);
+        assert_eq!(alloc.diagnostics().miss_walk_max, SLIVERS);
+        assert_eq!(
+            diagnostics.miss_walk_blocks - before.miss_walk_blocks,
+            SLIVERS as u64
+        );
     }
 
     /// The walk is the miss path's alone: while a larger class holds a block
