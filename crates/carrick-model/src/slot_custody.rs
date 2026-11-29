@@ -70,6 +70,13 @@
 //! meets a retired record); a proof minted with no row (a discharge that
 //! keeps custody in a row nobody inserted); an error return that drops the
 //! obligation; and an unpublished abort that removes its row without one.
+//!
+//! The independent design check's transitions are modelled too: a fault
+//! repark that keeps custody in the row it reinserts (a repark that decides
+//! again loses the owner's handback), a signal's non-terminal cancel, the
+//! first service at the closed gate, and, as bounded loops, one
+//! resume-to-take cycle on a row and an error while the row is published or
+//! its token taken (an error that leaves the row is killed).
 
 use std::vec::Vec;
 
@@ -100,6 +107,8 @@ pub(super) enum Mutant {
     ErrorDropsObligation,
     AbortBypassesObligation,
     ClosedGateKeepsReceipt,
+    ReparkRedecides,
+    ErrorLeavesRow,
 }
 crate::mutants!(Mutant {
     MintBeside,
@@ -120,6 +129,8 @@ crate::mutants!(Mutant {
     ErrorDropsObligation,
     AbortBypassesObligation,
     ClosedGateKeepsReceipt,
+    ReparkRedecides,
+    ErrorLeavesRow,
 });
 
 const SERVICE: WaitId = WaitId::software(1);
@@ -131,6 +142,8 @@ const MEMBER: usize = 0;
 const SIBLING: usize = 1;
 const CARRIER: usize = 2;
 const HOLDER: usize = 3;
+/// A signal's sender: it interrupts the member's service wait.
+const SIGNALLER: usize = 4;
 
 /// What the record held when the service began.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -274,6 +287,13 @@ pub(super) struct Record {
     /// Rows the publishes inserted, and discharges of their obligations.
     rows: u8,
     discharges: u8,
+    /// A signal interrupted the service wait (no exit): the result is
+    /// `Cancelled` and the owner's syscall answers EINTR or reruns.
+    interrupted: bool,
+    /// The bounded loops: one resume-to-take cycle on one row, and one
+    /// fault repark.
+    rewaits: u8,
+    reparks: u8,
     revision: u64,
     drain_revision: u64,
     backing_revision: u64,
@@ -331,6 +351,19 @@ impl SlotCustody {
             }
         }
         s.owed = true;
+    }
+
+    /// The take goes back to its custody: an adopted operation and a
+    /// borrowed receipt return to the slot, a minted token is dropped.
+    fn untake(s: &mut Record, custody: Custody) {
+        match custody {
+            Custody::Adopted => s.slot = Some(Token::Owner),
+            Custody::Minted => {}
+            Custody::Borrowed => {
+                s.borrowed = false;
+                s.slot = Some(Token::Owner);
+            }
+        }
     }
 
     /// Consume the obligation: once.
@@ -470,6 +503,14 @@ pub(super) enum Op {
     /// The notice's publication fails (`Duplicate`, `Corrupt`, or the
     /// `Held` row gone): `abort_unpublished_service` removes the row.
     Abort,
+    /// A fault reply that must wait again: `prepare_fault_repark` keeps
+    /// the obligation in the row it reinserts for the next owner wait.
+    Repark,
+    /// The take goes back and the row stays: a `Wait` result, a held
+    /// notice, or a host-contended or deferred park.
+    Rewait,
+    /// A signal interrupts the service wait.
+    Interrupt,
 }
 
 impl Protocol for SlotCustody {
@@ -512,6 +553,9 @@ impl Protocol for SlotCustody {
             tail: None,
             rows: 0,
             discharges: 0,
+            interrupted: false,
+            rewaits: 0,
+            reparks: 0,
             revision: 0,
             drain_revision: 0,
             backing_revision: 0,
@@ -524,12 +568,22 @@ impl Protocol for SlotCustody {
             Phase::Published(_) => {
                 out.push(Op::Take);
                 out.push(Op::Abort);
+                out.push(Op::Fail);
             }
             Phase::Taken(..) if s.completed => out.push(Op::Resume),
-            Phase::Taken(..) => out.push(Op::Park),
+            Phase::Taken(..) => {
+                out.push(Op::Park);
+                if s.rewaits == 0 {
+                    out.push(Op::Rewait);
+                }
+                out.push(Op::Fail);
+            }
             Phase::Completing(_) => {
                 out.push(Op::Finish);
                 out.push(Op::Fail);
+                if s.reparks == 0 && !self.1.is_exec() {
+                    out.push(Op::Repark);
+                }
             }
             Phase::Releasing(..) => out.push(Op::Release),
             Phase::Finished => out.push(Op::Rerun),
@@ -565,6 +619,14 @@ impl Protocol for SlotCustody {
         if s.backing_held {
             out.push(Op::Unlock);
         }
+        // An exec is not signal-interruptible.
+        if !self.1.is_exec()
+            && !s.interrupted
+            && !s.completed
+            && matches!(s.phase, Phase::Published(_) | Phase::Taken(..))
+        {
+            out.push(Op::Interrupt);
+        }
     }
 
     fn actor(&self, op: Op) -> usize {
@@ -572,6 +634,7 @@ impl Protocol for SlotCustody {
             Op::Cancel | Op::Drain => SIBLING,
             Op::Complete => CARRIER,
             Op::Unlock => HOLDER,
+            Op::Interrupt => SIGNALLER,
             _ => MEMBER,
         }
     }
@@ -580,6 +643,7 @@ impl Protocol for SlotCustody {
         match op {
             Op::Complete => OpKind::Finish(Effects::publish(SERVICE)),
             Op::Unlock => OpKind::Finish(Effects::publish(BACKING)),
+            Op::Interrupt => OpKind::Commit(Effects::publish(SERVICE)),
             Op::Cancel => OpKind::Commit(Effects::publish(SERVICE)),
             Op::Drain => OpKind::Commit(Effects::publish(DRAIN)),
             _ => OpKind::Begin,
@@ -588,8 +652,8 @@ impl Protocol for SlotCustody {
 
     fn step(&self, s: &mut Record, op: Op, ledger: &mut WaitLedger) -> Result<Class, Violation> {
         Ok(match op {
-            Op::Publish if s.round == 2 && s.cancelled => {
-                // The follow-on meets the closed gate: no row; the closing
+            Op::Publish if s.cancelled => {
+                // A service (the first, or a follow-on) meets the closed gate: no row; the closing
                 // entry settles the slot for good (the old image never
                 // returns): it cancels an installed adapter and drops a
                 // replay receipt (`settle_closing_slot`), then retires.
@@ -751,12 +815,61 @@ impl Protocol for SlotCustody {
             }
             Op::Tail => Self::late_tail(s)?,
             Op::Fail => {
-                // The error carries the obligation out (`Owed::abandon`):
-                // the run's failure is its one account.
-                if !mutant::is(Mutant::ErrorDropsObligation) {
-                    Self::consume(s)?;
+                // A broken invariant: the error carries the obligation out
+                // (`Owed::abandon`), through the one row removal
+                // (`with_removed_row`) when the row is still published or
+                // its token taken (a park refusal, a `Stale` resume, a
+                // repark's `park_owner_wait`).
+                match s.phase {
+                    Phase::Completing(_) => {
+                        if !mutant::is(Mutant::ErrorDropsObligation) {
+                            Self::consume(s)?;
+                        }
+                    }
+                    Phase::Published(custody) | Phase::Taken(custody, _) => {
+                        if !mutant::is(Mutant::ErrorLeavesRow) {
+                            if matches!(s.phase, Phase::Taken(..)) {
+                                Self::untake(s, custody);
+                            }
+                            s.owed = true;
+                            Self::consume(s)?;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 s.phase = Phase::Failed;
+                Class::Done
+            }
+            Op::Repark => {
+                let Phase::Completing(custody) = s.phase else {
+                    unreachable!()
+                };
+                // Keep and reinsert in one graph operation
+                // (`reinsert_service_wait`): the old row's obligation is
+                // discharged into the new row, which keeps the custody and
+                // its snapshot; it does not decide again.
+                Self::consume(s)?;
+                s.rows = s.rows.checked_add(1).ok_or(Violation::RevisionOverflow)?;
+                if mutant::is(Mutant::ReparkRedecides) {
+                    s.snapshot = s.handback;
+                }
+                s.reparks += 1;
+                s.completed = false;
+                s.phase = Phase::Published(custody);
+                Class::Done
+            }
+            Op::Rewait => {
+                let Phase::Taken(custody, _) = s.phase else {
+                    unreachable!()
+                };
+                Self::untake(s, custody);
+                s.rewaits += 1;
+                s.phase = Phase::Published(custody);
+                Class::Done
+            }
+            Op::Interrupt => {
+                s.interrupted = true;
+                Self::publish(s, ledger)?;
                 Class::Done
             }
             Op::Abort => {
@@ -1001,7 +1114,8 @@ fn the_slot_custody_protocol_is_live_and_keeps_one_slot_from_every_start() {
 /// Each instance's distinct states, explored to closure, in
 /// [`instances`] order. A pin.
 const SLOT_CUSTODY_STATES: [usize; 22] = [
-    38, 36, 76, 36, 36, 39, 78, 36, 36, 42, 81, 39, 39, 39, 78, 36, 36, 78, 74, 156, 74, 71,
+    594, 562, 1188, 562, 500, 84, 168, 78, 73, 90, 174, 84, 79, 84, 168, 78, 73, 1463, 1369, 2926,
+    1389, 1168,
 ];
 
 /// The ops' path through the protocol, as `replay` indexes it.
@@ -1329,7 +1443,9 @@ fn a_follow_on_begins_only_after_the_give_back_and_survives_exit_group() {
 /// served follow-on, and the late give-back meets a retired record under
 /// `exit_group`); a proof minted with no row; an error that drops the
 /// obligation; an unpublished abort that bypasses it.
-const FOLLOW_ON_MUTANTS: [Mutant; 5] = [
+const FOLLOW_ON_MUTANTS: [Mutant; 7] = [
+    Mutant::ReparkRedecides,
+    Mutant::ErrorLeavesRow,
     Mutant::FollowOnBeforeGiveBack,
     Mutant::KeepWithoutRow,
     Mutant::ErrorDropsObligation,
@@ -1381,6 +1497,25 @@ fn each_follow_on_and_obligation_p0_is_killed() {
             Start::Replay,
             Service::FollowOn,
             InvariantId::Protocol("terminal-release"),
+        ),
+        // The first service at the closed gate strands the same receipt.
+        (
+            Mutant::ClosedGateKeepsReceipt,
+            Start::Replay,
+            Service::Plain,
+            InvariantId::Protocol("terminal-release"),
+        ),
+        (
+            Mutant::ReparkRedecides,
+            ADAPTER,
+            Service::Plain,
+            InvariantId::Protocol("owner-handback"),
+        ),
+        (
+            Mutant::ErrorLeavesRow,
+            ADAPTER,
+            Service::Plain,
+            InvariantId::Protocol("one-discharge"),
         ),
     ] {
         assert!(FOLLOW_ON_MUTANTS.contains(&which));
@@ -1452,4 +1587,37 @@ fn a_follow_on_before_the_give_back_loses_the_owners_handback() {
             "{counterexample:?}"
         );
     });
+}
+
+/// The accepting repark, interrupt and rewait loops (#3256 round 24,
+/// design check M1, M2, M4): a fault repark keeps the row's custody and its
+/// snapshot, so an adopted operation's owner still reruns with its
+/// `Signal`; a signal's non-terminal cancel gives custody back; and a take
+/// given back to its row is taken again.
+#[test]
+fn a_repark_an_interrupt_and_a_rewait_each_give_the_owner_its_handback() {
+    use Op::*;
+    let cases: [&[Op]; 3] = [
+        &[
+            Publish, Take, Park, Complete, Resume, Repark, Take, Park, Complete, Resume, Finish,
+            Rerun,
+        ],
+        &[
+            Publish, Take, Interrupt, Park, Complete, Resume, Finish, Rerun,
+        ],
+        &[
+            Publish, Take, Rewait, Take, Park, Complete, Resume, Finish, Rerun,
+        ],
+    ];
+    for start in [ADAPTER, Start::Replay] {
+        for ops in cases {
+            let protocol = SlotCustody(start, Service::Plain);
+            let path = path_of(&protocol, ops);
+            let (trace, state, _) = replay_to(&protocol, &path, Bound::depth(DEPTH))
+                .unwrap_or_else(|counterexample| panic!("{start:?}: {counterexample:?}"));
+            assert_eq!(state.phase, Phase::Rerun, "{start:?}: {trace:?}");
+            assert_eq!(state.rows, state.discharges, "{start:?}: {trace:?}");
+            assert!(!state.owed, "{start:?}: {trace:?}");
+        }
+    }
 }
