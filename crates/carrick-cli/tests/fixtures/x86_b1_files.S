@@ -1,5 +1,5 @@
 /* #2157 B1, files family: mkdirat, ftruncate, fallocate,
- * sync, symlinkat, readlinkat, linkat, renameat, renameat2, mknodat,
+ * syncfs, symlinkat, readlinkat, linkat, renameat, renameat2, mknodat,
  * chdir, getcwd, unlinkat. The script runs in a scratch working
  * directory. Descriptor calls name standard output's host object (a pipe).
  *
@@ -146,7 +146,12 @@ root_script:
     mov $8, %r10d
     SYS SYS_fallocate
     EXPECT 19, -29
-    SYS SYS_sync
+    /* syncfs, not sync: sync(2) waits for the whole host's writeback, so
+     * under load (a hosted runner writing test binaries) it outlasted the
+     * oracle's five-second bound and the killed oracle left b1dir behind
+     * (run 46208427285). syncfs waits only for the scratch file system. */
+    mov %r12, %rdi
+    SYS SYS_syncfs
     EXPECT 56, 0
     /* symlinkat(target, newdirfd, linkpath) */
     AT_PATH %rdi, link_target
