@@ -1420,6 +1420,22 @@ pub trait AnonymousDescriptorDecode {
     fn private_state(descriptor: u64) -> El1PrivateLeafState;
 }
 
+/// `MPIDR_EL1` for GIC affinity index `index`: RES1 bit 31, Aff1 = index / 16,
+/// Aff0 = index % 16, so an `ICC_SGI1R_EL1` TargetList (Aff0 0-15 within one
+/// Aff1) can address every vCPU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mpidr(u64);
+
+impl Mpidr {
+    pub const fn for_index(index: u16) -> Self {
+        Self((1 << 31) | ((index as u64 / 16) << 8) | (index as u64 % 16))
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// `ICC_SGI1R_EL1` routing bits for a CPU with affinity `mpidr`: Aff3, Aff2
 /// and Aff1 in place, the target-list bit and range selector of Aff0.
 pub const fn sgi_target_of(mpidr: u64) -> u64 {
@@ -1432,6 +1448,8 @@ pub const fn sgi_target_of(mpidr: u64) -> u64 {
 
 #[cfg(test)]
 mod sgi_encoding_tests {
+    extern crate std;
+
     #[test]
     fn architectural_sgi_target_encodes_every_affinity_level() {
         assert_eq!(crate::sgi_target_of(0), 1);
@@ -1440,6 +1458,22 @@ mod sgi_encoding_tests {
             (1 << 8) | (7 << 44) | (0x56 << 16) | (0x34 << 32) | (0x12 << 48)
         );
         assert_eq!(crate::sgi_target_of(0xff), (1 << 15) | (15 << 44));
+    }
+
+    #[test]
+    fn mpidr_carries_res1_and_sgi_addressable_affinity() {
+        assert_eq!(crate::Mpidr::for_index(0).raw(), 0x8000_0000);
+        assert_eq!(crate::Mpidr::for_index(15).raw(), 0x8000_000f);
+        assert_eq!(crate::Mpidr::for_index(16).raw(), 0x8000_0100);
+        assert_eq!(crate::Mpidr::for_index(63).raw(), 0x8000_030f);
+        let distinct: std::collections::BTreeSet<u64> = (0..256)
+            .map(|index| crate::Mpidr::for_index(index).raw())
+            .collect();
+        assert_eq!(distinct.len(), 256);
+        assert_eq!(
+            crate::sgi_target_of(crate::Mpidr::for_index(16).raw()),
+            1 | (1 << 16)
+        );
     }
 }
 
