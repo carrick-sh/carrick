@@ -94,6 +94,7 @@ struct SplitForwardMemory {
     repoints: Vec<(u64, u64, usize)>,
     sharing_publications: Vec<(u64, usize, MappingSharing)>,
     combined_publications: usize,
+    protections: Vec<(u64, usize, u64)>,
 }
 
 impl SplitForwardMemory {
@@ -104,6 +105,7 @@ impl SplitForwardMemory {
             repoints: Vec::new(),
             sharing_publications: Vec::new(),
             combined_publications: 0,
+            protections: Vec::new(),
         }
     }
 
@@ -168,6 +170,11 @@ impl GuestMemory for SplitForwardMemory {
     ) {
         self.combined_publications += 1;
         self.set_mapping_sharing(address, len, sharing);
+    }
+
+    fn protect_range(&mut self, address: u64, len: usize, prot: u64) -> Result<(), MemoryError> {
+        self.protections.push((address, len, prot));
+        Ok(())
     }
 }
 
@@ -302,6 +309,73 @@ fn runtime_loop_publishes_shared_file_alias_provenance_after_install() {
             .any(|entry| { *entry == (mapped, 4096, MappingSharing::Shared) })
     );
     assert_eq!(memory.combined_publications, 1);
+    // A read/write mapping over a writable alias owes no stage-1 edit.
+    assert_eq!(memory.protections, []);
+    std::fs::remove_dir_all(scratch).expect("remove scratch root");
+}
+
+/// #3299 on the single-threaded runtime loop: a `PROT_READ` `MAP_SHARED`
+/// file mapping whose backend published a writable alias leaves the loop
+/// with exactly one `protect_range(va, len, PROT_READ)`, so the guest never
+/// resumes with a writable leaf.
+#[test]
+fn runtime_loop_narrows_a_read_only_alias_published_writable() {
+    use carrick_vfs::fs_backend::{FsBackend as _, HostFsBackend};
+
+    let scratch = std::env::temp_dir().join(format!(
+        "carrick-runtime-alias-read-only-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let host = HostFsBackend::new_in(&scratch).expect("host fs backend");
+    host.set_file_contents("/shared.bin", vec![0x41; 4096])
+        .expect("seed shared file");
+    let mut dispatcher = SyscallDispatcher::new();
+    dispatcher.set_fs_backend(Box::new(host));
+
+    let mut memory = SplitForwardMemory::new(0x4000, 0x1000);
+    memory.write_bytes(0x4000, b"/shared.bin\0").unwrap();
+    let mut trap = ScriptedTrap::new([
+        Aarch64SyscallFrame {
+            x0: (-100_i64) as u64,
+            x1: 0x4000,
+            x2: 2, // O_RDWR
+            x3: 0,
+            x4: 0,
+            x5: 0,
+            x8: 56,
+        },
+        Aarch64SyscallFrame {
+            x0: 0,
+            x1: 4096,
+            x2: carrick_runtime::linux_abi::LINUX_PROT_READ,
+            x3: carrick_runtime::linux_abi::LINUX_MAP_SHARED,
+            x4: 3,
+            x5: 0,
+            x8: 222,
+        },
+        Aarch64SyscallFrame {
+            x0: 0,
+            x1: 0,
+            x2: 0,
+            x3: 0,
+            x4: 0,
+            x5: 0,
+            x8: 93,
+        },
+    ]);
+    // The scripted backend publishes every alias writable, as the
+    // anonymous and private-file backends do.
+    trap.published = carrick_hal::HostAliasLeafAccess::new(true, false);
+
+    let result = run_syscall_loop_with_dispatcher(&mut memory, &mut trap, dispatcher, 8).unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(trap.alias_installs, 1);
+    let mapped = trap.return_values[1] as u64;
+    assert_eq!(
+        memory.protections,
+        [(mapped, 4096, carrick_runtime::linux_abi::LINUX_PROT_READ)]
+    );
     std::fs::remove_dir_all(scratch).expect("remove scratch root");
 }
 
@@ -500,6 +574,7 @@ struct ScriptedTrap {
     frames: VecDeque<Aarch64SyscallFrame>,
     return_values: Vec<i64>,
     alias_installs: usize,
+    published: carrick_hal::HostAliasLeafAccess,
 }
 
 impl ScriptedTrap {
@@ -508,6 +583,7 @@ impl ScriptedTrap {
             frames: frames.into_iter().collect(),
             return_values: Vec::new(),
             alias_installs: 0,
+            published: carrick_hal::HostAliasLeafAccess::new(true, false),
         }
     }
 }
@@ -579,7 +655,7 @@ impl SyscallTrap for ScriptedTrap {
         // any owned file descriptor here.
         drop(backing);
         self.alias_installs += 1;
-        Ok(carrick_hal::HostAliasLeafAccess::new(true, false))
+        Ok(self.published)
     }
 }
 

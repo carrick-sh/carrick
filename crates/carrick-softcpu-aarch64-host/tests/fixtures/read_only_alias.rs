@@ -9,7 +9,10 @@
 //! - `shared-reserve-read`: a `PROT_NONE` shared reservation whose head is
 //!   committed by `mprotect(PROT_READ)`;
 //! - `private-read`, `private-downgrade`, `private-reserve-read`: the same
-//!   three with `MAP_PRIVATE|MAP_ANONYMOUS`.
+//!   three with `MAP_PRIVATE|MAP_ANONYMOUS`;
+//! - `shared-upgrade` (the converse): a shared `PROT_READ` page widened by
+//!   `mprotect(PROT_READ|PROT_WRITE)` takes the store; it prints
+//!   `shared-upgrade placed=<hint|other> stored value=90` and exits 0.
 //!
 //! The shape may instead be fixed at compile time through the
 //! `READ_ONLY_ALIAS_SHAPE` environment variable, for harnesses with no argv.
@@ -75,13 +78,14 @@ extern "C" {
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 static PLACED_AT_HINT: AtomicU8 = AtomicU8::new(0);
 static SHAPE: AtomicUsize = AtomicUsize::new(0);
-const SHAPES: [&str; 6] = [
+const SHAPES: [&str; 7] = [
     "shared-read",
     "shared-downgrade",
     "shared-reserve-read",
     "private-read",
     "private-downgrade",
     "private-reserve-read",
+    "shared-upgrade",
 ];
 
 /// Append `value` in decimal to `buf` at `at`; returns the new end.
@@ -222,6 +226,18 @@ fn main() {
             let base = map(HINT, RESERVE, PROT_NONE, anon(sharing), -1);
             protect(base, PAGE, PROT_READ);
             base
+        }
+        "shared-upgrade" => {
+            let base = map(HINT, PAGE, PROT_READ, anon(MAP_SHARED), -1);
+            protect(base, PAGE, PROT_READ | PROT_WRITE);
+            store(base, STORE);
+            // SAFETY: the page was just made readable and writable.
+            let value = unsafe { (base as *const u8).read_volatile() };
+            let placed = if base == HINT { "hint" } else { "other" };
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{} placed={} stored value={}", shape, placed, value).expect("write line");
+            drop(out);
+            std::process::exit(0);
         }
         _ => unreachable!(),
     };
