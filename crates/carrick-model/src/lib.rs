@@ -188,6 +188,8 @@ extern crate std;
 #[cfg(any(test, feature = "std"))]
 pub mod explore;
 #[cfg(test)]
+mod fork_owed_abort;
+#[cfg(test)]
 mod kats;
 #[cfg(test)]
 mod kats_adversarial;
