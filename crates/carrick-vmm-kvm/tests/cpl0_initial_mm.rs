@@ -3185,10 +3185,10 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
     let bucket = parked_bucket(&factory, child_tid);
     let (misplaced_before, _) = factory.fixture_native_wake_debt(cpu1).expect("debt");
     // The host holds CPU 0's run queue while CPU 1 resumes the waker. It
-    // lets go once the waker has waited on that lock far longer than a
-    // bounded spin, holding the collected waiter in `Transferring` custody
-    // with its futex bucket already released (#3191), or once the waiter
-    // left its park without it.
+    // lets go once it sees the collected waiter in `Transferring` custody
+    // with its futex bucket already released (#3191), the waker waiting on
+    // this lock; at its deadline, with the bucket still held; or once the
+    // waiter left its park without it.
     #[derive(Debug, PartialEq)]
     enum Waited {
         No,
@@ -3202,42 +3202,37 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
                 .fixture_with_slot_locked(cpu0, || {
                     locked.send(()).expect("holder rendezvous");
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    let mut held_since = None;
                     loop {
-                        let now = std::time::Instant::now();
                         let claim = factory
                             .fixture_native_wait_state(child_tid)
                             .expect("waiter")
                             .0;
-                        match claim {
+                        let under_bucket = match claim {
                             // Collected: the waker owns the waiter and is
-                            // placing it, which waits for this lock.
-                            // Collection sets it under the bucket and then
-                            // releases the bucket, so only a state that lasts
-                            // 50 ms counts: the bucket still held then means
-                            // the waker is placing under it, which #3191
-                            // forbids.
+                            // placing it, which waits for this lock. The
+                            // waiter stays `Transferring` until this lock is
+                            // free, so a free bucket seen once is the waker
+                            // placing outside it. Collection sets the state
+                            // under the bucket and then releases it, so a
+                            // held bucket counts only if it is still held at
+                            // the deadline: the waker placing under it, which
+                            // #3191 forbids. Neither verdict depends on how
+                            // fast this loop samples.
                             Claim::Transferring { .. } => {
-                                let state =
-                                    if factory.fixture_futex_bucket_held(bucket).expect("bucket") {
-                                        Waited::UnderBucket
-                                    } else {
-                                        Waited::BucketReleased
-                                    };
-                                let since = match &held_since {
-                                    Some((seen, since)) if *seen == state => *since,
-                                    _ => now,
-                                };
-                                if now - since >= std::time::Duration::from_millis(50) {
-                                    return state;
+                                if !factory.fixture_futex_bucket_held(bucket).expect("bucket") {
+                                    return Waited::BucketReleased;
                                 }
-                                held_since = Some((state, since));
+                                true
                             }
-                            Claim::Parked { .. } => held_since = None,
+                            Claim::Parked { .. } => false,
                             _ => return Waited::No,
-                        }
-                        if now >= deadline {
-                            return Waited::No;
+                        };
+                        if std::time::Instant::now() >= deadline {
+                            return if under_bucket {
+                                Waited::UnderBucket
+                            } else {
+                                Waited::No
+                            };
                         }
                         std::thread::yield_now();
                     }
