@@ -370,6 +370,10 @@ struct TestStockCrossing {
     /// authenticates the stopped lane: sibling vCPUs keep running between
     /// the guest's MM commit and its custody settlement.
     on_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once at the next fork's reservation crossing, after the child
+    /// is published and the parent's editor released: sibling vCPUs keep
+    /// running between the guest's publish and the fork's commit or abort.
+    on_reserve: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     commit_fault: std::sync::Mutex<CommitFault>,
     pending_loan: std::sync::Mutex<Option<ForkStockLoan>>,
@@ -466,6 +470,7 @@ impl TestStockCrossing {
             refuse_reserve: std::sync::Mutex::new(None),
             on_loan: std::sync::Mutex::new(None),
             on_commit: std::sync::Mutex::new(None),
+            on_reserve: std::sync::Mutex::new(None),
             #[cfg(test)]
             commit_fault: std::sync::Mutex::new(CommitFault::None),
             pending_loan: std::sync::Mutex::new(None),
@@ -799,6 +804,10 @@ impl ForkStockCrossing for TestStockCrossing {
             }
             Some(ForkStockKind::Reserve) => {
                 self.settlements_reserved.fetch_add(1, Ordering::AcqRel);
+                let on_reserve = self.on_reserve.lock().unwrap().take();
+                if let Some(hook) = on_reserve {
+                    hook();
+                }
                 let settlement = unsafe { &mut *(record_gpa as *mut ForkStockSettlement) };
                 if let Some(refusal) = self.refuse_reserve.lock().unwrap().take() {
                     settlement.refuse(refusal);
@@ -4877,6 +4886,136 @@ fn a_bare_fork_errno_is_counted_at_the_boundary() {
         .map(|c| c.load(Ordering::Relaxed))
         .sum();
     assert_eq!(typed, 0, "no stage row names a bare answer");
+}
+
+/// #3250: a fork whose publish fails after its child MM was prepared must
+/// abort that MM, and the abort needs the parent's editor to restore the
+/// parent. Here a sibling vCPU takes that editor between the child's
+/// publish (the reservation crossing) and the fork's abort, and the zone
+/// has no free record, so `fork_publish` fails at `alloc_record` and aborts.
+/// The abort meets the editor held: contention, so the fork answers "not
+/// now" and keeps the prepared MM owed, never quarantines it (`fatal()`).
+/// After the sibling's release, the rerun runs the owed abort first and
+/// then forks. Two live threads, through production `ProcessNative::fork`.
+#[test]
+fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
+    use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let initial_stock = [
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ];
+    let crossing = TestStockCrossing::new(&initial_stock);
+    // The sibling vCPU: takes the parent's editor when the fork's
+    // reservation crossing tells it to, says so, and holds it until told
+    // to release.
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let region = core::ptr::from_ref(fixture.region) as usize;
+    let zone = core::ptr::from_ref(fixture.zone) as usize;
+    let sibling = std::thread::spawn(move || {
+        take_rx.recv().unwrap();
+        // SAFETY: the fixture leaks both for the life of the test.
+        let region: &'static crate::mm_portal::test_support::Region =
+            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+        // SAFETY: as above.
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+        let index = zone.spaces.find(1).unwrap();
+        let access = owner.space_access(0).unwrap();
+        let editor = access
+            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .expect("the parent's editor is free once the child is published");
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(editor);
+    });
+    *crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
+        take_tx.send(()).unwrap();
+        held_rx.recv().unwrap();
+    }));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    super::native_diagnostic::count_into(counters);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    // No free record: `fork_publish` fails at `alloc_record`, after the
+    // child MM was prepared, and aborts it.
+    let mut records = Vec::new();
+    while let Ok(record) = fixture.zone.alloc_record(fixture.leader) {
+        records.push(record);
+    }
+    assert!(!records.is_empty());
+
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.fork(ProcessForkChildTid::NONE)
+    }));
+    release_tx.send(()).unwrap();
+    sibling.join().unwrap();
+    let Ok(first) = first else {
+        panic!("#3250: the abort met the sibling's editor and quarantined the prepared MM (fatal)")
+    };
+    assert_eq!(
+        super::native_process_runtime::host_test_support::outcome_kind(&first),
+        "Transferred",
+        "a contended abort is \"not now\": the fork is retained, never answered"
+    );
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(
+        O::ALL.map(|outcome| forks.count(NativeForkStage::Abort, outcome)),
+        [1, 0, 0, 0],
+        "one abort refused as contention"
+    );
+    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0], "no answer yet");
+    assert_eq!(
+        crossing.settlements_aborted.load(Ordering::Acquire),
+        0,
+        "the prepared MM is owed its abort, not yet returned"
+    );
+
+    // The sibling released and a record is free again: the rerun runs the
+    // owed abort first (its loan returns), then forks.
+    for record in records {
+        fixture.zone.free_record(record);
+    }
+    let second = entry.fork(ProcessForkChildTid::NONE);
+    assert!(
+        matches!(second, LifecycleOutcome::Returned { result, .. } if result.raw() > 0),
+        "the rerun forks: {}",
+        super::native_process_runtime::host_test_support::outcome_kind(&second)
+    );
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);
+    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0]);
 }
 
 #[test]
