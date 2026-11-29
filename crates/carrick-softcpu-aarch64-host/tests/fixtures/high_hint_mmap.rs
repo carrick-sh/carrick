@@ -6,7 +6,11 @@
 //! - `reserve-fixed`: `mmap(hint, PROT_NONE)`, then
 //!   `mmap(MAP_FIXED, PROT_READ|PROT_WRITE)` over its head, then store;
 //! - `reserve-mprotect`: `mmap(hint, PROT_NONE)`, then `mprotect` its head
-//!   read/write, then store.
+//!   read/write, then store;
+//! - `remap-zero`: `rw`, store 0x77, `munmap` the whole mapping, map it
+//!   again at the same hint: the page must read zero before the store;
+//! - `dontneed-zero`: `rw`, store 0x77, `madvise(MADV_DONTNEED)` the page:
+//!   it must read zero before the store.
 //!
 //! It prints one line with the address the kernel chose and the value it
 //! read back, and exits 0. On Linux every shape prints `value=0x5a`.
@@ -20,6 +24,7 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FAILED: usize = usize::MAX;
+const MADV_DONTNEED: i32 = 4;
 
 /// Above `LINUX_HIGH_VA_THRESHOLD` (1 TiB) and below the 48-bit user end.
 const HINT: usize = 0x6415_3400_0000;
@@ -31,6 +36,8 @@ const TOUCH: usize = 0xcef000;
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
 }
 
 fn map(addr: usize, len: usize, prot: i32, flags: i32) -> usize {
@@ -68,6 +75,30 @@ fn main() {
             // SAFETY: the head of the reservation made above.
             let rc = unsafe { mprotect(base as *mut u8, COMMIT, PROT_READ | PROT_WRITE) };
             assert_eq!(rc, 0, "mprotect of the reservation's head");
+            base
+        }
+        "remap-zero" => {
+            let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            // SAFETY: `base + TOUCH` lies in the read/write mapping above.
+            unsafe { ((base + TOUCH) as *mut u8).write_volatile(0x77) };
+            // SAFETY: the whole mapping made above; nothing refers to it.
+            assert_eq!(unsafe { munmap(base as *mut u8, RESERVE) }, 0, "munmap");
+            let again = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            // SAFETY: the fresh read/write mapping at the same hint.
+            let stale = unsafe { ((again + TOUCH) as *const u8).read_volatile() };
+            assert_eq!(stale, 0, "remap-zero: a fresh mapping kept the old byte");
+            again
+        }
+        "dontneed-zero" => {
+            let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+            let page = (base + TOUCH) as *mut u8;
+            // SAFETY: `page` lies in the read/write mapping above.
+            unsafe { page.write_volatile(0x77) };
+            // SAFETY: one page of the private mapping above.
+            assert_eq!(unsafe { madvise(page, 4096, MADV_DONTNEED) }, 0, "madvise");
+            // SAFETY: the same page, still mapped read/write.
+            let stale = unsafe { page.read_volatile() };
+            assert_eq!(stale, 0, "dontneed-zero: MADV_DONTNEED kept the old byte");
             base
         }
         other => panic!("unknown shape {other}"),
