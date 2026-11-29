@@ -5684,9 +5684,21 @@ fn mounted_static_x86_signal_noncanonical_handler_matches_native() {
 /// didn't exit within `deadline` of the signal, and was killed with its
 /// process group. Returns the status and both streams.
 fn signal_once_ready(
-    mut command: std::process::Command,
+    command: std::process::Command,
     ready: &[u8],
     signal: i32,
+    deadline: Duration,
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    signal_sequence_once_ready(command, ready, |pid| pid, &[signal], deadline)
+}
+
+/// Spawn `command`, wait for `ready` on its stdout, then send each of
+/// `signals` in order to `target(child pid)` and wait up to `deadline`.
+fn signal_sequence_once_ready(
+    mut command: std::process::Command,
+    ready: &[u8],
+    target: impl Fn(i32) -> i32,
+    signals: &[i32],
     deadline: Duration,
 ) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
     let mut child = command.spawn().expect("spawn the signalled run");
@@ -5720,8 +5732,12 @@ fn signal_once_ready(
     };
     let pid = child.id() as i32;
     let status = if shown {
-        // SAFETY: the pid is this test's live, unreaped child.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "send the signal");
+        let to = target(pid);
+        for &signal in signals {
+            // SAFETY: `to` is this test's live, unreaped child or that
+            // child's own child (a PID namespace's init under `unshare`).
+            assert_eq!(unsafe { libc::kill(to, signal) }, 0, "send the signal");
+        }
         child.wait_timeout(deadline).expect("wait for the run")
     } else {
         None
@@ -5785,6 +5801,122 @@ fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
          (run {run_id}, status {status:?}, stdout {:?}); stderr: {}",
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
+    );
+}
+
+/// The one child of `unshare --fork`: the PID namespace's init.
+fn unshare_init_pid(unshare: i32) -> i32 {
+    let children = std::fs::read_to_string(format!("/proc/{unshare}/task/{unshare}/children"))
+        .expect("read unshare's children");
+    let mut pids = children.split_whitespace();
+    let init = pids
+        .next()
+        .expect("unshare forked its init")
+        .parse()
+        .unwrap();
+    assert!(pids.next().is_none(), "unshare has exactly one child");
+    init
+}
+
+/// #3321 (the director's ruling on #3297, `pid_namespaces(7)`): the guest
+/// root is its PID namespace's init, so a host-sent SIGTERM, SIGINT, SIGQUIT
+/// or SIGHUP it has left at SIG_DFL is dropped and the run goes on; a signal
+/// it catches is delivered. Each row sends the SIG_DFL signal, then a caught
+/// one (`RELEASE`), to the init once it writes `R`:
+/// - `ROOT`: the handler releases the spin, 1000 more ring-served calls give
+///   a delivered SIGNO its boundaries, then `H` and exit 0;
+/// - `CHILD` (two processes): the root forks a SIG_DFL child, and after the
+///   release `kill`s it with SIGTERM. The child takes the default action and
+///   the root's `wait4` sees it killed by 15 (`K`, exit 0): only init is
+///   protected, and the host signal left both processes running.
+///
+/// The oracle is the same binary as init of a new PID namespace (`unshare
+/// --user --map-root-user --pid --fork`); where the host refuses user
+/// namespaces it is skipped and the rows are checked against the man page's
+/// answer alone. A non-init native process dies 143 on every row.
+#[test]
+#[ignore = "#3321: the ring delivers a default-action signal to namespace init"]
+fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespace_init() {
+    if skip_without_kvm() {
+        return;
+    }
+    let oracle_ns = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--pid", "--fork", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    eprintln!("pid-namespace oracle available: {oracle_ns}");
+    let mut differences = Vec::new();
+    for (mode, signo, release, expected) in [
+        ("ROOT", libc::SIGTERM, libc::SIGHUP, &b"R\nH\n"[..]),
+        ("ROOT", libc::SIGINT, libc::SIGHUP, &b"R\nH\n"[..]),
+        ("ROOT", libc::SIGQUIT, libc::SIGHUP, &b"R\nH\n"[..]),
+        ("ROOT", libc::SIGHUP, libc::SIGTERM, &b"R\nH\n"[..]),
+        ("CHILD", libc::SIGTERM, libc::SIGHUP, &b"R\nK\n"[..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join(format!("init-{mode}-{signo}"));
+        let flags = [
+            format!("-DMODE_{mode}"),
+            format!("-DSIGNO={signo}"),
+            format!("-DRELEASE={release}"),
+        ];
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        compile_assembly_with_flags("x86_signal_host_init_default.S", &elf, &flags);
+        if oracle_ns {
+            let mut native = std::process::Command::new("unshare");
+            native
+                .args(["--user", "--map-root-user", "--pid", "--fork"])
+                .arg(&elf)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (status, out, _) = signal_sequence_once_ready(
+                native,
+                b"R\n",
+                unshare_init_pid,
+                &[signo, release],
+                Duration::from_secs(10),
+            );
+            assert_eq!(
+                (status.and_then(|s| s.code()), out.as_slice()),
+                (Some(0), expected),
+                "known answer: the pid-namespace oracle, {mode} signal {signo}"
+            );
+        }
+        let run_dir = tempfile::tempdir().unwrap();
+        let (mut command, run_id) = mounted_run_command(
+            &elf,
+            &format!("init-dfl-{mode}-{signo}"),
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            run_dir.path(),
+        );
+        command.stdin(Stdio::null());
+        let (status, out, err) = signal_sequence_once_ready(
+            command,
+            b"R\n",
+            |pid| pid,
+            &[signo, release],
+            Duration::from_secs(10),
+        );
+        let got = (status.and_then(|s| s.code()), out.clone());
+        if got != (Some(0), expected.to_vec()) {
+            differences.push(format!(
+                "{mode} signal {signo}: carrick {status:?} {:?} (run {run_id}), want exit 0 {:?}; \
+                 stderr tail: {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(expected),
+                String::from_utf8_lossy(&err).lines().last().unwrap_or("")
+            ));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "rows that differ from a PID namespace's init:\n{}",
+        differences.join("\n")
     );
 }
 
