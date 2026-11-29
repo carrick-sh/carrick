@@ -2336,7 +2336,13 @@ pub(in crate::dispatch::mem) enum MoveSource {
 
 /// What the source of a relocation is, which decides how its untouched
 /// pages read.
-#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub(in crate::dispatch::mem) enum RelocationSource {
     /// One private anonymous mapping: a page never touched reads zero
     /// ([`carrick_guest_mem::GuestMemory::read_mapped_private_anonymous`]).
