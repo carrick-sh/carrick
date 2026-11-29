@@ -813,13 +813,22 @@ fn starved<P: Protocol>(
             if component.len() == 1 && internal(entry).next().is_none() {
                 continue;
             }
-            // Weak fairness: an op enabled in every node must run on the
-            // cycle. A node's enabled ops are its out-edges (every runnable
-            // op of an explored node has one).
-            let mut throughout: HashSet<P::Op> =
-                successors[entry].iter().map(|&(_, op)| op).collect();
+            // Weak fairness on the clean subgraph, as R3 judges: an op
+            // enabled in every node must run on the cycle. A node's enabled
+            // ops are its out-edges to clean nodes (every runnable op of an
+            // explored node has an edge). An op leading only to a corrupted
+            // or ended world (an always-enabled `Corrupt`) is no fairness
+            // constraint: counting it would rule every cycle unfair (Fable
+            // re-check of `f00705589`, mutant `m43d`). Dropping a constraint
+            // can only find more cycles, never hide one.
+            let clean_ops = |at: usize| {
+                successors[at]
+                    .iter()
+                    .filter(|&&(to, _)| clean(&nodes[to].1))
+            };
+            let mut throughout: HashSet<P::Op> = clean_ops(entry).map(|&(_, op)| op).collect();
             for &at in &component {
-                throughout.retain(|&op| successors[at].iter().any(|&(_, o)| o == op));
+                throughout.retain(|&op| clean_ops(at).any(|&(_, o)| o == op));
             }
             let fair = throughout.iter().all(|&op| {
                 component
