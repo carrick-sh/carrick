@@ -4285,11 +4285,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// means no ring owner is loaded on this CPU: no physical slot, another
     /// task loaded, no issued binding, or a control that has not committed
     /// its native signal ownership.
+    ///
+    /// The ring schedules its own tasks on a loaded lane, so the published
+    /// `CurrentTask` can name a fork child or a successor MM that the host
+    /// has not registered (or has retired) while the lease's root binding is
+    /// loaded. That is "no ring owner at this boundary", never a fatal: the
+    /// control is authenticated only through the loaded binding's own live,
+    /// registered context. A failure after that match is a broken invariant.
     pub fn loaded_ring_owner_control(
         &self,
         task: carrick_guest_arch::TaskIdentity,
     ) -> Result<Option<LoadedRingOwnerControl<'_>>, TrapError> {
-        if self.cpu.loaded_binding().map(|binding| binding.task()) != Some(task) {
+        let Some(loaded) = self.cpu.loaded_binding() else {
+            return Ok(None);
+        };
+        if loaded.task() != task {
             return Ok(None);
         }
         let Some(slot) = self.physical_slot() else {
@@ -4302,16 +4312,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let current = custody.task(slot);
         let binding = carrick_core::entry::binding(&current.execution, &current.mm);
         let address = current.metadata.control_slot.load(Ordering::Acquire);
-        let Some(mm) = NonZeroU64::new(binding.mm.raw()) else {
-            return Ok(None);
-        };
-        if !binding.issued() || address == 0 {
+        let loaded_context = loaded.context();
+        if !binding.issued() || address == 0 || binding.mm.raw() != loaded_context.mm.raw().get() {
             return Ok(None);
         }
-        let context = custody
+        let Some(context) = custody
             ._vm
-            .root(mm)
-            .ok_or_else(|| fail("CPL0 ring owner root"))?;
+            .root(loaded_context.mm.raw())
+            .filter(|live| live.root == loaded_context.root)
+        else {
+            return Ok(None);
+        };
         let pointer = custody.native_service_pointer(
             context,
             carrick_guest_arch::KernelVa::new(address),
