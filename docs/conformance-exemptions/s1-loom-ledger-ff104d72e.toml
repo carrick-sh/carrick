@@ -1,6 +1,6 @@
 schema = "carrick.conformance-exemption.v1"
-base = "0dc77a7bf748ab3682961b9c268a637ef810badd"
-head = "53bb01c5a1c864ad49e146be61d172db3416aa5b"
+base = "607b0ddc97282ef6384434791c0e1fee62e983ee"
+head = "ff104d72e63389c3e298a702c2d8e94dcb89834a"
 contracts = [
   "kernel.el1.deferred-handback-identity",
   "kernel.el1.futex-handoff",
