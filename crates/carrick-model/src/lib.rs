@@ -208,6 +208,8 @@ mod service_park_slot;
 #[cfg(test)]
 mod settlement_wait;
 #[cfg(test)]
+mod soft_smp;
+#[cfg(test)]
 mod toy;
 
 /// How one step of a protocol ended.
