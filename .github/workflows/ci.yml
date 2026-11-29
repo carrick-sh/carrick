@@ -3048,6 +3048,8 @@ jobs:
       - name: Find the PR a claim-table check reads
         id: claim-pr
         if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'merge_group'
+        # Warn-only (#3288): an API blip here skips the check, never fails ci-ok.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           CI_REPOSITORY: ${{ github.repository }}
@@ -3068,13 +3070,15 @@ jobs:
           echo "head=$head" >> "$GITHUB_OUTPUT"
       - name: Check out the PR head for the claim-table check
         if: steps.claim-pr.outcome == 'success'
+        continue-on-error: true
+        id: claim-checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
           ref: ${{ steps.claim-pr.outputs.head }}
           path: claim-head
       - name: Check the PR body's claim table
-        if: steps.claim-pr.outcome == 'success'
+        if: steps.claim-pr.outcome == 'success' && steps.claim-checkout.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           CI_REPOSITORY: ${{ github.repository }}
