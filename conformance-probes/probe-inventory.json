@@ -701,6 +701,11 @@
     "excluded": false,
     "runner": "generic"
   },
+  "forkcowwaitoutput": {
+    "class": "conformance",
+    "excluded": false,
+    "runner": "generic"
+  },
   "forkexecpthread": {
     "class": "conformance",
     "excluded": false,
