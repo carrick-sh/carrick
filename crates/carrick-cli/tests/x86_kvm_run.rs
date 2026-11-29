@@ -892,7 +892,7 @@ fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
     assert_eq!(
         (run.status.code(), run.stdout.as_slice()),
         (Some(0), INIT_VIEW),
-        "the run root's [root ids | child ids | child exit | /proc/self/stat] \
+        "the run root's [root ids | child ids | child exit] \
          differs from a PID namespace's init; stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
