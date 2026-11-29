@@ -5049,7 +5049,7 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         // Back a dynamic alias mapping and return the authoritative GPA, then
         // install the guest VA -> GPA stage-1 PTE. `backing` carries the
         // dispatcher's sharing classification: HVPatch uses it to distinguish
@@ -5064,8 +5064,13 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
         let (gpa, writable) = self
             .vm
             .add_alias(va.raw(), ipa.raw(), len, payload, backing)?;
+        // Both lanes publish the backing's access, never executable; the
+        // caller owes the mapping's own protection (`protection_edit`).
+        let published = carrick_hal::HostAliasLeafAccess::new(writable, false);
         if self.page_tables.live_descriptor_owner() == LiveDescriptorOwner::Guest {
-            return self.map_host_alias_on_guest_lane(va, gpa, len, writable);
+            return self
+                .map_host_alias_on_guest_lane(va, gpa, len, writable)
+                .map(|()| published);
         }
         let mut descriptors = [0_u64; 4];
         let page_table_result = self.pt_edit_and_flush(|mgr| {
@@ -5136,7 +5141,7 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
                 "stage-1 alias page table mapping failed",
             ));
         }
-        Ok(())
+        Ok(published)
     }
 
     fn enter_native_fault_signal(

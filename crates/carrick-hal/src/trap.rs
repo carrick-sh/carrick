@@ -273,6 +273,9 @@ pub trait SyscallTrap {
     /// away and surface as a generic "unsupported platform" at process exit,
     /// masking the real cause. An engine that wants this outcome MUST override
     /// the hook (HVF and KVM do).
+    /// On success it returns the access the new leaves carry
+    /// ([`HostAliasLeafAccess`]); the caller applies its
+    /// [`HostAliasLeafAccess::protection_edit`] before the guest resumes.
     fn map_host_alias(
         &mut self,
         va: GuestVa,
@@ -280,7 +283,7 @@ pub trait SyscallTrap {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<HostAliasLeafAccess, TrapError> {
         let _ = payload;
         // Dropping the backing closes a file dup.
         drop(backing);
@@ -416,6 +419,69 @@ impl HostAliasBacking {
 
     pub fn is_file(&self) -> bool {
         matches!(self, Self::File { .. })
+    }
+}
+
+/// The stage-1 access a backend's [`SyscallTrap::map_host_alias`] left on
+/// the alias's leaves. Backends install the most their backing allows (a
+/// copy-on-write or anonymous alias is writable, a read-only shared file is
+/// not) without regard to the mapping's Linux protection; the caller owes
+/// the difference, which [`Self::protection_edit`] names. Returning it from
+/// the install is what keeps a read-only mapping from resuming writable
+/// (#3299): no caller can finish an alias without seeing what was published.
+#[must_use = "an alias is published with this access; apply its protection_edit"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostAliasLeafAccess {
+    writable: bool,
+    executable: bool,
+}
+
+/// The stage-1 edit an alias install owes after [`SyscallTrap::map_host_alias`]
+/// so its leaves carry exactly the mapping's protection.
+#[must_use = "a missing protection edit leaves the alias more permissive than its mapping"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAliasProtectionEdit {
+    /// The published access already equals the mapping's.
+    None,
+    /// Apply `protect_range(va, len, prot)` with this Linux `PROT_*` value.
+    Protect { prot: u64 },
+}
+
+impl HostAliasLeafAccess {
+    pub const fn new(writable: bool, executable: bool) -> Self {
+        Self {
+            writable,
+            executable,
+        }
+    }
+
+    pub const fn writable(self) -> bool {
+        self.writable
+    }
+
+    pub const fn executable(self) -> bool {
+        self.executable
+    }
+
+    /// The edit that takes leaves published with `self` to the mapping's
+    /// protection: `prot` (Linux `PROT_*`), or no access when `prot_none`
+    /// arms first touch. No access and a removed write are edited, and so is
+    /// an execute grant the leaves lack. A write the backing did not publish
+    /// is never widened here: the backing itself is read-only. An execute
+    /// permission the leaves carry beyond the mapping's (the x86 KVM and NVMM
+    /// aliases publish executable leaves) is not removed yet: that is #3306.
+    pub fn protection_edit(self, prot: u64, prot_none: bool) -> HostAliasProtectionEdit {
+        let flags = carrick_abi::LinuxProtFlags::from_bits_truncate(prot);
+        if prot_none {
+            return HostAliasProtectionEdit::Protect { prot: 0 };
+        }
+        let write_removed = self.writable && !flags.contains(carrick_abi::LinuxProtFlags::WRITE);
+        let exec_granted = !self.executable && flags.contains(carrick_abi::LinuxProtFlags::EXEC);
+        if write_removed || exec_granted {
+            HostAliasProtectionEdit::Protect { prot }
+        } else {
+            HostAliasProtectionEdit::None
+        }
     }
 }
 
@@ -638,5 +704,45 @@ mod native_run_failure_display_tests {
             "native run failed: native process stale at rrick-el1-linux/src/a.rs:12:7; \
              run_failure_crossings=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_alias_protection_tests {
+    use super::{HostAliasLeafAccess, HostAliasProtectionEdit as Edit};
+
+    const R: u64 = 1;
+    const W: u64 = 2;
+    const X: u64 = 4;
+
+    /// #3299: every (published access, mapping protection) pair yields the
+    /// edit that leaves the alias exactly as permissive as its mapping,
+    /// within what the backing allows.
+    #[test]
+    fn protection_edit_narrows_published_leaves_to_the_mapping() {
+        let rw = HostAliasLeafAccess::new(true, false);
+        let ro = HostAliasLeafAccess::new(false, false);
+        let rwx = HostAliasLeafAccess::new(true, true);
+        let cases = [
+            (rw, R | W, false, Edit::None),
+            (rw, R, false, Edit::Protect { prot: R }),
+            (rw, R | X, false, Edit::Protect { prot: R | X }),
+            (rw, R | W | X, false, Edit::Protect { prot: R | W | X }),
+            (rw, R | W, true, Edit::Protect { prot: 0 }),
+            (rw, 0, true, Edit::Protect { prot: 0 }),
+            (ro, R, false, Edit::None),
+            (ro, R | W, false, Edit::None),
+            (ro, R | X, false, Edit::Protect { prot: R | X }),
+            (rwx, R, false, Edit::Protect { prot: R }),
+            (rwx, R | W | X, false, Edit::None),
+            (rwx, R | W, false, Edit::None),
+        ];
+        for (published, prot, prot_none, edit) in cases {
+            assert_eq!(
+                published.protection_edit(prot, prot_none),
+                edit,
+                "{published:?} prot={prot:#x} prot_none={prot_none}"
+            );
+        }
     }
 }

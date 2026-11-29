@@ -1358,7 +1358,7 @@ impl<V: X86Vmm> SyscallTrap for X86EngineCore<V> {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         carrick_mem::pml4::X86UserRange::checked(va, len).map_err(|error| {
             TrapError::Hypervisor(format!(
                 "carrick-x86: alias outside lower-half user range: {error:?}"

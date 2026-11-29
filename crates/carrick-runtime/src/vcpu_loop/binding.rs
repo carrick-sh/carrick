@@ -11462,7 +11462,7 @@ mod tests {
             .find("let guest_lane = engine.live_descriptor_owner()")
             .expect("the arm reads the MM's descriptor lane");
         let install = arm
-            .find("engine.map_host_alias(")
+            .find(".map_host_alias(va, ipa, len, &payload, backing)")
             .expect("the arm installs the alias");
         assert!(lane < install, "the lane is fixed before the backend runs");
         let take = arm

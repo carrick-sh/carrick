@@ -1775,7 +1775,7 @@ impl X86Vmm for BhyveVmm {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         let va = va.raw();
         // bhyve IGNORES the dispatcher's `ipa` (it bumps its own GPA in the single
         // sysmem segment, which is already kernel-backed and host-visible via
@@ -1926,7 +1926,7 @@ impl X86Vmm for BhyveVmm {
         // owner (including a partially overlapping alias) in one RAM lock.
         self.ram
             .replace_alias_window(va, gpa, len as usize, writable, retained_file);
-        Ok(())
+        Ok(carrick_hal::HostAliasLeafAccess::new(writable, false))
     }
 
     fn repoint_private(
