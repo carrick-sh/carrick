@@ -580,7 +580,9 @@ fn a_digitless_mutant_id_in_the_script_names_the_mutant() {
 }
 
 /// In warn-only mode a `git` or `gh` failure is a warning and the step
-/// passes; once enforced it fails the step.
+/// passes; once enforced it fails the step. The warning is one line: a
+/// failed command's error carries its stdout and stderr on lines of their
+/// own, and an unescaped line there could start a workflow command.
 #[test]
 fn an_infrastructure_error_warns_until_enforced() {
     let dir = repo();
@@ -604,6 +606,23 @@ fn an_infrastructure_error_warns_until_enforced() {
         out.starts_with("::warning title=Claim table::the check could not run: "),
         "{out}"
     );
+    let Err(error) = failed() else {
+        unreachable!("checked above")
+    };
+    assert!(error.to_string().contains('\n'), "{error}");
+    assert!(
+        out.ends_with('\n') && out.matches('\n').count() == 1 && !out.contains('\r'),
+        "{out:?}"
+    );
+    let data = out
+        .trim_end_matches('\n')
+        .strip_prefix("::warning title=Claim table::")
+        .unwrap();
+    assert_eq!(
+        runner_decoded(data),
+        format!("the check could not run: {error}"),
+        "{out:?}"
+    );
     assert!(matches!(
         report(failed(), HEAD, true, &mut Vec::new()),
         Err(ClaimTableError::Command(_))
@@ -611,11 +630,11 @@ fn an_infrastructure_error_warns_until_enforced() {
 }
 
 /// A PR body is untrusted input (a fork can write it), and `ci.yml` prints
-/// the report. No line of it may start a workflow command. A mutant script
-/// path is the one body string the report echoes whole (a witness prints
-/// only its leaf, a mutant id is word characters), so a bare `\r` there
-/// would let `::add-mask::` or `::error` follow it (#3328 item 3), warn-only
-/// and enforced alike.
+/// the report. No line of it may start a workflow command, warn-only and
+/// enforced alike. A finding can echo body text (a mutant script path
+/// whole, an owed cell's phrase), so a bare `\r` there would let
+/// `::add-mask::` or `::error` follow it (#3328 item 3), and a `%0A` would
+/// decode into a new line of the warning's data.
 #[test]
 fn a_body_cannot_start_a_workflow_command_in_the_report() {
     // A bare `\r` in the mutant script path; a `\r` in an owed cell, whose
@@ -667,6 +686,8 @@ fn a_body_cannot_start_a_workflow_command_in_the_report() {
             // data decoded as the runner decodes command data reads back as
             // the finding itself: the body can't change what it shows.
             if !enforced {
+                // The findings, then the summary line and the final newline.
+                assert_eq!(printed.len(), findings.len() + 2, "{out:?}");
                 for (line, finding) in printed.iter().zip(&findings) {
                     let data = line
                         .strip_prefix("::warning title=Claim table::")
