@@ -320,6 +320,77 @@ fn waitid_nohang_siginfo_busy_once_then_returns_zero_aarch64() {
     >(arm_words);
 }
 
+/// #3334: WNOHANG with a live child consumes nothing, so an empty-siginfo
+/// copy that meets an output page needing supply (one shared copy-on-write)
+/// prepares it and reruns the call, never EFAULT. The preparation finds it
+/// ready here, so the answer is `Redispatch`; the rerun answers 0 with the
+/// copy.
+fn waitid_nohang_siginfo_needing_supply_reruns_then_returns_zero<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    use carrick_personality_linux::lifecycle::ProcessWaitId;
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    assert!(fixture.zone.mark_native_owned(fixture.record.id));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let info = UserVa::new(0x3000);
+    let options = LinuxWaitOptions::WEXITED | LinuxWaitOptions::WNOHANG;
+    let mut service = fixture.service();
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut service,
+        )
+        .unwrap();
+    assert!(matches!(
+        entry.fork(ProcessForkChildTid::NONE),
+        LifecycleOutcome::Returned { result, .. } if result.raw() > 0
+    ));
+    take_signal_copies();
+    fail_signal_copies(&[NativeProcessError::NeedsSupply]);
+    let outcome = entry.waitid(ProcessWaitId::All, info, options);
+    assert_eq!(
+        outcome_kind(&outcome),
+        "Redispatch",
+        "a WNOHANG siginfo copy needing supply reruns, never EFAULT"
+    );
+    assert!(take_signal_copies().is_empty());
+    let outcome = entry.waitid(ProcessWaitId::All, info, options);
+    assert_eq!(outcome_kind(&outcome), "Returned(0)");
+    drop(entry);
+    let empty = carrick_syscall_abi::LinuxSiginfo::empty();
+    assert_eq!(
+        take_signal_copies(),
+        vec![(info, zerocopy::IntoBytes::as_bytes(&empty).to_vec())]
+    );
+}
+
+#[test]
+fn waitid_nohang_siginfo_needing_supply_reruns_then_returns_zero_x86() {
+    waitid_nohang_siginfo_needing_supply_reruns_then_returns_zero::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[test]
+fn waitid_nohang_siginfo_needing_supply_reruns_then_returns_zero_aarch64() {
+    waitid_nohang_siginfo_needing_supply_reruns_then_returns_zero::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
 /// A resumed sigtimedwait has already taken its signal when the siginfo
 /// copy meets Busy. The copyout owner keeps the answer and the bytes; a
 /// rerun (or the former EAGAIN) would lose the signal.
