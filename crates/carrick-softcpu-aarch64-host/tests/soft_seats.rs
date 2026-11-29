@@ -107,7 +107,11 @@ impl ExecuteBlock for TerminatorExecutor {
 }
 
 impl SpawnExecutor for TerminatorExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
         Ok(Self)
     }
 }
@@ -151,9 +155,29 @@ impl ExecuteBlock for EnteredExecutor {
     }
 }
 
+struct EnteredSpawner {
+    target_pc: u64,
+    armed: Arc<AtomicBool>,
+    events: Arc<Mutex<Option<mpsc::Sender<WfiOrExit>>>>,
+}
+
 impl SpawnExecutor for EnteredExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(self.clone())
+    type Spawner = EnteredSpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        EnteredSpawner {
+            target_pc: self.target_pc,
+            armed: Arc::clone(&self.armed),
+            events: Arc::clone(&self.events),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            target_pc: spawner.target_pc,
+            armed: Arc::clone(&spawner.armed),
+            events: Arc::clone(&spawner.events),
+        })
     }
 }
 

@@ -160,10 +160,15 @@ pub trait ExecuteBlock {
     ) -> Result<usize, Self::Error>;
 }
 
-/// An [`ExecuteBlock`] implementation that can create a fresh sibling
-/// executor for an additional soft vCPU.
+/// An [`ExecuteBlock`] the soft carrier can build again for a sibling vCPU.
+/// The carrier keeps only the [`Self::Spawner`] (configuration or shared
+/// handles, never a built executor) and builds the sibling's executor when
+/// the sibling is seated.
 pub trait SpawnExecutor: ExecuteBlock + Sized {
-    fn spawn(&self) -> Result<Self, Self::Error>;
+    type Spawner: Send + 'static;
+    /// What a later [`Self::spawn`] needs, taken from the root's executor.
+    fn spawner(&self) -> Self::Spawner;
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error>;
 }
 
 /// Why `run` returned. `cpu` holds the exact state at that point.

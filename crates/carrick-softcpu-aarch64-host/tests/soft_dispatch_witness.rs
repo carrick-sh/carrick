@@ -475,11 +475,25 @@ impl ExecuteBlock for ScriptedHvc2Executor {
     }
 }
 
+struct ScriptedHvc2Spawner {
+    mailbox: Arc<AtomicPtr<Aarch64SyscallMailbox>>,
+    obs: Arc<Mutex<WitnessObservations>>,
+}
+
 impl SpawnExecutor for ScriptedHvc2Executor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
+    type Spawner = ScriptedHvc2Spawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        ScriptedHvc2Spawner {
             mailbox: Arc::clone(&self.mailbox),
             obs: Arc::clone(&self.obs),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&spawner.mailbox),
+            obs: Arc::clone(&spawner.obs),
             next_seq: 1,
         })
     }
@@ -989,12 +1003,28 @@ impl ExecuteBlock for SequenceHvc2Executor {
     }
 }
 
+struct SequenceHvc2Spawner {
+    mailbox: Arc<AtomicPtr<Aarch64SyscallMailbox>>,
+    calls: Vec<(u64, [u64; 6])>,
+    returns: Arc<Mutex<Vec<i64>>>,
+}
+
 impl SpawnExecutor for SequenceHvc2Executor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
+    type Spawner = SequenceHvc2Spawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        SequenceHvc2Spawner {
             mailbox: Arc::clone(&self.mailbox),
             calls: self.calls.clone(),
             returns: Arc::clone(&self.returns),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&spawner.mailbox),
+            calls: spawner.calls.clone(),
+            returns: Arc::clone(&spawner.returns),
             next_seq: 1,
         })
     }
@@ -1614,12 +1644,28 @@ impl ExecuteBlock for NegativeMmExecutor {
     }
 }
 
+struct NegativeMmSpawner {
+    mailbox: Arc<AtomicPtr<Aarch64SyscallMailbox>>,
+    case: NegativeMmCase,
+    mapped_va: Arc<std::sync::atomic::AtomicU64>,
+}
+
 impl SpawnExecutor for NegativeMmExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
+    type Spawner = NegativeMmSpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        NegativeMmSpawner {
             mailbox: Arc::clone(&self.mailbox),
             case: self.case,
             mapped_va: Arc::clone(&self.mapped_va),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&spawner.mailbox),
+            case: spawner.case,
+            mapped_va: Arc::clone(&spawner.mapped_va),
             shm_id: 0,
             next_seq: 1,
         })
@@ -2261,17 +2307,37 @@ impl ExecuteBlock for ResidencyExecutor {
     }
 }
 
+struct ResidencySpawner {
+    bridge: <SequenceHvc2Executor as SpawnExecutor>::Spawner,
+    plan: ResidencyPlan,
+    mapped: Arc<std::sync::atomic::AtomicU64>,
+    prepared: Arc<std::sync::atomic::AtomicU64>,
+    served: Arc<Mutex<Vec<u32>>>,
+}
+
 impl SpawnExecutor for ResidencyExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            bridge: self.bridge.spawn()?,
+    type Spawner = ResidencySpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        ResidencySpawner {
+            bridge: self.bridge.spawner(),
             plan: self.plan,
-            svc_visits: 0,
-            fd: 0,
             mapped: Arc::clone(&self.mapped),
-            mapped_visits: 0,
             prepared: Arc::clone(&self.prepared),
             served: Arc::clone(&self.served),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bridge: SequenceHvc2Executor::spawn(&spawner.bridge)?,
+            plan: spawner.plan,
+            svc_visits: 0,
+            fd: 0,
+            mapped: Arc::clone(&spawner.mapped),
+            mapped_visits: 0,
+            prepared: Arc::clone(&spawner.prepared),
+            served: Arc::clone(&spawner.served),
         })
     }
 }
@@ -2711,16 +2777,36 @@ impl ExecuteBlock for WorkingSetExecutor {
     }
 }
 
+struct WorkingSetSpawner {
+    bridge: <SequenceHvc2Executor as SpawnExecutor>::Spawner,
+    plan: WorkingSetPlan,
+    emitted: Arc<Mutex<std::collections::BTreeMap<u64, u64>>>,
+    code: Arc<LiveCodeCensus>,
+    code_bytes: CodeBytes,
+}
+
 impl SpawnExecutor for WorkingSetExecutor {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            bridge: self.bridge.spawn()?,
+    type Spawner = WorkingSetSpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        WorkingSetSpawner {
+            bridge: self.bridge.spawner(),
             plan: self.plan,
-            svc_visits: 0,
-            chunks_entered: 0,
             emitted: Arc::clone(&self.emitted),
             code: Arc::clone(&self.code),
             code_bytes: self.code_bytes,
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bridge: SequenceHvc2Executor::spawn(&spawner.bridge)?,
+            plan: spawner.plan,
+            svc_visits: 0,
+            chunks_entered: 0,
+            emitted: Arc::clone(&spawner.emitted),
+            code: Arc::clone(&spawner.code),
+            code_bytes: spawner.code_bytes,
         })
     }
 }

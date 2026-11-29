@@ -547,7 +547,7 @@ struct RequestAtLaunch<'a> {
 }
 
 impl ExecuteBlock for RequestAtLaunch<'_> {
-    type Error = HostError;
+    type Error = String;
     type Code = HostCode;
 
     fn chain_blocks(&self) -> bool {
@@ -562,8 +562,8 @@ impl ExecuteBlock for RequestAtLaunch<'_> {
         self.inner.unlink(frame);
     }
 
-    fn prepare(&mut self, block: &TranslatedBlock) -> Result<HostCode, HostError> {
-        self.inner.prepare(block)
+    fn prepare(&mut self, block: &TranslatedBlock) -> Result<HostCode, String> {
+        self.inner.prepare(block).map_err(|e| format!("{e:?}"))
     }
 
     fn execute(
@@ -571,8 +571,10 @@ impl ExecuteBlock for RequestAtLaunch<'_> {
         block: &TranslatedBlock,
         code: &HostCode,
         cpu: &mut CpuState,
-    ) -> Result<usize, HostError> {
-        self.inner.execute(block, code, cpu)
+    ) -> Result<usize, String> {
+        self.inner
+            .execute(block, code, cpu)
+            .map_err(|e| format!("{e:?}"))
     }
 
     fn execute_chain(
@@ -582,23 +584,25 @@ impl ExecuteBlock for RequestAtLaunch<'_> {
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
         budget: ChainBudget<'_>,
-    ) -> Result<ChainExit<HostCode>, HostError> {
+    ) -> Result<ChainExit<HostCode>, String> {
         // Raise the request after the initial dispatcher check. The native
         // self edge is already linked, so skipping its check spends a quantum.
         if let Some(request) = self.request.take() {
             request(self.control);
         }
-        self.inner.execute_chain(block, code, cpu, memory, budget)
+        self.inner
+            .execute_chain(block, code, cpu, memory, budget)
+            .map_err(|e| format!("{e:?}"))
     }
 }
 
 impl SpawnExecutor for RequestAtLaunch<'_> {
-    fn spawn(&self) -> Result<Self, Self::Error> {
-        Ok(Self {
-            inner: self.inner.spawn()?,
-            control: self.control,
-            request: self.request,
-        })
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Err("RequestAtLaunch cannot seat a sibling".to_owned())
     }
 }
 
@@ -1315,7 +1319,11 @@ impl ExecuteBlock for TracingRunner {
 }
 
 impl SpawnExecutor for TracingRunner {
-    fn spawn(&self) -> Result<Self, Self::Error> {
+    type Spawner = ();
+
+    fn spawner(&self) -> Self::Spawner {}
+
+    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
         Self::new()
     }
 }
