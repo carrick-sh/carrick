@@ -11,6 +11,12 @@ fn repo() -> tempfile::TempDir {
     std::fs::create_dir_all(root.join("crates/demo/src")).unwrap();
     std::fs::create_dir_all(root.join("scripts/mutants")).unwrap();
     std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::create_dir_all(root.join("crates/demo/tests")).unwrap();
+    std::fs::write(
+        root.join("crates/demo/tests/demo_kvm_run.rs"),
+        "#[test]\nfn a_binary_test_runs() {}\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("crates/demo/src/lib.rs"),
         "#[test]\nfn a_sibling_never_reaches_a_staged_leaf() {}\n#[test]\nfn expose_restores_the_word() {}\n// only_in_a_comment\n",
@@ -19,7 +25,7 @@ fn repo() -> tempfile::TempDir {
     std::fs::write(root.join("notes/notes.md"), "fn only_in_docs\n").unwrap();
     std::fs::write(
         root.join("scripts/mutants/3232.sh"),
-        "#!/bin/sh\ncase \"$1\" in\n  A1) sed -i s/x/y/ f ;;\n  X2-live) sed -i s/y/z/ f ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  A1) sed -i s/x/y/ f ;;\n  X2-live) sed -i s/y/z/ f ;;\n  serving-forward) sed -i s/z/w/ f ;;\nesac\n",
     )
     .unwrap();
     std::fs::write(root.join("notes/mutants.sh"), "A1\n").unwrap();
@@ -508,4 +514,98 @@ fn cited_runs_reads_lists_links_and_base_runs() {
         ]
     );
     assert_eq!(patterns.cited_runs("run 3 of 20"), Vec::new());
+}
+
+/// The PR template's commented example names `scripts/...` on a
+/// `Mutant script:` line; GitHub doesn't render it, so it is no script.
+#[test]
+fn the_pr_templates_comment_is_not_a_mutant_script() {
+    let template = include_str!("../../../../.github/pull_request_template.md");
+    assert!(template.contains("Mutant script: `scripts/...`"));
+    let body = format!(
+        "{}\n{FIXED}",
+        template.replace("Closes #\n", "Closes #3288\n")
+    );
+    assert_eq!(findings(&body), Vec::<Finding>::new());
+}
+
+/// A test binary or module says where the test lives, and a helper or field
+/// beside a resolved test is context; a path span is still a test name, and
+/// a cell with no test `fn` still fails.
+#[test]
+fn modules_and_helpers_beside_a_test_are_not_witnesses() {
+    assert_eq!(
+        findings(&row(
+            "c | `demo_kvm_run::a_binary_test_runs` in `demo_kvm_run`, counting `refused_ops` | `A1` | x86 | run 46221565793"
+        )),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word`, `demo::renamed_away` | `A1` | x86 | run 46221565793"
+        )),
+        vec![Finding::WitnessNotAtHead {
+            line: 5,
+            name: "renamed_away".into(),
+        }]
+    );
+    assert_eq!(
+        findings(&row("c | `refused_ops` | `A1` | x86 | run 46221565793")),
+        vec![Finding::WitnessNotAtHead {
+            line: 5,
+            name: "refused_ops".into(),
+        }]
+    );
+    assert_eq!(
+        findings(&row("c | `demo_kvm_run` | `A1` | x86 | run 46221565793")),
+        vec![Finding::NoWitness { line: 5 }]
+    );
+}
+
+/// A digitless id counts when the script has it as a whole word.
+#[test]
+fn a_digitless_mutant_id_in_the_script_names_the_mutant() {
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `serving-forward` | x86 | run 46221565793"
+        )),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(
+        findings(&row(
+            "c | `expose_restores_the_word` | `serving-backward` | x86 | run 46221565793"
+        )),
+        vec![Finding::NoMutantId { line: 5 }]
+    );
+}
+
+/// In warn-only mode a `git` or `gh` failure is a warning and the step
+/// passes; once enforced it fails the step.
+#[test]
+fn an_infrastructure_error_warns_until_enforced() {
+    let dir = repo();
+    let tree = GitTree {
+        root: dir.path(),
+        rev: "no-such-revision",
+    };
+    let failed = || {
+        check(
+            &row("c | `expose_restores_the_word` | `A1` | x86 | run 46221565793"),
+            HEAD,
+            &tree,
+            &runs(),
+        )
+    };
+    assert!(matches!(failed(), Err(ClaimTableError::Command(_))));
+    let mut out = Vec::new();
+    assert!(report(failed(), HEAD, false, &mut out).is_ok());
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with("::warning title=Claim table::the check could not run: "),
+        "{out}"
+    );
+    assert!(matches!(
+        report(failed(), HEAD, true, &mut Vec::new()),
+        Err(ClaimTableError::Command(_))
+    ));
 }

@@ -327,6 +327,9 @@ pub trait HeadTree {
     /// Whether a tracked `*.rs` file defines `fn <name>`. `name` is an
     /// identifier.
     fn has_test_fn(&self, name: &str) -> Result<bool, ClaimTableError>;
+    /// Whether `name` is a module or a test binary at the head: a tracked
+    /// `<name>.rs` or `<name>/mod.rs`, or a `mod <name>` in a `*.rs` file.
+    fn has_module(&self, name: &str) -> Result<bool, ClaimTableError>;
     /// The committed file's text, or `None` when it isn't committed.
     fn file(&self, path: &str) -> Result<Option<String>, ClaimTableError>;
 }
@@ -361,6 +364,32 @@ impl HeadTree for GitTree<'_> {
         ) {
             Ok(_) => Ok(true),
             // `git grep` exits 1 for no match and above 1 for an error.
+            Err(error) if error.status().and_then(|s| s.code()) == Some(1) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn has_module(&self, name: &str) -> Result<bool, ClaimTableError> {
+        let files = command::run_checked(
+            "git",
+            ["ls-tree", "-r", "--name-only", self.rev],
+            Some(self.root),
+        )?;
+        let stem = format!("{name}.rs");
+        let dir = format!("{name}/mod.rs");
+        if files.stdout.lines().any(|path| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            leaf == stem || path == dir || path.ends_with(&format!("/{dir}"))
+        }) {
+            return Ok(true);
+        }
+        let pattern = format!("mod[[:space:]]+{name}([^A-Za-z0-9_]|$)");
+        match command::run_checked(
+            "git",
+            ["grep", "-qE", "-e", &pattern, self.rev, "--", "*.rs"],
+            Some(self.root),
+        ) {
+            Ok(_) => Ok(true),
             Err(error) if error.status().and_then(|s| s.code()) == Some(1) => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -602,6 +631,8 @@ pub struct Patterns {
     /// not a test name.
     commit_sha: Regex,
     mutant_id: Regex,
+    /// A whole word that may be a digitless mutant id (`serving-forward`).
+    mutant_word: Regex,
     mutant_script: Regex,
     /// `run 123…`, `runs 1, 2 and 3`, `run id 123`, or an `actions/runs/123`
     /// link, optionally preceded by `base` or `main`. Run ids are at least
@@ -621,6 +652,7 @@ impl Patterns {
             // An id carries a digit (`A1`, `CT3`, `X2-live`), so backticked
             // code such as `Forward` isn't one.
             mutant_id: Regex::new(r"^[A-Za-z][A-Za-z_.-]*[0-9][A-Za-z0-9_.-]*$")?,
+            mutant_word: Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]*$")?,
             mutant_script: Regex::new(r"(?im)^[\s>*_-]*mutant scripts?[*_]*\s*:[*_]*\s*(.*)$")?,
             run: Regex::new(
                 r"(?i)(?:\b(base|main)\s+)?(?:\bruns?(?:\s+ids?)?:?\s+#?|actions/runs/)(\d{7,}(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)#?\d{7,})*)",
@@ -660,8 +692,10 @@ impl Patterns {
     }
 
     /// The test names a witness span names: `path::name`, or
-    /// `path::{a, b}` for several.
-    fn witness_names(&self, span: &str) -> Vec<String> {
+    /// `path::{a, b}` for several. Each comes with whether the span is a
+    /// path (it has a `::`), which only a test name is.
+    fn witness_names(&self, span: &str) -> Vec<(String, bool)> {
+        let path = span.contains("::");
         let candidates: Vec<String> = match (span.find('{'), span.strip_suffix('}')) {
             (Some(open), Some(inner)) => inner[open + 1..]
                 .split(',')
@@ -675,7 +709,7 @@ impl Patterns {
                 let leaf = name.rsplit("::").next().unwrap_or(&name).to_owned();
                 // The `_` it needs also keeps commit SHAs and code such as
                 // `Forward` out.
-                self.leaf_name.is_match(&leaf).then_some(leaf)
+                self.leaf_name.is_match(&leaf).then_some((leaf, path))
             })
             .collect()
     }
@@ -729,7 +763,10 @@ pub fn check(
     }
     let mut script = String::new();
     let mut named_script = false;
-    for captures in patterns.mutant_script.captures_iter(body) {
+    // The PR template's comment carries an example `Mutant script:` line,
+    // which GitHub doesn't render.
+    let rendered = without_comments(body);
+    for captures in patterns.mutant_script.captures_iter(&rendered) {
         let Some(rest) = captures.get(1) else {
             continue;
         };
@@ -823,25 +860,52 @@ pub fn check(
                 }
             }
             let witness = row.cell(Column::Witness);
-            let names: Vec<String> = patterns
+            let names: Vec<(String, bool)> = patterns
                 .backticked(witness)
                 .flat_map(|span| patterns.witness_names(span))
                 .collect();
-            // A `base run` shows another commit, so it never witnesses the head.
-            if names.is_empty() && !patterns.cited_runs(witness).iter().any(|run| !run.base) {
-                findings.push(Finding::NoWitness { line });
-            }
-            for name in names {
-                if !tree.has_test_fn(&name)? {
-                    findings.push(Finding::WitnessNotAtHead { line, name });
+            // A module or test binary (`x86_kvm_run`) says where a test
+            // lives and is never reported. Once the cell names a test `fn`,
+            // a bare span that is no `fn` (a helper, a field such as
+            // `refused_ops`) is context; a path span is always a test name.
+            let mut resolved_fn = false;
+            let mut unresolved = Vec::new();
+            for (name, path) in names {
+                if tree.has_test_fn(&name)? {
+                    resolved_fn = true;
+                } else if path || !tree.has_module(&name)? {
+                    unresolved.push((name, path));
                 }
             }
+            let reported: Vec<String> = unresolved
+                .into_iter()
+                .filter(|(_, path)| *path || !resolved_fn)
+                .map(|(name, _)| name)
+                .collect();
+            // A `base run` shows another commit, so it never witnesses the head.
+            if !resolved_fn
+                && reported.is_empty()
+                && !patterns.cited_runs(witness).iter().any(|run| !run.base)
+            {
+                findings.push(Finding::NoWitness { line });
+            }
+            for name in reported {
+                findings.push(Finding::WitnessNotAtHead { line, name });
+            }
             if !table.missing.contains(&Column::Mutant) {
-                let ids: Vec<&str> = patterns
-                    .backticked(row.cell(Column::Mutant))
+                let spans: Vec<&str> = patterns.backticked(row.cell(Column::Mutant)).collect();
+                // A digitless id (`serving-forward`) counts when the script
+                // has it as a whole word; other digitless code is prose.
+                let named_word = spans.iter().any(|span| {
+                    !patterns.mutant_id.is_match(span)
+                        && patterns.mutant_word.is_match(span)
+                        && script_words.contains(span)
+                });
+                let ids: Vec<&str> = spans
+                    .into_iter()
                     .filter(|span| patterns.mutant_id.is_match(span))
                     .collect();
-                if ids.is_empty() {
+                if ids.is_empty() && !named_word {
                     findings.push(Finding::NoMutantId { line });
                 }
                 for id in ids {
@@ -901,66 +965,92 @@ pub fn run<W: Write>(
             repo,
             run_heads,
         } => {
-            let text = std::fs::read_to_string(&body).map_err(|source| ClaimTableError::Read {
-                path: body.clone(),
-                source,
-            })?;
-            let tree = GitTree { root, rev: &rev };
-            let file_runs;
-            let gh_runs;
-            let runs: &dyn RunHeads = match &run_heads {
-                Some(path) => {
-                    file_runs = FileRunHeads::read(path)?;
-                    &file_runs
-                }
-                None => {
-                    gh_runs = GhRunHeads { repo: &repo };
-                    &gh_runs
-                }
-            };
-            let (tables, findings) = check(&text, &head_sha, &tree, runs)?;
-            if tables.is_empty() {
-                writeln!(
-                    writer,
-                    "claim-table: the body has no claim table (docs/ci/claim-table.md); nothing to check."
-                )?;
-                return Ok(());
-            }
-            let rows: usize = tables.iter().map(|table| table.rows.len()).sum();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs());
             let enforced = enforced_at(now);
-            let failing = findings
-                .iter()
-                .filter(|finding| enforced && !finding.advisory())
-                .count();
-            for finding in &findings {
-                if enforced && !finding.advisory() {
-                    writeln!(writer, "claim-table: {finding}")?;
-                } else {
-                    writeln!(writer, "::warning title=Claim table::{finding}")?;
-                }
-            }
-            if failing == 0 && !findings.is_empty() {
-                writeln!(
-                    writer,
-                    "claim-table: {} finding(s), all warnings (enforced from unix {ENFORCE_FROM_UNIX:?}).",
-                    findings.len()
-                )?;
-                return Ok(());
-            }
-            if findings.is_empty() {
-                writeln!(
-                    writer,
-                    "claim-table: {} table(s), {rows} row(s) describe head {head_sha}.",
-                    tables.len()
-                )?;
-                Ok(())
-            } else {
-                Err(ClaimTableError::Findings(failing))
-            }
+            let checked = (|| {
+                let text =
+                    std::fs::read_to_string(&body).map_err(|source| ClaimTableError::Read {
+                        path: body.clone(),
+                        source,
+                    })?;
+                let tree = GitTree { root, rev: &rev };
+                let file_runs;
+                let gh_runs;
+                let runs: &dyn RunHeads = match &run_heads {
+                    Some(path) => {
+                        file_runs = FileRunHeads::read(path)?;
+                        &file_runs
+                    }
+                    None => {
+                        gh_runs = GhRunHeads { repo: &repo };
+                        &gh_runs
+                    }
+                };
+                check(&text, &head_sha, &tree, runs)
+            })();
+            report(checked, &head_sha, enforced, writer)
         }
+    }
+}
+
+/// Print a check's outcome. Findings fail only when `enforced`, and so does
+/// an infrastructure error (a `gh` 5xx or rate limit, a `git` failure): in
+/// warn-only mode one API blip must not turn `ci-ok` red.
+pub fn report<W: Write>(
+    checked: Result<(Vec<ClaimTable>, Vec<Finding>), ClaimTableError>,
+    head_sha: &str,
+    enforced: bool,
+    writer: &mut W,
+) -> Result<(), ClaimTableError> {
+    let (tables, findings) = match checked {
+        Ok(checked) => checked,
+        Err(error) if !enforced => {
+            writeln!(
+                writer,
+                "::warning title=Claim table::the check could not run: {error}"
+            )?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if tables.is_empty() {
+        writeln!(
+            writer,
+            "claim-table: the body has no claim table (docs/ci/claim-table.md); nothing to check."
+        )?;
+        return Ok(());
+    }
+    let rows: usize = tables.iter().map(|table| table.rows.len()).sum();
+    let failing = findings
+        .iter()
+        .filter(|finding| enforced && !finding.advisory())
+        .count();
+    for finding in &findings {
+        if enforced && !finding.advisory() {
+            writeln!(writer, "claim-table: {finding}")?;
+        } else {
+            writeln!(writer, "::warning title=Claim table::{finding}")?;
+        }
+    }
+    if failing == 0 && !findings.is_empty() {
+        writeln!(
+            writer,
+            "claim-table: {} finding(s), all warnings (enforced from unix {ENFORCE_FROM_UNIX:?}).",
+            findings.len()
+        )?;
+        return Ok(());
+    }
+    if findings.is_empty() {
+        writeln!(
+            writer,
+            "claim-table: {} table(s), {rows} row(s) describe head {head_sha}.",
+            tables.len()
+        )?;
+        Ok(())
+    } else {
+        Err(ClaimTableError::Findings(failing))
     }
 }
 
