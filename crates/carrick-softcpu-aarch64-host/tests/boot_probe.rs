@@ -2508,12 +2508,16 @@ fn compile_static_go_hello(go: &std::ffi::OsStr) -> Vec<u8> {
 
 /// Row witness for #2976's soft lane: a static Go hello (the go-hello row's
 /// runtime: sysmon, worker threads, a timer sleep) runs as the soft root
-/// through the production EL1 image and production kernel dispatch, and
-/// exits 0 with its line, as it does on Linux. arm64 HVF's go-hello dies with
-/// a kernel-coded SIGSEGV (si_code 128) in sysmon's `runtime.usleep`; this
-/// row says whether the soft lane shares that ending. It prints the ending,
-/// the census and the counted ENOSYS set before it asserts, so a red run
-/// carries the values. Needs a Go toolchain on the host (see
+/// through the production EL1 image and production kernel dispatch. Its
+/// high-hint heap is backed on first touch (#3294), so it reaches its first
+/// thread `clone`. The soft carrier has no sibling executor yet (#1236 M2),
+/// so that clone is the counted `EAGAIN` of #3352 step 1 (#3359), and the
+/// Go runtime ends promptly with its "failed to create new OS thread"
+/// fatal error (exit 2, `errno=11`), never the 60-minute hang of #3352. The
+/// row is bounded by [`TWO_THREAD_BOUND`] for the same reason as the
+/// two-thread row. When sibling vCPUs land, this row's ending becomes Linux's
+/// (`hello, go`, exit 0). It prints the ending, the census and the counted
+/// ENOSYS set before it asserts. Needs a Go toolchain on the host (see
 /// [`go_toolchain`]); without one it prints `SKIP` and passes, unless
 /// `CARRICK_REQUIRE_GO=1`.
 #[test]
@@ -2536,37 +2540,86 @@ fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
         .expect("read the production EL1 ELF");
     let user_elf = compile_static_go_hello(&go);
 
-    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
-        elf_bytes: &user_elf,
-        executable_path: "/go-hello",
-        argv: vec![b"/go-hello".to_vec()],
-        envp: Vec::new(),
-        rootfs_dir: None,
-        el1_elf_override: Some(&el1_elf),
-        max_syscalls: 65_536,
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+            elf_bytes: &user_elf,
+            executable_path: "/go-hello",
+            argv: vec![b"/go-hello".to_vec()],
+            envp: Vec::new(),
+            rootfs_dir: None,
+            el1_elf_override: Some(&el1_elf),
+            max_syscalls: 65_536,
+        };
+        // Only plain data crosses back: the engine stays on this thread.
+        let ended = carrick_softcpu_aarch64_host::run_single_process(&config).map(|run| {
+            let declines = carrick_softcpu_aarch64_host::sample_el1_lifecycle_declines(&run.engine);
+            GoHelloEnding {
+                exit_code: run.exit_code,
+                fault: format!("{:?}", run.terminating_fault),
+                faulted: run.terminating_fault.is_some(),
+                stdout: run.stdout,
+                stderr: run.stderr,
+                summary: format!(
+                    "syscalls_dispatched={} census={:?} counted_enosys={:?}",
+                    run.syscalls_dispatched, run.reply_census, run.counted_enosys
+                ),
+                declines,
+            }
+        });
+        let _ = sender.send(ended);
+    });
+    let run = match receiver.recv_timeout(TWO_THREAD_BOUND) {
+        Ok(ended) => ended.expect("go hello must complete through production kernel dispatch"),
+        Err(_) => {
+            // The carrier thread cannot be cancelled and owns the soft
+            // carrier's process-global state: end the binary, red.
+            println!(
+                "go hello: HANG: no exit after {:?}; a thread clone was accepted that the soft carrier never runs (#3352)",
+                started.elapsed()
+            );
+            std::process::exit(101);
+        }
     };
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
-        .expect("go hello must complete through production kernel dispatch");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     println!(
-        "go hello exit={} fault={:?} syscalls_dispatched={} census={:?} counted_enosys={:?}",
+        "go hello exit={} fault={} elapsed={:?} declines={:?} {}",
         run.exit_code,
-        run.terminating_fault,
-        run.syscalls_dispatched,
-        run.reply_census,
-        run.counted_enosys
+        run.fault,
+        started.elapsed(),
+        run.declines,
+        run.summary
     );
     println!(
-        "go hello stdout={:?} stderr={:?}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
+        "go hello stdout={:?} stderr={stderr:?}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert!(!run.faulted, "go hello ended on a fault: {}", run.fault);
+    assert_eq!(
+        run.exit_code, 2,
+        "go hello: the Go runtime's fatal error on a refused thread"
     );
     assert!(
-        run.terminating_fault.is_none(),
-        "go hello ended on a fault: {:?}",
-        run.terminating_fault
+        stderr.contains("failed to create new OS thread") && stderr.contains("errno=11"),
+        "go hello: the runtime saw EAGAIN (11) from thread creation: {stderr:?}"
     );
-    assert_eq!(run.exit_code, 0, "go hello's exit status");
-    assert_eq!(run.stdout, b"hello, go\n");
+    assert_eq!(
+        run.declines,
+        vec![(carrick_el1_abi::LifecycleDecline::CloneNoExecutor, 1)],
+        "go hello: exactly one counted executor refusal, and no other decline"
+    );
+}
+
+/// What the go-hello row's carrier thread sends back: plain data only.
+struct GoHelloEnding {
+    exit_code: i32,
+    fault: String,
+    faulted: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    summary: String,
+    declines: Vec<(carrick_el1_abi::LifecycleDecline, u64)>,
 }
 
 /// Run `tests/fixtures/high_hint_mmap.rs` in `shape` as the soft root through
