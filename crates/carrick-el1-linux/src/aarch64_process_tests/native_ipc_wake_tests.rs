@@ -1514,3 +1514,335 @@ fn serial_host_deliverable_signal_does_not_cancel_mm_edit_conflict() {
         "registry teardown must release the root runtime and its signal summary"
     );
 }
+
+/// #3247 (Fable P0-5): an mm edit that conflicts with a held transfer parks
+/// under its prepared-edit replay receipt. The transfer's release wakes it,
+/// and it returns to its rewound `svc` with the receipt still installed. An
+/// IRQ with host work pending lands first, and the production classifier
+/// begins `CarrierWork{Exception}`. The bridge must borrow the receipt and
+/// park under its own token (pre-fix: quarantined, `AdapterOperationIdentity`
+/// here and `ServiceParkOccupied` on main), its completion must put the exact
+/// receipt back, and the re-executed `munmap` must consume it.
+#[test]
+fn serial_host_irq_carrier_work_before_a_replayed_mm_edit_gives_its_receipt_back() {
+    use crate::mm_portal::{TransferIntent, prepare_transfer, test_support};
+    use carrick_core_abi::service::ServiceOperation;
+
+    struct RootRegistration<'a> {
+        registry: &'a NativeProcessRegistry<'a, Mm, Aarch64ParkedContext>,
+        runtime: Arc<NativeProcessRuntime<'a, Mm, Aarch64ParkedContext>>,
+    }
+    impl Drop for RootRegistration<'_> {
+        fn drop(&mut self) {
+            self.registry.unregister_root_for_test(&self.runtime);
+        }
+    }
+
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    let owner_registry = registry();
+    owner_registry
+        .register_root(runtime.clone(), source, &fixture.task, fixture.address)
+        .unwrap();
+    let _registration = RootRegistration {
+        registry: owner_registry,
+        runtime: runtime.clone(),
+    };
+    let binding = runtime
+        .task_binding(TaskKey {
+            id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
+            serial: TaskSerial::from_raw_u64(11).unwrap(),
+        })
+        .unwrap();
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                binding.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    activate_target(source, &fixture.task, &binding);
+    // SAFETY: this fixture exclusively selected the exact registered root.
+    unsafe {
+        *fixture.zone.record(binding.record.id).ctx_mut() = parked;
+    }
+    let mut service = fixture.process_service();
+    let view = test_support::nodes(fixture.region);
+    let portal = crate::mm_portal::MmPortal::new(
+        NonZeroU64::MIN,
+        fixture.region.table(),
+        &fixture.zone.spaces,
+        &view,
+    )
+    .with_zone(fixture.zone)
+    .unwrap();
+    let mm = ReservationMm::new(1).unwrap();
+    let transfer = portal
+        .begin(
+            portal.admitted_handle(mm, 0).unwrap(),
+            crate::mm_portal::GuestVa::new(test_support::VA),
+            4096,
+            TransferIntent::UserWrite,
+            0,
+        )
+        .unwrap();
+    let request = test_support::selected(test_support::select(&portal, &transfer, &fixture.tables))
+        .request(
+            TransferIntent::UserWrite,
+            carrick_el1_abi::PortalRetainedData {
+                record: NonZeroU64::MIN,
+                vm_generation: NonZeroU64::MIN,
+                owner: None,
+            },
+        )
+        .unwrap();
+    let permit = prepare_transfer(
+        &portal,
+        request,
+        &fixture.tables.live(&fixture.maintenance),
+        0,
+    )
+    .unwrap()
+    .unwrap();
+    let key = portal.prepared_wait_key(transfer.handle).unwrap();
+    let record = binding.record.id;
+    let mut cpu = crate::sched::FakeCpu::default();
+    let counters = carrick_el1_abi::Counters::new();
+    let munmap_frame = |elr: u64| {
+        let mut frame = carrick_el1_abi::TrapFrame {
+            elr,
+            slot: u64::from(fixture.slot.raw()),
+            ..Default::default()
+        };
+        frame.x[8] = 215;
+        frame.x[0] = test_support::VA;
+        frame.x[1] = 4096;
+        frame
+    };
+
+    // 1. munmap over the held transfer parks under its replay receipt.
+    let mut frame = munmap_frame(0x4004);
+    fixture.task.linux.mark_pending_host_work();
+    {
+        let mut sched = crate::sched::Sched {
+            handoff: None,
+            zone: fixture.zone,
+            slot: fixture.slot,
+            task: &fixture.task,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+            counters: &counters,
+        };
+        assert!(matches!(
+            crate::mm_portal::park_prepared_edit(&mut sched, &mut frame, fixture.region.table()),
+            Some(crate::sched::Served::Idle)
+        ));
+    }
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    let receipt = fixture.zone.record(record).object_wait_census().unwrap();
+    assert_eq!(receipt.queue, key.index(), "parked on the edit conflict");
+    assert_eq!(
+        fixture.zone.record(record).object_operation_kind(),
+        Some(carrick_sched_core::object_wait::OperationKind::PreparedEdit),
+        "under its replay receipt"
+    );
+
+    // 2. The transfer's owner releases it: the munmap wakes with its receipt
+    // still installed, unlinked, and no service row.
+    portal.cancel_prepared(permit, request, 0).unwrap();
+    let woken = fixture.zone.record(record).object_wait_census().unwrap();
+    assert_eq!(woken.queue, 0, "the release unlinks the edit waiter");
+    assert_eq!(
+        (woken.operation, woken.operation_generation),
+        (receipt.operation, receipt.operation_generation)
+    );
+
+    // 3. Reselected at its rewound `svc`, an IRQ lands before it executes.
+    activate_target(source, &fixture.task, &binding);
+    let mut irq = carrick_el1_abi::TrapFrame {
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    // SAFETY: activate_target owns this record's OnCpu context.
+    let context = unsafe { fixture.zone.record(record).ctx_mut() };
+    crate::sched::ThreadCpu::load(&mut cpu, &mut irq, context);
+    assert_eq!(irq.elr, 0x4000, "the parked munmap resumes on its svc");
+    irq.esr = 0;
+    fixture.task.linux.mark_pending_host_work();
+    let operation = crate::dispatch::native_service_operation(
+        &mut irq,
+        &fixture.task.linux,
+        carrick_el1_abi::Action::Forward,
+        crate::cow_resolver::FaultExit::default(),
+    )
+    .expect("an IRQ with host work pending is the exception's CarrierWork");
+    assert!(matches!(
+        operation,
+        ServiceOperation::CarrierWork {
+            entry: carrick_sched_core::object_wait::OwnerEntry::Exception,
+            ..
+        }
+    ));
+    let mut irq_context = binding.words;
+    crate::sched::ThreadCpu::save(&mut cpu, &irq, &mut irq_context);
+    let mut entry = runtime
+        .enter(source, &fixture.task, irq_context, &mut service)
+        .unwrap();
+    let result = entry.begin_service(operation, None);
+    let phase = entry.native_service_phase();
+    let settled = entry.settle_service_exit(result);
+    let parked = crate::dispatch::native_service_completion(settled, phase)
+        .unwrap_or_else(|fatal| panic!("the IRQ's CarrierWork bridge became {fatal:?}"));
+    assert!(matches!(
+        parked,
+        crate::native_process_runtime::NativeResume::Left(None)
+    ));
+    assert!(entry.take_run_failure().is_none());
+    drop(entry);
+    let service_key =
+        carrick_sched_core::object_wait::ObjectWaitKey::native_service(binding.record).unwrap();
+    let census = fixture.zone.record(record).object_wait_census().unwrap();
+    assert_eq!(census.queue, service_key.index(), "parked on its service");
+    assert_eq!(
+        fixture.zone.record(record).object_operation_kind(),
+        Some(carrick_sched_core::object_wait::OperationKind::NativeService),
+        "under the service's own token, the receipt borrowed"
+    );
+
+    // 4. The carrier completes the work and wakes the member.
+    let notice = fixture.task.service_notice.take().unwrap().unwrap();
+    let identity = fixture.zone.record(record).identity();
+    // SAFETY: the registered root retains this exact record's control.
+    let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+    {
+        let queue = fixture
+            .zone
+            .object_wait(service_key, &ShortLockSpin, &|owned| {
+                crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+            })
+            .unwrap();
+        // SAFETY: the exact member's service queue authenticates its notice.
+        let ticket = unsafe {
+            carrick_core_abi::service::ServiceCell::claim_notice(
+                &control.service,
+                notice,
+                NonZeroU64::MIN,
+                identity,
+            )
+        }
+        .unwrap();
+        assert!(ticket.complete(true).is_ok());
+        queue
+            .notify_object(
+                fixture.slot,
+                &mut carrick_sched_core::WakeEffects::default(),
+            )
+            .unwrap();
+    }
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    activate_target(source, &fixture.task, &binding);
+    // SAFETY: activate_target owns this record's OnCpu context.
+    let saved = unsafe { *fixture.zone.record(record).ctx_mut() };
+    let mut entry = runtime
+        .enter(source, &fixture.task, saved, &mut service)
+        .unwrap();
+    let resumed = entry
+        .resume_checkpoint(|_| Ok(None))
+        .unwrap_or_else(|failure| panic!("the borrowing bridge's resume failed: {failure:?}"));
+    use crate::native_process_runtime::NativeResume;
+    let written_x0 = match resumed {
+        NativeResume::Returned(result) => Some(result.raw() as u64),
+        NativeResume::NoPending | NativeResume::RetrySavedSyscall => None,
+        NativeResume::RetrySyscall | NativeResume::Left(_) | NativeResume::Invalid => {
+            panic!("the bridge must resume the interrupted svc")
+        }
+    };
+    assert_eq!(
+        written_x0.unwrap_or(test_support::VA),
+        test_support::VA,
+        "the resume writes the interrupted x0 back, never a result"
+    );
+    assert!(entry.take_run_failure().is_none());
+    drop(entry);
+    let census = fixture
+        .zone
+        .record(record)
+        .object_wait_census()
+        .expect("the borrowed receipt is back for the replay");
+    assert_eq!(census.queue, 0);
+    assert_eq!(
+        (census.operation, census.operation_generation),
+        (receipt.operation, receipt.operation_generation),
+        "the exact receipt, never a second token"
+    );
+
+    // 5. The record's own context reruns the munmap's svc, which consumes
+    // its receipt now that the transfer is gone.
+    let mut svc = carrick_el1_abi::TrapFrame {
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    // SAFETY: activate_target's selection still owns this OnCpu record.
+    let context = unsafe { fixture.zone.record(record).ctx_mut() };
+    crate::sched::ThreadCpu::load(&mut cpu, &mut svc, context);
+    if let Some(x0) = written_x0 {
+        svc.x[0] = x0;
+    }
+    assert_eq!(
+        (svc.elr, svc.x[0], svc.x[1], svc.x[8]),
+        (0x4000, test_support::VA, 4096, 215),
+        "the bridge leaves the munmap's svc and arguments intact"
+    );
+    svc.elr += 4;
+    svc.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    {
+        let mut sched = crate::sched::Sched {
+            handoff: None,
+            zone: fixture.zone,
+            slot: fixture.slot,
+            task: &fixture.task,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+            counters: &counters,
+        };
+        let rerun =
+            crate::mm_portal::park_prepared_edit(&mut sched, &mut svc, fixture.region.table());
+        assert!(
+            rerun.is_none(),
+            "no conflict is left: the munmap proceeds, got {rerun:?}"
+        );
+    }
+    assert!(
+        !fixture.zone.record(record).has_object_operation(),
+        "the replayed munmap consumes its receipt"
+    );
+    let weak_runtime = Arc::downgrade(&runtime);
+    drop(_registration);
+    drop(runtime);
+    assert_eq!(weak_runtime.strong_count(), 0);
+}
