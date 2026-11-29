@@ -1434,16 +1434,17 @@ impl HvfTaskState {
                 inventory_covers_compound,
             )
             .map_err(|error| {
-                use carrick_mmu_core::aarch64::{
-                    el1_private_leaf_state, terminal_descriptor, terminal_descriptor_is_retired,
-                };
+                use carrick_mmu_core::LeafRead;
+                use carrick_mmu_core::aarch64::terminal_descriptor;
                 let leaf = terminal_descriptor(page_tables.debug_walk(mapping.start));
+                let (private_state, retired) = match ::carrick_mmu_core::aarch64::StableLeaf::read(leaf) {
+                    LeafRead::Settled(word) => (Some(word.private_leaf_state()), Some(word.is_retired())),
+                    LeafRead::InFlight => (None, None),
+                };
                 TrapError::Hypervisor(format!(
-                    "repoint untouched child alias at VA 0x{:x} to IPA 0x{:x}: {error:?}; leaf=0x{leaf:x} private_state={:?} retired={} retained={:?} child_target_inventory={}",
+                    "repoint untouched child alias at VA 0x{:x} to IPA 0x{:x}: {error:?}; leaf=0x{leaf:x} private_state={private_state:?} retired={retired:?} retained={:?} child_target_inventory={}",
                     mapping.start,
                     mapping.ipa,
-                    el1_private_leaf_state(leaf),
-                    terminal_descriptor_is_retired(leaf),
                     page_tables.translate_retained_output(mapping.start),
                     inventory_covers_compound(align_down(mapping.ipa, CowArmedRanges::COMPOUND_SIZE)),
                 ))
@@ -2135,7 +2136,7 @@ mod tests {
     #[test]
     fn fork_repoints_prepared_grant_but_clears_retired_leaf() {
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state, terminal_descriptor,
+            El1PrivateLeafState, GuestLeafPublication, terminal_descriptor,
         };
 
         let mut parent = carrick_mmu_core::aarch64::PageTableManager::new(
@@ -2175,7 +2176,12 @@ mod tests {
             .expect("repoint prepared grant")
         );
         assert_eq!(
-            el1_private_leaf_state(terminal_descriptor(child.debug_walk(prepared_va))),
+            carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
+                child.debug_walk(prepared_va)
+            ))
+            .settled()
+            .expect("settled leaf")
+            .private_leaf_state(),
             El1PrivateLeafState::Prepared
         );
         child.invalidate(va + 2 * 4096, 4096, None).unwrap();
@@ -2243,7 +2249,7 @@ mod tests {
     #[test]
     fn fork_partly_untouched_el1_grant_without_child_inventory_regrants_on_touch() {
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state, terminal_descriptor,
+            El1PrivateLeafState, GuestLeafPublication, terminal_descriptor,
         };
 
         let mut parent = carrick_mmu_core::aarch64::PageTableManager::new(
@@ -2274,7 +2280,12 @@ mod tests {
             .set_fork_readonly(block_va, 0x20_0000, None)
             .expect("arm parent grant for fork");
         assert_eq!(
-            el1_private_leaf_state(terminal_descriptor(child.debug_walk(alias_va))),
+            carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
+                child.debug_walk(alias_va)
+            ))
+            .settled()
+            .expect("settled leaf")
+            .private_leaf_state(),
             El1PrivateLeafState::Prepared
         );
 
@@ -2282,7 +2293,12 @@ mod tests {
             .expect("an unowned child alias must not abort fork");
         assert_eq!(child.translate_retained_output(alias_va), None);
         assert_eq!(
-            el1_private_leaf_state(terminal_descriptor(child.debug_walk(alias_va))),
+            carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
+                child.debug_walk(alias_va)
+            ))
+            .settled()
+            .expect("settled leaf")
+            .private_leaf_state(),
             El1PrivateLeafState::Unowned
         );
         assert_eq!(

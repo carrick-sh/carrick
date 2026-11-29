@@ -3322,8 +3322,7 @@ mod persistent_worker_tests {
     fn forked_el1_stack_grant_discards_64k_and_8m_without_edge_cow() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, GuestLeafPublication, PageTableManager, el1_private_leaf_state,
-            terminal_descriptor,
+            El1PrivateLeafState, GuestLeafPublication, PageTableManager, terminal_descriptor,
         };
 
         let base_va = crate::memory::LINUX_MMAP_BASE + 0x2000_0000;
@@ -3368,17 +3367,30 @@ mod persistent_worker_tests {
                         .unmap_aliased(va + 0x1000, len, None)
                         .expect("retire parent pages without frame COW");
                     assert_eq!(
-                        el1_private_leaf_state(terminal_descriptor(parent.debug_walk(va + 0x1000))),
+                        carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
+                            parent.debug_walk(va + 0x1000)
+                        ))
+                        .settled()
+                        .expect("settled leaf")
+                        .private_leaf_state(),
                         El1PrivateLeafState::Retired
                     );
                     assert_eq!(
-                        el1_private_leaf_state(terminal_descriptor(child.debug_walk(va + 0x1000))),
+                        carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
+                            child.debug_walk(va + 0x1000)
+                        ))
+                        .settled()
+                        .expect("settled leaf")
+                        .private_leaf_state(),
                         El1PrivateLeafState::Resident
                     );
                     assert_eq!(
-                        el1_private_leaf_state(terminal_descriptor(
+                        carrick_mmu_core::aarch64::StableLeaf::read(terminal_descriptor(
                             child.debug_walk(va + len as u64 - 0x1000)
-                        )),
+                        ))
+                        .settled()
+                        .expect("settled leaf")
+                        .private_leaf_state(),
                         El1PrivateLeafState::Prepared
                     );
                 }
