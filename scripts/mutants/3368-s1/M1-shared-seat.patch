@@ -1,0 +1,13 @@
+diff --git a/crates/carrick-softcpu-aarch64-host/src/facade.rs b/crates/carrick-softcpu-aarch64-host/src/facade.rs
+index 0000000..1111111 100644
+--- a/crates/carrick-softcpu-aarch64-host/src/facade.rs
++++ b/crates/carrick-softcpu-aarch64-host/src/facade.rs
+@@ -3061,7 +3061,7 @@ impl<X: ExecuteBlock + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
+             boot_cpu(n, self.boot_count),
+             executor,
+             Arc::clone(&self.stage2),
+-            Arc::new(SoftRunSeat::default()),
++            Arc::clone(&self.seat),
+             None,
+             self.boot_count,
+         );

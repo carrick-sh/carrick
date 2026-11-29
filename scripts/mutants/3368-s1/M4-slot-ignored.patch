@@ -1,0 +1,14 @@
+diff --git a/crates/carrick-softcpu-aarch64-host/src/facade.rs b/crates/carrick-softcpu-aarch64-host/src/facade.rs
+index 0000000..1111111 100644
+--- a/crates/carrick-softcpu-aarch64-host/src/facade.rs
++++ b/crates/carrick-softcpu-aarch64-host/src/facade.rs
+@@ -2276,7 +2276,8 @@ fn boot_cpu(slot: u64, boot_count: u64) -> CpuState {
+     cpu.named.cntfrq = SystemValue(DEFAULT_CNTFRQ_HZ);
+     cpu.counter = CounterSource::provider(soft_physical_count, boot_count);
+     cpu.sample_counter();
+-    cpu.named.mpidr = SystemValue(MPIDR_AFF0_RES1 | slot);
++    let _ = slot;
++    cpu.named.mpidr = SystemValue(MPIDR_AFF0_RES1);
+     // What a driver's CPU bring-up programs on every carrier's GIC (HVF:
+     // `carrick-vmm-hvf/src/gic.rs`): Carrick's three private interrupts
+     // enabled in group 1 with their priorities, and the priority mask.
