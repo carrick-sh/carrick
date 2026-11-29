@@ -1230,16 +1230,16 @@ fn serial_host_irq_carrier_work_before_a_retried_pipe_read_returns_its_byte_once
     // writes back into x0 (`sched.rs`, `ResumeAction::Returned`): it must be
     // the read's fd, unchanged, never a result over its arguments.
     use crate::native_process_runtime::NativeResume;
-    let written_x0 = match resumed {
-        NativeResume::Returned(result) => Some(result.raw() as u64),
-        NativeResume::NoPending | NativeResume::RetrySavedSyscall => None,
-        NativeResume::RetrySyscall | NativeResume::Left(_) | NativeResume::Invalid => {
-            panic!("the bridge must resume the interrupted svc")
-        }
+    // Exactly `Returned` with the interrupted x0 (the read's fd): a retry
+    // or no-pending disposition is a different resume (Codex pre-review P0-2
+    // on e995a2a8e).
+    let NativeResume::Returned(result) = resumed else {
+        panic!("the bridge must return the interrupted x0, never retry or leave")
     };
+    let written_x0 = Some(result.raw() as u64);
     assert_eq!(
-        written_x0.unwrap_or(3),
-        3,
+        written_x0,
+        Some(3),
         "the resume writes the interrupted x0 back, never a result"
     );
     assert!(entry.take_run_failure().is_none());
@@ -1773,16 +1773,16 @@ fn serial_host_irq_carrier_work_before_a_replayed_mm_edit_gives_its_receipt_back
         .resume_checkpoint(|_| Ok(None))
         .unwrap_or_else(|failure| panic!("the borrowing bridge's resume failed: {failure:?}"));
     use crate::native_process_runtime::NativeResume;
-    let written_x0 = match resumed {
-        NativeResume::Returned(result) => Some(result.raw() as u64),
-        NativeResume::NoPending | NativeResume::RetrySavedSyscall => None,
-        NativeResume::RetrySyscall | NativeResume::Left(_) | NativeResume::Invalid => {
-            panic!("the bridge must resume the interrupted svc")
-        }
+    // Exactly `Returned` with the interrupted x0 (the munmap's address): a retry
+    // or no-pending disposition is a different resume (Codex pre-review P0-2
+    // on e995a2a8e).
+    let NativeResume::Returned(result) = resumed else {
+        panic!("the bridge must return the interrupted x0, never retry or leave")
     };
+    let written_x0 = Some(result.raw() as u64);
     assert_eq!(
-        written_x0.unwrap_or(test_support::VA),
-        test_support::VA,
+        written_x0,
+        Some(test_support::VA),
         "the resume writes the interrupted x0 back, never a result"
     );
     assert!(entry.take_run_failure().is_none());
