@@ -25,6 +25,7 @@
 use std::sync::Arc;
 
 use carrick_el1_abi::{PortalOwnerWait, PortalWaitCause};
+use carrick_guest_arch::LeafRead;
 use carrick_guest_mem::{
     DeferredAnonymousState, Gpa, GuestMemory, GuestVa, MemoryError, MemoryReadWait, OwnedMemoryWait,
 };
@@ -57,8 +58,10 @@ pub trait CoreMemorySource: GuestMemory {
 
     /// ISA mechanics: the output address the live stage-1 translation gives
     /// `va` (an invalidated leaf's retained output included), or `None` when
-    /// no output is mapped.
-    fn core_stage1_output(&self, _va: GuestVa) -> Result<Option<Gpa>, MemoryError> {
+    /// no output is mapped. The terminal leaf is read through the ISA's
+    /// `StableLeaf::read` first, so a leaf a move holds staged answers
+    /// [`LeafRead::InFlight`] before any output, hole or zero decision.
+    fn core_stage1_output(&self, _va: GuestVa) -> Result<LeafRead<Option<Gpa>>, MemoryError> {
         Err(MemoryError::Unsupported)
     }
 
@@ -108,6 +111,11 @@ pub enum CoreReadError {
     /// holds. Nothing but capture can lower that gate, so waiting would
     /// deadlock; reaching this is a broken invariant, never retried.
     OwnGate(PortalOwnerWait),
+    /// The read met a leaf a move holds staged (#3232). A relink holds the
+    /// MM's exact editor from its stage to its expose, and capture holds
+    /// that MM's exclusion, so no move can be in flight here: a broken
+    /// invariant, never a hole, a zero page, a wait or a retry.
+    StagedUnderExclusion { va: GuestVa },
     /// The read failed.
     Memory(MemoryError),
 }
@@ -119,6 +127,11 @@ impl std::fmt::Display for CoreReadError {
             Self::OwnGate(wait) => write!(
                 formatter,
                 "core read waited on the gate of the MM its own capture excludes: {wait:?}"
+            ),
+            Self::StagedUnderExclusion { va } => write!(
+                formatter,
+                "core read met a staged relink leaf at {:#x} under its own capture's exclusion",
+                va.raw()
             ),
             Self::Memory(error) => write!(formatter, "{error}"),
         }
@@ -174,10 +187,14 @@ fn read_core_fragment<M: CoreMemorySource + ?Sized>(
         address: va.raw(),
         length: dst.len(),
     };
-    let missing = match memory
+    let output = match memory
         .core_stage1_output(va)
         .map_err(CoreReadError::Memory)?
     {
+        LeafRead::Settled(output) => output,
+        LeafRead::InFlight => return Err(CoreReadError::StagedUnderExclusion { va }),
+    };
+    let missing = match output {
         Some(output) => match memory.read_core_backing(excluded, va, output, dst.len()) {
             Ok(bytes) if bytes.len() == dst.len() => {
                 dst.copy_from_slice(&bytes);
@@ -293,6 +310,7 @@ mod tests {
         owner: Option<u64>,
         bytes: BTreeMap<u64, u8>,
         untranslated: Vec<u64>,
+        staged: Vec<u64>,
         zero: Vec<u64>,
         refuse: BTreeMap<u64, PortalOwnerWait>,
         unbacked: Vec<u64>,
@@ -316,9 +334,14 @@ mod tests {
         fn core_memory_mm(&self) -> Option<u64> {
             self.owner
         }
-        fn core_stage1_output(&self, va: GuestVa) -> Result<Option<Gpa>, MemoryError> {
+        fn core_stage1_output(&self, va: GuestVa) -> Result<LeafRead<Option<Gpa>>, MemoryError> {
             let page = va.raw() & !0xfff;
-            Ok((!self.untranslated.contains(&page)).then_some(Gpa::new(va.raw())))
+            if self.staged.contains(&page) {
+                return Ok(LeafRead::InFlight);
+            }
+            Ok(LeafRead::Settled(
+                (!self.untranslated.contains(&page)).then_some(Gpa::new(va.raw())),
+            ))
         }
         fn read_core_backing(
             &self,
@@ -380,6 +403,25 @@ mod tests {
             *fake.backing_reads.borrow(),
             [(0x1ff0, 0x10), (0x2000, 0x1000), (0x3000, 0x10)]
         );
+    }
+
+    /// #3232: a leaf a move holds staged is a broken invariant under
+    /// capture's exclusion, on every ISA: the read stops at that fragment's
+    /// exact VA, copies nothing from it, and never answers it as a hole or
+    /// as the untouched zero page it would otherwise read as.
+    #[test]
+    fn a_staged_leaf_under_exclusion_is_an_invariant_violation() {
+        let mut fake = owned();
+        fake.staged.push(0x2000);
+        fake.zero.push(0x2000);
+        let error = with_exclusion(MM, |excluded| {
+            read_core_bytes(&fake, excluded, 0x1ff0, 0x1020).unwrap_err()
+        });
+        assert!(
+            matches!(error, CoreReadError::StagedUnderExclusion { va } if va == GuestVa::new(0x2000)),
+            "{error:?}"
+        );
+        assert_eq!(*fake.backing_reads.borrow(), [(0x1ff0, 0x10)]);
     }
 
     #[test]

@@ -1580,8 +1580,19 @@ impl<V: X86Vmm> carrick_hal::core_read::CoreMemorySource for X86EngineCore<V> {
         (self.mm_generation != 0).then_some(self.mm_generation)
     }
 
-    fn core_stage1_output(&self, va: GuestVa) -> Result<Option<Gpa>, MemoryError> {
-        Ok(self.syscall_buffer_gpa(va, 1))
+    fn core_stage1_output(
+        &self,
+        va: GuestVa,
+    ) -> Result<carrick_guest_arch::LeafRead<Option<Gpa>>, MemoryError> {
+        // The x86 host translation walks the VMM's host page-table image,
+        // present leaves only; it has no read of a CPL0-staged relink leaf
+        // in the guest's live tables, so it reads every leaf as settled. A
+        // staged x86 leaf is non-present and so reads as no output here,
+        // which the policy turns into a hole or, on a reserved page, zero.
+        // The live-leaf read is the x86 seam, #3369.
+        Ok(carrick_guest_arch::LeafRead::Settled(
+            self.syscall_buffer_gpa(va, 1),
+        ))
     }
 
     fn read_core_backing(

@@ -68,6 +68,12 @@ impl CaptureStop {
             carrick_hal::core_read::CoreReadError::OwnGate(wait) => {
                 Self::Failed(CoreCaptureError::OwnGate(wait))
             }
+            error @ carrick_hal::core_read::CoreReadError::StagedUnderExclusion { .. } => {
+                Self::runtime(RuntimeError::Trap(TrapError::Hypervisor(format!(
+                    "{}: {error}",
+                    what()
+                ))))
+            }
             carrick_hal::core_read::CoreReadError::Memory(error) => Self::runtime(
                 RuntimeError::Trap(TrapError::Hypervisor(format!("{}: {error}", what()))),
             ),
