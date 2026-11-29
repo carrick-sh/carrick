@@ -637,7 +637,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         resources.forced_faults.iter().any(|(id, _)| *id == tid)
     }
     /// Whether a return checkpoint owes `tid` a dequeue (#3229): whether
-    /// [`checkpoint_selection`], the set `take_deliverable` dequeues from, is
+    /// `checkpoint_selection`, the set `take_deliverable` dequeues from, is
     /// non-empty. An ignored entry counts (the checkpoint discards it, so it
     /// can never surface later through `rt_sigpending` or a newly installed
     /// handler); a default stop does not (it stays pending for the stop
