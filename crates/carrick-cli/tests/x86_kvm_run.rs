@@ -841,31 +841,48 @@ fn mounted_static_x86_getpid_matches_guest_gettid() {
     compare_mounted_assembly_with_native("x86_dispatch_getpid.S", b"D\n");
 }
 
-/// #3339: the run root is PID 1 of its namespace, as Docker's entrypoint
-/// and the init of `unshare --pid --fork` are. The fixture writes the
-/// root's getpid, getppid and gettid, a fork child's three, and the pid the
-/// root's wait4 returns for that child, one byte each. The known answer is
-/// the same binary as init of a new PID namespace; where the host refuses
-/// user namespaces the man page's answer (1 0 1 2 1 2 2) stands alone.
+/// #3339: the run root is PID 1 of its namespace and leads its session and
+/// process group, as Docker's entrypoint and the init of
+/// `unshare --pid --fork --mount-proc setsid` do. The fixture writes, one
+/// byte each, the root's getpid, getppid, gettid, getpgid, getsid,
+/// `kill(1, 0)`, `tgkill(1, 1, 0)` and `set_tid_address`; a
+/// `CLONE_CHILD_SETTID` child's getpid, getppid, gettid, settid word,
+/// getpgid and getsid; the child's SIGCHLD `si_pid` from `rt_sigtimedwait`,
+/// `waitid`'s `si_pid` and wait4's return; then `/proc/self/stat`'s pid,
+/// ppid, pgrp and session fields as text. The known answer is the same
+/// binary as that init; where the host refuses user namespaces the man
+/// pages' answer stands alone.
 #[test]
 fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
     if skip_without_kvm() {
         return;
     }
-    const INIT_VIEW: &[u8] = &[1, 0, 1, 2, 1, 2, 2];
+    const INIT_VIEW: &[u8] = &[
+        1, 0, 1, 1, 1, 0, 0, 1, 0, // root
+        2, 1, 2, 2, 1, 1, // child
+        17, 2, 0, 2, 2, // root's view of the child's exit
+        b'1', b' ', b'0', b' ', b'1', b' ', b'1', // /proc/self/stat
+    ];
+    const ORACLE: [&str; 6] = [
+        "--user",
+        "--map-root-user",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "setsid",
+    ];
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("pid-view");
     compile_assembly("x86_pid_namespace_view.S", &elf);
     let oracle_ns = std::process::Command::new("unshare")
-        .args(["--user", "--map-root-user", "--pid", "--fork", "true"])
+        .args(ORACLE)
+        .arg("true")
         .status()
         .is_ok_and(|status| status.success());
     eprintln!("pid-namespace oracle available: {oracle_ns}");
     if oracle_ns {
         let mut native = std::process::Command::new("unshare");
-        native
-            .args(["--user", "--map-root-user", "--pid", "--fork"])
-            .arg(&elf);
+        native.args(ORACLE).arg(&elf);
         let native = output_with_null_stdin(native, Duration::from_secs(10), "unshare init");
         assert_eq!(
             (native.status.code(), native.stdout.as_slice()),
@@ -877,7 +894,7 @@ fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
     assert_eq!(
         (run.status.code(), run.stdout.as_slice()),
         (Some(0), INIT_VIEW),
-        "the run root's [getpid getppid gettid | child getpid getppid gettid | wait4] \
+        "the run root's [root ids | child ids | child exit | /proc/self/stat] \
          differs from a PID namespace's init; stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
