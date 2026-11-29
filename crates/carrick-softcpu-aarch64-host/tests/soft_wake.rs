@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use carrick_aarch64::{Aarch64Exit, Aarch64Vcpu, Aarch64Vmm};
 use carrick_hal::{GuestVmBackend, Reg, VcpuKick};
 use carrick_mem::memory::{AddressSpace, El1IrqMode, el1_idle_entry_va, el1_slot_frame_va};
-use carrick_softcpu_aarch64::dispatch::ExecuteBlock;
+use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
 use carrick_softcpu_aarch64::state::CpuState;
 use carrick_softcpu_aarch64::translate::{Terminator, TranslatedBlock};
 use carrick_softcpu_aarch64::{Hint, Instruction};
@@ -128,6 +128,12 @@ impl ExecuteBlock for TerminatorExecutor {
     }
 }
 
+impl SpawnExecutor for TerminatorExecutor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self)
+    }
+}
+
 static SOFT_CARRIER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_soft_carrier_test() -> std::sync::MutexGuard<'static, ()> {
@@ -175,7 +181,7 @@ fn bring_up_with_idle_wait(wait: &[u32]) -> SoftAarch64Engine<TerminatorExecutor
 
 fn bring_up_with_idle_wait_on<X>(wait: &[u32], executor: X) -> SoftAarch64Engine<X>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let image = AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
@@ -413,6 +419,15 @@ impl ExecuteBlock for EnteredExecutor {
             cv.notify_all();
         }
         TerminatorExecutor.execute(block, code, cpu)
+    }
+}
+
+impl SpawnExecutor for EnteredExecutor {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            armed: std::sync::Arc::clone(&self.armed),
+            entered: std::sync::Arc::clone(&self.entered),
+        })
     }
 }
 

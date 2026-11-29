@@ -36,7 +36,7 @@ use carrick_mem::memory::{
 };
 use carrick_softcpu_aarch64::dispatch::{
     BlockMemory, CHAIN_QUANTUM, ChainBudget, ChainExit, DispatchCache, ExecuteBlock, Report,
-    ResidentBlock, RunControl, RunWork, Stop, run, run_controlled,
+    ResidentBlock, RunControl, RunWork, SpawnExecutor, Stop, run, run_controlled,
 };
 use carrick_softcpu_aarch64::handler::{
     CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRam, MemoryFault,
@@ -589,6 +589,16 @@ impl ExecuteBlock for RequestAtLaunch<'_> {
             request(self.control);
         }
         self.inner.execute_chain(block, code, cpu, memory, budget)
+    }
+}
+
+impl SpawnExecutor for RequestAtLaunch<'_> {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Ok(Self {
+            inner: self.inner.spawn()?,
+            control: self.control,
+            request: self.request,
+        })
     }
 }
 
@@ -1301,6 +1311,12 @@ impl ExecuteBlock for TracingRunner {
             }
         }
         Ok(exit_idx)
+    }
+}
+
+impl SpawnExecutor for TracingRunner {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Self::new()
     }
 }
 

@@ -216,7 +216,7 @@ where
         .and_then(AddressSpace::with_syscall_mailbox_arena)
         .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
         .expect("finalize the witness image");
-    let engine = SoftAarch64Vmm::bring_up_with_spawnable_executor(&image, None, None, executor)
+    let engine = SoftAarch64Vmm::bring_up_with_executor(&image, None, None, executor)
         .expect("soft carrier bring-up");
     let bytes: Vec<u8> = wait.iter().flat_map(|word| word.to_le_bytes()).collect();
     use carrick_hal::GuestVmBackend as _;

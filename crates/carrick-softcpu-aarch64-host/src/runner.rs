@@ -64,7 +64,7 @@ use carrick_mem::linux_abi::{
 };
 use carrick_mem::memory::{AddressSpace, El1IrqMode, LINUX_EL1_KERNEL_BASE, LINUX_EL1_KERNEL_SIZE};
 use carrick_softcpu_aarch64::GUEST_CPU_PROFILE;
-use carrick_softcpu_aarch64::dispatch::ExecuteBlock;
+use carrick_softcpu_aarch64::dispatch::SpawnExecutor;
 use carrick_vfs::rootfs::RootFs;
 
 use crate::HostBlockRunner;
@@ -280,7 +280,7 @@ fn should_refuse_single_process_timer_or_signal_syscall<X>(
     args: &[u64; 6],
 ) -> bool
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     if number == nr::RT_SIGACTION {
@@ -371,7 +371,7 @@ pub struct SoftFaultTermination {
 /// Outcome and post-exit inspection handle for [`run_single_process`].
 pub struct SoftProcessRun<X = HostBlockRunner>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     pub exit_code: i32,
@@ -507,7 +507,7 @@ impl SoftZone {
         root: &carrick_kernel::kernel::KernelContext,
     ) -> Result<Self, String>
     where
-        X: ExecuteBlock + Send + 'static,
+        X: SpawnExecutor + Send + 'static,
         X::Error: core::fmt::Debug,
     {
         // The root runs under its own ASID, so EL1 can switch this vCPU
@@ -661,7 +661,7 @@ impl SoftZone {
         dispatcher: &SyscallDispatcher,
     ) -> Result<(), String>
     where
-        X: ExecuteBlock + Send + 'static,
+        X: SpawnExecutor + Send + 'static,
         X::Error: core::fmt::Debug,
     {
         settle_pending_host_work_for(SOFT_ZONE_SLOT.index(), dispatcher);
@@ -762,7 +762,7 @@ fn patch_stack_auxv_hwcap2(image: &mut AddressSpace) -> Result<Vec<u8>, String> 
 /// One per-ordinal EL1 counter array at `offset` in [`Counters`].
 fn sample_el1_counter_array<X>(engine: &SoftAarch64Engine<X>, offset: usize) -> Option<Vec<u64>>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     use carrick_aarch64::Aarch64Vmm as _;
@@ -802,7 +802,7 @@ fn named_counts(counts: impl Iterator<Item = u64>) -> Vec<(u64, &'static str, u6
 /// Sample counted `ENOSYS` refusals from `EL1_COUNTERS_BASE` (`refused` + `venue_refused`).
 pub fn sample_el1_counted_enosys<X>(engine: &SoftAarch64Engine<X>) -> Vec<(u64, &'static str, u64)>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let (Some(ring), Some(venue)) = (
@@ -825,7 +825,7 @@ pub fn sample_el1_lifecycle_declines<X>(
     engine: &SoftAarch64Engine<X>,
 ) -> Vec<(carrick_el1_abi::LifecycleDecline, u64)>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     use carrick_aarch64::Aarch64Vmm as _;
@@ -853,7 +853,7 @@ where
 /// (`Counters::served`), per native ordinal.
 pub fn sample_el1_served<X>(engine: &SoftAarch64Engine<X>) -> Vec<(u64, &'static str, u64)>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     sample_el1_counter_array(engine, offset_of!(Counters, served))
@@ -872,7 +872,7 @@ pub struct El1RouteCensus {
 /// Sample the EL1 ring's served and forwarded totals from `EL1_COUNTERS_BASE`.
 pub fn sample_el1_routes<X>(engine: &SoftAarch64Engine<X>) -> Option<El1RouteCensus>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let total = |offset: usize| {
@@ -934,7 +934,7 @@ pub fn sample_root_publication<X>(
     engine: &SoftAarch64Engine<X>,
 ) -> Result<SoftRootPublication, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     use carrick_el1_abi::{
@@ -1028,19 +1028,19 @@ pub fn run_single_process(
     run_single_process_with_executor(config, executor)
 }
 
-/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`ExecuteBlock`].
+/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`SpawnExecutor`].
 pub fn run_single_process_with_executor<X>(
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
 ) -> Result<SoftProcessRun<X>, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     run_single_process_with_executor_and_setup(config, executor, |_| Ok(()))
 }
 
-/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`ExecuteBlock`],
+/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`SpawnExecutor`],
 /// running `setup` after stage-2 and EL1 aperture publication and before the first step.
 pub fn run_single_process_with_executor_and_setup<X, F>(
     config: &SoftSingleProcessConfig<'_>,
@@ -1048,7 +1048,7 @@ pub fn run_single_process_with_executor_and_setup<X, F>(
     setup: F,
 ) -> Result<SoftProcessRun<X>, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
@@ -1311,7 +1311,7 @@ fn publish_root_lifecycle<X>(
     root: &carrick_kernel::kernel::KernelContext,
 ) -> Result<CarrierLifecycleMappings<SoftRetainedMetadata>, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     // The single-process facade has no sibling vCPU (#1236 M2): a thread
@@ -1345,7 +1345,7 @@ pub fn drive_single_process_engine<X>(
     max_syscalls: usize,
 ) -> Result<SoftProcessRun<X>, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let _carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
@@ -1389,7 +1389,7 @@ fn drive_single_process_syscalls<X>(
     max_syscalls: usize,
 ) -> Result<SingleProcessSummary, String>
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let reporter = CompatReporter::default();
@@ -1717,7 +1717,7 @@ fn finish_single_process_summary<X>(
     terminating_fault: Option<SoftFaultTermination>,
 ) -> SingleProcessSummary
 where
-    X: ExecuteBlock + Send + 'static,
+    X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
     let frame_inventory = kernel.frame_inventory().snapshot();

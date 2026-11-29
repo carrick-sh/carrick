@@ -2261,8 +2261,6 @@ enum PendingAliasInventory {
     Committed(FrameInventoryCommit<()>),
 }
 
-type ExecutorSpawner<X> = Box<dyn Fn() -> Result<X, TrapError> + Send + Sync>;
-
 fn default_handoff_cache<C: CodeFootprint>() -> Option<DispatchCache<C>> {
     (std::env::var_os("CARRICK_SOFT_AARCH64_HANDOFF_CACHE").as_deref()
         != Some(std::ffi::OsStr::new("0")))
@@ -2337,7 +2335,7 @@ pub struct SoftAarch64Vmm<X = HostBlockRunner> {
     next_alias_gpa: u64,
     pending_alias_inventory: Option<PendingAliasInventory>,
     next_inventory_generation: u64,
-    spawner: Option<ExecutorSpawner<X>>,
+    spawn_template: Mutex<X>,
     next_slot: u64,
     boot_count: u64,
 }
@@ -2354,7 +2352,7 @@ impl SoftAarch64Vmm<HostBlockRunner> {
     ) -> Result<SoftAarch64Engine<HostBlockRunner>, TrapError> {
         let executor = HostBlockRunner::new()
             .map_err(|e| TrapError::Hypervisor(format!("HostBlockRunner::new: {e:?}")))?;
-        Self::bring_up_with_spawnable_executor(image, el1_elf_override, ipc, executor)
+        Self::bring_up_with_executor(image, el1_elf_override, ipc, executor)
     }
 }
 
@@ -2362,51 +2360,18 @@ impl<X: SpawnExecutor + Send + 'static> SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
 {
-    /// Bring up a [`SoftAarch64Engine`] over a [`SpawnExecutor`] implementation
-    /// so [`Aarch64Vmm::add_vcpu`] can seat sibling vCPUs.
-    pub fn bring_up_with_spawnable_executor(
-        image: &AddressSpace,
-        el1_elf_override: Option<&[u8]>,
-        ipc: Option<Arc<dyn IpcWindowBacking>>,
-        executor: X,
-    ) -> Result<SoftAarch64Engine<X>, TrapError> {
-        let template = Mutex::new(
-            executor
-                .spawn()
-                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?,
-        );
-        let spawner: ExecutorSpawner<X> = Box::new(move || {
-            template
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .spawn()
-                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))
-        });
-        Self::bring_up_inner(image, el1_elf_override, ipc, executor, Some(spawner))
-    }
-}
-
-impl<X: ExecuteBlock + Send + 'static> SoftAarch64Vmm<X>
-where
-    X::Error: core::fmt::Debug,
-{
-    /// Bring up a [`SoftAarch64Engine`] over any [`ExecuteBlock`] implementation.
+    /// Bring up a [`SoftAarch64Engine`] over a [`SpawnExecutor`] implementation.
     pub fn bring_up_with_executor(
         image: &AddressSpace,
         el1_elf_override: Option<&[u8]>,
         ipc: Option<Arc<dyn IpcWindowBacking>>,
         executor: X,
     ) -> Result<SoftAarch64Engine<X>, TrapError> {
-        Self::bring_up_inner(image, el1_elf_override, ipc, executor, None)
-    }
-
-    fn bring_up_inner(
-        image: &AddressSpace,
-        el1_elf_override: Option<&[u8]>,
-        ipc: Option<Arc<dyn IpcWindowBacking>>,
-        executor: X,
-        spawner: Option<ExecutorSpawner<X>>,
-    ) -> Result<SoftAarch64Engine<X>, TrapError> {
+        let spawn_template = Mutex::new(
+            executor
+                .spawn()
+                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?,
+        );
         let stage2 = populate_stage2_for_image(image, el1_elf_override, ipc)?;
         let mailbox_ptr = stage2
             .host_ptr(
@@ -2452,7 +2417,7 @@ where
             next_alias_gpa: SOFT_ALIAS_GPA_BASE,
             pending_alias_inventory: None,
             next_inventory_generation: 1,
-            spawner,
+            spawn_template,
             next_slot: 1,
             boot_count,
         };
@@ -2772,7 +2737,7 @@ impl<X> GuestVmBackend for SoftAarch64Vmm<X> {
     fn wait_for_vcpu_slot() {}
 }
 
-impl<X: ExecuteBlock + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
+impl<X: SpawnExecutor + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
 {
@@ -3051,12 +3016,12 @@ where
                 "soft carrier: every vCPU slot is seated".into(),
             ));
         }
-        let spawner = self.spawner.as_ref().ok_or_else(|| {
-            TrapError::Hypervisor(
-                "SoftAarch64Vmm brought up without SpawnExecutor cannot seat sibling vCPUs".into(),
-            )
-        })?;
-        let executor = spawner()?;
+        let executor = self
+            .spawn_template
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .spawn()
+            .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
         let vcpu = SoftAarch64Vcpu::new_seated(
             boot_cpu(n, self.boot_count),
             executor,
