@@ -1501,7 +1501,7 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
 
 /// A prepared fork child whose abort met contention (#3250), owed by its
 /// parent process. The neutral runtime hosts more than one service type, so
-/// the prepared child is held as `Any`; [`NativeProcessEntry::run_owed_fork_abort`]
+/// the prepared child is held as `Any`; the entry's `run_owed_fork_abort`
 /// downcasts it to the running service's `PreparedMm`, and a foreign type or
 /// another parent is a broken invariant (fatal), never an errno.
 pub struct OwedForkAbort {
