@@ -1,0 +1,14 @@
+eb6397778ea65644
+map_ok=true
+pipes_ok=true
+waitid_rc=0
+waitid_errno=0
+si_signo=17
+si_code=1
+si_status=7
+si_pid_matches=true
+wait4_named_child=true
+wait4_errno=0
+wait4_status_exit=7
+holder_kept_pre_fork_bytes=true
+holder_exit=0
