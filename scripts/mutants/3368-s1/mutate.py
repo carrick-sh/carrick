@@ -7,6 +7,7 @@ import pathlib
 import sys
 
 FACADE = "crates/carrick-softcpu-aarch64-host/src/facade.rs"
+DISPATCH = "crates/carrick-softcpu-aarch64/src/dispatch.rs"
 
 MUTANTS = {
     # add_vcpu reuses the root's run seat.
@@ -63,7 +64,11 @@ MUTANTS = {
     "M6": [
         (
             FACADE,
-            "        self.stage2.borrow_when_released().write_gpa_bytes(gpa, bytes)\n",
+            "    fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {\n"
+            "        self.stage2\n"
+            "            .borrow_when_released()\n"
+            "            .write_gpa_bytes(gpa, bytes)\n",
+            "    fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {\n"
             "        self.stage2\n"
             "            .probe(false)\n"
             "            .ok_or_else(|| TrapError::Hypervisor(\"concurrent SoftStage2 access refused\".to_owned()))?\n"
@@ -77,6 +82,15 @@ MUTANTS = {
     # The soft carrier keeps its own affinity layout, not the shared one.
     "M8": [
         (FACADE, "    Mpidr::for_index(slot).raw()\n", "    0x8000_0000 | u64::from(slot)\n"),
+    ],
+    # A hand-off request never stops the holder at a block boundary (the
+    # model's NoYield and OptionalYield): the request sits beside the run.
+    "M9": [
+        (
+            DISPATCH,
+            "            && (control.take(RunControl::KICK) || (blocks > 0 && control.take(RunControl::HANDOFF)))\n",
+            "            && control.take(RunControl::KICK)\n",
+        )
     ],
 }
 
