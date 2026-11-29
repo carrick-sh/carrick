@@ -1605,6 +1605,15 @@ fn fork_custody_in_retained_region(offset: usize, bytes: usize) -> bool {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Where a forking parent's bytes come from: the fork stock's inherited
+/// backing, and a root parent's host task state (`None` for a native child
+/// parent), classified by the one dispatch before the fork stock was locked
+/// (#2976).
+struct ForkParentSources {
+    inherited: carrick_hal::fork_stock::ForkHostBackingCustody,
+    root_state: Option<Arc<crate::trap::MmAccessState>>,
+}
+
 fn retain_fork_custody_rows(
     custody: &Arc<crate::trap::CarrierVmCustody>,
     region: RetainedAbiRegion<'_>,
@@ -1612,9 +1621,13 @@ fn retain_fork_custody_rows(
     request: carrick_el1_abi::PortalForkRequest,
     address: carrick_guest_arch::KernelVa,
     count: u64,
-    inherited: carrick_hal::fork_stock::ForkHostBackingCustody,
+    sources: ForkParentSources,
 ) -> Result<Vec<crate::trap::ForkPhysicalRetention>, ForkStockRefusal> {
     use carrick_aarch64::fork::ForkCustody;
+    let ForkParentSources {
+        inherited,
+        root_state: parent_root_state,
+    } = sources;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -1661,10 +1674,10 @@ fn retain_fork_custody_rows(
     }
     // The exact live root owns the dispatcher byte-source handles. Frame
     // inventory IDs describe resident mappings and cannot authenticate them.
-    let source_authority = custody
-        .guest_cow_state(request.operation.mm.raw())
-        .ok()
-        .flatten()
+    // A root parent's dispatcher handles are its host task state's; a native
+    // child parent's bytes are the fork stock's own inherited backing. This
+    // runs under the fork stock's lock, so the parent was classified before.
+    let source_authority = parent_root_state
         .filter(|state| {
             state.protections.owner().is_some_and(|owner| {
                 owner.carrier() == request.operation.carrier
@@ -1910,6 +1923,15 @@ pub(crate) fn service_native_fork_stock(
                 settlement.refuse(ForkStockRefusal::Stale);
                 return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             };
+            // The parent's authority, read before the fork stock is locked:
+            // the one dispatch takes that lock itself (#2976). Only a root
+            // parent has host task state; a native child parent's bytes are
+            // the fork stock's own inherited backing.
+            let parent_root_state = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+                .and_then(|mm| match custody.mm_authority(mm) {
+                    crate::trap::MmAuthority::Root(state) => Some(state),
+                    _ => None,
+                });
             let mut stock = custody.fork_stock.lock();
             if kind == Some(ForkStockKind::Reserve) {
                 // Capture the parent's source receipts before reserve mutably
@@ -1955,7 +1977,10 @@ pub(crate) fn service_native_fork_stock(
                             request,
                             address,
                             count,
-                            inherited,
+                            ForkParentSources {
+                                inherited,
+                                root_state: parent_root_state.clone(),
+                            },
                         )
                         .map(|rows| {
                             let mut physical = crate::fork_stock::NativeChildPhysical::new(rows);
@@ -2125,19 +2150,19 @@ fn service_native_cow_supply(
     // A native (ring-forked) child has no host task state: the native fault
     // service supplies its pages at a service boundary, as it does the
     // child's own writes (#2976). Only a root has the authority below.
-    {
-        let stock = custody.fork_stock.lock();
-        if stock.owner.is_quarantined(window.operation.mm) {
-            return Ok(denied);
-        }
-        if stock.owner.child_owner(window.operation.mm).is_some() {
+    let state = match custody.mm_authority(window.operation.mm) {
+        crate::trap::MmAuthority::Root(state) => state,
+        // The selection must name this live child's exact owner.
+        crate::trap::MmAuthority::NativeChild(owner)
+            if owner.carrier() == window.operation.carrier
+                && owner.incarnation() == window.operation.incarnation =>
+        {
             return Ok([carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]);
         }
-    }
-    let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
-        return Ok(denied);
+        crate::trap::MmAuthority::NativeChild(_) => return Ok(denied),
+        crate::trap::MmAuthority::Refused => return Ok(denied),
     };
-    let Ok(Some(state)) = custody.guest_cow_state(mm) else {
+    let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
         return Ok(denied);
     };
     // A first write into an armed block is served only by a grant carrying

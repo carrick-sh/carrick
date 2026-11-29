@@ -236,6 +236,18 @@ pub(crate) fn guest_cow_fault_split(state: &MmAccessState, fault_va: u64) -> Opt
         .flatten()
 }
 
+/// An MM's copy-on-write and backing authority: see
+/// [`CarrierVmCustody::mm_authority`].
+pub(crate) enum MmAuthority {
+    /// A root: its host task state.
+    Root(std::sync::Arc<MmAccessState>),
+    /// A native child: its exact fork-stock owner. The native fault service
+    /// supplies its pages, as it serves the child's own writes.
+    NativeChild(carrick_el1_abi::El1MmHandle),
+    /// Quarantined, or a root whose state is gone.
+    Refused,
+}
+
 impl CarrierVmCustody {
     /// Record `state` as the backend state of MM `mm`, where every binding
     /// of the MM's COW runtime lands (the state its executors use).
@@ -243,6 +255,28 @@ impl CarrierVmCustody {
         let mut states = self.guest_cow_states.lock();
         states.retain(|_, weak| weak.strong_count() > 0);
         states.insert(mm, std::sync::Arc::downgrade(state));
+    }
+
+    /// Who holds MM `mm`'s copy-on-write and backing authority on this
+    /// carrier. A native (ring-forked or ring-exec'd) child's is its
+    /// fork-stock owner, and the native fault service supplies its pages; a
+    /// root's is its host task state. This is the native service's
+    /// child-first dispatch, as one answer for every reader (#2976): a
+    /// reader never infers a child from a failed root lookup.
+    pub(crate) fn mm_authority(&self, mm: carrick_el1_abi::ReservationMm) -> MmAuthority {
+        {
+            let stock = self.fork_stock.lock();
+            if stock.owner.is_quarantined(mm) {
+                return MmAuthority::Refused;
+            }
+            if let Some(owner) = stock.owner.child_owner(mm) {
+                return MmAuthority::NativeChild(owner);
+            }
+        }
+        match self.guest_cow_state(mm.raw()) {
+            Ok(Some(state)) => MmAuthority::Root(state),
+            _ => MmAuthority::Refused,
+        }
     }
 
     /// The live backend state bound for MM `mm`: `Err` when none was ever

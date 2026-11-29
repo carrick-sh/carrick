@@ -286,11 +286,8 @@ impl TransferCustody for UserTransferCustody {
         target: carrick_aarch64::user_transfer::TransferTarget,
         window: carrick_el1_abi::PortalGrantWindow,
     ) -> Result<bool, TrapError> {
-        let Some(state) = self
-            .custody
-            .guest_cow_state(target.handle().mm().raw())
-            .ok()
-            .flatten()
+        // A native child's pages are its native fault service's to supply.
+        let super::MmAuthority::Root(state) = self.custody.mm_authority(target.handle().mm())
         else {
             return Ok(false);
         };
@@ -307,12 +304,19 @@ impl TransferCustody for UserTransferCustody {
         target: carrick_aarch64::user_transfer::TransferTarget,
         request: carrick_el1_abi::PortalBackingMaintenance,
     ) -> Result<(), TrapError> {
-        let state = self
-            .custody
-            .guest_cow_state(target.handle().mm().raw())
-            .ok()
-            .flatten()
-            .ok_or_else(|| TrapError::Hypervisor("maintenance MM disappeared".into()))?;
+        // Only a root's host task state maintains its backing here; a native
+        // child's is settled at its native exclusion.
+        let state = match self.custody.mm_authority(target.handle().mm()) {
+            super::MmAuthority::Root(state) => state,
+            super::MmAuthority::NativeChild(_) => {
+                return Err(TrapError::Hypervisor(
+                    "host backing maintenance for a native child's MM".into(),
+                ));
+            }
+            super::MmAuthority::Refused => {
+                return Err(TrapError::Hypervisor("maintenance MM disappeared".into()));
+            }
+        };
         sparse_materialization::PublicationContext::for_maintenance(
             state,
             self.custody.clone(),
@@ -326,11 +330,7 @@ impl TransferCustody for UserTransferCustody {
         target: carrick_aarch64::user_transfer::TransferTarget,
         request: carrick_el1_abi::PortalBackingMaintenance,
     ) -> Result<bool, TrapError> {
-        let Some(state) = self
-            .custody
-            .guest_cow_state(target.handle().mm().raw())
-            .ok()
-            .flatten()
+        let super::MmAuthority::Root(state) = self.custody.mm_authority(target.handle().mm())
         else {
             return Ok(false);
         };
