@@ -1773,7 +1773,20 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                     &mut venue,
                 )
             };
-            result.map_err(NativeProcessError::from_user_write)
+            result.map_err(|raw| {
+                let error = NativeProcessError::from_user_write(raw);
+                // #2976: several owner refusals collapse to `Fault`; name the
+                // raw one, on the failure path only.
+                if matches!(error, NativeProcessError::Fault) {
+                    crate::native_diagnostic::emit(format_args!(
+                        "user-target-fault address={:#x}+{:#x} access={access:?} copy={} raw={raw:?}",
+                        address.raw(),
+                        len.raw(),
+                        bytes.is_some(),
+                    ));
+                }
+                error
+            })
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {
