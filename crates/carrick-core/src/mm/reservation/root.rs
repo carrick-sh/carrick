@@ -27,8 +27,8 @@ mod storage;
 pub use prepared::ClaimedPreparedCopy;
 pub use stock::{PrivateStockPlan, STOCK_OBSERVATIONS, StockExclusions, StockPolicy};
 pub use storage::{
-    HostBankDecision, HostBankGrant, HostBankInstall, NodeBankShortfall, NodeCapacity,
-    ResolvedReservationNodes,
+    HostBankDecision, HostBankGrant, HostBankInstall, MetadataProvisionRefusal, NodeBankShortfall,
+    NodeCapacity, ResolvedReservationNodes,
 };
 
 pub use carrick_core_abi::AnonymousHintVenue;

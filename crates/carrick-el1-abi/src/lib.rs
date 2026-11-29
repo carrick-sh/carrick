@@ -3168,17 +3168,14 @@ pub enum AnonymousLeave {
     /// The root's decision refused `Stale`: no origin for the current task,
     /// another MM, or a root not yet admitted.
     RootUnavailableStale,
-    /// The root's decision refused `MetadataRequired`.
+    /// The root's decision refused `MetadataRequired`, and no bank could
+    /// be provisioned for it. A held bank window is not a leave: the call
+    /// parks on its space's `Metadata` release (#3259).
     RootUnavailableMetadataRequired,
-    /// Provisioning a reservation-node bank for `MetadataRequired` refused
-    /// `Busy` with no pending edit: another publisher held the bank
-    /// publication, or published a bank after this caller's capacity read.
-    /// Split from `RootUnavailableBusy` so a census names the holder (#2783).
-    MetadataBankBusy,
 }
 
 impl AnonymousLeave {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 15;
 
     /// Every variant, in ordinal order.
     pub const ALL: [AnonymousLeave; Self::COUNT] = [
@@ -3197,7 +3194,6 @@ impl AnonymousLeave {
         Self::RootUnavailableBusy,
         Self::RootUnavailableStale,
         Self::RootUnavailableMetadataRequired,
-        Self::MetadataBankBusy,
     ];
 
     /// The stable snake_case name reports key this variant by.
@@ -3218,7 +3214,6 @@ impl AnonymousLeave {
             Self::RootUnavailableBusy => "root_unavailable_busy",
             Self::RootUnavailableStale => "root_unavailable_stale",
             Self::RootUnavailableMetadataRequired => "root_unavailable_metadata_required",
-            Self::MetadataBankBusy => "metadata_bank_busy",
         }
     }
 }
