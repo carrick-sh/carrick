@@ -113,6 +113,8 @@ M = [
    [(E, "    if let Some(starving) = starved(protocol, &nodes, &successors) {", "    if let Some(starving) = None::<Starving<P::Op>> {")]),
   ("m43b-fair-if-a-kick-is-ever-enabled", "two_alternating_kicks_neither_continuously_enabled_starve_the_scan",
    [(E, "                throughout.retain(|&op| successors[at].iter().any(|&(_, o)| o == op));", "                throughout.extend(successors[at].iter().map(|&(_, o)| o));")]),
+  ("m43d-fairness-counts-unclean-edges", "an_always_enabled_corruption_does_not_make_a_starving_cycle_unfair",
+   [(E, "                    .filter(|&&(to, _)| clean(&nodes[to].1))\n", "                    .filter(|&&(to, _)| to == to || clean(&nodes[to].1))\n")]),
   ("m43c-fair-cycle-ignores-the-condition", "a_fair_cycle_on_which_the_condition_never_holds_starves_no_one",
    [(E, "                .filter(|&&at| would_answer(protocol, &nodes[at], actor))", "                .filter(|&&at| at == entry || would_answer(protocol, &nodes[at], actor))")]),
 ]

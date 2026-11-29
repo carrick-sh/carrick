@@ -69,12 +69,19 @@
 //!   which an actor stays parked and unwoken, its op would answer (R1's
 //!   re-run is not "not now") in some node of the cycle, and the cycle is
 //!   weakly fair: every op enabled in every node of it also runs on it.
-//!   A waking kick enabled throughout rules a cycle out, because running
+//!   Fairness is judged on the clean subgraph, like R3: an op counts as
+//!   enabled at a node only through an edge to a clean node, so an
+//!   always-enabled `Corrupt` (or any op whose only successors are corrupted
+//!   or ended worlds) constrains nothing. Fairness is per op label: two
+//!   distinct ops are two constraints, and one op value is one, whatever
+//!   state it carries. A waking kick enabled throughout rules a cycle out, because running
 //!   it wakes the actor. So a kick withdrawn on the cycle (in one step or
 //!   two), or two kicks of which one is always enabled but neither
 //!   continuously, starve the waiter; a one-shot withdrawal of a moot kick
 //!   and a hand-off to an equivalent kick do not, because neither is a
-//!   cycle. A cycle on which the condition never holds starves no one (R3
+//!   cycle. Only the one-shot shape is accepted: a producer and a stealer
+//!   that repeat forever (the item back, the kick cancelled, on every lap)
+//!   form a fair cycle and are rejected. A cycle on which the condition never holds starves no one (R3
 //!   judges a waiter whose work never comes). Checked per strongly
 //!   connected component; a found cycle is a counterexample in a
 //!   truncated run too, since every explored node has all its edges. The
