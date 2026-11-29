@@ -39,8 +39,8 @@ pub enum NativeForkCause {
     /// The spaces table had no free index for the child: an admission
     /// limit, EAGAIN.
     SpacesFull,
-    /// The kernel heap could not hold the fork's own records (its custody
-    /// rows or its prepared box): ENOMEM, as `fork(2)`.
+    /// The kernel heap could not hold the fork's custody rows
+    /// ([`NativeForkStage::Custody`], on both ISAs): ENOMEM, as `fork(2)`.
     KernelMemory,
 }
 
@@ -430,7 +430,10 @@ pub fn refused_prepare(
     super::native_process_runtime::NativeProcessError::ForkRefused(refusal)
 }
 
-/// Observe the final fork error without changing errno or run-failure policy.
+/// Observe one failed fork attempt, retained or answered: count it in the
+/// census's attempts, and emit an untyped error's diagnostic. It never
+/// changes the errno or the run-failure policy; [`answered`] counts the
+/// answers.
 pub fn observe_process_error(
     error: super::native_process_runtime::NativeProcessError,
 ) -> super::native_process_runtime::NativeProcessError {
@@ -590,6 +593,8 @@ mod tests {
                 status: 1,
                 reply: None
             },
+            NativeForkCause::SpacesFull,
+            NativeForkCause::KernelMemory,
         ];
         for mm in [
             MmError::Fault,
@@ -698,6 +703,11 @@ mod tests {
             ),
             (NativeForkCause::Fork(ForkError::NoMemory), -12),
             (NativeForkCause::StockReservation(R::Residency), -12),
+            // The spaces table's admission limit is EAGAIN; the custody
+            // rows the heap could not hold are ENOMEM (#3085's custody
+            // ENOMEM must never read as EAGAIN), on both ISAs.
+            (NativeForkCause::SpacesFull, -11),
+            (NativeForkCause::KernelMemory, -12),
         ] {
             assert_eq!(
                 refused(NativeForkStage::Publish, cause)
