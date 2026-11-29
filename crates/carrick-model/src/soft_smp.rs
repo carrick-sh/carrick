@@ -26,8 +26,9 @@
 //!   `Hint::Wfi` arm): the member parks, the executor is released (`drop
 //!   (stage2)`), and the thread goes to the seat's park.
 //! - **`Wait(s)`**: `SoftRunSeat::park`: enrol on the seat's kick under the
-//!   park lock, then probe `RunControl::requested` once; a kick or the
-//!   terminal readies the seat, otherwise "not now" on its kick.
+//!   park lock, then probe `RunControl::requested` once. Only a kick readies
+//!   the seat (the park reads nothing else), so a terminal decision reaches
+//!   a parked seat only through its kick; otherwise "not now" on its kick.
 //! - **`Clone`** (the root): `build_sibling_builder`: a sibling seat is
 //!   reserved with its entry registers. **`Materialize`** (the new host
 //!   thread): `materialize_sibling`: seat the sibling in the domain, unless
@@ -71,7 +72,42 @@
 //!    executor, so the sibling that would wake it never runs: I4.
 //! 6. `NoYield`: a running seat keeps the only executor until it waits or
 //!    exits, so a root spinning on a flag the sibling sets never lets the
-//!    sibling run: I4.
+//!    sibling run. That starves the sibling (I4), and the hand-off rule
+//!    below names it first, at the block it should not have entered:
+//!    `handoff-at-block-entry`.
+//! 7. `OptionalYield`: the hand-off sits beside the seat's next step instead
+//!    of being the only step at that block entry, so a spinning root may
+//!    keep entering blocks while the sibling waits: `handoff-at-block-entry`.
+//! 8. `WaitResumesRunning`: a woken WFI resumes running without taking an
+//!    executor back: `executor-conservation`.
+//! 9. `ExitGroupNoKick`: `exit_group` decides the terminal without kicking
+//!    the sibling's seat, so a sibling parked in its WFI never sees it and
+//!    the reap never ends: I4.
+//! 10. `ReapIgnoresParked`: the reap waits only for running seats, so a
+//!     seated sibling that is parked or waiting for an executor outlives the
+//!     address space: `seat-outlives-terminal`.
+//! 11. `CompleteSkipsPeer` (#684): the code publication completes without
+//!     the running peer's acknowledgement: `no-write-to-code`.
+//! 12. `NoServeOnEntry`: a parked member re-enters and runs a block before
+//!     serving the revocation it owes: `no-write-to-code`.
+//!
+//! **Which instance S1 builds.** S1 (per-vCPU seats) builds the one-executor
+//! instances: the seats are serialised on the stage-2 borrow, which is the
+//! executor here, and the hand-off at block entry is the borrow's release to
+//! the waiting run. The two-executor instances are S2's concurrent target,
+//! after peer shootdown, and wait on whether `HostBlockRunner` is safe on two
+//! host threads at once.
+//!
+//! **Stated limits** (each is a production witness in S1's spec, or a later
+//! model round):
+//! - a host-side stage-2 borrower (`map_retained`, `try_retire`) kicking the
+//!   borrow's holder, and the holder's uniqueness, are not modelled;
+//! - the exclusive monitor across a hand-off (LDXR, hand-off, a peer's
+//!   store, STXR must fail) is not modelled;
+//! - a clone with no free seat (#3352's counted `EAGAIN`) and seat reuse
+//!   after `ThreadExit` are not modelled;
+//! - multi-step production sequences (publish `running`, then serve) are
+//!   single ops here.
 
 use std::vec::Vec;
 
@@ -88,6 +124,12 @@ pub(super) enum Mutant {
     SeatIgnoresTerminal,
     IdleHoldsExecutor,
     NoYield,
+    OptionalYield,
+    WaitResumesRunning,
+    ExitGroupNoKick,
+    ReapIgnoresParked,
+    CompleteSkipsPeer,
+    NoServeOnEntry,
 }
 crate::mutants!(Mutant {
     ProbeBeforeEnrol,
@@ -96,6 +138,12 @@ crate::mutants!(Mutant {
     SeatIgnoresTerminal,
     IdleHoldsExecutor,
     NoYield,
+    OptionalYield,
+    WaitResumesRunning,
+    ExitGroupNoKick,
+    ReapIgnoresParked,
+    CompleteSkipsPeer,
+    NoServeOnEntry,
 });
 use crate::Mutant as _;
 
@@ -251,16 +299,20 @@ pub(super) enum Violation {
     WriteToCode,
     ReclaimUnderExecution,
     SeatOutlivesTerminal,
+    HandoffSkipped,
+    ExecutorLeak,
     RevisionOverflow,
 }
 
 /// One instance: the executors the seats share, whether the owner may kill
-/// the group from outside, and whether the root spins on the sibling's flag
-/// instead of waiting in a WFI.
+/// the group from outside, whether the root spins on the sibling's flag
+/// instead of waiting in a WFI, and whether the sibling waits in a WFI (for
+/// the terminal) after waking the root instead of running on to its exit.
 pub(super) struct SoftSmp {
     executors: u8,
     kill: bool,
     spin: bool,
+    sibling_waits: bool,
 }
 
 impl SoftSmp {
@@ -310,9 +362,6 @@ impl SoftSmp {
         ledger: &mut WaitLedger,
     ) -> Result<(), Violation> {
         s.terminal = Terminal::Decided;
-        if s.seats[SIBLING].lane.running() {
-            s.terminal_with_running_sibling = true;
-        }
         for &who in kick {
             s.seats[who].kick = true;
             Self::publish(s, KICK[who], ledger)?;
@@ -337,10 +386,17 @@ impl SoftSmp {
     }
 
     /// The writer's completion: every running member acknowledged.
-    fn complete(s: &World) -> bool {
+    fn complete(s: &World, skip_peer: bool) -> bool {
         s.seats
             .iter()
-            .all(|seat| !seat.debt || !seat.lane.running())
+            .enumerate()
+            .all(|(who, seat)| (skip_peer && who == SIBLING) || !seat.debt || !seat.lane.running())
+    }
+
+    /// A running seat owes the only executor to a seat waiting for it once
+    /// it has run a block: the hand-off is due at this block entry.
+    fn handoff_due(s: &World, who: usize) -> bool {
+        s.seats[who].ran && s.free_executors == 0 && s.seats[1 - who].lane == Lane::Ready
     }
 }
 
@@ -377,16 +433,21 @@ impl Protocol for SoftSmp {
                 Lane::Parking => out.push(Op::Wait(who)),
                 // Block entry serves what the member owes first, then sees
                 // the terminal, then runs the guest thread's next step.
-                Lane::Boundary if seat.debt => out.push(Op::Serve(who)),
+                Lane::Boundary if seat.debt && !mutant::is(Mutant::NoServeOnEntry) => {
+                    out.push(Op::Serve(who));
+                }
                 Lane::Boundary if s.terminal != Terminal::Live => out.push(Op::Exit(who)),
                 Lane::Boundary => {
-                    let other = &s.seats[1 - who];
-                    if seat.ran
-                        && s.free_executors == 0
-                        && other.lane == Lane::Ready
-                        && !mutant::is(Mutant::NoYield)
-                    {
+                    if seat.debt {
+                        // `NoServeOnEntry` only: the serve is one choice.
+                        out.push(Op::Serve(who));
+                    }
+                    if Self::handoff_due(s, who) && !mutant::is(Mutant::NoYield) {
                         out.push(Op::Yield(who));
+                        if !mutant::is(Mutant::OptionalYield) {
+                            // The hand-off is the only step at this entry.
+                            continue;
+                        }
                     }
                     out.push(match (who, seat.pc) {
                         (ROOT, 0) => Op::Clone,
@@ -395,6 +456,8 @@ impl Protocol for SoftSmp {
                         (ROOT, 2) => Op::Idle(who),
                         (ROOT, _) => Op::ExitGroup,
                         (_, 1) => Op::WakePeer,
+                        (_, 2) if self.sibling_waits => Op::Idle(who),
+                        (_, 2) => Op::Enter(who),
                         _ => Op::ThreadExit,
                     });
                 }
@@ -461,6 +524,7 @@ impl Protocol for SoftSmp {
             }
             Op::Exit(_) | Op::ThreadExit => OpKind::Finish(leave),
             Op::WakePeer => OpKind::Finish(Effects::publish(KICK[ROOT])),
+            Op::ExitGroup if mutant::is(Mutant::ExitGroupNoKick) => OpKind::Finish(leave),
             Op::ExitGroup => OpKind::Finish(Effects::from([
                 Effect::Publish(KICK[SIBLING]),
                 Effect::Publish(EXEC),
@@ -485,7 +549,9 @@ impl Protocol for SoftSmp {
                 seat.holds_executor = true;
                 seat.ran = false;
                 // A parked member serves what it owes before translating.
-                Self::serve(seat);
+                if !mutant::is(Mutant::NoServeOnEntry) {
+                    Self::serve(seat);
+                }
                 seat.lane = Lane::Boundary;
                 Class::Done
             }
@@ -495,6 +561,9 @@ impl Protocol for SoftSmp {
                 Class::Done
             }
             Op::Enter(who) => {
+                if Self::handoff_due(s, who) {
+                    return Err(Violation::HandoffSkipped);
+                }
                 let code = s.code;
                 let seat = &mut s.seats[who];
                 seat.lane = Lane::InBlock(if code == 0 {
@@ -549,11 +618,10 @@ impl Protocol for SoftSmp {
                 // Enrolled under the park lock at the epoch read here, then
                 // one probe of the request.
                 let observed = ledger.epoch(KICK[who]);
-                let terminal = s.terminal != Terminal::Live;
                 let seat = &mut s.seats[who];
                 let (requested, cited) = match seat.early_probe {
                     Some((kicked, at)) => (kicked, at),
-                    None => (seat.kick || terminal, observed),
+                    None => (seat.kick, observed),
                 };
                 if !requested {
                     return Ok(Class::NotNow(KICK[who].at(cited)));
@@ -561,7 +629,7 @@ impl Protocol for SoftSmp {
                 seat.kick = false;
                 seat.early_probe = None;
                 seat.pc += 1;
-                seat.lane = if seat.holds_executor {
+                seat.lane = if seat.holds_executor || mutant::is(Mutant::WaitResumesRunning) {
                     Lane::Boundary
                 } else {
                     Lane::Ready
@@ -587,6 +655,8 @@ impl Protocol for SoftSmp {
                     if s.terminal == Terminal::Live || mutant::is(Mutant::SeatIgnoresTerminal) {
                         Lane::Ready
                     } else {
+                        // Abandoned: never seated (`pc` marks it for coverage).
+                        s.seats[SIBLING].pc = u8::MAX;
                         Lane::Left
                     };
                 Class::Done
@@ -598,7 +668,15 @@ impl Protocol for SoftSmp {
                 Class::Done
             }
             Op::ExitGroup => {
-                Self::decide_terminal(s, &[SIBLING], ledger)?;
+                if s.seats[SIBLING].lane.running() {
+                    s.terminal_with_running_sibling = true;
+                }
+                let kick: &[usize] = if mutant::is(Mutant::ExitGroupNoKick) {
+                    &[]
+                } else {
+                    &[SIBLING]
+                };
+                Self::decide_terminal(s, kick, ledger)?;
                 Self::leave_domain(s, ROOT, ledger)?;
                 Class::Done
             }
@@ -607,7 +685,14 @@ impl Protocol for SoftSmp {
                 Class::Done
             }
             Op::Reap => {
-                if s.seats.iter().any(|seat| seat.lane.seated()) {
+                let live = |seat: &Seat| {
+                    if mutant::is(Mutant::ReapIgnoresParked) {
+                        seat.lane.running()
+                    } else {
+                        seat.lane.seated()
+                    }
+                };
+                if s.seats.iter().any(live) {
                     return Ok(Class::NotNow(LEFT.at(ledger.epoch(LEFT))));
                 }
                 s.terminal = Terminal::Reaped;
@@ -626,7 +711,8 @@ impl Protocol for SoftSmp {
                 Class::Done
             }
             Op::Complete1 | Op::Complete2 => {
-                if !Self::complete(s) {
+                let skip_peer = op == Op::Complete1 && mutant::is(Mutant::CompleteSkipsPeer);
+                if !Self::complete(s, skip_peer) {
                     return Ok(Class::NotNow(ACK.at(ledger.epoch(ACK))));
                 }
                 s.writer = if op == Op::Complete1 {
@@ -640,6 +726,14 @@ impl Protocol for SoftSmp {
     }
 
     fn check(&self, s: &World) -> Result<(), Violation> {
+        let holders = s.seats.iter().filter(|seat| seat.holds_executor).count();
+        if usize::from(s.free_executors) + holders != usize::from(self.executors)
+            || s.seats
+                .iter()
+                .any(|seat| seat.lane.running() && !seat.holds_executor)
+        {
+            return Err(Violation::ExecutorLeak);
+        }
         for seat in &s.seats {
             if s.writer >= Writer::Published
                 && seat.write_plane
@@ -662,6 +756,8 @@ impl Protocol for SoftSmp {
             Violation::WriteToCode => "no-write-to-code",
             Violation::ReclaimUnderExecution => "no-reclaim-under-execution",
             Violation::SeatOutlivesTerminal => "seat-outlives-terminal",
+            Violation::HandoffSkipped => "handoff-at-block-entry",
+            Violation::ExecutorLeak => "executor-conservation",
             Violation::RevisionOverflow => "revision-overflow",
         }
     }
@@ -688,11 +784,12 @@ impl Protocol for SoftSmp {
         {
             coverage.note("the code publication waits for a running peer's write plane");
         }
-        if root.pc >= 3 && ledger.parked(ROOT).is_none() && root.lane != Lane::Parking {
+        if root.pc == 3 && matches!(root.lane, Lane::InBlock(_)) && !self.spin {
             coverage.note("the root ran again after its WFI");
         }
         if ledger.parked(ROOT).is_some_and(|park| park.woken.is_some())
             && root.lane == Lane::Parking
+            && s.terminal == Terminal::Live
         {
             coverage.note("the root parked in its WFI, then the sibling's kick woke it");
         }
@@ -702,10 +799,27 @@ impl Protocol for SoftSmp {
         if s.terminal_with_running_sibling && s.terminal == Terminal::Reaped {
             coverage.note("exit_group with a running sibling, reaped");
         }
-        if s.terminal == Terminal::Reaped && sibling.lane == Lane::Left && sibling.pc == 0 {
-            coverage.note("a sibling abandoned or stopped by the terminal before it ran");
+        if s.terminal == Terminal::Reaped && sibling.lane == Lane::Left && sibling.pc == u8::MAX {
+            coverage.note("a reservation abandoned at the terminal");
         }
-        if root.pc == 2 && root.lane == Lane::Ready && sibling.holds_executor && sibling.pc >= 1 {
+        if s.terminal == Terminal::Reaped && sibling.lane == Lane::Left && sibling.pc == 0 {
+            coverage.note("a seated sibling stopped by the terminal before its first block");
+        }
+        if ledger
+            .parked(SIBLING)
+            .is_some_and(|park| park.woken.is_some())
+            && sibling.lane == Lane::Parking
+            && s.terminal == Terminal::Decided
+            && !self.kill
+        {
+            coverage.note("the exit_group kick woke the sibling parked in its WFI");
+        }
+        if self.spin
+            && root.pc == 2
+            && root.lane == Lane::Ready
+            && sibling.holds_executor
+            && sibling.pc >= 1
+        {
             coverage.note("the spinning root yielded the only executor to the sibling");
         }
         if ledger.parked(SIBLING).is_some() && sibling.lane == Lane::Ready {
@@ -717,38 +831,57 @@ impl Protocol for SoftSmp {
 /// Past the longest trace of any instance (about 40 steps with reruns).
 const DEPTH: usize = 96;
 
-/// The six instances: one or two executors, with or without an outside
-/// kill, and a root that spins instead of waiting.
-const INSTANCES: [SoftSmp; 6] = [
+/// The eight instances: one or two executors, with or without an outside
+/// kill, a root that spins instead of waiting, and a sibling that waits in
+/// its WFI for the terminal.
+const INSTANCES: [SoftSmp; 8] = [
     SoftSmp {
         executors: 1,
         kill: false,
         spin: false,
+        sibling_waits: false,
     },
     SoftSmp {
         executors: 1,
         kill: true,
         spin: false,
+        sibling_waits: false,
     },
     SoftSmp {
         executors: 2,
         kill: false,
         spin: false,
+        sibling_waits: false,
     },
     SoftSmp {
         executors: 2,
         kill: true,
         spin: false,
+        sibling_waits: false,
     },
     SoftSmp {
         executors: 1,
         kill: false,
         spin: true,
+        sibling_waits: false,
     },
     SoftSmp {
         executors: 2,
         kill: false,
         spin: true,
+        sibling_waits: false,
+    },
+    SoftSmp {
+        executors: 1,
+        kill: false,
+        spin: false,
+        sibling_waits: true,
+    },
+    SoftSmp {
+        executors: 2,
+        kill: false,
+        spin: false,
+        sibling_waits: true,
     },
 ];
 
@@ -759,10 +892,12 @@ fn the_soft_smp_protocol_is_live_on_every_instance_and_covers_its_shapes() {
     for instance in &INSTANCES {
         let report = explore(instance, Bound::depth(DEPTH)).expect("the correct protocol holds");
         std::println!(
-            "soft-smp-seats executors={} kill={} spin={}: {} states, {} transitions, {} quiescent",
+            "soft-smp-seats executors={} kill={} spin={} sibling_waits={}: {} states, \
+             {} transitions, {} quiescent",
             instance.executors,
             instance.kill,
             instance.spin,
+            instance.sibling_waits,
             report.states,
             report.transitions,
             report.quiescent
@@ -781,7 +916,9 @@ fn the_soft_smp_protocol_is_live_on_every_instance_and_covers_its_shapes() {
         "the root parked in its WFI, then the sibling's kick woke it",
         "a non-last thread's raw exit",
         "exit_group with a running sibling, reaped",
-        "a sibling abandoned or stopped by the terminal before it ran",
+        "a reservation abandoned at the terminal",
+        "a seated sibling stopped by the terminal before its first block",
+        "the exit_group kick woke the sibling parked in its WFI",
         "the sibling waited for an executor",
         "the spinning root yielded the only executor to the sibling",
     ] {
@@ -792,13 +929,14 @@ fn the_soft_smp_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 6] = [6_393, 40_981, 5_698, 47_741, 4_109, 3_426];
+const STATES: [usize; 8] = [6_556, 39_566, 8_907, 58_966, 2_460, 5_277, 5_864, 9_328];
 
 #[test]
 fn each_soft_smp_mutant_dies_on_its_invariant() {
     let parallel = &INSTANCES[3];
     let uniprocessor = &INSTANCES[0];
     let spinning = &INSTANCES[4];
+    let waiting_sibling = &INSTANCES[7];
     let cases = [
         (
             Mutant::ProbeBeforeEnrol,
@@ -825,13 +963,48 @@ fn each_soft_smp_mutant_dies_on_its_invariant() {
             Mutant::IdleHoldsExecutor.name(),
             InvariantId::I4,
         ),
-        (Mutant::NoYield, Mutant::NoYield.name(), InvariantId::I4),
+        (
+            Mutant::NoYield,
+            Mutant::NoYield.name(),
+            InvariantId::Protocol("handoff-at-block-entry"),
+        ),
+        (
+            Mutant::OptionalYield,
+            Mutant::OptionalYield.name(),
+            InvariantId::Protocol("handoff-at-block-entry"),
+        ),
+        (
+            Mutant::WaitResumesRunning,
+            Mutant::WaitResumesRunning.name(),
+            InvariantId::Protocol("executor-conservation"),
+        ),
+        (
+            Mutant::ExitGroupNoKick,
+            Mutant::ExitGroupNoKick.name(),
+            InvariantId::I4,
+        ),
+        (
+            Mutant::ReapIgnoresParked,
+            Mutant::ReapIgnoresParked.name(),
+            InvariantId::Protocol("seat-outlives-terminal"),
+        ),
+        (
+            Mutant::CompleteSkipsPeer,
+            Mutant::CompleteSkipsPeer.name(),
+            InvariantId::Protocol("no-write-to-code"),
+        ),
+        (
+            Mutant::NoServeOnEntry,
+            Mutant::NoServeOnEntry.name(),
+            InvariantId::Protocol("no-write-to-code"),
+        ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
     let found = mutants_killed(&cases, |which| {
         let instance = match which {
             Mutant::IdleHoldsExecutor => uniprocessor,
-            Mutant::NoYield => spinning,
+            Mutant::NoYield | Mutant::OptionalYield => spinning,
+            Mutant::ExitGroupNoKick => waiting_sibling,
             _ => parallel,
         };
         mutant::with(which, || explore(instance, Bound::depth(DEPTH)))
