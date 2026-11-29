@@ -3,18 +3,22 @@
 # with_admitted_process, crates/carrick-el1-linux/src/aarch64_process.rs).
 # Each mutant is applied in place in this checkout, which reuses its build,
 # and the file is restored on exit.
-#   PE1: the boundary body skips the callback (the shim then answers
-#        Invalid): the aarch64_process_tests callers must fail.
-#   PE2: the shim drops the callback's result: the same callers must fail.
+#   PE2: the shim runs the callback but drops its result and answers
+#        Invalid: the aarch64_process_tests callers must fail. (A mutant
+#        that skips the callback lets the compiler drop the dispatch code,
+#        and the nested image's build then fails on missing retained
+#        frames before any test runs, so it can't be classified.)
 #   PE3: the boundary is inlined into the shim (inline(always) for
 #        inline(never)): the nested image's frame-budget check must refuse
-#        it, or the claim that the frame budget still charges the retained
-#        boundary is reported SURVIVED.
+#        it with "missing retained EL1 frame
+#        ::aarch64_process::with_process_entry::", or the claim that the
+#        frame budget still charges the retained boundary is reported
+#        SURVIVED.
 #   FB1: the frame budget charges the boundary without its adapter closure
 #        (the pre-review's gap): process_entry_chains_charge_the_admitted_
 #        dispatch_adapter must fail.
-# A test mutant counts as killed only when a test result reads FAILED; a
-# build error is reported NOT RUN.
+# A test mutant counts as killed only when a test reads FAILED; a build
+# error is reported NOT RUN.
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel)
 file=$repo/crates/carrick-el1-linux/src/aarch64_process.rs
@@ -30,10 +34,8 @@ replace() {
 
 mutate() {
     case $1 in
-    PE1) replace '        dispatch(&mut process);
-        process.take_root_exit()' '        let _ = &mut *dispatch;
-        process.take_root_exit()' ;;
-    PE2) replace 'result = Some(dispatch(process));' 'let _ = dispatch(process);' ;;
+    PE2) replace 'result.ok_or(NativeProcessError::Invalid)' \
+        'result.filter(|_| false).ok_or(NativeProcessError::Invalid)' ;;
     PE3) replace '// The frame budget charges this boundary as its own retained frame.
 #[inline(never)]
 fn with_process_entry' '// The frame budget charges this boundary as its own retained frame.
@@ -50,7 +52,7 @@ fn with_process_entry' ;;
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PE1 PE2 PE3 FB1); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PE2 PE3 FB1); fi
 for m in "${mutants[@]}"; do
     git -C "$repo" checkout -- "$file" "$budget"
     mutate "$m" || { status=1; continue; }
@@ -59,7 +61,7 @@ for m in "${mutants[@]}"; do
         (cd "$repo" && touch crates/carrick-el1-image/build.rs &&
             cargo build --locked -p carrick-el1-image) > "$log" 2>&1
         rc=$?
-        if [ $rc != 0 ] && grep -q 'frame' "$log"; then
+        if [ $rc != 0 ] && grep -qF 'missing retained EL1 frame ::aarch64_process::with_process_entry::' "$log"; then
             echo "$m KILLED (frame budget refused the image, rc=$rc)"
         elif [ $rc != 0 ]; then
             echo "$m NOT RUN (build failed for another reason, rc=$rc)"; status=1
@@ -74,7 +76,9 @@ for m in "${mutants[@]}"; do
         (cd "$repo" && cargo test --locked -p carrick-el1-linux --lib aarch64_process_tests -- --test-threads 1) > "$log" 2>&1
     fi
     rc=$?
-    if grep -q '^test result: FAILED' "$log"; then
+    # A failed test may be followed by a carrick fatal that aborts the
+    # binary before its summary, so a named FAILED test is a kill too.
+    if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
         echo "$m KILLED ($(grep -c '\.\.\. FAILED$' "$log") failed)"
     elif [ $rc != 0 ]; then
         echo "$m NOT RUN (rc=$rc)"; status=1
