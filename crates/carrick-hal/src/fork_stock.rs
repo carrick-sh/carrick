@@ -1218,7 +1218,6 @@ impl ForkCapacityCounts {
     #[must_use]
     pub const fn family(resource: ForkCapacityResource) -> &'static str {
         match resource {
-            ForkCapacityResource::PendingLoan => "capacity_refusal.PendingLoan",
             ForkCapacityResource::Lifecycle => "capacity_refusal.Lifecycle",
             ForkCapacityResource::Tables => "capacity_refusal.Tables",
             ForkCapacityResource::LoanIdentity => "capacity_refusal.LoanIdentity",
