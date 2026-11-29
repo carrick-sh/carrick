@@ -4024,6 +4024,231 @@ mod anonymous_wait_cancellation_tests {
         );
     }
 
+    /// #3368 P1, W-anon's x86 twin (`ParkedContextWords`): the aarch64
+    /// instantiation is `arm_irq_service_before_a_parked_anonymous_edit_keeps_the_edit`.
+    /// A parked anonymous edit is released and its member reselected; the
+    /// edit's token stays installed until the replayed call completes. Before
+    /// that replay, host work begins an exception-entry `CarrierWork` service
+    /// through the shared owner on the same record. The service must park,
+    /// complete and resume without touching the edit's slot, and the edit
+    /// must then settle once. On main the shared custody
+    /// (`ServiceParkCustody::decide`) refuses the installed anonymous edit as
+    /// `AdapterOperationIdentity`.
+    #[test]
+    fn irq_service_before_a_parked_anonymous_edit_keeps_the_edit() {
+        use carrick_core_abi::service::{CarrierDemand, ServiceCell, ServiceOperation};
+        use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry};
+
+        let fixture = native_exec_fixture();
+        let sibling = add_signal_sibling(&fixture, None, false);
+        let key = park_anonymous_sibling(&fixture, &sibling);
+        let edit_op = fixture
+            .zone
+            .record(sibling.record.id)
+            .object_wait_census()
+            .unwrap();
+        // The editor releases: the production wake detaches the waiter.
+        fixture
+            .zone
+            .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
+                crate::sched::object_wait::deliver_completion(fixture.zone, sibling.slot, effects)
+            })
+            .unwrap()
+            .notify_object(sibling.slot, &mut Default::default())
+            .unwrap();
+        assert_eq!(
+            fixture
+                .zone
+                .object_queue_census(key.index())
+                .unwrap()
+                .waiters,
+            0
+        );
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in_full(sibling.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap()
+                .record,
+            sibling.record.id
+        );
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut physical = fixture.service();
+        physical.waker_slot = sibling.slot;
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    sibling.task,
+                    fixture.address,
+                    &saved,
+                    &mut physical,
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    entry.resume_checkpoint(|_| Ok(None)),
+                    Ok(NativeResume::RetrySavedSyscall | NativeResume::RetrySyscall)
+                ),
+                "the released edit replays its call"
+            );
+            assert!(entry.take_run_failure().is_none());
+        }
+        let edit_op = {
+            let replay = fixture
+                .zone
+                .record(sibling.record.id)
+                .object_wait_census()
+                .expect("the reselected record keeps its anonymous edit until the replay");
+            assert_eq!(
+                (replay.operation, replay.operation_generation),
+                (edit_op.operation, edit_op.operation_generation),
+                "the replay keeps the parked edit's exact operation"
+            );
+            replay
+        };
+
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    sibling.task,
+                    fixture.address,
+                    &saved,
+                    &mut physical,
+                )
+                .unwrap();
+            // Host work lands before the replayed call: the exception-entry
+            // CarrierWork service begins on the record that holds the edit.
+            let result = entry.begin_service(
+                ServiceOperation::CarrierWork {
+                    entry: OwnerEntry::Exception,
+                    demand: CarrierDemand::Work,
+                },
+                None,
+            );
+            let settled = entry.settle_service_exit(result);
+            let shown = match &settled {
+                Ok(NativeResume::Left(None)) => "Ok(Left(None))".to_string(),
+                Ok(_) => "Ok(<resume other than Left(None)>)".to_string(),
+                Err(error) => format!("Err({error:?})"),
+            };
+            assert!(
+                matches!(settled, Ok(NativeResume::Left(None))),
+                "the exception's CarrierWork service must not quarantine the parked edit: {shown}"
+            );
+            assert!(entry.take_run_failure().is_none());
+            assert!(entry.take_handoff_receipt().is_some());
+        }
+        assert_eq!(
+            fixture.zone.record(sibling.record.id).object_wait_census(),
+            Some(edit_op),
+            "the parked service must leave the anonymous edit's operation installed"
+        );
+
+        // The carrier completes the work and wakes the member.
+        let notice = sibling.task.service_notice.take().unwrap().unwrap();
+        {
+            let queue = fixture
+                .zone
+                .object_wait(
+                    ObjectWaitKey::native_service(sibling.record).unwrap(),
+                    &carrick_sched_core::ShortLockSpin,
+                    &|owned| {
+                        crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+                    },
+                )
+                .unwrap();
+            // SAFETY: the exact member's service queue authenticates its notice.
+            let ticket = unsafe {
+                ServiceCell::claim_notice(
+                    &sibling.control.service,
+                    notice,
+                    NonZeroU64::MIN,
+                    fixture.zone.record(sibling.record.id).identity(),
+                )
+            }
+            .unwrap();
+            assert!(ticket.complete(true).is_ok());
+            queue
+                .notify_object(
+                    sibling.slot,
+                    &mut carrick_sched_core::WakeEffects::default(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in_full(sibling.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap()
+                .record,
+            sibling.record.id
+        );
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    sibling.task,
+                    fixture.address,
+                    &saved,
+                    &mut physical,
+                )
+                .unwrap();
+            let resumed = entry.resume_checkpoint(|_| Ok(None));
+            assert!(
+                resumed.is_ok(),
+                "the exception service's resume failed: {:?}",
+                resumed.err()
+            );
+            assert!(entry.take_run_failure().is_none());
+        }
+        assert_eq!(
+            fixture.zone.record(sibling.record.id).object_wait_census(),
+            Some(edit_op),
+            "the completed service must leave the anonymous edit's operation installed"
+        );
+
+        // The edit then replays once and releases its operation.
+        assert!(
+            carrick_core::wait::complete_anonymous_edit_replay(
+                fixture.zone,
+                sibling.slot,
+                sibling.task.mm.key.load(Ordering::Acquire),
+            )
+            .unwrap(),
+            "the replay must consume its anonymous operation"
+        );
+        assert!(
+            !fixture
+                .zone
+                .record(sibling.record.id)
+                .has_object_operation(),
+            "the completed replay must release the anonymous operation token"
+        );
+    }
+
     #[test]
     fn anonymous_release_resumes_through_syscall_replay() {
         let fixture = native_exec_fixture();
