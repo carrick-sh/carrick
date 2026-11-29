@@ -682,25 +682,22 @@ pub struct ForkStockLoan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(u32)]
 pub enum ForkCapacityResource {
-    /// The borrowing execution already holds an unsettled loan (#3250).
-    PendingLoan = 1,
     /// No cold lifecycle record is left.
-    Lifecycle = 2,
+    Lifecycle = 1,
     /// Too few contiguous page-table pages for the child and parent.
-    Tables = 3,
+    Tables = 2,
     /// The loan id space is exhausted.
-    LoanIdentity = 4,
+    LoanIdentity = 3,
     /// No child address tag (ASID or untagged root) is free.
-    AddressTag = 5,
+    AddressTag = 4,
     /// The table ledger refused a page charge.
-    Ledger = 6,
+    Ledger = 5,
     /// No kernel control capacity is left.
-    Control = 7,
+    Control = 6,
 }
 
 impl ForkCapacityResource {
-    pub const ALL: [Self; 7] = [
-        Self::PendingLoan,
+    pub const ALL: [Self; 6] = [
         Self::Lifecycle,
         Self::Tables,
         Self::LoanIdentity,
@@ -713,7 +710,6 @@ impl ForkCapacityResource {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::PendingLoan => "PendingLoan",
             Self::Lifecycle => "Lifecycle",
             Self::Tables => "Tables",
             Self::LoanIdentity => "LoanIdentity",
@@ -1709,7 +1705,7 @@ mod tests {
             assert_eq!(ForkCapacityResource::ALL[resource.index()], resource);
         }
         assert_eq!(ForkStockRefusal::from_wire(3), None);
-        assert_eq!(ForkStockRefusal::from_wire(3 | (8 << 8)), None);
+        assert_eq!(ForkStockRefusal::from_wire(3 | (7 << 8)), None);
         assert_eq!(ForkStockRefusal::from_wire(4 | (2 << 8)), None);
     }
 
