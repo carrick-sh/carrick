@@ -804,6 +804,27 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
         false
     }
 
+    /// Back `[va, va + len)`, a hole of a high-VA mapping on its first
+    /// touch, with fresh private zero memory, and return its GPA. The
+    /// backend records the window against `va` so that
+    /// [`Self::release_first_touch_backing`] retires it. Only a backend that
+    /// answers [`Self::backs_high_va_first_touch`] implements it.
+    fn add_first_touch_backing(&mut self, _va: u64, _len: u64) -> Result<u64, TrapError> {
+        Err(TrapError::Hypervisor(
+            "backend does not back high-VA first touch".to_owned(),
+        ))
+    }
+
+    /// Called after every stage-1 edit that removes or replaces the leaves
+    /// of `[va, va + len)` in a first-touch range (munmap, `MADV_DONTNEED`,
+    /// `MAP_FIXED` reuse, a zeroing move, a host alias installed over it),
+    /// once the edit and its TLBI completed: no leaf names these VAs'
+    /// first-touch backing any more. A window none of whose VAs stays live
+    /// leaves stage 2, so churn never grows the alias arena (#3294).
+    fn release_first_touch_backing(&mut self, _va: u64, _len: u64) -> Result<(), TrapError> {
+        Ok(())
+    }
+
     /// Host mapping granule whose low address bits must match the file offset
     /// for a deferred private file view. Backends without a direct immutable
     /// file-view mapping return `None` and never advertise this lazy lane.

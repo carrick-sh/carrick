@@ -637,6 +637,19 @@ pub trait GuestMemory {
     /// reserved-page semantics — those are backing facts, not PROT_NONE.
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError>;
 
+    /// [`Self::read_bytes_raw`] of a range the caller holds as ONE live
+    /// private anonymous mapping (a relocation's validated source): a page
+    /// of it the guest never touched reads zero, as Linux's would, even
+    /// where the backend has not backed it yet. Never for a guest-supplied
+    /// buffer, whose absent page must still fault. Default: the raw read.
+    fn read_mapped_private_anonymous(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, MemoryError> {
+        self.read_bytes_raw(address, length)
+    }
+
     /// Backing-only write, no PROT_NONE gate. HVF additionally enforces the
     /// guest-visible WRITE permission here (a read-only mapping → EFAULT).
     fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError>;

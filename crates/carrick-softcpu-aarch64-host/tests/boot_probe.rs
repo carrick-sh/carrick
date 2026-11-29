@@ -2573,6 +2573,12 @@ fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
 /// production dispatch and assert Linux's result: the hinted mapping is
 /// placed, its first touch is served, and the store reads back.
 fn run_high_hint_mmap(shape: &str) {
+    run_high_hint_mmap_with_census(shape, None);
+}
+
+/// [`run_high_hint_mmap`], then, when `census` names one, assert the exact
+/// first-touch census the run ends with: `(windows, live bytes)`.
+fn run_high_hint_mmap_with_census(shape: &str, census: Option<(usize, u64)>) {
     let _carrier_lock = lock_soft_carrier_test();
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
@@ -2626,6 +2632,14 @@ fn run_high_hint_mmap(shape: &str) {
         stdout, expected,
         "high-hint {shape}: soft disagrees with Linux"
     );
+    let ended = carrick_softcpu_aarch64_host::sample_first_touch_census(&run.engine);
+    println!("high-hint {shape}: first-touch census at exit (windows, bytes) = {ended:?}");
+    if let Some(census) = census {
+        assert_eq!(
+            ended, census,
+            "high-hint {shape}: first-touch windows outlived their pages"
+        );
+    }
 }
 
 /// #2976 soft lane: a read/write anonymous mapping hinted above 1 TiB.
@@ -2693,6 +2707,16 @@ fn soft_cpu_high_hint_mmap_mremap_partly_touched_moves() {
 #[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
 fn soft_cpu_high_hint_mmap_mremap_dontunmap_keeps_zero_source() {
     run_high_hint_mmap("mremap-dontunmap");
+}
+
+/// #3294 stage-2 reclaim: 256 rounds of map, touch two pages and unmap the
+/// same high hint (every other round after `MADV_DONTNEED`) end holding
+/// exactly the final round's one touched page: one window, one page. Each
+/// munmap released its windows, so churn never grows the alias arena.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_high_hint_mmap_churn_holds_one_window() {
+    run_high_hint_mmap_with_census("churn", Some((1, 4096)));
 }
 
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and

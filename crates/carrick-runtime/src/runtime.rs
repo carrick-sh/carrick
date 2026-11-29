@@ -2480,6 +2480,13 @@ impl<M: CurrentMmMemory, T: SyscallTrap> GuestMemory for SplitView<'_, M, T> {
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         self.mem.read_bytes_raw(address, length)
     }
+    fn read_mapped_private_anonymous(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, MemoryError> {
+        self.mem.read_mapped_private_anonymous(address, length)
+    }
     fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         self.mem.write_bytes_raw(address, bytes)
     }

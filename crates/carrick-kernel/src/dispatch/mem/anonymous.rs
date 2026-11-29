@@ -2871,6 +2871,11 @@ impl MemView<'_> {
         let relocation = super::Relocation {
             source: source.start(),
             source_len: source.len(),
+            source_kind: if file_node {
+                super::RelocationSource::Other
+            } else {
+                super::RelocationSource::PrivateAnonymous
+            },
             destination: destination.start(),
             destination_len: destination.len(),
             copy_len: source.len().min(destination.len()),

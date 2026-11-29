@@ -2189,6 +2189,7 @@ impl<'a> MemView<'a> {
         let Relocation {
             source,
             source_len,
+            source_kind,
             destination,
             destination_len,
             copy_len,
@@ -2216,7 +2217,13 @@ impl<'a> MemView<'a> {
         let copied = if copy == 0 {
             Vec::new()
         } else {
-            match memory.read_bytes_raw(source, copy) {
+            let read = match source_kind {
+                RelocationSource::PrivateAnonymous => {
+                    memory.read_mapped_private_anonymous(source, copy)
+                }
+                RelocationSource::Other => memory.read_bytes_raw(source, copy),
+            };
+            match read {
                 Ok(bytes) => bytes,
                 Err(_) => return Err(rollback(self, memory, LINUX_EFAULT)),
             }
@@ -2327,11 +2334,23 @@ pub(in crate::dispatch::mem) enum MoveSource {
     KeepZeroed,
 }
 
+/// What the source of a relocation is, which decides how its untouched
+/// pages read.
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, PartialEq, Eq)]
+pub(in crate::dispatch::mem) enum RelocationSource {
+    /// One private anonymous mapping: a page never touched reads zero
+    /// ([`carrick_guest_mem::GuestMemory::read_mapped_private_anonymous`]).
+    PrivateAnonymous,
+    /// Anything else (a file view, shared memory): the raw read.
+    Other,
+}
+
 /// One `mremap` relocation for [`MemView::relocate_contents`].
 #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
 pub(in crate::dispatch::mem) struct Relocation {
     pub(in crate::dispatch::mem) source: u64,
     pub(in crate::dispatch::mem) source_len: u64,
+    pub(in crate::dispatch::mem) source_kind: RelocationSource,
     pub(in crate::dispatch::mem) destination: u64,
     pub(in crate::dispatch::mem) destination_len: u64,
     /// Bytes that exist to move (at most the smaller length).
