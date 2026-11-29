@@ -5500,23 +5500,32 @@ impl<V: Aarch64Vmm> carrick_hal::core_read::CoreMemorySource for Aarch64EngineCo
         <Self as GuestMemory>::read_bytes_raw(self, address, length)
     }
 
-    fn core_stage1_output(&self, va: GuestVa) -> Result<Option<Gpa>, MemoryError> {
+    fn core_stage1_output(&self, va: GuestVa) -> Result<LeafRead<Option<Gpa>>, MemoryError> {
         if self.protections.owner().map(|handle| handle.mm().raw()) != Some(self.mm_generation) {
             return Err(MemoryError::HostMap(
                 "owner memory incarnation mismatch".into(),
             ));
         }
         let va = va.raw();
-        // A leaf whose valid bit `munmap`/`PROT_NONE` cleared keeps its
-        // output; boot identity windows need no stage-1 translation at all.
-        Ok(self
-            .page_tables
-            .with_manager(|manager| manager.translate_retained_output(va))
-            .flatten()
-            .map(Gpa::new)
-            .or_else(|| {
-                (!carrick_mem::memory::needs_stage1_translation(va, 1)).then_some(Gpa::new(va))
-            }))
+        // A staged relink leaf also keeps an output, the frame its move has
+        // not committed yet: read the terminal leaf as settled or in flight
+        // before trusting any retained output (#3232).
+        let output = match self.page_tables.with_manager(|manager| {
+            ::carrick_mmu_core::aarch64::StableLeaf::read(
+                carrick_mmu_core::aarch64::terminal_descriptor(manager.debug_walk(va)),
+            )
+            // A leaf whose valid bit `munmap`/`PROT_NONE` cleared keeps
+            // its output.
+            .map(|_| manager.translate_retained_output(va))
+        }) {
+            Some(LeafRead::InFlight(release)) => return Ok(LeafRead::InFlight(release)),
+            Some(LeafRead::Settled(output)) => output,
+            None => None,
+        };
+        // Boot identity windows need no stage-1 translation at all.
+        Ok(LeafRead::Settled(output.map(Gpa::new).or_else(|| {
+            (!carrick_mem::memory::needs_stage1_translation(va, 1)).then_some(Gpa::new(va))
+        })))
     }
 
     fn read_core_backing(
@@ -9691,7 +9700,11 @@ mod transfer_service_tests {
             let excluded = spaces.raise_and_wait_for_editor(index, || {});
             let read = carrick_hal::core_read::read_core_bytes(&engine, &excluded, staged.dst, 16);
             assert!(
-                read.is_err(),
+                matches!(
+                    read,
+                    Err(carrick_hal::core_read::CoreReadError::StagedUnderExclusion { va })
+                        if va == GuestVa::new(staged.dst)
+                ),
                 "a staged relink leaf read as settled: {read:?}"
             );
             assert_eq!(

@@ -3953,8 +3953,13 @@ pub(crate) mod tests {
         fn core_stage1_output(
             &self,
             va: carrick_guest_mem::GuestVa,
-        ) -> Result<Option<carrick_guest_mem::Gpa>, carrick_guest_mem::MemoryError> {
-            Ok(Some(carrick_guest_mem::Gpa::new(va.raw())))
+        ) -> Result<
+            carrick_guest_arch::LeafRead<Option<carrick_guest_mem::Gpa>>,
+            carrick_guest_mem::MemoryError,
+        > {
+            Ok(carrick_guest_arch::LeafRead::Settled(Some(
+                carrick_guest_mem::Gpa::new(va.raw()),
+            )))
         }
 
         fn read_core_backing(
