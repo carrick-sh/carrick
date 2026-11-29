@@ -548,9 +548,7 @@ impl GuestMemory for Stage1MmapMemory {
 impl CurrentMmMemory for Stage1MmapMemory {}
 
 fn anonymous_mapping_retires_prepared_backing(flags: u64, prot: u64) {
-    use carrick_mmu_core::aarch64::{
-        El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state,
-    };
+    use carrick_mmu_core::aarch64::{El1PrivateLeafState, GuestLeafPublication};
     let dispatcher = SyscallDispatcher::new();
     let registry =
         crate::thread::ThreadRegistry::new(crate::thread::ThreadId::synthetic_for_tests(1000));
@@ -574,7 +572,10 @@ fn anonymous_mapping_retires_prepared_backing(flags: u64, prot: u64) {
         .unwrap();
     let target = base + LINUX_PAGE_SIZE;
     assert_eq!(
-        el1_private_leaf_state(memory.terminal_descriptor(target)),
+        carrick_mmu_core::aarch64::StableLeaf::read(memory.terminal_descriptor(target))
+            .settled()
+            .expect("settled leaf")
+            .private_leaf_state(),
         El1PrivateLeafState::Prepared
     );
     let neighbor = memory.terminal_descriptor(target + LINUX_PAGE_SIZE);
