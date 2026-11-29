@@ -169,15 +169,11 @@ impl Kernel {
 
         if target.container().pid_root() == Some(target_task)
             && signal.is_some_and(|signal| {
-                (crate::namespace::pid::is_init_protected_default_signal(signal.raw())
-                    || matches!(
-                        signal.raw(),
-                        carrick_abi::LINUX_SIGTSTP
-                            | carrick_abi::LINUX_SIGTTIN
-                            | carrick_abi::LINUX_SIGTTOU
-                    ))
-                    && target_sighand.disposition(signal)
-                        == crate::kernel::objects::SignalDisposition::Default
+                crate::namespace::pid::init_discards_default_signal(
+                    signal.raw(),
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
+                ) && target_sighand.disposition(signal)
+                    == crate::kernel::objects::SignalDisposition::Default
                     && !target.accepts_unhandled_signal(signal)
             })
         {
@@ -736,7 +732,10 @@ impl Kernel {
             Arc::clone(&record.task)
         };
         if task.container().pid_root() == Some(target)
-            && crate::namespace::pid::is_init_protected_default_signal(signal.raw())
+            && crate::namespace::pid::init_discards_default_signal(
+                signal.raw(),
+                carrick_signal_core::policy::SignalOrigin::Ancestor,
+            )
             && task.shared().sighand().disposition(signal)
                 == crate::kernel::objects::SignalDisposition::Default
             && !task.accepts_unhandled_signal(signal)

@@ -1844,8 +1844,8 @@ impl<'a> SignalView<'a> {
             // BEFORE the self-target fast path: a default-lethal signal to the
             // guest init (bootstrap pid 1) that the init has no handler for is
             // dropped (the call still returns success — Linux delivers nothing
-            // but does not error). SIGKILL/SIGSTOP always act and are excluded by
-            // `is_init_protected_default_signal`. When THIS process is the init we
+            // but does not error). A member's SIGKILL/SIGSTOP is discarded too:
+            // only an ancestor forces them (`init_discards_default_signal`). When THIS process is the init we
             // can consult its own handler table; a forked descendant cannot see
             // the init's table on this path, so a default-lethal unhandled-by-the-
             // sender signal to pid 1 is dropped (the common, Linux-correct case).
@@ -1853,7 +1853,10 @@ impl<'a> SignalView<'a> {
             // handles the logical init, so this guard is a no-op there.
             if signum != 0
                 && pid == LINUX_BOOTSTRAP_PID as i64
-                && crate::namespace::pid::is_init_protected_default_signal(signum as i32)
+                && crate::namespace::pid::init_discards_default_signal(
+                    signum as i32,
+                    carrick_signal_core::policy::SignalOrigin::Namespace,
+                )
                 && this.registered_signal_handler(cx.kernel, signum as i32).is_none()
                 && !this.signal_is_ignored(cx.kernel, signum as i32)
             {
@@ -1889,7 +1892,7 @@ impl<'a> SignalView<'a> {
             }
             // pid-1 protection (§5.4, pid_namespaces(7)): a default-lethal
             // signal sent to the ns-init by another ns member is DROPPED unless
-            // the init installed a handler (SIGKILL/SIGSTOP always act). The
+            // the init installed a handler (a member's SIGKILL/SIGSTOP too). The
             // call still returns success — Linux delivers nothing but does not
             // error. `pid` is the translated host pid here.
             if pid > 0

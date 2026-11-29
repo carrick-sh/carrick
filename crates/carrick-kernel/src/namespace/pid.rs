@@ -739,56 +739,25 @@ pub fn init_handles(signum: i32) -> bool {
     }
 }
 
-/// Whether `signum` is a signal pid-1 is protected from when UNHANDLED, i.e. a
-/// default-lethal signal that is NOT the always-unblockable SIGKILL/SIGSTOP
-/// (those always act on pid 1). Used by the kill path to apply pid-1 semantics
-/// even on the non-namespaced OCI path where `region()` is absent but the guest
-/// still presents itself AS the container init (bootstrap pid 1): a default-
-/// lethal, unhandled signal pid-1 sends to ITSELF is dropped, matching Linux
-/// (init never gets the default action for an unhandled signal). The caller
-/// supplies the "is there a handler" check (the dispatcher's own handler table).
-pub fn is_init_protected_default_signal(signum: i32) -> bool {
-    if signum == 9 || signum == 19 {
-        return false;
-    }
-    is_default_lethal(signum)
-}
-
-/// The signals whose default action terminates the process and which pid-1 is
-/// protected from when unhandled (`pid_namespaces(7)`: pid 1 only gets signals
-/// it has a handler for, plus the always-unblockable SIGKILL/SIGSTOP which are
-/// NOT in this set). Linux signal numbers.
-fn is_default_lethal(signum: i32) -> bool {
-    // SIGHUP(1) SIGINT(2) SIGQUIT(3) SIGILL(4) SIGABRT(6) SIGFPE(8) SIGUSR1(10)
-    // SIGSEGV(11) SIGUSR2(12) SIGPIPE(13) SIGALRM(14) SIGTERM(15) SIGBUS(7)
-    // SIGTRAP(5) SIGSYS(31) SIGVTALRM(26) SIGPROF(27) SIGXCPU(24) SIGXFSZ(25)
-    // SIGSTKFLT(16) SIGIO(29) SIGPWR(30). SIGCHLD/SIGURG/SIGWINCH/SIGCONT have a
-    // non-lethal default (ignore/continue) and are not "lethal". SIGKILL(9) and
-    // SIGSTOP(19) are handled by the caller (never dropped for pid 1).
-    matches!(
-        signum,
-        1 | 2
-            | 3
-            | 4
-            | 5
-            | 6
-            | 7
-            | 8
-            | 10
-            | 11
-            | 12
-            | 13
-            | 14
-            | 15
-            | 16
-            | 24
-            | 25
-            | 26
-            | 27
-            | 29
-            | 30
-            | 31
-    )
+/// Whether the namespace init discards a `signum` it has left at SIG_DFL,
+/// sent from `origin` (`pid_namespaces(7)`). This adapts the one rule,
+/// `carrick_signal_core::policy::namespace_init_discards`, which the ring
+/// applies too; the caller has checked that the init has no handler and does
+/// not ignore the signal. Used by the kill path also on the non-namespaced OCI
+/// path, where `region()` is absent but the guest still presents itself as
+/// the container init (bootstrap pid 1).
+pub fn init_discards_default_signal(
+    signum: i32,
+    origin: carrick_signal_core::policy::SignalOrigin,
+) -> bool {
+    carrick_signal_core::policy::Signal::from_number(signum).is_some_and(|signal| {
+        carrick_signal_core::policy::namespace_init_discards(
+            carrick_signal_core::policy::PidNamespaceRole::Init,
+            signal,
+            carrick_signal_core::policy::Disposition::Default,
+            origin,
+        )
+    })
 }
 
 /// Whether a signal `signum` sent (by an in-ns member) to host pid `target`
@@ -802,15 +771,14 @@ pub fn should_drop_signal_to_init(target_host_pid: u32, signum: i32) -> bool {
     if r.init_host_pid() != target_host_pid {
         return false;
     }
-    // SIGKILL(9)/SIGSTOP(19) always act on pid 1 from within the ns (Linux
-    // delivers these regardless of handler — they can't be caught/ignored).
-    if signum == 9 || signum == 19 {
-        return false;
-    }
-    // Only default-lethal signals are dropped; a non-lethal-default signal
-    // (SIGCHLD etc.) is harmless to deliver. Drop iff lethal-default AND the
-    // init installed no handler.
-    is_default_lethal(signum) && !init_handles(signum)
+    // A member's signal reaches the init only through a handler; SIGKILL and
+    // SIGSTOP have none, so they are discarded too (only an ancestor forces
+    // them). A default-ignore or default-continue signal has nothing to drop.
+    !init_handles(signum)
+        && init_discards_default_signal(
+            signum,
+            carrick_signal_core::policy::SignalOrigin::Namespace,
+        )
 }
 
 /// Whether the namespace record marks `host_pid`'s parent as dead, so its
