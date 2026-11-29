@@ -79,6 +79,7 @@ carrick-host-bsd = { path = "../carrick-host-bsd" }
 cc = "1"
 
 [dev-dependencies]
+carrick-guest-arch = { path = "../carrick-guest-arch", features = ["test-support"] }
 # Test accessors of the moved code-content witness (`icache_publications`,
 # `visited_pages`).
 carrick-aarch64 = { path = "../carrick-aarch64", features = ["test-support"] }

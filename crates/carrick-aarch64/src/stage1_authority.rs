@@ -2379,8 +2379,7 @@ pub(crate) mod tests {
             ));
             assert_eq!(
                 carrick_mmu_core::aarch64::StableLeaf::read(descriptor)
-                    .settled()
-                    .expect("settled leaf")
+                    .settled_in_test()
                     .permits_host_buffer(LeafAccess::Write),
                 can_copyout
             );
@@ -4029,8 +4028,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             carrick_mmu_core::aarch64::StableLeaf::read(leaf)
-                .settled()
-                .expect("settled leaf")
+                .settled_in_test()
                 .private_leaf_state(),
             El1PrivateLeafState::Prepared
         );

@@ -15630,8 +15630,7 @@ fn native_descriptor_argument_witness(
             let descriptor = fixture.tables.words[1536].load(Ordering::Acquire);
             assert!(
                 carrick_mmu_core::aarch64::StableLeaf::read(descriptor)
-                    .settled()
-                    .expect("settled leaf")
+                    .settled_in_test()
                     .is_prepared_private()
             );
             assert_ne!(

@@ -3067,7 +3067,7 @@ impl TransferGrantAuthorities {
                         terminal_descriptor(walk),
                     ) {
                         LeafRead::Settled(leaf) => leaf,
-                        LeafRead::InFlight => return ResidencyCensusClass::Unknown,
+                        LeafRead::InFlight(_) => return ResidencyCensusClass::Unknown,
                     };
                     if retained != Some(ipa) || leaf.is_retired() {
                         return ResidencyCensusClass::Unapplied;

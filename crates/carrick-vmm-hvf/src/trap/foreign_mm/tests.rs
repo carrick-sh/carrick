@@ -6217,15 +6217,13 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
             .unwrap();
         assert!(
             carrick_mmu_core::aarch64::StableLeaf::read(leaf)
-                .settled()
-                .expect("settled leaf")
+                .settled_in_test()
                 .is_fork_cow(),
             "fixture must carry actual private COW authority: {leaf:#x}"
         );
         assert!(
             !carrick_mmu_core::aarch64::StableLeaf::read(leaf)
-                .settled()
-                .expect("settled leaf")
+                .settled_in_test()
                 .may_write(),
             "read-only vvar must carry no Linux write intent: {leaf:#x}"
         );

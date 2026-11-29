@@ -2060,8 +2060,7 @@ fn composed_native_supply_with_prepared(
                 carrick_mmu_core::aarch64::StableLeaf::read(
                     fixture.tables.words[1536].load(Ordering::Relaxed)
                 )
-                .settled()
-                .expect("settled leaf")
+                .settled_in_test()
                 .is_prepared_private()
             );
         }
@@ -2077,8 +2076,7 @@ fn composed_native_supply_with_prepared(
                 carrick_mmu_core::aarch64::StableLeaf::read(
                     fixture.tables.words[1536].load(Ordering::Relaxed)
                 )
-                .settled()
-                .expect("settled leaf")
+                .settled_in_test()
                 .is_prepared_private()
             );
         }
