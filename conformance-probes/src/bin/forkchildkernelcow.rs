@@ -1,17 +1,23 @@
-//! #2976: the kernel writes into a forked child's inherited copy-on-write
-//! pages. The parent writes every page of an anonymous map, then forks. The
-//! child has not written the map since the fork, so each page is still
-//! shared copy-on-write when the kernel writes it: `clock_gettime` copies a
-//! `timespec` into each 64 KiB chunk, and a handled `SA_ONSTACK` SIGUSR1
-//! writes its signal frame onto an alternate stack in the same map (Go's
-//! runtime makes the kernel do both: a `wait4` rusage and a preemption
-//! signal on the gsignal stack). Linux copies each page as the kernel
-//! writes it, so every copy answers 0, the handler runs, and the parent's
-//! bytes stay its own.
+//! #2976: the kernel writes into a process's own copy-on-write pages after
+//! it forks. Go's toolchain does this: the `go` tool forks its compile
+//! children while the kernel writes a `wait4` rusage and preemption-signal
+//! frames onto gsignal stacks in its heap.
 //!
-//! On arm64 HVF main the in-kernel copy-on-write supply refuses every MM but
-//! the root: once the child's grant pool drains, a copy answers EFAULT and
-//! the frame write forces SIGSEGV (Go's `sigcode=128` in `runtime.usleep`).
+//! The process writes every page of an anonymous map, installs an
+//! alternate stack in that map with an `SA_ONSTACK` SIGUSR1 handler, and
+//! forks a holder child that stays alive. The fork shares every page
+//! copy-on-write. Then the kernel writes into the parent's shared pages:
+//! `clock_gettime` copies a `timespec` into each 64 KiB chunk, once inside
+//! a page and once across the boundary of two shared pages (the copy needs
+//! the later page too), and the signal frame goes onto the alternate stack,
+//! with no user write in between. Linux copies each page as the kernel writes it: every copy
+//! answers 0, the handler runs, and the holder still sees the bytes from
+//! before the fork.
+//!
+//! On arm64 HVF main the in-kernel copy-on-write supply refuses every MM
+//! but the root. The copies answer EFAULT, and the frame write forces
+//! SIGSEGV, so the process dies with nothing reported (Go's `sigcode=128`
+//! crash in `runtime.usleep`).
 //!
 //! Deterministic: counts, errnos and booleans only.
 
@@ -20,7 +26,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 const CHUNK: usize = 64 * 1024;
 const COPIES: usize = 64;
-const PARENT_BYTE: u8 = 0xa5;
+const BEFORE_FORK: u8 = 0xa5;
+/// A 16-byte `timespec` here spans the end of a chunk's second page and the
+/// start of its third.
+const STRADDLE: usize = 2 * 4096 - 8;
 
 static HANDLED: AtomicBool = AtomicBool::new(false);
 
@@ -46,59 +55,26 @@ fn receive(fd: libc::c_int) -> Option<u64> {
     Some(u64::from_ne_bytes(bytes))
 }
 
-/// `clock_gettime` into each chunk at `offset`: (failures, first errno).
-fn copy_out_all(base: *mut u8, offset: usize) -> (u64, u64) {
-    let mut failures = 0u64;
-    let mut first_errno = 0u64;
-    for index in 0..COPIES {
-        // The parent's byte at offset 0 shares each copied page.
-        let target = unsafe { base.add(index * CHUNK + offset) };
-        let rc = unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_MONOTONIC, target) };
-        if rc != 0 {
-            failures += 1;
-            if first_errno == 0 {
-                first_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u64;
-            }
-        }
-    }
-    (failures, first_errno)
+/// Every page still holds what was written before the fork, and the bytes
+/// the parent's kernel wrote after it are zero here.
+fn holds_pre_fork_bytes(base: *const u8, len: usize) -> bool {
+    (0..len)
+        .step_by(4096)
+        .all(|offset| unsafe { base.add(offset).read_volatile() } == BEFORE_FORK)
+        && (0..COPIES).all(|index| {
+            [8, STRADDLE].into_iter().all(|offset| {
+                (offset..offset + 16)
+                    .filter(|byte| byte % 4096 != 0)
+                    .all(|byte| unsafe { base.add(index * CHUNK + byte).read_volatile() } == 0)
+            })
+        })
 }
 
-/// The child's kernel writes. Each result is sent before the next step, so
-/// a forced SIGSEGV leaves what came before it in the pipe.
-fn child(base: *mut u8, report: libc::c_int) -> ! {
-    // Built before any kernel write: the frame below meets the pool the
-    // second pass leaves, with no user write of this child in between.
-    // The alternate stack is the map's last two chunks, written only by the
-    // parent before the fork.
-    let stack = libc::stack_t {
-        ss_sp: unsafe { base.add((COPIES + 1) * CHUNK) }.cast(),
-        ss_flags: 0,
-        ss_size: 2 * CHUNK,
-    };
-    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
-    action.sa_sigaction = on_usr1 as *const () as usize;
-    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-
-    let (failures, first_errno) = copy_out_all(base, 8);
-    send(report, failures);
-    send(report, first_errno);
-
-    // A second pass at offset 24 copies only pages the first left shared,
-    // then the frame is written straight away.
-    let _ = copy_out_all(base, 24);
-    let stack_set = unsafe { libc::sigaltstack(&stack, core::ptr::null_mut()) } == 0;
-    let handler_set =
-        unsafe { libc::sigaction(libc::SIGUSR1, &action, core::ptr::null_mut()) } == 0;
-    if stack_set && handler_set {
-        // The calling thread by its tid, so the signal names no process id.
-        unsafe { libc::syscall(libc::SYS_tkill, tid, libc::SIGUSR1) };
-    }
-    send(
-        report,
-        u64::from(stack_set && handler_set && HANDLED.load(Ordering::SeqCst)),
-    );
+/// The holder keeps a second live process sharing the pages. It checks them
+/// once the parent has written, then reports.
+fn holder(base: *const u8, len: usize, go: libc::c_int, report: libc::c_int) -> ! {
+    let _ = receive(go);
+    send(report, u64::from(holds_pre_fork_bytes(base, len)));
     unsafe { libc::_exit(0) }
 }
 
@@ -120,52 +96,86 @@ fn main() {
         return;
     }
     let base = map.cast::<u8>();
-    // Resident and written before the fork, so every page the child's
-    // kernel writes is shared copy-on-write.
     for offset in (0..len).step_by(4096) {
-        unsafe { base.add(offset).write_volatile(PARENT_BYTE) };
+        unsafe { base.add(offset).write_volatile(BEFORE_FORK) };
     }
-    let mut fds = [0i32; 2];
-    let pipe_ok = unsafe { libc::pipe(fds.as_mut_ptr()) } == 0;
+    // The alternate stack is the map's last two chunks; the fork shares
+    // its pages, and nothing writes them before the frame does.
+    let stack = libc::stack_t {
+        ss_sp: unsafe { base.add((COPIES + 1) * CHUNK) }.cast(),
+        ss_flags: 0,
+        ss_size: 2 * CHUNK,
+    };
+    let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+    action.sa_sigaction = on_usr1 as *const () as usize;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    let stack_set = unsafe { libc::sigaltstack(&stack, core::ptr::null_mut()) } == 0;
+    let handler_set =
+        unsafe { libc::sigaction(libc::SIGUSR1, &action, core::ptr::null_mut()) } == 0;
+    let mut go = [0i32; 2];
+    let mut back = [0i32; 2];
+    let pipes_ok =
+        unsafe { libc::pipe(go.as_mut_ptr()) == 0 && libc::pipe(back.as_mut_ptr()) == 0 };
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        unsafe { libc::close(fds[0]) };
-        child(base, fds[1]);
+        holder(base, len, go[0], back[1]);
     }
-    unsafe { libc::close(fds[1]) };
-    let copy_failures = receive(fds[0]);
-    let copy_errno = receive(fds[0]);
-    let handler_ran = receive(fds[0]);
+
+    // The kernel's writes into the parent's shared pages, with no user write
+    // in between: a pass that drains the parent's copy-on-write grants
+    // leaves none for the frame.
+    let mut copy_failures = 0u64;
+    let mut copy_errno = 0u64;
+    let mut straddle_failures = 0u64;
+    for (offset, failures) in [(8, &mut copy_failures), (STRADDLE, &mut straddle_failures)] {
+        for index in 0..COPIES {
+            let target = unsafe { base.add(index * CHUNK + offset) };
+            let rc =
+                unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_MONOTONIC, target) };
+            if rc != 0 {
+                *failures += 1;
+                if copy_errno == 0 {
+                    copy_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u64;
+                }
+            }
+        }
+    }
+    // The calling thread by its tid, so the signal names no process id.
+    unsafe { libc::syscall(libc::SYS_tkill, tid, libc::SIGUSR1) };
+    let handler_ran = HANDLED.load(Ordering::SeqCst);
+
+    send(go[1], 1);
+    let holder_kept_pre_fork_bytes = receive(back[0]) == Some(1);
     let mut status = 0;
     let reaped = pid > 0 && unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
-    let child_signal = if reaped && libc::WIFSIGNALED(status) {
-        libc::WTERMSIG(status)
-    } else {
-        0
-    };
-    let child_exit = if reaped && libc::WIFEXITED(status) {
+    let holder_exit = if reaped && libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {
         -1
     };
-    // Two live processes: the child's kernel writes were private copies.
-    let parent_bytes_kept = (0..len)
-        .step_by(4096)
-        .all(|offset| unsafe { base.add(offset).read_volatile() } == PARENT_BYTE)
-        && (0..COPIES).all(|index| {
-            (8..40).all(|byte| unsafe { base.add(index * CHUNK + byte).read_volatile() } == 0)
-        });
+    // The parent's own copies landed in its pages: a `timespec` from the
+    // monotonic clock is never all zero.
+    let parent_copies_landed = (0..COPIES).all(|index| {
+        [8, STRADDLE].into_iter().all(|offset| {
+            (offset..offset + 16)
+                .any(|byte| unsafe { base.add(index * CHUNK + byte).read_volatile() } != 0)
+        })
+    });
     report!(
         map_ok = map_ok,
-        pipe_ok = pipe_ok,
+        pipes_ok = pipes_ok,
+        altstack_set = stack_set,
+        handler_set = handler_set,
         copies = COPIES,
-        // Linux: Some(0) and Some(0). Main: failures > 0, errno 14 (EFAULT).
-        copy_failures = format!("{copy_failures:?}"),
-        copy_errno = format!("{copy_errno:?}"),
-        // Linux: Some(1). Main: None (the frame write forced SIGSEGV).
-        handler_ran = format!("{handler_ran:?}"),
-        child_signal = child_signal,
-        child_exit = child_exit,
-        parent_bytes_kept = parent_bytes_kept,
+        // Linux: 0 and 0. Main: the process dies at the frame below first.
+        copy_failures = copy_failures,
+        straddle_failures = straddle_failures,
+        copy_errno = copy_errno,
+        parent_copies_landed = parent_copies_landed,
+        // Linux: true. Main: the frame write forced SIGSEGV (exit 139).
+        handler_ran = handler_ran,
+        holder_kept_pre_fork_bytes = holder_kept_pre_fork_bytes,
+        holder_exit = holder_exit,
     );
 }
