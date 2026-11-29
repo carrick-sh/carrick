@@ -317,7 +317,7 @@ impl StableLeaf {
     /// `InFlight` for a relink-staged leaf, else the settled word.
     pub fn read(descriptor: u64) -> crate::LeafRead<LeafWord> {
         if terminal_descriptor_is_relink_staged(descriptor) {
-            crate::LeafRead::InFlight
+            crate::LeafRead::InFlight(crate::LeafMoveRelease::of_staged_leaf())
         } else {
             crate::LeafRead::Settled(LeafWord(descriptor))
         }
@@ -7022,11 +7022,14 @@ mod tests {
                 crate::LeafRead::Settled(LeafWord(word))
             );
             let staged = stage_relink_word(word);
-            assert_eq!(StableLeaf::read(staged), crate::LeafRead::InFlight);
+            assert_eq!(
+                StableLeaf::read(staged),
+                crate::LeafRead::InFlight(crate::LeafMoveRelease::of_staged_leaf())
+            );
             let exposed = expose_relink_word(staged).unwrap();
             assert_eq!(
-                StableLeaf::read(exposed).settled().map(LeafWord::raw),
-                Some(word)
+                StableLeaf::read(exposed).map(LeafWord::raw),
+                crate::LeafRead::Settled(word)
             );
         }
     }

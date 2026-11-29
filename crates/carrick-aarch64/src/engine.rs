@@ -2966,7 +2966,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         let descriptor = carrick_mmu_core::aarch64::terminal_descriptor(walk);
         match ::carrick_mmu_core::aarch64::StableLeaf::read(descriptor) {
             LeafRead::Settled(leaf) => leaf.permits_host_buffer(access),
-            LeafRead::InFlight => true,
+            LeafRead::InFlight(_) => true,
         }
     }
 
@@ -3065,7 +3065,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         .is_some_and(|word| {
                             match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
                                 LeafRead::Settled(leaf) => leaf.is_absent() || leaf.is_retired(),
-                                LeafRead::InFlight => false,
+                                LeafRead::InFlight(_) => false,
                             }
                         })
                 },
@@ -3099,7 +3099,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                         leaf.is_prepared_private(),
                         leaf.permits_host_buffer(carrick_mmu_core::aarch64::LeafAccess::Write),
                     ),
-                    LeafRead::InFlight => (false, true),
+                    LeafRead::InFlight(_) => (false, true),
                 },
                 None => (false, true),
             };
@@ -3154,7 +3154,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     && descriptor(self).is_some_and(|word| {
                         match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
                             LeafRead::Settled(leaf) => leaf.is_prepared_private(),
-                            LeafRead::InFlight => false,
+                            LeafRead::InFlight(_) => false,
                         }
                     })
                 {
@@ -3219,7 +3219,7 @@ fn prevalidate_host_write_page(
     let leaf = match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
         LeafRead::Settled(leaf) => leaf,
         // The copy takes the exact-MM editor before using this leaf.
-        LeafRead::InFlight => return true,
+        LeafRead::InFlight(_) => return true,
     };
     let permits = leaf.permits_host_buffer(carrick_mmu_core::aarch64::LeafAccess::Write);
     if (leaf.is_absent() || leaf.is_retired() || (leaf.is_prepared_private() && permits))
@@ -7312,7 +7312,7 @@ mod tests {
         let staged = (1_u64 << 60) | 0x8000;
         assert_eq!(
             ::carrick_mmu_core::aarch64::StableLeaf::read(staged),
-            LeafRead::InFlight
+            LeafRead::InFlight(::carrick_mmu_core::LeafMoveRelease::of_staged_leaf())
         );
         assert!(prevalidate_host_write_page(
             Some(staged),

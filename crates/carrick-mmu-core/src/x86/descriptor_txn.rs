@@ -729,7 +729,7 @@ impl StableLeaf {
     /// `InFlight` for a relink-staged leaf, else the settled word.
     pub fn read(entry: u64) -> crate::LeafRead<LeafWord> {
         if relink_staged(entry) {
-            crate::LeafRead::InFlight
+            crate::LeafRead::InFlight(crate::LeafMoveRelease::of_staged_leaf())
         } else {
             crate::LeafRead::Settled(LeafWord(entry))
         }
