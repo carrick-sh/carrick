@@ -931,16 +931,20 @@ fn native_hold_races_driver_cpu_publication() {
 /// thread first leaves the migration nothing to put back, and nothing is
 /// published for it.
 ///
-/// The ledger judges only what the actors report, so the model also checks
+/// The ledger judges only what the actors report, so the model also records
 /// the production outcome itself: a scan that sleeps while the thread is
 /// queued and no vector was sent to it is the #3053 lost wake. It is
-/// recorded in [`MIGRATION_LOST_WAKE`] before the ledger's end check, so
-/// the mutant's test can require that the I1 it sees is that outcome.
-fn migration_vs_idle_scan() {
+/// recorded in [`MIGRATION_LOST_WAKE`] for the ledger's end check and
+/// cleared once that check passes, so the mutant's test can require that
+/// the execution its I1 failed ended in that outcome. (It is a record, not
+/// an assertion: the ghost publication follows `migrate_queued`'s return,
+/// so a scan that runs entirely after it probes the later epoch, and the
+/// ledger, not the record, is the judge.)
+fn migration_vs_idle_scan(judge: Judge) {
     // Two preemptions reach the lost wake (the migration pops, the scan
     // runs and sleeps, the migration puts back); a third leaves the
     // exhaustive run past the loom timeout.
-    model_composed(|| {
+    model_composed(move || {
         let zone = zone();
         let thief = SlotId::new(1);
         for (slot, cpu) in [(SLOT, 0u32), (thief, 1u32)] {
@@ -979,47 +983,90 @@ fn migration_vs_idle_scan() {
             if scan_zone
                 .take_idle_work(thief, &OwedPasses::new())
                 .is_some()
-                || !scan_zone.enter_idle(thief, true, &OwedPasses::new())
             {
-                return false;
+                return Scan::Took;
             }
-            irq.halt(me)
+            if !scan_zone.enter_idle(thief, true, &OwedPasses::new()) {
+                return Scan::Refused;
+            }
+            if irq.halt(me) {
+                Scan::Slept
+            } else {
+                Scan::Woke
+            }
         });
         let mut effects = WakeEffects::default();
         zone.migrate_queued(SLOT, &mut effects);
         let kicked = effects.sgi_slots().any(|slot| slot == thief);
-        // Queued again (here or on the thief), or kicked for: published for
-        // the scan, and the vectors the migration owes are sent.
+        // Each vector the migration owes is a publication on its target's
+        // wait, then its send. A thread queued again with no vector for the
+        // scan is still published for it: the put-back made it visible.
         let irq = ModelIrq::new(&ledger);
-        if kicked || matches!(zone.record(record).claim(), Claim::Queued { .. }) {
-            ledger.publish(SLOT.index(), ModelIrq::wait(thief.index()));
-        }
         for slot in effects.sgi_slots() {
+            ledger.publish(SLOT.index(), ModelIrq::wait(slot.index()));
             irq.send(slot.index());
         }
-        let slept = scanner.join().unwrap();
-        let queued = matches!(zone.record(record).claim(), Claim::Queued { .. });
-        if slept && queued && !kicked {
-            MIGRATION_LOST_WAKE.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !kicked && matches!(zone.record(record).claim(), Claim::Queued { .. }) {
+            ledger.publish(SLOT.index(), ModelIrq::wait(thief.index()));
         }
-        ledger.finish();
-        assert!(
-            !(slept && queued && !kicked),
-            "the idle slot sleeps with no kick while {:?} waits",
+        let scan = scanner.join().unwrap();
+        let queued = zone.slot(SLOT).queued() + zone.slot(thief).queued();
+        // Conservation: the thread is on exactly one run queue, or the scan
+        // took it.
+        assert_eq!(
+            queued + usize::from(scan == Scan::Took),
+            1,
+            "the thread was lost or duplicated: {:?}, {scan:?}",
             zone.record(record).claim()
         );
+        let slept = scan == Scan::Slept;
+        MIGRATION_LOST_WAKE.store(
+            slept && queued == 1 && !kicked,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        ledger.finish();
+        MIGRATION_LOST_WAKE.store(false, std::sync::atomic::Ordering::SeqCst);
+        if judge == Judge::LedgerAndOutcome {
+            // Main's outcome check (#3086): a scan that slept was kicked.
+            assert!(
+                !slept || kicked,
+                "the idle slot sleeps with no kick while {:?} waits on slot 0",
+                zone.record(record).claim()
+            );
+        }
     });
 }
 
-/// Set by [`migration_vs_idle_scan`] when an execution ends in the #3053
-/// lost wake (the scan asleep, the thread queued, no vector sent to it).
-/// A std atomic: it is the test's own observation, outside the model.
+/// How the scan's pass ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scan {
+    Took,
+    Refused,
+    Slept,
+    Woke,
+}
+
+/// Which checks judge an execution of [`migration_vs_idle_scan`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Judge {
+    /// The ledger's I1 only: what the mutant's I1 kill is measured on.
+    Ledger,
+    /// The ledger, then main's outcome check (`!slept || kicked`), which
+    /// also sees a lost wake whose ghost publication came after the scan's
+    /// probe (the scan ran wholly after `migrate_queued` returned).
+    LedgerAndOutcome,
+}
+
+/// Set by [`migration_vs_idle_scan`] while the ledger judges an execution
+/// that ended in the #3053 lost wake (the scan asleep, the thread queued,
+/// no vector sent to it); it stays set only if that judgment failed. A std
+/// atomic: it is the test's own observation, outside the model.
 static MIGRATION_LOST_WAKE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[test]
 fn migration_and_idle_scan_never_lose_the_queued_thread() {
-    migration_vs_idle_scan();
+    migration_vs_idle_scan(Judge::LedgerAndOutcome);
 }
 
 /// Mutant S1 (#3061): with the put-back's kick gone, the model fails, on
@@ -1030,7 +1077,9 @@ fn migration_and_idle_scan_never_lose_the_queued_thread() {
 fn put_back_with_no_kick_is_killed_by_i1() {
     MIGRATION_LOST_WAKE.store(false, std::sync::atomic::Ordering::SeqCst);
     let payload = std::panic::catch_unwind(|| {
-        carrick_model::mutant::with(Mutant::PutBackNoKick, migration_vs_idle_scan)
+        carrick_model::mutant::with(Mutant::PutBackNoKick, || {
+            migration_vs_idle_scan(Judge::Ledger)
+        })
     })
     .expect_err("mutant PutBackNoKick survived the migration/idle-scan model");
     let message = payload
@@ -1045,6 +1094,27 @@ fn put_back_with_no_kick_is_killed_by_i1() {
     assert!(
         MIGRATION_LOST_WAKE.load(std::sync::atomic::Ordering::SeqCst),
         "the I1 came from an execution that did not end in the lost wake"
+    );
+}
+
+/// Mutant S1 under the full judgment: the ledger or main's outcome check
+/// fails it, with one of their two messages and nothing else.
+#[test]
+fn put_back_with_no_kick_fails_the_ledger_or_the_outcome_check() {
+    let payload = std::panic::catch_unwind(|| {
+        carrick_model::mutant::with(Mutant::PutBackNoKick, || {
+            migration_vs_idle_scan(Judge::LedgerAndOutcome)
+        })
+    })
+    .expect_err("mutant PutBackNoKick survived the full migration/idle-scan judgment");
+    let message = payload
+        .downcast_ref::<std::string::String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).into()))
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("I1: ") || message.starts_with("the idle slot sleeps with no kick"),
+        "mutant PutBackNoKick failed some other check: {message:?}"
     );
 }
 
