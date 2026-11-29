@@ -535,12 +535,14 @@ pub(crate) fn settle_one(
     let source_guest_writable = tables
         .with_manager(|manager| {
             (0..completion.span_len / PAGE).any(|index| {
-                carrick_mmu_core::aarch64::terminal_descriptor_permits_host_buffer(
-                    carrick_mmu_core::aarch64::terminal_descriptor(
-                        manager.debug_walk(completion.span_va + index * PAGE),
-                    ),
-                    carrick_mmu_core::aarch64::LeafAccess::Write,
-                )
+                use carrick_mmu_core::LeafRead;
+                use carrick_mmu_core::aarch64::{LeafAccess, terminal_descriptor};
+                let word =
+                    terminal_descriptor(manager.debug_walk(completion.span_va + index * PAGE));
+                match ::carrick_mmu_core::aarch64::StableLeaf::read(word) {
+                    LeafRead::Settled(leaf) => leaf.permits_host_buffer(LeafAccess::Write),
+                    LeafRead::InFlight => true,
+                }
             })
         })
         .ok_or_else(|| TrapError::Hypervisor("page tables are absent".to_owned()))?;

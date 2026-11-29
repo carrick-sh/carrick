@@ -3535,21 +3535,28 @@ impl HvfTaskState {
                         })
                         .map(carrick_mmu_core::aarch64::terminal_descriptor)
                         .unwrap_or(0);
-                    use carrick_mmu_core::aarch64::{
-                        El1PrivateLeafState, el1_private_leaf_state,
-                        terminal_descriptor_is_fork_cow,
+                    use carrick_mmu_core::LeafRead;
+                    use carrick_mmu_core::aarch64::El1PrivateLeafState;
+                    let flags = match ::carrick_mmu_core::aarch64::StableLeaf::read(leaf) {
+                        LeafRead::Settled(word) => {
+                            let state = word.private_leaf_state();
+                            Some(
+                                u32::from(state != El1PrivateLeafState::Unowned)
+                                    | (u32::from(state == El1PrivateLeafState::Prepared) << 1)
+                                    | (u32::from(word.is_fork_cow()) << 2),
+                            )
+                        }
+                        LeafRead::InFlight => None,
                     };
-                    let state = el1_private_leaf_state(leaf);
-                    let flags = u32::from(state != El1PrivateLeafState::Unowned)
-                        | (u32::from(state == El1PrivateLeafState::Prepared) << 1)
-                        | (u32::from(terminal_descriptor_is_fork_cow(leaf)) << 2);
-                    carrick_observability::probes::hvpatch_frame_cow_inventory_miss(
-                        fault_va,
-                        old_physical_ipa,
-                        CowArmedRanges::COMPOUND_SIZE,
-                        leaf,
-                        flags,
-                    );
+                    if let Some(flags) = flags {
+                        carrick_observability::probes::hvpatch_frame_cow_inventory_miss(
+                            fault_va,
+                            old_physical_ipa,
+                            CowArmedRanges::COMPOUND_SIZE,
+                            leaf,
+                            flags,
+                        );
+                    }
                 }
                 self.report_physical_cow_source_refusal(custody, span.va, old_ipa);
             }
