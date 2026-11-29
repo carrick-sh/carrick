@@ -2337,7 +2337,6 @@ pub(crate) mod tests {
         use carrick_abi::{LINUX_PROT_READ, LINUX_PROT_WRITE};
         use carrick_mmu_core::aarch64::{
             GuestLeafPublication, LeafAccess, terminal_descriptor, terminal_descriptor_permits_el0,
-            terminal_descriptor_permits_host_buffer,
         };
         let va = LINUX_MMAP_BASE;
         let mut manager = test_manager();
@@ -2379,7 +2378,10 @@ pub(crate) mod tests {
                 LeafAccess::Write
             ));
             assert_eq!(
-                terminal_descriptor_permits_host_buffer(descriptor, LeafAccess::Write),
+                carrick_mmu_core::aarch64::StableLeaf::read(descriptor)
+                    .settled()
+                    .expect("settled leaf")
+                    .permits_host_buffer(LeafAccess::Write),
                 can_copyout
             );
         }
@@ -3909,7 +3911,7 @@ pub(crate) mod tests {
             InlineJournal, PageSpan, PrimaryTableWords, execute_descriptor_txn,
         };
         use carrick_mmu_core::aarch64::{
-            El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state, terminal_descriptor,
+            El1PrivateLeafState, GuestLeafPublication, terminal_descriptor,
         };
         use std::num::NonZeroU64;
 
@@ -4025,7 +4027,13 @@ pub(crate) mod tests {
         let leaf = authority
             .with_manager(|manager| terminal_descriptor(manager.debug_walk(va + 4096)))
             .unwrap();
-        assert_eq!(el1_private_leaf_state(leaf), El1PrivateLeafState::Prepared);
+        assert_eq!(
+            carrick_mmu_core::aarch64::StableLeaf::read(leaf)
+                .settled()
+                .expect("settled leaf")
+                .private_leaf_state(),
+            El1PrivateLeafState::Prepared
+        );
 
         // Generations advance per transaction; refusals reserve nothing.
         assert_eq!(

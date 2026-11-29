@@ -262,6 +262,51 @@ impl LeafWord {
     pub const fn raw(self) -> u64 {
         self.0
     }
+
+    /// Whether this valid private leaf is armed for fork COW.
+    pub fn is_fork_cow(self) -> bool {
+        terminal_descriptor_is_fork_cow(self.0)
+    }
+
+    /// Whether this invalid leaf retains retired backing.
+    pub fn is_retired(self) -> bool {
+        terminal_descriptor_is_retired(self.0)
+    }
+
+    /// Whether this prepared leaf carries deferred fork COW.
+    pub fn defers_fork_cow(self) -> bool {
+        terminal_descriptor_defers_fork_cow(self.0)
+    }
+
+    /// The private backing state of this leaf.
+    pub fn private_leaf_state(self) -> El1PrivateLeafState {
+        el1_private_leaf_state(self.0)
+    }
+
+    /// Whether this leaf carries EL1 private authority.
+    pub fn has_el1_private_authority(self) -> bool {
+        terminal_descriptor_has_el1_private_authority(self.0)
+    }
+
+    /// Whether this leaf carries EL1 private write intent.
+    pub fn may_write(self) -> bool {
+        terminal_descriptor_may_write(self.0)
+    }
+
+    /// Whether this leaf permits the requested host buffer access.
+    pub fn permits_host_buffer(self, access: LeafAccess) -> bool {
+        terminal_descriptor_permits_host_buffer(self.0, access)
+    }
+
+    /// Whether this leaf is unowned, invalid and retains no backing.
+    pub fn is_absent(self) -> bool {
+        terminal_descriptor_is_absent(self.0)
+    }
+
+    /// Whether this leaf carries prepared private backing.
+    pub fn is_prepared_private(self) -> bool {
+        terminal_descriptor_is_prepared_private(self.0)
+    }
 }
 
 /// The read of an aarch64 terminal leaf for code outside the exact-MM
