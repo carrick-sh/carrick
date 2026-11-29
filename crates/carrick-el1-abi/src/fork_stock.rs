@@ -682,7 +682,7 @@ pub struct ForkStockLoan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(u32)]
 pub enum ForkCapacityResource {
-    /// The stopped CPU already holds an unsettled loan.
+    /// The borrowing execution already holds an unsettled loan (#3250).
     PendingLoan = 1,
     /// No cold lifecycle record is left.
     Lifecycle = 2,

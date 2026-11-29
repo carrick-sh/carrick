@@ -699,6 +699,14 @@ fn parent() -> GrantExecution {
     execution(41, 0, PARENT_MM, 0x1000)
 }
 
+/// `exec` with its binding's snapshot or thread generation replaced.
+fn regenerated(exec: GrantExecution, snapshot: u64, thread: u64) -> GrantExecution {
+    let mut binding = exec.binding;
+    binding.generation = SnapshotGeneration::from_raw(snapshot);
+    binding.thread_generation = EntryThreadGeneration::from_raw(thread);
+    GrantExecution::new(exec.cpu, binding, exec.context)
+}
+
 fn request(exec: GrantExecution, child_mm: u64, child: u64, parent: u64) -> ForkStockRequest {
     ForkStockRequest {
         binding: exec.binding,
@@ -1169,6 +1177,61 @@ fn two_executions_on_one_cpu_each_hold_their_own_loan() {
     );
     assert!(stock.pending(sibling).is_none());
     assert_eq!(stock.pending(parent()).map(|p| p.loan), Some(first));
+}
+
+/// #3250: the loan is keyed by the whole binding, not the task. Task 41 at
+/// a new thread generation, and at a new snapshot generation, is another
+/// execution: it finds no loan of task 41's earlier execution (exact
+/// `NoPendingLoan`), can't return it, and can take its own.
+#[test]
+fn a_new_generation_of_the_borrowing_task_is_another_execution() {
+    let mut stock = stock(UntaggedRoots, 12, 3);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    for (n, later) in [
+        regenerated(parent(), 11, 102),
+        regenerated(parent(), 12, 101),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            stock.settlement_loan(later),
+            Err(ForkStockServiceError::NoPendingLoan)
+        );
+        let mut abort = ForkStockSettlement::abort(granted);
+        assert_eq!(
+            stock.settle(
+                &mut NoTableLedger,
+                later,
+                &mut abort,
+                |_| true,
+                |_| true,
+                |_| true,
+            ),
+            Err(ForkStockServiceError::NoPendingLoan)
+        );
+        let own = loan(&mut stock, later, 303 + n as u64, 2, 1).unwrap();
+        assert_eq!(stock.pending(later).map(|p| p.loan), Some(own));
+        assert_eq!(stock.pending(parent()).map(|p| p.loan), Some(granted));
+    }
+}
+
+/// #3250, witness 3 on the borrowing CPU itself: the moved context is
+/// stale there too, so the context check doesn't depend on the CPU.
+#[test]
+fn a_loan_refuses_its_binding_under_another_context_on_the_borrowing_cpu() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let _granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let moved = execution(41, 0, PARENT_MM, 0x9000);
+    assert_eq!(
+        stock.settlement_loan(moved),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert!(
+        stock.pending(moved).is_none(),
+        "a moved context reads no loan"
+    );
+    assert!(stock.pending(parent()).is_some());
 }
 
 /// #3250: the same binding with a moved address context (another root) is

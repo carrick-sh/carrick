@@ -337,6 +337,10 @@ impl GrantExecution {
         ))
     }
 
+    /// The same execution on the same CPU. Only per-CPU slot custody (the
+    /// x86 owner file grants, which live in one CPU's portal slot) asks
+    /// this; a fork loan belongs to its execution on any CPU and uses
+    /// [`Self::is_execution`] (#3250).
     pub fn matches(self, current: Self) -> bool {
         self.cpu == current.cpu
             && self.binding == current.binding
@@ -1964,9 +1968,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         })
     }
 
-    /// The outstanding loan `execution`'s binding borrowed, on any CPU.
+    /// The outstanding loan `execution` borrowed, on any CPU: its binding
+    /// and its address context. A moved context reads no loan here, and
+    /// [`Self::settlement_loan`] names it `StaleExecution`.
     pub fn pending(&self, execution: GrantExecution) -> Option<&PendingForkLoan<T::Tag, C>> {
-        self.pending.get(self.pending_index(execution)?)
+        self.pending
+            .get(self.pending_index(execution)?)
+            .filter(|pending| pending.execution.is_execution(execution))
     }
 
     fn pending_index(&self, execution: GrantExecution) -> Option<usize> {
@@ -3363,7 +3371,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         execution: GrantExecution,
     ) -> Result<ForkStockLoan, ForkStockServiceError> {
         let pending = self
-            .pending(execution)
+            .pending_index(execution)
+            .and_then(|index| self.pending.get(index))
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
         if !pending.execution.is_execution(execution) {
             return Err(ForkStockServiceError::StaleExecution);
