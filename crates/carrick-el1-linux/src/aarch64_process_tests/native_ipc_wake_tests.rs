@@ -24,6 +24,9 @@ struct SignalCase {
     epoll: bool,
     partial: bool,
     eof_race: bool,
+    /// An IRQ lands on the interrupted reader's rewound `svc` before its
+    /// rerun, so the exception's `CarrierWork` service runs first (#3256 G1).
+    irq_service: bool,
 }
 
 struct ByteCopy;
@@ -122,6 +125,25 @@ fn serial_host_two_native_children_pipe_signal_races_peer_eof_exactly_once() {
         true,
         Some(SignalCase {
             eof_race: true,
+            ..Default::default()
+        }),
+    );
+}
+
+/// #3256 G1: a caught signal interrupts each of two native children's
+/// blocking pipe reads (handback `Signal`, the pipe's IPC operation still on
+/// the record). Each child is reselected at its rewound `svc`, and an IRQ
+/// lands first: the production classifier begins the exception's
+/// `CarrierWork` service on the member that holds the pipe operation. That
+/// service parks, the carrier completes it, and it resumes. The service must
+/// not write the owner's wake state: the owner's rerun still reads `Signal`
+/// and the read returns `-EINTR` (4).
+#[test]
+fn serial_host_irq_service_before_an_interrupted_pipe_read_keeps_its_eintr() {
+    two_native_children_pipe_eof_wake(
+        false,
+        Some(SignalCase {
+            irq_service: true,
             ..Default::default()
         }),
     );
@@ -664,6 +686,132 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 (0x4000, Some(carrick_sched_core::SavedSyscallPc::AtSyscall)),
                 "the interrupted wait resumes on its SVC"
             );
+            if signal.is_some_and(|case| case.irq_service) {
+                // #3256 G1. The signal left the owner's handback `Signal`
+                // with its pipe operation installed.
+                assert_eq!(
+                    fixture.zone.record(child.record.id).handback(),
+                    Some(carrick_sched_core::Handback::Signal),
+                    "the caught signal interrupted the read"
+                );
+                let pipe_op = fixture
+                    .zone
+                    .record(child.record.id)
+                    .object_wait_census()
+                    .unwrap();
+                // An IRQ lands on the rewound `svc` before it executes: the
+                // production classifier begins the exception's CarrierWork.
+                let mut irq = frame;
+                irq.esr = 0;
+                fixture.task.linux.mark_pending_host_work();
+                let operation = crate::dispatch::native_service_operation(
+                    &mut irq,
+                    &fixture.task.linux,
+                    carrick_el1_abi::Action::Forward,
+                    crate::cow_resolver::FaultExit::default(),
+                )
+                .expect("an IRQ with host work pending is the exception's CarrierWork");
+                assert!(matches!(
+                    operation,
+                    carrick_core_abi::service::ServiceOperation::CarrierWork {
+                        entry: carrick_sched_core::object_wait::OwnerEntry::Exception,
+                        ..
+                    }
+                ));
+                let mut irq_context = child.words;
+                crate::sched::ThreadCpu::save(&mut cpu, &irq, &mut irq_context);
+                let mut entry = runtime
+                    .enter(source, &fixture.task, irq_context, &mut service)
+                    .unwrap();
+                let result = entry.begin_service(operation, None);
+                let phase = entry.native_service_phase();
+                let settled = entry.settle_service_exit(result);
+                let parked = crate::dispatch::native_service_completion(settled, phase)
+                    .unwrap_or_else(|fatal| {
+                        panic!("the IRQ's CarrierWork service became {fatal:?}")
+                    });
+                assert!(matches!(
+                    parked,
+                    crate::native_process_runtime::NativeResume::Left(None)
+                ));
+                assert!(entry.take_run_failure().is_none());
+                drop(entry);
+                // The carrier completes the work and wakes the member.
+                let service_key =
+                    carrick_sched_core::object_wait::ObjectWaitKey::native_service(child.record)
+                        .unwrap();
+                let notice = fixture.task.service_notice.take().unwrap().unwrap();
+                let identity = fixture.zone.record(child.record.id).identity();
+                // SAFETY: production fork retained this exact child's control.
+                let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+                {
+                    let queue = fixture
+                        .zone
+                        .object_wait(service_key, &ShortLockSpin, &|owned| {
+                            crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+                        })
+                        .unwrap();
+                    // SAFETY: the exact member's service queue authenticates
+                    // its notice.
+                    let ticket = unsafe {
+                        carrick_core_abi::service::ServiceCell::claim_notice(
+                            &control.service,
+                            notice,
+                            NonZeroU64::MIN,
+                            identity,
+                        )
+                    }
+                    .unwrap();
+                    assert!(ticket.complete(true).is_ok());
+                    queue
+                        .notify_object(
+                            fixture.slot,
+                            &mut carrick_sched_core::WakeEffects::default(),
+                        )
+                        .unwrap();
+                }
+                if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+                    work.settled();
+                }
+                activate_target(source, &fixture.task, child);
+                // SAFETY: activate_target owns this child's OnCpu record.
+                let saved = unsafe { *fixture.zone.record(child.record.id).ctx_mut() };
+                let mut entry = runtime
+                    .enter(source, &fixture.task, saved, &mut service)
+                    .unwrap();
+                let resumed = entry.resume_checkpoint(|_| Ok(None));
+                assert!(
+                    resumed.is_ok(),
+                    "the IRQ service's resume failed: {:?}",
+                    resumed.err()
+                );
+                assert!(entry.take_run_failure().is_none());
+                drop(entry);
+                let census = fixture
+                    .zone
+                    .record(child.record.id)
+                    .object_wait_census()
+                    .expect("the pipe operation stays for its owner");
+                assert_eq!(
+                    (census.queue, census.operation, census.operation_generation),
+                    (0, pipe_op.operation, pipe_op.operation_generation),
+                    "the service leaves the owner's pipe operation unlinked and exact"
+                );
+                // The service never writes the owner's wake state.
+                assert_eq!(
+                    fixture.zone.record(child.record.id).handback(),
+                    Some(carrick_sched_core::Handback::Signal),
+                    "the IRQ service overwrote the interrupted read's handback"
+                );
+                // SAFETY: activate_target owns this child's OnCpu record.
+                let context = unsafe { fixture.zone.record(child.record.id).ctx_mut() };
+                crate::sched::ThreadCpu::load(&mut cpu, &mut frame, context);
+                assert_eq!(
+                    (frame.elr, frame.syscall_position.get()),
+                    (0x4000, Some(carrick_sched_core::SavedSyscallPc::AtSyscall)),
+                    "the service resumes the read on its SVC"
+                );
+            }
             // Executing the SVC traps through the EL1 SVC hook, which stores
             // "after its SVC" with the next PC (#2900).
             frame.elr += 4;
