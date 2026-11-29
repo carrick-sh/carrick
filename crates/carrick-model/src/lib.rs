@@ -185,6 +185,8 @@
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
+#[cfg(test)]
+mod bank_window;
 #[cfg(any(test, feature = "std"))]
 pub mod explore;
 #[cfg(test)]
