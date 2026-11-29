@@ -317,7 +317,7 @@ fn fork_child_service_ack(
     let child_ttbr = cpu.ttbr;
     assert_eq!(fixture.zone.installed_space(fixture.slot), identity.mm);
     let mut operation = None;
-    let result = with_process_entry(
+    let result = with_admitted_process(
         BornInZoneSource {
             zone: fixture.zone,
             slot: fixture.slot,
@@ -466,7 +466,7 @@ fn fork_child_service_ack(
         );
         // The restarted SVC is an ordinary admitted call: it stages again and
         // parks its fresh owner-fault request, with no stale service state.
-        let rerun = with_process_entry(
+        let rerun = with_admitted_process(
             BornInZoneSource {
                 zone: fixture.zone,
                 slot: fixture.slot,
@@ -745,7 +745,7 @@ fn fork_child_service_ack(
             super::super::common_entry::execution_binding(task),
             child_address,
         ));
-        with_process_entry(
+        with_admitted_process(
             BornInZoneSource {
                 zone: fixture.zone,
                 slot: fixture.slot,

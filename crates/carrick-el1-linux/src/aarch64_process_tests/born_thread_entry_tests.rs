@@ -1136,7 +1136,7 @@ impl ProductionProcessHarness {
             zone: self.fixture.zone,
             slot: self.fixture.slot,
         };
-        let out = super::super::aarch64_process::with_process_entry(
+        let out = super::super::aarch64_process::with_admitted_process(
             source,
             self.task,
             Aarch64EntryContext::saved(&saved),
@@ -2465,7 +2465,7 @@ impl MultiSlotEnv {
             ),
             user_sp: carrick_guest_arch::UserVa::new(user_sp),
         };
-        with_process_entry(
+        with_admitted_process(
             BornInZoneSource {
                 zone: self.fixture.zone,
                 slot,
@@ -2864,7 +2864,7 @@ fn arm_ring_born_sibling_returns_through_closed_group_checkpoint() {
     );
     let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
     let mut root_service = h.env.service(root_slot);
-    let reaped = super::super::aarch64_process::with_process_entry(
+    let reaped = super::super::aarch64_process::with_admitted_process(
         BornInZoneSource {
             zone: f.zone,
             slot: root_slot,
@@ -3057,7 +3057,7 @@ fn adopt_host_sibling_on_slot(
         assert_eq!(gettid.x[0] as u32, sib_control.visible_tid().unwrap());
     } else {
         let mut sib_service = env.service(slot);
-        with_process_entry(
+        with_admitted_process(
             BornInZoneSource {
                 zone: fixture.zone,
                 slot,
@@ -4103,7 +4103,7 @@ fn register_arm_claim_free_birth(
     use carrick_el1_abi::Lifecycle;
     use carrick_personality_linux::lifecycle::ProcessNative;
     let mut leader_service = h.env.service(SlotId::new(0));
-    with_process_entry(
+    with_admitted_process(
         BornInZoneSource {
             zone: h.env.fixture.zone,
             slot: SlotId::new(0),
@@ -5902,7 +5902,7 @@ fn arm_ring_born_member_raw_exit_during_group_close_retires_in_ring() {
     );
     let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
     let mut root_service = h.env.service(root_slot);
-    let reaped = super::super::aarch64_process::with_process_entry(
+    let reaped = super::super::aarch64_process::with_admitted_process(
         BornInZoneSource {
             zone: f.zone,
             slot: root_slot,

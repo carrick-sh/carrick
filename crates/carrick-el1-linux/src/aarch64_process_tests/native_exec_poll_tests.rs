@@ -714,7 +714,7 @@ fn run_arm_fork_exec_child_socket_poll(become_ready: bool) {
             crossing,
         )
         .with_words(words);
-        let (result, phase) = crate::aarch64_process::with_process_entry(
+        let (result, phase) = crate::aarch64_process::with_admitted_process(
             source,
             &fixture.task,
             Aarch64EntryContext::saved(&saved),

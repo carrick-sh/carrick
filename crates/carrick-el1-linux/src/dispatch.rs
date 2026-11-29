@@ -589,7 +589,7 @@ where
         zone: service.zone,
         slot: service.slot,
     };
-    super::aarch64_process::with_process_entry(
+    super::aarch64_process::with_admitted_process(
         source,
         service.task,
         entry,
@@ -2116,7 +2116,7 @@ where
 {
     let mut saved = alloc::boxed::Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
     sched::ThreadCpu::save(cpu, frame, &mut saved);
-    super::aarch64_process::with_process_entry(
+    super::aarch64_process::with_admitted_process(
         source,
         task,
         carrick_sched_core::Aarch64EntryContext::saved(&saved),
@@ -3069,7 +3069,7 @@ pub(super) fn arm_signal_user_return_admitted_entry<
 ) -> Result<(Action, bool), super::native_process_runtime::NativeProcessError> {
     // The owner reports whether this return owed the closing group's
     // terminal checkpoint, read before delivery can consume that request.
-    let (delivered, terminal_owed) = super::aarch64_process::with_process_entry(
+    let (delivered, terminal_owed) = super::aarch64_process::with_admitted_process(
         source,
         task,
         entry,

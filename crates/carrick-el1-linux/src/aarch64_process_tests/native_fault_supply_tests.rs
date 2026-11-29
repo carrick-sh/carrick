@@ -1711,7 +1711,7 @@ fn loan_call_with_anonymous(
     let mut saved = Box::new(Aarch64ParkedContext::ZERO);
     crate::sched::ThreadCpu::save(cpu, frame, &mut saved);
     let cache = carrick_el1_abi::InotifyNameCache::new();
-    with_process_entry(
+    with_admitted_process(
         BornInZoneSource {
             zone: fixture.zone,
             slot: fixture.slot,
@@ -3126,7 +3126,7 @@ fn composed_native_supply_with_prepared(
             let page = unsafe { &*(identity.lifecycle_page as *const ThreadLifecyclePage) };
             let mut saved = Aarch64ParkedContext::ZERO;
             crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
-            let result = with_process_entry(
+            let result = with_admitted_process(
                 BornInZoneSource {
                     zone: fixture.zone,
                     slot: fixture.slot,
@@ -3270,7 +3270,7 @@ fn composed_native_supply_with_prepared(
         cause: carrick_guest_arch::FaultCause::Permission,
     };
     assert!(matches!(
-        with_process_entry(
+        with_admitted_process(
             source,
             &fixture.task,
             Aarch64EntryContext::saved(&saved),
@@ -3627,7 +3627,7 @@ fn composed_native_supply_with_prepared(
     let mut saved = Aarch64ParkedContext::ZERO;
     crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
     assert!(matches!(
-        with_process_entry(
+        with_admitted_process(
             source,
             &fixture.task,
             Aarch64EntryContext::saved(&saved),
@@ -4138,7 +4138,7 @@ fn composed_native_supply_with_prepared(
     ));
     let mut saved = Aarch64ParkedContext::ZERO;
     crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
-    with_process_entry(
+    with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&saved),
@@ -4542,7 +4542,7 @@ fn arm_two_live_threads_wait_for_sibling_first_touch_publication() {
     assert_eq!(wait.handle(), handle);
     let mut saved = Aarch64ParkedContext::ZERO;
     crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
-    let result = with_process_entry(
+    let result = with_admitted_process(
         BornInZoneSource {
             zone: fixture.zone,
             slot: fixture.slot,
@@ -4884,7 +4884,7 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                 }
                 CancelTrigger::Kill => {
                     let saved = Aarch64ParkedContext::ZERO;
-                    with_process_entry(
+                    with_admitted_process(
                         BornInZoneSource {
                             zone: fixture.zone,
                             slot: fixture.slot,
@@ -4923,7 +4923,7 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                     )
                     .unwrap();
                     let saved = Aarch64ParkedContext::ZERO;
-                    let result = with_process_entry(
+                    let result = with_admitted_process(
                         BornInZoneSource {
                             zone: fixture.zone,
                             slot: fixture.slot,

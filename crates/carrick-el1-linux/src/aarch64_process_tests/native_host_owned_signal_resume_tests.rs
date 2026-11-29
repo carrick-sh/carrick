@@ -1169,7 +1169,7 @@ fn arm_host_owned_sigsuspend_across_admission_home_drop_preserves_suspend_mask()
     let mut service = fixture.process_service();
 
     // Setup: install handler and queue SIGUSR1 while masked.
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1211,7 +1211,7 @@ fn arm_host_owned_sigsuspend_across_admission_home_drop_preserves_suspend_mask()
 
     // Round 0 rt_sigsuspend(&empty): queued SIGUSR1 settles inline with
     // -EINTR (Served); AdmissionHome::drop frees this call's record.
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1346,7 +1346,7 @@ fn arm_host_owned_member_without_zone_record_accepts_tgkill_and_delivers_on_reen
 
     // Admit sibling through production with_process_entry, then drop its
     // AdmissionHome so the host-loaded sibling runs in EL0 with no ZoneRecord.
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1374,7 +1374,7 @@ fn arm_host_owned_member_without_zone_record_accepts_tgkill_and_delivers_on_reen
 
     // Leader sends tgkill to sibling while sibling has no live zone record.
     run_as_leader(fixture);
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1406,7 +1406,7 @@ fn arm_host_owned_member_without_zone_record_accepts_tgkill_and_delivers_on_reen
         sib_identity.thread().raw(),
         sib_control,
     );
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1510,7 +1510,7 @@ fn arm_host_owned_member_without_zone_record_accepts_tgkill_and_delivers_on_reen
     // block SIGUSR2 on leader, send process SIGUSR2 while sibling has no live ZoneRecord,
     // and deliver SIGUSR2 when sibling re-enters.
     let sig2 = Signal::from_number(12).unwrap();
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1598,7 +1598,7 @@ fn arm_host_owned_member_without_zone_record_accepts_tgkill_and_delivers_on_reen
         carrick_core::terminal::reserve_host_thread_exit_membership(fixture.page, sib_control)
             .unwrap();
     run_as_leader(fixture);
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1663,7 +1663,7 @@ fn arm_host_owned_member_without_zone_record_does_not_sample_released_cpu_clock(
     let mut service = fixture.process_service();
 
     // Admit host-loaded SignalOwner sibling 42 and release its temporary ZoneRecord.
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -1686,7 +1686,7 @@ fn arm_host_owned_member_without_zone_record_does_not_sample_released_cpu_clock(
         panic!("expected per-thread CPU clock");
     };
     run_as_leader(fixture);
-    crate::aarch64_process::with_process_entry(
+    crate::aarch64_process::with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(native)),

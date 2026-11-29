@@ -28,7 +28,7 @@ use super::aarch64_process::{Aarch64NativeProcessService, ForkStockCrossing};
 #[cfg(test)]
 use super::aarch64_process::{
     Mm, admit_entry, map_resume, observed_entry_address, process_record_for_call, registry,
-    resume_selected, with_process_entry,
+    resume_selected, with_admitted_process,
 };
 #[cfg(test)]
 use super::native_process_runtime::{NativeContention, NativeFailure, NativeServiceQuarantine};
@@ -1899,7 +1899,7 @@ impl Fixture {
             &mut dyn carrick_personality_linux::lifecycle::ProcessNative<'_, Aarch64ParkedContext>,
         ) -> R,
     ) -> Result<R, NativeProcessError> {
-        with_process_entry(
+        with_admitted_process(
             BornInZoneSource {
                 zone: self.zone,
                 slot: service.slot,
@@ -8749,7 +8749,7 @@ fn arm_host_born_sibling_refuses_stale_or_foreign_binding() {
             Defect::DuplicateTid => run_as(fixture, 43, 13, 103, control),
             Defect::LeaderTid | Defect::NoCensus => {}
         }
-        let admitted = with_process_entry(
+        let admitted = with_admitted_process(
             BornInZoneSource {
                 zone: fixture.zone,
                 slot: service.slot,
@@ -18797,7 +18797,7 @@ fn closed_gate_service_entry(retained_ipc: bool) {
         zone: fixture.zone,
         slot: fixture.slot,
     };
-    let entered = with_process_entry(
+    let entered = with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
@@ -20129,7 +20129,7 @@ fn native_fork_with_live_host_threads(sibling_tids: [u32; 2], scenario: Namespac
         crossing,
     )
     .with_words(words);
-    let (outcome, runtime) = with_process_entry(
+    let (outcome, runtime) = with_admitted_process(
         source,
         &fixture.task,
         Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),

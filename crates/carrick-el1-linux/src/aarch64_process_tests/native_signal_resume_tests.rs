@@ -546,7 +546,7 @@ fn run_arm_signal_user_return_wait_witness(mode: SignalFrameWaitMode) {
 
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-        with_process_entry(
+        with_admitted_process(
             source,
             task,
             Aarch64EntryContext::saved(&words),
@@ -976,7 +976,7 @@ fn run_arm_signal_user_return_wait_witness(mode: SignalFrameWaitMode) {
 
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-        let old = with_process_entry(
+        let old = with_admitted_process(
             source,
             task,
             Aarch64EntryContext::saved(&words),
@@ -1088,7 +1088,7 @@ fn signal_stack_real_fault_forces_sigsegv_with_oracle_si_code_128() {
 
         {
             let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-            with_process_entry(
+            with_admitted_process(
                 source,
                 task,
                 Aarch64EntryContext::saved(&words),
@@ -1481,7 +1481,7 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
 
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-        with_process_entry(
+        with_admitted_process(
             source,
             task,
             Aarch64EntryContext::saved(&words),
@@ -1828,7 +1828,7 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
         ));
         for index in 0..1_000 {
             {
-                with_process_entry(
+                with_admitted_process(
                     source,
                     task,
                     Aarch64EntryContext::saved(&words),
@@ -2070,7 +2070,7 @@ fn arm_checkpoint_delivers_usr1(
     let usr1 = Signal::from_number(10).unwrap();
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-        with_process_entry(
+        with_admitted_process(
             source,
             task,
             Aarch64EntryContext::saved(&words),
@@ -2114,7 +2114,7 @@ fn arm_checkpoint_delivers_usr1(
     native.x[0] = ARG0;
     native.x[8] = 61; // wait4: restartable under SA_RESTART
     native.sp_el0 = sp_top.raw();
-    let resumed = with_process_entry(
+    let resumed = with_admitted_process(
         source,
         task,
         Aarch64EntryContext::saved(&after_svc(native)),
@@ -2373,7 +2373,7 @@ fn arm_live_in_place_rewind_parked_and_resumed_rewinds_once() {
     let sp_top = stack.va_at(stack.len());
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&words),
@@ -2601,7 +2601,7 @@ fn arm_live_rewound_frame_sa_restart_parked_and_resumed_rewinds_once() {
         native.x[8] = 260; // SYS_wait4
         native.pc = SVC + 4;
         native.sp_el0 = sp_top.raw();
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&after_svc(native)),
@@ -2746,7 +2746,7 @@ fn arm_irq_deferred_signal_copy_keeps_resume_label() {
     let sp_top = stack.va_at(stack.len());
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&words),
@@ -2889,7 +2889,7 @@ fn arm_sigreturn_deferred_signal_copy_keeps_resume_label() {
     let sp_top = stack.va_at(stack.len());
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&words),
@@ -2971,7 +2971,7 @@ fn arm_sigreturn_deferred_signal_copy_keeps_resume_label() {
     // Queue SIGUSR2 while masked inside SIGUSR1's handler.
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&words),
@@ -3236,7 +3236,7 @@ fn arm_ignored_signal_unblocked_by_a_served_call_is_discarded_at_its_return() {
         .init_blocked(carrick_el1_abi::BlockedMask(usr1_bit));
     {
         let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
-        with_process_entry(
+        with_admitted_process(
             env.source,
             &env.fixture.task,
             Aarch64EntryContext::saved(&words),
