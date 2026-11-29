@@ -1299,11 +1299,13 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                 )
             })?;
         // The carrier never loans a record a live MM uses (the parent's is
-        // charged to it), so this refusal is a carrier custody fault. It is
-        // the one post-crossing error that keeps the loan: an abort would
-        // have the carrier clear this task's live record.
+        // charged to it), so this loan is a carrier custody fault: a broken
+        // invariant. It can't be aborted (the carrier would clear this
+        // task's live record) and must not be kept: an answered `Stale`
+        // left it pending on this execution, so the next fork met its own
+        // loan (#3250). Fatal, never an errno.
         if loan.lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
-            return Err(NativeProcessError::Stale);
+            fatal();
         }
         let (child, address) =
             self.prepare_loaned(&owner, loan, &live, layout, mappings.len(), count, child_mm)?;

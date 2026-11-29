@@ -1148,7 +1148,8 @@ fn another_task_on_the_borrowing_cpu_cannot_return_the_loan() {
 /// #3250: loans are keyed by execution, so two executions that ran on one
 /// CPU each hold their own (an owed abort keeps its loan while the CPU runs
 /// another task's fork), and each returns only its own. The same execution
-/// still holds at most one loan.
+/// still holds at most one loan: a second is a broken invariant, `Stale`
+/// (#3250), since a fork settles or owes its loan before it asks again.
 #[test]
 fn two_executions_on_one_cpu_each_hold_their_own_loan() {
     let mut stock = stock(UntaggedRoots, 8, 2);
@@ -1159,9 +1160,7 @@ fn two_executions_on_one_cpu_each_hold_their_own_loan() {
     assert_eq!(stock.pending(sibling).map(|p| p.loan), Some(second));
     assert_eq!(
         loan(&mut stock, sibling, 304, 1, 1),
-        Err(ForkStockRefusal::Capacity(
-            ForkCapacityResource::PendingLoan
-        ))
+        Err(ForkStockRefusal::Stale)
     );
     let mut abort = ForkStockSettlement::abort(second);
     assert_eq!(
@@ -1360,9 +1359,7 @@ fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_abo
     let mut exchange = ForkStockExchange::new(request(exec, 302, 1, 1)).unwrap();
     assert_eq!(
         stock.loan(&mut NoTableLedger, exec, &mut exchange, |_| true),
-        Err(ForkStockRefusal::Capacity(
-            ForkCapacityResource::PendingLoan
-        ))
+        Err(ForkStockRefusal::Stale)
     );
 
     is_clean.set(true);

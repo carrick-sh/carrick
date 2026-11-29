@@ -3166,12 +3166,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         {
             return self.refuse(exchange, ForkStockRefusal::Stale);
         }
+        // A fork settles or owes its loan before it asks for another: the
+        // guest runs an owed abort first (#3250). A second loan for the same
+        // execution is a broken invariant, never a capacity limit (EAGAIN).
         if self.pending_index(execution).is_some() {
-            return self.refuse_capacity(
-                exchange,
-                ForkCapacityResource::PendingLoan,
-                execution.cpu,
-            );
+            return self.refuse(exchange, ForkStockRefusal::Stale);
         }
         if self.lifecycles.is_empty() && !self.draw_lifecycle() {
             // The boot records and the reserve are a fixed number of live

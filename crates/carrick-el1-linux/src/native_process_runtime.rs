@@ -9550,6 +9550,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(None)
     }
 
+    /// Run the fork abort this exiting process owes (#3250). Every member
+    /// has retired, so no fork of this process will run it. Contention is
+    /// "not now", as for the child-tid store: the close custody stays
+    /// retained, and the owner's next entry reruns the exit from the top.
+    fn exit_owed_fork_abort(
+        &mut self,
+        entry: OwnerEntry,
+    ) -> Result<Option<LifecycleOutcome>, NativeFailure> {
+        if self.run_owed_fork_abort().is_ok() {
+            return Ok(None);
+        }
+        self.yield_owner_checkpoint(entry)?;
+        Ok(Some(LifecycleOutcome::Transferred {
+            progress: carrick_core::Served::Idle,
+            result: SyscallResult::new(0),
+        }))
+    }
+
     #[inline(never)]
     fn exit_with_status(
         &mut self,
@@ -9585,6 +9603,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // the close custody is still retained, so contention can leave
             // and rerun this owner instead of dropping the store.
             if let Some(outcome) = self.clear_exit_child_tid(entry)? {
+                return Ok(outcome);
+            }
+            // #3250: an abort this process owes runs while its MM is still
+            // live, before the exit publishes, so the loan returns to stock.
+            if let Some(outcome) = self.exit_owed_fork_abort(entry)? {
                 return Ok(outcome);
             }
             let attempt = {

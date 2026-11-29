@@ -5019,6 +5019,104 @@ fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
     assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0]);
 }
 
+/// #3250: a process that exits while it owes a fork abort runs that abort
+/// before its exit publishes, so the loan's tables return to stock. A real
+/// contended abort leaves the root owing its prepared child (the sibling
+/// holds the parent's editor), the sibling releases, and the root exits
+/// through production `ProcessNative::exit_group` instead of forking again.
+#[test]
+#[allow(clippy::disallowed_methods)] // VM-free sibling holding the parent's editor.
+fn an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let (runtime, crossing) = owed_abort_harness(&fixture);
+    let stock_before = crossing.grant_tables.lock().unwrap().len();
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let region = core::ptr::from_ref(fixture.region) as usize;
+    let zone = core::ptr::from_ref(fixture.zone) as usize;
+    let sibling = std::thread::spawn(move || {
+        take_rx.recv().unwrap();
+        // SAFETY: the fixture leaks both for the life of the test.
+        let region: &'static crate::mm_portal::test_support::Region =
+            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+        // SAFETY: as above.
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+        let index = zone.spaces.find(1).unwrap();
+        let access = owner.space_access(0).unwrap();
+        let editor = access
+            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .expect("the parent's editor is free once the child is published");
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(editor);
+    });
+    *crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
+        take_tx.send(()).unwrap();
+        held_rx.recv().unwrap();
+    }));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(&words);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    let mut records = Vec::new();
+    while let Ok(record) = fixture.zone.alloc_record(fixture.leader) {
+        records.push(record);
+    }
+    assert!(!records.is_empty());
+    let first = entry.fork(ProcessForkChildTid::NONE);
+    release_tx.send(()).unwrap();
+    sibling.join().unwrap();
+    assert_eq!(
+        super::native_process_runtime::host_test_support::outcome_kind(&first),
+        "Transferred",
+        "a contended abort is \"not now\""
+    );
+    assert!(runtime.root_owes_fork_abort_for_test());
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert!(
+        crossing.grant_tables.lock().unwrap().len() < stock_before,
+        "the owed child still holds its loan"
+    );
+    for record in records {
+        fixture.zone.free_record(record);
+    }
+
+    // The root exits instead of forking again: its exit runs the abort.
+    let exit = entry.exit_group(7);
+    let kind = super::native_process_runtime::host_test_support::outcome_kind(&exit);
+    assert_eq!(
+        crossing.settlements_aborted.load(Ordering::Acquire),
+        1,
+        "the exit ran the owed abort exactly once (exit: {kind}, owes: {})",
+        runtime.root_owes_fork_abort_for_test()
+    );
+    assert!(!runtime.root_owes_fork_abort_for_test());
+    assert_eq!(
+        crossing.grant_tables.lock().unwrap().len(),
+        stock_before,
+        "every loaned table is back in stock"
+    );
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 0);
+}
+
 /// #3250: an owed abort whose slot names another parent (here another
 /// incarnation of the root's pid) is a broken invariant. A real contended
 /// abort leaves the root owing its prepared child, the slot is re-keyed,
@@ -5141,6 +5239,7 @@ fn an_owed_fork_abort_naming_another_parent_is_fatal_through_fork_owned() {
 
 /// The root's fresh fork harness for the owed-abort witnesses: a runtime,
 /// a stock crossing and a service with the parent's live words.
+#[cfg(test)]
 fn owed_abort_harness<'f>(
     fixture: &'f Fixture,
 ) -> (
@@ -5169,6 +5268,7 @@ fn owed_abort_harness<'f>(
     (runtime, crossing)
 }
 
+#[cfg(test)]
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()

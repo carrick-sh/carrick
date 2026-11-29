@@ -1093,7 +1093,7 @@ fn abandon_loan<X: ForkStockCrossing>(
 /// those borrow the current MM's table window for one service call, and an
 /// owed abort may run in a later call, on another CPU (#3250). Its abort
 /// takes the live words of the service that runs it
-/// ([`Aarch64NativeProcessService::live_words`]), authenticated against
+/// (`Aarch64NativeProcessService::live_words`), authenticated against
 /// `parent`.
 pub struct Prepared {
     pub loan: ForkStockLoan,
@@ -2483,8 +2483,12 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 return Err(NativeProcessError::Stale);
             }
         };
+        // The carrier loaned this task's own live lifecycle record: a carrier
+        // custody fault, a broken invariant. It can't be aborted (the carrier
+        // would clear the live record) and must not be kept pending on this
+        // execution, where the next fork would meet it (#3250). Fatal.
         if loan.lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
-            return Err(NativeProcessError::Stale);
+            fatal();
         }
         unsafe {
             ThreadLifecyclePage::initialize_at(

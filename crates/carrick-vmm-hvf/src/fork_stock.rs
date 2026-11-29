@@ -199,15 +199,15 @@ impl Drop for NativeFrameBacking {
 
 #[derive(Debug)]
 pub struct ForkStockHostCustody {
-    /// RootOnly: the stopped root's live identity, consumed by its fork.
+    /// RootOnly: each stopped root's live identity, consumed by its fork.
+    /// Keyed by the root's execution binding, never its CPU: a fork that
+    /// parks and reruns settles on whichever CPU runs it, and another root
+    /// may have seeded that CPU (#3250).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) root_executables: std::collections::BTreeMap<
-        carrick_guest_arch::CpuId,
-        (
-            carrick_hal::fork_stock::GrantExecution,
-            std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>,
-        ),
-    >,
+    root_executables: Vec<(
+        carrick_hal::fork_stock::GrantExecution,
+        std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>,
+    )>,
     pub(crate) owner: ForkStock<AsidAllocator, NativeChildPhysical>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     backing: Option<NativeForkBacking>,
@@ -441,12 +441,47 @@ impl ForkStockHostCustody {
         Ok(status)
     }
 
+    /// Seed `execution`'s root executable, replacing any earlier seed of
+    /// the same binding.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn seed_root_executable(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        executable: Option<std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+    ) {
+        self.take_root_executable(execution);
+        if let Some(executable) = executable {
+            self.root_executables.push((execution, executable));
+        }
+    }
+    /// The root executable `execution` seeded: the same binding and address
+    /// context, on any CPU.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn root_executable(
+        &self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+    ) -> Option<&std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>> {
+        self.root_executables
+            .iter()
+            .find(|(seed, _)| seed.is_execution(execution))
+            .map(|(_, executable)| executable)
+    }
+    /// Consume `execution`'s seed (its binding's), leaving every other
+    /// root's seed, whatever CPU it was seeded on.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn take_root_executable(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+    ) {
+        self.root_executables
+            .retain(|(seed, _)| seed.binding != execution.binding);
+    }
     /// Release the host-served root's seed on exit or image replacement.
     /// The neutral stock owner still decides which physical custody retires.
     pub(crate) fn retire_root(&mut self, mm: carrick_el1_abi::ReservationMm) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         self.root_executables
-            .retain(|_, (seed, _)| seed.binding.mm.raw() != mm.raw());
+            .retain(|(seed, _)| seed.binding.mm.raw() != mm.raw());
         self.owner.retire_exited_root(mm);
     }
     /// Resolve a complete physical object, never a kernel virtual wire record.
@@ -541,10 +576,8 @@ mod tests {
                 Arc::new(Executable);
             let retired_live = Arc::downgrade(&seed);
             let other_live = Arc::downgrade(&other_seed);
-            stock.root_executables.insert(retired.cpu, (retired, seed));
-            stock
-                .root_executables
-                .insert(other.cpu, (other, other_seed));
+            stock.seed_root_executable(retired, Some(seed));
+            stock.seed_root_executable(other, Some(other_seed));
             if through_exit {
                 let exit = carrick_core_abi::NativeRootExit::new(
                     retired.binding,
