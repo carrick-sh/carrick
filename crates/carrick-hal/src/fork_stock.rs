@@ -342,6 +342,15 @@ impl GrantExecution {
             && self.binding == current.binding
             && self.context == current.context
     }
+
+    /// The same execution, on any CPU: the binding and the address context,
+    /// never the CPU. A fork loan belongs to the execution that borrowed it,
+    /// so a fork rerun after a park returns it from whichever CPU runs it,
+    /// and another task on the borrowing CPU can't (#3250; authority follows
+    /// the execution lane).
+    pub fn is_execution(self, current: Self) -> bool {
+        self.binding == current.binding && self.context == current.context
+    }
 }
 
 /// Errors returned by the fork-stock service.
@@ -1618,7 +1627,9 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     /// The never-issued slots [`Self::loan`] draws a record from when
     /// `lifecycles` holds none (#3012).
     lifecycle_reserve: LifecycleReserve,
-    pending: Vec<Option<PendingForkLoan<T::Tag, C>>>,
+    /// Outstanding loans, one per borrowing execution (by its binding),
+    /// never per CPU (#3250).
+    pending: Vec<PendingForkLoan<T::Tag, C>>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -1714,7 +1725,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let pending_loans: usize = self
             .pending
             .iter()
-            .flatten()
             .map(|loan| {
                 loan.child_tables
                     .len()
@@ -1864,7 +1874,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || !self.pending_descriptor_tables.is_empty()
             || !self.pending_cow_tables.is_empty()
             || self.reserved_successor_tables != 0
-            || self.pending.iter().any(Option::is_some)
+            || !self.pending.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -1892,7 +1902,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let Some(key) = MmKey::of(mm) else {
             return false;
         };
-        self.pending.iter().flatten().any(|loan| {
+        self.pending.iter().any(|loan| {
             loan.execution.context.mm.raw() == key.0
                 || loan
                     .admitted
@@ -1901,8 +1911,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         })
     }
 
-    pub fn pending(&self, cpu: CpuId) -> Option<&PendingForkLoan<T::Tag, C>> {
-        self.pending.get(cpu_index(cpu)?)?.as_ref()
+    /// The outstanding loan `execution`'s binding borrowed, on any CPU.
+    pub fn pending(&self, execution: GrantExecution) -> Option<&PendingForkLoan<T::Tag, C>> {
+        self.pending.get(self.pending_index(execution)?)
+    }
+
+    fn pending_index(&self, execution: GrantExecution) -> Option<usize> {
+        self.pending
+            .iter()
+            .position(|loan| loan.execution.binding == execution.binding)
     }
 
     /// Settled children whose memory is not yet reclaimed.
@@ -2930,7 +2947,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || !self.pending_descriptor_tables.is_empty()
             || !self.pending_cow_tables.is_empty()
             || self.reserved_successor_tables != 0
-            || self.pending.iter().any(Option::is_some)
+            || !self.pending.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -2949,7 +2966,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ) -> Result<(), ForkStockServiceError> {
         if self.lifecycle_reserve.slots() != 0
             || self.counters.loans != 0
-            || self.pending.iter().any(Option::is_some)
+            || !self.pending.is_empty()
             || self
                 .lifecycles
                 .iter()
@@ -3088,13 +3105,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         {
             return self.refuse(exchange, ForkStockRefusal::Stale);
         }
-        let Some(index) = cpu_index(execution.cpu) else {
-            return self.refuse(exchange, ForkStockRefusal::Invalid);
-        };
-        if index >= self.pending.len() {
-            self.pending.resize_with(index + 1, || None);
-        }
-        if self.pending[index].is_some() {
+        if self.pending_index(execution).is_some() {
             return self.refuse_capacity(
                 exchange,
                 ForkCapacityResource::PendingLoan,
@@ -3232,7 +3243,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         } = reserved;
         self.next_loan = next;
         self.counters.loans = self.counters.loans.saturating_add(1);
-        self.pending[index] = Some(PendingForkLoan {
+        self.pending.push(PendingForkLoan {
             loan,
             execution,
             child_tables,
@@ -3292,15 +3303,16 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             && self.child_root(owner.mm()) == Some(execution.context.root)
     }
 
-    /// The outstanding loan of an authenticated stopped CPU.
+    /// The outstanding loan of an authenticated stopped lane's execution,
+    /// on whichever CPU it now runs.
     pub fn settlement_loan(
         &self,
         execution: GrantExecution,
     ) -> Result<ForkStockLoan, ForkStockServiceError> {
         let pending = self
-            .pending(execution.cpu)
+            .pending(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
-        if !pending.execution.matches(execution) {
+        if !pending.execution.is_execution(execution) {
             return Err(ForkStockServiceError::StaleExecution);
         }
         Ok(pending.loan)
@@ -3315,7 +3327,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ) -> Result<(MmKey, MmKey, usize, usize), ForkStockServiceError> {
         let loan = self.settlement_loan(execution)?;
         let pending = self
-            .pending(execution.cpu)
+            .pending(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
         if !is_resolvable(&pending.child_tables) || !is_resolvable(&pending.parent_tables) {
             return Err(ForkStockServiceError::MemoryAccessFailed);
@@ -3371,13 +3383,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
             }
         };
-        let Some(index) = cpu_index(execution.cpu) else {
+        let Some(index) = self.pending_index(execution) else {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         };
         if self
             .pending
             .get(index)
-            .and_then(Option::as_ref)
             .is_none_or(|pending| pending.admitted.is_some())
         {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
@@ -3405,10 +3416,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !settlement.accept(loan) {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         }
-        if self.pending[index].is_none() {
+        if index >= self.pending.len() {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         }
-        let Some(pending) = self.pending[index].as_mut() else {
+        let Some(pending) = self.pending.get_mut(index) else {
             return Err(ForkStockRefusal::Invalid);
         };
         Ok(pending.admitted.insert(AdmittedForkCustody {
@@ -3478,15 +3489,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         settlement: &mut ForkStockSettlement,
     ) -> Result<(), ForkStockServiceError> {
         let loan = self.settlement_loan(execution)?;
-        let index = cpu_index(execution.cpu).ok_or(ForkStockServiceError::NoPendingLoan)?;
+        let index = self
+            .pending_index(execution)
+            .ok_or(ForkStockServiceError::NoPendingLoan)?;
         let (completion, _, count) = settlement
             .request(loan)
             .ok_or(ForkStockServiceError::LoanMismatch)?;
         if count != 0 {
             return Err(ForkStockServiceError::InvalidRecord);
         }
-        let admitted_matches = self.pending[index]
-            .as_ref()
+        let admitted_matches = self
+            .pending
+            .get(index)
             .and_then(|pending| pending.admitted.as_ref())
             .is_some_and(|admitted| {
                 admitted.loan_id == loan.id && admitted.completion == completion
@@ -3494,11 +3508,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !admitted_matches || !settlement.accept(loan) {
             return Err(ForkStockServiceError::InvalidRecord);
         }
-        let Some(mut pending) = self.pending[index].take() else {
+        if index >= self.pending.len() {
             return Err(ForkStockServiceError::InvalidRecord);
-        };
+        }
+        let mut pending = self.pending.swap_remove(index);
         let Some(admitted) = pending.admitted.take() else {
-            self.pending[index] = Some(pending);
+            self.pending.push(pending);
             return Err(ForkStockServiceError::InvalidRecord);
         };
         self.consume_admitted(ledger, pending, admitted);
@@ -3523,9 +3538,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
     ) -> Result<(), ForkStockServiceError> {
         let loan = self.settlement_loan(execution)?;
-        let index = cpu_index(execution.cpu).ok_or(ForkStockServiceError::NoPendingLoan)?;
-        let pending = self.pending[index]
-            .as_ref()
+        let index = self
+            .pending_index(execution)
+            .ok_or(ForkStockServiceError::NoPendingLoan)?;
+        let pending = self
+            .pending
+            .get(index)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
         if !is_resolvable(&pending.child_tables) || !is_resolvable(&pending.parent_tables) {
             return Err(ForkStockServiceError::MemoryAccessFailed);
@@ -3538,9 +3556,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 return Err(ForkStockServiceError::MemoryAccessFailed);
             }
             self.tags.release_unpublished(pending.tag)?;
-            let pending = self.pending[index]
-                .take()
-                .ok_or(ForkStockServiceError::NoPendingLoan)?;
+            if index >= self.pending.len() {
+                return Err(ForkStockServiceError::NoPendingLoan);
+            }
+            let pending = self.pending.swap_remove(index);
             drop(pending.admitted);
             for page in &pending.child_tables {
                 ledger.give_back(*page, loan.request.child_mm);
@@ -3768,11 +3787,7 @@ impl<C> ForkStock<AsidAllocator, C> {
         let control =
             ForkControlCapacity::exclusive(base).ok_or(ForkStockServiceError::InvalidRecord)?;
         if self.controls.contains(&control)
-            || self
-                .pending
-                .iter()
-                .flatten()
-                .any(|loan| loan.control == control)
+            || self.pending.iter().any(|loan| loan.control == control)
             || self
                 .children
                 .values()
@@ -3783,10 +3798,6 @@ impl<C> ForkStock<AsidAllocator, C> {
         self.controls.push(control);
         Ok(())
     }
-}
-
-fn cpu_index(cpu: CpuId) -> Option<usize> {
-    usize::try_from(cpu.raw()).ok()
 }
 
 /// Stock taken for one loan before it is granted.

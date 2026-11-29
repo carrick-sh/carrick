@@ -872,7 +872,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(reply[0], carrick_el1_abi::METADATA_GRANT_ERR_DENIED);
-            assert!(custody.fork_stock.lock().owner.pending(exec.cpu).is_none());
+            assert!(custody.fork_stock.lock().owner.pending(exec).is_none());
             unsafe {
                 record.write(ForkStockExchange::new(request).unwrap());
             }
@@ -925,7 +925,7 @@ mod tests {
         let stock = custody.fork_stock.lock();
         assert_eq!(stock.owner.table_stock().len(), 8);
         assert!(stock.owner.lifecycle_available());
-        assert!(stock.owner.pending(exec.cpu).is_none());
+        assert!(stock.owner.pending(exec).is_none());
     }
 
     #[test]
