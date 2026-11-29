@@ -342,6 +342,11 @@ pub enum ReservationDisposition {
     Unavailable(reservations::Refusal),
     Return(i64),
     Work(PendingReservationSyscall),
+    /// A same-page `brk`, decided and not committed (#3225). The caller
+    /// serving the call commits it with `commit_policy` under the guard
+    /// that decided it, and answers its result; a reprobe drops it, so a
+    /// decision changes nothing.
+    Policy(reservations::PolicyChange),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -646,6 +651,7 @@ pub fn decide_reservation_syscall_for_origin<
     };
     match result {
         Ok(Decision::Complete(value)) => ReservationDisposition::Return(value as i64),
+        Ok(Decision::Policy(change)) => ReservationDisposition::Policy(change),
         Ok(Decision::Work(request)) => ReservationDisposition::Work(PendingReservationSyscall {
             request,
             origin,
@@ -1729,8 +1735,10 @@ impl SettlementNeed {
 /// venues, in the call's own lock order (#3225): its page-table editor
 /// admission, then, under that editor, the exact MM's reservation root and
 /// the call's decision. A held editor parks the call without touching the
-/// root, so the decoder (which may commit a same-page `brk`) never runs
-/// while the call can't proceed. `Some(None)` reruns the call,
+/// root. The reprobe reads and decides; only the replayed call commits: a
+/// decision commits nothing (a same-page `brk` is an uncommitted
+/// `ReservationDisposition::Policy`, dropped here), and a proposal is
+/// refused under the same guard. `Some(None)` reruns the call,
 /// `Some(Some(cause))` parks it on that release source, and `None` refuses
 /// it (nothing a release could change). The caller has taken any owed
 /// settlement doorbell first.
@@ -1817,7 +1825,10 @@ pub fn probe_parked_anonymous_edit<
                 return None;
             }
         }
-        ReservationDisposition::Return(_) | ReservationDisposition::Forward => {}
+        // Dropped uncommitted: the replay decides and commits it.
+        ReservationDisposition::Policy(_)
+        | ReservationDisposition::Return(_)
+        | ReservationDisposition::Forward => {}
     }
     drop(root);
     drop(editor);
@@ -2284,6 +2295,17 @@ fn serve_delegated_anonymous_attempt<
         ReservationDisposition::Return(value) => {
             frame.set_result(carrick_guest_arch::NativeReturnWord(value as u64));
             return DelegatedAnonymous::Served;
+        }
+        // The serving call commits its own decision, under the guard that
+        // made it.
+        ReservationDisposition::Policy(change) => {
+            return match model.commit_policy(change) {
+                Ok(value) => {
+                    frame.set_result(carrick_guest_arch::NativeReturnWord(value));
+                    DelegatedAnonymous::Served
+                }
+                Err(_) => forward(Leave::RootUnavailableStale),
+            };
         }
         ReservationDisposition::Forward => return forward(Leave::RootDeclined),
         ReservationDisposition::Unavailable(reservations::Refusal::PreparedConflict) => {

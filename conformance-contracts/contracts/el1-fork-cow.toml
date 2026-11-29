@@ -44,6 +44,9 @@
 # contract's semantics or work budgets. The host dispatch test
 # physical_custody_reasons_preserve_fatal_codes_and_debug_text checks
 # reason codes and unchanged text; retain the existing execution controls.
+# #3225: mm/frames.rs loses the unused root-then-editor grant target;
+# fork and COW keep editor-then-root. Expectations and budgets are
+# unchanged.
 schema_version = 1
 id = "kernel.el1.fork-cow"
 title = "Guest EL1 fork copy-on-write resolution and leaf repointing"
@@ -105,6 +108,7 @@ vm_free = [
   "carrick-core-abi::mm::grant_slot::layout_manifest::cow_selection_lease_is_withdrawn_unless_the_carrier_takes_it (#3040: each end of a lease, dropped, unwound, settled unserved, taken, replaced, reserved elsewhere, is exactly one take or withdrawal, and a same-page successor of another generation is never consumed)",
   "carrick-core-abi::service::tests::refused_cow_supply_leaves_the_lane_slot_for_the_next_request (#3040: after every supply outcome another MM's unselected fault on that CPU is served; a leaked selection makes it Stale)",
   "carrick-el1-linux::aarch64_process::refused_cow_supply_keeps_the_crossing_refusal_and_frees_the_slot (#3040: both ISAs read a supply through NativeProcessError::from_cow_supply; an occupied slot is Busy once, then the rerun is supplied)",
+  "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: one editor-then-root order; the root-first grant target is deleted)",
 ]
 embed = [
   "carrick-embed::el1_sched::{el1_fork_cow_resolves_in_guest,el1_inherited_prepared_fork_preserves_bytes_and_isolates_live_processes} (prepared-fork: inherited untouched page reads zero, PROT_NONE data survives, child writes remain private while parent stays live, parent write remains private while child stays live; new binding awaits signed acceptance)",

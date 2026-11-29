@@ -589,7 +589,9 @@ pub trait ReservationPolicyAccess {
     fn run_covering(&mut self, range: ReservationRange) -> Option<ReservationNodeData>;
     fn pending_result(&self) -> Option<UserVa>;
     fn write_pending_backing(&mut self, backing: HostBackingIdentity) -> Result<(), Refusal>;
-    fn set_byte_break(&mut self, requested: UserVa) -> Result<(), Refusal>;
+    /// Decide a byte-break change to `requested`, uncommitted
+    /// ([`Decision::Policy`]): this reads the root and writes nothing.
+    fn byte_break_change(&self, requested: UserVa) -> PolicyChange;
     fn refuse(&mut self, request: ReservationRequest) -> Result<(), Refusal>;
     fn propose(&mut self, proposal: ReservationProposal) -> Result<Decision, Refusal>;
 }
@@ -799,6 +801,49 @@ pub enum MoveTarget {
 pub enum Decision {
     Complete(u64),
     Work(ReservationRequest),
+    /// A change to the policy value alone (a same-page `brk`: the byte
+    /// break moves, no mapping does), decided and not committed. A decision
+    /// changes nothing (#3225): the caller that serves the call commits it
+    /// under the guard that decided it; a reprobe drops it.
+    Policy(PolicyChange),
+}
+
+/// An uncommitted policy-value change ([`Decision::Policy`]), stamped with
+/// the root generation it was decided against. Committing it under a root
+/// whose generation moved since is `Stale`, so a decision commits at most
+/// once, and never over a newer change.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub struct PolicyChange {
+    value: UserVa,
+    result: u64,
+    generation: ReservationGeneration,
+}
+
+impl PolicyChange {
+    /// The root's own decision: `value` becomes the policy value and the
+    /// call answers `result`, if the root is still at `generation`.
+    pub const fn decided(value: UserVa, result: u64, generation: ReservationGeneration) -> Self {
+        Self {
+            value,
+            result,
+            generation,
+        }
+    }
+    pub const fn value(&self) -> UserVa {
+        self.value
+    }
+    pub const fn result(&self) -> u64 {
+        self.result
+    }
+    pub const fn generation(&self) -> ReservationGeneration {
+        self.generation
+    }
 }
 
 /// Inputs to one uncommitted reservation edit; this record grants no authority.

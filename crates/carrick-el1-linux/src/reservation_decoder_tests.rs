@@ -322,6 +322,7 @@ fn range(start: u64, end: u64) -> ReservationRange {
 fn complete(root: &mut Reservations<'_>, decision: Decision) -> u64 {
     match decision {
         Decision::Complete(result) => result,
+        Decision::Policy(change) => root.commit_policy(change).unwrap(),
         Decision::Work(request) => {
             let receipt = unsafe {
                 ReservationCompletion::after_descriptor_and_backing_commit(
@@ -601,6 +602,7 @@ fn mmap_hint<
     match decide_reservation_syscall_for_origin(&frame, &current, model, None, origin) {
         ReservationDisposition::Forward => HintOutcome::Forward,
         ReservationDisposition::Return(result) => HintOutcome::Return(result),
+        ReservationDisposition::Policy(_) => HintOutcome::Other,
         ReservationDisposition::Work(mut pending) => {
             let range = pending.request().range;
             pending.refuse(&mut frame, &current, model).unwrap();

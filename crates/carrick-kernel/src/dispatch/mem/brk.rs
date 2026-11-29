@@ -191,7 +191,13 @@ impl<'a> MemView<'a> {
     ) -> Result<Result<BreakMove, BreakAnswer>, DispatchError> {
         let (current, decision) = match self.with_charged_host_proposal(mem, &root, |model| {
             let current = model.brk_current();
-            Ok((current, model.brk(requested)?))
+            // The host venue serves the call: it commits a policy change
+            // under the guard that decided it.
+            let decision = match model.brk(requested)? {
+                Decision::Policy(change) => Decision::Complete(model.commit_policy(change)?),
+                decision => decision,
+            };
+            Ok((current, decision))
         }) {
             Ok(answer) => answer,
             // No root node left to record the move: brk(2) fails by
@@ -214,6 +220,8 @@ impl<'a> MemView<'a> {
                 }));
             }
             Decision::Work(request) => request,
+            // Committed in the closure above, under its guard.
+            Decision::Policy(_) => return Err(super::anonymous::root_refusal(Refusal::Invalid)),
         };
         let range = request.range;
         let (old_page_end, new_page_end) = match request.operation {

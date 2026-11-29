@@ -6,8 +6,8 @@ pub use carrick_personality_linux::mm::LinuxReservationLayout;
 use carrick_personality_linux::mm::LinuxReservationPolicy;
 pub use owner::{
     Charges, DEFERRED_RETURNS, Decision, DeferredReturn, HOST_RESERVE, HostBankDecision,
-    HostBankGrant, HostBankInstall, Mapping, MoveTarget, NoRootWait, Placement, Refusal,
-    ReservationFaultPlan, ReturnSlot, RootHolder, RootWait,
+    HostBankGrant, HostBankInstall, Mapping, MoveTarget, NoRootWait, Placement, PolicyChange,
+    Refusal, ReservationFaultPlan, ReturnSlot, RootHolder, RootWait,
 };
 pub struct NativeReservationGeometry;
 impl owner::ReservationGeometry for NativeReservationGeometry {
