@@ -748,10 +748,10 @@ impl Drop for AdmissionHome {
     }
 }
 
-/// The production ARM entry boundary, shared by the VM-free admission witness.
-/// The callback receives the exact native venue retained for this SVC. The
-/// owner's words are `entry` bound to the admitted address, with the PC's
-/// syscall position the trapped frame carried (#2900).
+/// Enter the production ARM process boundary, [`with_process_entry`], and
+/// carry `dispatch`'s result back to the call site. Every production caller
+/// and the VM-free admission witness come through this shim; `dispatch` runs
+/// exactly once when the admission succeeds.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -798,9 +798,16 @@ pub(super) type AdmittedProcessEntry<'p, X> = super::native_process_runtime::Nat
     Aarch64NativeProcessService<'static, X>,
 >;
 
+/// The production ARM entry boundary, shared by the VM-free admission witness.
+/// The callback receives the exact native venue retained for this SVC. The
+/// owner's words are `entry` bound to the admitted address, with the PC's
+/// syscall position the trapped frame carried (#2900). It takes the callback
+/// as `&mut dyn FnMut`, so the image carries this body once per crossing
+/// type rather than once per call site (#3336).
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
-// The frame budget charges this boundary as its own retained frame.
+// The frame budget charges this boundary, and the adapter closure it calls,
+// as their own retained frames.
 #[inline(never)]
 fn with_process_entry<X: ForkStockCrossing>(
     source: BornInZoneSource<'static, Aarch64ParkedContext>,
