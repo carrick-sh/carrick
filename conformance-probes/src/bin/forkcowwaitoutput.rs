@@ -1,17 +1,25 @@
-//! #3326: the kernel writes a wait's answer into a process's own
-//! copy-on-write pages after it forks. Go's `go` tool does this: it forks
-//! its compile children and reaps each with `waitid`, whose `siginfo_t` (and
-//! `wait4`'s status and rusage) lands on heap pages it shares copy-on-write
-//! with a live child.
+//! #3334 (found under #3326): the kernel writes a wait's answer into a
+//! process's own copy-on-write pages after it forks. Go's `go` tool does
+//! this: it forks its compile children and reaps each with
+//! `waitid(WEXITED|WNOWAIT)` then `wait4`, and the outputs land on heap pages
+//! it shares copy-on-write with a live child.
 //!
 //! The process writes every page of an anonymous map and forks a holder
 //! child that stays alive, so every page is shared copy-on-write. Then, with
-//! no user write to the map in between, it forks short-lived children and
-//! reaps them with the outputs in the shared pages, each on its own page:
-//! `waitid` with its `siginfo_t`, then `wait4` with its status and rusage.
+//! no user write to the map in between, it reaps short-lived children with
+//! each output on its own still-shared page:
+//!
+//! - `waitid` on a child that has already exited (ready);
+//! - `waitid` on a child that exits after the call parks (parked);
+//! - `waitid(WEXITED|WNOWAIT)`, then `wait4` for the same child, as Go does;
+//! - `waitid(WNOHANG)` on a child still running (no child ready: Linux
+//!   zeroes `si_signo` and `si_pid`);
+//! - `waitid` whose `siginfo_t` straddles two shared pages;
+//! - `wait4` with its status and rusage, whose always-zero fields are
+//!   checked.
+//!
 //! Linux copies each page as the kernel writes it: every wait answers its
-//! child, the outputs read back, and the holder still sees the bytes from
-//! before the fork.
+//! child and the holder still sees the bytes from before the fork.
 //!
 //! On arm64 HVF main `8ca2444548` the copies answer EFAULT (the Go tool's
 //! `waitid: bad address`).
@@ -23,12 +31,19 @@ use conformance_probes::report;
 const PAGE: usize = 4096;
 const BEFORE_FORK: u8 = 0xa5;
 const EXIT_CODE: i32 = 7;
-/// Output pages: siginfo, wait4 status, wait4 rusage. The holder's checks
-/// skip them.
-const PAGES: usize = 8;
-const SIGINFO_PAGE: usize = 1;
-const STATUS_PAGE: usize = 3;
-const RUSAGE_PAGE: usize = 5;
+/// One output per page, every other page, so no copy touches a neighbour's
+/// page. The straddling siginfo spans `STRADDLE_PAGE` and the next page.
+const PAGES: usize = 24;
+const READY_PAGE: usize = 1;
+const PARKED_PAGE: usize = 3;
+const NOWAIT_PAGE: usize = 5;
+const NOWAIT_STATUS_PAGE: usize = 7;
+const NOHANG_PAGE: usize = 9;
+const STRADDLE_PAGE: usize = 11;
+const STATUS_PAGE: usize = 15;
+const RUSAGE_PAGE: usize = 17;
+/// 128-byte siginfo: 64 bytes on each side of the boundary.
+const STRADDLE_OFFSET: usize = (STRADDLE_PAGE + 1) * PAGE - 64;
 
 fn send(fd: libc::c_int, word: u64) {
     let bytes = word.to_ne_bytes();
@@ -59,9 +74,17 @@ fn holder(base: *const u8, go: libc::c_int, report: libc::c_int) -> ! {
     unsafe { libc::_exit(0) }
 }
 
-fn exiting_child() -> libc::pid_t {
+/// A child that exits with `EXIT_CODE` once the `gate` pipe (read, write)
+/// reads end of file, or at once when `gate` is `None`. The child closes
+/// its own copy of the write end, so only the parent's side holds it.
+fn exiting_child(gate: Option<[libc::c_int; 2]>) -> libc::pid_t {
     let pid = unsafe { libc::fork() };
     if pid == 0 {
+        if let Some([read, write]) = gate {
+            unsafe { libc::close(write) };
+            let mut byte = 0u8;
+            while unsafe { libc::read(read, (&mut byte as *mut u8).cast(), 1) } > 0 {}
+        }
         unsafe { libc::_exit(EXIT_CODE) }
     }
     pid
@@ -69,6 +92,30 @@ fn exiting_child() -> libc::pid_t {
 
 fn errno() -> i64 {
     i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+}
+
+/// The answer of one `waitid` on `child`: rc, errno, and whether the
+/// siginfo names that child's exit with `EXIT_CODE`.
+fn waitid_row(
+    child: libc::pid_t,
+    info: *mut libc::siginfo_t,
+    flags: libc::c_int,
+) -> (i32, i64, bool) {
+    let rc = unsafe { libc::waitid(libc::P_PID, child as libc::id_t, info, flags) };
+    let error = if rc == 0 { 0 } else { errno() };
+    let named = rc == 0 && {
+        let info = unsafe { &*info };
+        info.si_signo == libc::SIGCHLD
+            && info.si_code == libc::CLD_EXITED
+            && unsafe { info.si_status() } == EXIT_CODE
+            && unsafe { info.si_pid() } == child
+    };
+    (rc, error, named)
+}
+
+/// Reap `child` on the stack (private memory) if its row did not.
+fn reap(child: libc::pid_t) {
+    unsafe { libc::waitpid(child, core::ptr::null_mut(), 0) };
 }
 
 fn main() {
@@ -100,47 +147,130 @@ fn main() {
     if holder_pid == 0 {
         holder(base, go[0], back[1]);
     }
+    let at = |page: usize| unsafe { base.add(page * PAGE) };
 
-    // The kernel's writes into the shared pages, with no user write between.
-    let info = unsafe { base.add(SIGINFO_PAGE * PAGE) }.cast::<libc::siginfo_t>();
-    let child = exiting_child();
-    let waitid_rc = unsafe { libc::waitid(libc::P_PID, child as libc::id_t, info, libc::WEXITED) };
-    let waitid_errno = if waitid_rc == 0 { 0 } else { errno() };
-    let (si_signo, si_code, si_status, si_pid_matches) = if waitid_rc == 0 {
-        let info = unsafe { &*info };
-        (
-            info.si_signo,
-            info.si_code,
-            unsafe { info.si_status() },
-            unsafe { info.si_pid() } == child,
+    // Ready: the child has exited before the wait.
+    let child = exiting_child(None);
+    // Wait for the exit without reaping, on the stack.
+    let mut probe: libc::siginfo_t = unsafe { core::mem::zeroed() };
+    unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child as libc::id_t,
+            &mut probe,
+            libc::WEXITED | libc::WNOWAIT,
         )
-    } else {
-        (-1, -1, -1, false)
     };
-    if waitid_rc != 0 {
-        // Reap the child anyway so the next wait names only its own.
-        unsafe { libc::waitpid(child, core::ptr::null_mut(), 0) };
+    let (ready_rc, ready_errno, ready_named) =
+        waitid_row(child, at(READY_PAGE).cast(), libc::WEXITED);
+    if ready_rc != 0 {
+        reap(child);
     }
 
-    let status = unsafe { base.add(STATUS_PAGE * PAGE) }.cast::<libc::c_int>();
-    let usage = unsafe { base.add(RUSAGE_PAGE * PAGE) }.cast::<libc::rusage>();
-    let child = exiting_child();
-    let wait4_rc = unsafe { libc::wait4(child, status, 0, usage) };
-    let wait4_errno = if wait4_rc == child { 0 } else { errno() };
-    let wait4_named_child = wait4_rc == child;
-    let wait4_status_exit = if wait4_named_child {
-        let status = unsafe { status.read_volatile() };
+    // Parked: the child exits only after the parent is in the wait. A
+    // second child holds the gate's write end open until the parent's own
+    // copy closes, so the gate reads end of file only after the parent
+    // drops its copy, inside the wait's lifetime.
+    let mut gate = [0i32; 2];
+    let gate_ok = unsafe { libc::pipe(gate.as_mut_ptr()) } == 0;
+    let child = exiting_child(Some(gate));
+    let closer = unsafe { libc::fork() };
+    if closer == 0 {
+        // Close the write end after a short delay, so the waiter parks.
+        unsafe {
+            libc::close(gate[0]);
+            libc::usleep(100_000);
+            libc::close(gate[1]);
+            libc::_exit(0)
+        }
+    }
+    unsafe {
+        libc::close(gate[0]);
+        libc::close(gate[1]);
+    }
+    let (parked_rc, parked_errno, parked_named) =
+        waitid_row(child, at(PARKED_PAGE).cast(), libc::WEXITED);
+    if parked_rc != 0 {
+        reap(child);
+    }
+    reap(closer);
+
+    // Go's shape: WNOWAIT observes the exit, then wait4 reaps it.
+    let child = exiting_child(None);
+    let (nowait_rc, nowait_errno, nowait_named) =
+        waitid_row(child, at(NOWAIT_PAGE).cast(), libc::WEXITED | libc::WNOWAIT);
+    let nowait_status = at(NOWAIT_STATUS_PAGE).cast::<libc::c_int>();
+    let nowait_wait4 = unsafe { libc::wait4(child, nowait_status, 0, core::ptr::null_mut()) };
+    let nowait_wait4_errno = if nowait_wait4 == child { 0 } else { errno() };
+    let nowait_wait4_exit = if nowait_wait4 == child {
+        let status = unsafe { nowait_status.read_volatile() };
         if libc::WIFEXITED(status) {
             libc::WEXITSTATUS(status)
         } else {
             -1
         }
     } else {
+        reap(child);
         -1
     };
-    if !wait4_named_child {
-        unsafe { libc::waitpid(child, core::ptr::null_mut(), 0) };
+
+    // WNOHANG with the child still running: Linux answers 0 and zeroes
+    // si_signo and si_pid.
+    let mut hold = [0i32; 2];
+    let hold_ok = unsafe { libc::pipe(hold.as_mut_ptr()) } == 0;
+    let child = exiting_child(Some(hold));
+    unsafe { libc::close(hold[0]) };
+    let info = at(NOHANG_PAGE).cast::<libc::siginfo_t>();
+    let nohang_rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child as libc::id_t,
+            info,
+            libc::WEXITED | libc::WNOHANG,
+        )
+    };
+    let nohang_errno = if nohang_rc == 0 { 0 } else { errno() };
+    let nohang_empty = nohang_rc == 0 && {
+        let info = unsafe { &*info };
+        info.si_signo == 0 && unsafe { info.si_pid() } == 0
+    };
+    unsafe { libc::close(hold[1]) };
+    reap(child);
+
+    // A siginfo straddling two shared pages.
+    let child = exiting_child(None);
+    let (straddle_rc, straddle_errno, straddle_named) = waitid_row(
+        child,
+        unsafe { base.add(STRADDLE_OFFSET) }.cast(),
+        libc::WEXITED,
+    );
+    if straddle_rc != 0 {
+        reap(child);
     }
+
+    // wait4 with status and rusage on shared pages.
+    let status_out = at(STATUS_PAGE).cast::<libc::c_int>();
+    let usage = at(RUSAGE_PAGE).cast::<libc::rusage>();
+    let child = exiting_child(None);
+    let wait4_rc = unsafe { libc::wait4(child, status_out, 0, usage) };
+    let wait4_errno = if wait4_rc == child { 0 } else { errno() };
+    let wait4_named_child = wait4_rc == child;
+    let wait4_status_exit = if wait4_named_child {
+        let status = unsafe { status_out.read_volatile() };
+        if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        }
+    } else {
+        reap(child);
+        -1
+    };
+    // Linux keeps these fields zero; the page held 0xa5 bytes before.
+    let rusage_written = wait4_named_child && {
+        let usage = unsafe { &*usage };
+        usage.ru_ixrss == 0 && usage.ru_idrss == 0 && usage.ru_isrss == 0
+    };
 
     send(go[1], 1);
     let holder_kept_pre_fork_bytes = receive(back[0]) == Some(1);
@@ -154,17 +284,29 @@ fn main() {
     };
     report!(
         map_ok = map_ok,
-        pipes_ok = pipes_ok,
-        // Linux: 0 and 0. Main: -1 and 14 (EFAULT).
-        waitid_rc = waitid_rc,
-        waitid_errno = waitid_errno,
-        si_signo = si_signo,
-        si_code = si_code,
-        si_status = si_status,
-        si_pid_matches = si_pid_matches,
+        pipes_ok = pipes_ok && gate_ok && hold_ok,
+        // Linux: 0, 0, true on every row. Main: -1 and 14 (EFAULT).
+        ready_rc = ready_rc,
+        ready_errno = ready_errno,
+        ready_named = ready_named,
+        parked_rc = parked_rc,
+        parked_errno = parked_errno,
+        parked_named = parked_named,
+        nowait_rc = nowait_rc,
+        nowait_errno = nowait_errno,
+        nowait_named = nowait_named,
+        nowait_wait4_errno = nowait_wait4_errno,
+        nowait_wait4_exit = nowait_wait4_exit,
+        nohang_rc = nohang_rc,
+        nohang_errno = nohang_errno,
+        nohang_empty = nohang_empty,
+        straddle_rc = straddle_rc,
+        straddle_errno = straddle_errno,
+        straddle_named = straddle_named,
         wait4_named_child = wait4_named_child,
         wait4_errno = wait4_errno,
         wait4_status_exit = wait4_status_exit,
+        rusage_written = rusage_written,
         holder_kept_pre_fork_bytes = holder_kept_pre_fork_bytes,
         holder_exit = holder_exit,
     );
