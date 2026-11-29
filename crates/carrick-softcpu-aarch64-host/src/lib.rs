@@ -9,6 +9,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod facade;
+mod first_touch;
 mod memory;
 pub mod rootfs_command;
 pub mod runner;
@@ -23,7 +24,8 @@ pub use runner::{
     El1RouteCensus, Hvc2ReplyCensus, SoftCarrierActiveError, SoftFaultTermination, SoftProcessRun,
     SoftRootPublication, SoftSingleProcessConfig, drive_single_process_engine, run_single_process,
     run_single_process_with_executor, run_single_process_with_executor_and_setup,
-    sample_el1_counted_enosys, sample_el1_routes, sample_el1_served, sample_root_publication,
+    sample_el1_counted_enosys, sample_el1_routes, sample_el1_served, sample_first_touch_census,
+    sample_root_publication,
 };
 
 use carrick_softcpu_aarch64::dispatch::ExecuteBlock;

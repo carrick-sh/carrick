@@ -3880,6 +3880,7 @@ impl<'a> MemView<'a> {
                     let relocation = Relocation {
                         source: old_address.0,
                         source_len: old_size,
+                        source_kind: RelocationSource::Other,
                         destination: new_addr,
                         destination_len: new_size,
                         copy_len: bus_rel.min(old_size),
@@ -4048,9 +4049,17 @@ impl<'a> MemView<'a> {
             // view of which VAs are mapped and carrick's in step (the
             // BytesIO/recv_bytes realloc-grow cascade of
             // test_multiprocessing test_connection's 16 MiB round-trip).
+            let private_anonymous = source_metadata.sharing == ProcMapSharing::Private
+                && source_metadata.file_page_offset.is_none()
+                && source_metadata.private_file.is_none();
             let relocation = Relocation {
                 source: old_address.0,
                 source_len: old_size,
+                source_kind: if private_anonymous {
+                    RelocationSource::PrivateAnonymous
+                } else {
+                    RelocationSource::Other
+                },
                 destination: new_addr,
                 destination_len: new_size,
                 copy_len: old_size.min(new_size),

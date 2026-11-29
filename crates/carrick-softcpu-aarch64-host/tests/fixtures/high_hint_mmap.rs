@@ -19,7 +19,10 @@
 //!   the vacated source, mapped again with `MAP_FIXED`, reads zero;
 //! - `mremap-dontunmap`: `rw`, store 0x77, then
 //!   `mremap(MREMAP_MAYMOVE|MREMAP_DONTUNMAP)` the page: the new page reads
-//!   0x77 and the kept source page reads zero.
+//!   0x77 and the kept source page reads zero;
+//! - `churn`: 256 rounds of `rw` that store to two pages and then unmap
+//!   the mapping, every other round after `madvise(MADV_DONTNEED)` of both
+//!   pages; each round's pages must read zero first. Then `rw`.
 //!
 //! It prints one line with the address the kernel chose and the value it
 //! read back, and exits 0. On Linux every shape prints `value=0x5a`.
@@ -182,6 +185,25 @@ fn main() {
             assert_eq!(peek(moved), 0x77, "mremap-dontunmap: the moved page lost its byte");
             assert_eq!(peek(base + TOUCH), 0, "mremap-dontunmap: the kept source is not zero");
             base
+        }
+        "churn" => {
+            for round in 0..256 {
+                let base = map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0);
+                assert_eq!(base, HINT, "churn: the free high hint was not honoured");
+                for page in [base + TOUCH, base + TOUCH + PAGE] {
+                    assert_eq!(peek(page), 0, "churn: a fresh page kept an old byte");
+                    poke(page, 0x77);
+                }
+                if round % 2 == 1 {
+                    // SAFETY: two pages of the private mapping above.
+                    let rc = unsafe { madvise((base + TOUCH) as *mut u8, 2 * PAGE, MADV_DONTNEED) };
+                    assert_eq!(rc, 0, "churn: madvise");
+                    assert_eq!(peek(base + TOUCH + PAGE), 0, "churn: MADV_DONTNEED kept a byte");
+                }
+                // SAFETY: the whole mapping made above; nothing refers to it.
+                assert_eq!(unsafe { munmap(base as *mut u8, RESERVE) }, 0, "churn: munmap");
+            }
+            map(HINT, RESERVE, PROT_READ | PROT_WRITE, 0)
         }
         other => panic!("unknown shape {other}"),
     };

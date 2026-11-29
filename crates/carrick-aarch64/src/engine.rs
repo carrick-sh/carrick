@@ -2936,24 +2936,16 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         }
         for hole in holes {
             let hole_len = hole.end - hole.start;
-            let (gpa, _writable) = self
+            let gpa = self
                 .vm
-                .add_alias(
-                    hole.start,
-                    0,
-                    hole_len,
-                    &[],
-                    HostAliasBacking::Anonymous {
-                        sharing: carrick_hal::HostAliasSharing::Private,
-                    },
-                )
+                .add_first_touch_backing(hole.start, hole_len)
                 .map_err(|error| {
                     MemoryError::HostMap(format!(
                         "first-touch backing at {:#x}+{hole_len:#x}: {error}",
                         hole.start
                     ))
                 })?;
-            self.pt_edit_and_flush(|mgr| {
+            let published = self.pt_edit_and_flush(|mgr| {
                 let changed = mgr.map_aliased(
                     hole.start,
                     gpa,
@@ -2964,9 +2956,50 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     },
                 )?;
                 Ok(PageTableApplyOutcome::new(changed, changed))
-            })?;
+            });
+            if let Err(error) = published {
+                // Take back whatever leaves the failed edit left, then the
+                // window: no leaf names it any more.
+                let hole_usize = hole_len as usize;
+                self.withdraw_high_va_first_touch(hole.start, hole_usize)
+                    .map_err(|withdraw| {
+                        MemoryError::HostMap(format!(
+                            "first-touch publish at {:#x} failed ({error}) and its leaves could not be withdrawn: {withdraw}",
+                            hole.start
+                        ))
+                    })?;
+                self.release_first_touch(hole.start, hole_usize)?;
+                return Err(error);
+            }
         }
         Ok(())
+    }
+
+    /// After an edit that removed or replaced the leaves of `[va, va + len)`
+    /// completed with its TLBI: release the first-touch backing those VAs
+    /// held (see [`Aarch64Vmm::release_first_touch_backing`]). A no-op
+    /// outside a first-touch range.
+    fn release_first_touch(&mut self, va: u64, len: usize) -> Result<(), MemoryError> {
+        if len == 0 || !self.first_touch_high_va(va, len) {
+            return Ok(());
+        }
+        self.vm
+            .release_first_touch_backing(va, len as u64)
+            .map_err(|error| {
+                MemoryError::HostMap(format!(
+                    "release first-touch backing at {va:#x}+{len:#x}: {error}"
+                ))
+            })
+    }
+
+    /// Make `[va, va + len)` of a first-touch range read zero: drop its
+    /// leaves and release their backing; the next touch backs fresh zero
+    /// pages. Linux's zeroing of a private anonymous range (`MADV_DONTNEED`,
+    /// `MAP_FIXED` reuse, the source `MREMAP_DONTUNMAP` keeps) is exactly
+    /// this.
+    fn zero_high_va_first_touch(&mut self, va: u64, len: usize) -> Result<(), MemoryError> {
+        self.withdraw_high_va_first_touch(va, len)?;
+        self.release_first_touch(va, len)
     }
 
     /// Withdraw first-touch backing (see [`Self::first_touch_high_va`]):
@@ -4065,6 +4098,47 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         Ok(out)
     }
 
+    /// A first-touch range's never-touched page has no stage-1 output yet
+    /// (#3294): it reads zero. Every other page takes the raw read.
+    fn read_mapped_private_anonymous(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, MemoryError> {
+        const PAGE: u64 = 4096;
+        if length == 0 || !self.first_touch_high_va(address, length) {
+            return self.read_bytes_raw(address, length);
+        }
+        let end = address
+            .checked_add(length as u64)
+            .ok_or(MemoryError::OutOfBounds { address, length })?;
+        let absent = |va: u64| {
+            self.diagnostic_fault_page_tables(va)
+                .is_some_and(|(_, walk)| {
+                    host_buffer_leaf_has_no_live_output(
+                        carrick_mmu_core::aarch64::terminal_descriptor(walk),
+                    )
+                })
+        };
+        let mut out = vec![0u8; length];
+        let mut cursor = address;
+        while cursor < end {
+            let run_absent = absent(cursor);
+            let mut run_end = ((cursor & !(PAGE - 1)) + PAGE).min(end);
+            while run_end < end && absent(run_end) == run_absent {
+                run_end = (run_end + PAGE).min(end);
+            }
+            if !run_absent {
+                let offset = (cursor - address) as usize;
+                let run_len = (run_end - cursor) as usize;
+                let bytes = self.read_bytes_raw(cursor, run_len)?;
+                out[offset..offset + run_len].copy_from_slice(&bytes);
+            }
+            cursor = run_end;
+        }
+        Ok(out)
+    }
+
     fn read_into_raw(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         if self.protections.owner().is_some() {
             let bytes = self.read_owner_bytes(address, dst.len())?;
@@ -4424,6 +4498,15 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
     }
 
     fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
+        if len != 0
+            && address.is_multiple_of(4096)
+            && len.is_multiple_of(4096)
+            && self.first_touch_high_va(address, len)
+        {
+            // A first-touch range has no identity backing to scrub: its
+            // pages read zero once their backing is withdrawn (#3294).
+            return self.zero_high_va_first_touch(address, len);
+        }
         if self.protections.owner().is_some() {
             // Pending owner maintenance requires its exact reservation request;
             // ordinary user-copy authority cannot replace it.
@@ -4452,7 +4535,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         {
             // Drop the pages' backing; the re-armed first touch backs a
             // fresh zero page (#3294).
-            self.withdraw_high_va_first_touch(address, len)
+            self.zero_high_va_first_touch(address, len)
                 .map_err(RepointPrivateError::indeterminate)?;
             return Ok(true);
         }
@@ -4530,7 +4613,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         if sharing == MappingSharing::Private && self.first_touch_high_va(address, len) {
             // The reused VA's first-touch pages go; the next touch backs a
             // fresh zero page (#3294).
-            return self.withdraw_high_va_first_touch(address, len);
+            return self.zero_high_va_first_touch(address, len);
         }
         self.zero_backing(address, len)
     }
@@ -4771,6 +4854,8 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 "retire backend mapping after munmap: {error}"
             )))
         })?;
+        self.release_first_touch(address, len)
+            .map_err(MappingRetirementError::Indeterminate)?;
         self.set_unmapped(address, len, true);
         trace_el1_mapping_leafs(
             self,
@@ -4795,6 +4880,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         self.vm.on_unmap(address, len).map_err(|error| {
             MemoryError::HostMap(format!("retire backend alias after munmap: {error}"))
         })?;
+        self.release_first_touch(address, len)?;
         self.set_unmapped(address, len, true);
         Ok(())
     }
@@ -5254,6 +5340,11 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
                 error,
                 "stage-1 alias page table mapping failed",
             ));
+        }
+        // The alias's leaves replaced any first-touch leaves at these VAs.
+        if let Ok(cleanup_len) = usize::try_from(len) {
+            self.release_first_touch(va.raw(), cleanup_len)
+                .map_err(|error| memory_error_to_trap_error(error, "first-touch release"))?;
         }
         Ok(published)
     }

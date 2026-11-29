@@ -899,6 +899,17 @@ impl SoftRootPublication {
 }
 
 /// Sample [`SoftRootPublication`] from a brought-up soft carrier.
+/// How many stage-2 windows back the root's high-VA pages on first touch,
+/// and how many VA bytes they still back (#3294).
+#[must_use]
+pub fn sample_first_touch_census<X>(engine: &SoftAarch64Engine<X>) -> (usize, u64)
+where
+    X: ExecuteBlock + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    engine.vm().first_touch_census()
+}
+
 pub fn sample_root_publication<X>(
     engine: &SoftAarch64Engine<X>,
 ) -> Result<SoftRootPublication, String>

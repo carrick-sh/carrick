@@ -2260,6 +2260,8 @@ pub struct SoftAarch64Vmm<X = HostBlockRunner> {
     next_alias_gpa: u64,
     pending_alias_inventory: Option<PendingAliasInventory>,
     next_inventory_generation: u64,
+    /// The windows backing high-VA pages on first touch (#3294).
+    first_touch: crate::first_touch::FirstTouchWindows,
     executor_marker: core::marker::PhantomData<fn() -> X>,
 }
 
@@ -2370,6 +2372,7 @@ where
             next_alias_gpa: SOFT_ALIAS_GPA_BASE,
             pending_alias_inventory: None,
             next_inventory_generation: 1,
+            first_touch: crate::first_touch::FirstTouchWindows::default(),
             executor_marker: core::marker::PhantomData,
         };
         Ok(Aarch64EngineCore::from_parts(vmm, vcpu))
@@ -2377,6 +2380,13 @@ where
 }
 
 impl<X> SoftAarch64Vmm<X> {
+    /// How many stage-2 windows back high-VA pages on first touch, and how
+    /// many VA bytes they still back (#3294).
+    #[must_use]
+    pub fn first_touch_census(&self) -> (usize, u64) {
+        self.first_touch.census()
+    }
+
     /// This carrier's one identity, minted once with its stage 2's core.
     /// The MM portal and the birth source bind to it, so nothing mints a
     /// second one for the same carrier.
@@ -2835,6 +2845,52 @@ where
     /// first touch from the alias arena (#3294).
     fn backs_high_va_first_touch(&self) -> bool {
         true
+    }
+
+    fn add_first_touch_backing(&mut self, va: u64, len: u64) -> Result<u64, TrapError> {
+        self.first_touch.check_vacant(va, len).map_err(|live| {
+            TrapError::Hypervisor(format!(
+                "first-touch VA {:#x} is still live in the window made at {:#x}",
+                live.va, live.window_va
+            ))
+        })?;
+        let mut stage2 = self.stage2.try_borrow()?;
+        let aligned_len = stage2
+            .geometry()
+            .align_up_guest(len)
+            .filter(|v| *v > 0 && *v == len)
+            .ok_or_else(|| TrapError::Hypervisor(format!("invalid first-touch length {len:#x}")))?;
+        let gpa = stage2
+            .allocate_free_gpa(self.next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, aligned_len)
+            .or_else(|| {
+                stage2.allocate_free_gpa(SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, aligned_len)
+            })
+            .ok_or_else(|| {
+                TrapError::Hypervisor("soft stage-2 alias arena exhausted".to_owned())
+            })?;
+        stage2.map_owned_anonymous(gpa, aligned_len, MemPerms::ReadWriteExec, false)?;
+        if let Some(next) = gpa.checked_add(aligned_len)
+            && next < SOFT_ALIAS_GPA_LIMIT
+        {
+            self.next_alias_gpa = next;
+        }
+        drop(stage2);
+        self.first_touch.insert(va, aligned_len, gpa);
+        Ok(gpa)
+    }
+
+    fn release_first_touch_backing(&mut self, va: u64, len: u64) -> Result<(), TrapError> {
+        let retired = self.first_touch.release(va, len);
+        if retired.is_empty() {
+            return Ok(());
+        }
+        let mut stage2 = self.stage2.try_borrow()?;
+        for window in retired {
+            // The window's code record, page permissions and host backing
+            // all go with it.
+            stage2.unmap_stage2(window.gpa, window.len)?;
+        }
+        Ok(())
     }
 
     fn shared_futex_location(&self, backing_gpa: Gpa) -> Option<SharedFutexLocation> {
