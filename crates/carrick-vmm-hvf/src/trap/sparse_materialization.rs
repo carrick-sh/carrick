@@ -3048,9 +3048,8 @@ impl TransferGrantAuthorities {
         self.state
             .page_tables_authority()
             .with_manager(|manager| {
-                use carrick_mmu_core::aarch64::{
-                    descriptor_is_valid, terminal_descriptor, terminal_descriptor_is_retired,
-                };
+                use carrick_mmu_core::LeafRead;
+                use carrick_mmu_core::aarch64::{descriptor_is_valid, terminal_descriptor};
                 if !manager.is_live() {
                     return ResidencyCensusClass::Unknown;
                 }
@@ -3064,11 +3063,16 @@ impl TransferGrantAuthorities {
                     let Ok(walk) = manager.try_debug_walk(va) else {
                         return ResidencyCensusClass::Unknown;
                     };
-                    let leaf = terminal_descriptor(walk);
-                    if retained != Some(ipa) || terminal_descriptor_is_retired(leaf) {
+                    let leaf = match ::carrick_mmu_core::aarch64::StableLeaf::read(
+                        terminal_descriptor(walk),
+                    ) {
+                        LeafRead::Settled(leaf) => leaf,
+                        LeafRead::InFlight => return ResidencyCensusClass::Unknown,
+                    };
+                    if retained != Some(ipa) || leaf.is_retired() {
                         return ResidencyCensusClass::Unapplied;
                     }
-                    applied |= descriptor_is_valid(leaf);
+                    applied |= descriptor_is_valid(leaf.raw());
                 }
                 if applied {
                     ResidencyCensusClass::Live
