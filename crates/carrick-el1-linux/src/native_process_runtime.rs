@@ -667,6 +667,24 @@ fn retention_failure(error: NativeProcessError) -> NativeFailure {
     error.failure().unwrap_or(NativeFailure::Quarantined)
 }
 
+/// Why a wait's output copy is retained rather than answered: contention,
+/// or an output page the native fault service must supply first (#3326).
+#[derive(Clone, Copy, Debug)]
+enum WaitCopyRetention {
+    Contention(NativeContention),
+    Supply,
+}
+
+/// A wait output copy's refusal. Unlike [`NativeProcessError::failure`], a
+/// copy that needs supply is retained, never EFAULT: the wait prepares its
+/// output and reruns.
+fn wait_copy_failure(error: NativeProcessError) -> Result<NativeFailure, WaitCopyRetention> {
+    match error {
+        NativeProcessError::NeedsSupply => Err(WaitCopyRetention::Supply),
+        error => error.failure().map_err(WaitCopyRetention::Contention),
+    }
+}
+
 /// Pre-reserved single-item heap allocation for EL1 structures.
 ///
 /// Uses `Vec::try_reserve_exact(1)` and converts to `Box<T>` via boxed slice,
@@ -6090,6 +6108,38 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             outcome => Some(outcome),
         })
     }
+    /// A wait's status or siginfo copy met an output page that needs
+    /// supply, such as one shared copy-on-write with a live child (#3326).
+    /// Linux copies the page as the kernel writes it, so this is not EFAULT:
+    /// prepare the output for writing and retain the exact syscall while the
+    /// native fault service supplies it, as a refused clear-child-tid word is
+    /// (#2359). No child has been consumed, so the rerun selects again. A
+    /// range the owner refuses is EFAULT from the preparation.
+    ///
+    /// The wait's own answer, out of line and cold: the wait copy's stack
+    /// chain gains no frame or result slot (`frame_budget.rs`, "native wait
+    /// copy").
+    #[cold]
+    #[inline(never)]
+    fn supply_wait_output(
+        &mut self,
+        status: UserVa,
+        output: PendingWaitOutput,
+    ) -> Result<LifecycleOutcome, NativeFailure> {
+        let len = match output {
+            PendingWaitOutput::WaitId { .. } => carrick_syscall_abi::LINUX_SIGINFO_SIZE as u64,
+            PendingWaitOutput::Wait4 { .. } => core::mem::size_of::<i32>() as u64,
+        };
+        self.prepare_guest_input(
+            carrick_core::user_copy::GuestCopyRequest {
+                address: status,
+                len: carrick_guest_arch::GuestLen::new(len),
+                access: carrick_guest_arch::Access::Write,
+            },
+            &mut |_| {},
+        )
+        .map_err(retention_failure)
+    }
     fn wait4_query(
         &self,
         pid: ProcessWaitPid,
@@ -6270,9 +6320,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                             }
                         }
                     });
-                    let copied = match copied.map_err(NativeProcessError::failure) {
+                    let copied = match copied.map_err(wait_copy_failure) {
                         Ok(copied) => copied,
-                        Err(Err(contention)) => {
+                        Err(Err(WaitCopyRetention::Supply)) => {
+                            return self.supply_wait_output(status, output);
+                        }
+                        Err(Err(WaitCopyRetention::Contention(contention))) => {
                             // No zombie has been consumed. Retain the exact
                             // member's syscall in the existing owner-service
                             // continuation, then rescan after its MM releases
@@ -6376,13 +6429,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                                 status,
                                 &carrick_syscall_abi::LinuxSiginfo::empty(),
                             );
-                            match copied.map_err(NativeProcessError::failure) {
+                            match copied.map_err(wait_copy_failure) {
                                 Ok(()) => {}
                                 // WNOHANG consumed nothing: rerun the call.
-                                Err(Err(contention)) => match self.retain_syscall(contention)? {
-                                    Some(outcome) => return Ok(outcome),
-                                    None => continue,
-                                },
+                                Err(Err(WaitCopyRetention::Supply)) => {
+                                    return self.supply_wait_output(status, output);
+                                }
+                                Err(Err(WaitCopyRetention::Contention(contention))) => {
+                                    match self.retain_syscall(contention)? {
+                                        Some(outcome) => return Ok(outcome),
+                                        None => continue,
+                                    }
+                                }
                                 Err(Ok(failure)) => return Err(failure),
                             }
                         }
