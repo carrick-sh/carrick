@@ -2884,7 +2884,102 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             })
     }
 
+    /// Whether `[va, va + len)` is high-VA memory this backend backs on first
+    /// touch with a fresh private alias (#3294): a non-sparse backend that
+    /// answers [`Aarch64Vmm::backs_high_va_first_touch`], on the host-owned
+    /// stage-1 lane. Its pages are then backed by
+    /// [`Self::back_high_va_first_touch`] and withdrawn by dropping their
+    /// leaves (munmap, `MADV_DONTNEED`, `MAP_FIXED` reuse), so the next touch
+    /// reads a fresh zero page.
+    fn first_touch_high_va(&self, va: u64, len: usize) -> bool {
+        !self.vm.sparse_mmap_arena_enabled()
+            && self.vm.backs_high_va_first_touch()
+            && self.page_tables.live_descriptor_owner() != LiveDescriptorOwner::Guest
+            && carrick_mem::memory::is_high_va(va)
+            && va
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= (1u64 << 48))
+    }
+
+    /// Back every page of `[va, va + len)` that has no live stage-1 output
+    /// with fresh private anonymous memory through the backend's alias
+    /// arena, leaving its leaves read-only and non-executable: the caller
+    /// (`publish_protection`) applies the mapping's protection next, in the
+    /// same edit sequence. Pages that already have an output keep it, so a
+    /// written page keeps its bytes across `mprotect`.
+    fn back_high_va_first_touch(&mut self, va: u64, len: usize) -> Result<(), MemoryError> {
+        const PAGE: u64 = 4096;
+        let start = va & !(PAGE - 1);
+        let end = va
+            .checked_add(len as u64)
+            .and_then(|end| end.checked_next_multiple_of(PAGE))
+            .ok_or(MemoryError::OutOfBounds {
+                address: va,
+                length: len,
+            })?;
+        self.load_live_stage1_manager()?;
+        let backed = self
+            .page_tables
+            .with_manager(|manager| manager.backed_terminal_spans(start, (end - start) as usize))
+            .ok_or_else(|| MemoryError::HostMap("stage-1 image absent".to_owned()))?
+            .map_err(|error| MemoryError::HostMap(format!("first-touch backed walk: {error}")))?;
+        let mut holes = Vec::new();
+        let mut cursor = start;
+        for span in &backed {
+            if span.start > cursor {
+                holes.push(cursor..span.start.min(end));
+            }
+            cursor = cursor.max(span.end);
+        }
+        if cursor < end {
+            holes.push(cursor..end);
+        }
+        for hole in holes {
+            let hole_len = hole.end - hole.start;
+            let (gpa, _writable) = self
+                .vm
+                .add_alias(
+                    hole.start,
+                    0,
+                    hole_len,
+                    &[],
+                    HostAliasBacking::Anonymous {
+                        sharing: carrick_hal::HostAliasSharing::Private,
+                    },
+                )
+                .map_err(|error| {
+                    MemoryError::HostMap(format!(
+                        "first-touch backing at {:#x}+{hole_len:#x}: {error}",
+                        hole.start
+                    ))
+                })?;
+            self.pt_edit_and_flush(|mgr| {
+                let changed = mgr.map_aliased(
+                    hole.start,
+                    gpa,
+                    hole_len,
+                    UserLeafAccess {
+                        writable: false,
+                        executable: false,
+                    },
+                )?;
+                Ok(PageTableApplyOutcome::new(changed, changed))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Withdraw first-touch backing (see [`Self::first_touch_high_va`]):
+    /// drop the leaves and their tables, so the next touch backs a fresh
+    /// zero page.
+    fn withdraw_high_va_first_touch(&mut self, va: u64, len: usize) -> Result<(), MemoryError> {
+        self.pt_edit_and_flush(|mgr| mgr.unmap_aliased(va, len))
+    }
+
     fn ensure_sparse_mmap_backing(&mut self, va: u64, len: usize) -> Result<(), MemoryError> {
+        if len != 0 && self.first_touch_high_va(va, len) {
+            return self.back_high_va_first_touch(va, len);
+        }
         let in_sparse_arena = self.process_asid.is_some()
             && self.vm.sparse_mmap_arena_enabled()
             && ((va >= carrick_mem::memory::LINUX_MMAP_BASE
@@ -4350,6 +4445,17 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 length: len,
             }));
         };
+        if len != 0
+            && address.is_multiple_of(4096)
+            && len.is_multiple_of(4096)
+            && self.first_touch_high_va(address, len)
+        {
+            // Drop the pages' backing; the re-armed first touch backs a
+            // fresh zero page (#3294).
+            self.withdraw_high_va_first_touch(address, len)
+                .map_err(RepointPrivateError::indeterminate)?;
+            return Ok(true);
+        }
         let in_sparse_range = (address >= carrick_mem::memory::LINUX_MMAP_BASE
             && end
                 <= carrick_mem::memory::LINUX_MMAP_BASE
@@ -4420,6 +4526,11 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             // pristine zeroed compounds on demand on first touch/fault.
             // Skipping the eager physical scrub keeps mmap service latency O(1).
             return Ok(());
+        }
+        if sharing == MappingSharing::Private && self.first_touch_high_va(address, len) {
+            // The reused VA's first-touch pages go; the next touch backs a
+            // fresh zero page (#3294).
+            return self.withdraw_high_va_first_touch(address, len);
         }
         self.zero_backing(address, len)
     }
@@ -4640,13 +4751,16 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         // Only then retire process-shared backend lookup metadata. If the page-
         // table/TLBI operation fails, the alias registry remains an exact owner
         // of the still-published backing instead of becoming a dangling absence.
-        if self.vm.sparse_mmap_arena_enabled()
+        if (self.vm.sparse_mmap_arena_enabled()
             && ((address >= carrick_mem::memory::LINUX_MMAP_BASE
                 && address.checked_add(len as u64).is_some_and(|end| {
                     end <= carrick_mem::memory::LINUX_MMAP_BASE
                         .saturating_add(carrick_mem::memory::mmap_arena_size())
                 }))
-                || carrick_mem::memory::is_high_va(address))
+                || carrick_mem::memory::is_high_va(address)))
+            // First-touch backing is withdrawn with its leaves, so a later
+            // mapping at the same VA never reads the old page (#3294).
+            || self.first_touch_high_va(address, len)
         {
             self.retire_stage1_range(address, len, true)?;
         } else {

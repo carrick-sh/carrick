@@ -2831,6 +2831,12 @@ where
         self.pending_alias_inventory.take().is_some()
     }
 
+    /// The soft root's ring-served high-hint reservations are backed on
+    /// first touch from the alias arena (#3294).
+    fn backs_high_va_first_touch(&self) -> bool {
+        true
+    }
+
     fn shared_futex_location(&self, backing_gpa: Gpa) -> Option<SharedFutexLocation> {
         let word = self
             .stage2
