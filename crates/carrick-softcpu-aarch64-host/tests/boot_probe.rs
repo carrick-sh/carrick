@@ -2450,6 +2450,118 @@ read_only_alias_witness!(
     "#3299: a shared `PROT_NONE` reservation's head committed by `mprotect(PROT_READ)`."
 );
 
+/// The Go toolchain the soft go-hello row builds with: `CARRICK_GO`, else `go`
+/// on `PATH`, with its `go version` line; the reason when there is none.
+fn go_toolchain() -> Result<(std::ffi::OsString, String), String> {
+    let go = std::env::var_os("CARRICK_GO").unwrap_or_else(|| "go".into());
+    let version = std::process::Command::new(&go)
+        .arg("version")
+        .env("GOTOOLCHAIN", "local")
+        .output()
+        .map_err(|error| format!("{go:?} version: {error}"))?;
+    if !version.status.success() {
+        return Err(format!(
+            "{go:?} version exited {}: {}",
+            version.status,
+            String::from_utf8_lossy(&version.stderr)
+        ));
+    }
+    Ok((
+        go,
+        String::from_utf8_lossy(&version.stdout).trim().to_owned(),
+    ))
+}
+
+/// Build `tests/fixtures/go_hello.go` as a static linux/arm64 binary.
+fn compile_static_go_hello(go: &std::ffi::OsStr) -> Vec<u8> {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/go_hello.go");
+    let dir = std::env::temp_dir().join(format!("carrick-go-hello-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the go-hello build directory");
+    let out = dir.join("go-hello");
+    let status = std::process::Command::new(go)
+        .args(["build", "-trimpath", "-o"])
+        .arg(&out)
+        .arg(&fixture)
+        .env("GOTOOLCHAIN", "local")
+        .env("GOOS", "linux")
+        .env("GOARCH", "arm64")
+        .env("CGO_ENABLED", "0")
+        .env("GO111MODULE", "off")
+        .status()
+        .expect("run go build for the go-hello fixture");
+    assert!(
+        status.success(),
+        "go build of the go-hello fixture: {status}"
+    );
+    let user_elf = std::fs::read(&out).expect("read go hello");
+    std::fs::remove_dir_all(&dir).expect("remove the go-hello build directory");
+    user_elf
+}
+
+/// Row witness for #2976's soft lane: a static Go hello (the go-hello row's
+/// runtime: sysmon, worker threads, a timer sleep) runs as the soft root
+/// through the production EL1 image and production kernel dispatch, and
+/// exits 0 with its line, as it does on Linux. arm64 HVF's go-hello dies with
+/// a kernel-coded SIGSEGV (si_code 128) in sysmon's `runtime.usleep`; this
+/// row says whether the soft lane shares that ending. It prints the ending,
+/// the census and the counted ENOSYS set before it asserts, so a red run
+/// carries the values. Needs a Go toolchain on the host (see
+/// [`go_toolchain`]); without one it prints `SKIP` and passes, unless
+/// `CARRICK_REQUIRE_GO=1`.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and a Go toolchain (CARRICK_GO or go on PATH)"]
+fn soft_cpu_runs_static_go_hello_through_production_dispatch() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let (go, version) = match go_toolchain() {
+        Ok(found) => found,
+        Err(why) => {
+            assert!(
+                std::env::var_os("CARRICK_REQUIRE_GO").is_none_or(|value| value != "1"),
+                "CARRICK_REQUIRE_GO=1 but no Go toolchain: {why}"
+            );
+            println!("SKIP soft go-hello: no Go toolchain ({why})");
+            return;
+        }
+    };
+    println!("soft go-hello toolchain: {version}");
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let user_elf = compile_static_go_hello(&go);
+
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &user_elf,
+        executable_path: "/go-hello",
+        argv: vec![b"/go-hello".to_vec()],
+        envp: Vec::new(),
+        rootfs_dir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 65_536,
+    };
+    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+        .expect("go hello must complete through production kernel dispatch");
+    println!(
+        "go hello exit={} fault={:?} syscalls_dispatched={} census={:?} counted_enosys={:?}",
+        run.exit_code,
+        run.terminating_fault,
+        run.syscalls_dispatched,
+        run.reply_census,
+        run.counted_enosys
+    );
+    println!(
+        "go hello stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.terminating_fault.is_none(),
+        "go hello ended on a fault: {:?}",
+        run.terminating_fault
+    );
+    assert_eq!(run.exit_code, 0, "go hello's exit status");
+    assert_eq!(run.stdout, b"hello, go\n");
+}
+
 /// Engine witness: CPython 3.12.16 runs through the production EL1 vectors and
 /// trap path (`CARRICK_A64_ELF`) with fixture syscall replies against a pinned
 /// `CARRICK_A64_PYTHON_ROOT` (`scripts/ci/fetch-arm64-python.sh`).
