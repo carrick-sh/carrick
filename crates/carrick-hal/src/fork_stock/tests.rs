@@ -1292,6 +1292,53 @@ fn abort_settle_is_atomic_on_tag_release_failure() {
 }
 
 #[test]
+fn an_answered_abort_record_keeps_the_loan_and_clears_nothing() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    assert_eq!(stock.table_stock().len(), 1);
+    assert!(!stock.lifecycle_available());
+
+    // The record already carries an answer: settling it again is invalid,
+    // and must refuse before the loan's pages, lifecycle or tag move.
+    let mut abort = ForkStockSettlement::abort(granted);
+    assert!(abort.refuse(ForkStockRefusal::Stale));
+    let answered = abort.raw_words();
+    let cleared = std::cell::Cell::new(false);
+    let result = stock.settle(
+        &mut NoTableLedger,
+        parent(),
+        &mut abort,
+        |_| true,
+        |_| true,
+        |_| {
+            cleared.set(true);
+            true
+        },
+    );
+    assert_eq!(result, Err(ForkStockServiceError::InvalidRecord));
+    assert!(!cleared.get(), "the lifecycle record was cleared");
+    assert_eq!(stock.table_stock().len(), 1);
+    assert!(!stock.lifecycle_available());
+    assert!(stock.pending(parent()).is_some());
+    assert_eq!(abort.raw_words(), answered);
+
+    // The loan is still the parent's: a fresh abort returns all of it.
+    let mut fresh = ForkStockSettlement::abort(granted);
+    stock
+        .settle(
+            &mut NoTableLedger,
+            parent(),
+            &mut fresh,
+            |_| true,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(stock.table_stock().len(), 4);
+    assert!(stock.lifecycle_available());
+}
+
+#[test]
 fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_aborted() {
     let mut stock = stock(UntaggedRoots, 4, 1);
     let exec = parent();
