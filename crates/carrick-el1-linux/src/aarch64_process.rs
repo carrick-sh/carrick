@@ -3018,21 +3018,25 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             };
             let slot = slots.grant(usize::from(self.slot.raw()))?;
             let mm = self.task.mm.key.load(Ordering::Acquire);
-            // A backing selection is a missing page; a COW selection (a
-            // native child's inherited page, #2976) is a write the live leaf
-            // refuses.
-            let (sequence, cause) = slot
-                .pending_fault_selection(mm, address.raw())
-                .map(|(sequence, _)| (sequence, carrick_guest_arch::FaultCause::Translation))
-                .or_else(|| {
-                    slot.pending_cow_fault_selection(mm, address.raw())
-                        .map(|(sequence, _)| (sequence, carrick_guest_arch::FaultCause::Permission))
-                })?;
+            // The lane's one published demand, named by the page it selected:
+            // a copy that straddles into a later page selects that page, not
+            // the copy's first address. A backing demand is a missing page; a
+            // COW demand (a native child's inherited page, #2976) is a write
+            // the live leaf refuses.
+            let _ = address;
+            let (sequence, window, demand) = slot.pending_native_demand(mm)?;
             Some((
                 carrick_guest_arch::FaultInfo {
-                    address,
+                    address: UserVa::new(window.fault_page),
                     access: carrick_guest_arch::Access::Write,
-                    cause,
+                    cause: match demand {
+                        carrick_el1_abi::NativeDemand::Backing => {
+                            carrick_guest_arch::FaultCause::Translation
+                        }
+                        carrick_el1_abi::NativeDemand::Cow => {
+                            carrick_guest_arch::FaultCause::Permission
+                        }
+                    },
                 },
                 NonZeroU64::new(sequence)?,
             ))
@@ -3054,11 +3058,10 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 return;
             };
             let mm = self.task.mm.key.load(Ordering::Acquire);
-            if let Some((generation, window)) = slot.pending_fault_selection(mm, address.raw())
-                && generation == sequence.get()
-            {
-                let _ = slot.cancel_fault_selection(window, generation);
-            }
+            // Either kind of demand, exactly: a COW demand left published
+            // would refuse every later publication on this CPU (#2976).
+            let _ = address;
+            let _ = slot.withdraw_native_demand(mm, sequence.get());
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {
