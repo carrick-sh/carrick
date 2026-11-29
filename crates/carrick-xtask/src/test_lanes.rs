@@ -236,27 +236,30 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
             })
             .filter_map(|target| target.get("name").and_then(Value::as_str))
             .collect();
+        // A lib or bin unit-test exemption lives in its own table, never in
+        // `test-lanes`: the receipt gate resolves a candidate's metadata with
+        // the receipted baseline's xtask, whose `test-lanes` keys must stay
+        // test targets.
+        if let Some(lib) = package.pointer("/metadata/carrick/lib-lane") {
+            let valid = lib.as_object().is_some_and(|table| {
+                table.get("lane").and_then(Value::as_str) == Some("manual")
+                    && table
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.trim().is_empty())
+            });
+            if !valid {
+                errors.push(format!(
+                    "{name}: lib-lane must be {{ lane = \"manual\", reason }} with a non-empty reason"
+                ));
+            }
+        }
         let declared = package
             .pointer("/metadata/carrick/test-lanes")
             .and_then(Value::as_object);
         let mut declarations: BTreeMap<&str, (String, Option<String>)> = BTreeMap::new();
         if let Some(declared) = declared {
             for (key, value) in declared {
-                if key == "lib" {
-                    let valid = value.as_object().is_some_and(|table| {
-                        table.get("lane").and_then(Value::as_str) == Some("manual")
-                            && table
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .is_some_and(|r| !r.trim().is_empty())
-                    });
-                    if !valid {
-                        errors.push(format!(
-                            "{name}: test-lanes.lib must be {{ lane = \"manual\", reason }} with a non-empty reason"
-                        ));
-                    }
-                    continue;
-                }
                 let parsed = lane_declaration(value);
                 let Some((lane, reason)) = parsed else {
                     errors.push(format!(
@@ -597,7 +600,7 @@ pub fn linux_lib_errors(
     errors
 }
 
-/// Top-level justfile recipes (expanded via [`recipe_text`] alongside every
+/// Top-level justfile recipes (expanded via `recipe_text` alongside every
 /// `_test-unit-*` subrecipe) whose `-p <pkg> --lib` selections gate unit tests:
 /// - `test`: `linux-unit-arm` (`ubuntu-24.04-arm`), `linux-unit-x86` (`ubuntu-latest`) via `just test-shard-{a,b}`, and `macos-unit-{a,b}` (`macos-15`)
 /// - `test-kvm`: `x86-kvm-dispatch.yml` and `kernel-runtime.yml` (`kvm` profile)
@@ -698,7 +701,7 @@ pub fn unit_test_errors(
         let is_exempt = exempt.contains(package);
         if !in_closure && !in_recipe && !in_x86 && !is_exempt {
             errors.push(format!(
-                "{package}: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `test-lanes.lib` manual exemption",
+                "{package}: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `lib-lane` manual exemption",
                 src.display()
             ));
         }
@@ -715,7 +718,7 @@ fn lib_exemptions(metadata: &Value) -> BTreeMap<String, String> {
         .filter_map(|package| {
             let name = package.get("name").and_then(Value::as_str)?;
             let lib = package
-                .pointer("/metadata/carrick/test-lanes/lib")
+                .pointer("/metadata/carrick/lib-lane")
                 .and_then(Value::as_object)?;
             if lib.get("lane").and_then(Value::as_str) != Some("manual") {
                 return None;
@@ -1438,7 +1441,7 @@ docker = "pending oracle"
         assert_eq!(packages, vec![("demo".to_owned(), lib_path.clone())]);
 
         let expected = format!(
-            "demo: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p demo --lib`, not in ci.yml `x86-host-tests`, and no `test-lanes.lib` manual exemption",
+            "demo: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p demo --lib`, not in ci.yml `x86-host-tests`, and no `lib-lane` manual exemption",
             lib_path.display()
         );
         assert_eq!(
@@ -1541,28 +1544,37 @@ docker = "pending oracle"
     #[test]
     fn lib_exemption_needs_manual_and_a_reason() {
         let expected =
-            "demo: test-lanes.lib must be { lane = \"manual\", reason } with a non-empty reason";
-        let empty_reason = json!({"packages": [package(
-            "demo",
-            &[],
-            json!({"lib": {"lane": "manual", "reason": ""}}),
-        )]});
+            "demo: lib-lane must be { lane = \"manual\", reason } with a non-empty reason";
+        let with_lib_lane = |lib: Value| {
+            let mut demo = package("demo", &[], json!({}));
+            demo["metadata"]["carrick"]["lib-lane"] = lib;
+            json!({"packages": [demo]})
+        };
+        let empty_reason = with_lib_lane(json!({"lane": "manual", "reason": ""}));
         assert_eq!(resolve(&empty_reason).1, vec![expected]);
 
-        let wrong_lane = json!({"packages": [package(
-            "demo",
-            &[],
-            json!({"lib": {"lane": "host", "reason": "needs hardware"}}),
-        )]});
+        let wrong_lane = with_lib_lane(json!({"lane": "host", "reason": "needs hardware"}));
         assert_eq!(resolve(&wrong_lane).1, vec![expected]);
 
-        let valid = json!({"packages": [package(
+        let valid = with_lib_lane(json!({"lane": "manual", "reason": "FreeBSD only"}));
+        let (targets, errors) = resolve(&valid);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(targets, Vec::<TestTarget>::new());
+        assert_eq!(
+            lib_exemptions(&valid),
+            BTreeMap::from([("demo".to_owned(), "FreeBSD only".to_owned())])
+        );
+
+        // The receipt gate reads candidate metadata with the baseline's
+        // xtask: an exemption inside `test-lanes` must stay an error there.
+        let in_test_lanes = json!({"packages": [package(
             "demo",
             &[],
             json!({"lib": {"lane": "manual", "reason": "FreeBSD only"}}),
         )]});
-        let (targets, errors) = resolve(&valid);
-        assert_eq!(errors, Vec::<String>::new());
-        assert_eq!(targets, Vec::<TestTarget>::new());
+        assert_eq!(
+            resolve(&in_test_lanes).1,
+            vec!["demo: test-lanes names `lib`, which is not a test target of the package"]
+        );
     }
 }
