@@ -1073,6 +1073,29 @@ fn abort_returns_cleared_lifecycle_and_untouched_tables() {
     assert!(stock.lifecycle_available());
 }
 
+/// #3250: a fork's loan belongs to the parent's execution, not to the CPU
+/// that borrowed it. A fork whose abort met contention parks, and its owed
+/// abort reruns wherever the parent next runs, so the same execution on
+/// another CPU returns the loan; another task on the borrowing CPU cannot.
+#[test]
+fn a_loan_returns_by_its_execution_on_another_cpu() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let mut abort = ForkStockSettlement::abort(granted);
+    let elsewhere = execution(41, 1, PARENT_MM, 0x1000);
+    let returned = stock.settle(
+        &mut NoTableLedger,
+        elsewhere,
+        &mut abort,
+        |_| true,
+        |_| true,
+        |_| true,
+    );
+    assert_eq!(returned, Ok(()), "the parent's execution returns its loan");
+    assert_eq!(stock.table_stock().len(), 4);
+    assert!(stock.lifecycle_available());
+}
+
 #[test]
 fn abort_settle_is_atomic_on_tag_release_failure() {
     struct FailingReleaseTags;
