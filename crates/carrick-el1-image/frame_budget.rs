@@ -169,10 +169,13 @@ impl Frames {
     /// The process entry boundary plus the adapter closure it calls through
     /// `&mut dyn FnMut` (#3336). Each call site's dispatch closure inlines
     /// into its `with_admitted_process` adapter, so that frame is live
-    /// beneath the boundary on every chain that enters a process.
+    /// beneath the boundary on every chain that enters a process. The
+    /// `dyn` call means the adapter is always emitted, so both frames are
+    /// required: a renamed closure symbol fails the build rather than
+    /// dropping the adapter's charge to zero.
     fn process_entry(&self) -> Result<usize, String> {
         Ok(self.required("::aarch64_process::with_process_entry::")?
-            + self.maximum("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"))
+            + self.required("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure")?)
     }
 
     fn sum(&self, fragments: &[&str]) -> usize {
