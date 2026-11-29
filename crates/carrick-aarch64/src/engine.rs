@@ -9454,7 +9454,11 @@ mod transfer_service_tests {
         bootstrap: Option<Vec<u8>>,
         file_fault_grant: bool,
         retained_file_fault_grant: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Every backing read `(va, ipa)`; each reads `len` bytes of
+        /// `CORE_BACKING_BYTE`.
+        translated_reads: std::sync::Mutex<Vec<(u64, u64)>>,
     }
+    const CORE_BACKING_BYTE: u8 = 0x5a;
 
     struct FileFaultGrant {
         txn: carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn,
@@ -9552,7 +9556,8 @@ mod transfer_service_tests {
             panic!("unused backend method")
         }
         fn translated_read(&self, va: u64, ipa: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
-            panic!("unused backend method")
+            self.translated_reads.lock().unwrap().push((va, ipa));
+            Ok(vec![CORE_BACKING_BYTE; len])
         }
         fn translated_write(&mut self, va: u64, ipa: u64, bytes: &[u8]) -> Result<(), MemoryError> {
             panic!("unused backend method")
@@ -9636,6 +9641,55 @@ mod transfer_service_tests {
             panic!("unused backend method")
         }
     }
+    /// #3232 site 1: core capture holds the crashing MM's exclusion, and a
+    /// relink holds that exact-MM editor from its `Relink` to its
+    /// `ExposeRelink`, so a staged leaf a core read meets is a broken
+    /// invariant. The production core read must refuse it, never copy the
+    /// staged frame into the core as if the move had committed. After the
+    /// move's expose, the same page reads its frame.
+    #[test]
+    fn core_read_refuses_a_staged_relink_leaf_under_capture_exclusion() {
+        let staged = crate::stage1_authority::tests::StagedRelink::new();
+        let mut engine = engine_fixture();
+        const MM: u64 = 88;
+        // SAFETY: a VM-free fixture; the receipt only names the owner.
+        let handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                core::num::NonZeroU64::new(17).unwrap(),
+                carrick_el1_abi::ReservationMm::new(MM).unwrap(),
+                core::num::NonZeroU64::new(3).unwrap(),
+            )
+        };
+        engine.protections = UserMemoryAuthority::from_owner(handle);
+        engine.mm_generation = MM;
+        engine.page_tables = staged.authority.clone();
+        let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+        let index = spaces.publish_closed(MM, 0x1000, 0).unwrap();
+        {
+            let excluded = spaces.raise_and_wait_for_editor(index, || {});
+            let read = carrick_hal::core_read::read_core_bytes(&engine, &excluded, staged.dst, 16);
+            assert!(
+                read.is_err(),
+                "a staged relink leaf read as settled: {read:?}"
+            );
+            assert_eq!(
+                engine.vm.translated_reads.lock().unwrap().as_slice(),
+                &[],
+                "the core read copied the staged frame"
+            );
+        }
+        spaces.lower(index);
+        staged.expose();
+        {
+            let excluded = spaces.raise_and_wait_for_editor(index, || {});
+            let read = carrick_hal::core_read::read_core_bytes(&engine, &excluded, staged.dst, 16)
+                .expect("the exposed page reads");
+            assert_eq!(read, vec![CORE_BACKING_BYTE; 16]);
+            assert_eq!(engine.vm.translated_reads.lock().unwrap().len(), 1);
+        }
+        spaces.lower(index);
+    }
+
     fn engine_fixture() -> Aarch64EngineCore<Vm> {
         Aarch64EngineCore::from_injected_task_only_backend(
             Vm::default(),

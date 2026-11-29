@@ -4048,6 +4048,147 @@ pub(crate) mod tests {
         );
     }
 
+    /// A guest-owned authority on live table words with one private page
+    /// at `src`, which the guest lane's `Relink` moved to `dst` and left
+    /// staged: EL1 has run the move but not yet its `ExposeRelink`. Every
+    /// word reaches its state through production transactions, executed by
+    /// the EL1 executor ([`execute_descriptor_txn`]) on the live words.
+    pub(crate) struct StagedRelink {
+        pub(crate) authority: Stage1Authority,
+        resolver: Arc<BufferResolver>,
+        pub(crate) dst: u64,
+    }
+
+    impl StagedRelink {
+        pub(crate) fn new() -> Self {
+            use carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE;
+            use carrick_mmu_core::aarch64::descriptor_txn::{BackingIdentity, PageSpan};
+            use std::num::NonZeroU64;
+
+            let nz = |value| NonZeroU64::new(value).unwrap();
+            let src = LINUX_MMAP_BASE + 0x80_0000;
+            // In the same last-level table as `src`. A relink moves only
+            // into an empty word, and this layout reserves every word of
+            // the mmap window, so the fixture empties the destination's one
+            // word: the layout precondition, not the state under test.
+            let dst = src + 16 * 4096;
+            let mut manager = test_manager();
+            manager.set_prot_none(src, 4096, None).unwrap();
+            let mut boot = manager.as_bytes().to_vec();
+            boot.resize(LINUX_PAGE_TABLES_SIZE as usize, 0);
+            let table = manager.debug_walk(dst)[2] & 0x0000_ffff_ffff_f000;
+            let at = (table - LINUX_PAGE_TABLES_BASE + ((dst >> 12) & 511) * 8) as usize;
+            let resolver = Arc::new(BufferResolver {
+                buf: std::sync::Mutex::new(boot),
+                base: LINUX_PAGE_TABLES_BASE,
+            });
+            let authority = Stage1Authority::new_with_manager(Some(manager));
+            // SAFETY: the fixture owns the resolver's buffer for the whole
+            // authority's life.
+            unsafe {
+                authority.bind_live_backing(
+                    Arc::clone(&resolver) as Arc<dyn HostArenaResolver + Send + Sync>
+                );
+            }
+            authority.select_live_descriptor_owner(LiveDescriptorOwner::Guest);
+            resolver.buf.lock().unwrap()[at..at + 8].fill(0);
+            let staged = Self {
+                authority,
+                resolver,
+                dst,
+            };
+            let prepare = DescriptorOp::Prepare {
+                publication: carrick_mmu_core::aarch64::GuestLeafPublication {
+                    va: src,
+                    ipa: LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000,
+                    len: 4096,
+                    writable: true,
+                    executable: false,
+                },
+                resident: PageSpan::new(src, 4096),
+                backing: BackingIdentity {
+                    frame_id: nz(3),
+                    mapping_id: nz(4),
+                    owner_generation: nz(5),
+                    inventory_revision: nz(6),
+                },
+            };
+            let txn = staged.execute(prepare);
+            assert!(matches!(
+                txn.1.outcome,
+                carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome::Applied(_)
+            ));
+            staged
+                .authority
+                .settle_guest_descriptor_receipt(&txn.0, &txn.1)
+                .unwrap();
+            let relink = staged.execute(DescriptorOp::Relink {
+                src: PageSpan::new(src, 4096),
+                dst,
+            });
+            assert!(
+                matches!(
+                    relink.1.outcome,
+                    carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome::Applied(_)
+                ),
+                "{:?}",
+                relink.1.outcome
+            );
+            staged
+        }
+
+        /// The move's commit: expose the staged destination.
+        pub(crate) fn expose(&self) {
+            use carrick_mmu_core::aarch64::descriptor_txn::PageSpan;
+            let expose = self.execute(DescriptorOp::ExposeRelink(PageSpan::new(self.dst, 4096)));
+            assert!(
+                matches!(
+                    expose.1.outcome,
+                    carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome::Applied(_)
+                ),
+                "{:?}",
+                expose.1.outcome
+            );
+        }
+
+        fn execute(
+            &self,
+            op: DescriptorOp,
+        ) -> (
+            carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn,
+            carrick_mmu_core::aarch64::descriptor_txn::DescriptorReceipt,
+        ) {
+            use carrick_mmu_core::aarch64::descriptor_txn::{
+                CallerInvalidatesAsid, InlineJournal, PrimaryTableWords, execute_descriptor_txn,
+            };
+            let txn = self
+                .authority
+                .prepare_guest_descriptor_txn(std::num::NonZeroU64::new(9).unwrap(), op)
+                .unwrap();
+            let mut buf = self.resolver.buf.lock().unwrap();
+            let maintenance = CallerInvalidatesAsid;
+            // SAFETY: the buffer holds the complete primary table image for
+            // the duration of the transaction.
+            let words = unsafe {
+                PrimaryTableWords::new(
+                    buf.as_mut_ptr().cast(),
+                    LINUX_PAGE_TABLES_BASE,
+                    LINUX_PAGE_TABLES_SIZE as usize,
+                    &maintenance,
+                )
+            }
+            .unwrap();
+            let mut journal = InlineJournal::new();
+            let receipt = execute_descriptor_txn(
+                &words,
+                carrick_mmu_core::aarch64::SubstrateGpa(LINUX_PAGE_TABLES_BASE),
+                &txn,
+                &mut journal,
+            );
+            (txn, receipt)
+        }
+    }
+
     /// A guest descriptor transaction that grows into a new extension arena
     /// is returned only after the backend published that arena: EL1 must
     /// never receive a grant whose backing and owner are unpublished. A
