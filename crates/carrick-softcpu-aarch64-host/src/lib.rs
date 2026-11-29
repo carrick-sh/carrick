@@ -214,12 +214,53 @@ impl HostBlockRunner {
     }
 }
 
+/// The runner settings a sibling vCPU's runner inherits from the root's: the
+/// environment read at the root's `new()` and every override applied to it
+/// since (`with_chaining`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostRunnerSettings {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    retain_blocks: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    retain_stage1: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    inline_memory: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    chain_blocks: bool,
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    _unsupported: (),
+}
+
 impl SpawnExecutor for HostBlockRunner {
-    type Spawner = ();
+    type Spawner = HostRunnerSettings;
 
-    fn spawner(&self) -> Self::Spawner {}
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn spawner(&self) -> Self::Spawner {
+        HostRunnerSettings {
+            retain_blocks: self.retain_blocks,
+            retain_stage1: self.retain_stage1,
+            inline_memory: self.inline_memory,
+            chain_blocks: self.chain_blocks,
+        }
+    }
 
-    fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    fn spawner(&self) -> Self::Spawner {
+        HostRunnerSettings { _unsupported: () }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn spawn(settings: &Self::Spawner) -> Result<Self, Self::Error> {
+        let mut runner = Self::new()?;
+        runner.retain_blocks = settings.retain_blocks;
+        runner.retain_stage1 = settings.retain_stage1;
+        runner.inline_memory = settings.inline_memory;
+        runner.chain_blocks = settings.chain_blocks;
+        Ok(runner)
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    fn spawn(_settings: &Self::Spawner) -> Result<Self, Self::Error> {
         Self::new()
     }
 }
@@ -436,5 +477,20 @@ mod tests {
             HostBlockRunner::new(),
             Err(HostError::UnsupportedHost)
         ));
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+mod spawner_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_runner_inherits_the_roots_chaining_override() {
+        let root = HostBlockRunner::new().unwrap().with_chaining(false);
+        let sibling = HostBlockRunner::spawn(&root.spawner()).unwrap();
+        assert!(!sibling.chain_blocks);
+        assert_eq!(sibling.retain_blocks, root.retain_blocks);
+        assert_eq!(sibling.retain_stage1, root.retain_stage1);
+        assert_eq!(sibling.inline_memory, root.inline_memory);
     }
 }
