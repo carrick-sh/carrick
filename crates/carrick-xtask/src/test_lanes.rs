@@ -582,6 +582,24 @@ pub fn linux_lib_errors(
     errors
 }
 
+/// Workspace packages that have a `lib` or `bin` target whose source directory
+/// contains `#[test]`, sorted by package name.
+pub fn unit_test_packages(_metadata: &Value) -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
+/// Every package in `packages` whose lib/bin unit tests no lane runs.
+pub fn unit_test_errors(
+    _root: &Path,
+    _justfile: &str,
+    _workflow: &str,
+    _packages: &[(String, PathBuf)],
+    _platform_closure: &BTreeSet<String>,
+    _exempt: &BTreeSet<String>,
+) -> Vec<String> {
+    Vec::new()
+}
+
 /// The CI job that runs x86_64-only host tests (#1269): every other host-lane
 /// job is arm64, where an x86_64-gated target compiles to zero tests.
 pub const X86_HOST_JOB: &str = "x86-host-tests";
@@ -1212,5 +1230,151 @@ docker = "pending oracle"
             binding_errors[0].contains("legacy.toml: bindings.vm_free must be a TOML array"),
             "{binding_errors:?}"
         );
+    }
+
+    #[test]
+    fn unit_tests_outside_every_lane_fail() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src_dir = temp_dir.path().join("demo/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let lib_path = src_dir.join("lib.rs");
+        std::fs::write(&lib_path, "#[test]\nfn unit_case() {}\n").unwrap();
+        let mut demo = package("demo", &[], json!({}));
+        demo["targets"] = json!([{
+            "name": "demo",
+            "kind": ["lib"],
+            "src_path": lib_path.to_str().unwrap(),
+        }]);
+        let metadata = json!({"packages": [demo]});
+        let packages = unit_test_packages(&metadata);
+        assert_eq!(packages, vec![("demo".to_owned(), lib_path.clone())]);
+
+        let expected = format!(
+            "demo: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p demo --lib`, not in ci.yml `x86-host-tests`, and no `test-lanes.lib` manual exemption",
+            lib_path.display()
+        );
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                "",
+                "",
+                &packages,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            ),
+            vec![expected]
+        );
+
+        let closure = BTreeSet::from(["demo".to_owned()]);
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                "",
+                "",
+                &packages,
+                &closure,
+                &BTreeSet::new(),
+            ),
+            Vec::<String>::new()
+        );
+
+        let justfile = "test-kvm:\n    cargo test -p demo --lib\n";
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                justfile,
+                "",
+                &packages,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            ),
+            Vec::<String>::new()
+        );
+
+        let workflow = "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test -p demo\n";
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                "",
+                workflow,
+                &packages,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            ),
+            Vec::<String>::new()
+        );
+
+        let exempt = BTreeSet::from(["demo".to_owned()]);
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                "",
+                "",
+                &packages,
+                &BTreeSet::new(),
+                &exempt,
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_package_without_unit_tests_needs_no_lane() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let plain_dir = temp_dir.path().join("plain/src");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let plain_path = plain_dir.join("lib.rs");
+        std::fs::write(&plain_path, "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        let tested_dir = temp_dir.path().join("tested/src");
+        std::fs::create_dir_all(&tested_dir).unwrap();
+        let tested_path = tested_dir.join("lib.rs");
+        std::fs::write(&tested_path, "#[test]\nfn unit_case() {}\n").unwrap();
+
+        let mut plain = package("plain", &[], json!({}));
+        plain["targets"] = json!([{
+            "name": "plain",
+            "kind": ["lib"],
+            "src_path": plain_path.to_str().unwrap(),
+        }]);
+        let mut tested = package("tested", &[], json!({}));
+        tested["targets"] = json!([{
+            "name": "tested",
+            "kind": ["lib"],
+            "src_path": tested_path.to_str().unwrap(),
+        }]);
+        let metadata = json!({"packages": [plain, tested]});
+        assert_eq!(
+            unit_test_packages(&metadata),
+            vec![("tested".to_owned(), tested_path)]
+        );
+    }
+
+    #[test]
+    fn lib_exemption_needs_manual_and_a_reason() {
+        let expected =
+            "demo: test-lanes.lib must be { lane = \"manual\", reason } with a non-empty reason";
+        let empty_reason = json!({"packages": [package(
+            "demo",
+            &[],
+            json!({"lib": {"lane": "manual", "reason": ""}}),
+        )]});
+        assert_eq!(resolve(&empty_reason).1, vec![expected]);
+
+        let wrong_lane = json!({"packages": [package(
+            "demo",
+            &[],
+            json!({"lib": {"lane": "host", "reason": "needs hardware"}}),
+        )]});
+        assert_eq!(resolve(&wrong_lane).1, vec![expected]);
+
+        let valid = json!({"packages": [package(
+            "demo",
+            &[],
+            json!({"lib": {"lane": "manual", "reason": "FreeBSD only"}}),
+        )]});
+        let (targets, errors) = resolve(&valid);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(targets, Vec::<TestTarget>::new());
     }
 }
