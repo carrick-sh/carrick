@@ -6,7 +6,7 @@
 # an ERROR, not a kill. Prints one `KILLED`, `SURVIVED` or `ERROR` line per
 # mutant and exits 1 unless every mutant was killed.
 set -euo pipefail
-all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19 CT20 CT21 CT22 CT23 CT24 CT25 CT26 CT27)
+all=(CT1 CT2 CT3 CT4 CT5 CT6 CT7 CT8 CT9 CT10 CT11 CT12 CT13 CT14 CT15 CT16 CT17 CT18 CT19 CT20 CT21 CT22 CT23 CT24 CT25 CT26 CT27 CT28)
 if (($# == 0)); then set -- "${all[@]}"; fi
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
@@ -95,6 +95,8 @@ elif name == "CT26": # a finding is printed raw
     replace("let finding_text = report_text(finding);", "let finding_text = finding.to_string();")
 elif name == "CT27": # a `%` is printed unescaped
     replace("'%' => out.push_str(\"%25\"),", "'%' => out.push('%'),")
+elif name == "CT28": # the warn-only error line is printed raw
+    replace("                report_text(&error)\n", "                error\n")
 else:
     raise SystemExit(f"unknown mutant {name}")
 path.write_text(text)
