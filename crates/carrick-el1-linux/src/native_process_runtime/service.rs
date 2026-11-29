@@ -3382,7 +3382,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 if error != ObjectWaitError::Changed && failure.is_none() {
                     return Err(NativeProcessError::ServiceQuarantined(
-                        NativeServiceQuarantine::ServiceParkRefused(error),
+                        NativeServiceQuarantine::service_park_refused(error),
                     ));
                 }
                 None
@@ -4034,7 +4034,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 self.restore_preparation_operation(custody, operation)?;
                 Err(NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::NoticeParkRefused(error),
+                    NativeServiceQuarantine::notice_park_refused(error),
                 ))
             }
         }
@@ -5031,7 +5031,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// and the result's own finish ([`Self::finish_service_result`]) settles
     /// a prepared exec's before its close handoff or gives a finished
     /// service's back to its owner (#3256 round 22).
-    #[inline(never)]
+    // One caller: its frame is `finish_service`'s, which the EL1 frame
+    // budget charges on the service chain (#3336: one copy, no hidden frame).
+    #[inline(always)]
     fn finish_owed_service(
         &mut self,
         request: &ServiceRequest,
@@ -5246,7 +5248,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// A prepared exec's close, its custody already settled.
-    #[inline(never)]
+    // One caller: its frame is `finish_service_result`'s, which the EL1
+    // frame budget charges on the service continuation.
+    #[inline(always)]
     fn finish_prepared_exec(
         &mut self,
         request: &ServiceRequest,
@@ -5289,7 +5293,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
 
     /// The finish of every result but a prepared exec's: the owner's syscall
     /// answers or reruns, or the service parks again.
-    #[inline(never)]
+    // One caller: its frame is `finish_service_result`'s, which the EL1
+    // frame budget charges on the service continuation.
+    #[inline(always)]
     fn finish_returning_service(
         &mut self,
         request: &ServiceRequest,

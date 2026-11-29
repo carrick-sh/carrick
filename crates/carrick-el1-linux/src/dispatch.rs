@@ -3588,11 +3588,8 @@ fn native_service_invariant_at(
 fn native_service_fatal_reason(
     error: super::native_process_runtime::NativeProcessError,
 ) -> carrick_el1_abi::EntryBindingFatalReason {
-    use super::native_process_runtime::{
-        NativeProcessError as Error, NativeServiceQuarantine as Quarantine,
-    };
+    use super::native_process_runtime::NativeProcessError as Error;
     use carrick_el1_abi::EntryBindingFatalReason as Fatal;
-    use carrick_sched_core::object_wait::ObjectWaitError as ParkError;
     match error {
         Error::Invalid => Fatal::NativeServiceInvalid,
         Error::Stale => Fatal::NativeServiceStale,
@@ -3606,194 +3603,7 @@ fn native_service_fatal_reason(
         Error::GroupExitCustody => Fatal::NativeServiceGroupExit,
         Error::Busy => Fatal::NativeServiceBusy,
         Error::Quarantined => Fatal::NativeServiceQuarantined,
-        Error::ServiceQuarantined(reason) => match reason {
-            Quarantine::HandoffAuthentication => {
-                Fatal::NativeServiceQuarantinedHandoffAuthentication
-            }
-            Quarantine::MemberWaitInstalled => Fatal::NativeServiceQuarantinedMemberWaitInstalled,
-            Quarantine::ClaimOverflow => Fatal::NativeServiceQuarantinedClaimOverflow,
-            Quarantine::ClosedGateNoExitRow => Fatal::NativeServiceQuarantinedClosedGateNoExitRow,
-            Quarantine::DuplicateNoticeQueue => Fatal::NativeServiceQuarantinedDuplicateNoticeQueue,
-            Quarantine::DuplicateNoticeCleanup => {
-                Fatal::NativeServiceQuarantinedDuplicateNoticeCleanup
-            }
-            Quarantine::RetainedServiceMissing => {
-                Fatal::NativeServiceQuarantinedRetainedServiceMissing
-            }
-            Quarantine::RetainedServiceUnexpectedResume => {
-                Fatal::NativeServiceQuarantinedRetainedServiceUnexpectedResume
-            }
-            Quarantine::RetainedSignalWaitMissing => {
-                Fatal::NativeServiceQuarantinedRetainedSignalWaitMissing
-            }
-            Quarantine::RetainedLifecycleMissing => {
-                Fatal::NativeServiceQuarantinedRetainedLifecycleMissing
-            }
-            Quarantine::RetainedHostCustody => Fatal::NativeServiceQuarantinedRetainedHostCustody,
-            Quarantine::RetainedLifecycleOutcome => {
-                Fatal::NativeServiceQuarantinedRetainedLifecycleOutcome
-            }
-            Quarantine::AdapterOperationTake => Fatal::NativeServiceQuarantinedAdapterOperationTake,
-            Quarantine::AdapterOperationRestore => {
-                Fatal::NativeServiceQuarantinedAdapterOperationRestore
-            }
-            Quarantine::TerminalCustodySettle => {
-                Fatal::NativeServiceQuarantinedTerminalCustodySettle
-            }
-            Quarantine::HostCompletionQueue => Fatal::NativeServiceQuarantinedHostCompletionQueue,
-            Quarantine::ServiceParkRefused(error) => match error {
-                ParkError::Busy => Fatal::NativeServiceQuarantinedServiceParkBusy,
-                ParkError::Stale => Fatal::NativeServiceQuarantinedServiceParkStale,
-                ParkError::Changed => Fatal::NativeServiceQuarantinedServiceParkChanged,
-                ParkError::Occupied => Fatal::NativeServiceQuarantinedServiceParkOccupied,
-                ParkError::Exhausted => Fatal::NativeServiceQuarantinedServiceParkExhausted,
-            },
-            Quarantine::NoticeParkRefused(error) => match error {
-                ParkError::Busy => Fatal::NativeServiceQuarantinedNoticeParkBusy,
-                ParkError::Stale => Fatal::NativeServiceQuarantinedNoticeParkStale,
-                ParkError::Changed => Fatal::NativeServiceQuarantinedNoticeParkChanged,
-                ParkError::Occupied => Fatal::NativeServiceQuarantinedNoticeParkOccupied,
-                ParkError::Exhausted => Fatal::NativeServiceQuarantinedNoticeParkExhausted,
-            },
-            Quarantine::ParkResultMissing => Fatal::NativeServiceQuarantinedParkResultMissing,
-            Quarantine::RetainOperation => Fatal::NativeServiceQuarantinedRetainOperation,
-            Quarantine::RequeueRefused => Fatal::NativeServiceQuarantinedRequeueRefused,
-            Quarantine::ReleaseRefused => Fatal::NativeServiceQuarantinedReleaseRefused,
-            Quarantine::HandoffReceipt => Fatal::NativeServiceQuarantinedHandoffReceipt,
-            Quarantine::ExecPayloadOwnerWait => Fatal::NativeServiceQuarantinedExecPayloadOwnerWait,
-            Quarantine::HostFileOwnerWait => Fatal::NativeServiceQuarantinedHostFileOwnerWait,
-            Quarantine::RetryExecStageOperation => {
-                Fatal::NativeServiceQuarantinedRetryExecStageOperation
-            }
-            Quarantine::MissingOperation => Fatal::NativeServiceQuarantinedMissingOperation,
-            Quarantine::IpcOperationToken => Fatal::NativeServiceQuarantinedIpcOperationToken,
-            Quarantine::IpcOperationBinding => Fatal::NativeServiceQuarantinedIpcOperationBinding,
-            Quarantine::IpcOperationUnpin => Fatal::NativeServiceQuarantinedIpcOperationUnpin,
-            Quarantine::IpcOperationRelease => Fatal::NativeServiceQuarantinedIpcOperationRelease,
-            Quarantine::IpcProgressOverflow => Fatal::NativeServiceQuarantinedIpcProgressOverflow,
-            Quarantine::ClosingStatusMissing => Fatal::NativeServiceQuarantinedClosingStatusMissing,
-            Quarantine::ClosingHostCustody => Fatal::NativeServiceQuarantinedClosingHostCustody,
-            Quarantine::ClosingLifecycleOutcome => {
-                Fatal::NativeServiceQuarantinedClosingLifecycleOutcome
-            }
-            Quarantine::ServiceBindBusy => Fatal::NativeServiceQuarantinedServiceBindBusy,
-            Quarantine::ServiceCancelBusy => Fatal::NativeServiceQuarantinedServiceCancelBusy,
-            Quarantine::ServiceBirthReadBusy => Fatal::NativeServiceQuarantinedServiceBirthReadBusy,
-            Quarantine::ServiceBirthProbeBusy => {
-                Fatal::NativeServiceQuarantinedServiceBirthProbeBusy
-            }
-            Quarantine::OwnerWaitPublishBusy => Fatal::NativeServiceQuarantinedOwnerWaitPublishBusy,
-            Quarantine::ServicePublishBusy => Fatal::NativeServiceQuarantinedServicePublishBusy,
-            Quarantine::NoticePublishBusy => Fatal::NativeServiceQuarantinedNoticePublishBusy,
-            Quarantine::NoticePublishDuplicate => {
-                Fatal::NativeServiceQuarantinedNoticePublishDuplicate
-            }
-            Quarantine::SignalWaitAdapter => Fatal::SignalWaitAdapterQuarantine,
-            Quarantine::RetainedServiceControl => Fatal::RetainedControlQuarantine,
-            Quarantine::NoticeAbortBusy => Fatal::NativeServiceQuarantinedNoticeAbortBusy,
-            Quarantine::NoticeConsumeBusy => Fatal::NativeServiceQuarantinedNoticeConsumeBusy,
-            Quarantine::ParkCancelBusy => Fatal::NativeServiceQuarantinedParkCancelBusy,
-            Quarantine::ParkReadyBusy => Fatal::NativeServiceQuarantinedParkReadyBusy,
-            Quarantine::ParkConsumeBusy => Fatal::NativeServiceQuarantinedParkConsumeBusy,
-            Quarantine::OwnerWaitFinishBusy => Fatal::NativeServiceQuarantinedOwnerWaitFinishBusy,
-            Quarantine::WaitCompletionBusy => Fatal::NativeServiceQuarantinedWaitCompletionBusy,
-            Quarantine::ServiceRecordRebindBusy => {
-                Fatal::NativeServiceQuarantinedServiceRecordRebindBusy
-            }
-            Quarantine::ReturnWorkHandoff => Fatal::NativeServiceQuarantinedReturnWorkHandoff,
-            Quarantine::SignalReturnWork => Fatal::NativeServiceQuarantinedSignalReturnWork,
-            Quarantine::SignalDeferralOutcome => {
-                Fatal::NativeServiceQuarantinedSignalDeferralOutcome
-            }
-            Quarantine::AdapterOperationIdentity => {
-                Fatal::NativeServiceQuarantinedAdapterOperationIdentity
-            }
-            Quarantine::ServiceOutcome => Fatal::NativeServiceQuarantinedServiceOutcome,
-            Quarantine::OwnerWaitParkRefused => Fatal::NativeServiceQuarantinedOwnerWaitParkRefused,
-            Quarantine::ExecAdoption => Fatal::NativeServiceQuarantinedExecAdoption,
-            Quarantine::WaitRecordMissing => Fatal::NativeServiceQuarantinedWaitRecordMissing,
-            Quarantine::WaitHandoffStart => Fatal::NativeServiceQuarantinedWaitHandoffStart,
-            Quarantine::WaitEnqueue => Fatal::NativeServiceQuarantinedWaitEnqueue,
-            Quarantine::WaitHandoffReceipt => Fatal::NativeServiceQuarantinedWaitHandoffReceipt,
-            Quarantine::AdapterResultOperationTake => {
-                Fatal::NativeServiceQuarantinedAdapterResultOperationTake
-            }
-            Quarantine::CompletionRequestMismatch => {
-                Fatal::NativeServiceQuarantinedCompletionRequestMismatch
-            }
-            Quarantine::FaultReplyCancellation => {
-                Fatal::NativeServiceQuarantinedFaultReplyCancellation
-            }
-            Quarantine::ThreadStockReply => Fatal::NativeServiceQuarantinedThreadStockReply,
-            Quarantine::RelativeFutexReply => Fatal::NativeServiceQuarantinedRelativeFutexReply,
-            Quarantine::ClockReplyDecode => Fatal::NativeServiceQuarantinedClockReplyDecode,
-            Quarantine::ClockReplyVariant => Fatal::NativeServiceQuarantinedClockReplyVariant,
-            Quarantine::ClockOperationResult => Fatal::NativeServiceQuarantinedClockOperationResult,
-            Quarantine::UnexpectedWaitResult => Fatal::NativeServiceQuarantinedUnexpectedWaitResult,
-            Quarantine::CarrierContinuation => Fatal::NativeServiceQuarantinedCarrierContinuation,
-            Quarantine::CarrierWorkRefused => Fatal::NativeServiceQuarantinedCarrierWorkRefused,
-            Quarantine::EntropyReplyMissing => Fatal::NativeServiceQuarantinedEntropyReplyMissing,
-            Quarantine::UnexpectedBackingFault => {
-                Fatal::NativeServiceQuarantinedUnexpectedBackingFault
-            }
-            Quarantine::UnexpectedFailureResult => {
-                Fatal::NativeServiceQuarantinedUnexpectedFailureResult
-            }
-            Quarantine::CrossingSupplied => Fatal::NativeServiceQuarantinedCrossingSupplied,
-            Quarantine::HostFileReplyMissing => Fatal::NativeServiceQuarantinedHostFileReplyMissing,
-            Quarantine::ExceptionSupplied => Fatal::NativeServiceQuarantinedExceptionSupplied,
-            Quarantine::ExecSupplied => Fatal::NativeServiceQuarantinedExecSupplied,
-            Quarantine::ExecPreparedConsumed => Fatal::NativeServiceQuarantinedExecPreparedConsumed,
-            Quarantine::UnexpectedExecPrepared => {
-                Fatal::NativeServiceQuarantinedUnexpectedExecPrepared
-            }
-            Quarantine::ExecCancelled => Fatal::NativeServiceQuarantinedExecCancelled,
-            Quarantine::CompletionLifecycleOutcome => {
-                Fatal::NativeServiceQuarantinedCompletionLifecycleOutcome
-            }
-            Quarantine::UserWriteMmCore => Fatal::NativeServiceQuarantinedUserWriteMmCore,
-            Quarantine::BirthControlResetUnclaim => {
-                Fatal::NativeServiceQuarantinedBirthControlResetUnclaim
-            }
-            Quarantine::BirthAffinityUnclaim => Fatal::NativeServiceQuarantinedBirthAffinityUnclaim,
-            Quarantine::BirthVisibleTidUnclaim => {
-                Fatal::NativeServiceQuarantinedBirthVisibleTidUnclaim
-            }
-            Quarantine::BirthRecordUnclaim => Fatal::NativeServiceQuarantinedBirthRecordUnclaim,
-            Quarantine::ForkPublicationAbort => Fatal::NativeServiceQuarantinedForkPublicationAbort,
-            Quarantine::BirthReservationRelease => {
-                Fatal::NativeServiceQuarantinedBirthReservationRelease
-            }
-            Quarantine::BirthMmSettle => Fatal::NativeServiceQuarantinedBirthMmSettle,
-            Quarantine::ChildGraphLookup => Fatal::NativeServiceQuarantinedChildGraphLookup,
-            Quarantine::ChildRegistryRegistration => {
-                Fatal::NativeServiceQuarantinedChildRegistryRegistration
-            }
-            Quarantine::ChildNativeOwnership => Fatal::NativeServiceQuarantinedChildNativeOwnership,
-            Quarantine::ChildRequeue => Fatal::NativeServiceQuarantinedChildRequeue,
-            Quarantine::SignalCompletionRoute => {
-                Fatal::NativeServiceQuarantinedSignalCompletionRoute
-            }
-            Quarantine::ForkLoanScrub => Fatal::NativeServiceQuarantinedForkLoanScrub,
-            Quarantine::ForkLoanAbort => Fatal::NativeServiceQuarantinedForkLoanAbort,
-            Quarantine::ExecPredecessorMm => Fatal::NativeServiceQuarantinedExecPredecessorMm,
-            Quarantine::ExecSuccessorMm => Fatal::NativeServiceQuarantinedExecSuccessorMm,
-            Quarantine::ExecPredecessorSpace => Fatal::NativeServiceQuarantinedExecPredecessorSpace,
-            Quarantine::ExecSuccessorSpace => Fatal::NativeServiceQuarantinedExecSuccessorSpace,
-            Quarantine::ExecPredecessorGrant => Fatal::NativeServiceQuarantinedExecPredecessorGrant,
-            Quarantine::ExecIdleRoot => Fatal::NativeServiceQuarantinedExecIdleRoot,
-            Quarantine::ExecSuccessorGrant => Fatal::NativeServiceQuarantinedExecSuccessorGrant,
-            Quarantine::ExecPortal => Fatal::NativeServiceQuarantinedExecPortal,
-            Quarantine::ExecRetiredSpaceDrain => {
-                Fatal::NativeServiceQuarantinedExecRetiredSpaceDrain
-            }
-            Quarantine::ForkPublishCore => Fatal::NativeServiceQuarantinedForkPublishCore,
-            Quarantine::ForkInvalidRootAbort => Fatal::NativeServiceQuarantinedForkInvalidRootAbort,
-            Quarantine::ForkReserveAbort => Fatal::NativeServiceQuarantinedForkReserveAbort,
-            Quarantine::ForkAbortScrub => Fatal::NativeServiceQuarantinedForkAbortScrub,
-            Quarantine::ForkAbortLoan => Fatal::NativeServiceQuarantinedForkAbortLoan,
-            Quarantine::ForkSettleCustody => Fatal::NativeServiceQuarantinedForkSettleCustody,
-        },
+        Error::ServiceQuarantined(reason) => reason.fatal_reason(),
         Error::NoChild => Fatal::NativeServiceNoChild,
         Error::OwnerWait(_) => Fatal::NativeServiceOwnerWait,
         Error::ForkRefused(refusal) => native_service_fatal_reason(refusal.error()),
@@ -8135,43 +7945,43 @@ mod tests {
                 Fatal::NativeServiceQuarantinedHostCompletionQueue,
             ),
             (
-                Quarantine::ServiceParkRefused(ParkError::Busy),
+                Quarantine::service_park_refused(ParkError::Busy),
                 Fatal::NativeServiceQuarantinedServiceParkBusy,
             ),
             (
-                Quarantine::ServiceParkRefused(ParkError::Stale),
+                Quarantine::service_park_refused(ParkError::Stale),
                 Fatal::NativeServiceQuarantinedServiceParkStale,
             ),
             (
-                Quarantine::ServiceParkRefused(ParkError::Changed),
+                Quarantine::service_park_refused(ParkError::Changed),
                 Fatal::NativeServiceQuarantinedServiceParkChanged,
             ),
             (
-                Quarantine::ServiceParkRefused(ParkError::Occupied),
+                Quarantine::service_park_refused(ParkError::Occupied),
                 Fatal::NativeServiceQuarantinedServiceParkOccupied,
             ),
             (
-                Quarantine::ServiceParkRefused(ParkError::Exhausted),
+                Quarantine::service_park_refused(ParkError::Exhausted),
                 Fatal::NativeServiceQuarantinedServiceParkExhausted,
             ),
             (
-                Quarantine::NoticeParkRefused(ParkError::Busy),
+                Quarantine::notice_park_refused(ParkError::Busy),
                 Fatal::NativeServiceQuarantinedNoticeParkBusy,
             ),
             (
-                Quarantine::NoticeParkRefused(ParkError::Stale),
+                Quarantine::notice_park_refused(ParkError::Stale),
                 Fatal::NativeServiceQuarantinedNoticeParkStale,
             ),
             (
-                Quarantine::NoticeParkRefused(ParkError::Changed),
+                Quarantine::notice_park_refused(ParkError::Changed),
                 Fatal::NativeServiceQuarantinedNoticeParkChanged,
             ),
             (
-                Quarantine::NoticeParkRefused(ParkError::Occupied),
+                Quarantine::notice_park_refused(ParkError::Occupied),
                 Fatal::NativeServiceQuarantinedNoticeParkOccupied,
             ),
             (
-                Quarantine::NoticeParkRefused(ParkError::Exhausted),
+                Quarantine::notice_park_refused(ParkError::Exhausted),
                 Fatal::NativeServiceQuarantinedNoticeParkExhausted,
             ),
             (

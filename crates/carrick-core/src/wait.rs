@@ -274,6 +274,9 @@ pub enum ServiceCustodyRefusal {
     Custody(carrick_sched_core::object_wait::ServiceCustodyError),
 }
 
+/// The one copy of the lane's record-custody check every service-custody
+/// wrapper below shares; out of line so the EL1 image carries it once (#3336).
+#[inline(never)]
 fn lane_record<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
     slot: SlotId,

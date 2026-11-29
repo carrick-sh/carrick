@@ -549,6 +549,12 @@ impl Frames {
                 service
                     + self.required("::finish_service_result::")?
                         .max(self.required("::prepare_fault_repark::")?)
+                    // A finish discharges its custody once (#3256): settled
+                    // for good through the closing owner's cancel, or given
+                    // back to its owner.
+                    + (self.maximum("::settle_custody_for_good::")
+                        + self.maximum("::settle_closing_adapter_operation::"))
+                    .max(self.maximum("::return_custody_to_owner::"))
                     + self.maximum("::release_service_claim::")
                     + allocation,
             ),
