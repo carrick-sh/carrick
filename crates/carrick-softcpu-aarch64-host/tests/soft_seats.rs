@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use carrick_aarch64::{Aarch64Exit, Aarch64Vcpu, Aarch64Vmm};
 use carrick_hal::{Reg, TrapError, VcpuKick};
@@ -251,13 +251,9 @@ where
     engine
 }
 
-fn compare_after(before_bring_up: Instant, delay: Duration) -> u64 {
-    u64::try_from((before_bring_up.elapsed() + delay).as_nanos()).unwrap()
-}
-
-fn program_idle_wait(vcpu: &mut impl Aarch64Vcpu, root: u64, cval: u64) {
+fn program_idle_wait(vcpu: &mut impl Aarch64Vcpu, root: u64, cval: u64, ctl: u64) {
     vcpu.set_reg(Reg::X(1), cval).unwrap();
-    vcpu.set_reg(Reg::X(2), 1).unwrap();
+    vcpu.set_reg(Reg::X(2), ctl).unwrap();
     vcpu.set_sys_reg(
         carrick_hal::SysReg::Tcr,
         carrick_mem::arch_sysregs::TCR_EL1_BOOTSTRAP | (1 << 36),
@@ -274,7 +270,6 @@ fn program_idle_wait(vcpu: &mut impl Aarch64Vcpu, root: u64, cval: u64) {
 #[test]
 fn two_soft_seats_are_kicked_independently() {
     let _carrier_lock = lock_soft_carrier_test();
-    const FAR: Duration = Duration::from_secs(30);
     const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
     let wait = [
@@ -292,9 +287,7 @@ fn two_soft_seats_are_kicked_independently() {
         events: Arc::clone(&events),
     };
 
-    let before_bring_up = Instant::now();
     let mut engine = bring_up_with_idle_wait_on(&wait, executor);
-    let cval = compare_after(before_bring_up, FAR);
     let root = engine.backend().carrier_maintenance_root().unwrap().raw();
     let kick0 = engine.backend().kick_handle();
 
@@ -311,7 +304,7 @@ fn two_soft_seats_are_kicked_independently() {
     let (tx0, rx0) = mpsc::channel();
     *events.lock().unwrap() = Some(tx0.clone());
     armed.store(true, Ordering::Release);
-    program_idle_wait(engine.vcpu_mut(), root, cval);
+    program_idle_wait(engine.vcpu_mut(), root, 0, 0);
 
     let exit0 = std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
@@ -323,16 +316,26 @@ fn two_soft_seats_are_kicked_independently() {
         match rx0.recv_timeout(WAIT_TIMEOUT) {
             Ok(WfiOrExit::EnteredWfi) => {}
             Ok(WfiOrExit::Exited(exit, _pc)) => {
+                kick0.kick();
                 panic!("vCPU 0 left on another seat's kick before its WFI: {exit:?}");
             }
-            Err(err) => panic!("timed out waiting for vCPU 0 to reach its WFI block: {err}"),
+            Err(err) => {
+                kick0.kick();
+                panic!("timed out waiting for vCPU 0 to reach its WFI block: {err}");
+            }
         }
 
         kick0.kick();
         let res = match rx0.recv_timeout(WAIT_TIMEOUT) {
             Ok(WfiOrExit::Exited(exit, pc)) => (exit, pc),
-            Ok(WfiOrExit::EnteredWfi) => panic!("unexpected second EnteredWfi on vCPU 0"),
-            Err(err) => panic!("timed out waiting for vCPU 0 to exit after kick: {err}"),
+            Ok(WfiOrExit::EnteredWfi) => {
+                kick0.kick();
+                panic!("unexpected second EnteredWfi on vCPU 0");
+            }
+            Err(err) => {
+                kick0.kick();
+                panic!("timed out waiting for vCPU 0 to exit after kick: {err}");
+            }
         };
         handle.join().unwrap();
         res
@@ -345,7 +348,7 @@ fn two_soft_seats_are_kicked_independently() {
     assert_eq!(exit0.1, el1_idle_entry_va() + 12);
 
     // vCPU 1's first run returns Kicked immediately because the earlier kick was kept.
-    program_idle_wait(&mut vcpu1, root, cval);
+    program_idle_wait(&mut vcpu1, root, 0, 0);
     let first_exit1 = vcpu1.run().expect("vCPU 1 first run");
     let first_pc1 = vcpu1.get_reg(Reg::Pc).unwrap();
     assert!(
@@ -373,16 +376,26 @@ fn two_soft_seats_are_kicked_independently() {
         match rx1.recv_timeout(WAIT_TIMEOUT) {
             Ok(WfiOrExit::EnteredWfi) => {}
             Ok(WfiOrExit::Exited(exit, _pc)) => {
+                kick1.kick();
                 panic!("vCPU 1 left before its WFI: {exit:?}");
             }
-            Err(err) => panic!("timed out waiting for vCPU 1 to reach its WFI block: {err}"),
+            Err(err) => {
+                kick1.kick();
+                panic!("timed out waiting for vCPU 1 to reach its WFI block: {err}");
+            }
         }
 
         kick1.kick();
         let res = match rx1.recv_timeout(WAIT_TIMEOUT) {
             Ok(WfiOrExit::Exited(exit, pc)) => (exit, pc),
-            Ok(WfiOrExit::EnteredWfi) => panic!("unexpected second EnteredWfi on vCPU 1"),
-            Err(err) => panic!("timed out waiting for vCPU 1 to exit after kick: {err}"),
+            Ok(WfiOrExit::EnteredWfi) => {
+                kick1.kick();
+                panic!("unexpected second EnteredWfi on vCPU 1");
+            }
+            Err(err) => {
+                kick1.kick();
+                panic!("timed out waiting for vCPU 1 to exit after kick: {err}");
+            }
         };
         handle.join().unwrap();
         res
@@ -407,7 +420,7 @@ fn each_soft_seat_reads_its_own_affinity() {
         .add_vcpu()
         .expect("add sibling vCPU 1");
 
-    program_idle_wait(engine.vcpu_mut(), root, 0);
+    program_idle_wait(engine.vcpu_mut(), root, 0, 1);
     let exit0 = engine.vcpu_mut().run().expect("run vCPU 0");
     assert!(
         matches!(exit0, Aarch64Exit::Halt),
@@ -415,7 +428,7 @@ fn each_soft_seat_reads_its_own_affinity() {
     );
     assert_eq!(engine.vcpu().get_reg(Reg::X(0)).unwrap(), 0x8000_0000);
 
-    program_idle_wait(&mut vcpu1, root, 0);
+    program_idle_wait(&mut vcpu1, root, 0, 1);
     let exit1 = vcpu1.run().expect("run vCPU 1");
     assert!(
         matches!(exit1, Aarch64Exit::Halt),
