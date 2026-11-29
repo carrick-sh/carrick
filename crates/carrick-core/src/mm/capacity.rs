@@ -132,6 +132,22 @@ impl Default for MetadataAllocatorCore {
     }
 }
 
+/// Where a free block at `block_addr` of `block_size` bytes would place
+/// a `size`-byte payload aligned to `align` (a power of two): the prefix
+/// before the payload's header, or `None` when it does not fit.
+#[inline]
+fn fit_prefix(block_addr: usize, block_size: usize, size: usize, align: usize) -> Option<usize> {
+    let min_p = block_addr + HEADER_SIZE;
+    let mut p = (min_p + (align - 1)) & !(align - 1);
+    let mut prefix = (p - HEADER_SIZE) - block_addr;
+    if prefix > 0 && prefix < MIN_BLOCK_SIZE {
+        p += align;
+        prefix = (p - HEADER_SIZE) - block_addr;
+    }
+    let total_needed = prefix + HEADER_SIZE + size;
+    (total_needed <= block_size).then_some(prefix)
+}
+
 impl MetadataAllocatorCore {
     /// Create a new empty allocator state.
     pub const fn new() -> Self {
@@ -221,19 +237,9 @@ impl MetadataAllocatorCore {
     /// Check if a free block can satisfy a requested payload size and alignment.
     #[inline]
     fn can_fit(&self, block: *mut BlockHeader, size: usize, align: usize) -> bool {
-        unsafe {
-            let block_addr = block as usize;
-            let block_size = (*block).size;
-            let min_p = block_addr + HEADER_SIZE;
-            let mut p = (min_p + (align - 1)) & !(align - 1);
-            let mut prefix = (p - HEADER_SIZE) - block_addr;
-            if prefix > 0 && prefix < MIN_BLOCK_SIZE {
-                p += align;
-                prefix = (p - HEADER_SIZE) - block_addr;
-            }
-            let total_needed = prefix + HEADER_SIZE + size;
-            total_needed <= block_size
-        }
+        // SAFETY: `block` is a live free block's header.
+        let block_size = unsafe { (*block).size };
+        fit_prefix(block as usize, block_size, size, align).is_some()
     }
 
     /// Calculate required host grant size to satisfy layout requirements.
@@ -1283,6 +1289,29 @@ mod tests {
             metrics.blocks_inspected <= 2,
             "blocks_inspected bound: {metrics:?}"
         );
+    }
+
+    /// The fit arithmetic both allocation sites share answers "no fit" for
+    /// an alignment that runs past the top of the address space, never a
+    /// wrapped prefix. The x86 CPL0 heap sits at `0xffff_ffff_a800_0000`,
+    /// so a 2 GiB alignment there overflows `min_p + (align - 1)`. Main's
+    /// two-head search never reaches it (the request's class is above every
+    /// block), but the arithmetic must not depend on that (#3262 review P0).
+    #[test]
+    fn a_huge_alignment_at_an_upper_half_block_does_not_fit() {
+        const KERNEL_HEAP: usize = 0xffff_ffff_a800_0000;
+        let fits = std::panic::catch_unwind(|| fit_prefix(KERNEL_HEAP, 9 << 20, 16, 1 << 31));
+        assert_eq!(fits.ok(), Some(None), "no wrap, no panic, no fit");
+        // The prefix bump past a too-small prefix is checked too: the block
+        // rounds to the last 2 GiB boundary with a 16-byte prefix, too small
+        // for a block, so the bump would pass the top.
+        let top = usize::MAX - (1 << 31) + 1;
+        let bumped =
+            std::panic::catch_unwind(|| fit_prefix(top - HEADER_SIZE - 16, 1 << 20, 16, 1 << 31));
+        assert_eq!(bumped.ok(), Some(None));
+        // An ordinary fit is unchanged: a 64-byte alignment at the heap's
+        // base needs a 32-byte prefix, which is a whole block.
+        assert_eq!(fit_prefix(KERNEL_HEAP, 4096, 16, 64), Some(32));
     }
 
     #[test]
