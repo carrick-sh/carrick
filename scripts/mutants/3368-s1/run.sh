@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# #3368 S1 mutants: each must make its witness fail for the stated reason.
+# LOG_DIR (default: $TMPDIR or /tmp, under 3368-s1-mutants) gets one log per run.
 set -euo pipefail
 
 if ! (git diff --quiet HEAD && git diff --cached --quiet); then
@@ -7,53 +9,71 @@ if ! (git diff --quiet HEAD && git diff --cached --quiet); then
 fi
 
 DIR="scripts/mutants/3368-s1"
-TARGET="crates/carrick-softcpu-aarch64-host/src/facade.rs"
-LOG_DIR="/var/tmp/C6/r65/s1a-mutants"
+LOG_DIR="${LOG_DIR:-${TMPDIR:-/tmp}/3368-s1-mutants}"
 mkdir -p "$LOG_DIR"
 
 restore() {
-    git checkout HEAD -- "$TARGET"
+    git checkout HEAD -- crates/
 }
 trap restore EXIT
 
+witness() {
+    cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$1"
+}
+
 run_baseline() {
     local name="$1"
-    local witness="$2"
+    local test="$2"
     local log="$LOG_DIR/$name.log"
-    echo "=== Baseline: $name ($witness) ==="
+    echo "=== Baseline: $name ($test) ==="
     local rc=0
-    cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$witness" > "$log" 2>&1 || rc=$?
+    witness "$test" > "$log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "BASELINE-FAILED $name ($witness exited $rc; log: $log)" >&2
+        echo "BASELINE-FAILED $name ($test exited $rc; log: $log)" >&2
         exit 1
     fi
-    echo "PASS $name ($witness)"
+    echo "PASS $name ($test)"
 }
 
 run_mutant() {
     local name="$1"
-    local patch="$2"
-    local witness="$3"
-    local expected="$4"
+    local test="$2"
+    local expected="$3"
     local log="$LOG_DIR/$name.log"
-    echo "=== Mutant: $name ($patch) -> expected red on $witness ==="
-    git apply "$DIR/$patch"
+    echo "=== Mutant: $name -> expected red on $test ==="
+    python3 "$DIR/mutate.py" "$name"
     local rc=0
-    cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$witness" > "$log" 2>&1 || rc=$?
+    witness "$test" > "$log" 2>&1 || rc=$?
     restore
     if [ "$rc" -eq 0 ]; then
-        echo "SURVIVED $name ($patch passed $witness; log: $log)" >&2
+        echo "SURVIVED $name ($test passed; log: $log)" >&2
         exit 1
     fi
     if ! grep -F -q -- "$expected" "$log"; then
-        echo "WRONG-REASON $name ($patch exited $rc without '$expected'; log: $log)" >&2
+        echo "WRONG-REASON $name ($test exited $rc without '$expected'; log: $log)" >&2
         exit 1
     fi
     echo "KILLED $name ($expected)"
 }
 
-run_baseline "baseline-W1" "two_soft_seats_are_kicked_independently"
-run_baseline "baseline-W4" "each_soft_seat_reads_its_own_affinity"
+W1=two_soft_seats_are_kicked_independently
+W2=a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat
+W3=a_store_exclusive_after_a_hand_off_fails
+W4=each_soft_seat_reads_its_own_affinity
+W4B=a_soft_seat_past_slot_15_reads_the_shared_affinity_layout
+W5=a_host_borrow_kicks_the_seat_that_holds_the_run
+W6=a_host_stage2_write_kicks_the_running_seat_and_then_succeeds
+W7=an_sgi_to_the_sibling_wakes_only_the_sibling
 
-run_mutant "M1" "M1-shared-seat.patch" "two_soft_seats_are_kicked_independently" "left on another seat's kick before its WFI"
-run_mutant "M4" "M4-slot-ignored.patch" "each_soft_seat_reads_its_own_affinity" "right: 2147483649"
+for w in W1 W2 W3 W4 W4B W5 W6 W7; do
+    run_baseline "baseline-$w" "${!w}"
+done
+
+run_mutant M1 "$W1" "left on another seat's kick before its WFI"
+run_mutant M2 "$W2" "the spinning seat kept the stage-2 borrow"
+run_mutant M3 "$W3" "vCPU 0's store-exclusive after the hand-off fails"
+run_mutant M4 "$W4" "left: 2147483648"
+run_mutant M5 "$W5" "the host borrow never got the stage 2"
+run_mutant M6 "$W6" "the write is not now, never refused"
+run_mutant M7 "$W7" "the SGI never woke vCPU 1"
+run_mutant M8 "$W4B" "left: (2147483663, 2147483664)"

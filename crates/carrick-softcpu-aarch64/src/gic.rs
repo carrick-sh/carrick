@@ -176,21 +176,65 @@ impl GicCpuInterface {
     /// `IRM` = 1 targets every PE except the writer.
     #[must_use]
     pub const fn sgi_for_self(sgi1r: u64, mpidr: u64) -> Option<u32> {
+        Self::sgi_for(sgi1r, mpidr, mpidr)
+    }
+
+    /// 12.2.21 `ICC_SGI1R_EL1` write by the PE with affinity `writer`: the
+    /// SGI it makes pending on the PE with affinity `target`, if the target
+    /// set includes it. `IRM` = 1 targets every PE except the writer;
+    /// otherwise the write names Aff3, Aff2 and Aff1, the range selector
+    /// (Aff0 / 16) and a target list of Aff0 % 16.
+    #[must_use]
+    pub const fn sgi_for(sgi1r: u64, writer: u64, target: u64) -> Option<u32> {
         let intid = ((sgi1r >> 24) & 0xf) as u32;
-        if sgi1r & (1 << 40) != 0 {
-            return None;
+        if sgi1r & IRM != 0 {
+            return if affinity(writer) == affinity(target) {
+                None
+            } else {
+                Some(intid)
+            };
         }
-        let aff0 = mpidr & 0xff;
-        let same_cluster = (sgi1r >> 16) & 0xff == (mpidr >> 8) & 0xff
-            && (sgi1r >> 32) & 0xff == (mpidr >> 16) & 0xff
-            && (sgi1r >> 48) & 0xff == (mpidr >> 32) & 0xff
-            && (sgi1r >> 44) & 0xf == aff0 >> 4;
-        if same_cluster && sgi1r & (1 << (aff0 & 0xf)) != 0 {
+        let aff0 = target & 0xff;
+        if same_cluster(sgi1r, target) && sgi1r & (1 << (aff0 & 0xf)) != 0 {
             Some(intid)
         } else {
             None
         }
     }
+
+    /// Whether a write by the PE with affinity `mpidr` targets any PE other
+    /// than the writer: the provider must route it to the other seats.
+    #[must_use]
+    pub const fn sgi_reaches_another(sgi1r: u64, mpidr: u64) -> bool {
+        if sgi1r & IRM != 0 {
+            return true;
+        }
+        let list = sgi1r & 0xffff;
+        let own = if same_cluster(sgi1r, mpidr) {
+            1 << ((mpidr & 0xff) & 0xf)
+        } else {
+            0
+        };
+        list & !own != 0
+    }
+}
+
+/// `ICC_SGI1R_EL1.IRM`: route to every PE except the writer.
+const IRM: u64 = 1 << 40;
+
+/// `MPIDR_EL1`'s affinity fields: Aff3 and Aff2..Aff0.
+const fn affinity(mpidr: u64) -> u64 {
+    mpidr & 0xff_00ff_ffff
+}
+
+/// Whether an `ICC_SGI1R_EL1` write's Aff3, Aff2, Aff1 and range selector
+/// name the cluster of the PE with affinity `mpidr`.
+const fn same_cluster(sgi1r: u64, mpidr: u64) -> bool {
+    let aff0 = mpidr & 0xff;
+    (sgi1r >> 16) & 0xff == (mpidr >> 8) & 0xff
+        && (sgi1r >> 32) & 0xff == (mpidr >> 16) & 0xff
+        && (sgi1r >> 48) & 0xff == (mpidr >> 32) & 0xff
+        && (sgi1r >> 44) & 0xf == aff0 >> 4
 }
 
 #[cfg(test)]
@@ -269,5 +313,33 @@ mod tests {
         assert_eq!(GicCpuInterface::sgi_for_self(own ^ (1 << 16), mpidr), None);
         // IRM: every PE but the writer.
         assert_eq!(GicCpuInterface::sgi_for_self(own | (1 << 40), mpidr), None);
+    }
+
+    #[test]
+    fn sgi1r_reaches_the_targets_it_names_and_only_those() {
+        let writer = 0x8000_0000;
+        let sibling = 0x8000_0001;
+        let far = 0x8000_0100;
+        let to_sibling = carrick_guest_arch::sgi_target_of(sibling) | (u64::from(RESCHED) << 24);
+        assert_eq!(
+            GicCpuInterface::sgi_for(to_sibling, writer, sibling),
+            Some(RESCHED)
+        );
+        assert_eq!(GicCpuInterface::sgi_for(to_sibling, writer, writer), None);
+        assert_eq!(GicCpuInterface::sgi_for(to_sibling, writer, far), None);
+        assert!(GicCpuInterface::sgi_reaches_another(to_sibling, writer));
+        // Only the writer's own bit: nothing leaves it.
+        let to_self = carrick_guest_arch::sgi_target_of(writer);
+        assert!(!GicCpuInterface::sgi_reaches_another(to_self, writer));
+        // The writer's own list bit in another cluster is another PE.
+        assert!(GicCpuInterface::sgi_reaches_another(
+            to_self ^ (1 << 16),
+            writer
+        ));
+        // IRM: every PE but the writer, whatever the list says.
+        let all = (1 << 40) | (u64::from(KICK) << 24);
+        assert_eq!(GicCpuInterface::sgi_for(all, writer, far), Some(KICK));
+        assert_eq!(GicCpuInterface::sgi_for(all, writer, writer), None);
+        assert!(GicCpuInterface::sgi_reaches_another(all, writer));
     }
 }

@@ -11,7 +11,7 @@ use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -1350,9 +1350,12 @@ impl SoftGuestMemory for SoftStage2 {
 }
 
 /// Lock-free single-borrow cell sharing `SoftStage2` between `SoftAarch64Vmm`
-/// and `SoftAarch64Vcpu` inside `Aarch64EngineCore` without `RawLock` debt.
-/// A borrower that must have the stage 2 and meets another's borrow enrols
-/// on its release and probes once ([`Self::borrow_when_released`]); the
+/// and every `SoftAarch64Vcpu` seat inside `Aarch64EngineCore` without
+/// `RawLock` debt. A borrower that must have the stage 2 and meets another's
+/// borrow treats it as "not now": it asks the recorded holder (the seat whose
+/// `run` holds the borrow, if one does) to hand it on at its next block
+/// boundary, enrols on the release and probes once
+/// ([`Self::borrow_when_released`], [`Self::borrow_for_run`]); the
 /// retained-metadata grants live beside it, in their own leaf lock.
 struct ExclusiveStage2 {
     borrowed: AtomicBool,
@@ -1362,14 +1365,30 @@ struct ExclusiveStage2 {
     /// Dropped after `inner`, so the stage 2's external windows over these
     /// backings are gone before they are.
     aperture: SoftAperture,
-    /// Every borrow's release is published under this lock.
-    release: Mutex<()>,
+    /// Every borrow's release, the holder and the run queue are published
+    /// under this lock.
+    release: Mutex<Stage2Queue>,
     released: Condvar,
-    /// The run seat of the vCPU whose `run` holds the borrow while it
-    /// executes: a borrower kicks it to the next block boundary.
-    holder: Arc<SoftRunSeat>,
-    /// How many borrowers met another's borrow and waited for its release.
+    /// The carrier's seats, the root's first: an SGI one seat writes is
+    /// delivered to the others by affinity.
+    seats: Mutex<Vec<Arc<SoftRunSeat>>>,
+    /// How many host-side borrowers met another's borrow and waited for its
+    /// release.
     contended: AtomicU64,
+}
+
+/// Who holds the stage-2 borrow, and the order runs take it in.
+#[derive(Default)]
+struct Stage2Queue {
+    /// The seat whose `run` holds the borrow. Only a run's borrow sets it
+    /// ([`ExclusiveStage2::borrow_for_run`]) and only that borrow's release
+    /// clears it, so at most one seat is ever recorded.
+    holder: Option<Arc<SoftRunSeat>>,
+    /// FIFO tickets: a run takes the borrow only on its turn, so a run that
+    /// handed the borrow on and re-enters queues behind the run it handed
+    /// it to, and cannot retake it first.
+    next_ticket: u64,
+    serving: u64,
 }
 
 // SAFETY: `ExclusiveStage2` grants mutable/shared access to `SoftStage2` only
@@ -1378,17 +1397,30 @@ struct ExclusiveStage2 {
 unsafe impl Send for ExclusiveStage2 {}
 unsafe impl Sync for ExclusiveStage2 {}
 
+std::thread_local! {
+    /// Whether this thread holds a stage-2 borrow: a second borrow on the
+    /// same thread could only wait for itself.
+    static HOLDS_STAGE2: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 struct Stage2Guard<'a> {
     cell: &'a ExclusiveStage2,
+    /// A run's borrow: its release clears the recorded holder.
+    run: bool,
 }
 
 impl Drop for Stage2Guard<'_> {
     /// Release the borrow, then wake every borrower enrolled on it. The
-    /// publication goes through the release lock, so an enrolled borrower
+    /// release goes through the release lock, so an enrolled borrower
     /// either probes this release or is already waiting for the notify.
     fn drop(&mut self) {
+        let mut queue = self.cell.release.lock().unwrap_or_else(|p| p.into_inner());
+        if self.run {
+            queue.holder = None;
+        }
         self.cell.borrowed.store(false, Ordering::Release);
-        drop(self.cell.release.lock().unwrap_or_else(|p| p.into_inner()));
+        drop(queue);
+        HOLDS_STAGE2.with(|held| held.set(false));
         self.cell.released.notify_all();
     }
 }
@@ -1409,63 +1441,93 @@ impl core::ops::DerefMut for Stage2Guard<'_> {
     }
 }
 
-/// Who a waiting borrower may be waiting on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage2Holder {
-    /// Possibly the vCPU's `run`, which keeps the borrow while it executes:
-    /// kick it to its next block boundary.
-    MayBeRunning,
-    /// Never the vCPU's `run` (the borrower is that vCPU): every other
-    /// borrow is a short, leaf one.
-    NotTheRun,
-}
-
 impl ExclusiveStage2 {
-    fn new(stage2: SoftStage2, holder: Arc<SoftRunSeat>) -> Result<Self, TrapError> {
+    fn new(stage2: SoftStage2) -> Result<Self, TrapError> {
         Ok(Self {
             borrowed: AtomicBool::new(false),
             carrier: stage2.core.carrier(),
             inner: UnsafeCell::new(stage2),
             aperture: SoftAperture::new()?,
-            release: Mutex::new(()),
+            release: Mutex::new(Stage2Queue::default()),
             released: Condvar::new(),
-            holder,
+            seats: Mutex::new(Vec::new()),
             contended: AtomicU64::new(0),
         })
     }
 
-    fn probe(&self) -> Option<Stage2Guard<'_>> {
+    /// Seat `seat` on this carrier, for SGI delivery between its seats.
+    fn seat(&self, seat: &Arc<SoftRunSeat>) {
+        self.seats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::clone(seat));
+    }
+
+    fn probe(&self, run: bool) -> Option<Stage2Guard<'_>> {
         self.borrowed
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| Stage2Guard { cell: self })
+            .map(|_| {
+                HOLDS_STAGE2.with(|held| held.set(true));
+                Stage2Guard { cell: self, run }
+            })
     }
 
-    fn try_borrow(&self) -> Result<Stage2Guard<'_>, TrapError> {
-        self.probe()
-            .ok_or_else(|| TrapError::Hypervisor("concurrent SoftStage2 access refused".to_owned()))
+    /// A broken invariant, never contention: the thread already holds the
+    /// borrow, so waiting for its release would wait for itself.
+    fn assert_not_nested() {
+        assert!(
+            !HOLDS_STAGE2.with(core::cell::Cell::get),
+            "a nested SoftStage2 borrow on one thread"
+        );
     }
 
-    /// Borrow the stage 2, treating another's borrow as "not now": enrol on
-    /// its release, kick the vCPU if its `run` may be the holder, then probe
-    /// once; each release wakes the borrower to probe again. Never an error.
-    fn borrow_when_released(&self, holder: Stage2Holder) -> Stage2Guard<'_> {
-        if let Some(guard) = self.probe() {
+    /// Borrow the stage 2 for a host-side access, treating another's borrow
+    /// as "not now": ask the recorded holder, if a run holds it, to hand it
+    /// on at its next block boundary, enrol on its release, then probe once;
+    /// each release wakes the borrower to probe again. Never an error.
+    fn borrow_when_released(&self) -> Stage2Guard<'_> {
+        Self::assert_not_nested();
+        if let Some(guard) = self.probe(false) {
             return guard;
         }
         self.contended.fetch_add(1, Ordering::Relaxed);
-        let mut enrolled = self.release.lock().unwrap_or_else(|p| p.into_inner());
+        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if let Some(guard) = self.probe() {
+            if let Some(guard) = self.probe(false) {
                 return guard;
             }
-            if holder == Stage2Holder::MayBeRunning {
-                self.holder.kick();
+            if let Some(holder) = &queue.holder {
+                holder.control.request_handoff();
             }
-            enrolled = self
-                .released
-                .wait(enrolled)
-                .unwrap_or_else(|p| p.into_inner());
+            queue = self.released.wait(queue).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// Borrow the stage 2 for `seat`'s run, in FIFO order among runs: take a
+    /// ticket; until it is served and the borrow is free, ask the recorded
+    /// holder to hand it on at its next block boundary, enrol on the
+    /// release, then probe once. The run records `seat` as the holder, and
+    /// first withdraws any hand-off request left over from its previous
+    /// borrow.
+    fn borrow_for_run(&self, seat: &Arc<SoftRunSeat>) -> Stage2Guard<'_> {
+        Self::assert_not_nested();
+        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
+        loop {
+            if queue.serving == ticket
+                && let Some(guard) = self.probe(true)
+            {
+                queue.serving += 1;
+                seat.control.withdraw_handoff();
+                queue.holder = Some(Arc::clone(seat));
+                return guard;
+            }
+            if let Some(holder) = &queue.holder {
+                holder.control.request_handoff();
+            }
+            queue = self.released.wait(queue).unwrap_or_else(|p| p.into_inner());
         }
     }
 }
@@ -1522,7 +1584,7 @@ impl RetainedMetadataMapper for SoftRetainedMetadata {
     ) -> Result<SoftRetainedExtent, MetadataResolutionError> {
         let extent = self
             .stage2
-            .borrow_when_released(Stage2Holder::MayBeRunning)
+            .borrow_when_released()
             .map_retained_metadata(&self.stage2.aperture, backing)?;
         Ok(SoftRetainedExtent {
             stage2: Arc::downgrade(&self.stage2),
@@ -1602,7 +1664,7 @@ impl RetainedMetadataExtent for SoftRetainedExtent {
         let Some(stage2) = self.stage2.upgrade() else {
             return Ok(());
         };
-        let mut guard = stage2.borrow_when_released(Stage2Holder::MayBeRunning);
+        let mut guard = stage2.borrow_when_released();
         if guard
             .retire_retained_metadata(&stage2.aperture, self.extent)
             .is_err()
@@ -1615,30 +1677,57 @@ impl RetainedMetadataExtent for SoftRetainedExtent {
 }
 
 /// One soft vCPU's run seat: the requests its dispatcher services at block
-/// boundaries, and the wake a WFI parks on.
-#[derive(Default)]
+/// boundaries, the SGIs other seats made pending on it, and the wake a WFI
+/// parks on.
 struct SoftRunSeat {
     control: RunControl,
+    /// The seat's `MPIDR_EL1` affinity, fixed when it is seated.
+    mpidr: u64,
+    /// SGIs (one bit per INTID 0-15) another seat sent this one, not yet
+    /// made pending in its redistributor ([`SoftAarch64Vcpu::absorb_sgis`]).
+    sgis: AtomicU32,
     parked: Mutex<()>,
     wake: Condvar,
 }
 
 impl SoftRunSeat {
+    fn new(mpidr: u64) -> Self {
+        Self {
+            control: RunControl::default(),
+            mpidr,
+            sgis: AtomicU32::new(0),
+            parked: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
     /// Request the vCPU leave `run`, and end a WFI park.
     fn kick(&self) {
         self.control.kick();
-        // Publish under the park lock: a parking vCPU either probes the
-        // request after enrolling or is already waiting for this notify.
+        self.ring();
+    }
+
+    /// Make SGI `intid` pending on this seat: its redistributor takes it at
+    /// the seat's next quantum, and it ends a WFI park (D1.16.2: a pending
+    /// interrupt wakes a WFI, masked or not).
+    fn raise_sgi(&self, intid: u32) {
+        self.sgis.fetch_or(1 << (intid & 0xf), Ordering::Release);
+        self.ring();
+    }
+
+    /// Publish under the park lock: a parking vCPU either probes what was
+    /// published after enrolling or is already waiting for this notify.
+    fn ring(&self) {
         drop(self.parked.lock().unwrap_or_else(|p| p.into_inner()));
         self.wake.notify_all();
     }
 
-    /// D1.16.2 WFI: wait until a kick, or until `deadline` (the virtual
-    /// timer's), whichever is first. Enrol on the wake, then probe once;
-    /// a spurious condvar return re-probes.
+    /// D1.16.2 WFI: wait until a kick, an SGI from another seat, or
+    /// `deadline` (the virtual timer's), whichever is first. Enrol on the
+    /// wake, then probe once; a spurious condvar return re-probes.
     fn park(&self, deadline: Option<Instant>) {
         let mut guard = self.parked.lock().unwrap_or_else(|p| p.into_inner());
-        while !self.control.requested() {
+        while !self.control.requested() && self.sgis.load(Ordering::Acquire) == 0 {
             let now = Instant::now();
             guard = match deadline {
                 Some(deadline) if deadline <= now => return,
@@ -1726,6 +1815,246 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     /// Advance the virtual counter to the host's monotonic clock.
     fn sample_counter(&mut self) {
         self.cpu.sample_counter();
+    }
+}
+
+impl<X: ExecuteBlock + Send> SoftAarch64Vcpu<X>
+where
+    X::Error: core::fmt::Debug,
+{
+    /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
+    /// the exclusive monitor after it returns.
+    fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
+        self.ran = true;
+        self.sync_shared_overrides();
+        let stage2_owner = Arc::clone(&self.stage2);
+        let mut stage2 = stage2_owner.borrow_for_run(&self.seat);
+        let mut discarded = DispatchCache::default();
+        let mut quanta = 0;
+        while quanta < self.max_quanta_per_exit {
+            self.absorb_sgis();
+            self.sample_counter();
+            let code = match self.code.as_mut() {
+                Some(code) => code,
+                None => {
+                    discarded.clear();
+                    &mut discarded
+                }
+            };
+            let report = run_controlled(
+                &mut self.cpu,
+                &mut self.monitor,
+                &mut *stage2,
+                &mut self.executor,
+                BlockLimits::default(),
+                self.block_quantum,
+                &self.seat.control,
+                code,
+            );
+            self.work.accumulate(report.work);
+            self.deliver_sgis(&stage2_owner);
+            match report.stop {
+                Stop::Budget => quanta += 1,
+                Stop::Kicked => return Ok(Aarch64Exit::Kicked),
+                // The WFI retired. It completes when the GIC asserts this
+                // PE's IRQ input, masked or not; until then the thread parks
+                // outside the stage-2 borrow for the timer or a kick.
+                Stop::Event {
+                    event: Event::Hint(Hint::Wfi),
+                    ..
+                } => {
+                    self.absorb_sgis();
+                    self.sample_counter();
+                    if self.cpu.irq_pending() {
+                        continue;
+                    }
+                    let deadline = self
+                        .cpu
+                        .virtual_timer_deadline()
+                        .and_then(|count| self.counter_instant(count));
+                    // The park gives the borrow up: a context switch, which
+                    // may clear the local monitor (D1.7.2).
+                    drop(stage2);
+                    self.monitor.clear();
+                    self.idle_parks += 1;
+                    self.seat.park(deadline);
+                    stage2 = stage2_owner.borrow_for_run(&self.seat);
+                }
+                Stop::Event {
+                    event: Event::Hint(Hint::Wfe),
+                    ..
+                } => return Ok(Aarch64Exit::Halt),
+                Stop::Event {
+                    event: Event::ProviderExit(exit),
+                    ..
+                } => match classify_hvc_immediate(exit.immediate.value()) {
+                    HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
+                        return Ok(Aarch64Exit::MaintenanceDone);
+                    }
+                    HvcImmediateKind::Kick => return Ok(Aarch64Exit::Kicked),
+                    HvcImmediateKind::Idle => return Ok(Aarch64Exit::Halt),
+                    HvcImmediateKind::MetadataGrant
+                        if self.read_gpr(0)? == carrick_el1_abi::GRANT_OP_ROOT_EXIT =>
+                    {
+                        // The in-ring root owner's terminal crossing. A
+                        // refused one leaves EL1 to fail closed.
+                        let exit = authenticated_root_exit(
+                            &stage2,
+                            self.read_gpr(1)?,
+                            self.read_gpr(2)?,
+                            self.cpu.named.ttbr0.0,
+                        );
+                        self.write_gpr(
+                            0,
+                            if exit.is_some() {
+                                carrick_el1_abi::METADATA_GRANT_SUCCESS
+                            } else {
+                                carrick_el1_abi::METADATA_GRANT_ERR_DENIED
+                            },
+                        )?;
+                        match exit {
+                            Some(exit) => return Ok(exit),
+                            None => quanta += 1,
+                        }
+                    }
+                    HvcImmediateKind::MetadataGrant => {
+                        // Single-process soft bring-up does not run a dynamic
+                        // metadata allocator; fail closed with `ERR_DENIED`
+                        // rather than echoing unallocated request arguments.
+                        if let Some(mb) = carrick_el1_abi::metadata_mailbox_host()
+                            && mb.claim_request().is_some()
+                        {
+                            mb.publish_response(
+                                carrick_el1_abi::METADATA_GRANT_ERR_DENIED,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                        quanta += 1;
+                    }
+                    HvcImmediateKind::SyscallOrFault => {
+                        if let Some(mailbox) = self.mailbox.as_mut() {
+                            match mailbox.take_request() {
+                                Ok(Some(req)) => {
+                                    // Keep `cpu.el1.esr` synchronized with the
+                                    // mailbox's saved syndrome for fault diagnostics.
+                                    self.cpu.el1.esr = Syndrome(req.esr);
+                                    return Ok(Aarch64Exit::Syscall {
+                                        frame: req.frame,
+                                        resume_pc: req.resume_pc,
+                                        current_guest_sp: Some(req.sp),
+                                    });
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return Err(TrapError::Hypervisor(format!(
+                                        "aarch64 syscall mailbox protocol error: {err:?}"
+                                    )));
+                                }
+                            }
+                        }
+                        let syndrome = self.cpu.el1.esr.0;
+                        if decode_el0_sys64_read(syndrome).is_some() {
+                            return Ok(Aarch64Exit::Sys64Read { esr: syndrome });
+                        }
+                        return Ok(Aarch64Exit::EL0Fault {
+                            syndrome,
+                            elr: self.cpu.el1.elr.0,
+                            far: self.cpu.el1.far.0,
+                            x16: self.read_gpr(16)?,
+                            x17: self.read_gpr(17)?,
+                            x29: self.read_gpr(29)?,
+                            x30: self.read_gpr(30)?,
+                            sp: self.cpu.sp_el0.0,
+                            from_el0_direct: false,
+                        });
+                    }
+                    HvcImmediateKind::CurrentElFault => {
+                        return Err(TrapError::UnexpectedException {
+                            syndrome: self.cpu.el1.esr.0,
+                            virtual_address: self.cpu.el1.far.0,
+                            physical_address: self.cpu.el1.elr.0,
+                        });
+                    }
+                    HvcImmediateKind::Unknown(imm) => {
+                        return Err(TrapError::UnexpectedExit {
+                            reason: format!(
+                                "unallocated HVC #{imm} at PC={:#x} ELR={:#x} ESR={:#x}",
+                                self.cpu.pc.0, self.cpu.el1.elr.0, self.cpu.el1.esr.0
+                            ),
+                        });
+                    }
+                },
+                Stop::Fetch(va) => {
+                    return Err(TrapError::UnexpectedExit {
+                        reason: format!(
+                            "soft CPU instruction fetch fault at VA={:#x} stage2_abort={:?}",
+                            va.0,
+                            stage2.last_abort()
+                        ),
+                    });
+                }
+                Stop::Event {
+                    instruction,
+                    event: Event::MemoryFault(fault),
+                } => {
+                    return Err(TrapError::UnexpectedExit {
+                        reason: format!(
+                            "soft CPU stage-2 memory fault at GPA={:#x} PC={:#x} abort={:?}",
+                            fault.address.0,
+                            instruction.pc().0,
+                            stage2.last_abort()
+                        ),
+                    });
+                }
+                other => {
+                    return Err(TrapError::UnexpectedExit {
+                        reason: format!("soft CPU stopped: {other:?} at PC={:#x}", self.cpu.pc.0),
+                    });
+                }
+            }
+        }
+        Err(TrapError::UnexpectedExit {
+            reason: format!(
+                "soft CPU block budget ({}) exhausted at PC={:#x}",
+                self.block_quantum.saturating_mul(self.max_quanta_per_exit),
+                self.cpu.pc.0
+            ),
+        })
+    }
+}
+
+impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
+    /// Make pending in this seat's redistributor the SGIs other seats sent
+    /// it ([`SoftRunSeat::raise_sgi`]).
+    fn absorb_sgis(&mut self) {
+        let mut sgis = self.seat.sgis.swap(0, Ordering::AcqRel);
+        while sgis != 0 {
+            let intid = sgis.trailing_zeros();
+            self.cpu.gic.set_pending(intid, true);
+            sgis &= sgis - 1;
+        }
+    }
+
+    /// Deliver this seat's `ICC_SGI1R_EL1` writes that reach other seats to
+    /// each target's redistributor, by affinity (12.2.21).
+    fn deliver_sgis(&mut self, stage2: &ExclusiveStage2) {
+        if self.cpu.sgi_writes.is_empty() {
+            return;
+        }
+        let seats = stage2.seats.lock().unwrap_or_else(|p| p.into_inner());
+        for sgi1r in self.cpu.sgi_writes.drain(..) {
+            for seat in seats.iter().filter(|seat| !Arc::ptr_eq(seat, &self.seat)) {
+                if let Some(intid) = carrick_softcpu_aarch64::gic::GicCpuInterface::sgi_for(
+                    sgi1r,
+                    self.seat.mpidr,
+                    seat.mpidr,
+                ) {
+                    seat.raise_sgi(intid);
+                }
+            }
+        }
     }
 
     /// The host instant the virtual counter reaches `count`.
@@ -2062,197 +2391,13 @@ where
     }
 
     fn run(&mut self) -> Result<Aarch64Exit, TrapError> {
-        self.ran = true;
-        self.sync_shared_overrides();
-        let stage2_owner = Arc::clone(&self.stage2);
-        let mut stage2 = stage2_owner.borrow_when_released(Stage2Holder::NotTheRun);
-        let mut discarded = DispatchCache::default();
-        let mut quanta = 0;
-        while quanta < self.max_quanta_per_exit {
-            self.sample_counter();
-            let code = match self.code.as_mut() {
-                Some(code) => code,
-                None => {
-                    discarded.clear();
-                    &mut discarded
-                }
-            };
-            let report = run_controlled(
-                &mut self.cpu,
-                &mut self.monitor,
-                &mut *stage2,
-                &mut self.executor,
-                BlockLimits::default(),
-                self.block_quantum,
-                &self.seat.control,
-                code,
-            );
-            self.work.accumulate(report.work);
-            match report.stop {
-                Stop::Budget => quanta += 1,
-                Stop::Kicked => return Ok(Aarch64Exit::Kicked),
-                // The WFI retired. It completes when the GIC asserts this
-                // PE's IRQ input, masked or not; until then the thread parks
-                // outside the stage-2 borrow for the timer or a kick.
-                Stop::Event {
-                    event: Event::Hint(Hint::Wfi),
-                    ..
-                } => {
-                    self.sample_counter();
-                    if self.cpu.irq_pending() {
-                        continue;
-                    }
-                    let deadline = self
-                        .cpu
-                        .virtual_timer_deadline()
-                        .and_then(|count| self.counter_instant(count));
-                    drop(stage2);
-                    self.idle_parks += 1;
-                    self.seat.park(deadline);
-                    stage2 = stage2_owner.borrow_when_released(Stage2Holder::NotTheRun);
-                }
-                Stop::Event {
-                    event: Event::Hint(Hint::Wfe),
-                    ..
-                } => return Ok(Aarch64Exit::Halt),
-                Stop::Event {
-                    event: Event::ProviderExit(exit),
-                    ..
-                } => match classify_hvc_immediate(exit.immediate.value()) {
-                    HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
-                        return Ok(Aarch64Exit::MaintenanceDone);
-                    }
-                    HvcImmediateKind::Kick => return Ok(Aarch64Exit::Kicked),
-                    HvcImmediateKind::Idle => return Ok(Aarch64Exit::Halt),
-                    HvcImmediateKind::MetadataGrant
-                        if self.read_gpr(0)? == carrick_el1_abi::GRANT_OP_ROOT_EXIT =>
-                    {
-                        // The in-ring root owner's terminal crossing. A
-                        // refused one leaves EL1 to fail closed.
-                        let exit = authenticated_root_exit(
-                            &stage2,
-                            self.read_gpr(1)?,
-                            self.read_gpr(2)?,
-                            self.cpu.named.ttbr0.0,
-                        );
-                        self.write_gpr(
-                            0,
-                            if exit.is_some() {
-                                carrick_el1_abi::METADATA_GRANT_SUCCESS
-                            } else {
-                                carrick_el1_abi::METADATA_GRANT_ERR_DENIED
-                            },
-                        )?;
-                        match exit {
-                            Some(exit) => return Ok(exit),
-                            None => quanta += 1,
-                        }
-                    }
-                    HvcImmediateKind::MetadataGrant => {
-                        // Single-process soft bring-up does not run a dynamic
-                        // metadata allocator; fail closed with `ERR_DENIED`
-                        // rather than echoing unallocated request arguments.
-                        if let Some(mb) = carrick_el1_abi::metadata_mailbox_host()
-                            && mb.claim_request().is_some()
-                        {
-                            mb.publish_response(
-                                carrick_el1_abi::METADATA_GRANT_ERR_DENIED,
-                                0,
-                                0,
-                                0,
-                            );
-                        }
-                        quanta += 1;
-                    }
-                    HvcImmediateKind::SyscallOrFault => {
-                        if let Some(mailbox) = self.mailbox.as_mut() {
-                            match mailbox.take_request() {
-                                Ok(Some(req)) => {
-                                    // Keep `cpu.el1.esr` synchronized with the
-                                    // mailbox's saved syndrome for fault diagnostics.
-                                    self.cpu.el1.esr = Syndrome(req.esr);
-                                    return Ok(Aarch64Exit::Syscall {
-                                        frame: req.frame,
-                                        resume_pc: req.resume_pc,
-                                        current_guest_sp: Some(req.sp),
-                                    });
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    return Err(TrapError::Hypervisor(format!(
-                                        "aarch64 syscall mailbox protocol error: {err:?}"
-                                    )));
-                                }
-                            }
-                        }
-                        let syndrome = self.cpu.el1.esr.0;
-                        if decode_el0_sys64_read(syndrome).is_some() {
-                            return Ok(Aarch64Exit::Sys64Read { esr: syndrome });
-                        }
-                        return Ok(Aarch64Exit::EL0Fault {
-                            syndrome,
-                            elr: self.cpu.el1.elr.0,
-                            far: self.cpu.el1.far.0,
-                            x16: self.read_gpr(16)?,
-                            x17: self.read_gpr(17)?,
-                            x29: self.read_gpr(29)?,
-                            x30: self.read_gpr(30)?,
-                            sp: self.cpu.sp_el0.0,
-                            from_el0_direct: false,
-                        });
-                    }
-                    HvcImmediateKind::CurrentElFault => {
-                        return Err(TrapError::UnexpectedException {
-                            syndrome: self.cpu.el1.esr.0,
-                            virtual_address: self.cpu.el1.far.0,
-                            physical_address: self.cpu.el1.elr.0,
-                        });
-                    }
-                    HvcImmediateKind::Unknown(imm) => {
-                        return Err(TrapError::UnexpectedExit {
-                            reason: format!(
-                                "unallocated HVC #{imm} at PC={:#x} ELR={:#x} ESR={:#x}",
-                                self.cpu.pc.0, self.cpu.el1.elr.0, self.cpu.el1.esr.0
-                            ),
-                        });
-                    }
-                },
-                Stop::Fetch(va) => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!(
-                            "soft CPU instruction fetch fault at VA={:#x} stage2_abort={:?}",
-                            va.0,
-                            stage2.last_abort()
-                        ),
-                    });
-                }
-                Stop::Event {
-                    instruction,
-                    event: Event::MemoryFault(fault),
-                } => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!(
-                            "soft CPU stage-2 memory fault at GPA={:#x} PC={:#x} abort={:?}",
-                            fault.address.0,
-                            instruction.pc().0,
-                            stage2.last_abort()
-                        ),
-                    });
-                }
-                other => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!("soft CPU stopped: {other:?} at PC={:#x}", self.cpu.pc.0),
-                    });
-                }
-            }
-        }
-        Err(TrapError::UnexpectedExit {
-            reason: format!(
-                "soft CPU block budget ({}) exhausted at PC={:#x}",
-                self.block_quantum.saturating_mul(self.max_quanta_per_exit),
-                self.cpu.pc.0
-            ),
-        })
+        let exit = self.run_seated();
+        // Every return gives the stage-2 borrow up, and another seat may run
+        // and store before this one runs again: a context switch, which may
+        // clear the local monitor (D1.7.2), so a store-exclusive across it
+        // fails rather than overwriting the other seat's store.
+        self.monitor.clear();
+        exit
     }
 }
 
@@ -2267,6 +2412,11 @@ fn default_handoff_cache<C: CodeFootprint>() -> Option<DispatchCache<C>> {
     .then(|| DispatchCache::new(ResidencyBudget::for_owner(AARCH64_RESIDENCY)))
 }
 
+/// The `MPIDR_EL1` affinity of the vCPU seated in `slot`.
+fn slot_mpidr(slot: u64) -> u64 {
+    MPIDR_AFF0_RES1 | slot
+}
+
 /// Build one soft vCPU's initial architectural state and GIC CPU interface
 /// for `slot` sharing `boot_count` as its virtual-counter origin.
 fn boot_cpu(slot: u64, boot_count: u64) -> CpuState {
@@ -2274,7 +2424,7 @@ fn boot_cpu(slot: u64, boot_count: u64) -> CpuState {
     cpu.named.cntfrq = SystemValue(DEFAULT_CNTFRQ_HZ);
     cpu.counter = CounterSource::provider(soft_physical_count, boot_count);
     cpu.sample_counter();
-    cpu.named.mpidr = SystemValue(MPIDR_AFF0_RES1 | slot);
+    cpu.named.mpidr = SystemValue(slot_mpidr(slot));
     // What a driver's CPU bring-up programs on every carrier's GIC (HVF:
     // `carrick-vmm-hvf/src/gic.rs`): Carrick's three private interrupts
     // enabled in group 1 with their priorities, and the priority mask.
@@ -2381,8 +2531,9 @@ where
         // window owned by `stage2`, which outlives `vcpu`.
         let mailbox = mailbox_ptr.map(|ptr| unsafe { MailboxSlot::new(ptr, 1) });
 
-        let seat = Arc::new(SoftRunSeat::default());
-        let stage2 = Arc::new(ExclusiveStage2::new(stage2, Arc::clone(&seat))?);
+        let seat = Arc::new(SoftRunSeat::new(slot_mpidr(0)));
+        let stage2 = Arc::new(ExclusiveStage2::new(stage2)?);
+        stage2.seat(&seat);
         let protections = Arc::new(MemoryProtections::default());
 
         let staged = StagedCpu::initial_root(&RootBootFields {
@@ -2433,19 +2584,21 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     }
 
     pub fn stage2_geometry(&self) -> Result<MappingGeometry, TrapError> {
-        Ok(self.stage2.try_borrow()?.geometry())
+        Ok(self.stage2.borrow_when_released().geometry())
     }
 
     pub fn last_stage2_abort(&self) -> Result<Option<Stage2Abort>, TrapError> {
-        Ok(self.stage2.try_borrow()?.last_abort())
+        Ok(self.stage2.borrow_when_released().last_abort())
     }
 
     pub fn protect_stage2(&mut self, gpa: u64, len: u64, perms: MemPerms) -> Result<(), TrapError> {
-        self.stage2.try_borrow()?.protect_stage2(gpa, len, perms)
+        self.stage2
+            .borrow_when_released()
+            .protect_stage2(gpa, len, perms)
     }
 
     pub fn code_generation(&self, frame: FrameGpa) -> Result<Option<CodeGeneration>, TrapError> {
-        Ok(self.stage2.try_borrow()?.code_generation(frame))
+        Ok(self.stage2.borrow_when_released().code_generation(frame))
     }
 
     /// This carrier's retained-metadata mapping capability, retaining its
@@ -2453,7 +2606,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     pub fn retained_metadata(&self) -> Result<SoftRetainedMetadata, TrapError> {
         let region = self
             .stage2
-            .try_borrow()?
+            .borrow_when_released()
             .host_ptr(EL1_REGION_BASE, EL1_REGION_SIZE as usize)
             .and_then(NonNull::new)
             .ok_or_else(|| TrapError::Hypervisor("soft carrier EL1 region is not mapped".into()))?;
@@ -2473,7 +2626,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     ) -> Result<Arc<dyn carrick_hal::birth_serial::BirthSerialSource>, TrapError> {
         let zone = self
             .stage2
-            .try_borrow()?
+            .borrow_when_released()
             .host_ptr(
                 EL1_REGION_BASE + carrick_el1_abi::EL1_ZONE_OFFSET,
                 size_of::<carrick_el1_abi::ZoneTables>(),
@@ -2721,11 +2874,13 @@ fn overlay_el1_elf(stage2: &mut SoftStage2, el1_elf: &[u8]) -> Result<(), TrapEr
 
 impl<X: SpawnExecutor> GuestVmBackend for SoftAarch64Vmm<X> {
     fn host_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
-        self.stage2.try_borrow().ok()?.host_ptr(gpa, len)
+        self.stage2.borrow_when_released().host_ptr(gpa, len)
     }
 
     fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {
-        self.stage2.try_borrow()?.write_gpa_bytes(gpa, bytes)
+        self.stage2
+            .borrow_when_released()
+            .write_gpa_bytes(gpa, bytes)
     }
 
     fn fork_ram_strategy(&self) -> ForkRamStrategy {
@@ -2746,10 +2901,7 @@ where
     type ProcessBuilder = ();
 
     fn publish_user_executable(&self, output: u64, len: u64) -> Result<(), PageTableError> {
-        let mut stage2 = self
-            .stage2
-            .try_borrow()
-            .map_err(|_| PageTableError::UnresolvedArena(output))?;
+        let mut stage2 = self.stage2.borrow_when_released();
         let size = usize::try_from(len).map_err(|_| PageTableError::BadAddress)?;
         if stage2.host_ptr(output, size).is_none() {
             return Err(PageTableError::UnresolvedArena(output));
@@ -2783,14 +2935,16 @@ where
         // SAFETY: `Aarch64Vmm::map_stage2` caller retains `host` for the mapping's life.
         unsafe {
             self.stage2
-                .try_borrow()?
+                .borrow_when_released()
                 .map_external_stage2(ipa, ptr, len, perms, false)
         }
     }
 
     fn read_gpa(&self, gpa: u64, len: usize) -> Result<Vec<u8>, TrapError> {
         let mut out = vec![0u8; len];
-        self.stage2.try_borrow()?.read_gpa_bytes(gpa, &mut out)?;
+        self.stage2
+            .borrow_when_released()
+            .read_gpa_bytes(gpa, &mut out)?;
         Ok(out)
     }
 
@@ -2812,8 +2966,7 @@ where
 
     fn translated_read_into(&self, va: u64, ipa: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         self.stage2
-            .try_borrow()
-            .map_err(|e| MemoryError::HostMap(e.to_string()))?
+            .borrow_when_released()
             .read_gpa_bytes(ipa, dst)
             .map_err(|_| MemoryError::OutOfBounds {
                 address: va,
@@ -2823,8 +2976,7 @@ where
 
     fn translated_write(&mut self, va: u64, ipa: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         self.stage2
-            .try_borrow()
-            .map_err(|e| MemoryError::HostMap(e.to_string()))?
+            .borrow_when_released()
             .write_gpa_bytes(ipa, bytes)
             .map_err(|_| MemoryError::OutOfBounds {
                 address: va,
@@ -2837,10 +2989,7 @@ where
     }
 
     fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
-        let mut stage2 = self
-            .stage2
-            .try_borrow()
-            .map_err(|e| MemoryError::HostMap(e.to_string()))?;
+        let mut stage2 = self.stage2.borrow_when_released();
         zero_range_chunked(address, len, |addr, zeros| {
             stage2
                 .write_gpa_bytes(addr, zeros)
@@ -2881,8 +3030,7 @@ where
     fn shared_futex_location(&self, backing_gpa: Gpa) -> Option<SharedFutexLocation> {
         let word = self
             .stage2
-            .try_borrow()
-            .ok()?
+            .borrow_when_released()
             .shared_futex_host_addr(backing_gpa.raw(), 4)?;
         let word_usize = usize::try_from(word).ok()?;
         Some(SharedFutexLocation::Direct {
@@ -2899,7 +3047,7 @@ where
         payload: &[u8],
         backing: HostAliasBacking,
     ) -> Result<(u64, bool), TrapError> {
-        let mut stage2 = self.stage2.try_borrow()?;
+        let mut stage2 = self.stage2.borrow_when_released();
         let aligned_len = stage2
             .geometry()
             .align_up_guest(len)
@@ -3019,11 +3167,13 @@ where
             X::spawn(&*spawner)
         }
         .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
+        let seat = Arc::new(SoftRunSeat::new(slot_mpidr(n)));
+        self.stage2.seat(&seat);
         let vcpu = SoftAarch64Vcpu::new_seated(
             boot_cpu(n, self.boot_count),
             executor,
             Arc::clone(&self.stage2),
-            Arc::new(SoftRunSeat::default()),
+            seat,
             None,
             self.boot_count,
         );

@@ -145,6 +145,12 @@ pub struct CpuState {
     pub named: NamedRegisters,
     /// This PE's GIC CPU interface and private interrupts.
     pub gic: GicCpuInterface,
+    /// 12.2.21 `ICC_SGI1R_EL1` writes whose target set reaches a PE other
+    /// than this one, in order. The provider that seats the other PEs
+    /// drains them and makes each SGI pending on its targets'
+    /// redistributors ([`GicCpuInterface::sgi_for`]); the writer's own SGI
+    /// is already pending on its own.
+    pub sgi_writes: alloc::vec::Vec<u64>,
     /// The provider's live virtual count.
     pub counter: CounterSource,
 }
@@ -380,8 +386,12 @@ impl CpuState {
         match slot {
             Slot::Named(NamedSlot::IccEoir1) => self.gic.end_of_interrupt((v & 0xff_ffff) as u32),
             Slot::Named(NamedSlot::IccSgi1r) => {
-                if let Some(intid) = GicCpuInterface::sgi_for_self(v, self.named.mpidr.0) {
+                let own = self.named.mpidr.0;
+                if let Some(intid) = GicCpuInterface::sgi_for_self(v, own) {
                     self.gic.set_pending(intid, true);
+                }
+                if GicCpuInterface::sgi_reaches_another(v, own) {
+                    self.sgi_writes.push(v);
                 }
             }
             Slot::Named(i) => self.named.write(i, value),
