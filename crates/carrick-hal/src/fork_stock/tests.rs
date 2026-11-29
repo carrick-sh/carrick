@@ -979,7 +979,7 @@ fn quarantined_stock_is_never_reissued_while_its_mm_is_live() {
     assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
     assert_eq!(*cleared.borrow(), held);
     let second = loan(&mut stock, parent(), 303, 3, 1).unwrap();
-    let reissued = stock.pending(CpuId::new(0)).unwrap().child_tables.clone();
+    let reissued = stock.pending(parent()).unwrap().child_tables.clone();
     assert!(reissued.iter().all(|page| held.contains(page)));
     assert_eq!(second.request.child_mm, mm(303));
 }
@@ -999,7 +999,7 @@ fn exhaustion_with_live_children_is_a_counted_capacity_refusal() {
         );
         assert_eq!(stock.counters().capacity_refusals, attempt);
     }
-    assert!(stock.pending(CpuId::new(0)).is_none());
+    assert!(stock.pending(parent()).is_none());
     assert_eq!(stock.table_stock().len(), 14);
 }
 
@@ -1053,7 +1053,7 @@ fn abort_returns_cleared_lifecycle_and_untouched_tables() {
         ),
         Err(ForkStockServiceError::MemoryAccessFailed)
     );
-    assert!(stock.pending(CpuId::new(0)).is_some());
+    assert!(stock.pending(parent()).is_some());
     let cleared = RefCell::new(None);
     stock
         .settle(
@@ -1096,6 +1096,61 @@ fn a_loan_returns_by_its_execution_on_another_cpu() {
     assert!(stock.lifecycle_available());
 }
 
+/// #3250, the converse: another task on the borrowing CPU can't return the
+/// parent's loan, the loan stays pending, and the parent's own execution
+/// still returns it there.
+#[test]
+fn another_task_on_the_borrowing_cpu_cannot_return_the_loan() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let mut abort = ForkStockSettlement::abort(granted);
+    let other = execution(42, 0, PARENT_MM, 0x1000);
+    assert_eq!(
+        stock.settlement_loan(other),
+        Err(ForkStockServiceError::NoPendingLoan)
+    );
+    let refused = stock.settle(
+        &mut NoTableLedger,
+        other,
+        &mut abort,
+        |_| true,
+        |_| true,
+        |_| true,
+    );
+    assert_eq!(refused, Err(ForkStockServiceError::NoPendingLoan));
+    assert_eq!(
+        stock.pending(parent()).map(|pending| pending.loan),
+        Some(granted),
+        "the loan is still the parent's"
+    );
+    assert_eq!(stock.table_stock().len(), 1);
+    let returned = stock.settle(
+        &mut NoTableLedger,
+        parent(),
+        &mut abort,
+        |_| true,
+        |_| true,
+        |_| true,
+    );
+    assert_eq!(returned, Ok(()));
+    assert_eq!(stock.table_stock().len(), 4);
+    assert!(stock.pending(parent()).is_none());
+}
+
+/// #3250: the same binding with a moved address context (another root) is
+/// a stale execution, not the borrower, on any CPU.
+#[test]
+fn a_loan_refuses_its_binding_under_another_context() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let _granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let moved = execution(41, 1, PARENT_MM, 0x9000);
+    assert_eq!(
+        stock.settlement_loan(moved),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert!(stock.pending(parent()).is_some());
+}
+
 #[test]
 fn abort_settle_is_atomic_on_tag_release_failure() {
     struct FailingReleaseTags;
@@ -1136,7 +1191,7 @@ fn abort_settle_is_atomic_on_tag_release_failure() {
     assert_eq!(result, Err(ForkStockServiceError::InvalidRecord));
     assert_eq!(stock.table_stock().len(), 1);
     assert!(!stock.lifecycle_available());
-    assert!(stock.pending(CpuId::new(0)).is_some());
+    assert!(stock.pending(parent()).is_some());
 }
 
 #[test]
@@ -1156,7 +1211,7 @@ fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_abo
         |_| true,
     );
     assert_eq!(result, Err(ForkStockServiceError::ExposedDirtyTable));
-    assert!(stock.pending(CpuId::new(0)).is_some());
+    assert!(stock.pending(parent()).is_some());
 
     let mut exchange = ForkStockExchange::new(request(exec, 302, 1, 1)).unwrap();
     assert_eq!(
@@ -1176,7 +1231,7 @@ fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_abo
         |_| true,
     );
     assert_eq!(result, Ok(()));
-    assert!(stock.pending(CpuId::new(0)).is_none());
+    assert!(stock.pending(parent()).is_none());
 
     let mut second_exchange = ForkStockExchange::new(request(exec, 302, 1, 1)).unwrap();
     assert!(
@@ -1227,7 +1282,7 @@ fn commit_refuses_dirty_unused_tables() {
         ),
         Err(ForkStockServiceError::InvalidRecord)
     );
-    assert!(stock.pending(CpuId::new(0)).is_some());
+    assert!(stock.pending(parent()).is_some());
 }
 
 #[test]
@@ -1244,7 +1299,7 @@ fn stale_lifecycle_record_is_withdrawn_and_refused_on_every_carrier() {
     assert_eq!(stock.table_stock().len(), 4);
     assert_eq!(stock.lifecycle_stock().len(), 1, "dirty record withdrawn");
     assert_eq!(stock.counters().withdrawn_lifecycles, 1);
-    assert!(stock.pending(CpuId::new(0)).is_none());
+    assert!(stock.pending(parent()).is_none());
     // The next clean record serves the next fork.
     loan(&mut stock, exec, 302, 1, 1).unwrap();
 }
@@ -1726,7 +1781,7 @@ fn interleaved_cycles<T: ChildAddressTags>(tags: T, cycles: u64) -> ForkStock<T>
         let held = stock.quarantined_tables();
         let granted = loan(&mut stock, parent(), child_mm, 1, 1)
             .unwrap_or_else(|refusal| panic!("cycle {cycle}: {refusal:?}"));
-        let issued = stock.pending(CpuId::new(0)).unwrap().child_tables.clone();
+        let issued = stock.pending(parent()).unwrap().child_tables.clone();
         assert!(
             issued.iter().all(|page| !held.contains(page)),
             "cycle {cycle}: reissued a page of an installed quarantined MM"
@@ -2113,7 +2168,7 @@ fn unreserved_commit_cannot_bypass_physical_custody_admission() {
         "every Commit must consume pre-publication physical custody admission"
     );
     assert_eq!(stock.live_children(), 0);
-    assert!(stock.pending(parent().cpu).is_some());
+    assert!(stock.pending(parent()).is_some());
 }
 
 /// Reservation validates the whole completion before retaining physical custody,
@@ -2162,7 +2217,7 @@ fn reserve_custody_refuses_invalid_completion_before_retaining_physical_custody(
             .unwrap_err(),
         ForkStockRefusal::Inventory
     );
-    assert!(stock.pending(CpuId::new(0)).is_some(), "nothing consumed");
+    assert!(stock.pending(parent()).is_some(), "nothing consumed");
     let mut unreserved_commit = ForkStockSettlement::commit_reserved(granted, completion).unwrap();
     assert_eq!(
         stock.commit_admitted(&mut NoTableLedger, parent(), &mut unreserved_commit),
@@ -2323,13 +2378,7 @@ fn reserve_custody_refuses_retired_munmap_backing_and_rolls_back_earlier_pins() 
         "earlier pin in the batch must be dropped immediately when reservation refuses"
     );
     assert_eq!(stock.counters().inventory_refusals, 1);
-    assert!(
-        stock
-            .pending(CpuId::new(0))
-            .unwrap()
-            .admitted_custody()
-            .is_none()
-    );
+    assert!(stock.pending(exec).unwrap().admitted_custody().is_none());
     assert_eq!(stock.live_children(), 0);
 
     // The guest scrubs and aborts the loan back to stock.
@@ -2344,7 +2393,7 @@ fn reserve_custody_refuses_retired_munmap_backing_and_rolls_back_earlier_pins() 
             |_| true,
         )
         .unwrap();
-    assert!(stock.pending(CpuId::new(0)).is_none());
+    assert!(stock.pending(parent()).is_none());
     assert_eq!(stock.table_stock().len(), 4);
     assert!(stock.lifecycle_available());
 }
@@ -3171,7 +3220,7 @@ fn accepted_cold_lifecycle_publishes_all_affinity_aliases_and_abort_scrubs_them(
         )
         .unwrap();
     assert!(window.is_zero(granted.lifecycle));
-    assert!(stock.pending(parent().cpu).is_none());
+    assert!(stock.pending(parent()).is_none());
 }
 
 #[test]
@@ -3209,7 +3258,7 @@ fn lifecycle_alias_preparation_never_dirties_a_refused_loan() {
     );
     assert!(aliases.is_some());
     assert!(window.is_zero(lifecycle));
-    assert!(stock.pending(parent().cpu).is_none());
+    assert!(stock.pending(parent()).is_none());
     let control = unsafe {
         &*window.ranges(lifecycle).unwrap()[1]
             .0
