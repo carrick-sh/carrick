@@ -209,7 +209,7 @@ pub(super) enum Member {
 
 impl Member {
     /// Whether the member still runs, or can run, guest code on its space.
-    const fn live(self) -> bool {
+    const fn alive(self) -> bool {
         matches!(
             self,
             Member::Born
@@ -269,7 +269,7 @@ const SEEN_WORKER_EXECS: u32 = 1 << 23;
 pub(super) struct World {
     admitted: u8,
     stock: bool,
-    live: u8,
+    alive_count: u8,
     members: [Member; THREADS],
     /// The thread holding the thread group's identity.
     leader: usize,
@@ -402,8 +402,8 @@ const fn other(t: usize) -> usize {
 }
 
 impl RingRoot {
-    fn others_live(s: &World, me: usize) -> bool {
-        (0..THREADS).any(|t| t != me && s.members[t].live())
+    fn others_alive(s: &World, me: usize) -> bool {
+        (0..THREADS).any(|t| t != me && s.members[t].alive())
     }
 
     /// A drain started by the sibling.
@@ -433,14 +433,14 @@ impl RingRoot {
 
     fn leave(&self, s: &mut World, t: usize, ledger: &mut WaitLedger) -> Result<(), Violation> {
         s.members[t] = Member::Retired;
-        s.live = s.live.saturating_sub(1);
+        s.alive_count = s.alive_count.saturating_sub(1);
         self.release_cpu(s, t);
         members(s, ledger)
     }
 
     fn abandon(&self, s: &mut World, t: usize, ledger: &mut WaitLedger) -> Result<(), Violation> {
         s.members[t] = Member::Abandoned;
-        s.live = s.live.saturating_sub(1);
+        s.alive_count = s.alive_count.saturating_sub(1);
         self.release_cpu(s, t);
         members(s, ledger)
     }
@@ -496,7 +496,7 @@ impl RingRoot {
 
     /// The last member out publishes the root's status and owes the crossing.
     fn last_out(s: &mut World, t: usize) {
-        s.live = s.live.saturating_sub(1);
+        s.alive_count = s.alive_count.saturating_sub(1);
         if mutant::is(Mutant::RootTakesChildExit) {
             // A child's exit path retires its own space; the root's is the
             // carrier's to retire at `RootExit`.
@@ -587,7 +587,7 @@ impl Protocol for RingRoot {
         World {
             admitted: 0,
             stock: false,
-            live: 0,
+            alive_count: 0,
             members: [Member::Unborn; THREADS],
             leader: 0,
             mm: [0; THREADS],
@@ -755,7 +755,7 @@ impl Protocol for RingRoot {
             Op::Boot => {
                 s.admitted += 1;
                 s.stock = !mutant::is(Mutant::AdmitWithoutStock);
-                s.live = if mutant::is(Mutant::ExtraLeaderCount) {
+                s.alive_count = if mutant::is(Mutant::ExtraLeaderCount) {
                     2
                 } else {
                     1
@@ -773,7 +773,7 @@ impl Protocol for RingRoot {
                 }
                 s.members[other(t)] = Member::Born;
                 s.mm[other(t)] = s.registry_mm;
-                s.live += 1;
+                s.alive_count += 1;
                 self.hold_cpu(s, t);
                 Class::Done
             }
@@ -848,10 +848,10 @@ impl Protocol for RingRoot {
                 if t == s.leader {
                     s.leader_raw = Some(raw);
                 }
-                if Self::others_live(s, t) {
+                if Self::others_alive(s, t) {
                     if t == s.leader {
                         s.members[t] = Member::Zombie;
-                        s.live = s.live.saturating_sub(1);
+                        s.alive_count = s.alive_count.saturating_sub(1);
                         s.seen |= SEEN_LEADER_ZOMBIE;
                         self.release_cpu(s, t);
                         members(s, ledger)?;
@@ -928,7 +928,7 @@ impl Protocol for RingRoot {
                     }
                     return Ok(Class::Done);
                 }
-                let alone = s.live == 1 && !Self::others_live(s, t);
+                let alone = s.alive_count == 1 && !Self::others_alive(s, t);
                 if !(alone || mutant::is(Mutant::RootExitEndsRun)) {
                     return Ok(Class::NotNow(MEMBERS.at(observed)));
                 }
@@ -949,7 +949,7 @@ impl Protocol for RingRoot {
                 }
                 Self::last_out(s, t);
                 if mutant::is(Mutant::RootExitEndsRun) {
-                    s.live = 0;
+                    s.alive_count = 0;
                 }
                 members(s, ledger)?;
                 Class::Done
@@ -1009,12 +1009,12 @@ impl Protocol for RingRoot {
                     self.leave(s, o, ledger)?;
                     return Ok(Class::Done);
                 }
-                let blocking = s.members[o].live()
+                let blocking = s.members[o].alive()
                     && !(s.members[o] == Member::Born && mutant::is(Mutant::ExecLeavesEntryless));
                 if blocking {
                     return Ok(Class::NotNow(MEMBERS.at(observed)));
                 }
-                if !Self::others_live(s, t) && s.members[o] != Member::Zombie {
+                if !Self::others_alive(s, t) && s.members[o] != Member::Zombie {
                     s.seen |= SEEN_EXEC_ALONE;
                 }
                 let space = s.next_gen;
@@ -1065,13 +1065,13 @@ impl Protocol for RingRoot {
                 Class::Done
             }
             Op::Fail(t) => {
-                if mutant::is(Mutant::RunFailureWaitsMembers) && Self::others_live(s, t) {
+                if mutant::is(Mutant::RunFailureWaitsMembers) && Self::others_alive(s, t) {
                     return Ok(Class::NotNow(MEMBERS.at(ledger.epoch(MEMBERS))));
                 }
                 s.failed = true;
                 s.failures += 1;
                 s.members[t] = Member::Abandoned;
-                s.live = s.live.saturating_sub(1);
+                s.alive_count = s.alive_count.saturating_sub(1);
                 self.release_cpu(s, t);
                 kick_member(s, other(t), ledger)?;
                 members(s, ledger)?;
@@ -1109,12 +1109,12 @@ impl Protocol for RingRoot {
             return Err(Violation::LateCompletion);
         }
         if s.crossings > 0
-            && (s.members.iter().any(|m| m.live())
+            && (s.members.iter().any(|m| m.alive())
                 || matches!(s.child, Child::Live | Child::Killed))
         {
             return Err(Violation::RunEndedWithLiveMember);
         }
-        if (0..THREADS).any(|t| s.members[t].live() && s.retired[s.mm[t] as usize] > 0) {
+        if (0..THREADS).any(|t| s.members[t].alive() && s.retired[s.mm[t] as usize] > 0) {
             return Err(Violation::MmInUseRetired);
         }
         if s.crossings > 0 {
