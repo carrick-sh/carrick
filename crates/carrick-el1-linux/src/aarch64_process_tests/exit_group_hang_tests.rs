@@ -1003,7 +1003,7 @@ fn serial_host_adopted_fault_checkpoint_transfers_terminal_custody() {
     );
     let mut native = ThreadCtx::ZERO;
     native.pc = 0x401234;
-    with_process_entry(
+    with_admitted_process(
         BornInZoneSource {
             zone: fixture.zone,
             slot,

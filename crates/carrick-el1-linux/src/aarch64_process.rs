@@ -757,9 +757,8 @@ impl Drop for AdmissionHome {
 /// syscall position the trapped frame carried (#2900).
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
-// The frame budget charges this boundary as its own retained frame.
-#[inline(never)]
-pub(super) fn with_process_entry<X: ForkStockCrossing, R>(
+#[inline(always)]
+pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
     source: BornInZoneSource<'static, Aarch64ParkedContext>,
     task: &'static CurrentTask,
     entry: carrick_sched_core::Aarch64EntryContext<'_>,
@@ -767,16 +766,55 @@ pub(super) fn with_process_entry<X: ForkStockCrossing, R>(
     page: &'static ThreadLifecyclePage,
     control: &'static ThreadControlSlot,
     service: &mut Aarch64NativeProcessService<'static, X>,
-    dispatch: impl FnOnce(
-        &mut super::native_process_runtime::NativeProcessEntry<
-            '_,
-            'static,
-            Mm,
-            Aarch64ParkedContext,
-            Aarch64NativeProcessService<'static, X>,
-        >,
-    ) -> R,
+    dispatch: impl FnOnce(&mut AdmittedProcessEntry<'_, X>) -> R,
 ) -> Result<R, NativeProcessError> {
+    // One admission body serves every dispatch: only this shim is generic
+    // over the callback, so the EL1 image carries the body once per crossing
+    // type, not once per call site (#3232's image budget).
+    let mut dispatch = Some(dispatch);
+    let mut result = None;
+    with_process_entry(
+        source,
+        task,
+        entry,
+        ttbr0,
+        page,
+        control,
+        service,
+        &mut |process| {
+            if let Some(dispatch) = dispatch.take() {
+                result = Some(dispatch(process));
+            }
+        },
+    )?;
+    // The body runs the callback exactly once before it returns `Ok`.
+    result.ok_or(NativeProcessError::Invalid)
+}
+
+/// The native process entry a [`with_admitted_process`] callback receives.
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+pub(super) type AdmittedProcessEntry<'p, X> = super::native_process_runtime::NativeProcessEntry<
+    'p,
+    'static,
+    Mm,
+    Aarch64ParkedContext,
+    Aarch64NativeProcessService<'static, X>,
+>;
+
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+// The frame budget charges this boundary as its own retained frame.
+#[inline(never)]
+fn with_process_entry<X: ForkStockCrossing>(
+    source: BornInZoneSource<'static, Aarch64ParkedContext>,
+    task: &'static CurrentTask,
+    entry: carrick_sched_core::Aarch64EntryContext<'_>,
+    ttbr0: u64,
+    page: &'static ThreadLifecyclePage,
+    control: &'static ThreadControlSlot,
+    service: &mut Aarch64NativeProcessService<'static, X>,
+    dispatch: &mut dyn FnMut(&mut AdmittedProcessEntry<'_, X>),
+) -> Result<(), NativeProcessError> {
     let record = process_record_for_call(source, task, entry, ttbr0, control)?;
     let _home = AdmissionHome {
         source,
@@ -785,7 +823,7 @@ pub(super) fn with_process_entry<X: ForkStockCrossing, R>(
     let (runtime, address) =
         admit_entry_runtime(source, task, entry, ttbr0, record, page, control)?;
     task.publish_root_generation(address.generation);
-    let (result, root_exit) = {
+    let root_exit = {
         let mut process = {
             let words = Box::new(Aarch64ParkedContext::admitted(
                 entry,
@@ -798,8 +836,8 @@ pub(super) fn with_process_entry<X: ForkStockCrossing, R>(
             runtime.enter_registered(registry(), source, task, address, &words, service)?
         };
         process.import_in_zone_standard_signals()?;
-        let result = dispatch(&mut process);
-        (result, process.take_root_exit())
+        dispatch(&mut process);
+        process.take_root_exit()
     };
     if let Some(status) = root_exit {
         // A successful terminal crossing never re-enters this guest stack.
@@ -820,7 +858,7 @@ pub(super) fn with_process_entry<X: ForkStockCrossing, R>(
             ));
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Deliver a synchronous fault through the admitted `SignalOwner`: the host
@@ -852,7 +890,7 @@ where
         >,
     ) -> Option<carrick_personality_linux::dispatch::CompletionRoute>,
 {
-    let delivered = with_process_entry(
+    let delivered = with_admitted_process(
         source,
         task,
         entry,
