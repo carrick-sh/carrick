@@ -4488,20 +4488,23 @@ fn mounted_carriers_with_the_same_label_publish_distinct_debug_endpoints() {
 
 /// One mounted run with its own deadline, for a fixture whose work is large
 /// by design. Every other fixture keeps the five-second deadline.
-fn run_mounted_binary_within(
+/// The `carrick run` command for a mounted x86 binary: the image loaded into
+/// a fresh `CARRICK_HOME` under `dir`, the run scoped by `run_id`, in its own
+/// process group, stdin `/dev/null` and both streams piped. Returns the
+/// command and its scoped run id.
+fn mounted_run_command(
     elf: &std::path::Path,
     run_id: &str,
     json: bool,
     image_archive: &[u8],
     census_dir: Option<&std::path::Path>,
-    deadline: Duration,
     volumes: &[String],
-) -> (std::process::Output, Option<std::path::PathBuf>) {
-    let dir = tempfile::tempdir().unwrap();
-    let archive = dir.path().join("image.tar");
+    dir: &std::path::Path,
+) -> (std::process::Command, String) {
+    let archive = dir.join("image.tar");
     std::fs::write(&archive, image_archive).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
-    let home = dir.path().join("home");
+    let home = dir.join("home");
     let load = Command::new(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
@@ -4514,7 +4517,7 @@ fn run_mounted_binary_within(
         String::from_utf8_lossy(&load.stderr)
     );
     let mut command = std::process::Command::new(&cli);
-    let scoped_run_id = mounted_carrier_scope(run_id, dir.path());
+    let scoped_run_id = mounted_carrier_scope(run_id, dir);
     command
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", &scoped_run_id);
@@ -4545,6 +4548,29 @@ fn run_mounted_binary_within(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    (command, scoped_run_id)
+}
+
+fn run_mounted_binary_within(
+    elf: &std::path::Path,
+    run_id: &str,
+    json: bool,
+    image_archive: &[u8],
+    census_dir: Option<&std::path::Path>,
+    deadline: Duration,
+    volumes: &[String],
+) -> (std::process::Output, Option<std::path::PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut command, scoped_run_id) = mounted_run_command(
+        elf,
+        run_id,
+        json,
+        image_archive,
+        census_dir,
+        volumes,
+        dir.path(),
+    );
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
     let mut child = command
         .spawn()
         .expect("run mounted x86 Linux binary through carrick");
@@ -5942,6 +5968,116 @@ fn mounted_static_x86_signal_abort_without_core_matches_native() {
 fn mounted_static_x86_signal_noncanonical_handler_matches_native() {
     compare_mounted_fault_with_native("x86_signal_bad_handler.S");
     compare_mounted_fault_with_native("x86_signal_bad_fault_handler.S");
+}
+
+/// Spawn `command` (piped stdout and stderr, its own process group), read
+/// its stdout until it shows `ready`, send `signal` to the process it
+/// spawned, and collect it. `None` for the status: it didn't show `ready`, or
+/// didn't exit within `deadline` of the signal, and was killed with its
+/// process group. Returns the status and both streams.
+fn signal_once_ready(
+    mut command: std::process::Command,
+    ready: &[u8],
+    signal: i32,
+    deadline: Duration,
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    let mut child = command.spawn().expect("spawn the signalled run");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || chunks.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = stderr.read_to_end(&mut all);
+        all
+    });
+    let mut out = Vec::new();
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    let shown = loop {
+        if out.windows(ready.len()).any(|w| w == ready) {
+            break true;
+        }
+        let left = ready_by.saturating_duration_since(Instant::now());
+        match received.recv_timeout(left) {
+            Ok(chunk) => out.extend(chunk),
+            Err(_) => break false,
+        }
+    };
+    let pid = child.id() as i32;
+    let status = if shown {
+        // SAFETY: the pid is this test's live, unreaped child.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "send the signal");
+        child.wait_timeout(deadline).expect("wait for the run")
+    } else {
+        None
+    };
+    if status.is_none() {
+        // SAFETY: the run has its own process group, created by this test.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    // Reap on every path; after a collected status this returns at once.
+    let _ = child.wait();
+    out_reader.join().unwrap();
+    out.extend(received.try_iter().flatten());
+    (status, out, err_reader.join().unwrap())
+}
+
+/// #3258: a signal the host sends a process whose thread stays in system
+/// calls carrick serves in ring (`getppid`) reaches it. The fixture catches
+/// SIGTERM, writes `R`, then calls `getppid` forever; the test sends SIGTERM
+/// once it reads `R`, to the native oracle and to the carrier. The handler
+/// writes `T` and exits 0. On x86 KVM the host's signal ingress found no
+/// ring target for the root, so the signal stayed pending on the host and
+/// the thread never left its loop.
+#[test]
+fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_signal_host_term_ring.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host-term-ring");
+    compile_assembly(fixture, &elf);
+    let mut native = std::process::Command::new(&elf);
+    native
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (status, stdout, _) =
+        signal_once_ready(native, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+    assert_eq!(
+        (status.and_then(|s| s.code()), stdout.as_slice()),
+        (Some(0), &b"R\nT\n"[..]),
+        "native Linux oracle (see {fixture})"
+    );
+    let run_dir = tempfile::tempdir().unwrap();
+    let (command, run_id) = mounted_run_command(
+        &elf,
+        fixture,
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    let (status, stdout, stderr) =
+        signal_once_ready(command, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+    assert_eq!(
+        (status.and_then(|s| s.code()), stdout.as_slice()),
+        (Some(0), &b"R\nT\n"[..]),
+        "the SIGTERM reaches the ring-bound root under carrick as on Linux \
+         (run {run_id}, status {status:?}, stdout {:?}); stderr: {}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
 #[test]
