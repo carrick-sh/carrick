@@ -971,6 +971,17 @@ pub trait GuestMemory {
         false
     }
 
+    /// Whether this backend backs a delegated root's private anonymous
+    /// reservation in the high alias window (at or above
+    /// `LINUX_HIGH_VA_THRESHOLD`, 1 TiB) on its first touch. A backend that
+    /// reaches those VAs only through a published host alias (its stage 1
+    /// has no identity output there) answers `false`, and the dispatcher
+    /// serves such a mapping as a host alias instead of a root reservation,
+    /// at the address the guest asked for (#2976).
+    fn backs_root_high_va_reservations(&self) -> bool {
+        true
+    }
+
     /// Whether an accepted private mapping of an immutable file can retain only
     /// its semantic file-view recipe until the first permitted access. Mmap
     /// itself publishes an invalid stage-1 reservation; the backend's MM-owned

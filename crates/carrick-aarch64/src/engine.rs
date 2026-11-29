@@ -3883,6 +3883,14 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         self.supports_lazy_anonymous_mmap()
     }
 
+    /// A high VA has no identity output on AArch64: only the sparse HVPatch
+    /// backend materializes a root's first touch there
+    /// (`ensure_sparse_mmap_backing`). Every other backend (soft,
+    /// KVM, mature HVF) reaches it through a published host alias.
+    fn backs_root_high_va_reservations(&self) -> bool {
+        self.process_asid.is_some() && self.vm.sparse_mmap_arena_enabled()
+    }
+
     /// Borrow the backend's legacy mirror. Admitted roots have no mirror and
     /// authorize checked and raw copies through the same EL1 transfer venue.
     fn protections(&self) -> Option<LegacyProtectionRead<'_>> {

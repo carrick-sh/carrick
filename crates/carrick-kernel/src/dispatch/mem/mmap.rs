@@ -1561,9 +1561,22 @@ impl<'a> MemView<'a> {
                     errno,
                 )),
             };
+            // A request for a high alias-window VA (a hint or a fixed address
+            // at or above 1 TiB) that this backend cannot back as a root
+            // reservation on first touch: the host serves it as an alias at
+            // that address (#2976).
+            let unbacked_root_high_va = requested.0 >= crate::memory::LINUX_HIGH_VA_THRESHOLD
+                && !memory.backs_root_high_va_reservations()
+                && mmap_address_uses_alias(
+                    requested.0,
+                    length,
+                    this.mem().lock().layout,
+                    user_ceiling,
+                );
             // A plain private anonymous mapping a delegated root can own
             // itself; every other mapping is host-served on a delegated MM.
-            let root_eligible = map_flags.contains(LinuxMmapFlags::ANONYMOUS)
+            let root_eligible = !unbacked_root_high_va
+                && map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Private
                 && !map_flags.intersects(
                     LinuxMmapFlags::GROWSDOWN | LinuxMmapFlags::LOCKED | LinuxMmapFlags::DROPPABLE,
