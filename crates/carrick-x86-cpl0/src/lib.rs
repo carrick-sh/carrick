@@ -143,6 +143,29 @@ mod test_support {
         take_for(&OWNER_SIGNAL_CONTROL, control)
     }
 
+    /// Stay in this call's dispatch, before any process entry (no registry,
+    /// graph or member lock is held), until a closing group has requested
+    /// the calling member's terminal exit, then return 0: the member is
+    /// then certainly inside a syscall when a sibling's `exit_group` lands,
+    /// so its terminal retirement is owed at this syscall's return (#3229).
+    /// Returns 1 if no request arrives within the bound (about ten seconds).
+    pub const INJECT_WAIT_FOR_TERMINAL_REQUEST: u64 = 0xffff_ffff_ffff_fe6b;
+
+    fn wait_for_terminal_request(
+        binding: &carrick_el1::isa::x86::context::native::CpuBinding,
+    ) -> Option<u64> {
+        // SAFETY: dispatch runs on the CPU that owns this task binding.
+        let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+        let (page, control) = task.lifecycle_refs()?;
+        for _ in 0..(1u64 << 28) {
+            if control.terminal_requested(page) {
+                return Some(0);
+            }
+            core::hint::spin_loop();
+        }
+        Some(1)
+    }
+
     /// Read what the return of the last armed window call (one of the two
     /// injections above) did: a [`WindowReturn`] value. The fixture calls it
     /// after its marker check, so the answer is the window's own return,
@@ -1631,6 +1654,7 @@ mod test_support {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
             INJECT_QUERY_WINDOW_RETURN => Some(query_window_return()),
+            INJECT_WAIT_FOR_TERMINAL_REQUEST => wait_for_terminal_request(binding),
             INJECT_ROOT_BUSY_ONCE => {
                 carrick_core::mm::reservation::inject_root_busy_once().then_some(0)
             }

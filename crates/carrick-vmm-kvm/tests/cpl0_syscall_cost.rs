@@ -238,10 +238,16 @@ fn serial_host_owner_signal_admitted_after_dispatch_enters_at_that_return() {
 }
 
 /// #3229: a default-action stop signal pending on the thread is not return
-/// work. The lane has no stop owner yet, so the checkpoint leaves it pending
-/// and entering for it would consume nothing: with SIGTSTP pending, the
-/// rounds' returns take no process entry (the scale points' syscall-return
-/// entries are equal; the `tgkill` that queued it cancels between them).
+/// work. The lane has no stop owner yet (#831), so the checkpoint leaves it
+/// pending and entering for it would consume nothing: with SIGTSTP pending,
+/// the rounds' returns take no process entry (the scale points'
+/// syscall-return entries are equal; the `tgkill` that queued it cancels
+/// between them). That the stop is really pending in the owner is shown by
+/// the mutant, not by `rt_sigpending`: with the `a2a976b72` predicate (every
+/// unblocked pending signal owes the return) every round's return enters
+/// (513 vs 4097). Linux would stop the group here instead, so the pending
+/// set is not a Linux observable, and this lane's `rt_sigpending` does not
+/// report the retained stop.
 #[test]
 fn serial_host_pending_default_stop_owes_no_return_entry() {
     const TEST: &str = "serial_host_pending_default_stop_owes_no_return_entry";
@@ -272,5 +278,54 @@ fn serial_host_pending_default_stop_owes_no_return_entry() {
          process over {} more ring syscalls; the checkpoint cannot consume it",
         point.syscall_return.saturating_sub(base.syscall_return),
         u64::from(point.rounds - base.rounds) * SYSCALLS_PER_ROUND
+    );
+}
+
+/// #3229: a closing group owes its running members `TERMINAL` at their
+/// return. Two live members: the worker waits inside a ring syscall (in
+/// dispatch, before any process entry) until the leader's `exit_group` has
+/// requested its terminal exit, so the request certainly lands while it is
+/// in the kernel. Its syscall return then owes `TERMINAL`, enters the
+/// process, and the terminal owner retires it there: the run ends with the
+/// leader's 42, and the run's only owing return, the worker's, took the one
+/// syscall-return entry. A gate that dropped `TERMINAL` returns the worker
+/// to user code (it then loops in ring `getppid`, whose returns owe nothing
+/// either), so the run takes no syscall-return entry: measured, the mutant
+/// retires the worker later at an IRQ-return checkpoint (exit 42,
+/// syscall-return 0, IRQ-return 1), so the guest status alone cannot tell.
+#[test]
+fn serial_host_exit_group_retires_a_sibling_at_its_syscall_return() {
+    const TEST: &str = "serial_host_exit_group_retires_a_sibling_at_its_syscall_return";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(60))
+    {
+        return;
+    }
+    let elf = kvm_pool_fixture::assemble_fixture("native_return_terminal.S", &[]);
+    let outcome = kvm_pool_fixture::run_instrumented_pool_fixture(&elf, 256);
+    let counters = outcome
+        .physical
+        .syscall_counters()
+        .expect("guest kernel counters");
+    let entries =
+        |site: ProcessEntrySite| counters.process_entries[site as usize].load(Ordering::Relaxed);
+    let syscall_return = entries(ProcessEntrySite::SyscallReturn);
+    eprintln!(
+        "exit_group sibling: exit={} syscall_return_entries={syscall_return} irq_return_entries={}",
+        outcome.run.exit_code,
+        entries(ProcessEntrySite::IrqReturn)
+    );
+    assert_ne!(
+        outcome.run.exit_code, 66,
+        "FixtureFailed: the worker's terminal exit was never requested within the bound"
+    );
+    assert_eq!(
+        outcome.run.exit_code, 42,
+        "the group must end with the leader's exit_group status (91 = a syscall failed)"
+    );
+    assert_eq!(
+        syscall_return, 1,
+        "the worker, in a ring syscall when the group closed, must retire at that syscall's \
+         return entry (the run's only return that owes work); saw {syscall_return} \
+         syscall-return entries"
     );
 }
