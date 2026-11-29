@@ -5759,49 +5759,64 @@ fn signal_sequence_once_ready(
 /// once it reads `R`, to the native oracle and to the carrier. The handler
 /// writes `T` and exits 0. On x86 KVM the host's signal ingress found no
 /// ring target for the root, so the signal stayed pending on the host and
-/// the thread never left its loop.
+/// the thread never left its loop. The `pause` and `read` rows block the
+/// root instead (in `pause()`, and in `read(0)` on a pipe the test keeps
+/// open), so the signal must also end a wait rather than meet a spinning
+/// thread at its next boundary.
 #[test]
 fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
     if skip_without_kvm() {
         return;
     }
     let fixture = "x86_signal_host_term_ring.S";
-    let dir = tempfile::tempdir().unwrap();
-    let elf = dir.path().join("host-term-ring");
-    compile_assembly(fixture, &elf);
-    let mut native = std::process::Command::new(&elf);
-    native
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let (status, stdout, _) =
-        signal_once_ready(native, b"R\n", libc::SIGTERM, Duration::from_secs(5));
-    assert_eq!(
-        (status.and_then(|s| s.code()), stdout.as_slice()),
-        (Some(0), &b"R\nT\n"[..]),
-        "native Linux oracle (see {fixture})"
-    );
-    let run_dir = tempfile::tempdir().unwrap();
-    let (command, run_id) = mounted_run_command(
-        &elf,
-        fixture,
-        false,
-        &empty_image_archive(),
-        None,
-        &[],
-        run_dir.path(),
-    );
-    let (status, stdout, stderr) =
-        signal_once_ready(command, b"R\n", libc::SIGTERM, Duration::from_secs(5));
-    assert_eq!(
-        (status.and_then(|s| s.code()), stdout.as_slice()),
-        (Some(0), &b"R\nT\n"[..]),
-        "the SIGTERM reaches the ring-bound root under carrick as on Linux \
-         (run {run_id}, status {status:?}, stdout {:?}); stderr: {}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
+    for block in ["SPIN", "BLOCK_PAUSE", "BLOCK_READ"] {
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join(format!("host-term-ring-{block}"));
+        let flag = format!("-D{block}");
+        compile_assembly_with_flags(fixture, &elf, &[flag.as_str()]);
+        // The read row's stdin is a pipe this test holds open until the run ends.
+        let stdin = || {
+            if block == "BLOCK_READ" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        let mut native = std::process::Command::new(&elf);
+        native
+            .process_group(0)
+            .stdin(stdin())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (status, stdout, _) =
+            signal_once_ready(native, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+        assert_eq!(
+            (status.and_then(|s| s.code()), stdout.as_slice()),
+            (Some(0), &b"R\nT\n"[..]),
+            "native Linux oracle (see {fixture}, {block})"
+        );
+        let run_dir = tempfile::tempdir().unwrap();
+        let (mut command, run_id) = mounted_run_command(
+            &elf,
+            &format!("host-term-ring-{block}"),
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            run_dir.path(),
+        );
+        command.stdin(stdin());
+        let (status, stdout, stderr) =
+            signal_once_ready(command, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+        assert_eq!(
+            (status.and_then(|s| s.code()), stdout.as_slice()),
+            (Some(0), &b"R\nT\n"[..]),
+            "the SIGTERM reaches the ring-bound root under carrick as on Linux \
+             ({block}, run {run_id}, status {status:?}, stdout {:?}); stderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
 }
 
 /// The one child of `unshare --fork`: the PID namespace's init.
