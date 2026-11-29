@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Mutant map for the fork-stock loan key (#3250).
+
+Usage: scripts/mutants/fork-stock-loan.py <worktree> <outdir> [only-name ...]
+
+Each mutant is a list of exact, unique (file, old, new) replacements and the
+witness that must fail under it. The script applies one mutant, runs
+`cargo test -p carrick-hal --lib <witness>`, restores the file, and writes one
+summary line per mutant to <outdir>/summary: `KILLED` when the witness fails,
+`SURVIVED` when it passes. The exit status is the number of survivors.
+Run it in a worktree you can dirty: it edits sources in place.
+"""
+import os, subprocess, sys
+
+wt, out = sys.argv[1:3]
+only = set(sys.argv[3:])
+os.makedirs(out, exist_ok=True)
+F = "crates/carrick-hal/src/fork_stock.rs"
+SAME = "self.binding == current.binding && self.context == current.context"
+
+M = [
+    # The loan's return also needs the borrowing CPU (the pre-#3250 key).
+    ("m1-return-needs-borrowing-cpu",
+     "a_loan_returns_by_its_execution_on_another_cpu",
+     [(F, SAME, "self.cpu == current.cpu && " + SAME)]),
+    # Any pending loan answers the lookup (one loan per CPU used to).
+    ("m2-lookup-finds-any-loan",
+     "another_task_on_the_borrowing_cpu_cannot_return_the_loan",
+     [(F, ".position(|loan| loan.execution.binding == execution.binding)",
+          ".position(|_| true)")]),
+    # The loan's execution is validated by its binding alone.
+    ("m3-validate-binding-only",
+     "a_loan_refuses_its_binding_under_another_context",
+     [(F, SAME, "self.binding == current.binding")]),
+]
+
+survivors = 0
+with open(os.path.join(out, "summary"), "w") as summary:
+    for name, witness, edits in M:
+        if only and name not in only:
+            continue
+        saved = {}
+        for path, old, new in edits:
+            full = os.path.join(wt, path)
+            text = saved.setdefault(full, open(full).read())
+            current = open(full).read()
+            if current.count(old) != 1:
+                sys.exit(f"{name}: {old!r} is not unique in {path}")
+            open(full, "w").write(current.replace(old, new))
+        log = os.path.join(out, name + ".log")
+        with open(log, "w") as fh:
+            rc = subprocess.call(
+                ["cargo", "test", "-p", "carrick-hal", "--lib", witness],
+                cwd=wt, stdout=fh, stderr=subprocess.STDOUT)
+        for full, text in saved.items():
+            open(full, "w").write(text)
+            os.utime(full)
+        verdict = "KILLED" if rc != 0 else "SURVIVED"
+        survivors += rc == 0
+        summary.write(f"{name} {witness} rc={rc} {verdict}\n")
+        summary.flush()
+sys.exit(survivors)

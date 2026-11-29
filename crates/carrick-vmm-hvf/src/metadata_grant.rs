@@ -1941,7 +1941,7 @@ pub(crate) fn service_native_fork_stock(
                 // inherited.
                 let mut inherited = stock
                     .owner
-                    .pending(execution.cpu)
+                    .pending(execution)
                     .and_then(|pending| {
                         stock
                             .owner

@@ -2247,7 +2247,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }?;
         let had_admitted = self
             .fork_stock
-            .pending(execution.cpu)
+            .pending(execution)
             .and_then(|pending| pending.admitted_custody())
             .is_some();
         let is_abort = record.abort_matches(loan);
