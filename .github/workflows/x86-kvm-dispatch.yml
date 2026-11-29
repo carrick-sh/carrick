@@ -304,6 +304,12 @@ jobs:
         run: |
           source "$RUNNER_TEMP/kvm-log.bash"
           record toolchain.log just ci-toolchain
+          # The base's lockfile may name crates the head's prepared cache
+          # lacks, and later steps build offline: fetch them here, online.
+          if ! CARGO_NET_OFFLINE=false record base-fetch.log cargo fetch --locked; then
+            echo "::error title=Infrastructure::Could not fetch the base revision's locked dependencies; the A/B did not run"
+            exit 75
+          fi
 
       - name: Build and select witness
         if: env.SUITE == 'witness'
@@ -367,9 +373,11 @@ jobs:
           load=$!
           cleanup() {
             local status=$? load_status=0
-            kill -TERM "$load" 2>/dev/null || status=1
+            # A load generator that already exited is a failure, unless the
+            # loop has already reported it as infrastructure (75).
+            kill -TERM "$load" 2>/dev/null || (( status == 75 )) || status=1
             wait "$load" || load_status=$?
-            if (( load_status != 0 && load_status != 143 )); then status=1; fi
+            if (( status != 75 && load_status != 0 && load_status != 143 )); then status=1; fi
             wait "$logger" || status=1
             timing 'Repeat witness under CPU load' "$SECONDS"
             exit "$status"
@@ -383,31 +391,59 @@ jobs:
           # (head first on odd rounds, base first on even), so drift and
           # load hit both sides alike.
           printf 'round\tside\tresult\tms\n' > "$logs/ab.tsv"
-          for ((i=1; i<=REPEAT; i++)); do
+          # A run that the load did not cover from start to end is no
+          # verdict on either side: it is infrastructure, and the A/B stops
+          # incomplete rather than charge a failure to head or base.
+          load_lost=0
+          run_side() { # run_side <side> <log>; 0 pass, 1 fail, 75 load lost
+            local side=$1 log=$2 args ok=1
+            read -r -a args < "$RUNNER_TEMP/witness-selection-$side"
+            kill -0 "$load" 2>/dev/null || return 75
+            if (cd "${tree[$side]}" && record "$log" cargo test --locked "${args[@]}" \
+                  -- --exact --include-ignored "$FILTER") &&
+               awk '/^test result: / { passed += $4; failed += $6 }
+                    END { exit (passed != 1 || failed != 0) }' "$logs/$log"; then
+              ok=0
+            fi
+            kill -0 "$load" 2>/dev/null || return 75
+            return "$ok"
+          }
+          # One untimed, uncounted warm-up run per side before round 1, so
+          # neither side's first timed run pays a cold page cache alone.
+          for side in "${sides[@]}"; do
+            run_side "$side" "tests-warmup-$side.log" && code=0 || code=$?
+            case $code in
+              0) record iterations.log printf 'Warm-up %s passed (untimed, not counted)\n' "$side" ;;
+              75) load_lost=1; break ;;
+              *) record iterations.log printf 'Warm-up %s failed (untimed, not counted)\n' "$side" ;;
+            esac
+          done
+          for ((i=1; i<=REPEAT && !load_lost; i++)); do
             order=("${sides[@]}")
             if (( ${#sides[@]} == 2 && i % 2 == 0 )); then order=(base head); fi
             for side in "${order[@]}"; do
-              read -r -a args < "$RUNNER_TEMP/witness-selection-$side"
               if (( ${#sides[@]} == 1 )); then log="tests-witness-$i.log"; else log="tests-witness-$side-$i.log"; fi
               started=$(date +%s%N)
-              if kill -0 "$load" 2>/dev/null &&
-                 (cd "${tree[$side]}" && record "$log" cargo test --locked "${args[@]}" \
-                   -- --exact --include-ignored "$FILTER") &&
-                 awk '/^test result: / { passed += $4; failed += $6 }
-                      END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
-                 kill -0 "$load" 2>/dev/null; then
-                result=pass
-                passed[$side]=$((passed[$side] + 1))
-              else
-                result=fail
-                failed[$side]=$((failed[$side] + 1))
-              fi
+              run_side "$side" "$log" && code=0 || code=$?
               ms=$(( ($(date +%s%N) - started) / 1000000 ))
+              case $code in
+                0) result=pass; passed[$side]=$((passed[$side] + 1)) ;;
+                75) result=infra ;;
+                *) result=fail; failed[$side]=$((failed[$side] + 1)) ;;
+              esac
               printf '%s\t%s\t%s\t%s\n' "$i" "$side" "$result" "$ms" >> "$logs/ab.tsv"
+              if [[ $result == infra ]]; then
+                record iterations.log printf 'Iteration %s %s: load generator gone, run not counted\n' "$i" "$side"
+                load_lost=1
+                break
+              fi
               record iterations.log printf 'Iteration %s %s %sed (%s ms)\n' "$i" "$side" "$result" "$ms"
-              if [[ $result == fail ]] && ! kill -0 "$load" 2>/dev/null; then break 2; fi
             done
           done
+          if (( load_lost )); then
+            echo '::error title=Infrastructure::stress-ng exited before the A/B finished; the population is incomplete and no side is charged'
+            record iterations.log printf 'INCOMPLETE: the load generator exited; counts below cover only fully loaded runs\n'
+          fi
           status=0
           for side in "${sides[@]}"; do
             record iterations.log printf 'Iterations requested: %s, %s passed: %s, failed: %s\n' \
@@ -415,15 +451,16 @@ jobs:
             # Wall time per run (cargo's test-binary start included), over
             # every run of the side, pass or fail.
             record iterations.log awk -F'\t' -v side="$side" '
-              NR > 1 && $2 == side { ms[++n] = $4 }
+              NR > 1 && $2 == side && $3 != "infra" { ms[++n] = $4 }
               END {
                 if (!n) { printf "%s timing: no runs\n", side; exit }
                 for (i = 2; i <= n; i++) for (j = i; j > 1 && ms[j-1] > ms[j]; j--) { t = ms[j]; ms[j] = ms[j-1]; ms[j-1] = t }
-                p50 = ms[int((n + 1) / 2)]; k = int(0.9 * n + 0.999); if (k < 1) k = 1
+                p50 = (n % 2) ? ms[(n + 1) / 2] : (ms[n / 2] + ms[n / 2 + 1]) / 2; k = int(0.9 * n + 0.999); if (k < 1) k = 1
                 printf "%s timing: runs %d, median %d ms, p90 %d ms\n", side, n, p50, ms[k]
               }' "$logs/ab.tsv"
             if (( passed[$side] != REPEAT || failed[$side] != 0 )); then status=1; fi
           done
+          if (( load_lost )); then status=75; fi
           if (( ${#sides[@]} == 2 )); then
             record iterations.log printf 'Paired A/B: head %s vs base %s, %s rounds, alternating order\n' \
               "$(cat "$logs/head.log")" "$(cat "$logs/base-head.log")" "$REPEAT"
