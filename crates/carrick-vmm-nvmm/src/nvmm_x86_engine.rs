@@ -641,7 +641,7 @@ impl X86Vmm for NvmmVmm {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         use carrick_mem::memory::{LINUX_ALIAS_IPA_BASE, LINUX_ALIAS_IPA_SIZE};
 
         let (va, ipa) = (va.raw(), ipa.raw());
@@ -791,7 +791,8 @@ impl X86Vmm for NvmmVmm {
             .map_err(|e| TrapError::Hypervisor(format!("nvmm-x86: PML4 map_aliased: {e:?}")))?;
         let bytes = page_tables.bytes();
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pt_host, bytes.len()) };
-        Ok(())
+        // Executable leaves (see above): #3306 removes a non-PROT_EXEC grant.
+        Ok(carrick_hal::HostAliasLeafAccess::new(writable, true))
     }
 
     /// Walk the live PML4 for the engine's overlay-VA translation. (NVMM does

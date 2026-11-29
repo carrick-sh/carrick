@@ -299,7 +299,7 @@ impl X86Vmm for KvmVmm {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         use carrick_mem::memory::{LINUX_ALIAS_IPA_BASE, LINUX_ALIAS_IPA_SIZE};
 
         let (va, ipa) = (va.raw(), ipa.raw());
@@ -334,7 +334,8 @@ impl X86Vmm for KvmVmm {
         // SAFETY: `pt_host` backs the full PML4 table region in the live guest;
         // `bytes` has exactly that arena's size and stays valid for this copy.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pt_host, bytes.len()) };
-        Ok(())
+        // Executable leaves (see above): #3306 removes a non-PROT_EXEC grant.
+        Ok(carrick_hal::HostAliasLeafAccess::new(writable, true))
     }
 
     fn translate_va(&self, va: u64) -> Option<u64> {

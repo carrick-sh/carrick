@@ -2398,46 +2398,49 @@ where
                                 return Err(error.into());
                             }
 
-                            if let Err(error) =
-                                engine.map_host_alias(va, ipa, len, &payload, backing)
+                            let leaf_access = match engine
+                                .map_host_alias(va, ipa, len, &payload, backing)
                             {
-                                // A failed alias install is guest-argument-reachable
-                                // (an oversized/awkwardly-placed mmap can exhaust the
-                                // global frame IPA arena or fail hv_vm_map), so it must
-                                // lower to a guest errno, never abort the VM carrier —
-                                // one Linux process's bad mmap would otherwise kill
-                                // EVERY process multiplexed into this carrier.
-                                //
-                                // Stage-1/stage-2 unwind is the backend's own (RAII host
-                                // mappings and global-frame IPA leases); this arm rolls
-                                // back the two publications it armed itself: the
-                                // backend's alias staging — without which the NEXT guest
-                                // mmap fails as an "overlapping HVPatch alias inventory
-                                // transaction" — and the kernel's frame-inventory
-                                // transaction. `install` is dropped unclaimed, which
-                                // aborts the dispatcher's pending VMA commit and wakes
-                                // blocked sibling mapping syscalls.
-                                engine.abandon_alias_inventory();
-                                let abandoned = kernel_context
-                                    .kernel()
-                                    .frame_inventory()
-                                    .abandon(inventory_transaction);
-                                // A guest-lane backend that had applied the batch
-                                // rolled it back itself; its reservation is spent.
-                                debug_assert!(abandoned || guest_lane);
-                                drop(registry);
-                                drop(install);
-                                tracing::error!(
-                                    va = format_args!("{:#x}", va.raw()),
-                                    len = format_args!("{len:#x}"),
-                                    shared,
-                                    %error,
-                                    "HVPatch alias install failed; guest mmap lowered to ENOMEM"
-                                );
-                                return Ok(DispatchOutcome::Returned {
-                                    value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
-                                });
-                            }
+                                Ok(leaf_access) => leaf_access,
+                                Err(error) => {
+                                    // A failed alias install is guest-argument-reachable
+                                    // (an oversized/awkwardly-placed mmap can exhaust the
+                                    // global frame IPA arena or fail hv_vm_map), so it must
+                                    // lower to a guest errno, never abort the VM carrier —
+                                    // one Linux process's bad mmap would otherwise kill
+                                    // EVERY process multiplexed into this carrier.
+                                    //
+                                    // Stage-1/stage-2 unwind is the backend's own (RAII host
+                                    // mappings and global-frame IPA leases); this arm rolls
+                                    // back the two publications it armed itself: the
+                                    // backend's alias staging — without which the NEXT guest
+                                    // mmap fails as an "overlapping HVPatch alias inventory
+                                    // transaction" — and the kernel's frame-inventory
+                                    // transaction. `install` is dropped unclaimed, which
+                                    // aborts the dispatcher's pending VMA commit and wakes
+                                    // blocked sibling mapping syscalls.
+                                    engine.abandon_alias_inventory();
+                                    let abandoned = kernel_context
+                                        .kernel()
+                                        .frame_inventory()
+                                        .abandon(inventory_transaction);
+                                    // A guest-lane backend that had applied the batch
+                                    // rolled it back itself; its reservation is spent.
+                                    debug_assert!(abandoned || guest_lane);
+                                    drop(registry);
+                                    drop(install);
+                                    tracing::error!(
+                                        va = format_args!("{:#x}", va.raw()),
+                                        len = format_args!("{len:#x}"),
+                                        shared,
+                                        %error,
+                                        "HVPatch alias install failed; guest mmap lowered to ENOMEM"
+                                    );
+                                    return Ok(DispatchOutcome::Returned {
+                                        value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
+                                    });
+                                }
+                            };
                             use carrick_kernel::kernel::debug::HvpatchAliasInstallSite as Site;
                             let guest_pid = process.pid();
                             let guest_tid = self.this_tid.raw();
@@ -2511,6 +2514,7 @@ where
                                 engine,
                                 &kernel.dispatcher,
                                 install,
+                                leaf_access,
                                 va,
                                 len,
                                 prot,

@@ -573,13 +573,13 @@ impl SyscallTrap for ScriptedTrap {
         _len: u64,
         _payload: &[u8],
         backing: carrick_hal::HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         // Ownership is transferred by the trait contract; the scripted
         // backend installs no host mapping, so dropping the backing closes
         // any owned file descriptor here.
         drop(backing);
         self.alias_installs += 1;
-        Ok(())
+        Ok(carrick_hal::HostAliasLeafAccess::new(true, false))
     }
 }
 

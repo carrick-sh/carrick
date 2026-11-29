@@ -20,7 +20,8 @@ use carrick_el1_abi::{
 };
 use carrick_guest_mem::{Gpa, GuestVa, MappingSharing, MemoryError};
 use carrick_hal::{
-    FrameEventCapacity, FrameInventoryCommit, HostAliasBacking, ThreadedEngine, TrapError,
+    FrameEventCapacity, FrameInventoryCommit, HostAliasBacking, HostAliasLeafAccess,
+    HostAliasProtectionEdit, ThreadedEngine, TrapError,
 };
 use carrick_mmu_core::aarch64::{LeafAccess, Stage1FaultKind};
 use carrick_sched_core::object_wait::{ObjectWaitError, OperationToken, OwnedObjectWakeEffects};
@@ -65,6 +66,7 @@ pub fn finish_host_alias_stage1_install<E: ThreadedEngine>(
     engine: &mut E,
     dispatcher: &SyscallDispatcher,
     install: HostAliasInstallGuard<'_>,
+    published: HostAliasLeafAccess,
     va: GuestVa,
     len: u64,
     prot: u64,
@@ -80,14 +82,12 @@ pub fn finish_host_alias_stage1_install<E: ThreadedEngine>(
             message: "range length does not fit usize".to_owned(),
         });
     };
-    // Backends publish aliases read-only or read/write and never executable;
-    // `PROT_NONE` and `PROT_EXEC` are applied on stage-1 before the guest sees
-    // the mapping.
+    // The backend published the backing's access (`published`); stage-1
+    // takes the mapping's own protection before the guest sees it (#3299).
     let prot_flags = LinuxProtFlags::from_bits_truncate(prot);
-    let exec = prot_flags.contains(LinuxProtFlags::EXEC);
-    if (prot_none || exec)
-        && let Err(error) =
-            engine.protect_range(va.raw(), len_bytes, if prot_none { 0 } else { prot })
+    if let HostAliasProtectionEdit::Protect { prot: edit } =
+        published.protection_edit(prot, prot_none)
+        && let Err(error) = engine.protect_range(va.raw(), len_bytes, edit)
     {
         return Err(AliasStage1InstallFailure {
             site: Site::ProtectNone,
@@ -191,15 +191,18 @@ pub fn install_host_alias_with_inventory<E: ThreadedEngine>(
                     .abandon(inventory_transaction);
                 return Err(format!("begin_alias_inventory: {error}"));
             }
-            if let Err(_error) = engine.map_host_alias(va, ipa, len, payload, backing) {
-                engine.abandon_alias_inventory();
-                let _ = context
-                    .kernel()
-                    .frame_inventory()
-                    .abandon(inventory_transaction);
-                drop(install);
-                return Ok(LINUX_ENOMEM.guest_retval());
-            }
+            let published = match engine.map_host_alias(va, ipa, len, payload, backing) {
+                Ok(published) => published,
+                Err(_error) => {
+                    engine.abandon_alias_inventory();
+                    let _ = context
+                        .kernel()
+                        .frame_inventory()
+                        .abandon(inventory_transaction);
+                    drop(install);
+                    return Ok(LINUX_ENOMEM.guest_retval());
+                }
+            };
             let Some(commit) = engine.take_alias_inventory() else {
                 return Err("backend staged no alias inventory commit".to_owned());
             };
@@ -213,6 +216,7 @@ pub fn install_host_alias_with_inventory<E: ThreadedEngine>(
                 engine,
                 disp,
                 install,
+                published,
                 va,
                 len,
                 prot,

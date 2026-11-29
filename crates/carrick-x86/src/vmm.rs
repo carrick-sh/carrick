@@ -348,7 +348,7 @@ pub trait X86Vmm: Sized + GuestVmBackend {
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         let _ = (ipa, payload);
         drop(backing);
         Err(TrapError::Hypervisor(format!(

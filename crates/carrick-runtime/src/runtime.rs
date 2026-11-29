@@ -1366,10 +1366,9 @@ where
                             crate::linux_abi::LINUX_ENOMEM.guest_retval()
                         }
                         Some(install) => {
-                            if runtime
-                                .map_host_alias(va, ipa, len, &payload, backing)
-                                .is_err()
-                            {
+                            let Ok(published) =
+                                runtime.map_host_alias(va, ipa, len, &payload, backing)
+                            else {
                                 // Backend `Err` does not prove that stage-2/page-table
                                 // mutation never began. Process teardown is the only
                                 // sound rollback until the backend Result is stronger.
@@ -1377,22 +1376,18 @@ where
                                     "runtime::host_alias_mapping",
                                     "backend map_host_alias failed in single-threaded loop"
                                 );
-                            }
+                            };
                             let Ok(len) = usize::try_from(len) else {
                                 carrick_fatal!(
                                     "runtime::host_alias_mapping",
                                     "host alias length exceeds usize"
                                 );
                             };
-                            // PROT_NONE and PROT_EXEC are published from the
-                            // VMA's own protection: the backend alias is never
-                            // executable on its own.
-                            let exec = carrick_abi::LinuxProtFlags::from_bits_truncate(prot)
-                                .contains(carrick_abi::LinuxProtFlags::EXEC);
-                            if (prot_none || exec)
-                                && runtime
-                                    .protect_range(va.raw(), len, if prot_none { 0 } else { prot })
-                                    .is_err()
+                            // The leaves carry the backing's access; take them
+                            // to the VMA's own protection (#3299).
+                            if let carrick_hal::HostAliasProtectionEdit::Protect { prot } =
+                                published.protection_edit(prot, prot_none)
+                                && runtime.protect_range(va.raw(), len, prot).is_err()
                             {
                                 carrick_fatal!(
                                     "runtime::host_alias_mapping",
@@ -2678,7 +2673,7 @@ impl<M: CurrentMmMemory, T: SyscallTrap> SyscallTrap for SplitView<'_, M, T> {
         len: u64,
         payload: &[u8],
         backing: carrick_hal::HostAliasBacking,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
         self.trap.map_host_alias(va, ipa, len, payload, backing)
     }
 }
