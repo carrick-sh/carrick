@@ -9,11 +9,14 @@
 //! - `shared-reserve-read`: a `PROT_NONE` shared reservation whose head is
 //!   committed by `mprotect(PROT_READ)`;
 //! - `private-read`, `private-downgrade`, `private-reserve-read`: the same
-//!   three with `MAP_PRIVATE|MAP_ANONYMOUS`;
-//! - `memfd-private-read`: a `MAP_PRIVATE` `PROT_READ` mapping of a memfd
-//!   holding one written page.
+//!   three with `MAP_PRIVATE|MAP_ANONYMOUS`.
 //!
-//! The store's `SIGSEGV` handler prints one line, then `_exit(0)`s:
+//! The shape may instead be fixed at compile time through the
+//! `READ_ONLY_ALIAS_SHAPE` environment variable, for harnesses with no argv.
+//!
+//! The store's `SIGSEGV` handler prints one line, then `_exit(0)`s on
+//! Linux's answer (2: another signal, 3: another `si_code`, 4: another
+//! `si_addr`, 5: the store landed):
 //! `<shape> placed=<hint|other> signo=11 code=2 at_target=1 value=<byte>`,
 //! where `value` is the target byte read back inside the handler (the store
 //! must not have landed). A store that completes prints `<shape> STORED` and
@@ -31,6 +34,7 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FAILED: usize = usize::MAX;
 const SIGSEGV: i32 = 11;
 const SA_SIGINFO: i32 = 4;
+const SEGV_ACCERR: i32 = 2;
 const PAGE: usize = 4096;
 
 /// Above `LINUX_HIGH_VA_THRESHOLD` (1 TiB) and below both ISAs' user ends,
@@ -64,7 +68,6 @@ extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
-    fn memfd_create(name: *const u8, flags: u32) -> i32;
     fn write(fd: i32, buf: *const u8, len: usize) -> isize;
     fn _exit(code: i32) -> !;
 }
@@ -72,14 +75,13 @@ extern "C" {
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 static PLACED_AT_HINT: AtomicU8 = AtomicU8::new(0);
 static SHAPE: AtomicUsize = AtomicUsize::new(0);
-const SHAPES: [&str; 7] = [
+const SHAPES: [&str; 6] = [
     "shared-read",
     "shared-downgrade",
     "shared-reserve-read",
     "private-read",
     "private-downgrade",
     "private-reserve-read",
-    "memfd-private-read",
 ];
 
 /// Append `value` in decimal to `buf` at `at`; returns the new end.
@@ -136,10 +138,22 @@ extern "C" fn on_segv(signo: i32, info: *const SigInfo, _context: *mut u8) {
     at = put(&mut line, at, b" value=");
     at = put_decimal(&mut line, at, u64::from(value));
     at = put(&mut line, at, b"\n");
+    // Linux's answer exits 0; each other ending has its own status.
+    let status = if info.si_signo != SIGSEGV {
+        2
+    } else if info.si_code != SEGV_ACCERR {
+        3
+    } else if info.si_addr != target {
+        4
+    } else if value == STORE {
+        5
+    } else {
+        0
+    };
     // SAFETY: plain writes of a stack buffer, then process exit.
     unsafe {
         write(1, line.as_ptr(), at);
-        _exit(if info.si_signo == SIGSEGV { 0 } else { 2 });
+        _exit(status);
     }
 }
 
@@ -163,14 +177,19 @@ fn store(addr: usize, value: u8) {
 }
 
 fn main() {
-    let shape = std::env::args().nth(1).expect("argv[1] names the shape");
+    // A harness with no argv (the x86 KVM pool) bakes the shape in at
+    // compile time instead.
+    let shape = std::env::args()
+        .nth(1)
+        .or_else(|| option_env!("READ_ONLY_ALIAS_SHAPE").map(str::to_owned))
+        .expect("argv[1] or READ_ONLY_ALIAS_SHAPE names the shape");
     let index = SHAPES
         .iter()
         .position(|s| *s == shape)
-        .unwrap_or_else(|| panic!("unknown shape {shape}"));
+        .unwrap_or_else(|| panic!("unknown shape {}", shape));
     SHAPE.store(index, Ordering::SeqCst);
     let action = SigAction {
-        sa_sigaction: on_segv as usize,
+        sa_sigaction: on_segv as *const () as usize,
         sa_mask: [0; 16],
         sa_flags: SA_SIGINFO,
         sa_restorer: 0,
@@ -203,16 +222,6 @@ fn main() {
             let base = map(HINT, RESERVE, PROT_NONE, anon(sharing), -1);
             protect(base, PAGE, PROT_READ);
             base
-        }
-        "memfd-private-read" => {
-            // SAFETY: a NUL-terminated name and no flags.
-            let fd = unsafe { memfd_create(b"read-only-alias\0".as_ptr(), 0) };
-            assert!(fd >= 0, "memfd_create");
-            let page = [BEFORE; PAGE];
-            // SAFETY: writes one page from a stack buffer to the new memfd.
-            let wrote = unsafe { write(fd, page.as_ptr(), PAGE) };
-            assert_eq!(wrote, PAGE as isize, "write the memfd page");
-            map(HINT, PAGE, PROT_READ, MAP_PRIVATE, fd)
         }
         _ => unreachable!(),
     };

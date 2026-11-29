@@ -9327,3 +9327,108 @@ fn production_go_shaped_epoll_pwait_keeps_its_arguments_under_signals() {
         outcome.run
     );
 }
+
+/// Build the soft lane's `read_only_alias.rs` fixture (#3299) as a static
+/// x86_64 musl binary with `shape` baked in (the pool passes no argv).
+fn read_only_alias_fixture(shape: &str) -> Vec<u8> {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../carrick-softcpu-aarch64-host/tests/fixtures/read_only_alias.rs");
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let out = dir.path().join("read-only-alias");
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "linker-flavor=ld.lld",
+            "-C",
+            "link-arg=--no-pie",
+            "-o",
+        ])
+        .arg(&out)
+        .arg(&source)
+        .env("READ_ONLY_ALIAS_SHAPE", shape)
+        .status()
+        .expect("compile the read-only alias fixture");
+    assert!(status.success(), "rustc read_only_alias.rs: {status}");
+    std::fs::read(&out).expect("read the read-only alias fixture")
+}
+
+/// #3299 on x86: a store to a page whose protection forbids writing faults
+/// `SIGSEGV`/`SEGV_ACCERR` at the target with the byte unchanged (the
+/// fixture exits 0; 2-5 name the wrong ending, 1 = the store landed), on
+/// the native oracle and as the KVM pool's run root.
+fn run_read_only_alias_on_kvm(shape: &str) {
+    let elf = read_only_alias_fixture(shape);
+    let dir = tempfile::tempdir().expect("oracle directory");
+    let oracle = dir.path().join("oracle");
+    carrick_test_support::executable::write_executable_mode(&oracle, &elf, 0o755);
+    let native = std::process::Command::new("timeout")
+        .arg("10")
+        .arg(&oracle)
+        .output()
+        .expect("run native oracle");
+    println!(
+        "read-only alias {shape}: native {} {:?}",
+        native.status,
+        String::from_utf8_lossy(&native.stdout)
+    );
+    assert_eq!(native.status.code(), Some(0), "native oracle {shape}");
+    let outcome = try_run_pool_fixture_with_root_affinity(&elf, 4096, ROOT_AFFINITY_LOADED)
+        .unwrap_or_else(|error| panic!("read-only alias {shape} run: {error:?}"));
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.terminating_signal),
+        (0, None),
+        "read-only alias {shape} (0 = Linux; 1 = the store landed; 2-5 = wrong fault): {:?}",
+        outcome.run
+    );
+}
+
+macro_rules! read_only_alias_kvm_witness {
+    ($name:ident, $shape:literal) => {
+        #[doc = concat!("#3299 on x86 KVM, shape `", $shape, "` of `read_only_alias.rs`.")]
+        #[test]
+        fn $name() {
+            run_read_only_alias_on_kvm($shape);
+        }
+    };
+    ($name:ident, $shape:literal, ignore = $why:literal) => {
+        #[doc = concat!("#3299 on x86 KVM, shape `", $shape, "` of `read_only_alias.rs`.")]
+        #[test]
+        #[ignore = $why]
+        fn $name() {
+            run_read_only_alias_on_kvm($shape);
+        }
+    };
+}
+read_only_alias_kvm_witness!(
+    production_store_to_fresh_private_read_only_high_page_faults_accerr,
+    "private-read"
+);
+read_only_alias_kvm_witness!(
+    production_store_after_private_high_page_downgrade_faults_accerr,
+    "private-downgrade"
+);
+read_only_alias_kvm_witness!(
+    production_store_to_private_high_reservation_committed_read_only_faults_accerr,
+    "private-reserve-read"
+);
+read_only_alias_kvm_witness!(
+    production_store_to_fresh_shared_read_only_high_page_faults_accerr,
+    "shared-read",
+    ignore = "x86 root MAP_SHARED|MAP_ANONYMOUS mmap is ENOSYS, see #3176"
+);
+read_only_alias_kvm_witness!(
+    production_store_after_shared_high_page_downgrade_faults_accerr,
+    "shared-downgrade",
+    ignore = "x86 root MAP_SHARED|MAP_ANONYMOUS mmap is ENOSYS, see #3176"
+);
+read_only_alias_kvm_witness!(
+    production_store_to_shared_high_reservation_committed_read_only_faults_accerr,
+    "shared-reserve-read",
+    ignore = "x86 root MAP_SHARED|MAP_ANONYMOUS mmap is ENOSYS, see #3176"
+);

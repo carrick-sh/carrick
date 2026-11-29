@@ -1113,6 +1113,7 @@ dependencies = [
  "carrick-personality-linux",
  "carrick-softcpu-aarch64",
  "carrick-softmmu",
+ "carrick-test-support",
  "carrick-vfs",
  "goblin",
  "libc",
