@@ -27097,3 +27097,80 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
 
     registry().unregister_root_for_test(&runtime);
 }
+
+/// #3250, the r56 rerun on the production route (WIP, round 62): thread
+/// 42's fork parks owing its abort; the carrier acknowledges its work and
+/// `resume_selected` leaves for the host (Left(None), handback Resumed). The
+/// host executor takes the record, settles its work and requeues it; the
+/// ring switches it in and its resume has nothing pending, so the guest
+/// re-executes the `SVC`. That rerun runs the owed abort first, then forks:
+/// exactly one abort, one commit, two loans.
+#[test]
+fn a_parked_fork_owing_its_abort_reruns_through_the_host_and_forks() {
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let parked = park_a_sibling_fork_owing_its_abort(fixture);
+    let record = parked.record;
+    let control = parked.control;
+    let (mut service, resumed, _, _) = resume_the_parked_sibling(fixture, parked);
+    assert!(matches!(
+        resumed,
+        crate::native_process_runtime::NativeResume::Left(None)
+    ));
+    assert!(fixture.zone.record(record.id).needs_host());
+    fixture
+        .task
+        .linux
+        .take_host_work_doorbell()
+        .expect("42 left for its host work")
+        .settled();
+    assert_eq!(
+        fixture
+            .zone
+            .take_service_head(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+        Some(record)
+    );
+    assert!(
+        fixture
+            .zone
+            .requeue_on(
+                fixture.slot,
+                record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_some()
+    );
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+        Some(record.id)
+    );
+    run_as(fixture, 42, 12, 102, control);
+    assert_eq!(
+        crate::aarch64_process::resume_production_with_service(
+            fixture.zone,
+            &fixture.task,
+            fixture.slot,
+            record.id,
+            &mut service,
+        ),
+        crate::sched::ResumeAction::NoPending
+    );
+    assert_eq!(
+        service.crossing.settlements_aborted.load(Ordering::Acquire),
+        0
+    );
+    let mut frame = svc_frame(0x40_0000);
+    frame.x[0] = 17; // SIGCHLD
+    frame.x[8] = 220; // clone, as fork
+    arm_call(fixture, control, &mut service, &mut frame).unwrap();
+    assert!(
+        frame.x[0] as i64 > 0,
+        "the rerun forks: x0={:#x}",
+        frame.x[0]
+    );
+    let crossing = &service.crossing;
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);
+}
