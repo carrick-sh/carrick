@@ -12,12 +12,12 @@
 #   CR3: the neutral policy refuses a staged leaf with the wrong error (an
 #        ordinary OutOfBounds, which a resume-PC probe treats as unreadable):
 #        a_staged_leaf_under_exclusion_is_an_invariant_violation must fail.
-#   CR4: the resume-PC probe reads every refusal as an unreadable PC and
-#        passes the PC through:
+#   CR4: the resume-PC probe reads a staged-leaf refusal as an unreadable
+#        PC and passes the PC through:
 #        guest_visible_resume_pc_returns_a_staged_leaf_refusal must fail.
 #   CR5: capture's failure drops the refusal's reason:
 #        a_staged_leaf_refusal_fails_the_capture_and_never_waits and
-#        capture_core_fails_on_a_staged_leaf_and_never_waits must fail.
+#        capture_core_fails_on_a_staged_leaf_and_never_waits must each fail.
 # A test mutant counts as killed only when a test reads FAILED; a build
 # error is reported NOT RUN.
 set -uo pipefail
@@ -30,11 +30,13 @@ out=${MUTANT_OUT:-$repo/target/mutants-3232}
 mkdir -p "$out"
 # The mutants restore these files with `git checkout`, so refuse to start
 # over uncommitted edits there rather than discard them.
-if ! git -C "$repo" diff --quiet HEAD -- "$engine" "$policy" "$terminal" "$crash"; then
+# Staged or unstaged, any difference from HEAD in them refuses.
+if [ -n "$(git -C "$repo" status --porcelain -- "$engine" "$policy" "$terminal" "$crash")" ]; then
     echo "refusing: uncommitted edits in a mutated file; commit them first" >&2
     exit 2
 fi
-trap 'git -C "$repo" checkout -- "$engine" "$policy" "$terminal" "$crash"' EXIT
+restore() { git -C "$repo" checkout HEAD -- "$engine" "$policy" "$terminal" "$crash"; }
+trap restore EXIT
 
 # Portable in-place edit; the pattern is literal.
 replace() {
@@ -73,7 +75,7 @@ mutate() {
 status=0
 if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(CR1 CR2 CR3 CR4 CR5); fi
 for m in "${mutants[@]}"; do
-    git -C "$repo" checkout -- "$engine" "$policy" "$terminal" "$crash"
+    restore
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
     case $m in
@@ -82,7 +84,11 @@ for m in "${mutants[@]}"; do
     CR4 | CR5) (cd "$repo" && cargo test --locked -p carrick-runtime --no-default-features --features syscall-shim,platform-linux --lib -- guest_visible_resume_pc_returns_a_staged_leaf_refusal staged_leaf) > "$log" 2>&1 ;;
     esac
     rc=$?
-    if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
+    # CR5 names two witnesses, and each must fail on its own.
+    if [ "$m" = CR5 ] && ! { grep -q 'a_staged_leaf_refusal_fails_the_capture_and_never_waits \.\.\. FAILED$' "$log" &&
+        grep -q 'capture_core_fails_on_a_staged_leaf_and_never_waits \.\.\. FAILED$' "$log"; }; then
+        echo "$m SURVIVED (a named witness passed)"; status=1
+    elif grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
         echo "$m KILLED ($(grep -c '\.\.\. FAILED$' "$log") failed)"
     elif [ $rc != 0 ]; then
         echo "$m NOT RUN (rc=$rc)"; status=1
