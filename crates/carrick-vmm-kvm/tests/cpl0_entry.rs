@@ -5903,6 +5903,123 @@ void _start(void) {
     __builtin_unreachable();
 }
 "#;
+    let elf = compile_static_c_witness(c_src);
+
+    let shared_dir = tempfile::tempdir().expect("shared host dir");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(shared_dir.path())
+            .expect("host filesystem"),
+    ));
+    let outcome =
+        kvm_pool_fixture::run_instrumented_pool_fixture_with_dispatcher(&elf, 4096, dispatcher);
+    assert_eq!(
+        outcome.run.exit_code,
+        7,
+        "{}",
+        String::from_utf8_lossy(&outcome.run.stderr)
+    );
+    assert_eq!(outcome.run.terminating_signal, None);
+    assert_eq!(outcome.physical.refusal_overflow_count().unwrap(), 0);
+}
+
+/// #3259: a private file `mmap` whose metadata provisioning meets the bank
+/// append window held by a peer vCPU parks on its space's `Metadata`, and
+/// runs again once that peer closes the window, which it does only after the
+/// call is parked. Before, the serving call forwarded (`MetadataBankBusy`)
+/// and the staged-file adapter answered the guest `ENOSYS` (exit 38).
+#[test]
+fn production_file_mmap_parks_on_a_peer_held_bank_window_until_its_close() {
+    let c_src = r#"
+static long sc(long n, long a, long b, long c, long d, long e, long f) {
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+#define AT_FDCWD (-100L)
+#define O_RDWR 2L
+#define O_CREAT 0100L
+#define O_TRUNC 01000L
+#define O_CLOEXEC 02000000L
+#define PROT_RW 3L
+#define MAP_PRIVATE 2L
+#define ENOSYS (-38L)
+#define INJECT_WAIT_PARK_CENSUS (-493LL)
+#define INJECT_METADATA_REQUIRED_ONCE (-492LL)
+#define INJECT_WAIT_HANDBACK_CENSUS (-491LL)
+#define INJECT_HOLD_BANK_WINDOW_ON_PEER (-403LL)
+#define INJECT_BANK_WINDOW_STATE (-402LL)
+#define INJECT_CANCEL_BANK_WINDOW_HOLD (-401LL)
+#define BANK_HELD 2
+#define BANK_CLOSED_AFTER_PARK 3
+
+static int is_err(long p) {
+    return p < 0 && p >= -4095L;
+}
+
+static void fail(long code) {
+    sc(INJECT_CANCEL_BANK_WINDOW_HOLD, 0, 0, 0, 0, 0, 0);
+    sc(231, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+void _start(void) {
+    long fd = sc(257, AT_FDCWD, (long)"/bank", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0 || sc(1, fd, (long)"c4ok", 4, 0, 0, 0) != 4 || sc(77, fd, 4096, 0, 0, 0, 0) != 0)
+        fail(90);
+    if (sc(INJECT_HOLD_BANK_WINDOW_ON_PEER, 0, 0, 0, 0, 0, 0) != 0) fail(91);
+    /* The peer opens the window from its idle pass; the bound only turns a
+       peer that never holds into a failure. */
+    for (unsigned long i = 0; sc(INJECT_BANK_WINDOW_STATE, 0, 0, 0, 0, 0, 0) != BANK_HELD; i++)
+        if (i > (1UL << 26)) fail(92);
+    if (sc(INJECT_METADATA_REQUIRED_ONCE, 0, 0, 0, 0, 0, 0) != 0) fail(93);
+    long p = sc(9, 0, 4096, PROT_RW, MAP_PRIVATE, fd, 0);
+    if (p == ENOSYS) fail(38);
+    if (p == 0 || is_err(p)) fail(94);
+    volatile const char *bytes = (volatile const char *)p;
+    if (bytes[0] != 'c' || bytes[1] != '4' || bytes[2] != 'o' || bytes[3] != 'k') fail(95);
+    if (sc(INJECT_BANK_WINDOW_STATE, 0, 0, 0, 0, 0, 0) != BANK_CLOSED_AFTER_PARK) fail(96);
+    if (sc(INJECT_WAIT_PARK_CENSUS, 0, 0, 0, 0, 0, 0) != 1) fail(97);
+    if (sc(INJECT_WAIT_HANDBACK_CENSUS, 0, 0, 0, 0, 0, 0) != 0) fail(98);
+    sc(231, 7, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    let elf = compile_static_c_witness(c_src);
+    let shared_dir = tempfile::tempdir().expect("shared host dir");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(shared_dir.path())
+            .expect("host filesystem"),
+    ));
+    let outcome =
+        kvm_pool_fixture::run_instrumented_pool_fixture_with_dispatcher(&elf, 4096, dispatcher);
+    assert_eq!(
+        outcome.run.exit_code,
+        7,
+        "38 = the staged-file adapter's ENOSYS for a forwarded call: {}",
+        String::from_utf8_lossy(&outcome.run.stderr)
+    );
+    assert_eq!(outcome.run.terminating_signal, None);
+    assert_eq!(
+        outcome
+            .physical
+            .refusal_count(carrick_abi::NativeNr(9))
+            .unwrap(),
+        0,
+        "the mmap is never a counted refusal"
+    );
+    assert_eq!(outcome.physical.refusal_overflow_count().unwrap(), 0);
+}
+
+/// Compile a freestanding static C witness for the CPL0 pool fixture.
+fn compile_static_c_witness(c_src: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("tempdir for c witness");
     let src = dir.path().join("witness.c");
     let out = dir.path().join("witness");
@@ -5929,22 +6046,5 @@ void _start(void) {
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let elf = std::fs::read(&out).expect("read compiled witness ELF");
-
-    let shared_dir = tempfile::tempdir().expect("shared host dir");
-    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
-    dispatcher.set_fs_backend(Box::new(
-        carrick_vfs::fs_backend::HostFsBackend::from_path(shared_dir.path())
-            .expect("host filesystem"),
-    ));
-    let outcome =
-        kvm_pool_fixture::run_instrumented_pool_fixture_with_dispatcher(&elf, 4096, dispatcher);
-    assert_eq!(
-        outcome.run.exit_code,
-        7,
-        "{}",
-        String::from_utf8_lossy(&outcome.run.stderr)
-    );
-    assert_eq!(outcome.run.terminating_signal, None);
-    assert_eq!(outcome.physical.refusal_overflow_count().unwrap(), 0);
+    std::fs::read(&out).expect("read compiled witness ELF")
 }

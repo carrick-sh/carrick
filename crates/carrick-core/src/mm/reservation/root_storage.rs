@@ -574,8 +574,9 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
     /// Open the bank append window through the production guard, as another
     /// supplier's append does, for a test of the contended supply (#3085).
     /// Dropping it is that holder's real close: it releases the flag and
-    /// wakes `waiters`. `None` when the window is already held.
-    #[cfg(any(test, feature = "host-test"))]
+    /// wakes `waiters`. `None` when the window is already held. Test images
+    /// hold it from a peer CPU for the KVM witness of #3259.
+    #[cfg(any(test, feature = "host-test", feature = "test-support"))]
     pub fn open_bank_window_for_test<'a, W: MetadataWaiters>(
         &'a self,
         waiters: &'a W,

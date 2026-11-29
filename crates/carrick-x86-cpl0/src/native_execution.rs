@@ -71,6 +71,8 @@ pub fn schedule(slot: SlotId) -> ! {
         #[cfg(feature = "test-support")]
         crate::test_support::hold_idle_scan(slot);
         #[cfg(feature = "test-support")]
+        crate::test_support::hold_bank_window_on_peer(slot);
+        #[cfg(feature = "test-support")]
         if crate::test_support::peer_release_pending(slot) {
             crate::anonymous::release_injected_edit_wait(source, current);
         }
