@@ -32,6 +32,11 @@ M = [
     ("m3-validate-binding-only",
      "a_loan_refuses_its_binding_under_another_context",
      [(F, SAME, "self.binding == current.binding")]),
+    # One loan per CPU again: any pending loan refuses the next.
+    ("m4-one-loan-per-cpu",
+     "two_executions_on_one_cpu_each_hold_their_own_loan",
+     [(F, "        if self.pending_index(execution).is_some() {\n",
+          "        if !self.pending.is_empty() {\n")]),
 ]
 
 survivors = 0
