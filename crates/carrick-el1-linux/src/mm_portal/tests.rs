@@ -4923,8 +4923,11 @@ fn anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host() {
 /// reprobe classified the claim under the root, and the root's drop
 /// published the `Reservations` release the coordinator had observed, so
 /// the park saw `Changed` and the call reprobed until the settlement ended.
-/// The claim's real epilogue (release, then publish) wakes it, and its
-/// replay is served: Busy once, then success.
+/// A release that does not end the settlement wakes it, and its reprobe
+/// through the venue parks it again, publishing nothing. The peer's doorbell
+/// through `service_settlement_doorbell`, whose epilogue releases the claim
+/// and then publishes (a test service, as both hosts' epilogues do), wakes
+/// it, and its replay is served.
 #[test]
 fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
     use carrick_el1::memory::{DelegatedAnonymous, serve_delegated_anonymous};
@@ -5138,13 +5141,89 @@ fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
         "the park's probe moved the release it cites"
     );
 
-    // The peer's epilogue: the claim is released, then published through
-    // the zone's release venue. That is the wake.
-    assert!(region.table().release_return_settlement(claim));
-    access
-        .venue()
-        .unwrap()
-        .publish(source.reserve(SpaceWaitCause::Reservations));
+    // A release that does not end the settlement: a sibling takes and drops
+    // the root through the zone's release venue, which publishes
+    // `Reservations` and wakes the parked call while the claim is held.
+    drop(portal.root(mm, 1).unwrap());
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 0);
+    let observed = source.observe(SpaceWaitCause::Reservations);
+    let switched = zone
+        .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    // SAFETY: switch_in_full assigned this exact record to the execution slot.
+    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    assert_eq!(context.native.pc, 0x1000);
+    sched.cpu.load(&mut frame, context);
+    // The woken call's reprobe, through the venue with no doorbell: the
+    // claim is still held, so it parks again, and its probe publishes
+    // nothing, so the park holds.
+    assert!(matches!(
+        edit_wait::park_anonymous_edit_with_allocator(
+            &mut sched,
+            &mut frame,
+            region.table(),
+            SpaceWaitCause::Reservations,
+            carrick_core_abi::service::ServiceOrigin::Initial,
+            &metadata,
+            None,
+        ),
+        Some(Served::Idle),
+    ));
+    assert_eq!(
+        source.observe(SpaceWaitCause::Reservations),
+        observed,
+        "the woken call's reprobe published the Reservations release it parks on"
+    );
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 2);
+    assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 1);
+
+    // The peer's doorbell, through the carrier's one doorbell entry: its
+    // epilogue releases the exact claim, then publishes `Reservations`
+    // through the zone's release venue, as both hosts' epilogues do. That is
+    // the wake.
+    struct PeerDoorbell<'a> {
+        table: &'a carrick_el1::memory::reservations::SharedReservations,
+        publish: &'a dyn Fn(),
+        released: usize,
+    }
+    impl carrick_hal::return_settlement::SettlementDoorbellService for PeerDoorbell<'_> {
+        type Error = ();
+        fn settle(
+            &mut self,
+            _: carrick_core_abi::ReservationMm,
+        ) -> Result<carrick_core_abi::SettlementDoorbellAnswer, ()> {
+            // What the carrier settles is not this witness's subject.
+            Ok(carrick_core_abi::SettlementDoorbellReply::Stale.into())
+        }
+        fn release(
+            &mut self,
+            _: carrick_core_abi::ReservationMm,
+            claim: carrick_core_abi::SettlementClaim,
+        ) -> Result<(), ()> {
+            if self.table.release_return_settlement(claim) {
+                self.released += 1;
+                (self.publish)();
+            }
+            Ok(())
+        }
+    }
+    let publish = || {
+        access
+            .venue()
+            .unwrap()
+            .publish(source.reserve(SpaceWaitCause::Reservations));
+    };
+    let mut doorbell = PeerDoorbell {
+        table: region.table(),
+        publish: &publish,
+        released: 0,
+    };
+    assert_eq!(
+        carrick_hal::return_settlement::service_settlement_doorbell(&mut doorbell, mm, claim, true,),
+        Ok(carrick_core_abi::SettlementDoorbellReply::Stale.into())
+    );
+    assert_eq!(doorbell.released, 1);
+    assert!(!region.table().return_settlement_claimed_at(index.index()));
     assert_eq!(zone.object_queue_census(key.index()).unwrap().waiters, 0);
     let switched = zone
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
@@ -5168,7 +5247,7 @@ fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
         Some(Served::Returned { switched: false })
     );
     assert_eq!(frame.elr, 0x1000);
-    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 1);
+    assert_eq!(zone.counters.el1_parks.load(Ordering::Relaxed), 2);
 }
 
 #[test]
