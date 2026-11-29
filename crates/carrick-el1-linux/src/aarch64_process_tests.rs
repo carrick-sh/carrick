@@ -4888,6 +4888,237 @@ fn a_bare_fork_errno_is_counted_at_the_boundary() {
     assert_eq!(typed, 0, "no stage row names a bare answer");
 }
 
+/// A fork that owes its abort, parked in its retained carrier work (#3250).
+#[cfg(test)]
+struct ParkedOwedFork {
+    service: Aarch64NativeProcessService<'static, TestStockCrossing>,
+    control: &'static ThreadControlSlot,
+    record: carrick_sched_core::RecordRef,
+    ticket:
+        carrick_core_abi::service::ServiceTicket<&'static carrick_core_abi::service::ServiceCell>,
+    stock_before: usize,
+    counters: &'static carrick_el1_abi::Counters,
+}
+
+/// Two live threads of one process, through the production ARM adapter.
+/// Thread 42's `fork` reaches its reservation crossing; there a VM-free
+/// vCPU takes the parent's editor and the zone runs out of records, so
+/// `fork_publish` fails at `alloc_record` after the child MM was prepared,
+/// and its abort meets the editor held. Contention is "not now": the fork
+/// parks in its retained carrier work and the process owes the abort. The
+/// vCPU then releases the editor, the records are freed, and the host
+/// carrier claims 42's work (it acknowledges it later).
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // VM-free vCPU holding the parent's editor.
+fn park_a_sibling_fork_owing_its_abort(fixture: &'static Fixture) -> ParkedOwedFork {
+    use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    super::native_diagnostic::count_into(counters);
+    let (control, record) = imported_thread_with_identity(fixture, |_| {});
+    let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let mut service = fixture.process_service().with_words(&*words);
+    service.crossing = TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ]);
+    let stock_before = service.crossing.grant_tables.lock().unwrap().len();
+    let ttbr0 = fixture_ttbr0(fixture);
+    fixture
+        .enter(fixture.control, ttbr0, &mut service, |_| ())
+        .unwrap();
+    // The sibling runs and registers its member.
+    run_as(fixture, 42, 12, 102, control);
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap()
+            .record,
+        record.id
+    );
+    fixture
+        .enter(control, ttbr0, &mut service, |process| {
+            assert!(process.has_thread(41) && process.has_thread(42));
+        })
+        .unwrap();
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let region = core::ptr::from_ref(fixture.region) as usize;
+    let zone = core::ptr::from_ref(fixture.zone) as usize;
+    let vcpu = std::thread::spawn(move || {
+        take_rx.recv().unwrap();
+        // SAFETY: the fixture leaks both for the life of the test.
+        let region: &'static crate::mm_portal::test_support::Region =
+            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+        // SAFETY: as above.
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+        let index = zone.spaces.find(1).unwrap();
+        let access = owner.space_access(0).unwrap();
+        let editor = access
+            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .expect("the parent's editor is free once the child is published");
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(editor);
+    });
+    let drained = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let leader = fixture.leader;
+    let taken = std::sync::Arc::clone(&drained);
+    *service.crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
+        // SAFETY: the fixture leaks its zone for the life of the test.
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let mut taken = taken.lock().unwrap();
+        while let Ok(record) = zone.alloc_record(leader) {
+            taken.push(record);
+        }
+        take_tx.send(()).unwrap();
+        held_rx.recv().unwrap();
+    }));
+    let mut frame = carrick_el1_abi::TrapFrame::default();
+    frame.x[0] = 17; // SIGCHLD
+    frame.x[8] = 220; // clone, as fork
+    let fork = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arm_call(fixture, control, &mut service, &mut frame)
+    }));
+    release_tx.send(()).unwrap();
+    vcpu.join().unwrap();
+    let Ok(fork) = fork else {
+        panic!("#3250: the abort met the vCPU's editor and quarantined the prepared MM (fatal)")
+    };
+    assert_eq!(
+        fork.unwrap(),
+        carrick_personality_linux::dispatch::CompletionRoute::Suspended,
+        "a contended abort is \"not now\": the fork parks, never answers"
+    );
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(
+        O::ALL.map(|outcome| forks.count(NativeForkStage::Abort, outcome)),
+        [1, 0, 0, 0],
+        "one abort refused as contention"
+    );
+    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0], "no answer yet");
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let runtime = registry()
+        .for_entry(source, &fixture.task, fixture.address)
+        .unwrap();
+    assert!(runtime.root_owes_fork_abort_for_test());
+    assert_eq!(service.crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(
+        service.crossing.settlements_aborted.load(Ordering::Acquire),
+        0
+    );
+    assert!(
+        service.crossing.grant_tables.lock().unwrap().len() < stock_before,
+        "the owed child still holds its loan"
+    );
+    let records = core::mem::take(&mut *drained.lock().unwrap());
+    assert!(!records.is_empty());
+    for record in records {
+        fixture.zone.free_record(record);
+    }
+    let notice = fixture.task.service_notice.take().unwrap().unwrap();
+    // SAFETY: the fixture owns the parked member and its service cell.
+    let ticket = unsafe {
+        carrick_core_abi::service::ServiceCell::claim_notice(
+            &control.service,
+            notice,
+            NonZeroU64::MIN,
+            fixture.zone.record(record.id).identity(),
+        )
+    }
+    .unwrap();
+    assert!(matches!(
+        ticket.request().operation,
+        carrick_core_abi::service::ServiceOperation::CarrierWork {
+            entry: carrick_sched_core::object_wait::OwnerEntry::Syscall,
+            ..
+        }
+    ));
+    ParkedOwedFork {
+        service,
+        control,
+        record,
+        ticket,
+        stock_before,
+        counters,
+    }
+}
+
+/// The carrier acknowledges the parked fork's work, and the production
+/// scheduler selects and resumes thread 42 (`resume_selected`).
+#[cfg(test)]
+fn resume_the_parked_sibling(
+    fixture: &'static Fixture,
+    parked: ParkedOwedFork,
+) -> (
+    Aarch64NativeProcessService<'static, TestStockCrossing>,
+    crate::native_process_runtime::NativeResume,
+    usize,
+    &'static carrick_el1_abi::Counters,
+) {
+    let ParkedOwedFork {
+        mut service,
+        control,
+        record,
+        ticket,
+        stock_before,
+        counters,
+    } = parked;
+    {
+        let queue = fixture
+            .zone
+            .object_wait(
+                carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap(),
+                &carrick_sched_core::ShortLockSpin,
+                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+            )
+            .unwrap();
+        assert!(ticket.complete(true).is_ok());
+        queue
+            .notify_object(
+                fixture.slot,
+                &mut carrick_sched_core::WakeEffects::default(),
+            )
+            .unwrap();
+    }
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, record.id);
+    if fixture.zone.installed_space(fixture.slot) != fixture.address.mm.raw().get() {
+        fixture
+            .zone
+            .install_space(fixture.slot, fixture.address.mm.raw().get())
+            .unwrap();
+    }
+    run_as(fixture, 42, 12, 102, control);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let runtime = registry()
+        .for_entry(source, &fixture.task, fixture.address)
+        .unwrap();
+    let resumed = super::aarch64_process::resume_selected(
+        &runtime,
+        registry(),
+        source,
+        &fixture.task,
+        selected.record,
+        &mut service,
+    );
+    (service, resumed, stock_before, counters)
+}
+
 /// #3250: a fork whose publish fails after its child MM was prepared must
 /// abort that MM, and the abort needs the parent's editor to restore the
 /// parent. Here a sibling vCPU takes that editor between the child's
@@ -5020,94 +5251,67 @@ fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
 }
 
 /// #3250: a process that exits while it owes a fork abort runs that abort
-/// before its exit publishes, so the loan's tables return to stock. A real
-/// contended abort leaves the root owing its prepared child (the sibling
-/// holds the parent's editor), the sibling releases, and the root exits
-/// through production `ProcessNative::exit_group` instead of forking again.
+/// before its exit publishes, so the loan's tables return to stock. Thread
+/// 42's fork is parked owing its abort; the leader calls `exit_group(7)`
+/// through the production ARM adapter. The gate closes, the carrier
+/// acknowledges 42's work, the scheduler's rerun of 42 leaves for its
+/// terminal checkpoint instead of forking, and the closing leader's
+/// continuation completes the exit: exactly one abort, by the exit, the
+/// stock restored, and no child committed.
 #[test]
-#[allow(clippy::disallowed_methods)] // VM-free sibling holding the parent's editor.
 fn an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock() {
-    let fixture = Fixture::new(0x10000, asid(1));
-    let source = BornInZoneSource {
-        zone: fixture.zone,
-        slot: fixture.slot,
-    };
-    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-    let words = fixture.tables.live(&fixture.maintenance);
-    let (runtime, crossing) = owed_abort_harness(&fixture);
-    let stock_before = crossing.grant_tables.lock().unwrap().len();
-    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
-    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let region = core::ptr::from_ref(fixture.region) as usize;
-    let zone = core::ptr::from_ref(fixture.zone) as usize;
-    let sibling = std::thread::spawn(move || {
-        take_rx.recv().unwrap();
-        // SAFETY: the fixture leaks both for the life of the test.
-        let region: &'static crate::mm_portal::test_support::Region =
-            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
-        // SAFETY: as above.
-        let zone: &'static ZoneTables<Aarch64ParkedContext> =
-            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
-        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
-        let index = zone.spaces.find(1).unwrap();
-        let access = owner.space_access(0).unwrap();
-        let editor = access
-            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
-            .expect("the parent's editor is free once the child is published");
-        held_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-        drop(editor);
-    });
-    *crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
-        take_tx.send(()).unwrap();
-        held_rx.recv().unwrap();
-    }));
-    let mut service = Aarch64NativeProcessService::with_crossing(
-        &fixture.task,
-        fixture.slot,
-        fixture.zone,
-        fixture.region.table(),
-        NonZeroU64::MIN,
-        crossing,
-    )
-    .with_words(&words);
-    let mut entry = runtime
-        .enter(source, &fixture.task, parked, &mut service)
-        .unwrap();
-    let mut records = Vec::new();
-    while let Ok(record) = fixture.zone.alloc_record(fixture.leader) {
-        records.push(record);
-    }
-    assert!(!records.is_empty());
-    let first = entry.fork(ProcessForkChildTid::NONE);
-    release_tx.send(()).unwrap();
-    sibling.join().unwrap();
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let mut parked = park_a_sibling_fork_owing_its_abort(fixture);
+    // The leader's exit_group closes the gate and waits for 42.
+    fixture.zone.clear_current(fixture.slot);
+    run_as_leader(fixture);
+    let mut frame = carrick_el1_abi::TrapFrame::default();
+    frame.x[0] = 7;
+    frame.x[8] = 94;
     assert_eq!(
-        super::native_process_runtime::host_test_support::outcome_kind(&first),
-        "Transferred",
-        "a contended abort is \"not now\""
+        arm_call(fixture, fixture.control, &mut parked.service, &mut frame).unwrap(),
+        carrick_personality_linux::dispatch::CompletionRoute::Suspended
     );
-    assert!(runtime.root_owes_fork_abort_for_test());
-    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::gate(fixture.page),
+        carrick_el1_abi::GateState::Closed
+    );
+    assert_eq!(
+        parked
+            .service
+            .crossing
+            .settlements_aborted
+            .load(Ordering::Acquire),
+        0,
+        "the process still owes its abort while 42 is parked"
+    );
+    let record = parked.record;
+    let (mut service, resumed, stock_before, _) = resume_the_parked_sibling(fixture, parked);
     assert!(
-        crossing.grant_tables.lock().unwrap().len() < stock_before,
-        "the owed child still holds its loan"
+        matches!(
+            resumed,
+            crate::native_process_runtime::NativeResume::Left(None)
+        ),
+        "42 leaves for its terminal checkpoint instead of rerunning the fork"
     );
-    for record in records {
-        fixture.zone.free_record(record);
-    }
-
-    // The root exits instead of forking again: its exit runs the abort.
-    let exit = entry.exit_group(7);
-    let kind = super::native_process_runtime::host_test_support::outcome_kind(&exit);
+    assert_eq!(
+        service.crossing.settlements_aborted.load(Ordering::Acquire),
+        0,
+        "42's terminal checkpoint runs no fork step"
+    );
+    assert!(fixture.zone.live(record).is_none(), "42's record retired");
+    assert_eq!(carrick_el1_abi::Lifecycle::live(fixture.page), 0);
+    // 42's retirement woke the closing leader; its exit runs the abort.
+    assert!(matches!(
+        resume_closing_root(fixture, &mut service),
+        crate::sched::ResumeAction::Left
+    ));
+    let crossing = &service.crossing;
     assert_eq!(
         crossing.settlements_aborted.load(Ordering::Acquire),
         1,
-        "the exit ran the owed abort exactly once (exit: {kind}, owes: {})",
-        runtime.root_owes_fork_abort_for_test()
+        "the exit ran the owed abort exactly once"
     );
-    assert!(!runtime.root_owes_fork_abort_for_test());
     assert_eq!(
         crossing.grant_tables.lock().unwrap().len(),
         stock_before,
@@ -5115,6 +5319,8 @@ fn an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock() {
     );
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
     assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 0);
+    assert_eq!(crossing.root_exits.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.root_exit_status.load(Ordering::Acquire), 7);
 }
 
 /// #3250: an owed abort whose slot names another parent (here another
