@@ -1584,12 +1584,15 @@ impl<V: X86Vmm> carrick_hal::core_read::CoreMemorySource for X86EngineCore<V> {
         &self,
         va: GuestVa,
     ) -> Result<carrick_guest_arch::LeafRead<Option<Gpa>>, MemoryError> {
-        // The x86 VMM's `translate_va` answers present leaves only (KVM
-        // walks its host `Pml4Manager` image; bhyve walks a copy of the
-        // live guest tables), so no x86 backend can tell a CPL0-staged
-        // relink leaf from an absent one: every leaf reads as settled. A
-        // staged x86 leaf is non-present and so reads as no output here,
-        // which the policy turns into pristine file data, zero or a hole.
+        // No x86 read here can tell a CPL0-staged relink leaf from a
+        // settled one, so every answer reads as settled:
+        // - an identity window (`needs_stage1_translation` false) returns
+        //   the VA as its GPA without walking any table;
+        // - any other VA goes through the VMM's `translate_va`, which
+        //   answers present leaves only (KVM walks its host `Pml4Manager`
+        //   image; bhyve walks a copy of the live guest tables). A staged
+        //   x86 leaf is non-present, so it reads as no output, which the
+        //   policy turns into pristine file data, zero or a hole.
         // A stage-aware x86 leaf read is the seam, #3369.
         Ok(carrick_guest_arch::LeafRead::Settled(
             self.syscall_buffer_gpa(va, 1),
