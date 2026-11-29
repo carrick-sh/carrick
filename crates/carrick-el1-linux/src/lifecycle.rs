@@ -426,6 +426,12 @@ impl<
         rusage: UserVa,
     ) -> Option<LifecycleOutcome> {
         let mut outcome = self.process_venue()?.wait4(pid, status, options, rusage);
+        // A wait whose output page was supplied inline reruns, having
+        // consumed nothing (#3326): its frame goes back onto the syscall
+        // instruction, as a rerun clone's does.
+        if matches!(outcome, LifecycleOutcome::Redispatch) {
+            self.frame.restart_syscall();
+        }
         self.run_ready_after_native_transfer(&mut outcome);
         Some(outcome)
     }
@@ -436,6 +442,10 @@ impl<
         options: LinuxWaitOptions,
     ) -> Option<LifecycleOutcome> {
         let mut outcome = self.process_venue()?.waitid(id, info, options);
+        // As wait4: an inline-supplied output reruns the call (#3326).
+        if matches!(outcome, LifecycleOutcome::Redispatch) {
+            self.frame.restart_syscall();
+        }
         if let LifecycleOutcome::Transferred { progress, .. } = &mut outcome
             && matches!(progress, carrick_core::Served::Idle)
         {
