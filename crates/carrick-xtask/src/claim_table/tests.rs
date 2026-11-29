@@ -618,29 +618,88 @@ fn an_infrastructure_error_warns_until_enforced() {
 /// and enforced alike.
 #[test]
 fn a_body_cannot_start_a_workflow_command_in_the_report() {
-    let body = format!(
-        "Mutant script: `scripts/x\r::add-mask::secret.sh`\n\n{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n"
-    );
-    let (tables, findings) = checked(&body);
-    for enforced in [false, true] {
-        let mut out = Vec::new();
-        let _ = report(
-            Ok((tables.clone(), findings.clone())),
-            HEAD,
-            enforced,
-            &mut out,
-        );
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.contains("secret.sh"), "{out:?}");
-        for line in out.split(['\n', '\r']) {
-            assert!(
-                line.is_empty()
-                    || line.starts_with("::warning title=Claim table::")
-                    || line.starts_with("claim-table: "),
-                "enforced {enforced}: line {line:?} in {out:?}"
+    // A bare `\r` in the mutant script path; a `\r` in an owed cell, whose
+    // phrase the finding echoes; and a `%0A` the runner would decode in a
+    // warning's data, changing what the annotation shows.
+    for (body, echoed) in [
+        (
+            format!(
+                "Mutant script: `scripts/x\r::add-mask::secret.sh`\n\n{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n"
+            ),
+            "secret.sh",
+        ),
+        (
+            row("c | `expose_restores_the_word` | `A1` | x86 | -\r::owed"),
+            "owed",
+        ),
+        (
+            format!(
+                "Mutant script: `scripts/x%0A::add-mask::hidden.sh`\n\n{TABLE}| 1 | c | `expose_restores_the_word` | `A1` | x86 | run 46221565793 |\n"
+            ),
+            "hidden.sh",
+        ),
+    ] {
+        let (tables, findings) = checked(&body);
+        assert!(!findings.is_empty(), "{body:?}");
+        for enforced in [false, true] {
+            let mut out = Vec::new();
+            let _ = report(
+                Ok((tables.clone(), findings.clone())),
+                HEAD,
+                enforced,
+                &mut out,
             );
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains(echoed), "{out:?}");
+            // Every printed line keeps the check's prefix, and no body byte
+            // ends a line early.
+            let printed: Vec<&str> = out.split('\n').collect();
+            for line in &printed {
+                assert!(
+                    !line.contains('\r')
+                        && (line.is_empty()
+                            || line.starts_with("::warning title=Claim table::")
+                            || line.starts_with("claim-table: ")),
+                    "enforced {enforced}: line {line:?} in {out:?}"
+                );
+            }
+            // Warn-only, each finding is one warning, in order, and its
+            // data decoded as the runner decodes command data reads back as
+            // the finding itself: the body can't change what it shows.
+            if !enforced {
+                for (line, finding) in printed.iter().zip(&findings) {
+                    let data = line
+                        .strip_prefix("::warning title=Claim table::")
+                        .unwrap_or_else(|| panic!("{line:?} is not a warning"));
+                    assert_eq!(runner_decoded(data), finding.to_string(), "{out:?}");
+                }
+            }
         }
     }
+}
+
+/// Command data as the runner decodes it: `%25`, `%0D` and `%0A`, in one
+/// pass.
+fn runner_decoded(data: &str) -> String {
+    let mut out = String::new();
+    let mut rest = data;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (decoded, used) = if tail.starts_with("%25") {
+            ("%", 3)
+        } else if tail.starts_with("%0D") {
+            ("\r", 3)
+        } else if tail.starts_with("%0A") {
+            ("\n", 3)
+        } else {
+            ("%", 1)
+        };
+        out.push_str(decoded);
+        rest = &tail[used..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A mutant script path is a plain repository path: anything outside
