@@ -1383,8 +1383,17 @@ pub enum OwedTerminalRefusal {
     /// A word could not be read.
     Unreadable,
     /// A live, prepared or foreign terminal, or a retired one straddling the
-    /// range, sits inside the owed range.
-    LiveTerminal,
+    /// range, sits inside the owed range. It names the owed range and the
+    /// terminal that refused it, so the fatal that reports it reads real
+    /// values: the walk's cursor, the terminal's level (0 = 512 GiB .. 3 =
+    /// page) and its descriptor word.
+    LiveTerminal {
+        owed_va: u64,
+        owed_len: u64,
+        at: u64,
+        level: u8,
+        descriptor: u64,
+    },
 }
 
 /// The retired terminals of one owed return `[va, va + len)` in `root`, for
@@ -1430,7 +1439,13 @@ pub fn owed_retired_terminals<A: AnonymousDescriptorDecode>(
                     || base < va
                     || base + span > end
                 {
-                    return Err(OwedTerminalRefusal::LiveTerminal);
+                    return Err(OwedTerminalRefusal::LiveTerminal {
+                        owed_va: va,
+                        owed_len: len,
+                        at: cursor,
+                        level: level as u8,
+                        descriptor,
+                    });
                 }
                 if pass == 1 {
                     visit(RetiredTerminal {
@@ -1530,10 +1545,18 @@ mod owed_terminal_tests {
             output | if page < 6 { ARM_RETIRED } else { ARM_RESIDENT }
         };
         fn check<A: AnonymousDescriptorDecode>(words: RefCell<BTreeMap<u64, u64>>) {
-            assert_eq!(
-                settle::<A>(&words, 0x4000, 0x3000),
-                Err(OwedTerminalRefusal::LiveTerminal),
-                "a live terminal in an owed range is a broken invariant"
+            assert!(
+                matches!(
+                    settle::<A>(&words, 0x4000, 0x3000),
+                    Err(OwedTerminalRefusal::LiveTerminal {
+                        owed_va: 0x4000,
+                        owed_len: 0x3000,
+                        at: 0x6000,
+                        level: 3,
+                        ..
+                    })
+                ),
+                "a live terminal in an owed range is a broken invariant, named by its page"
             );
             // A hole below the mapping is skipped; the owed range may cover it.
             let seen = settle::<A>(&words, 0x2000, 0x4000).unwrap();
