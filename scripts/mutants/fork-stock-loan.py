@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Mutant map for the fork-stock loan key (#3250).
+"""Mutant map for the fork-stock loan key (#3250) and the answered-abort
+settle order (#3332).
 
 Usage: scripts/mutants/fork-stock-loan.py <worktree> <outdir> [only-name ...]
 
@@ -19,6 +20,10 @@ only = set(sys.argv[3:])
 os.makedirs(out, exist_ok=True)
 F = "crates/carrick-hal/src/fork_stock.rs"
 SAME = "self.binding == current.binding && self.context == current.context"
+A = "crates/carrick-el1-abi/src/fork_stock.rs"
+GUARD = ("            if settlement.is_answered() {\n"
+         "                return Err(ForkStockServiceError::InvalidRecord);\n"
+         "            }\n")
 
 M = [
     # The loan's return also needs the borrowing CPU (the pre-#3250 key).
@@ -48,6 +53,16 @@ M = [
      "two_executions_on_one_cpu_each_hold_their_own_loan",
      [(F, "        if self.pending_index(execution).is_some() {\n",
           "        if !self.pending.is_empty() {\n")]),
+    # #3332: the abort branch no longer refuses an answered record first
+    # (main's order before the fix).
+    ("m7-no-answered-guard",
+     "an_answered_abort_record_keeps_the_loan_and_clears_nothing",
+     [(F, GUARD, "")]),
+    # #3332: the answer word is never read, so an answered record looks
+    # unanswered.
+    ("m8-answer-word-ignored",
+     "an_answered_abort_record_keeps_the_loan_and_clears_nothing",
+     [(A, "        self.words[8] != 0\n", "        false\n")]),
 ]
 
 survivors = 0
