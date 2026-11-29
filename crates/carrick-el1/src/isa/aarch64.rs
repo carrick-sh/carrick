@@ -353,11 +353,19 @@ pub fn cross_hvc_exec_cancel(record_gpa: u64, cpu: u64) -> Result<(), ()> {
     }
 }
 
+/// Why the stopped carrier supplied no COW page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CowSupplyRefusal {
+    /// The carrier refused the request; callers own its meaning.
+    Denied,
+    /// The MM is a native child: the native fault service supplies its
+    /// pages (`METADATA_GRANT_ERR_NATIVE_SERVICE`, #2976).
+    NativeService,
+}
+
 /// Ask the stopped carrier to supply the COW page selected in this slot's
 /// portal record. The host authenticates that record against the live root.
-// `Err(())` is the carrier's single refusal; callers own its meaning.
-#[allow(clippy::result_unit_err)]
-pub fn cross_hvc_cow_supply(address: u64, cpu: u64) -> Result<(), ()> {
+pub fn cross_hvc_cow_supply(address: u64, cpu: u64) -> Result<(), CowSupplyRefusal> {
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         let mut status = carrick_el1_abi::GRANT_OP_COW_SUPPLY;
@@ -368,14 +376,18 @@ pub fn cross_hvc_cow_supply(address: u64, cpu: u64) -> Result<(), ()> {
                 inlateout("x1") address => _, inlateout("x2") cpu => _,
                 inlateout("x3") 0u64 => _, options(nostack));
         }
-        (status == carrick_el1_abi::METADATA_GRANT_SUCCESS)
-            .then_some(())
-            .ok_or(())
+        match status {
+            carrick_el1_abi::METADATA_GRANT_SUCCESS => Ok(()),
+            carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE => {
+                Err(CowSupplyRefusal::NativeService)
+            }
+            _ => Err(CowSupplyRefusal::Denied),
+        }
     }
     #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     {
         let _ = (address, cpu);
-        Err(())
+        Err(CowSupplyRefusal::Denied)
     }
 }
 
