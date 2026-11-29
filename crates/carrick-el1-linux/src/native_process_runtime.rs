@@ -535,13 +535,17 @@ impl NativeProcessError {
             Self::Stale => Ok(NativeFailure::Stale),
             Self::Exhausted => Ok(NativeFailure::Exhausted),
             Self::NoMemory => Ok(NativeFailure::NoMemory),
-            Self::Fault => Ok(NativeFailure::Fault),
+            // A copy that needed a page supplied (a native child's inherited
+            // copy-on-write page, or an untouched one) and was not allowed to
+            // prepare it: a caller that can prepare matches `NeedsSupply`
+            // before it gets here, as a signal frame does. The others keep the
+            // answer they had before #3283, a fault, never a run failure
+            // (#3304). Their own preparation is #3304's follow-up.
+            Self::Fault | Self::NeedsSupply => Ok(NativeFailure::Fault),
             Self::ForkRefused(refusal) => refusal.error().failure(),
             // A supply request that reaches a refusal answer has no owner
             // left to serve it: the operation is unsupported where it ran.
-            Self::Unsupported | Self::NeedsSupply | Self::SupplySelected => {
-                Ok(NativeFailure::Unsupported)
-            }
+            Self::Unsupported | Self::SupplySelected => Ok(NativeFailure::Unsupported),
             Self::GroupExitCustody => Ok(NativeFailure::GroupExitCustody),
             Self::Quarantined => Ok(NativeFailure::Quarantined),
             Self::ServiceQuarantined(reason) => Ok(NativeFailure::ServiceQuarantined(reason)),
