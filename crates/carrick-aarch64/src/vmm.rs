@@ -792,6 +792,18 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
         false
     }
 
+    /// Whether this non-sparse backend backs a high-VA page (above
+    /// `LINUX_HIGH_VA_THRESHOLD`, where no identity output exists) on its
+    /// first accessible protection with fresh private memory from
+    /// [`Self::add_alias`] (#3294). A ring root reservation at a high hint
+    /// has no host alias, so without this its first touch has nothing to
+    /// map. Sparse HVPatch backends back it in
+    /// [`Self::ensure_sparse_mmap_backing`] instead; the default keeps the
+    /// mature HVF VMM and KVM lanes unchanged.
+    fn backs_high_va_first_touch(&self) -> bool {
+        false
+    }
+
     /// Host mapping granule whose low address bits must match the file offset
     /// for a deferred private file view. Backends without a direct immutable
     /// file-view mapping return `None` and never advertise this lazy lane.
