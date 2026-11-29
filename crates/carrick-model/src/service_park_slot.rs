@@ -117,6 +117,28 @@ pub(super) enum Mutant {
     /// Shape check point 5: the terminal owner settles the owner's slot
     /// while the service still owns the record.
     SettleUnderLiveService,
+    /// Design check G1: the deferred service yield requeues with
+    /// `requeue_resumed`, which stores `Resumed` over the owner's handback.
+    YieldWritesOwnerHandback,
+    /// Design check G2: a flag clear leaves the park's queue generation, so
+    /// the owner's anonymous-edit replay token no longer pairs with it.
+    FlagClearKeepsParkGeneration,
+    /// Design check gap 3: a timed service park's expiry sets the owner's
+    /// `OBJECT_EXPIRED` instead of `SERVICE_EXPIRED`.
+    ExpireSetsOwnerExpired,
+    /// Design check G3: the host `Cancelled` publish runs the terminal
+    /// retires while `SERVICE_PARK` is set.
+    RetireIgnoresServicePark,
+    /// C4's point-8 condition (c): `cancel_service`'s `is_anonymous_edit`
+    /// pairs the owner's token with the service's link (same key) and
+    /// host-claims the service as an edit park.
+    CancelPairsOwnerTokenWithLink,
+    /// C4's point-8 condition (a): `requires_native_entry` ignores
+    /// `SERVICE_PARK`, so a service handed to the host is resumed there.
+    NativeEntryMissesServicePark,
+    /// C4's point-8 condition (b): the Parked host claim stores the host's
+    /// handback (a group stop) on a service-parked record.
+    HostClaimTakesServicePark,
 }
 crate::mutants!(Mutant {
     ParkTakesOwnerSlot,
@@ -142,6 +164,13 @@ crate::mutants!(Mutant {
     RetainedWakeEndsService,
     CancelReaderMissesService,
     SettleUnderLiveService,
+    YieldWritesOwnerHandback,
+    FlagClearKeepsParkGeneration,
+    ExpireSetsOwnerExpired,
+    RetireIgnoresServicePark,
+    CancelPairsOwnerTokenWithLink,
+    NativeEntryMissesServicePark,
+    HostClaimTakesServicePark,
 });
 
 const SERVICE: WaitId = WaitId::software(1);
@@ -159,6 +188,11 @@ const HOLDER: usize = 3;
 const SIGNALLER: usize = 4;
 /// The address space's editor, whose release requeues a retained deferral.
 const EDITOR: usize = 5;
+/// A timed service park's deadline.
+const TIMER: usize = 6;
+/// The host side: a host claim (`Cancelled`, a group stop) and the deferred
+/// completion's placement of a record handed to the host.
+const HOST: usize = 7;
 
 /// What the owner's slot held when the service began.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -168,8 +202,13 @@ pub(super) enum Start {
     /// `contended`: another party's short section holds the endpoint's
     /// backing lock when the service begins.
     Adapter { refused: bool, contended: bool },
-    /// A woken mm edit's replay receipt.
+    /// A woken mm edit's replay receipt (`OperationKind::AnonymousEdit`): it
+    /// pairs with the record's queue generation
+    /// (`has_anonymous_edit_operation`).
     Replay,
+    /// A detached metadata receipt (`u64::MAX`), retired by the terminal
+    /// `retire_terminal_metadata_operation` CAS with no generation check.
+    Metadata,
     /// Nothing.
     Empty,
 }
@@ -186,6 +225,9 @@ pub(super) enum Service {
     LosingExec,
     /// A service whose finish begins one follow-on service.
     FollowOn,
+    /// A plain service on a timed park (`host_readiness_owner` with a
+    /// deadline): its expiry ends the park without a completion.
+    Timed,
 }
 
 impl Service {
@@ -199,6 +241,7 @@ impl Service {
 enum Owner {
     Adapter,
     Receipt,
+    Metadata,
 }
 
 impl Start {
@@ -206,9 +249,41 @@ impl Start {
         match self {
             Self::Adapter { .. } => Some(Owner::Adapter),
             Self::Replay => Some(Owner::Receipt),
+            Self::Metadata => Some(Owner::Metadata),
             Self::Empty => None,
         }
     }
+}
+
+/// The record's `handback`: the owner's own interruption (its `Signal` or
+/// `Timeout`, which its rerun reads), or what a writer stored over it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Handback {
+    Owner,
+    /// `requeue_resumed`.
+    Resumed,
+    /// `mark_woken`.
+    Woken,
+    /// The timer's `mark_woken`.
+    Timeout,
+    /// A host claim's `Signal` (the edit arm of `cancel_service`).
+    Signal,
+    /// A host group-stop claim.
+    GroupStop,
+    /// The host `Cancelled` claim: terminal, so the owner's own value is
+    /// moot once the group is cancelled.
+    Cancelled,
+}
+
+/// Who owns the record's one link, decided from the record alone
+/// (production `LinkOwner`): `RETAINED_WAIT`, then `SERVICE_PARK`, then
+/// the owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkOwner {
+    Unlinked,
+    Retained,
+    Service,
+    Owner,
 }
 
 /// Why the old image never returns to EL0, or the gate closed.
@@ -246,8 +321,30 @@ pub(super) struct Record {
     phase: Phase,
     /// The owner's slot.
     owner: Option<Owner>,
-    /// The owner's wake state was overwritten (only a mutant does it).
-    owner_wake_clobbered: bool,
+    /// The owner's `handback`.
+    handback: Handback,
+    /// The owner's `OBJECT_EXPIRED`.
+    owner_expired: bool,
+    /// `SERVICE_EXPIRED`: the service's timed park ended at its deadline.
+    service_expired: bool,
+    /// `object.generation` pairs with the owner's `operation_generation`
+    /// (an anonymous-edit replay token is recognised). The park stores its
+    /// queue's generation; every flag clear restores the owner's.
+    generation_paired: bool,
+    /// A closing owner settled the owner's slot (`settle_closing_slot` or a
+    /// terminal retire).
+    closing_settled: bool,
+    /// The deferred service yield ran (`yield_service_checkpoint_as`).
+    yields: u8,
+    /// The host `Cancelled` claim ran.
+    host_cancelled: bool,
+    /// A woken service was handed to the host (`hand_parked_to_host`),
+    /// awaiting the deferred completion's placement.
+    on_host: bool,
+    hands: u8,
+    /// A host request waits in `host_wanted` for the owner's checkpoint.
+    host_wanted: bool,
+    host_claims: u8,
     /// The owner's slot was settled by its own owner: its rerun, the
     /// closing owner, the terminal release, or a refused adapter's owner.
     owner_done: bool,
@@ -258,8 +355,6 @@ pub(super) struct Record {
     service_linked: bool,
     /// `RETAINED_WAIT`, with its link.
     retained: bool,
-    /// A second link on the record: only a mutant builds it.
-    second_link: bool,
     cancelled: bool,
     completed: bool,
     prepared: bool,
@@ -288,8 +383,6 @@ pub(super) struct Record {
 pub(super) enum Violation {
     /// A service read or wrote the owner's slot or wake state.
     OwnerTouched,
-    /// Two links on one record.
-    SecondLink,
     /// The service resumed without its `SERVICE_PARK` (the link's owner
     /// was decided wrong).
     LinkOwnerLost,
@@ -320,21 +413,84 @@ impl ServicePark {
         Ok(())
     }
 
-    /// A wake of a linked service: it unlinks; `mark_woken` takes the
-    /// early return and writes none of the owner's wake state.
-    fn wake_service(s: &mut Record) {
+    /// A wake of a linked service: it unlinks, then `mark_woken` stores
+    /// `value`, except that it takes the early return while
+    /// `SERVICE_PARK` is set (as for `RETAINED_WAIT`).
+    fn wake_service(s: &mut Record, value: Handback) {
         if s.service_linked {
             s.service_linked = false;
-            if mutant::is(Mutant::WakeWritesOwnerHandback) {
-                s.owner_wake_clobbered = true;
-            }
+            Self::mark_woken(s, value);
+        }
+    }
+
+    fn mark_woken(s: &mut Record, value: Handback) {
+        if s.service_park && !mutant::is(Mutant::WakeWritesOwnerHandback) {
+            return;
+        }
+        s.handback = value;
+    }
+
+    /// Who owns the link, decided as production's `LinkOwner`. The
+    /// `WakerReadsOwnerSlot` mutant decides it from the owner's slot (an
+    /// occupied slot reads as the owner's park), as the shared-slot waker
+    /// did.
+    fn link_owner(s: &Record) -> LinkOwner {
+        if s.retained {
+            LinkOwner::Retained
+        } else if !s.service_linked {
+            LinkOwner::Unlinked
+        } else if mutant::is(Mutant::WakerReadsOwnerSlot) && s.owner.is_some() {
+            LinkOwner::Owner
+        } else if s.service_park {
+            LinkOwner::Service
+        } else {
+            LinkOwner::Owner
+        }
+    }
+
+    /// `requires_native_entry`: an owned adapter, or `SERVICE_PARK`.
+    fn requires_native_entry(s: &Record) -> bool {
+        s.owner == Some(Owner::Adapter)
+            || (s.service_park && !mutant::is(Mutant::NativeEntryMissesServicePark))
+    }
+
+    /// Every clear of `SERVICE_PARK` (the resume's `consume_service_park`
+    /// and the park's rollback) restores the owner's generation, as
+    /// `end_retained_wait` does.
+    fn clear_flag(s: &mut Record) {
+        s.service_park = false;
+        if !mutant::is(Mutant::FlagClearKeepsParkGeneration) {
+            s.generation_paired = true;
         }
     }
 
     /// The park's rollback: unlink and clear the flag.
     fn unpark(s: &mut Record) {
         s.service_linked = false;
-        s.service_park = false;
+        Self::clear_flag(s);
+    }
+
+    /// The terminal retires (`retire_terminal_metadata_operation`,
+    /// `retire_cancelled_anonymous_operation`), gated on `SERVICE_PARK`
+    /// (G3). The anonymous-edit retire recognises its token only on its
+    /// own generation.
+    fn retire(s: &mut Record) {
+        if s.service_park && !mutant::is(Mutant::RetireIgnoresServicePark) {
+            return;
+        }
+        match s.owner {
+            Some(Owner::Metadata) => {
+                s.owner = None;
+                s.closing_settled = true;
+                s.owner_done = true;
+            }
+            Some(Owner::Receipt) if s.generation_paired => {
+                s.owner = None;
+                s.closing_settled = true;
+                s.owner_done = true;
+            }
+            _ => {}
+        }
     }
 
     fn consume(s: &mut Record) -> Result<(), Violation> {
@@ -372,22 +528,22 @@ impl ServicePark {
 
     /// `settle_closing_slot` on the owner's slot, after the service ended:
     /// a receipt is dropped, an adapter is cancelled under its backing lock.
+    /// It reads no service state: service-ends-first is the callers'
+    /// order, checked in [`Protocol::check`].
     fn settle_slot(&self, s: &mut Record, why: Closing) -> Result<Class, Violation> {
-        if s.service_park || s.service_linked {
-            return Err(Violation::SettleUnderService);
-        }
         s.owner_done = true;
+        s.closing_settled = true;
         match s.owner {
             Some(Owner::Adapter) => {
                 s.phase = Phase::Releasing(why);
                 return Ok(Class::Done);
             }
-            Some(Owner::Receipt)
-                if !(why == Closing::ClosedGate && mutant::is(Mutant::ClosedGateKeepsReceipt)) =>
-            {
-                s.owner = None;
-            }
-            Some(Owner::Receipt) | None => {}
+            Some(Owner::Receipt | Owner::Metadata)
+                if why == Closing::ClosedGate && mutant::is(Mutant::ClosedGateKeepsReceipt) => {}
+            // The replay receipt is recognised only on its own generation.
+            Some(Owner::Receipt) if !s.generation_paired => {}
+            Some(Owner::Receipt | Owner::Metadata) => s.owner = None,
+            None => {}
         }
         self.after_settle(s, why)
     }
@@ -461,6 +617,23 @@ pub(super) enum Op {
     Defer,
     /// The address space's release wakes the retained deferral.
     Requeue,
+    /// A woken, flagged, unlinked service yields its checkpoint
+    /// (`yield_service_checkpoint_as`): `SERVICE_PARK` kept, the record
+    /// Queued, the owner's handback kept (G1).
+    Yield,
+    /// A timed service park's deadline.
+    Expire,
+    /// The host `Cancelled` claim on a cancelled service-parked record:
+    /// it unlinks, then `publish` runs the terminal retires (G3).
+    HostCancel,
+    /// A woken service with no free slot: `hand_parked_to_host`.
+    HandToHost,
+    /// The deferred completion places the handed-off record: back to the
+    /// ring when `requires_native_entry`, else the host resumes it.
+    Place,
+    /// A host request (a group stop) on the Parked record: refused and
+    /// published in `host_wanted` while `SERVICE_PARK` is set.
+    HostClaim,
 }
 
 impl Protocol for ServicePark {
@@ -477,13 +650,22 @@ impl Protocol for ServicePark {
         Record {
             phase: Phase::Running,
             owner: self.0.owner(),
-            owner_wake_clobbered: false,
+            handback: Handback::Owner,
+            owner_expired: false,
+            service_expired: false,
+            generation_paired: true,
+            closing_settled: false,
+            yields: 0,
+            host_cancelled: false,
+            on_host: false,
+            hands: 0,
+            host_wanted: false,
+            host_claims: 0,
             owner_done: false,
             owner_settled: false,
             service_park: false,
             service_linked: false,
             retained: false,
-            second_link: false,
             cancelled: false,
             completed: false,
             prepared: false,
@@ -521,18 +703,43 @@ impl Protocol for ServicePark {
                 out.push(Op::Abort);
                 out.push(Op::Fail);
             }
-            Phase::Taken if s.completed => {
-                out.push(Op::Resume);
-                if s.defers == 0 && !s.retained && s.service_park && !s.service_linked {
+            Phase::Taken => {
+                if s.on_host {
+                    // The host owns the record until its placement.
+                } else if s.completed || s.service_expired {
+                    out.push(Op::Resume);
+                } else {
+                    out.push(Op::Park);
+                    if s.rewaits == 0 && !s.retained {
+                        out.push(Op::Rewait);
+                    }
+                    out.push(Op::Fail);
+                }
+                // Woken and flagged (by a completion, a signal, a cancel or
+                // an expiry), not yet resumed.
+                let woken = s.service_park && !s.service_linked && !s.retained && !s.on_host;
+                if woken && s.defers == 0 {
                     out.push(Op::Defer);
                 }
-            }
-            Phase::Taken => {
-                out.push(Op::Park);
-                if s.rewaits == 0 {
-                    out.push(Op::Rewait);
+                if woken && s.yields == 0 {
+                    out.push(Op::Yield);
                 }
-                out.push(Op::Fail);
+                let plain = matches!(self.1, Service::Plain);
+                if woken && s.hands == 0 && plain {
+                    out.push(Op::HandToHost);
+                }
+                if s.on_host {
+                    out.push(Op::Place);
+                }
+                if matches!(self.1, Service::Timed) && s.service_linked && !s.service_expired {
+                    out.push(Op::Expire);
+                }
+                if s.cancelled && s.service_park && !s.host_cancelled {
+                    out.push(Op::HostCancel);
+                }
+                if plain && !s.cancelled && s.service_park && s.host_claims == 0 {
+                    out.push(Op::HostClaim);
+                }
             }
             Phase::Completing => {
                 out.push(Op::Finish);
@@ -589,6 +796,8 @@ impl Protocol for ServicePark {
             Op::Unlock => HOLDER,
             Op::Interrupt => SIGNALLER,
             Op::Requeue => EDITOR,
+            Op::Expire => TIMER,
+            Op::HostCancel | Op::Place | Op::HostClaim => HOST,
             _ => MEMBER,
         }
     }
@@ -598,7 +807,9 @@ impl Protocol for ServicePark {
             Op::Complete => OpKind::Finish(Effects::publish(SERVICE)),
             Op::Unlock => OpKind::Finish(Effects::publish(BACKING)),
             Op::Requeue => OpKind::Finish(Effects::publish(SPACE)),
-            Op::Interrupt | Op::Cancel => OpKind::Commit(Effects::publish(SERVICE)),
+            Op::Interrupt | Op::Cancel | Op::Expire | Op::HostCancel | Op::Place => {
+                OpKind::Commit(Effects::publish(SERVICE))
+            }
             Op::Drain => OpKind::Commit(Effects::publish(DRAIN)),
             _ => OpKind::Begin,
         }
@@ -617,18 +828,24 @@ impl Protocol for ServicePark {
                 Class::Done
             }
             Op::Take => {
-                if s.owner.is_some() && mutant::is(Mutant::ParkRefusesOccupiedOwner) {
+                // `park_service_rechecked`'s admission: no link and no
+                // `SERVICE_PARK` (one-link). A refusal is `Occupied`, which
+                // the service reads as a broken invariant. The mutant adds
+                // the shared-slot admission's `has_object_operation()`.
+                let occupied = Self::link_owner(s) != LinkOwner::Unlinked
+                    || s.service_park
+                    || (mutant::is(Mutant::ParkRefusesOccupiedOwner) && s.owner.is_some());
+                if occupied {
                     return Ok(Class::Broken);
                 }
                 if s.owner.is_some() && mutant::is(Mutant::ParkTakesOwnerSlot) {
                     s.owner = None;
                 }
-                if s.service_park || s.service_linked || s.retained {
-                    s.second_link = true;
-                }
                 // The park's probe consumes a completion already
-                // acknowledged: no link then, the flag still set.
+                // acknowledged: no link then, the flag still set. The park
+                // stores its queue's generation (`object.generation`).
                 s.service_park = true;
+                s.generation_paired = false;
                 s.service_linked = !s.completed;
                 s.phase = Phase::Taken;
                 Class::Done
@@ -644,9 +861,11 @@ impl Protocol for ServicePark {
                 if !s.service_park {
                     return Err(Violation::LinkOwnerLost);
                 }
-                // `consume_service_park`, then the row's removal mints its
+                // `consume_service_park` (it consumes `SERVICE_EXPIRED` and
+                // restores the generation), then the row's removal mints its
                 // obligation.
-                s.service_park = false;
+                Self::clear_flag(s);
+                s.service_expired = false;
                 if mutant::is(Mutant::ResumeConsumesOwner) {
                     s.owner = None;
                 }
@@ -657,6 +876,67 @@ impl Protocol for ServicePark {
             Op::Defer => {
                 s.retained = true;
                 s.defers += 1;
+                Class::Done
+            }
+            Op::Yield => {
+                // The service's requeue keeps the owner's handback, as
+                // `publish_retained_park` does; `requeue_resumed` stores
+                // `Resumed`.
+                if mutant::is(Mutant::YieldWritesOwnerHandback) {
+                    s.handback = Handback::Resumed;
+                }
+                s.yields += 1;
+                Class::Done
+            }
+            Op::Expire => {
+                s.service_linked = false;
+                if s.service_park && !mutant::is(Mutant::ExpireSetsOwnerExpired) {
+                    s.service_expired = true;
+                } else {
+                    s.owner_expired = true;
+                }
+                Self::mark_woken(s, Handback::Timeout);
+                Self::publish(s, ledger)?;
+                Class::Done
+            }
+            Op::HostCancel => {
+                // The host's `Cancelled` claim unlinks (`lib.rs:7149`), then
+                // `publish` runs both terminal retires. `Cancelled` is the
+                // one host store a service-parked record takes.
+                s.host_cancelled = true;
+                s.service_linked = false;
+                s.handback = Handback::Cancelled;
+                Self::retire(s);
+                Self::publish(s, ledger)?;
+                Class::Done
+            }
+            Op::HandToHost => {
+                s.on_host = true;
+                s.hands += 1;
+                Class::Done
+            }
+            Op::Place => {
+                s.on_host = false;
+                if !Self::requires_native_entry(s) {
+                    // The host resumes it as a user return: the service's
+                    // row and its owner's operation are left behind.
+                    s.handback = Handback::Resumed;
+                    s.held = false;
+                    s.phase = Phase::Released;
+                }
+                Self::publish(s, ledger)?;
+                Class::Done
+            }
+            Op::HostClaim => {
+                // `claim_for_host_inner`'s Parked arm: refused while
+                // `SERVICE_PARK` is set, and the request is published in
+                // `host_wanted` for the owner's checkpoint.
+                s.host_claims += 1;
+                if s.service_park && !mutant::is(Mutant::HostClaimTakesServicePark) {
+                    s.host_wanted = true;
+                } else {
+                    s.handback = Handback::GroupStop;
+                }
                 Class::Done
             }
             Op::Requeue => {
@@ -794,7 +1074,7 @@ impl Protocol for ServicePark {
             }
             Op::Interrupt => {
                 s.interrupted = true;
-                Self::wake_service(s);
+                Self::wake_service(s, Handback::Woken);
                 Self::publish(s, ledger)?;
                 Class::Done
             }
@@ -865,7 +1145,16 @@ impl Protocol for ServicePark {
                 } else {
                     self.0.owner()
                 };
-                if s.owner != expected || s.service_park || s.service_linked {
+                // The owner's rerun finds its exact operation, its replay
+                // token on its own generation, and its own interruption.
+                let token_lost = s.owner == Some(Owner::Receipt) && !s.generation_paired;
+                if s.owner != expected
+                    || token_lost
+                    || s.handback != Handback::Owner
+                    || s.owner_expired
+                    || s.service_park
+                    || s.service_linked
+                {
                     return Err(Violation::Stranded);
                 }
                 s.owner_done = true;
@@ -874,9 +1163,19 @@ impl Protocol for ServicePark {
                 Class::Done
             }
             Op::Cancel => {
-                if mutant::is(Mutant::WakerReadsOwnerSlot) && s.phase == Phase::Taken {
-                    // The owner's slot never names the service.
-                    return Ok(Class::Broken);
+                // `cancel_service`'s `is_anonymous_edit` arm: production asks
+                // the link's owner first; the mutant pairs the owner's
+                // replay token with the service's link (the same address
+                // space key) and host-claims it as an edit park.
+                if mutant::is(Mutant::CancelPairsOwnerTokenWithLink)
+                    && s.owner == Some(Owner::Receipt)
+                    && s.service_linked
+                {
+                    s.cancelled = true;
+                    s.service_linked = false;
+                    s.handback = Handback::Signal;
+                    Self::publish(s, ledger)?;
+                    return Ok(Class::Done);
                 }
                 if mutant::is(Mutant::CancelReaderMissesService)
                     && s.phase == Phase::Taken
@@ -896,14 +1195,22 @@ impl Protocol for ServicePark {
                 if matches!(self.1, Service::LosingExec) {
                     s.foreign_exec = true;
                 }
-                Self::wake_service(s);
+                // `wake_service_park` requires `LinkOwner::Service`: a
+                // retained deferral's link is not the service's to wake,
+                // and a link read as the owner's fails the waker's
+                // identity compare (`Stale`).
+                match Self::link_owner(s) {
+                    LinkOwner::Service => Self::wake_service(s, Handback::Woken),
+                    LinkOwner::Owner => return Ok(Class::Broken),
+                    LinkOwner::Retained | LinkOwner::Unlinked => {}
+                }
                 Self::publish(s, ledger)?;
                 Class::Done
             }
             Op::Complete => {
                 s.completed = true;
                 s.prepared = self.1.is_exec() && !s.cancelled;
-                Self::wake_service(s);
+                Self::wake_service(s, Handback::Woken);
                 Self::publish(s, ledger)?;
                 Class::Done
             }
@@ -921,13 +1228,18 @@ impl Protocol for ServicePark {
     }
 
     fn check(&self, s: &Record) -> Result<(), Violation> {
-        if s.second_link {
-            return Err(Violation::SecondLink);
-        }
         // Until its own owner settles it, the owner's slot and wake state
-        // are exactly as the service found them.
-        if !s.owner_done && (s.owner != self.0.owner() || s.owner_wake_clobbered) {
+        // are exactly as the service found them. A cancelled group's host
+        // `Cancelled` store is the one exception: the owner's value is moot.
+        let handback_kept =
+            s.handback == Handback::Owner || (s.cancelled && s.handback == Handback::Cancelled);
+        if !s.owner_done && (s.owner != self.0.owner() || !handback_kept || s.owner_expired) {
             return Err(Violation::OwnerTouched);
+        }
+        // service-ends-first: no closing owner settles the owner's slot
+        // while the service owns the record.
+        if s.closing_settled && (s.service_park || s.service_linked) {
+            return Err(Violation::SettleUnderService);
         }
         if matches!(
             s.phase,
@@ -951,7 +1263,6 @@ impl Protocol for ServicePark {
     fn invariant(&self, violation: &Violation) -> &'static str {
         match violation {
             Violation::OwnerTouched => "owner-untouched",
-            Violation::SecondLink => "one-link",
             Violation::LinkOwnerLost => "link-owner",
             Violation::SettleUnderService => "service-ends-first",
             Violation::Stranded => "owner-rerun",
@@ -980,7 +1291,14 @@ const CONTENDED: Start = Start::Adapter {
     contended: true,
 };
 
-const STARTS: [Start; 5] = [ADAPTER, REFUSED, CONTENDED, Start::Replay, Start::Empty];
+const STARTS: [Start; 6] = [
+    ADAPTER,
+    REFUSED,
+    CONTENDED,
+    Start::Replay,
+    Start::Metadata,
+    Start::Empty,
+];
 
 /// An exec's carrier result is never an adapter refusal.
 const EXEC_STARTS: [Start; 4] = [ADAPTER, CONTENDED, Start::Replay, Start::Empty];
@@ -1003,6 +1321,11 @@ fn instances() -> Vec<ServicePark> {
         STARTS
             .into_iter()
             .map(|start| ServicePark(start, Service::FollowOn)),
+    );
+    all.extend(
+        [ADAPTER, Start::Replay, Start::Empty]
+            .into_iter()
+            .map(|start| ServicePark(start, Service::Timed)),
     );
     all
 }
@@ -1036,9 +1359,9 @@ fn the_service_park_protocol_is_live_and_never_touches_the_owners_slot() {
 
 /// Each instance's distinct states, explored to closure, in [`instances`]
 /// order. A pin.
-const SERVICE_PARK_STATES: [usize; 22] = [
-    1132, 1068, 2264, 1066, 1066, 134, 268, 120, 120, 146, 280, 132, 132, 134, 268, 120, 120, 2856,
-    2668, 5712, 2666, 2666,
+const SERVICE_PARK_STATES: [usize; 27] = [
+    45096, 42184, 90192, 42182, 42182, 42182, 572, 1144, 522, 522, 596, 1168, 546, 546, 572, 1144,
+    522, 522, 15965, 14957, 31930, 14955, 14955, 14955, 51890, 47136, 47136,
 ];
 
 fn path_of(protocol: &ServicePark, ops: &[Op]) -> Vec<usize> {
@@ -1071,7 +1394,43 @@ fn replay_ok(protocol: &ServicePark, ops: &[Op]) -> (Vec<crate::Step<Op>>, Recor
 #[test]
 fn each_closing_owner_settles_the_slot_after_the_service_ends() {
     use Op::*;
-    let cases: [(Start, Service, &[Op], Phase); 6] = [
+    let cases: [(Start, Service, &[Op], Phase); 8] = [
+        // G3: the host `Cancelled` claim under `SERVICE_PARK` retires
+        // nothing; the closing owner drops the metadata receipt after the
+        // service ends.
+        (
+            Start::Metadata,
+            Service::Plain,
+            &[
+                Publish,
+                Take,
+                Park,
+                Cancel,
+                HostCancel,
+                Complete,
+                Resume,
+                Finish,
+                TerminalRelease,
+            ],
+            Phase::Released,
+        ),
+        // G2: the resume restored the owner's generation, so the closing
+        // owner recognises the replay token under `exit_group`.
+        (
+            Start::Replay,
+            Service::Plain,
+            &[
+                Publish,
+                Take,
+                Park,
+                Cancel,
+                Complete,
+                Resume,
+                Finish,
+                TerminalRelease,
+            ],
+            Phase::Released,
+        ),
         (
             Start::Replay,
             Service::Exec { draining: false },
@@ -1160,6 +1519,7 @@ fn each_closing_owner_settles_the_slot_after_the_service_ends() {
             !state.owed
                 && state.owner.is_none()
                 && !state.service_park
+                && state.generation_paired
                 && state.rows == state.discharges,
             "{start:?} {service:?}: {state:?}"
         );
@@ -1184,7 +1544,22 @@ fn each_closing_owner_settles_the_slot_after_the_service_ends() {
 #[test]
 fn every_non_terminal_ending_leaves_the_owner_its_operation_and_its_wake() {
     use Op::*;
-    let plain: [&[Op]; 5] = [
+    let plain: [&[Op]; 9] = [
+        // G1: a woken service's deferred yield keeps the owner's handback.
+        &[Publish, Take, Park, Complete, Yield, Resume, Finish, Rerun],
+        // C4 (b): a host group stop under the service waits in
+        // `host_wanted`.
+        &[
+            Publish, Take, HostClaim, Park, Complete, Resume, Finish, Rerun,
+        ],
+        // C4 (a): handed to the host, placed back on the ring.
+        &[
+            Publish, Take, Park, Complete, HandToHost, Place, Resume, Finish, Rerun,
+        ],
+        // The loosened `Defer`: a signal-woken service is deferred too.
+        &[
+            Publish, Take, Interrupt, Defer, Requeue, Park, Complete, Resume, Finish, Rerun,
+        ],
         &[Publish, Take, Park, Complete, Resume, Finish, Rerun],
         &[
             Publish, Take, Park, Complete, Resume, Repark, Take, Park, Complete, Resume, Finish,
@@ -1215,10 +1590,15 @@ fn every_non_terminal_ending_leaves_the_owner_its_operation_and_its_wake() {
             assert_eq!(state.phase, Phase::Rerun, "{start:?}: {trace:?}");
             assert_eq!(state.rows, state.discharges, "{start:?}: {trace:?}");
             assert!(
-                !state.owed && !state.owner_wake_clobbered && !state.service_park,
+                !state.owed
+                    && state.handback == Handback::Owner
+                    && !state.owner_expired
+                    && state.generation_paired
+                    && !state.service_park,
                 "{start:?}: {trace:?}"
             );
-            if ops.contains(&Defer) {
+            // The completion-woken deferral resumes Busy once, then succeeds.
+            if ops.contains(&Defer) && ops.iter().filter(|&&op| op == Resume).count() == 2 {
                 let resumes: Vec<Class> = trace
                     .iter()
                     .filter(|step| step.op == Resume)
@@ -1230,6 +1610,29 @@ fn every_non_terminal_ending_leaves_the_owner_its_operation_and_its_wake() {
                 );
             }
         }
+    }
+}
+
+/// A timed service park's expiry ends the service's wait, not the owner's:
+/// `SERVICE_EXPIRED` is consumed by the resume, and the owner reruns with
+/// its own handback and no `OBJECT_EXPIRED`.
+#[test]
+fn a_timed_service_park_expires_without_touching_the_owners_wake() {
+    use Op::*;
+    for start in [ADAPTER, Start::Replay, Start::Empty] {
+        let protocol = ServicePark(start, Service::Timed);
+        let (trace, state) = replay_ok(
+            &protocol,
+            &[Publish, Take, Park, Expire, Resume, Finish, Rerun],
+        );
+        assert_eq!(state.phase, Phase::Rerun, "{start:?}: {trace:?}");
+        assert!(
+            state.handback == Handback::Owner
+                && !state.owner_expired
+                && !state.service_expired
+                && state.generation_paired,
+            "{start:?}: {state:?}"
+        );
     }
 }
 
@@ -1266,9 +1669,10 @@ fn each_review_p0_is_killed_in_the_link_only_shape() {
             plain,
             InvariantId::I5,
         ),
+        (Mutant::WakerReadsOwnerSlot, ADAPTER, plain, InvariantId::I5),
         (
             Mutant::WakerReadsOwnerSlot,
-            Start::Empty,
+            Start::Replay,
             plain,
             InvariantId::I5,
         ),
@@ -1388,7 +1792,7 @@ fn each_review_p0_is_killed_in_the_link_only_shape() {
             Service::FollowOn,
             one("terminal-release"),
         ),
-        (Mutant::ReparkKeepsLink, ADAPTER, plain, one("one-link")),
+        (Mutant::ReparkKeepsLink, ADAPTER, plain, InvariantId::I5),
         (Mutant::ErrorLeavesRow, ADAPTER, plain, one("one-discharge")),
         (
             Mutant::WakeWritesOwnerHandback,
@@ -1431,6 +1835,78 @@ fn each_review_p0_is_killed_in_the_link_only_shape() {
             Start::Replay,
             ready,
             one("service-ends-first"),
+        ),
+        (
+            Mutant::YieldWritesOwnerHandback,
+            ADAPTER,
+            plain,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::YieldWritesOwnerHandback,
+            Start::Replay,
+            Service::FollowOn,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::FlagClearKeepsParkGeneration,
+            Start::Replay,
+            plain,
+            one("owner-rerun"),
+        ),
+        (
+            Mutant::FlagClearKeepsParkGeneration,
+            Start::Replay,
+            ready,
+            one("successor-clean"),
+        ),
+        (
+            Mutant::ExpireSetsOwnerExpired,
+            ADAPTER,
+            Service::Timed,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::ExpireSetsOwnerExpired,
+            Start::Empty,
+            Service::Timed,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::RetireIgnoresServicePark,
+            Start::Metadata,
+            plain,
+            one("service-ends-first"),
+        ),
+        (
+            Mutant::RetireIgnoresServicePark,
+            Start::Metadata,
+            Service::FollowOn,
+            one("service-ends-first"),
+        ),
+        (
+            Mutant::CancelPairsOwnerTokenWithLink,
+            Start::Replay,
+            plain,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::NativeEntryMissesServicePark,
+            Start::Empty,
+            plain,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::NativeEntryMissesServicePark,
+            Start::Replay,
+            plain,
+            one("owner-untouched"),
+        ),
+        (
+            Mutant::HostClaimTakesServicePark,
+            ADAPTER,
+            plain,
+            one("owner-untouched"),
         ),
     ];
     for which in Mutant::ALL {
