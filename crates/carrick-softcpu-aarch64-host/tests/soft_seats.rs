@@ -216,7 +216,7 @@ where
         .and_then(AddressSpace::with_syscall_mailbox_arena)
         .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
         .expect("finalize the witness image");
-    let engine = SoftAarch64Vmm::bring_up_with_executor(&image, None, None, executor)
+    let engine = SoftAarch64Vmm::bring_up_with_spawnable_executor(&image, None, None, executor)
         .expect("soft carrier bring-up");
     let bytes: Vec<u8> = wait.iter().flat_map(|word| word.to_le_bytes()).collect();
     use carrick_hal::GuestVmBackend as _;
@@ -398,4 +398,29 @@ fn each_soft_seat_reads_its_own_affinity() {
         "vCPU 1 expected Halt, got {exit1:?}"
     );
     assert_eq!(vcpu1.get_reg(Reg::X(0)).unwrap(), 0x8000_0001);
+}
+
+#[test]
+fn add_vcpu_refuses_past_soft_vcpu_members() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_IDLE], TerminatorExecutor);
+    let mut seated = Vec::with_capacity(carrick_softmmu::SOFT_VCPU_MEMBERS - 1);
+    for _ in 1..carrick_softmmu::SOFT_VCPU_MEMBERS {
+        seated.push(
+            engine
+                .backend_mut_for_persistent_factory()
+                .add_vcpu()
+                .expect("seat sibling vCPU within SOFT_VCPU_MEMBERS"),
+        );
+    }
+    let err = match engine.backend_mut_for_persistent_factory().add_vcpu() {
+        Ok(_) => panic!("expected slot exhaustion past SOFT_VCPU_MEMBERS"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("soft carrier: every vCPU slot is seated"),
+        "unexpected error: {err:?}"
+    );
+    drop(seated);
 }
