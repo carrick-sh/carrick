@@ -21,5 +21,8 @@ carrick-thread = { path = "../carrick-thread" }
 carrick-signal-linux = { path = "../carrick-signal-linux" }
 libc.workspace = true
 
-[package.metadata.carrick.test-lanes]
-lib = { lane = "manual", reason = "cfg(carrick_bsd_family): compiles empty on Linux; runs only in macOS/BSD `just test --workspace`, and no macOS or BSD CI lane runs it today (#3338)" }
+# A lib unit-test exemption (`just xtask test-lanes check`), kept out of
+# `test-lanes`, whose keys name test targets.
+[package.metadata.carrick.lib-lane]
+lane = "manual"
+reason = "cfg(carrick_bsd_family): compiles empty on Linux; runs only in macOS/BSD `just test --workspace`, and no macOS or BSD CI lane runs it today (#3338)"

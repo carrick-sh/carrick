@@ -7,8 +7,10 @@
 #       carrick-x86-cpl0 line from .github/workflows/ci.yml;
 #       `just xtask test-lanes check` (which must exit non-zero without that
 #       line) silently exits 0 instead.
-#   M3: in resolve(), accept `lib` without validating its value;
+#   M3: in resolve(), accept a `lib-lane` table without validating it;
 #       lib_exemption_needs_manual_and_a_reason must fail.
+#   M4: in resolve(), skip a `lib` key inside `test-lanes` (the shape the
+#       receipted baseline's xtask refuses); the same test must fail.
 set -uo pipefail
 
 repo=$(git rev-parse --show-toplevel)
@@ -49,22 +51,16 @@ mutate() {
         ;;
     M3)
         replace \
-            '                if key == "lib" {
-                    let valid = value.as_object().is_some_and(|table| {
-                        table.get("lane").and_then(Value::as_str) == Some("manual")
-                            && table
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .is_some_and(|r| !r.trim().is_empty())
-                    });
-                    if !valid {
-                        errors.push(format!(
-                            "{name}: test-lanes.lib must be {{ lane = \"manual\", reason }} with a non-empty reason"
-                        ));
-                    }
-                    continue;
-                }' \
-            '                if key == "lib" { continue; }'
+            '            let valid = lib.as_object().is_some_and(|table| {' \
+            '            let valid = lib.as_object().is_some() || lib.as_object().is_some_and(|table| {'
+        ;;
+    M4)
+        replace \
+            '            for (key, value) in declared {
+                let parsed' \
+            '            for (key, value) in declared {
+                if key == "lib" { continue; }
+                let parsed'
         ;;
     *)
         echo "unknown mutant $1" >&2
@@ -82,7 +78,7 @@ mutate() {
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4); fi
 for m in "${mutants[@]}"; do
     git -C "$repo" checkout -- "$file" "$ci"
     mutate "$m" || { status=1; continue; }
