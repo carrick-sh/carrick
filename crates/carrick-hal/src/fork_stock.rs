@@ -2973,6 +2973,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         true
     }
 
+    /// Test support: shrink the lifecycle stock to `keep` reusable records
+    /// and no reserve, before any loan, so a witness reaches the record bound
+    /// with a few live tasks instead of the production count. The withdrawn
+    /// records are never issued.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_keep_lifecycles(&mut self, keep: usize) -> Result<(), ForkStockServiceError> {
+        if self.counters.loans != 0 || self.pending.iter().any(Option::is_some) {
+            return Err(ForkStockServiceError::InvalidRecord);
+        }
+        self.lifecycle_reserve = LifecycleReserve::EMPTY;
+        self.lifecycles.truncate(keep);
+        Ok(())
+    }
+
     /// Last refusal retained for a carrier's structured run report.
     pub fn admission_refusal(&self) -> Option<ForkAdmissionRefusal> {
         self.last_refusal.clone()

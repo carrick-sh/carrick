@@ -31,7 +31,7 @@ libc.workspace = true
 static_assertions = "1"
 
 [features]
-test-support = ["dep:carrick-kernel"]
+test-support = ["dep:carrick-kernel", "carrick-hal/test-support"]
 
 [dependencies.carrick-kernel]
 path = "../carrick-kernel"

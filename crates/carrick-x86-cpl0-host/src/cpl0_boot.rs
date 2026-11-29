@@ -6062,6 +6062,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         Ok(custody.fork_stock.table_capacity())
     }
 
+    /// Shrink the fork lifecycle stock to `keep` records and no reserve
+    /// before the first fork, so a witness reaches the record bound (#3205).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_keep_fork_lifecycles(&self, keep: usize) -> Result<(), TrapError> {
+        let mut custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        custody
+            .fork_stock
+            .fixture_keep_lifecycles(keep)
+            .map_err(|e| fail(format!("keep fork lifecycles: {e:?}")))
+    }
+
     /// Run `body` (a CPU's run, no crossing service) while the host holds
     /// the one quarantined fork child's reservation root under physical
     /// custody, as a cross-MM owed-return settlement does. A crossing

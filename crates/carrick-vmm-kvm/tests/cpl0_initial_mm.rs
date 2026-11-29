@@ -654,6 +654,160 @@ fn production_fault_parked_on_a_quarantined_child_wakes_past_a_notification_borr
     quarantined_child_vacate_wakes_a_parked_fault(VacateContention::NotificationBorrower);
 }
 
+/// #3205: a fork whose only lifecycle record is held by a retired child that
+/// is still installed on its slot is contention, not exhaustion. The carrier
+/// keeps one record and no reserve. The parent (CPU 0) forks; the child
+/// (pinned to CPU 1) exits at once and CPU 1 is held stopped after its retire
+/// crossing, so the child is quarantined with the record. The parent's second
+/// fork must park on the stock's release, never answer a counted
+/// `Capacity(Lifecycle)` refusal (EAGAIN). Resuming CPU 1 alone must return
+/// the record at the slot vacate and wake the fork, which then succeeds.
+#[test]
+#[ignore = "red until #3205: a fork answers EAGAIN while a quarantined child holds the record"]
+fn production_fork_parked_on_a_quarantined_childs_lifecycle_record_succeeds_after_vacate() {
+    use carrick_sched_core::Claim;
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_quarantined_child_lifecycle_shortage.S");
+    let (parts, root_tid, _dispatcher) = native_exit_workers_in(&elf, None, None, false);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    factory
+        .fixture_keep_fork_lifecycles(1)
+        .expect("leave the carrier one lifecycle record");
+    let child_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let cpu0 = carrick_guest_arch::CpuId::new(0);
+    let cpu1 = carrick_guest_arch::CpuId::new(1);
+    let mut parent = factory.claim(0).expect("root executor");
+    let mut child = factory.claim(1).expect("peer executor");
+    let task = root.binding().task();
+    parent.cpu_mut().load(root).expect("load root");
+    let counters = || factory.fork_stock_counters().expect("fork stock counters");
+    let waiters = || {
+        factory
+            .fork_stock_release_waiters()
+            .expect("release waiters")
+    };
+
+    // 1. The first fork takes the one record.
+    run_to_marker(&mut parent, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(child_tid, cpu1)
+        .expect("pin child to CPU 1");
+
+    // 2. The child exits; hold CPU 1 stopped after its retire crossing, so
+    //    the child is quarantined with the record and still installed.
+    let mut retired = false;
+    for _ in 0..4096 {
+        let exit = child.fixture_run_idle_peer().expect("child run");
+        match &exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                let port = *port;
+                assert!(
+                    child
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("child doorbell")
+                        .is_none()
+                );
+                if port == carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT {
+                    retired = true;
+                    break;
+                }
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected child exit before retire: {other:?}"),
+        }
+    }
+    assert!(retired, "child reached its retire crossing");
+    let quarantined = counters();
+    assert_eq!(
+        (
+            quarantined.quarantined_children,
+            quarantined.returned_children
+        ),
+        (1, 0),
+        "the retire crossing quarantined the still-installed child: {quarantined:?}"
+    );
+
+    // 3. The second fork finds the record quarantined: it parks on the
+    //    stock's release, never a refusal.
+    run_until_idle_within(
+        4096,
+        &factory,
+        cpu0,
+        || {
+            let exit = parent
+                .fixture_run_loaded(task)
+                .expect("parent forks under the quarantine")
+                .exit;
+            if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                assert!(
+                    parent
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("parent doorbell")
+                        .is_none()
+                );
+            }
+            exit
+        },
+        || counters().capacity_refusals != 0,
+    );
+    let parked = counters();
+    assert_eq!(
+        (parked.capacity_refusals, parked.returned_children),
+        (0, 0),
+        "a quarantined child's lifecycle record is returnable: not now, never a \
+         refusal: {parked:?}; refusal {:?}",
+        factory.fork_admission_refusal()
+    );
+    assert_eq!(waiters(), 1, "the fork enrolled on the stock's release");
+    assert!(
+        matches!(
+            factory
+                .fixture_native_wait_state(root_tid)
+                .expect("parent wait")
+                .0,
+            Claim::Parked { .. }
+        ),
+        "the parent parked on the stock's release"
+    );
+
+    // 4. Resume only CPU 1: its slot vacate returns the record and wakes the
+    //    parked fork.
+    run_until_idle_within(
+        4096,
+        &factory,
+        cpu1,
+        || {
+            let exit = child.fixture_run_idle_peer().expect("child vacate");
+            if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                assert!(
+                    child
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("child vacate doorbell")
+                        .is_none()
+                );
+            }
+            exit
+        },
+        || false,
+    );
+    let vacated = counters();
+    assert_eq!(
+        (waiters(), vacated.returned_children),
+        (0, 1),
+        "the child's slot vacate returned its record and woke the fork: {vacated:?}"
+    );
+
+    // 5. The fork reruns its loan and succeeds (marker 2 checks %r12 > 0).
+    run_to_marker(&mut parent, task, 2, &factory);
+    let done = counters();
+    assert_eq!(
+        (done.loans, done.capacity_refusals),
+        (2, 0),
+        "both forks were loaned, none refused: {done:?}"
+    );
+}
+
 /// What contends with the quarantined child's last slot vacate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VacateContention {
