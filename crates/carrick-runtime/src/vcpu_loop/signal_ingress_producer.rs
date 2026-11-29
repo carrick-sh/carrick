@@ -19,26 +19,81 @@ pub(crate) struct HostIngressTarget {
     process_birth: carrick_core_abi::BirthSerial,
 }
 
+/// The control slot a ring member's owner actually reads, for one exact
+/// execution binding (#3258). The ingress record names the zone record that
+/// control committed, so a target built from any other slot (the host
+/// thread's arena slot on x86) would name no ring owner at all.
+#[derive(Clone, Copy)]
+pub(crate) struct RingOwnerControl<'a> {
+    binding: ExecutionBinding,
+    control: &'a carrick_personality_linux::abi::thread::ThreadControlSlot,
+}
+
+impl<'a> RingOwnerControl<'a> {
+    /// Lanes whose host thread control is the ring's own storage: the
+    /// carrier maps the arena slot into the guest's dynamic metadata
+    /// (`CarrierLifecycleMappings`, HVF and the soft AArch64 carrier), so the
+    /// owner registration commits on this very slot.
+    pub(crate) fn shared_host_slot(
+        context: &'a carrick_kernel::kernel::KernelContext,
+    ) -> Option<Self> {
+        Some(Self {
+            binding: context_binding(context)?,
+            control: context.thread().control_slot(),
+        })
+    }
+
+    /// The x86 CPL0 lane: the ring member's control lives in retained
+    /// supervisor metadata, authenticated by the carrier.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    pub(crate) fn retained(
+        owner: carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
+    ) -> Self {
+        Self {
+            binding: owner.binding(),
+            control: owner.control(),
+        }
+    }
+}
+
+/// The exact execution binding of a context's thread, if it is issued.
+fn context_binding(context: &carrick_kernel::kernel::KernelContext) -> Option<ExecutionBinding> {
+    let thread = context.thread();
+    let execution_generation = thread.execution_state().generation()?;
+    let binding = ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(thread.key().tid.raw() as u64),
+        generation: carrick_core_abi::SnapshotGeneration::from_raw(execution_generation.raw()),
+        mm: carrick_core_abi::EntryMmKey::from_raw(context.shared().mm().id().raw()),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(
+            thread.key().serial.raw(),
+        ),
+    };
+    binding.issued().then_some(binding)
+}
+
 impl HostIngressTarget {
+    /// A lane whose host slot is the ring's own (see
+    /// [`RingOwnerControl::shared_host_slot`]).
     pub(crate) fn from_context(context: &carrick_kernel::kernel::KernelContext) -> Option<Self> {
+        Self::for_ring_owner(context, RingOwnerControl::shared_host_slot(context)?)
+    }
+
+    /// The target for `context`'s thread, through the control its ring owner
+    /// uses. The owner's binding must be this exact thread's: a different
+    /// task loaded on the CPU, or a stale generation, names no target.
+    pub(crate) fn for_ring_owner(
+        context: &carrick_kernel::kernel::KernelContext,
+        owner: RingOwnerControl<'_>,
+    ) -> Option<Self> {
         if !context.lifecycle_page().gate().serves_ring() {
             return None;
         }
         let thread = context.thread();
-        let execution_generation = thread.execution_state().generation()?;
-        let tid = thread.key().tid;
-        let binding = ExecutionBinding {
-            task: carrick_core_abi::EntryTaskKey::from_raw(tid.raw() as u64),
-            generation: carrick_core_abi::SnapshotGeneration::from_raw(execution_generation.raw()),
-            mm: carrick_core_abi::EntryMmKey::from_raw(context.shared().mm().id().raw()),
-            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(
-                thread.key().serial.raw(),
-            ),
-        };
-        if !binding.issued() {
+        let binding = context_binding(context)?;
+        if owner.binding != binding {
             return None;
         }
-        let control = thread.control_slot();
+        let control = owner.control;
         if !control.native_signal_owner() {
             return None;
         }
@@ -51,6 +106,11 @@ impl HostIngressTarget {
             ),
             process_birth: carrick_core_abi::BirthSerial::of_task(context.task().key().serial),
         })
+    }
+
+    /// The host bridge's registry key for this target's thread.
+    pub(crate) const fn bridge_thread(self) -> carrick_hal::ThreadId {
+        self.bridge_thread
     }
 
     #[cfg(test)]

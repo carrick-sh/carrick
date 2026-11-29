@@ -2148,12 +2148,6 @@ impl crate::threaded_loop::HostBackend for HvfHostBackend {
         carrick_vmm_hvf::host_signal::install_default_handlers();
         Box::new(carrick_kernel::host_tty::TermiosRestoreGuard::new())
     }
-
-    fn start_pump_eagerly(&self) -> bool {
-        // Non-interactive runners start pump-free and request a pump lazily;
-        // interactive terminals keep prompt Ctrl-C delivery for busy guests.
-        carrick_kernel::host_tty::host_isatty(0) || carrick_kernel::host_tty::host_isatty(1)
-    }
 }
 
 /// Thin wrapper over the shared [`crate::threaded_loop::run_threaded_loop`] with

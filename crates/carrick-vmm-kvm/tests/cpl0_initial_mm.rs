@@ -5701,6 +5701,52 @@ fn loaded_lane_shutdown_kick_between_check_and_entry_is_sticky() {
     assert_eq!(outcome.run.exit_code, 7);
 }
 
+/// #3258: a host signal that became pending after the loaded lane's ingress
+/// publication, whose pump kick reached the lane before its kick was armed,
+/// must still reach the ring before the guest is entered. The hook runs after
+/// the arm and publishes the process-directed SIGTERM with no kick at all, as
+/// that lost kick leaves it. The root then sits in a ring-served `getppid`
+/// spin with no host exit, so only the pre-entry recheck can deliver it: the
+/// handler writes `T` and exits 0. Without the recheck the run never exits.
+#[test]
+fn loaded_lane_host_signal_pending_before_its_armed_entry_reaches_the_ring() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let elf =
+        native_exit_fixture("../../../carrick-cli/tests/fixtures/x86_signal_host_term_ring.S");
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let hook_calls = std::sync::Arc::clone(&calls);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = try_run_pool_fixture_with_loaded_pre_entry_hook(
+            &elf,
+            64,
+            64,
+            ROOT_AFFINITY_LOADED,
+            move |_, _| {
+                // Entry 1 starts the root; entry 2 follows its `R` write, so
+                // its handler is installed and only the spin remains.
+                if hook_calls.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                }
+            },
+        );
+        let _ = tx.send(result);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a host signal pending before the armed entry must reach the ring-bound root")
+        .expect("pending host signal run");
+    assert!(
+        calls.load(Ordering::Acquire) >= 2,
+        "the hook never published the signal"
+    );
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, &b"R\nT\n"[..])
+    );
+}
+
 /// #2962: a real reschedule whose kick stopped the loaded CPU inside CPL0
 /// supervisor code (after a crossing, before the guest returned to user
 /// space) must preempt there, not wait for the guest's next voluntary
