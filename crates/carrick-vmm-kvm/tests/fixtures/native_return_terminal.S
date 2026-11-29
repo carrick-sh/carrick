@@ -3,16 +3,67 @@
  * TERMINAL, so the return enters the process and the terminal owner takes
  * it. Linux kills every other thread of a group that calls exit_group;
  * none runs another user instruction (exit_group(2)).
- * Two live members: the worker reports ready, then waits inside
- * INJECT_WAIT_FOR_TERMINAL_REQUEST (in dispatch, before any process entry)
- * until the leader's exit_group has requested its terminal exit. The run
- * ends with the leader's status, 42. If the worker ever runs user code
- * again it loops in ring getppid; if the request never came it exits 66.
+ * The root forks a child group with two live members. The worker enters
+ * INJECT_WAIT_FOR_TERMINAL_REQUEST, which publishes its readiness from
+ * inside the wait (in dispatch, before any process entry) and holds it
+ * there until its terminal exit is requested. The leader polls that
+ * readiness, then calls exit_group(42), so the request lands while the
+ * worker is certainly inside that syscall. The root reaps the child, checks
+ * status 42, then reads back what the worker's own return of that syscall
+ * did (INJECT_QUERY_WINDOW_RETURN: 2 = entered the process).
+ * Exit 0: retired at that return. 64: that return took no process entry.
+ * 66: the terminal request never came (the worker exited 66). 67: no
+ * window return was recorded. 68: the child's status was not 42. 91: a
+ * syscall failed.
  */
+#define INJECT_QUERY_WINDOW_RETURN -406        /* 0x...fe6a */
 #define INJECT_WAIT_FOR_TERMINAL_REQUEST -405  /* 0x...fe6b */
+#define INJECT_TERMINAL_WAITER_READY -404      /* 0x...fe6c */
+#define WINDOW_SKIPPED 1
+#define WINDOW_ENTERED 2
 .global _start
 .text
 _start:
+    mov $57, %eax                 /* fork */
+    syscall
+    test %eax, %eax
+    jz child
+    js failure
+    mov %eax, %r12d
+    mov %eax, %edi
+    lea status(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $61, %eax                 /* wait4 */
+    syscall
+    cmp %r12d, %eax
+    jne failure
+    mov status(%rip), %eax
+    cmp $(66 << 8), %eax
+    je no_request
+    cmp $(42 << 8), %eax
+    jne bad_status
+    mov $INJECT_QUERY_WINDOW_RETURN, %rax
+    syscall
+    cmp $WINDOW_ENTERED, %rax
+    je success
+    cmp $WINDOW_SKIPPED, %rax
+    je skipped
+    mov $67, %edi
+    jmp exit
+skipped:
+    mov $64, %edi
+    jmp exit
+no_request:
+    mov $66, %edi
+    jmp exit
+bad_status:
+    mov $68, %edi
+    jmp exit
+success:
+    xor %edi, %edi
+    jmp exit
+child:
     mov $0x50f00, %edi            /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
     lea stack_top(%rip), %rsi
     xor %edx, %edx
@@ -22,15 +73,13 @@ _start:
     syscall
     test %rax, %rax
     jz worker
-    js failure
+    js child_failure
 wait_ready:
-    cmpl $1, ready(%rip)
-    je leader_exit
-    lea ready(%rip), %rdi
-    mov $128, %esi                /* FUTEX_WAIT_PRIVATE */
-    xor %edx, %edx
-    xor %r10d, %r10d
-    mov $202, %eax
+    mov $INJECT_TERMINAL_WAITER_READY, %rax
+    syscall
+    test %rax, %rax
+    jnz leader_exit
+    mov $24, %eax                 /* sched_yield */
     syscall
     jmp wait_ready
 leader_exit:
@@ -39,35 +88,35 @@ leader_exit:
     syscall
     ud2
 worker:
-    movl $1, ready(%rip)
-    lea ready(%rip), %rdi
-    mov $129, %esi                /* FUTEX_WAKE_PRIVATE */
-    mov $1, %edx
-    mov $202, %eax
-    syscall
     mov $INJECT_WAIT_FOR_TERMINAL_REQUEST, %rax
     syscall
     test %rax, %rax
-    jnz no_request
+    jnz worker_no_request
     /* Back in user code after the group closed: wrong. Stay in ring
-     * syscalls so a later checkpoint can still be observed. */
+     * syscalls so a later checkpoint can still retire it. */
 after_close:
     mov $110, %eax
     syscall
     jmp after_close
-no_request:
+worker_no_request:
     mov $66, %edi
+    mov $231, %eax
+    syscall
+    ud2
+child_failure:
+    mov $91, %edi
     mov $231, %eax
     syscall
     ud2
 failure:
     mov $91, %edi
+exit:
     mov $231, %eax
     syscall
     ud2
 .data
 .balign 8
-ready:
+status:
     .long 0
 .bss
 .balign 16

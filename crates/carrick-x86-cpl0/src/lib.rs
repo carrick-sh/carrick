@@ -146,17 +146,33 @@ mod test_support {
     /// Stay in this call's dispatch, before any process entry (no registry,
     /// graph or member lock is held), until a closing group has requested
     /// the calling member's terminal exit, then return 0: the member is
-    /// then certainly inside a syscall when a sibling's `exit_group` lands,
-    /// so its terminal retirement is owed at this syscall's return (#3229).
-    /// Returns 1 if no request arrives within the bound (about ten seconds).
+    /// then certainly inside this syscall when a sibling's `exit_group`
+    /// lands, so its terminal retirement is owed at this syscall's return,
+    /// whose outcome is recorded as a window return (#3229). Readiness is
+    /// published from inside the wait ([`INJECT_TERMINAL_WAITER_READY`]),
+    /// so the sibling cannot close the group before it. Returns 1 if no
+    /// request arrives within the bound (about ten seconds). The spin holds
+    /// its vCPU, so the sibling needs another: the KVM carrier has two.
     pub const INJECT_WAIT_FOR_TERMINAL_REQUEST: u64 = 0xffff_ffff_ffff_fe6b;
+    /// 1 once a member is inside `INJECT_WAIT_FOR_TERMINAL_REQUEST`, else 0.
+    pub const INJECT_TERMINAL_WAITER_READY: u64 = 0xffff_ffff_ffff_fe6c;
+    static TERMINAL_WAITER_READY: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    /// Control slot of the member waiting for its terminal request, or 0.
+    static TERMINAL_WINDOW_CONTROL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    /// Consume the armed terminal window for `control`.
+    pub fn take_terminal_window(control: &carrick_el1_abi::ThreadControlSlot) -> bool {
+        take_for(&TERMINAL_WINDOW_CONTROL, control)
+    }
 
     fn wait_for_terminal_request(
         binding: &carrick_el1::isa::x86::context::native::CpuBinding,
     ) -> Option<u64> {
-        // SAFETY: dispatch runs on the CPU that owns this task binding.
-        let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+        let task = arm_for(&TERMINAL_WINDOW_CONTROL, binding)?;
         let (page, control) = task.lifecycle_refs()?;
+        TERMINAL_WAITER_READY.store(true, Ordering::Release);
         for _ in 0..(1u64 << 28) {
             if control.terminal_requested(page) {
                 return Some(0);
@@ -1655,6 +1671,9 @@ mod test_support {
             }
             INJECT_QUERY_WINDOW_RETURN => Some(query_window_return()),
             INJECT_WAIT_FOR_TERMINAL_REQUEST => wait_for_terminal_request(binding),
+            INJECT_TERMINAL_WAITER_READY => {
+                Some(u64::from(TERMINAL_WAITER_READY.load(Ordering::Acquire)))
+            }
             INJECT_ROOT_BUSY_ONCE => {
                 carrick_core::mm::reservation::inject_root_busy_once().then_some(0)
             }
