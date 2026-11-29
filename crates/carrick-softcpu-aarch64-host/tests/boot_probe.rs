@@ -2222,6 +2222,97 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
     );
 }
 
+/// The bound on the #3352 two-thread row: a run still going after it has
+/// accepted a thread nothing executes (the hang), so the row fails with that
+/// diagnosis instead of holding the soft carrier lock until the job timeout.
+/// It never decides a pass: a passing run ends on its own, in seconds.
+const TWO_THREAD_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// #3352: the soft carrier has only the root's executor (no sibling vCPU,
+/// #1236 M2), so a thread `clone` the guest makes (musl `pthread_create`)
+/// is served in ring as a counted `EAGAIN` and the guest sees thread
+/// creation fail, never an accepted thread that never runs. Linux runs the
+/// thread (the native oracle, on Linux arm64 hosts). Red on main as the
+/// hang: the root parks in `pthread_join` and the row fails at its bound.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let user_elf = compile_static_musl_fixture("two_threads.rs", "two-threads");
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        let dir = tempfile::tempdir().expect("native oracle directory");
+        let path = dir.path().join("two-threads");
+        carrick_test_support::executable::write_executable_mode(&path, &user_elf, 0o755);
+        let native = std::process::Command::new(&path)
+            .output()
+            .expect("run the native oracle");
+        println!(
+            "two-threads: native status={} stdout={:?}",
+            native.status,
+            String::from_utf8_lossy(&native.stdout)
+        );
+        assert_eq!(
+            (native.status.code(), native.stdout.as_slice()),
+            (Some(0), b"joined value=0x5a\n".as_slice()),
+            "two-threads: the native oracle runs the thread"
+        );
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+            elf_bytes: &user_elf,
+            executable_path: "/two-threads",
+            argv: vec![b"/two-threads".to_vec()],
+            envp: Vec::new(),
+            rootfs_dir: None,
+            el1_elf_override: Some(&el1_elf),
+            max_syscalls: 4096,
+        };
+        let ended = carrick_softcpu_aarch64_host::run_single_process(&config).map(|run| {
+            (
+                run.exit_code,
+                run.terminating_fault.is_none(),
+                run.stdout,
+                run.counted_enosys,
+                carrick_softcpu_aarch64_host::sample_el1_served(&run.engine),
+            )
+        });
+        let _ = sender.send(ended);
+    });
+    let ended = match receiver.recv_timeout(TWO_THREAD_BOUND) {
+        Ok(ended) => ended,
+        Err(_) => {
+            // The carrier thread cannot be cancelled and owns the soft
+            // carrier's process-global state: end the binary, red.
+            println!(
+                "two-threads: HANG: no exit after {:?}; the root waits on a thread the soft carrier never runs (#3352)",
+                started.elapsed()
+            );
+            std::process::exit(101);
+        }
+    };
+    let (exit_code, no_fault, stdout, counted_enosys, served) =
+        ended.unwrap_or_else(|error| panic!("two-threads: the carrier failed: {error}"));
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    println!(
+        "two-threads: exit={exit_code} no_fault={no_fault} stdout={stdout:?} elapsed={:?} counted_enosys={counted_enosys:?} el1_served={served:?}",
+        started.elapsed()
+    );
+    assert!(no_fault, "two-threads: guest fault");
+    assert_eq!(
+        (exit_code, stdout.as_str()),
+        (11, "spawn refused errno=11\n"),
+        "two-threads: the guest sees EAGAIN from thread creation"
+    );
+    assert!(
+        served.iter().any(|&(nr, _, count)| nr == 220 && count == 1),
+        "two-threads: the ring served the one clone (220): {served:?}"
+    );
+}
+
 /// Run `tests/fixtures/read_only_alias.rs` in `shape` as the soft root
 /// through production dispatch, and natively when the host is Linux arm64
 /// (the oracle), and assert both print Linux's line: the store faults
