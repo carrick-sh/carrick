@@ -9,7 +9,7 @@
 //! feature); every hook is an empty inline function elsewhere, so guest
 //! images carry none of it.
 
-/// What one thread took since [`begin`].
+/// What one thread took since the probe's `begin`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Taken {
     /// Slot run-queue locks taken while this thread held a futex bucket.

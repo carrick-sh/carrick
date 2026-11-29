@@ -6897,7 +6897,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// A host futex wake of up to `count` waiters of `(mm, uaddr)` matching
     /// `bitset`. It consumes the bucket's `guard`: the whole wake is
     /// collected under that one hold into `Transferring` custody
-    /// ([`Self::collect_chain`]), so a racing waker can't split its count,
+    /// (`collect_chain`), so a racing waker can't split its count,
     /// and delivered only after the guard is dropped, so no run-queue, timer
     /// or completion lock, and none of the callbacks, runs while the bucket
     /// is held (#3191).
