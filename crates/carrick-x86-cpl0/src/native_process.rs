@@ -1236,10 +1236,19 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         unsafe {
             core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT, in("rax") &raw mut exchange, options(nostack));
         }
+        // A refused loan answers as its typed reply names it, like the
+        // AArch64 owner's stock crossing (#3231): a capacity limit EAGAIN,
+        // carrier memory ENOMEM, inventory "not now", stale or invalid
+        // custody as such. Each is counted by the census's stage row.
         let loan = exchange
             .take(request)
             .ok_or(NativeProcessError::Stale)?
-            .map_err(|_| NativeProcessError::Exhausted)?;
+            .map_err(|reply| {
+                refused(
+                    NativeForkStage::StockCrossing,
+                    NativeForkCause::StockReservation(reply),
+                )
+            })?;
         // The carrier never loans a record a live MM uses (the parent's is
         // charged to it), so this refusal is a carrier custody fault. It is
         // the one post-crossing error that keeps the loan: an abort would
