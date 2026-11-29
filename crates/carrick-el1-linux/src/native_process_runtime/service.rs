@@ -2928,6 +2928,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .root_generation(),
             );
         }
+        #[cfg(test)]
+        service_park_window::run(service_park_window::Window::PublishToRow);
         // The running record's slot decides the park's custody; nothing else
         // installs an operation on it while this lane holds it. Another
         // owner's operation is adopted, a replay receipt is borrowed, and
@@ -3212,7 +3214,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         let (token, custody) = self.take_preparation_operation(request)?;
         #[cfg(test)]
-        take_to_park_window::run();
+        service_park_window::run(service_park_window::Window::TakeToPark);
         let entry = match request.operation {
             _ if self
                 .runtime
@@ -3494,6 +3496,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // An adopted operation must still be installed and unlinked; a
         // minted token is consumed and must be this request's (#3247).
         let custody = self.service_custody()?;
+        self.exec_settled_custody = false;
         if carrick_core::wait::resume_service_park_operation(
             self.source.zone,
             self.source.slot,
@@ -3541,8 +3544,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // A finished service hands an adopted operation or a borrowed replay
         // receipt back to its owner with the interruption its wait ended
         // with (Codex P0-2 on #3256); one that parked again keeps its row
-        // and its custody.
+        // and its custody. A prepared exec already settled its custody
+        // before its close handoff, which may have given the record away:
+        // nothing is owed back to the old image (Codex P0-1 on e995a2a8e).
+        let exec_settled = core::mem::take(&mut self.exec_settled_custody);
         if result.is_ok()
+            && !exec_settled
             && custody.returns_to_owner()
             && !self.runtime.graph.lock().has_member_wait(&self.record)
             && carrick_core::wait::return_adopted_service_operation(
@@ -4609,6 +4616,39 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(NativeResume::NoPending)
     }
 
+    /// Past `ExecPrepared` the old image never returns to EL0: the successor
+    /// runs, or the process closes (a refused adoption is
+    /// `exec_past_no_return`). So settle what the old image's owner left on
+    /// the record now, while this lane still holds it and before the close
+    /// handoff can give it to the close owner: a borrowed replay receipt (a
+    /// caught signal's handler calling `execve` over an interrupted munmap,
+    /// #3043) is dropped, and an adopted IPC operation is cancelled through
+    /// the closing owner's cancel, which releases its endpoint pin. Nothing
+    /// returns custody afterwards (#3256 round 21, Codex P0-1).
+    #[inline(never)]
+    fn settle_exec_custody(
+        &mut self,
+        custody: ServiceParkCustody,
+    ) -> Result<(), NativeProcessError> {
+        if custody.is_adopted() {
+            self.settle_closing_adapter_operation(ClosingAdapterCustody::CancelInstalled)?;
+        }
+        carrick_core::wait::settle_exec_service_operation(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+            custody,
+        )
+        .map_err(|refusal| match refusal {
+            carrick_core::wait::ServiceCustodyRefusal::Binding => NativeProcessError::Stale,
+            carrick_core::wait::ServiceCustodyRefusal::Custody(_) => {
+                NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ExecCustodySettle)
+            }
+        })?;
+        self.exec_settled_custody = true;
+        Ok(())
+    }
+
     #[inline(never)]
     fn park_exec_closing(
         &mut self,
@@ -5094,6 +5134,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let (ServiceOperation::Exec { .. }, ServiceResult::ExecPrepared(receipt)) =
             (request.operation, result)
         {
+            self.settle_exec_custody(pending.custody)?;
             // SAFETY: completion belongs to this exact selected record. A
             // drain publishes a new owned continuation before giving up CPU.
             unsafe {
@@ -5675,22 +5716,38 @@ mod exception_tests {
     }
 }
 
-/// A test hook between a service park's take and its park (#3247, Fable P0-3
-/// on #3256): the window in which the record's slot no longer names the
-/// park's operation and nothing is linked yet.
+/// Test hooks inside a native service's publication and park (#3247,
+/// #3256), each run once at its named window on this thread.
 #[cfg(test)]
-pub(crate) mod take_to_park_window {
+pub(crate) mod service_park_window {
     use std::boxed::Box;
     use std::cell::RefCell;
 
-    type Hook = Box<dyn FnOnce()>;
-    std::thread_local! {
-        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    /// Where the hook runs.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Window {
+        /// The service cell is published and the graph lock dropped, but no
+        /// service row exists yet: an `exit_group` sweeping now finds
+        /// nothing to cancel (#3256 round 21, mutant MP).
+        PublishToRow,
+        /// Between the park's take and its park: the record's slot no
+        /// longer names the park's operation and nothing is linked yet
+        /// (Fable P0-3 on #3256).
+        TakeToPark,
     }
 
-    /// Run `hook` inside the next take-to-park window on this thread, then
-    /// `body`. The hook is cleared before this returns.
-    pub(crate) fn with<'a, R>(hook: impl FnOnce() + 'a, body: impl FnOnce() -> R) -> R {
+    type Hook = Box<dyn FnOnce()>;
+    std::thread_local! {
+        static HOOK: RefCell<Option<(Window, Hook)>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` inside the next `window` on this thread, then `body`. The
+    /// hook is cleared before this returns.
+    pub(crate) fn with<'a, R>(
+        window: Window,
+        hook: impl FnOnce() + 'a,
+        body: impl FnOnce() -> R,
+    ) -> R {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
@@ -5701,13 +5758,21 @@ pub(crate) mod take_to_park_window {
         // SAFETY: `Clear` drops the hook before `'a` ends, whether `body`
         // ran it or not, so it never outlives what it borrows.
         let hook: Hook = unsafe { core::mem::transmute(hook) };
-        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+        HOOK.with(|slot| *slot.borrow_mut() = Some((window, hook)));
         let _clear = Clear;
         body()
     }
 
-    pub(super) fn run() {
-        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+    pub(super) fn run(at: Window) {
+        let hook = HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(window, _)| *window == at) {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        if let Some(hook) = hook {
             hook();
         }
     }

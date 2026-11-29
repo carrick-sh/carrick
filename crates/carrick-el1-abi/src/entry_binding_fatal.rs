@@ -201,6 +201,9 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedNoticeParkChanged = 181,
     NativeServiceQuarantinedNoticeParkOccupied = 182,
     NativeServiceQuarantinedNoticeParkExhausted = 183,
+    /// A prepared exec found an operation on its record it could not settle
+    /// before its close handoff (#3256).
+    NativeServiceQuarantinedExecCustodySettle = 184,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
 }
@@ -379,6 +382,7 @@ impl EntryBindingFatalReason {
             181 => Some(Self::NativeServiceQuarantinedNoticeParkChanged),
             182 => Some(Self::NativeServiceQuarantinedNoticeParkOccupied),
             183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
+            184 => Some(Self::NativeServiceQuarantinedExecCustodySettle),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
 
@@ -723,7 +727,7 @@ mod tests {
 
     #[test]
     fn fatal_detail_round_trip_and_formatter() {
-        for raw in (1..=48).chain(60..=183).chain(200..=201) {
+        for raw in (1..=48).chain(60..=184).chain(200..=201) {
             let reason = EntryBindingFatalReason::from_raw(raw).unwrap();
             for (line, column) in [(0, 0), (1646, 9), (u32::MAX, u32::MAX)] {
                 let detail = EntryBindingFatalDetail {
@@ -1132,7 +1136,7 @@ mod tests {
             observed.claim = claim;
             observed.claim_after = claim;
             // Every named reason, the longest included, and an unknown one.
-            for reason in (1..=48).chain(60..=183).chain([200, 201, u64::MAX]) {
+            for reason in (1..=48).chain(60..=184).chain([200, 201, u64::MAX]) {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
                 assert!(

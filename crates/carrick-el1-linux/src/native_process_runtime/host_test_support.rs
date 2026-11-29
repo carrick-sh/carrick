@@ -3653,6 +3653,24 @@ fn park_anonymous_sibling_on(
     sibling: &ExecSibling,
     cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
+    park_anonymous_member_on(fixture, sibling.slot, sibling.record, cause)
+}
+
+/// Park the member running on `slot` (`record`) on an anonymous mm edit's
+/// `cause` through the production edit wait: its replay receipt is
+/// installed on the record.
+#[cfg(test)]
+fn park_anonymous_member_on(
+    fixture: &NativeSignalFixture,
+    slot: SlotId,
+    record: RecordRef,
+    cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
+) -> carrick_sched_core::object_wait::ObjectWaitKey {
+    struct Member {
+        slot: SlotId,
+        record: RecordRef,
+    }
+    let sibling = &Member { slot, record };
     use carrick_core::wait::{
         EditWaitOutcome, ObjectParkRequest, coordinate_anonymous_edit_wait, park_object_record,
     };
@@ -5291,6 +5309,244 @@ fn native_exec_drains_a_spinning_sibling_without_reentering_el0() {
 #[test]
 fn native_exec_drains_a_sibling_parked_in_an_owned_read() {
     exec_after_sibling_drain(true);
+}
+
+/// #3256 round 21 (Codex P0-1 on `e995a2a8e`): an `execve` issued while the
+/// caller's record still holds an interrupted mm edit's replay receipt (a
+/// caught signal's handler runs with it installed, #3043). The root parks
+/// on an anonymous edit through the production edit wait, the edit's
+/// release wakes it with the receipt installed and unlinked, and the exec
+/// service begins: it borrows the receipt. Past `ExecPrepared` the old
+/// image never returns, so the exec must drop the receipt before its close
+/// handoff and return nothing afterwards.
+/// - `draining`: a spinning sibling must leave first, so the close handoff
+///   gives the record away. Pre-fix the resume's tail returned custody on
+///   the record the lane no longer held: `Stale`.
+/// - Sole member: the successor is adopted at once. Pre-fix the old image's
+///   receipt was left on the successor's record.
+#[cfg(test)]
+fn exec_over_a_borrowed_replay_receipt(draining: bool) {
+    use carrick_sched_core::object_wait::OperationKind;
+    let fixture = native_exec_fixture();
+    let sibling = draining.then(|| add_exec_sibling(&fixture, false));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let key = park_anonymous_member_on(
+        &fixture,
+        fixture.slot,
+        fixture.record,
+        carrick_sched_core::spaces::notification::SpaceWaitCause::Editor,
+    );
+    fixture
+        .zone
+        .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
+            crate::sched::object_wait::deliver_completion(fixture.zone, fixture.slot, effects)
+        })
+        .unwrap()
+        .notify_object(fixture.slot, &mut Default::default())
+        .unwrap();
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, fixture.record.id);
+    let receipt = fixture
+        .zone
+        .record(fixture.record.id)
+        .object_wait_census()
+        .unwrap();
+    assert_eq!(receipt.queue, 0, "the release unlinks the edit waiter");
+    assert_eq!(
+        fixture
+            .zone
+            .record(fixture.record.id)
+            .object_operation_kind(),
+        Some(OperationKind::AnonymousEdit),
+        "the woken edit's replay receipt is installed"
+    );
+
+    let mut service = fixture.service();
+    {
+        // SAFETY: the production scheduler selected this exact root record.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let begun = entry.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            NativeServiceCall::new(
+                carrick_guest_arch::NativeOrdinal::new(221),
+                &carrick_el1_abi::Counters::new(),
+            ),
+        );
+        if let Err(error) = &begun {
+            panic!("the exec over a replay receipt failed to park: {error:?}");
+        }
+        assert!(matches!(begun, Ok(NativeResume::Left(None))));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    assert_eq!(
+        fixture
+            .zone
+            .record(fixture.record.id)
+            .object_operation_kind(),
+        Some(OperationKind::NativeService),
+        "the exec parks under its own token, the receipt borrowed"
+    );
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 71, 0xa0_0000);
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, fixture.record.id);
+    {
+        // SAFETY: the service wake selected this exact root record.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        if let Err(error) = &resumed {
+            panic!("the prepared exec's resume failed: {error:?}");
+        }
+        assert!(entry.take_run_failure().is_none());
+        if draining {
+            assert!(
+                matches!(resumed, Ok(NativeResume::Left(None))),
+                "the exec parks on its sibling's drain"
+            );
+            assert!(entry.take_handoff_receipt().is_none());
+        } else {
+            assert!(
+                matches!(resumed, Ok(NativeResume::NoPending)),
+                "a sole member's exec adopts its successor at once"
+            );
+        }
+    }
+    if let Some(sibling) = sibling {
+        assert!(sibling.control.host_exit_requested());
+        assert!(fixture.zone.slot(fixture.slot).current().is_none());
+        assert!(
+            !fixture
+                .zone
+                .record(fixture.record.id)
+                .has_object_operation(),
+            "the close handoff carries no operation of the old image"
+        );
+        let sibling_source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut sibling_service = fixture.service();
+        let mut sibling_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                sibling_source,
+                sibling.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        // SAFETY: the execution lane selected this exact record and the
+        // host-exit checkpoint publishes the owned continuation before
+        // dispatching `resume_pending_lifecycle`.
+        unsafe {
+            fixture
+                .zone
+                .record(sibling.record.id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+        assert!(matches!(
+            sibling_entry.resume_pending_lifecycle(),
+            Some(LifecycleOutcome::Transferred { .. })
+        ));
+        assert!(sibling_entry.take_run_failure().is_none());
+        drop(sibling_entry);
+        let resume_slot = [fixture.slot, sibling.slot]
+            .into_iter()
+            .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+            .unwrap();
+        let selected = fixture
+            .zone
+            .switch_in_full(resume_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        assert_eq!(selected.record, fixture.record.id);
+        let resumed_source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: resume_slot,
+        };
+        // SAFETY: the exit wait selected the retained root continuation
+        // exactly once; the entry consumes it below.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                resumed_source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(
+            matches!(resumed, Ok(NativeResume::NoPending)),
+            "the drained exec adopts its successor"
+        );
+        assert!(entry.take_run_failure().is_none());
+    }
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw()
+    );
+    assert!(
+        !fixture
+            .zone
+            .record(fixture.record.id)
+            .has_object_operation(),
+        "the successor starts with no operation of the old image"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn native_exec_over_a_borrowed_replay_receipt_drains_its_sibling() {
+    exec_over_a_borrowed_replay_receipt(true);
+}
+
+#[cfg(test)]
+#[test]
+fn native_exec_over_a_borrowed_replay_receipt_adopts_a_clean_successor() {
+    exec_over_a_borrowed_replay_receipt(false);
 }
 
 #[cfg(test)]

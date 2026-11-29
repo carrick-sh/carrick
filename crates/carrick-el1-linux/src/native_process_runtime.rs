@@ -333,6 +333,9 @@ pub enum NativeServiceQuarantine {
     RetainedLifecycleOutcome,
     AdapterOperationTake,
     AdapterOperationRestore,
+    /// A prepared exec could not settle its record's operation before the
+    /// close handoff: something but the custody's own receipt was there.
+    ExecCustodySettle,
     HostCompletionQueue,
     /// A service-operation park was refused, not as host contention, with
     /// this error (#3247).
@@ -5128,6 +5131,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             signal_work_deferred: false,
             copyout_ready: None,
             adapter_ready: None,
+            exec_settled_custody: false,
             service_phase: NativeServicePhase::Unspecified,
             exit_venue: service::EntryExitVenue::DirectCarrierExit,
         })
@@ -5188,6 +5192,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             signal_work_deferred: false,
             copyout_ready: None,
             adapter_ready: None,
+            exec_settled_custody: false,
             service_phase: NativeServicePhase::Unspecified,
             exit_venue: service::EntryExitVenue::DirectCarrierExit,
         }))
@@ -5580,6 +5585,9 @@ pub struct NativeProcessEntry<
     signal_work_deferred: bool,
     copyout_ready: Option<Box<service::OwnedCopyout<'a>>>,
     adapter_ready: Option<Box<service::AdapterPreparation>>,
+    // A prepared exec settled its service's custody before the close
+    // handoff: `resume_service`'s tail owes no return (#3256).
+    exec_settled_custody: bool,
     service_phase: NativeServicePhase,
     exit_venue: service::EntryExitVenue,
 }

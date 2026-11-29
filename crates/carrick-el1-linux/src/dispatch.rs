@@ -3637,6 +3637,7 @@ fn native_service_fatal_reason(
             Quarantine::AdapterOperationRestore => {
                 Fatal::NativeServiceQuarantinedAdapterOperationRestore
             }
+            Quarantine::ExecCustodySettle => Fatal::NativeServiceQuarantinedExecCustodySettle,
             Quarantine::HostCompletionQueue => Fatal::NativeServiceQuarantinedHostCompletionQueue,
             Quarantine::ServiceParkRefused(error) => match error {
                 ParkError::Busy => Fatal::NativeServiceQuarantinedServiceParkBusy,
@@ -8122,6 +8123,10 @@ mod tests {
             (
                 Quarantine::AdapterOperationRestore,
                 Fatal::NativeServiceQuarantinedAdapterOperationRestore,
+            ),
+            (
+                Quarantine::ExecCustodySettle,
+                Fatal::NativeServiceQuarantinedExecCustodySettle,
             ),
             (
                 Quarantine::HostCompletionQueue,
