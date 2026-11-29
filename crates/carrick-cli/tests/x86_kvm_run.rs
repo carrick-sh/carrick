@@ -841,6 +841,48 @@ fn mounted_static_x86_getpid_matches_guest_gettid() {
     compare_mounted_assembly_with_native("x86_dispatch_getpid.S", b"D\n");
 }
 
+/// #3339: the run root is PID 1 of its namespace, as Docker's entrypoint
+/// and the init of `unshare --pid --fork` are. The fixture writes the
+/// root's getpid, getppid and gettid, a fork child's three, and the pid the
+/// root's wait4 returns for that child, one byte each. The known answer is
+/// the same binary as init of a new PID namespace; where the host refuses
+/// user namespaces the man page's answer (1 0 1 2 1 2 2) stands alone.
+#[test]
+fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
+    if skip_without_kvm() {
+        return;
+    }
+    const INIT_VIEW: &[u8] = &[1, 0, 1, 2, 1, 2, 2];
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("pid-view");
+    compile_assembly("x86_pid_namespace_view.S", &elf);
+    let oracle_ns = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--pid", "--fork", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    eprintln!("pid-namespace oracle available: {oracle_ns}");
+    if oracle_ns {
+        let mut native = std::process::Command::new("unshare");
+        native
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(&elf);
+        let native = output_with_null_stdin(native, Duration::from_secs(10), "unshare init");
+        assert_eq!(
+            (native.status.code(), native.stdout.as_slice()),
+            (Some(0), INIT_VIEW),
+            "known answer: the pid-namespace oracle's init view"
+        );
+    }
+    let run = run_mounted_binary(&elf, "x86_pid_namespace_view.S", false);
+    assert_eq!(
+        (run.status.code(), run.stdout.as_slice()),
+        (Some(0), INIT_VIEW),
+        "the run root's [getpid getppid gettid | child getpid getppid gettid | wait4] \
+         differs from a PID namespace's init; stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
 fn mounted_static_x86_startup_sequence_matches_native() {
     compare_mounted_assembly_with_native("x86_startup_sequence.S", b"S\n");
