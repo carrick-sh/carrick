@@ -358,7 +358,7 @@ pub(crate) fn expose_relink_word(staged: u64) -> Option<u64> {
 }
 
 /// Whether `descriptor` is an invalid prepared leaf carrying deferred fork COW.
-pub fn terminal_descriptor_defers_fork_cow(descriptor: u64) -> bool {
+pub(crate) fn terminal_descriptor_defers_fork_cow(descriptor: u64) -> bool {
     descriptor & SW_FORK_COW_DEFERRED != 0
         && el1_private_leaf_state(descriptor) == El1PrivateLeafState::Prepared
 }
@@ -708,14 +708,14 @@ pub fn terminal_descriptor_has_el1_private_authority(descriptor: u64) -> bool {
 /// Whether a terminal descriptor carries EL1's private-anonymous write permission
 /// intent, even if the leaf is temporarily armed read-only for fork COW.
 #[inline]
-pub fn terminal_descriptor_may_write(descriptor: u64) -> bool {
+pub(crate) fn terminal_descriptor_may_write(descriptor: u64) -> bool {
     descriptor & SW_EL1_MAY_WRITE != 0
 }
 
 /// Host buffer access for an EL1-owned leaf. COW writes are admitted only
 /// while Linux write intent survives; the caller must privatize before copyout.
 /// Non-EL1 mappings remain subject to the caller's ordinary permission checks.
-pub fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAccess) -> bool {
+pub(crate) fn terminal_descriptor_permits_host_buffer(descriptor: u64, access: LeafAccess) -> bool {
     // A staged relink leaf is a move in flight under the exact-MM editor:
     // its access is the word the expose restores. A preflight that does not
     // hold the editor must not turn the move into EFAULT (#2611); the copy
@@ -757,7 +757,7 @@ pub fn terminal_descriptor_is_absent(descriptor: u64) -> bool {
 /// An EL1-private leaf that is invalid, not retired and still records its
 /// granted output: bulk-prepared backing never touched by the guest, or a page
 /// the host invalidated for `PROT_NONE` (which then carries kernel-only AP).
-pub fn terminal_descriptor_is_prepared_private(descriptor: u64) -> bool {
+pub(crate) fn terminal_descriptor_is_prepared_private(descriptor: u64) -> bool {
     el1_private_leaf_state(descriptor) == El1PrivateLeafState::Prepared
 }
 
