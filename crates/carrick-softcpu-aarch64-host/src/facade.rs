@@ -57,7 +57,8 @@ use carrick_mem::memory::{
 };
 use carrick_mmu_core::aarch64::PageTableError;
 use carrick_softcpu_aarch64::dispatch::{
-    AARCH64_RESIDENCY, DispatchCache, ExecuteBlock, RunControl, RunWork, Stop, run_controlled,
+    AARCH64_RESIDENCY, DispatchCache, ExecuteBlock, RunControl, RunWork, SpawnExecutor, Stop,
+    run_controlled,
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
@@ -69,7 +70,7 @@ use carrick_softcpu_aarch64::state::{
 };
 use carrick_softcpu_aarch64::translate::BlockLimits;
 use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister};
-use carrick_softmmu::block_cache::{ResidencyBudget, ResidencyCensus};
+use carrick_softmmu::block_cache::{CodeFootprint, ResidencyBudget, ResidencyCensus};
 use carrick_softmmu::{ExtentRecord, ExtentTable, OwnerGeneration, PAGE_SIZE_4K};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -2260,6 +2261,74 @@ enum PendingAliasInventory {
     Committed(FrameInventoryCommit<()>),
 }
 
+type ExecutorSpawner<X> = Box<dyn Fn() -> Result<X, TrapError> + Send + Sync>;
+
+fn default_handoff_cache<C: CodeFootprint>() -> Option<DispatchCache<C>> {
+    (std::env::var_os("CARRICK_SOFT_AARCH64_HANDOFF_CACHE").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+    .then(|| DispatchCache::new(ResidencyBudget::for_owner(AARCH64_RESIDENCY)))
+}
+
+/// Build one soft vCPU's initial architectural state and GIC CPU interface
+/// for `slot` sharing `boot_count` as its virtual-counter origin.
+fn boot_cpu(slot: u64, boot_count: u64) -> CpuState {
+    let mut cpu = CpuState::default();
+    cpu.named.cntfrq = SystemValue(DEFAULT_CNTFRQ_HZ);
+    cpu.counter = CounterSource::provider(soft_physical_count, boot_count);
+    cpu.sample_counter();
+    cpu.named.mpidr = SystemValue(MPIDR_AFF0_RES1 | slot);
+    // What a driver's CPU bring-up programs on every carrier's GIC (HVF:
+    // `carrick-vmm-hvf/src/gic.rs`): Carrick's three private interrupts
+    // enabled in group 1 with their priorities, and the priority mask.
+    cpu.gic.enable(
+        carrick_el1_abi::GIC_VTIMER_INTID,
+        carrick_el1_abi::GIC_VTIMER_PRIORITY,
+    );
+    cpu.gic.enable(
+        carrick_el1_abi::GIC_RESCHED_INTID,
+        carrick_el1_abi::GIC_RESCHED_PRIORITY,
+    );
+    cpu.gic.enable(
+        carrick_el1_abi::GIC_KICK_INTID,
+        carrick_el1_abi::GIC_KICK_PRIORITY,
+    );
+    cpu.gic.configure(carrick_el1_abi::GIC_PRIORITY_MASK, true);
+    cpu
+}
+
+impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
+    fn new_seated(
+        cpu: CpuState,
+        executor: X,
+        stage2: Arc<ExclusiveStage2>,
+        seat: Arc<SoftRunSeat>,
+        mailbox: Option<MailboxSlot>,
+        boot_count: u64,
+    ) -> Self {
+        Self {
+            cpu,
+            monitor: ExclusiveMonitor::default(),
+            executor,
+            code: default_handoff_cache(),
+            stage2,
+            seat,
+            mailbox,
+            actlr_el1: 0,
+            cpacr_el1: 0,
+            tpidrro_pending: AtomicU64::new(0),
+            tpidrro_dirty: AtomicBool::new(false),
+            sp_pending: AtomicU64::new(0),
+            sp_dirty: AtomicBool::new(false),
+            boot_count,
+            block_quantum: DEFAULT_BLOCK_QUANTUM,
+            max_quanta_per_exit: DEFAULT_MAX_QUANTA_PER_EXIT,
+            work: RunWork::default(),
+            idle_parks: 0,
+            ran: false,
+        }
+    }
+}
+
 /// Soft AArch64 VM backend implementing [`Aarch64Vmm`] over [`SoftStage2`].
 pub struct SoftAarch64Vmm<X = HostBlockRunner> {
     stage2: Arc<ExclusiveStage2>,
@@ -2268,7 +2337,9 @@ pub struct SoftAarch64Vmm<X = HostBlockRunner> {
     next_alias_gpa: u64,
     pending_alias_inventory: Option<PendingAliasInventory>,
     next_inventory_generation: u64,
-    executor_marker: core::marker::PhantomData<fn() -> X>,
+    spawner: Option<ExecutorSpawner<X>>,
+    next_slot: u64,
+    boot_count: u64,
 }
 
 /// Shared AArch64 trap/stage-1 engine parameterized over [`SoftAarch64Vmm`].
@@ -2283,7 +2354,35 @@ impl SoftAarch64Vmm<HostBlockRunner> {
     ) -> Result<SoftAarch64Engine<HostBlockRunner>, TrapError> {
         let executor = HostBlockRunner::new()
             .map_err(|e| TrapError::Hypervisor(format!("HostBlockRunner::new: {e:?}")))?;
-        Self::bring_up_with_executor(image, el1_elf_override, ipc, executor)
+        Self::bring_up_with_spawnable_executor(image, el1_elf_override, ipc, executor)
+    }
+}
+
+impl<X: SpawnExecutor + Send + 'static> SoftAarch64Vmm<X>
+where
+    X::Error: core::fmt::Debug,
+{
+    /// Bring up a [`SoftAarch64Engine`] over a [`SpawnExecutor`] implementation
+    /// so [`Aarch64Vmm::add_vcpu`] can seat sibling vCPUs.
+    pub fn bring_up_with_spawnable_executor(
+        image: &AddressSpace,
+        el1_elf_override: Option<&[u8]>,
+        ipc: Option<Arc<dyn IpcWindowBacking>>,
+        executor: X,
+    ) -> Result<SoftAarch64Engine<X>, TrapError> {
+        let template = Mutex::new(
+            executor
+                .spawn()
+                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?,
+        );
+        let spawner: ExecutorSpawner<X> = Box::new(move || {
+            template
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .spawn()
+                .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))
+        });
+        Self::bring_up_inner(image, el1_elf_override, ipc, executor, Some(spawner))
     }
 }
 
@@ -2297,6 +2396,16 @@ where
         el1_elf_override: Option<&[u8]>,
         ipc: Option<Arc<dyn IpcWindowBacking>>,
         executor: X,
+    ) -> Result<SoftAarch64Engine<X>, TrapError> {
+        Self::bring_up_inner(image, el1_elf_override, ipc, executor, None)
+    }
+
+    fn bring_up_inner(
+        image: &AddressSpace,
+        el1_elf_override: Option<&[u8]>,
+        ipc: Option<Arc<dyn IpcWindowBacking>>,
+        executor: X,
+        spawner: Option<ExecutorSpawner<X>>,
     ) -> Result<SoftAarch64Engine<X>, TrapError> {
         let stage2 = populate_stage2_for_image(image, el1_elf_override, ipc)?;
         let mailbox_ptr = stage2
@@ -2320,52 +2429,17 @@ where
             el1_vectors_base: image.el1_vectors_base(),
             stage1_page_tables_base: image.stage1_page_tables_base(),
         });
-        let mut cpu = CpuState::default();
-        cpu.named.cntfrq = SystemValue(DEFAULT_CNTFRQ_HZ);
         let boot_count = soft_physical_count();
-        cpu.counter = CounterSource::provider(soft_physical_count, boot_count);
-        cpu.sample_counter();
-        cpu.named.mpidr = SystemValue(MPIDR_AFF0_RES1);
-        // What a driver's CPU bring-up programs on every carrier's GIC (HVF:
-        // `carrick-vmm-hvf/src/gic.rs`): Carrick's three private interrupts
-        // enabled in group 1 with their priorities, and the priority mask.
-        cpu.gic.enable(
-            carrick_el1_abi::GIC_VTIMER_INTID,
-            carrick_el1_abi::GIC_VTIMER_PRIORITY,
-        );
-        cpu.gic.enable(
-            carrick_el1_abi::GIC_RESCHED_INTID,
-            carrick_el1_abi::GIC_RESCHED_PRIORITY,
-        );
-        cpu.gic.enable(
-            carrick_el1_abi::GIC_KICK_INTID,
-            carrick_el1_abi::GIC_KICK_PRIORITY,
-        );
-        cpu.gic.configure(carrick_el1_abi::GIC_PRIORITY_MASK, true);
+        let cpu = boot_cpu(0, boot_count);
 
-        let mut vcpu = SoftAarch64Vcpu {
+        let mut vcpu = SoftAarch64Vcpu::new_seated(
             cpu,
-            monitor: ExclusiveMonitor::default(),
             executor,
-            code: (std::env::var_os("CARRICK_SOFT_AARCH64_HANDOFF_CACHE").as_deref()
-                != Some(std::ffi::OsStr::new("0")))
-            .then(|| DispatchCache::new(ResidencyBudget::for_owner(AARCH64_RESIDENCY))),
-            stage2: Arc::clone(&stage2),
-            seat: Arc::clone(&seat),
+            Arc::clone(&stage2),
+            Arc::clone(&seat),
             mailbox,
-            actlr_el1: 0,
-            cpacr_el1: 0,
-            tpidrro_pending: AtomicU64::new(0),
-            tpidrro_dirty: AtomicBool::new(false),
-            sp_pending: AtomicU64::new(0),
-            sp_dirty: AtomicBool::new(false),
             boot_count,
-            block_quantum: DEFAULT_BLOCK_QUANTUM,
-            max_quanta_per_exit: DEFAULT_MAX_QUANTA_PER_EXIT,
-            work: RunWork::default(),
-            idle_parks: 0,
-            ran: false,
-        };
+        );
         vcpu.restore(&staged.snapshot())?;
         if vcpu.mailbox.is_some() {
             vcpu.cpu.sp_el1 = StackPointer(LINUX_SYSCALL_MAILBOX_BASE);
@@ -2378,7 +2452,9 @@ where
             next_alias_gpa: SOFT_ALIAS_GPA_BASE,
             pending_alias_inventory: None,
             next_inventory_generation: 1,
-            executor_marker: core::marker::PhantomData,
+            spawner,
+            next_slot: 1,
+            boot_count,
         };
         Ok(Aarch64EngineCore::from_parts(vmm, vcpu))
     }
@@ -2969,10 +3045,28 @@ where
     }
 
     fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
-        Err(TrapError::Hypervisor(
-            "SoftAarch64Vmm single-process facade does not implement sibling vCPUs (#1236 M2 R1)"
-                .to_owned(),
-        ))
+        let n = self.next_slot;
+        if n >= carrick_softmmu::SOFT_VCPU_MEMBERS as u64 {
+            return Err(TrapError::Hypervisor(
+                "soft carrier: every vCPU slot is seated".into(),
+            ));
+        }
+        let spawner = self.spawner.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor(
+                "SoftAarch64Vmm brought up without SpawnExecutor cannot seat sibling vCPUs".into(),
+            )
+        })?;
+        let executor = spawner()?;
+        let vcpu = SoftAarch64Vcpu::new_seated(
+            boot_cpu(n, self.boot_count),
+            executor,
+            Arc::clone(&self.stage2),
+            Arc::new(SoftRunSeat::default()),
+            None,
+            self.boot_count,
+        );
+        self.next_slot += 1;
+        Ok(vcpu)
     }
 
     fn execve_rebuild(

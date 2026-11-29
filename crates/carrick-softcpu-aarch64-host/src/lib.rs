@@ -27,7 +27,7 @@ pub use runner::{
     sample_root_publication,
 };
 
-use carrick_softcpu_aarch64::dispatch::ExecuteBlock;
+use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
 use carrick_softcpu_aarch64::state::CpuState;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use carrick_softcpu_aarch64::translate::BlockFrame;
@@ -211,6 +211,12 @@ impl HostBlockRunner {
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
     pub fn new() -> Result<Self, HostError> {
         Err(HostError::UnsupportedHost)
+    }
+}
+
+impl SpawnExecutor for HostBlockRunner {
+    fn spawn(&self) -> Result<Self, Self::Error> {
+        Self::new()
     }
 }
 
