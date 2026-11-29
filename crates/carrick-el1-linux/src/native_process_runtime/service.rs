@@ -5,7 +5,7 @@ use crate::process_owner::{GuestThreadState, GuestThreads};
 use carrick_core_abi::service::{
     ExecSuccessorManifest, ServiceError, ServiceOperation, ServiceRequest, ServiceResult,
 };
-use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken, ServiceParkCustody};
 
 /// Publish one exact member's retained service capability before execution,
 /// or at the first service entry of an already authenticated host member.
@@ -522,8 +522,9 @@ pub(super) struct PendingService<'a> {
     signal_frame: bool,
     adapter: bool,
     /// Which operation this service parks under, decided once from the
-    /// record when the row is published (#3247).
-    custody: ServiceOperationCustody,
+    /// record's slot when the row is published (#3247): the exact identity
+    /// its wakers, take and resume authenticate.
+    custody: ServiceParkCustody,
     exec_successor: Option<Box<dyn ExecSuccessorSlot + 'a>>,
     retry_syscall_after_supply: bool,
     carrier_continuation: Option<CarrierContinuation>,
@@ -533,43 +534,6 @@ pub(super) struct PendingService<'a> {
     checkpoints_owner: bool,
     pub(super) claim: carrick_core::terminal::NativeServiceClaim<&'a ThreadLifecyclePage>,
     pub(super) control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
-}
-
-/// The operation a native service parks its member under. A record has one
-/// operation slot, and the scheduler refuses a park while it is occupied
-/// (`Occupied`), so a service never mints a second token beside an
-/// installed one (#3247).
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
-pub(super) enum ServiceOperationCustody {
-    /// The slot was empty: the service mints its own token (record id,
-    /// request sequence), and its resume consumes that exact token.
-    Minted,
-    /// The record already held an adapter operation (a suspended IPC
-    /// operation, or a readiness set's): the service parks under it, and
-    /// leaves it installed for its owner.
-    Adopted,
-}
-
-impl ServiceOperationCustody {
-    /// Decide from the record's own operation slot, which is the only
-    /// authority: the payload's shape does not say what is installed (an
-    /// empty CarrierWork bridge can run on a member that holds a pipe
-    /// read's operation).
-    fn of_record<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        record: &carrick_sched_core::ZoneRecord<C>,
-    ) -> Self {
-        if record.has_adapter_operation() {
-            Self::Adopted
-        } else {
-            Self::Minted
-        }
-    }
 }
 
 impl PendingService<'_> {
@@ -875,15 +839,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                     });
                     fatal || pending.claim.cancellation().is_some()
                 })
-                .map(|pending| {
-                    (
-                        pending.request,
-                        pending.control.clone(),
-                        pending.custody == ServiceOperationCustody::Adopted,
-                    )
-                })
+                .map(|pending| (pending.request, pending.control.clone(), pending.custody))
         };
-        let Some((request, control, adapter)) = pending else {
+        let Some((request, control, custody)) = pending else {
             // Scalar IPC has a retained adapter token, not a host-service cell.
             // Its queue owns cancellation and the existing deferred handback.
             // This is only a snapshot. The queue owner authenticates the
@@ -939,8 +897,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 Err(_) => return Err(NativeFailure::Quarantined),
             };
             let passes = carrick_sched_core::OwedPasses::new();
-            let owned =
-                queue.wake_owner_operation(record, &operation, slot, Handback::Signal, &passes);
+            let owned = queue.wake_owner_operation(
+                record,
+                operation.identity(),
+                slot,
+                Handback::Signal,
+                &passes,
+            );
             drop(queue);
             service.send_owed_passes(passes);
             if let Some(owned) = owned {
@@ -1047,21 +1010,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 .service_wait(&record)
                 .is_some_and(|pending| pending.request == request && pending.wait == Some(wait))
             {
-                let operation = if adapter {
-                    let census = self
-                        .zone
-                        .record(record.id)
-                        .object_wait_census()
-                        .ok_or(NativeFailure::Stale)?;
-                    OperationToken::new(census.operation, census.operation_generation)
-                } else {
-                    OperationToken::new(u64::from(record.id.raw()), request.identity.sequence.get())
-                }
-                .ok_or(NativeFailure::Stale)?;
+                // The custody's identity, never the slot: between the lane's
+                // take and its park the slot is empty, and a member that has
+                // not enrolled yet has nothing to wake (cancellation is
+                // sticky in the cell).
                 let passes = carrick_sched_core::OwedPasses::new();
                 let owned = queue.wake_owner_operation(
                     record,
-                    &operation,
+                    custody.identity(),
                     slot,
                     Handback::Resumed,
                     &passes,
@@ -1103,24 +1059,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                         pending.request == request && pending.notice_wait == Some(holder)
                     })
                 {
-                    let operation = if adapter {
-                        let census = self
-                            .zone
-                            .record(record.id)
-                            .object_wait_census()
-                            .ok_or(NativeFailure::Stale)?;
-                        OperationToken::new(census.operation, census.operation_generation)
-                    } else {
-                        OperationToken::new(
-                            u64::from(record.id.raw()),
-                            request.identity.sequence.get(),
-                        )
-                    }
-                    .ok_or(NativeFailure::Stale)?;
                     let passes = carrick_sched_core::OwedPasses::new();
                     let owned = queue.wake_owner_operation(
                         record,
-                        &operation,
+                        custody.identity(),
                         slot,
                         Handback::Resumed,
                         &passes,
@@ -1320,7 +1262,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .has_adapter_operation()
             && graph
                 .service_wait(&self.record)
-                .is_none_or(|pending| pending.custody == ServiceOperationCustody::Adopted)
+                .is_none_or(|pending| pending.custody.is_adopted())
     }
 
     /// Only a retained IPC operation authorizes this refusal handback. The
@@ -1570,9 +1512,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // publishes the delivery: a sibling's close then drops both
             // together. An adapter's operation (an IPC pin) is not borrowed:
             // its owner retires it, and the frame copy's service parks under
-            // it (`ServiceOperationCustody::Adopted`, #3247).
+            // it (`ServiceParkCustody::Adopted`, #3247).
             let record = self.source.zone.record(self.record.id);
-            if record.has_object_operation() && !record.has_adapter_operation() {
+            if record
+                .object_operation_kind()
+                .is_some_and(carrick_sched_core::object_wait::OperationKind::replays_syscall)
+            {
                 match carrick_core::wait::take_object_operation(
                     self.source.zone,
                     self.source.slot,
@@ -3018,8 +2963,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             );
         }
         // The running record's slot decides the park's custody; nothing else
-        // installs an operation on it while this lane holds it.
-        let custody = ServiceOperationCustody::of_record(self.source.zone.record(self.record.id));
+        // installs an operation on it while this lane holds it. A replay
+        // receipt or another request's token here is broken custody: the
+        // signal frame borrows replays before it publishes, and one row
+        // owns a member's service token.
+        let custody = ServiceParkCustody::decide(
+            self.source.zone.record(self.record.id),
+            self.record.id,
+            request.identity.sequence,
+        )
+        .map_err(|_| {
+            NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::AdapterOperationIdentity,
+            )
+        })?;
         self.runtime.graph.lock().insert_member_wait(
             self.record,
             MemberWait::Service(Box::new(PendingService {
@@ -3211,40 +3168,45 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
 
-    /// Whether this member's pending service parks under the operation that
-    /// was already installed on its record when the row was published.
-    fn adopts_installed_operation(&self) -> bool {
+    /// This member's pending service's custody, decided at publication.
+    fn service_custody(&self) -> Option<ServiceParkCustody> {
         self.runtime
             .graph
             .lock()
             .service_wait(&self.record)
-            .is_some_and(|pending| pending.custody == ServiceOperationCustody::Adopted)
+            .map(|pending| pending.custody)
     }
+
+    /// Whether this member's pending service parks under the operation that
+    /// was already installed on its record when the row was published.
+    fn adopts_installed_operation(&self) -> bool {
+        self.service_custody()
+            .is_some_and(ServiceParkCustody::is_adopted)
+    }
+
+    /// The park's token, from the one take-or-mint owner: the adopted
+    /// operation, or this request's own token. Anything else installed is
+    /// broken custody, never a second token.
     #[inline(never)]
     fn take_preparation_operation(
         &self,
-        request: &ServiceRequest,
+        _request: &ServiceRequest,
     ) -> Result<OperationToken, NativeProcessError> {
-        if self.adopts_installed_operation() {
-            let token = carrick_core::wait::take_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-            )
-            .map_err(|_| {
+        let custody = self.service_custody().ok_or(NativeProcessError::Stale)?;
+        carrick_core::wait::take_service_park_operation(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+            custody,
+        )
+        .map_err(|refusal| match refusal {
+            carrick_core::wait::ServiceCustodyRefusal::Binding => NativeProcessError::Stale,
+            carrick_core::wait::ServiceCustodyRefusal::Custody(_) => {
                 NativeProcessError::ServiceQuarantined(
                     NativeServiceQuarantine::AdapterOperationTake,
                 )
-            })?
-            .ok_or(NativeProcessError::Stale)?;
-            Ok(token)
-        } else {
-            OperationToken::new(
-                u64::from(self.record.id.raw()),
-                request.identity.sequence.get(),
-            )
-            .ok_or(NativeProcessError::Stale)
-        }
+            }
+        })
     }
     #[inline(never)]
     fn restore_preparation_operation(
@@ -3562,25 +3524,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .lock()
             .service_wait(&self.record)?
             .request;
-        if self.adopts_installed_operation() {
-            let census = self.source.zone.record(self.record.id).object_wait_census();
-            if !census.is_some_and(|census| {
-                OperationToken::new(census.operation, census.operation_generation).is_some()
-            }) {
-                return Some(Err(NativeProcessError::Stale));
-            }
-        } else {
-            let operation = carrick_core::wait::take_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-            );
-            match operation {
-                Ok(Some(token))
-                    if token.index() == u64::from(self.record.id.raw())
-                        && token.generation() == request.identity.sequence.get() => {}
-                _ => return Some(Err(NativeProcessError::Stale)),
-            }
+        // An adopted operation must still be installed and unlinked; a
+        // minted token is consumed and must be this request's (#3247).
+        let custody = self.service_custody()?;
+        if carrick_core::wait::resume_service_park_operation(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+            custody,
+        )
+        .is_err()
+        {
+            return Some(Err(NativeProcessError::Stale));
         }
         let (wait, notice_wait, checkpoints_owner, adapter) =
             self.runtime.graph.lock().service_wait(&self.record).map_or(
@@ -3594,7 +3549,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     )
                 },
             );
-        Some(if notice_wait.is_some() {
+        let result = if notice_wait.is_some() {
             match self.finish_notice_wait(&request, adapter || checkpoints_owner) {
                 Ok(NoticeFinishOutcome::Resumed(result)) => Ok(result),
                 Ok(NoticeFinishOutcome::Published(notice, defer_completion)) => self
@@ -3615,7 +3570,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.finish_owner_wait(&request)
         } else {
             self.park_service(&request, false)
-        })
+        };
+        // A finished service hands an adopted operation back to its owner
+        // with the interruption its wait ended with (Codex P0-2 on #3256);
+        // one that parked again keeps its row and its custody.
+        if result.is_ok()
+            && !self.runtime.graph.lock().has_member_wait(&self.record)
+            && carrick_core::wait::return_adopted_service_operation(
+                self.source.zone,
+                self.source.slot,
+                self.source.zone.record(self.record.id).identity(),
+                custody,
+            )
+            .is_err()
+        {
+            return Some(Err(NativeProcessError::Stale));
+        }
+        Some(result)
     }
 
     /// Park a request whose selector was just published into `service_notice`.

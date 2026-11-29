@@ -259,6 +259,77 @@ pub fn take_object_operation<C: carrick_core_abi::EntryContext>(
     Ok(unsafe { rec.take_object_operation() })
 }
 
+/// Why a lane could not settle a native service's operation custody.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub enum ServiceCustodyRefusal {
+    /// The slot does not run this exact record and MM.
+    Binding,
+    /// The slot's operation is not the one the custody names.
+    Custody(carrick_sched_core::object_wait::ServiceCustodyError),
+}
+
+fn lane_record<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+) -> Result<&carrick_sched_core::ZoneRecord<C>, ServiceCustodyRefusal> {
+    let record = zone
+        .slot(slot)
+        .current()
+        .or_else(|| zone.slot(slot).host_record())
+        .ok_or(ServiceCustodyRefusal::Binding)?;
+    if !owns_operation_record(zone, slot, record, expected) {
+        return Err(ServiceCustodyRefusal::Binding);
+    }
+    Ok(zone.record(record))
+}
+
+/// Take a native service park's token under the lane's exact record custody:
+/// the one owner of take-or-mint (#3247).
+pub fn take_service_park_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    custody: carrick_sched_core::object_wait::ServiceParkCustody,
+) -> Result<OperationToken, ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { custody.take(rec) }.map_err(ServiceCustodyRefusal::Custody)
+}
+
+/// Settle a resumed native service's custody under the lane's exact record:
+/// an adopted operation stays installed with its owner's interruption, and a
+/// minted token is consumed.
+pub fn resume_service_park_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    custody: carrick_sched_core::object_wait::ServiceParkCustody,
+) -> Result<(), ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { custody.resume(rec) }.map_err(ServiceCustodyRefusal::Custody)
+}
+
+/// Return a finished native service's adopted operation to its owner with
+/// the interruption and deadline marker its wait ended with.
+pub fn return_adopted_service_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    custody: carrick_sched_core::object_wait::ServiceParkCustody,
+) -> Result<(), ServiceCustodyRefusal> {
+    let rec = lane_record(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe { custody.return_to_owner(rec) }.map_err(ServiceCustodyRefusal::Custody)
+}
+
 /// Restore an owned adapter token while the execution lane exclusively owns
 /// this exact record and installed MM. A preparation may change its wait key,
 /// but never its endpoint or cursor owner.

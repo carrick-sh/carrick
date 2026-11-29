@@ -421,7 +421,7 @@ fn resume_unregistered(
         }
     };
     let cancelled_on_slot = rec.is_cancelled()
-        || (!rec.has_adapter_operation()
+        || (!rec.has_owned_operation()
             && lifecycle.is_some_and(|(page, control)| control.terminal_requested(page)));
     // SAFETY: this exact record is selected by the execution owner.
     unsafe {
