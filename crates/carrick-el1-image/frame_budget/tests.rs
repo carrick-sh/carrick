@@ -395,6 +395,8 @@ fn process_entry_chains_charge_the_admitted_dispatch_adapter() {
         // The `service` term: its admission arm enters the process.
         "native service continuation",
         "native backing reply",
+        // The tightest chain: its `native` arm enters the process.
+        "native wait copy",
     ] {
         assert_eq!(
             value(&after, chain),

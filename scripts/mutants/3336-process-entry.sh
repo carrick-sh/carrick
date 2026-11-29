@@ -42,9 +42,9 @@ mutate() {
     case $1 in
     PE2) replace 'result.ok_or(NativeProcessError::Invalid)' \
         'result.filter(|_| false).ok_or(NativeProcessError::Invalid)' ;;
-    PE3) replace '// The frame budget charges this boundary as its own retained frame.
+    PE3) replace '// as their own retained frames.
 #[inline(never)]
-fn with_process_entry' '// The frame budget charges this boundary as its own retained frame.
+fn with_process_entry' '// as their own retained frames.
 #[inline(always)]
 fn with_process_entry' ;;
     FB1) replace '            + self.required("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure")?)' \
