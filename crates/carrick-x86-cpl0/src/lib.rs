@@ -634,7 +634,7 @@ mod test_support {
             return;
         }
         let rec = source.zone.record(selected.record);
-        let kind = if rec.has_adapter_operation() {
+        let kind = if rec.has_owned_operation() {
             GATE_OPERATION
         } else if selected.result.is_some() && !rec.has_object_operation() {
             GATE_RESULT

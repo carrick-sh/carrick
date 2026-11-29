@@ -5663,7 +5663,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
                 .source
                 .zone
                 .record(self.record.id)
-                .has_adapter_operation()
+                .has_owned_operation()
     }
 
     /// Record an actual refusal by this signal owner. Final return consumes
@@ -8671,6 +8671,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                             .object_operation_kind(),
                         Some(
                             carrick_sched_core::object_wait::OperationKind::Adapter
+                                | carrick_sched_core::object_wait::OperationKind::NativeService
                                 | carrick_sched_core::object_wait::OperationKind::AnonymousEdit
                         )
                     ) =>
