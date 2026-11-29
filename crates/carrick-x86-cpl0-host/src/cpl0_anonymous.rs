@@ -970,19 +970,44 @@ impl ForkResidencyDemand {
         }
     }
 
+    /// Sample the table once for this fork's admission. The census records
+    /// exactly the values [`ResidencyAdmission::admits`] decides on (#3231).
+    fn admission<S: carrick_core_abi::mm::residency::FrameGrantResidencyAccess>(
+        self,
+        residency: &carrick_el1_abi::FrameGrantResidencyTable<S>,
+    ) -> ResidencyAdmission {
+        ResidencyAdmission {
+            rows: self.rows,
+            used: residency.observed_slots_used(),
+            capacity: residency.slot_capacity(),
+            extensions: residency.published_extensions(),
+        }
+    }
+}
+
+/// One fork's residency admission: its demand and the one sample of the
+/// table that decided it.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+struct ResidencyAdmission {
+    rows: usize,
+    used: usize,
+    capacity: usize,
+    extensions: usize,
+}
+
+impl ResidencyAdmission {
     /// Admit only when the table stays at most half full with this fork's
     /// rows. `try_publish` gives up after a bounded probe chain in every
     /// segment, and measured chains fill at 80% occupancy (#2655), so a
     /// fuller table would refuse part-way through the fork.
-    fn admitted<S: carrick_core_abi::mm::residency::FrameGrantResidencyAccess>(
-        self,
-        residency: &carrick_el1_abi::FrameGrantResidencyTable<S>,
-    ) -> bool {
-        residency
-            .observed_slots_used()
-            .saturating_add(self.rows)
-            .saturating_mul(2)
-            <= residency.slot_capacity()
+    fn admits(self) -> bool {
+        self.used.saturating_add(self.rows).saturating_mul(2) <= self.capacity
     }
 }
 
@@ -1807,8 +1832,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let wire = self.read_kernel_pod_bytes(execution.context, custody, len, 8)?;
         let frame_inventory = Arc::clone(&self.frame_inventory);
         let mut trap_error: Option<TrapError> = None;
-        // (rows, slots used, slot capacity, extensions) at admission (#3231).
-        let mut residency_admission: Option<(u64, u64, u64, u64)> = None;
+        // The sample that decided residency admission (#3231).
+        let mut residency_admission: Option<ResidencyAdmission> = None;
         let inventory_published = std::cell::Cell::new(false);
         let root_installed = std::cell::Cell::new(false);
         let mut parent_residency = Vec::new();
@@ -1971,13 +1996,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                                 execution.context.mm.raw().get(),
                                 edges.iter().map(|edge| edge.span().va),
                             );
-                            residency_admission = Some((
-                                demand.rows as u64,
-                                residency.observed_slots_used() as u64,
-                                residency.slot_capacity() as u64,
-                                residency.published_extensions() as u64,
-                            ));
-                            if !demand.admitted(&residency) {
+                            let admission = demand.admission(&residency);
+                            residency_admission = Some(admission);
+                            if !admission.admits() {
                                 return Err(ForkStockRefusal::Residency);
                             }
                         }
@@ -2151,9 +2172,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 )
                 .is_err()
         };
-        if let Some((rows, used, capacity, extensions)) = residency_admission {
-            self.fork_stock
-                .record_residency_admission(rows, used, capacity, extensions);
+        if let Some(admission) = residency_admission {
+            self.fork_stock.record_residency_admission(
+                admission.rows as u64,
+                admission.used as u64,
+                admission.capacity as u64,
+                admission.extensions as u64,
+            );
         }
         if refused && !parent_residency.is_empty() {
             let residency = self.cow_residency()?;
@@ -5215,7 +5240,7 @@ mod custody_tests {
         let demand = ForkResidencyDemand::count(&residency, parent, covered.chain(uncovered));
         // 2,006 pages span windows 0..=3 only: four child window rows.
         assert_eq!(demand.rows, 2 * 3081 + 4);
-        assert!(!demand.admitted(&residency));
+        assert!(!demand.admission(&residency).admits());
         // Another MM's rows never count as this parent's coverage.
         assert_eq!(
             ForkResidencyDemand::count(&residency, parent + 1, [0x4000_0000].into_iter()).rows,
@@ -5223,11 +5248,30 @@ mod custody_tests {
         );
         let empty = ForkResidencyDemand::count(&residency, parent, core::iter::empty());
         assert_eq!(empty.rows, 0);
-        assert!(empty.admitted(&residency));
+        assert!(empty.admission(&residency).admits());
         // Exactly half full admits; one more row does not.
         let half = carrick_el1_abi::FRAME_GRANT_RESIDENCY_SLOTS / 2 - 15;
-        assert!(ForkResidencyDemand { rows: half }.admitted(&residency));
-        assert!(!ForkResidencyDemand { rows: half + 1 }.admitted(&residency));
+        assert!(
+            ForkResidencyDemand { rows: half }
+                .admission(&residency)
+                .admits()
+        );
+        assert!(
+            !ForkResidencyDemand { rows: half + 1 }
+                .admission(&residency)
+                .admits()
+        );
+        // The admission records the one sample it decided on.
+        let admission = ForkResidencyDemand { rows: half }.admission(&residency);
+        assert_eq!(
+            (
+                admission.rows,
+                admission.used,
+                admission.capacity,
+                admission.extensions
+            ),
+            (half, 15, carrick_el1_abi::FRAME_GRANT_RESIDENCY_SLOTS, 0)
+        );
     }
 
     #[test]
