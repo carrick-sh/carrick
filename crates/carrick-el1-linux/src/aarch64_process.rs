@@ -1050,18 +1050,27 @@ fn abandon_loan<X: ForkStockCrossing>(
     }
 }
 
-pub struct Prepared<'a> {
+/// A prepared, unpublished child: what the fork owes until it commits or
+/// aborts it. It holds no descriptor words of the call that prepared it:
+/// those borrow the current MM's table window for one service call, and an
+/// owed abort may run in a later call, on another CPU (#3250). Its abort
+/// takes the live words of the service that runs it
+/// ([`Aarch64NativeProcessService::live_words`]), authenticated against
+/// `parent`.
+pub struct Prepared {
     pub loan: ForkStockLoan,
     pub child: UnpublishedEl1Child<Aarch64Mmu>,
-    pub words: PreparedWords<'a>,
+    /// The parent's address context: the MM whose tables the abort restores.
+    pub parent: Mm,
     pub address: Mm,
     pub admitted: Box<AdmittedCustodyToken>,
 }
 
-impl core::fmt::Debug for Prepared<'_> {
+impl core::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Prepared")
             .field("loan", &self.loan)
+            .field("parent", &self.parent)
             .field("address", &self.address)
             .field("admitted", &self.admitted)
             .finish()
@@ -1884,6 +1893,36 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
             self.zone,
         ))
     }
+
+    /// This call's live descriptor words for `parent`'s tables: the words
+    /// the service was built with, or the hardware TTBR0's current-MM
+    /// window. A fork prepares with them and an owed abort, maybe in a later
+    /// call on another CPU, restores with its own call's (#3250), so they
+    /// never outlive the call.
+    fn live_words(&self, parent: &Mm) -> Result<PreparedWords<'a>, NativeProcessError> {
+        if let Some(words) = self.words {
+            return Ok(PreparedWords::Borrowed(words));
+        }
+        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+        {
+            let ttbr0 = carrick_el1::isa::aarch64::hardware_live_ttbr();
+            if ttbr0 & AARCH64_ROOT_ADDRESS_MASK != parent.root.address().raw() {
+                return Err(NativeProcessError::Stale);
+            }
+            let words = super::mm_portal::production::current_mm_words(
+                ttbr0,
+                ttbr0,
+                &CURRENT_MM_MAINTENANCE,
+            )
+            .map_err(|_| NativeProcessError::Stale)?;
+            Ok(PreparedWords::Owned(Box::new(words)))
+        }
+        #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+        {
+            let _ = parent;
+            Err(NativeProcessError::Stale)
+        }
+    }
 }
 
 impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
@@ -1892,7 +1931,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     type Mm = Mm;
     // Boxed: fork moves the prepared MM through several frames and refusal
     // paths; by value each move held another copy on the EL1 stack (#705).
-    type PreparedMm = Box<Prepared<'a>>;
+    type PreparedMm = Box<Prepared>;
     type Born = Born;
     fn prepare_exec_successor_slot(
         &self,
@@ -2267,25 +2306,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             self.worker(),
         );
         let mm = ReservationMm::new(parent.mm.raw().get()).ok_or(NativeProcessError::Stale)?;
-        let live = if let Some(words) = self.words {
-            PreparedWords::Borrowed(words)
-        } else {
-            #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-            {
-                let ttbr0 = carrick_el1::isa::aarch64::hardware_live_ttbr();
-                let words = super::mm_portal::production::current_mm_words(
-                    ttbr0,
-                    ttbr0,
-                    &CURRENT_MM_MAINTENANCE,
-                )
-                .map_err(|_| NativeProcessError::Stale)?;
-                PreparedWords::Owned(Box::new(words))
-            }
-            #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
-            {
-                return Err(NativeProcessError::Stale);
-            }
-        };
+        let live = self.live_words(parent)?;
         let capacity = owner
             .fork_mapping_count(mm, self.worker())
             .map_err(|e| refused(NativeForkStage::MappingCount, e))?;
@@ -2689,7 +2710,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         Ok(boxed_prepared.put(Prepared {
             loan,
             child,
-            words: live,
+            parent: *parent,
             address,
             admitted,
         }))
@@ -2760,14 +2781,15 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             Ok(owner) => owner,
             Err(e) => return Err((e.into(), prepared)),
         };
-        if let Err(e) = prepared
-            .child
-            .abort(&owner, &*prepared.words, self.worker())
-        {
+        let words = match self.live_words(&prepared.parent) {
+            Ok(words) => words,
+            Err(e) => return Err((e, prepared)),
+        };
+        if let Err(e) = prepared.child.abort(&owner, &*words, self.worker()) {
             return Err((refused(NativeForkStage::Abort, e), prepared));
         }
         owner.spaces.free(prepared.admitted.index);
-        if !super::fork_loan::scrub_tables(&*prepared.words, &prepared.loan) {
+        if !super::fork_loan::scrub_tables(&*words, &prepared.loan) {
             return Err((
                 NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ForkAbortScrub),
                 prepared,

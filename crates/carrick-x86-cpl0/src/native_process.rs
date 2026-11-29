@@ -442,10 +442,13 @@ pub(super) fn admitted_fault_mm_handle(
 // Every fork MM refusal keeps its stage and owner cause as the shared
 // `NativeForkRefusal` until errno encoding, as on AArch64: owner contention
 // stays "not now" and is never answered as a fault (#2306).
+//
+// A prepared child holds no descriptor words of the call that prepared it:
+// an owed abort may run in a later call on another CPU (#3250), so its abort
+// re-authenticates the parent's live words on the CPU that runs it.
 pub(super) struct Prepared {
     loan: ForkStockLoan,
     child: UnpublishedEl1Child<X86Mmu>,
-    words: InitialWords,
     address: Mm,
 }
 pub(super) struct Born {
@@ -1261,7 +1264,6 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         Ok(Prepared {
             loan,
             child,
-            words: live,
             address,
         })
     }
@@ -1341,7 +1343,13 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
     fn abort_mm(&mut self, mut p: Prepared) -> Result<(), (NativeProcessError, Prepared)> {
         let result = portal()
             .map_err(NativeProcessError::from)
-            .and_then(|owner| abort_child(&owner, self.worker(), &mut p.child, &p.words, &p.loan));
+            .and_then(|owner| {
+                // The parent's live words on this CPU: the abort may run in
+                // a later call than the fork that prepared the child.
+                let parent = p.child.completion().request.operation.mm;
+                let words = anonymous::live_words(parent).ok_or(NativeProcessError::Stale)?;
+                abort_child(&owner, self.worker(), &mut p.child, &words, &p.loan)
+            });
         match result {
             Ok(()) => Ok(()),
             Err(e) => Err((e, p)),
