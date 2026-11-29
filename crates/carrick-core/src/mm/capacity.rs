@@ -134,17 +134,19 @@ impl Default for MetadataAllocatorCore {
 
 /// Where a free block at `block_addr` of `block_size` bytes would place
 /// a `size`-byte payload aligned to `align` (a power of two): the prefix
-/// before the payload's header, or `None` when it does not fit.
+/// before the payload's header, or `None` when it does not fit. Every step
+/// is checked: an alignment that runs past the top of the address space
+/// does not fit, it never wraps to a small prefix.
 #[inline]
 fn fit_prefix(block_addr: usize, block_size: usize, size: usize, align: usize) -> Option<usize> {
-    let min_p = block_addr + HEADER_SIZE;
-    let mut p = (min_p + (align - 1)) & !(align - 1);
+    let min_p = block_addr.checked_add(HEADER_SIZE)?;
+    let mut p = min_p.checked_add(align - 1)? & !(align - 1);
     let mut prefix = (p - HEADER_SIZE) - block_addr;
     if prefix > 0 && prefix < MIN_BLOCK_SIZE {
-        p += align;
+        p = p.checked_add(align)?;
         prefix = (p - HEADER_SIZE) - block_addr;
     }
-    let total_needed = prefix + HEADER_SIZE + size;
+    let total_needed = prefix.checked_add(HEADER_SIZE)?.checked_add(size)?;
     (total_needed <= block_size).then_some(prefix)
 }
 
@@ -234,12 +236,13 @@ impl MetadataAllocatorCore {
         }
     }
 
-    /// Check if a free block can satisfy a requested payload size and alignment.
+    /// The prefix at which a free block satisfies a requested payload size
+    /// and alignment, or `None` when it cannot.
     #[inline]
-    fn can_fit(&self, block: *mut BlockHeader, size: usize, align: usize) -> bool {
+    fn can_fit(&self, block: *mut BlockHeader, size: usize, align: usize) -> Option<usize> {
         // SAFETY: `block` is a live free block's header.
         let block_size = unsafe { (*block).size };
-        fit_prefix(block as usize, block_size, size, align).is_some()
+        fit_prefix(block as usize, block_size, size, align)
     }
 
     /// Calculate required host grant size to satisfy layout requirements.
@@ -340,7 +343,7 @@ impl MetadataAllocatorCore {
         let target_bin = Self::bin_for_size(max_needed);
 
         let mut metrics = metrics;
-        let mut chosen_block: *mut BlockHeader = core::ptr::null_mut();
+        let mut chosen: Option<(*mut BlockHeader, usize)> = None;
 
         // 1. Try head of target bin
         if (self.active_bins & (1u64 << target_bin)) != 0 {
@@ -348,14 +351,14 @@ impl MetadataAllocatorCore {
             let head = self.bins[target_bin];
             if !head.is_null() {
                 metrics.blocks_inspected += 1;
-                if self.can_fit(head, aligned_size, align) {
-                    chosen_block = head;
-                }
+                chosen = self
+                    .can_fit(head, aligned_size, align)
+                    .map(|prefix| (head, prefix));
             }
         }
 
         // 2. If target bin head didn't fit, check head of next non-empty bin
-        if chosen_block.is_null() && target_bin + 1 < NUM_BINS {
+        if chosen.is_none() && target_bin + 1 < NUM_BINS {
             let mask = !((1u64 << (target_bin + 1)) - 1);
             let next_bins = self.active_bins & mask;
             if next_bins != 0 {
@@ -364,16 +367,16 @@ impl MetadataAllocatorCore {
                 let head = self.bins[bin];
                 if !head.is_null() {
                     metrics.blocks_inspected += 1;
-                    if self.can_fit(head, aligned_size, align) {
-                        chosen_block = head;
-                    }
+                    chosen = self
+                        .can_fit(head, aligned_size, align)
+                        .map(|prefix| (head, prefix));
                 }
             }
         }
 
-        if chosen_block.is_null() {
+        let Some((chosen_block, prefix_size)) = chosen else {
             return (None, metrics);
-        }
+        };
 
         self.unlink_free_block(chosen_block);
 
@@ -383,14 +386,6 @@ impl MetadataAllocatorCore {
             let extent_idx = (*chosen_block).extent_idx as usize;
             let orig_prev_phys = (*chosen_block).prev_phys_offset;
             let extent_base = self.extents[extent_idx].base_va as usize;
-
-            let min_p = block_addr + HEADER_SIZE;
-            let mut p = (min_p + (align - 1)) & !(align - 1);
-            let mut prefix_size = (p - HEADER_SIZE) - block_addr;
-            if prefix_size > 0 && prefix_size < MIN_BLOCK_SIZE {
-                p += align;
-                prefix_size = (p - HEADER_SIZE) - block_addr;
-            }
 
             let mut cur_block_addr = block_addr;
             let mut cur_prev_phys = orig_prev_phys;
