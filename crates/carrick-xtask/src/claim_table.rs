@@ -184,6 +184,10 @@ pub enum Finding {
     MutantScriptOutsideScripts {
         path: String,
     },
+    /// A mutant script path carries a character outside `[A-Za-z0-9_./-]`.
+    MutantScriptBadPath {
+        path: String,
+    },
     RunNotFinished {
         line: usize,
         run: u64,
@@ -264,6 +268,12 @@ impl std::fmt::Display for Finding {
             ),
             Finding::MutantScriptOutsideScripts { path } => {
                 write!(f, "mutant script `{path}` is not under scripts/")
+            }
+            Finding::MutantScriptBadPath { path } => {
+                write!(
+                    f,
+                    "mutant script {path:?} is not a plain path ([A-Za-z0-9_./-])"
+                )
             }
             Finding::RunNotFinished { line, run } => {
                 write!(f, "line {line}: run {run} has not finished")
