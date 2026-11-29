@@ -69,6 +69,35 @@ fn native_user_write_preserves_nonfault_refusals() {
     }
 }
 
+/// #3304: a plain kernel copy that needed a page supplied, and could not
+/// prepare it (a native child's inherited copy-on-write page), fails as a
+/// fault, never as an unsupported run failure. A fork child's
+/// `CLONE_CHILD_SETTID` store ignores a fault, as Linux does; mapped to
+/// `Unsupported` it killed every fork child that stored into an inherited
+/// page (the shell row, 10 of 10 on main 0dc77a7bf7). A copy that can
+/// prepare (a signal frame) matches `NeedsSupply` itself, before this.
+#[cfg(test)]
+#[test]
+fn a_plain_copy_that_needed_supply_fails_as_a_fault() {
+    assert_eq!(
+        NativeProcessError::NeedsSupply.failure(),
+        Ok(NativeFailure::Fault)
+    );
+    assert_eq!(
+        NativeProcessError::Fault.failure(),
+        Ok(NativeFailure::Fault)
+    );
+    // A supply request no owner took stays unsupported where it ran.
+    assert_eq!(
+        NativeProcessError::SupplySelected.failure(),
+        Ok(NativeFailure::Unsupported)
+    );
+    assert_eq!(
+        NativeProcessError::Unsupported.failure(),
+        Ok(NativeFailure::Unsupported)
+    );
+}
+
 /// #3040: both ISAs' `supply_cow` read a supply the same way, and the lane's
 /// slot is empty after each refusal, ready for the next lane's selection.
 /// Contention is "not now": Busy once, then the rerun is supplied.
