@@ -41,19 +41,19 @@ pub struct SeatArbiter<T, S: HandoffSeat> {
     contended: AtomicU64,
 }
 
-/// Who holds the borrow, and the order runs take it in.
+/// Who holds the borrow, and the order borrowers take it in.
 struct SeatQueue<S> {
     /// The seat whose `run` holds the borrow. Only a run's borrow sets it
     /// ([`SeatArbiter::borrow_for_run`]) and only that borrow's release
     /// clears it, so at most one seat is ever recorded.
     holder: Option<Arc<S>>,
-    /// FIFO tickets: a run takes the borrow only on its turn, so a run that
-    /// handed the borrow on and re-enters queues behind the run it handed
-    /// it to, and cannot retake it first.
+    /// FIFO tickets, one queue for runs and host borrowers (the model's
+    /// `order`, #3392): every borrower that must wait takes the borrow only
+    /// on its turn, so a run that handed the borrow on and re-enters queues
+    /// behind whoever it handed it to, run or host, and cannot retake it
+    /// first.
     next_ticket: u64,
     serving: u64,
-    /// Host-side borrowers enrolled on the release.
-    host_waiters: u64,
 }
 
 impl<S> Default for SeatQueue<S> {
@@ -62,19 +62,18 @@ impl<S> Default for SeatQueue<S> {
             holder: None,
             next_ticket: 0,
             serving: 0,
-            host_waiters: 0,
         }
     }
 }
 
 impl<S> SeatQueue<S> {
-    /// Whether anyone is enrolled for the borrow: a run behind the served
-    /// ticket, or a host borrower. The hand-off is owed while this holds
+    /// Whether anyone is enrolled for the borrow: a ticket behind the served
+    /// one, a run's or a host borrower's. The hand-off is owed while this holds
     /// (the model's `handoff_due` is level-triggered on a waiting peer), so
     /// it is asked of whoever takes the borrow, not only of the holder a
     /// waiter met when it enrolled.
     const fn handoff_owed(&self) -> bool {
-        self.next_ticket > self.serving || self.host_waiters > 0
+        self.next_ticket > self.serving
     }
 }
 
@@ -214,20 +213,27 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
     }
 
     /// Borrow for a host-side access, treating another's borrow as "not
-    /// now": ask the recorded holder, if a run holds it, to hand it on at
-    /// its next block boundary, enrol on its release, then probe once; each
-    /// release wakes the borrower to probe again. Never an error.
+    /// now". With nobody queued it probes once; otherwise it takes a ticket
+    /// in the runs' FIFO (a free borrow ahead of a served ticket is that
+    /// ticket's), and until its turn comes and the borrow is free it asks the
+    /// recorded holder, if a run holds it, to hand it on at its next block
+    /// boundary, enrols on the release, then probes once. Never an error.
     pub fn borrow_when_released(&self) -> SeatBorrow<'_, T, S> {
         self.assert_not_nested();
-        if let Some(guard) = self.probe(false) {
+        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
+        if !queue.handoff_owed()
+            && let Some(guard) = self.probe(false)
+        {
             return guard;
         }
         self.contended.fetch_add(1, Ordering::Relaxed);
-        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
-        queue.host_waiters += 1;
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
         loop {
-            if let Some(guard) = self.probe(false) {
-                queue.host_waiters -= 1;
+            if queue.serving == ticket
+                && let Some(guard) = self.probe(false)
+            {
+                queue.serving += 1;
                 return guard;
             }
             if let Some(holder) = &queue.holder {
@@ -494,8 +500,11 @@ mod tests {
         let mut held = Some(arbiter.borrow_for_run(&seat));
         let barged = std::thread::scope(|scope| {
             let (arbiter_ref, taken_ref) = (&arbiter, &taken);
+            // One borrow per round, each asked for while the run holds the
+            // borrow, so the host never takes a free borrow by its fast path.
+            let (go, rounds) = mpsc::channel::<()>();
             let host = scope.spawn(move || {
-                for _ in 0..ROUNDS {
+                while rounds.recv().is_ok() {
                     let guard = arbiter_ref.borrow_when_released();
                     taken_ref.fetch_add(1, Ordering::AcqRel);
                     drop(guard);
@@ -503,6 +512,7 @@ mod tests {
             });
             let mut barged = None;
             for round in 0..ROUNDS {
+                go.send(()).unwrap();
                 if !poll_until(|| arbiter.contended() == round + 1) {
                     drop(held.take());
                     panic!("the host borrower never enrolled in round {round}");
@@ -515,6 +525,7 @@ mod tests {
                 }
             }
             drop(held.take());
+            drop(go);
             host.join().unwrap();
             barged
         });

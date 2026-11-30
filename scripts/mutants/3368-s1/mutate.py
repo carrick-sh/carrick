@@ -57,15 +57,13 @@ MUTANTS = {
     "M5": [
         (
             ARBITER,
-            "            if let Some(guard) = self.probe(false) {\n"
-            "                queue.host_waiters -= 1;\n"
+            "                queue.serving += 1;\n"
             "                return guard;\n"
             "            }\n"
             "            if let Some(holder) = &queue.holder {\n"
             "                holder.request_handoff();\n"
             "            }\n",
-            "            if let Some(guard) = self.probe(false) {\n"
-            "                queue.host_waiters -= 1;\n"
+            "                queue.serving += 1;\n"
             "                return guard;\n"
             "            }\n",
         )
@@ -144,6 +142,15 @@ MUTANTS = {
     # drift from the thread that releases it.
     "M14": [
         (ARBITER, "    _thread: PhantomData<*const ()>,\n", "    _thread: PhantomData<()>,\n"),
+    ],
+    # #3392: the host's fast path probes even while a run is queued, so it
+    # takes a free borrow that run is owed (the model's HostFastPathBarges).
+    "M16": [
+        (
+            ARBITER,
+            "        if !queue.handoff_owed()\n            && let Some(guard) = self.probe(false)\n",
+            "        if let Some(guard) = self.probe(false)\n",
+        )
     ],
 }
 
