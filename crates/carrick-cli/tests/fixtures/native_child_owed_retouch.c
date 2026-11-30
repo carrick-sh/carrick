@@ -5,7 +5,8 @@
  * (the child MM retires). The parent stays live and waits. Linux keeps the
  * new bytes and the discarded pages read zero.
  *
- * Exit status: 0 on success; 10+ a child stage failed; 1 a parent stage.
+ * Exit status: 0 on success; 10+ a child stage failed (named with its errno
+ * on stderr); 1 a parent stage. `nothread` as argv[1] skips the sibling.
  * Written against man pages only (madvise(2), mprotect(2), fork(2)).
  */
 #define _GNU_SOURCE
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,6 +25,14 @@
 #define CHILDREN 4
 
 static volatile int stop;
+static int with_sibling = 1;
+
+/* Name the failing stage and its errno on stderr, then exit with `code`. */
+static int fail(int code, const char *stage, int error) {
+    fprintf(stderr, "child stage %s failed: %d (%s)\n", stage, error, strerror(error));
+    fflush(stderr);
+    return code;
+}
 static volatile unsigned long spins;
 
 static void *sibling(void *arg) {
@@ -38,36 +48,46 @@ static void *sibling(void *arg) {
 
 static int child_rounds(void) {
     pthread_t thread;
-    if (pthread_create(&thread, NULL, sibling, NULL) != 0)
-        return 10;
+    if (with_sibling) {
+        int rc = pthread_create(&thread, NULL, sibling, NULL);
+        if (rc != 0)
+            return fail(10, "pthread_create", rc);
+    }
     for (int round = 0; round < ROUNDS; round++) {
         unsigned char *map = mmap(NULL, PAGES * PAGE, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (map == MAP_FAILED)
-            return 11;
+            return fail(11, "mmap", errno);
         for (unsigned long page = 0; page < PAGES; page++)
             map[page * PAGE] = (unsigned char)(0x40 + page);
         if (madvise(map, PAGES * PAGE, MADV_DONTNEED) != 0)
-            return 12;
+            return fail(12, "madvise", errno);
         /* Touch the first half again: new frames inside the owed range. */
         for (unsigned long page = 0; page < PAGES / 2; page++)
             map[page * PAGE] = (unsigned char)(0x80 + page);
         /* An edit of the owed range settles its return. */
         if (mprotect(map, PAGES * PAGE, PROT_READ | PROT_WRITE) != 0)
-            return 13;
+            return fail(13, "mprotect", errno);
         for (unsigned long page = 0; page < PAGES; page++) {
             unsigned char want = page < PAGES / 2 ? (unsigned char)(0x80 + page) : 0;
-            if (map[page * PAGE] != want)
+            if (map[page * PAGE] != want) {
+                fprintf(stderr, "round %d page %lu reads %#x, want %#x\n", round, page,
+                        map[page * PAGE], want);
                 return 14;
+            }
         }
         if (munmap(map, PAGES * PAGE) != 0)
-            return 15;
+            return fail(15, "munmap", errno);
     }
     /* exit_group with the sibling still running: the child MM retires. */
     _exit(0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* `nothread`: the same discard, retouch and settlement in a
+     * single-threaded child. */
+    if (argc > 1 && strcmp(argv[1], "nothread") == 0)
+        with_sibling = 0;
     for (int child = 0; child < CHILDREN; child++) {
         pid_t pid = fork();
         if (pid < 0)
