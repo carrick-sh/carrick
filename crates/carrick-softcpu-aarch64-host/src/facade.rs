@@ -7,7 +7,6 @@
 //! GPA translation, execute-permission enforcement, extent-backed code-page
 //! generation tracking, and `HVC #2` `Aarch64SyscallMailbox` transport.
 
-use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
@@ -70,6 +69,7 @@ use carrick_softcpu_aarch64::state::{
 };
 use carrick_softcpu_aarch64::translate::BlockLimits;
 use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister};
+use carrick_softmmu::arbiter::{HandoffSeat, SeatArbiter};
 use carrick_softmmu::block_cache::{CodeFootprint, ResidencyBudget, ResidencyCensus};
 use carrick_softmmu::{ExtentRecord, ExtentTable, OwnerGeneration, PAGE_SIZE_4K};
 use std::sync::{Condvar, Mutex};
@@ -1348,208 +1348,27 @@ impl SoftGuestMemory for SoftStage2 {
     }
 }
 
-/// Lock-free single-borrow cell sharing `SoftStage2` between `SoftAarch64Vmm`
-/// and every `SoftAarch64Vcpu` seat inside `Aarch64EngineCore` without
-/// `RawLock` debt. A borrower that must have the stage 2 and meets another's
-/// borrow treats it as "not now": it asks the recorded holder (the seat whose
-/// `run` holds the borrow, if one does) to hand it on at its next block
-/// boundary, enrols on the release and probes once
-/// ([`Self::borrow_when_released`], [`Self::borrow_for_run`]); the
+/// Single-borrow carrier state sharing `SoftStage2` between `SoftAarch64Vmm`
+/// and every `SoftAarch64Vcpu` seat inside `Aarch64EngineCore`: the borrow,
+/// FIFO and hand-off live in [`carrick_softmmu::arbiter::SeatArbiter`]; the
 /// retained-metadata grants live beside it, in their own leaf lock.
 struct ExclusiveStage2 {
-    borrowed: AtomicBool,
+    arbiter: SeatArbiter<SoftStage2, SoftRunSeat>,
     /// The carrier identity of the core inside, fixed for its life.
     carrier: CarrierId,
-    inner: UnsafeCell<SoftStage2>,
-    /// Dropped after `inner`, so the stage 2's external windows over these
+    /// Dropped after `arbiter`, so the stage 2's external windows over these
     /// backings are gone before they are.
     aperture: SoftAperture,
-    /// Every borrow's release, the holder and the run queue are published
-    /// under this lock.
-    release: Mutex<Stage2Queue>,
-    released: Condvar,
-    /// The carrier's seats, the root's first: an SGI one seat writes is
-    /// delivered to the others by affinity.
-    seats: Mutex<Vec<Arc<SoftRunSeat>>>,
-    /// How many host-side borrowers met another's borrow and waited for its
-    /// release.
-    contended: AtomicU64,
-}
-
-/// Who holds the stage-2 borrow, and the order runs take it in.
-#[derive(Default)]
-struct Stage2Queue {
-    /// The seat whose `run` holds the borrow. Only a run's borrow sets it
-    /// ([`ExclusiveStage2::borrow_for_run`]) and only that borrow's release
-    /// clears it, so at most one seat is ever recorded.
-    holder: Option<Arc<SoftRunSeat>>,
-    /// FIFO tickets: a run takes the borrow only on its turn, so a run that
-    /// handed the borrow on and re-enters queues behind the run it handed
-    /// it to, and cannot retake it first.
-    next_ticket: u64,
-    serving: u64,
-    /// Host-side borrowers enrolled on the release.
-    host_waiters: u64,
-}
-
-impl Stage2Queue {
-    /// Whether anyone is enrolled for the borrow: a run behind the served
-    /// ticket, or a host borrower. The hand-off is owed while this holds
-    /// (the model's `handoff_due` is level-triggered on a waiting peer), so
-    /// it is asked of whoever takes the borrow, not only of the holder a
-    /// waiter met when it enrolled.
-    const fn handoff_owed(&self) -> bool {
-        self.next_ticket > self.serving || self.host_waiters > 0
-    }
-}
-
-// SAFETY: `ExclusiveStage2` grants mutable/shared access to `SoftStage2` only
-// after winning an `Acquire` CAS on `borrowed` and releases with `Release`,
-// refusing concurrent borrows instead of aliasing.
-unsafe impl Send for ExclusiveStage2 {}
-unsafe impl Sync for ExclusiveStage2 {}
-
-std::thread_local! {
-    /// Whether this thread holds a stage-2 borrow: a second borrow on the
-    /// same thread could only wait for itself.
-    static HOLDS_STAGE2: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-struct Stage2Guard<'a> {
-    cell: &'a ExclusiveStage2,
-    /// A run's borrow: its release clears the recorded holder.
-    run: bool,
-}
-
-impl Drop for Stage2Guard<'_> {
-    /// Release the borrow, then wake every borrower enrolled on it. The
-    /// release goes through the release lock, so an enrolled borrower
-    /// either probes this release or is already waiting for the notify.
-    fn drop(&mut self) {
-        let mut queue = self.cell.release.lock().unwrap_or_else(|p| p.into_inner());
-        if self.run {
-            queue.holder = None;
-        }
-        self.cell.borrowed.store(false, Ordering::Release);
-        drop(queue);
-        HOLDS_STAGE2.with(|held| held.set(false));
-        self.cell.released.notify_all();
-    }
-}
-
-impl core::ops::Deref for Stage2Guard<'_> {
-    type Target = SoftStage2;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `Stage2Guard` holds the exclusive `borrowed` token.
-        unsafe { &*self.cell.inner.get() }
-    }
-}
-
-impl core::ops::DerefMut for Stage2Guard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `Stage2Guard` holds the exclusive `borrowed` token.
-        unsafe { &mut *self.cell.inner.get() }
-    }
 }
 
 impl ExclusiveStage2 {
     fn new(stage2: SoftStage2) -> Result<Self, TrapError> {
+        let carrier = stage2.core.carrier();
         Ok(Self {
-            borrowed: AtomicBool::new(false),
-            carrier: stage2.core.carrier(),
-            inner: UnsafeCell::new(stage2),
+            arbiter: SeatArbiter::new(stage2),
+            carrier,
             aperture: SoftAperture::new()?,
-            release: Mutex::new(Stage2Queue::default()),
-            released: Condvar::new(),
-            seats: Mutex::new(Vec::new()),
-            contended: AtomicU64::new(0),
         })
-    }
-
-    /// Seat `seat` on this carrier, for SGI delivery between its seats.
-    fn seat(&self, seat: &Arc<SoftRunSeat>) {
-        self.seats
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(Arc::clone(seat));
-    }
-
-    fn probe(&self, run: bool) -> Option<Stage2Guard<'_>> {
-        self.borrowed
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| {
-                HOLDS_STAGE2.with(|held| held.set(true));
-                Stage2Guard { cell: self, run }
-            })
-    }
-
-    /// A broken invariant, never contention: the thread already holds the
-    /// borrow, so waiting for its release would wait for itself.
-    fn assert_not_nested() {
-        assert!(
-            !HOLDS_STAGE2.with(core::cell::Cell::get),
-            "a nested SoftStage2 borrow on one thread"
-        );
-    }
-
-    /// Borrow the stage 2 for a host-side access, treating another's borrow
-    /// as "not now": ask the recorded holder, if a run holds it, to hand it
-    /// on at its next block boundary, enrol on its release, then probe once;
-    /// each release wakes the borrower to probe again. Never an error.
-    fn borrow_when_released(&self) -> Stage2Guard<'_> {
-        Self::assert_not_nested();
-        if let Some(guard) = self.probe(false) {
-            return guard;
-        }
-        self.contended.fetch_add(1, Ordering::Relaxed);
-        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
-        queue.host_waiters += 1;
-        loop {
-            if let Some(guard) = self.probe(false) {
-                queue.host_waiters -= 1;
-                return guard;
-            }
-            if let Some(holder) = &queue.holder {
-                holder.control.request_handoff();
-            }
-            queue = self.released.wait(queue).unwrap_or_else(|p| p.into_inner());
-        }
-    }
-
-    /// Borrow the stage 2 for `seat`'s run, in FIFO order among runs: take a
-    /// ticket; until it is served and the borrow is free, ask the recorded
-    /// holder to hand it on at its next block boundary, enrol on the
-    /// release, then probe once. The run records `seat` as the holder,
-    /// withdraws any hand-off request left over from its previous borrow,
-    /// and asks itself for the hand-off if anyone is already enrolled.
-    fn borrow_for_run(&self, seat: &Arc<SoftRunSeat>) -> Stage2Guard<'_> {
-        Self::assert_not_nested();
-        let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
-        let ticket = queue.next_ticket;
-        queue.next_ticket += 1;
-        loop {
-            if queue.serving == ticket
-                && let Some(guard) = self.probe(true)
-            {
-                queue.serving += 1;
-                // A request left from this seat's previous borrow is stale;
-                // one owed to a borrower already enrolled is asked now, as
-                // that borrower may have enrolled while nobody held the
-                // borrow and so asked nobody.
-                seat.control.withdraw_handoff();
-                if queue.handoff_owed() {
-                    seat.control.request_handoff();
-                }
-                queue.holder = Some(Arc::clone(seat));
-                return guard;
-            }
-            if let Some(holder) = &queue.holder {
-                holder.control.request_handoff();
-            }
-            queue = self.released.wait(queue).unwrap_or_else(|p| p.into_inner());
-        }
     }
 }
 
@@ -1578,7 +1397,7 @@ impl SoftRetainedMetadata {
     /// release ("not now"), over this carrier's life.
     #[must_use]
     pub fn contended_stage2_borrows(&self) -> u64 {
-        self.stage2.contended.load(Ordering::Relaxed)
+        self.stage2.arbiter.contended()
     }
 }
 
@@ -1605,6 +1424,7 @@ impl RetainedMetadataMapper for SoftRetainedMetadata {
     ) -> Result<SoftRetainedExtent, MetadataResolutionError> {
         let extent = self
             .stage2
+            .arbiter
             .borrow_when_released()
             .map_retained_metadata(&self.stage2.aperture, backing)?;
         Ok(SoftRetainedExtent {
@@ -1685,7 +1505,7 @@ impl RetainedMetadataExtent for SoftRetainedExtent {
         let Some(stage2) = self.stage2.upgrade() else {
             return Ok(());
         };
-        let mut guard = stage2.borrow_when_released();
+        let mut guard = stage2.arbiter.borrow_when_released();
         if guard
             .retire_retained_metadata(&stage2.aperture, self.extent)
             .is_err()
@@ -1761,6 +1581,16 @@ impl SoftRunSeat {
                 None => self.wake.wait(guard).unwrap_or_else(|p| p.into_inner()),
             };
         }
+    }
+}
+
+impl HandoffSeat for SoftRunSeat {
+    fn request_handoff(&self) {
+        self.control.request_handoff();
+    }
+
+    fn withdraw_handoff(&self) {
+        self.control.withdraw_handoff();
     }
 }
 
@@ -1849,7 +1679,7 @@ where
         self.ran = true;
         self.sync_shared_overrides();
         let stage2_owner = Arc::clone(&self.stage2);
-        let mut stage2 = stage2_owner.borrow_for_run(&self.seat);
+        let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
         let mut discarded = DispatchCache::default();
         let mut quanta = 0;
         while quanta < self.max_quanta_per_exit {
@@ -1899,7 +1729,7 @@ where
                     self.monitor.clear();
                     self.idle_parks += 1;
                     self.seat.park(deadline);
-                    stage2 = stage2_owner.borrow_for_run(&self.seat);
+                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
                 }
                 Stop::Event {
                     event: Event::Hint(Hint::Wfe),
@@ -2064,7 +1894,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         if self.cpu.sgi_writes.is_empty() {
             return;
         }
-        let seats = stage2.seats.lock().unwrap_or_else(|p| p.into_inner());
+        let seats = stage2.arbiter.seats();
         for sgi1r in self.cpu.sgi_writes.drain(..) {
             for seat in seats.iter().filter(|seat| !Arc::ptr_eq(seat, &self.seat)) {
                 if let Some(intid) = carrick_softcpu_aarch64::gic::GicCpuInterface::sgi_for(
@@ -2558,7 +2388,7 @@ where
 
         let seat = Arc::new(SoftRunSeat::new(slot_mpidr(0)));
         let stage2 = Arc::new(ExclusiveStage2::new(stage2)?);
-        stage2.seat(&seat);
+        stage2.arbiter.seat(&seat);
         let protections = Arc::new(MemoryProtections::default());
 
         let staged = StagedCpu::initial_root(&RootBootFields {
@@ -2609,21 +2439,26 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     }
 
     pub fn stage2_geometry(&self) -> Result<MappingGeometry, TrapError> {
-        Ok(self.stage2.borrow_when_released().geometry())
+        Ok(self.stage2.arbiter.borrow_when_released().geometry())
     }
 
     pub fn last_stage2_abort(&self) -> Result<Option<Stage2Abort>, TrapError> {
-        Ok(self.stage2.borrow_when_released().last_abort())
+        Ok(self.stage2.arbiter.borrow_when_released().last_abort())
     }
 
     pub fn protect_stage2(&mut self, gpa: u64, len: u64, perms: MemPerms) -> Result<(), TrapError> {
         self.stage2
+            .arbiter
             .borrow_when_released()
             .protect_stage2(gpa, len, perms)
     }
 
     pub fn code_generation(&self, frame: FrameGpa) -> Result<Option<CodeGeneration>, TrapError> {
-        Ok(self.stage2.borrow_when_released().code_generation(frame))
+        Ok(self
+            .stage2
+            .arbiter
+            .borrow_when_released()
+            .code_generation(frame))
     }
 
     /// This carrier's retained-metadata mapping capability, retaining its
@@ -2631,6 +2466,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     pub fn retained_metadata(&self) -> Result<SoftRetainedMetadata, TrapError> {
         let region = self
             .stage2
+            .arbiter
             .borrow_when_released()
             .host_ptr(EL1_REGION_BASE, EL1_REGION_SIZE as usize)
             .and_then(NonNull::new)
@@ -2651,6 +2487,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     ) -> Result<Arc<dyn carrick_hal::birth_serial::BirthSerialSource>, TrapError> {
         let zone = self
             .stage2
+            .arbiter
             .borrow_when_released()
             .host_ptr(
                 EL1_REGION_BASE + carrick_el1_abi::EL1_ZONE_OFFSET,
@@ -2899,11 +2736,15 @@ fn overlay_el1_elf(stage2: &mut SoftStage2, el1_elf: &[u8]) -> Result<(), TrapEr
 
 impl<X: SpawnExecutor> GuestVmBackend for SoftAarch64Vmm<X> {
     fn host_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
-        self.stage2.borrow_when_released().host_ptr(gpa, len)
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .host_ptr(gpa, len)
     }
 
     fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {
         self.stage2
+            .arbiter
             .borrow_when_released()
             .write_gpa_bytes(gpa, bytes)
     }
@@ -2926,7 +2767,7 @@ where
     type ProcessBuilder = ();
 
     fn publish_user_executable(&self, output: u64, len: u64) -> Result<(), PageTableError> {
-        let mut stage2 = self.stage2.borrow_when_released();
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
         let size = usize::try_from(len).map_err(|_| PageTableError::BadAddress)?;
         if stage2.host_ptr(output, size).is_none() {
             return Err(PageTableError::UnresolvedArena(output));
@@ -2960,6 +2801,7 @@ where
         // SAFETY: `Aarch64Vmm::map_stage2` caller retains `host` for the mapping's life.
         unsafe {
             self.stage2
+                .arbiter
                 .borrow_when_released()
                 .map_external_stage2(ipa, ptr, len, perms, false)
         }
@@ -2968,6 +2810,7 @@ where
     fn read_gpa(&self, gpa: u64, len: usize) -> Result<Vec<u8>, TrapError> {
         let mut out = vec![0u8; len];
         self.stage2
+            .arbiter
             .borrow_when_released()
             .read_gpa_bytes(gpa, &mut out)?;
         Ok(out)
@@ -2991,6 +2834,7 @@ where
 
     fn translated_read_into(&self, va: u64, ipa: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         self.stage2
+            .arbiter
             .borrow_when_released()
             .read_gpa_bytes(ipa, dst)
             .map_err(|_| MemoryError::OutOfBounds {
@@ -3001,6 +2845,7 @@ where
 
     fn translated_write(&mut self, va: u64, ipa: u64, bytes: &[u8]) -> Result<(), MemoryError> {
         self.stage2
+            .arbiter
             .borrow_when_released()
             .write_gpa_bytes(ipa, bytes)
             .map_err(|_| MemoryError::OutOfBounds {
@@ -3014,7 +2859,7 @@ where
     }
 
     fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
-        let mut stage2 = self.stage2.borrow_when_released();
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
         zero_range_chunked(address, len, |addr, zeros| {
             stage2
                 .write_gpa_bytes(addr, zeros)
@@ -3055,6 +2900,7 @@ where
     fn shared_futex_location(&self, backing_gpa: Gpa) -> Option<SharedFutexLocation> {
         let word = self
             .stage2
+            .arbiter
             .borrow_when_released()
             .shared_futex_host_addr(backing_gpa.raw(), 4)?;
         let word_usize = usize::try_from(word).ok()?;
@@ -3072,7 +2918,7 @@ where
         payload: &[u8],
         backing: HostAliasBacking,
     ) -> Result<(u64, bool), TrapError> {
-        let mut stage2 = self.stage2.borrow_when_released();
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
         let aligned_len = stage2
             .geometry()
             .align_up_guest(len)
@@ -3193,7 +3039,7 @@ where
         }
         .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
         let seat = Arc::new(SoftRunSeat::new(slot_mpidr(n)));
-        self.stage2.seat(&seat);
+        self.stage2.arbiter.seat(&seat);
         let vcpu = SoftAarch64Vcpu::new_seated(
             boot_cpu(n, self.boot_count),
             executor,

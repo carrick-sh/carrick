@@ -38,6 +38,8 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
+#[cfg(any(test, feature = "std"))]
+pub mod arbiter;
 pub mod block_cache;
 pub mod domains;
 pub mod physical_tlb;
