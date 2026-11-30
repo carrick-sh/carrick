@@ -87,7 +87,7 @@ vm_free = [
   "carrick-personality-linux::signal_return_contract::public_arm_frame_preserves_same_entry_completion",
   "carrick-el1-linux::native_process_runtime::tests::delayed_child_exit_notifies_adopter_when_selected_parent_exits_on_peer",
   "carrick-personality-linux::dispatch::ring_first_tests::{x86_signal_return_restores_frame_with_owned_wait_work_pending,x86_owned_wait4_survives_pending_host_work,strict_arm_preserves_family_declines_handback_and_owed_work}",
-  "carrick-el1-abi::entry_binding_fatal::tests::{fatal_detail_round_trip_and_formatter,entry_binding_fatal_maximum_width_fits_the_terminal_record}",
+  "carrick-el1-abi::entry_binding_fatal::tests::{fatal_detail_round_trip_and_formatter,entry_binding_fatal_maximum_width_fits_the_terminal_record} (every reason the decoder names round-trips, read from from_raw, so a newly named reason is covered without a range edit; the first unnamed byte formats as unknown; #3430)",
   "carrick-runtime::vcpu_loop::memory::tests::arm_entry_binding_diagnostic_reaches_the_fatal_record_without_truncation (diagnostic payload/formatter only: reason round trip, caller coordinates, every retained field within the fixed fatal record; existing semantic/work bindings remain required)",
   "carrick-el1-abi::refusal_census_tests::refusal_snapshot_preserves_caller_populations_without_changing_service_counts",
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused",

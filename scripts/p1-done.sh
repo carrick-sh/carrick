@@ -24,6 +24,10 @@ step sched-core cargo test -p carrick-sched-core --lib
 step core cargo test -p carrick-core --lib
 step core-abi cargo test -p carrick-core-abi --lib
 step x86-cpl0 cargo test -p carrick-x86-cpl0 --lib
+# Every crate the change touches and its reverse dependencies (#3430: P1
+# named two fatal reasons in carrick-el1-abi, whose own test this list
+# never ran, and CI's linux-unit lane is advisory, outside ci-ok).
+step test-touched just test-touched origin/main
 # The 17 + 8 guarded bodies byte-identical, one changed assert per token-tag test.
 step guard python3 scripts/p1-guard.py origin/main HEAD
 # Every production access to owner wake state has a spec row.
