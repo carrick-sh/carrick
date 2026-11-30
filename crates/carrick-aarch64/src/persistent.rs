@@ -23,9 +23,9 @@ use crate::vmm::Aarch64Exit;
 pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
     /// The authority a carrier hands its executor factory: it creates each
     /// worker's VM half and vCPU.
-    type ExecutorFactoryAuthority: Clone + Send + Sync;
+    type ExecutorFactoryAuthority: Aarch64ExecutorFactory<Self>;
     /// A parked native-service continuation an idle worker can take.
-    type NativeService;
+    type NativeService: Aarch64NativeService;
     /// Proof that a detached task's reusable stage-1 root slot was retired.
     type MmRootRetirementProof;
 
@@ -173,4 +173,79 @@ pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
     fn cancel_dormant_task_only_engine(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<(), TrapError>;
+}
+
+/// A native-service ticket an idle worker took from a scheduler slot: the
+/// ring's request, which the host serves (carrier work, exec, a host file,
+/// entropy, or an object wake) before the slot resumes. Each serving method
+/// consumes the ticket and returns the wakes it owes.
+///
+/// Like [`Aarch64PersistentCarrier`], this replaces the HVF ticket's `pub`
+/// methods of the same names; nothing new becomes callable.
+pub trait Aarch64NativeService: core::fmt::Debug {
+    /// The ring's request.
+    fn request(&self) -> carrick_core_abi::service::ServiceRequest;
+    /// The scheduler slot the request was taken from.
+    fn slot(&self) -> carrick_sched_core::SlotId;
+    /// Answer a `CarrierWork` request with its settled reply.
+    fn acknowledge_work(
+        self,
+        reply: carrick_core_abi::service::CarrierWorkReply,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError>;
+    /// Prepare an `Exec` request's successor.
+    fn prepare_exec(self) -> Result<carrick_sched_core::WakeEffects, TrapError>;
+    /// Serve a `HostFile` request.
+    fn serve_host_file(self) -> Result<carrick_sched_core::WakeEffects, TrapError>;
+    /// Serve an `Entropy` request through `serve`.
+    fn serve_entropy(
+        self,
+        serve: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError>;
+    /// Supply any other request, delivering its object wake through `deliver`.
+    fn supply(
+        self,
+        deliver: for<'z> fn(
+            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            carrick_sched_core::Waker,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError>;
+}
+
+/// The executor factory authority's operations the pool needs: one worker's
+/// VM half and vCPU per pool seat, and the carrier metadata access the
+/// lifecycle publisher maps retained metadata through.
+///
+/// These replace the HVF authority's `pub` methods of the same names. The
+/// authority's other operations (native exec services, guest capture) stay
+/// carrier-specific.
+pub trait Aarch64ExecutorFactory<V: Aarch64PersistentCarrier>: Clone + Send + Sync {
+    /// The carrier metadata access a lifecycle publisher maps through.
+    type MetadataAccess: Aarch64CarrierMetadata;
+    /// Create one worker's VM half and vCPU.
+    fn create_executor_parts(&self) -> Result<(V, V::Vcpu), TrapError>;
+    /// The exact carrier region and generation for reservation metadata, if
+    /// the carrier publishes one.
+    fn reservation_metadata_access(&self) -> Option<Self::MetadataAccess>;
+}
+
+/// One carrier generation's EL1 metadata aperture: retained metadata is
+/// mapped into it ([`carrick_hal::retained_metadata::RetainedMetadataMapper`])
+/// and its dynamic extents are pinned through it
+/// ([`carrick_el1_abi::MetadataExtentResolver`]). The shared carrier lifecycle
+/// publisher and reservation provider in `carrick-runtime` work over it.
+pub trait Aarch64CarrierMetadata:
+    carrick_hal::retained_metadata::RetainedMetadataMapper
+    + carrick_el1_abi::MetadataExtentResolver
+    + Send
+    + Sync
+    + 'static
+{
+    /// The carrier's exact grant identity.
+    fn carrier_identity(&self) -> core::num::NonZeroU64;
+    /// The settlement of guest EL1 COW completions for this carrier's MMs.
+    fn guest_cow_settlement(&self) -> std::sync::Arc<dyn carrick_el1_abi::CowGrantSettlement>;
 }
