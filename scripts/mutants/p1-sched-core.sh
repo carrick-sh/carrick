@@ -47,7 +47,9 @@ mutant HostClaimTakesServicePark-Queued $F "                    if rec.service_p
                         rec.host_wanted.publish(r.incarnation, kind);" "                    if false {
                         rec.host_wanted.publish(r.incarnation, kind);" \
   $W::a_cancelled_service_park_reaches_its_checkpoint "left: Claimed"
-mutant HostClaimTakesServicePark-Parked $F "                    if rec.service_parked() && kind != Handback::Cancelled {" "                    if false && kind != Handback::Cancelled {" \
+mutant HostClaimTakesServicePark-Parked $F "                    // \`Cancelled\` transfers it (\`HostCancel\`).
+                    if rec.service_parked() && kind != Handback::Cancelled {" "                    // \`Cancelled\` transfers it (\`HostCancel\`).
+                    if false && kind != Handback::Cancelled {" \
   $W::host_signal_on_a_woken_service_park_waits_for_its_owner "left: Claimed"
 mutant ExecutorWritesOwnerHandback $F "                } else if !rec.service_parked()
                     && !matches!" "                } else if true
@@ -74,6 +76,11 @@ mutant T1-ParkSequenceMin $OW "            record: self.zone.record_ref(record),
 mutant OwnerWakeIgnoresServicePark $OW "            || rec.service_parked()
             || rec.installed_identity() != Some(operation)" "            || rec.installed_identity() != Some(operation)" \
   $W::owner_operation_wake_refuses_a_service_parked_record "an owner-operation wake took a service-parked record"
+# #3404 re-check: a host claim on a Held service park defers to its owner.
+mutant HeldClaimWritesOwner $F "                    // model's \`HostClaim\`). Only \`Cancelled\` transfers it.
+                    if rec.service_parked() && kind != Handback::Cancelled {" "                    // model's \`HostClaim\`). Only \`Cancelled\` transfers it.
+                    if false && kind != Handback::Cancelled {" \
+  $W::host_claim_on_a_held_service_park_waits_for_its_owner "a host claim on a held service park wrote the owner's wake state"
 git diff --stat >> $S
 cat $S
 if grep -q "SURVIVED\|^fmt [1-9]\|^clippy [1-9]\|^sched-core-lib [1-9]" $S; then echo "MUTANTS FAIL"; exit 1; fi
