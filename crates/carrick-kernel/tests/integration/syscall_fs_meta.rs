@@ -470,6 +470,26 @@ fn openat_reads_synthetic_proc_maps_and_cpuinfo() {
     let reporter = CompatReporter::default();
     let mut dispatcher = SyscallDispatcher::new();
 
+    let image = carrick_kernel::memory::AddressSpace::from_segments(
+        0x10000,
+        [(
+            0x10000,
+            carrick_kernel::elf::SegmentPerms {
+                read: true,
+                write: false,
+                execute: true,
+            },
+            Vec::new(),
+            0x1000,
+        )],
+    )
+    .unwrap();
+    dispatcher
+        .publish_address_space_regions(
+            carrick_kernel::kernel::exec_transaction::proc_maps_from_address_space(&image),
+        )
+        .unwrap();
+
     assert_eq!(
         dispatcher
             .dispatch(
@@ -496,10 +516,10 @@ fn openat_reads_synthetic_proc_maps_and_cpuinfo() {
         panic!("expected /proc/self/maps read success, got {maps_read:?}");
     };
     let maps = String::from_utf8(memory.read_bytes(0x4100, maps_len as usize).unwrap()).unwrap();
-    assert!(maps.contains(" r-xp "));
-    assert!(maps.contains("/proc/self/exe"));
-    assert!(maps.contains("[heap]"));
-    assert!(maps.ends_with('\n'));
+    assert_eq!(
+        maps,
+        "00010000-00011000 r-xp 00000000 00:00 0                          \n"
+    );
 
     assert_eq!(
         dispatcher
