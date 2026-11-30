@@ -11,7 +11,11 @@ name: Soft aarch64 on demand
 # credentials, so it builds cold), and only reads repository contents.
 #
 # Dispatch from main: gh workflow run soft-a64-dispatch.yml -f ref=<branch-or-sha>
-#   [-f filter=<test name>] [-f ignored=false]. The workflow definition comes
+#   [-f filter=<test name>] [-f ignored=false] [-f mutants=<script>]. `mutants`
+#   names a mutant runner under scripts/mutants/ (for example
+#   scripts/mutants/3368-s1/native-mutants.sh) that runs after the tests on the
+#   same host; it must refuse a dirty tree and restore it on exit. The
+#   workflow definition comes
 # from the dispatched branch (main); the code under test, including the
 # repository's local actions and scripts/ci, comes from `ref`.
 
@@ -32,6 +36,11 @@ on:
         required: false
         default: true
         type: boolean
+      mutants:
+        description: A mutant runner under scripts/mutants/ to run after the tests (empty runs none)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -103,6 +112,23 @@ jobs:
               > soft-aarch64-logs/probe.log 2>&1 || status=$?
             cat soft-aarch64-logs/probe.log
           fi
+          exit "$status"
+      - name: Mutant runner
+        if: ${{ inputs.mutants != '' }}
+        env:
+          MUTANTS: ${{ inputs.mutants }}
+        run: |
+          set -u
+          case "$MUTANTS" in
+            *..*) echo "mutants: no '..' allowed: $MUTANTS" >&2; exit 2 ;;
+            scripts/mutants/*.sh) ;;
+            *) echo "mutants: not a scripts/mutants/*.sh runner: $MUTANTS" >&2; exit 2 ;;
+          esac
+          [ -f "$MUTANTS" ] || { echo "mutants: no such runner at ref: $MUTANTS" >&2; exit 2; }
+          status=0
+          LOG_DIR="$PWD/soft-aarch64-logs/mutants" bash "$MUTANTS" \
+            > soft-aarch64-logs/mutants.log 2>&1 || status=$?
+          cat soft-aarch64-logs/mutants.log
           exit "$status"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
