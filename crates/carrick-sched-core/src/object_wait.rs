@@ -2529,8 +2529,10 @@ impl ServiceObligation {
 impl Drop for ServiceObligation {
     fn drop(&mut self) {
         // A broken invariant in every build: each resumed row is removed
-        // exactly once, through `discharge`.
-        unreachable!("undischarged native service obligation: {:?}", self.link);
+        // exactly once, through `discharge`. A literal message: no `Debug`
+        // formatting in the EL1 and CPL0 images (sched-core has no
+        // `carrick_fatal!`; its panic handler is the image's fatal).
+        unreachable!("undischarged native service obligation");
     }
 }
 
