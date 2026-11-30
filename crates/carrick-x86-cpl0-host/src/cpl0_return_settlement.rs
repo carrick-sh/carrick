@@ -23,6 +23,7 @@
 //! lock the caller holds), then the root guard, held only inside the journal
 //! steps.
 use super::*;
+use carrick_core_abi::service::refusal::BrokenReason;
 use carrick_el1::memory::{RetiredTerminal, X86AnonymousDecode, owed_retired_terminals};
 use carrick_el1_abi::{
     OwedReturnRetirement, Refusal, ReturnJournal, ReturnSettlementDoorbell,
@@ -142,8 +143,11 @@ struct Cpl0OwedReturns<'a, M: CarrierMemoryIo> {
 }
 impl<M: CarrierMemoryIo> OwedReturnRetirement for Cpl0OwedReturns<'_, M> {
     type Prepared = Vec<(PageSpan, Vec<RetiredTerminal>)>;
-    type Error = String;
-    fn prepare(&mut self, request: &ReturnSettlementRequest) -> Result<Self::Prepared, String> {
+    type Error = carrick_el1::memory::OwedTerminalRefusal;
+    fn prepare(
+        &mut self,
+        request: &ReturnSettlementRequest,
+    ) -> Result<Self::Prepared, Self::Error> {
         self.pages = request.iter().map(|owed| owed.range.len() / 4096).sum();
         let words = self.memory.words();
         request
@@ -157,10 +161,7 @@ impl<M: CarrierMemoryIo> OwedReturnRetirement for Cpl0OwedReturns<'_, M> {
                     start,
                     len,
                     &mut |terminal| terminals.push(terminal),
-                )
-                .map_err(|reason| {
-                    format!("owed return [{start:#x}, +{len:#x}) holds a live terminal: {reason:?}")
-                })?;
+                )?;
                 Ok((PageSpan::new(start, len), terminals))
             })
             .collect()
@@ -351,7 +352,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .max_pause_pages
             .max(backend.pages);
         if let Some(error) = backend.failed {
-            return Err(fail(format!("owed return settlement apply: {error}")));
+            return Err(TrapError::ServiceBroken {
+                reason: BrokenReason::OwedReturnChangedUnderExclusion,
+                detail: format!("owed return of MM {key}: {error}"),
+            });
         }
         match &outcome {
             Ok(carrick_el1_abi::SettlementOutcome::Settled(receipt)) => {
@@ -363,11 +367,16 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             _ => {}
         }
-        pause_settlement(&outcome).ok_or_else(|| match outcome {
-            Err(carrick_hal::return_settlement::ReturnSettlementError::Backend(error)) => {
-                fail(format!("owed return settlement: {error}"))
-            }
-            _ => fail("owed return settlement"),
+        // Contention is already the reply's (Editor, Reservations); only a
+        // backend refusal has none, and each is a broken invariant (#3312).
+        pause_settlement(&outcome).ok_or_else(|| TrapError::ServiceBroken {
+            reason: match &outcome {
+                Err(carrick_hal::return_settlement::ReturnSettlementError::Backend(refusal)) => {
+                    refusal.broken()
+                }
+                _ => BrokenReason::OwedReturnLiveTerminal,
+            },
+            detail: format!("owed return of MM {key}: {outcome:?}"),
         })
     }
 

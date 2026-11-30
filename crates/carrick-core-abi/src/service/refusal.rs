@@ -76,6 +76,17 @@ pub enum BrokenReason {
     /// value moved off the lane before its thread leaves the CPU, only a
     /// second publication by the same thread can find it occupied.
     FaultSupplyLaneOccupied = 8,
+    /// An owed return's range holds a live, prepared or foreign terminal at
+    /// settlement: a page was published over a retired leaf before its
+    /// return settled (#3312).
+    OwedReturnLiveTerminal = 10,
+    /// An owed return's table word could not be read under the exclusion.
+    OwedReturnUnreadable = 11,
+    /// An owed return's journaled range is unaligned or overflows.
+    OwedReturnBadRange = 12,
+    /// A retired terminal changed between the settlement's observation and
+    /// its clear, under the exclusion that forbids it.
+    OwedReturnChangedUnderExclusion = 13,
 }
 
 impl BrokenReason {
@@ -95,6 +106,10 @@ impl BrokenReason {
             7 => Some(Self::FaultSupplyNoLane),
             8 => Some(Self::FaultSupplyLaneOccupied),
             // Code 9 (FaultSupplyUnselected) is retired.
+            10 => Some(Self::OwedReturnLiveTerminal),
+            11 => Some(Self::OwedReturnUnreadable),
+            12 => Some(Self::OwedReturnBadRange),
+            13 => Some(Self::OwedReturnChangedUnderExclusion),
             _ => None,
         }
     }
@@ -125,10 +140,13 @@ mod tests {
             BrokenReason::FaultSupplyWindow,
             BrokenReason::FaultSupplyNoLane,
             BrokenReason::FaultSupplyLaneOccupied,
+            BrokenReason::OwedReturnLiveTerminal,
+            BrokenReason::OwedReturnUnreadable,
+            BrokenReason::OwedReturnBadRange,
+            BrokenReason::OwedReturnChangedUnderExclusion,
         ];
-        for (index, reason) in all.iter().enumerate() {
-            assert_eq!(usize::from(reason.code()), index + 1);
-            assert_eq!(BrokenReason::from_code(reason.code()), Some(*reason));
+        for reason in all {
+            assert_eq!(BrokenReason::from_code(reason.code()), Some(reason));
         }
         assert_eq!(BrokenReason::from_code(9), None);
     }

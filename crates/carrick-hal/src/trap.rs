@@ -535,6 +535,13 @@ pub enum TrapError {
         record: carrick_sched_core::RecordRef,
         site: ZoneRestoreSite,
     },
+    /// A shared service found a broken invariant: the run ends with the
+    /// typed reason and its real values, never a guest answer (#3312).
+    #[error("broken invariant {reason:?} (code {code}): {detail}", code = reason.code())]
+    ServiceBroken {
+        reason: carrick_core_abi::service::refusal::BrokenReason,
+        detail: String,
+    },
     #[error("hypervisor operation failed: {0}")]
     Hypervisor(String),
     /// The signal frame could not be written to the guest's user stack. Linux
