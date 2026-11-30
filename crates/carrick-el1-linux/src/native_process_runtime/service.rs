@@ -7,6 +7,30 @@ use carrick_core_abi::service::{
 };
 use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken, ServiceLink};
 
+enum ExecClosingOwner {
+    This,
+    OtherMember,
+    Stale,
+}
+
+impl PendingExit<'_> {
+    fn exec_closing_owner(
+        &self,
+        record: RecordRef,
+        control: &ThreadControlSlot,
+    ) -> Option<ExecClosingOwner> {
+        // The authenticated exec request retains the caller's exact record.
+        let caller = self.exec()?.request.identity.birth.record;
+        Some(if caller.id != record.id {
+            ExecClosingOwner::OtherMember
+        } else if caller == record && core::ptr::eq(self.caller.control(), control) {
+            ExecClosingOwner::This
+        } else {
+            ExecClosingOwner::Stale
+        })
+    }
+}
+
 /// Publish one exact member's retained service capability before execution,
 /// or at the first service entry of an already authenticated host member.
 pub(super) fn bind_member_service<C: ProcessContext>(
@@ -4748,9 +4772,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let (page, channel) = {
             let graph = self.runtime.graph.lock();
             let pending = graph.pending.exit(&self.key)?;
-            pending.exec()?;
-            if !core::ptr::eq(pending.caller.control(), self.control) {
-                return Some(Err(NativeProcessError::Stale));
+            match pending.exec_closing_owner(self.record, self.control)? {
+                ExecClosingOwner::This => {}
+                // The sibling still owes its own service and lifecycle resume.
+                ExecClosingOwner::OtherMember => return None,
+                ExecClosingOwner::Stale => return Some(Err(NativeProcessError::Stale)),
             }
             let page = graph.owner.task(self.key).ok()?.native().resources().page;
             (page, pending.channel.clone())
