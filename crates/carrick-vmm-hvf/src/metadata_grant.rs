@@ -100,12 +100,14 @@ fn service_terminal_operation(
     op: u64,
     args: [u64; 3],
     ttbr0: u64,
-) -> [u64; 4] {
-    use carrick_el1_abi::{GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_DENIED, NativeChildRetire};
+) -> Result<[u64; 4], TrapError> {
+    use carrick_el1_abi::{
+        ChildRetireRefusal, GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_DENIED, NativeChildRetire,
+    };
     let retired = op != GRANT_OP_CHILD_RETIRE;
     let expected_cpu = if retired { args[2] } else { args[1] };
     if !request_has_live_vm(custody, generation) || expected_cpu != u64::from(cpu.raw()) {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
     let Some(binding) = terminal_child_binding(
         custody,
@@ -116,22 +118,22 @@ fn service_terminal_operation(
             carrick_sched_core::TerminalPhase::PendingRetirement
         },
     ) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     if retired {
         let Some(zone) = carrick_el1_abi::zone_tables() else {
-            return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
         };
         let idle = zone.spaces.idle_ttbr();
         if idle == 0
             || (ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
                 != (idle & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
         {
-            return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
         }
         if op == carrick_el1_abi::GRANT_OP_CHILD_RECLAIM {
             if args[0] != binding.mm.raw() {
-                return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             }
             let root = |raw| {
                 carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
@@ -142,43 +144,41 @@ fn service_terminal_operation(
                 carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, idle)
             });
             let Some(execution) = execution else {
-                return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             };
             let Some(region) = retained_abi_region(custody) else {
-                return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             };
             let mut stock = custody.fork_stock.lock();
             let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-            return match reclaim_fork_stock(
-                custody,
-                &mut stock,
-                &mut ledger,
-                region,
-                zone,
-                execution,
-            ) {
-                Ok(count) => [METADATA_GRANT_SUCCESS, count as u64, 0, 0],
-                Err(_) => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
-            };
+            return Ok(
+                match reclaim_fork_stock(custody, &mut stock, &mut ledger, region, zone, execution)
+                {
+                    Ok(count) => [METADATA_GRANT_SUCCESS, count as u64, 0, 0],
+                    Err(_) => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
+                },
+            );
         }
         let Some(address) = core::num::NonZeroU64::new(args[1]) else {
-            return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
         };
         let wake = custody.native_wait_channel_wake.lock().clone();
-        return match wake
-            .and_then(|wake| wake.wake(carrick_el1_abi::EntryMmKey::from_raw(args[0]), address))
-        {
-            Some(count) => [METADATA_GRANT_SUCCESS, u64::from(count), 0, 0],
-            None => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
-        };
+        return Ok(
+            match wake
+                .and_then(|wake| wake.wake(carrick_el1_abi::EntryMmKey::from_raw(args[0]), address))
+            {
+                Some(count) => [METADATA_GRANT_SUCCESS, u64::from(count), 0, 0],
+                None => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
+            },
+        );
     }
     // Pending retirement still needs the live child-root capability. Terminal
     // wakes use only the slot's exact execution receipt, which survives reclaim.
     let Some(region) = retained_abi_region(custody) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     let Some((task, _)) = stopped_records(region, cpu) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     let Some(execution) = (|| {
         let mm = carrick_el1_abi::ReservationMm::new(binding.mm.raw())?;
@@ -195,25 +195,63 @@ fn service_terminal_operation(
             cpu, binding, context,
         ))
     })() else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     if execution.context.root.address().raw()
         != ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK
     {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
     let Some(pointer) = retained_abi_region(custody).and_then(|region| {
         abi_stack_ptr::<NativeChildRetire>(region, cpu, carrick_guest_arch::KernelVa::new(args[0]))
     }) else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
     };
+    // SAFETY: the synchronous crossing retains the caller's aligned wire record.
+    let retire = unsafe { &mut *pointer };
+    // From here the record names this authenticated execution: every
+    // refusal is a typed reply in it, as on x86 (#3312). A refusal fails
+    // only this child's stock return (the stock stays charged), and the
+    // terminal still retires so the exit completes. A broken invariant is a
+    // named carrier fatal with its values, never an anonymous EL1 panic.
+    let identity = carrick_sched_core::ThreadIdentity {
+        tid: execution.binding.task.raw(),
+        generation: execution.binding.generation.raw(),
+        mm: execution.binding.mm.raw(),
+        serial: execution.binding.thread_generation.raw(),
+        ..Default::default()
+    };
+    let accept = |status: u64| -> [u64; 4] {
+        let accepted = carrick_el1_abi::zone_tables()
+            .zip(carrick_guest_arch::SlotId::from_index(cpu.raw() as usize))
+            .is_some_and(|(zone, slot)| zone.accept_terminal(slot, identity));
+        [
+            if accepted {
+                status
+            } else {
+                METADATA_GRANT_ERR_DENIED
+            },
+            0,
+            0,
+            0,
+        ]
+    };
+    let refuse = |retire: &mut NativeChildRetire, refusal: ChildRetireRefusal| -> [u64; 4] {
+        if !retire.refuse(refusal) {
+            return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+        }
+        accept(METADATA_GRANT_ERR_DENIED)
+    };
+    if !retire.request_matches(execution.binding, execution.context) {
+        return Ok(refuse(retire, ChildRetireRefusal::Stale));
+    }
     // Settle USED while the exact root still exists, then release unused pool
     // records. Physical bytes remain with ForkStock until neutral reclamation.
     let Some((_, zone)) = stopped_records(region, cpu) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok(refuse(retire, ChildRetireRefusal::Stale));
     };
     let Some(wake) = custody.native_wait_channel_wake.lock().clone() else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok(refuse(retire, ChildRetireRefusal::Invalid));
     };
     let deliver = |zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
                    _: carrick_sched_core::Waker,
@@ -231,22 +269,24 @@ fn service_terminal_operation(
         },
     );
     let Some(index) = zone.spaces.find(binding.mm.raw()) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok(refuse(retire, ChildRetireRefusal::Stale));
     };
-    let Ok(exclusion) = access.try_exclude_editor(index, binding.mm.raw()) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    let exclusion = match access.try_exclude_editor(index, binding.mm.raw()) {
+        Ok(exclusion) => exclusion,
+        // Another editor holds the closed MM: contention, not a failed exit.
+        Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
+            return Ok(refuse(retire, ChildRetireRefusal::Busy));
+        }
+        Err(_) => return Ok(refuse(retire, ChildRetireRefusal::Stale)),
     };
     // Every exclusion settles COW, then owed returns, through the one
-    // sequence (#1482 P0-3); unused pool records are released after.
-    if settle_native_exclusion(custody, exclusion.proof()).is_err() {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    }
+    // sequence (#1482 P0-3); unused pool records are released after. Its
+    // failure is a broken invariant that names its values (#3312).
+    settle_native_exclusion(custody, exclusion.proof())?;
     if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
         pool.release_mm(exclusion.proof());
     }
     drop(exclusion);
-    // SAFETY: the synchronous crossing retains the caller's aligned wire record.
-    let retire = unsafe { &mut *pointer };
     let successor_mm = carrick_el1_abi::ReservationMm::new(binding.mm.raw());
     let predecessor_receipt = successor_mm.and_then(|successor| {
         custody
@@ -259,7 +299,7 @@ fn service_terminal_operation(
     if predecessor_receipt
         .is_some_and(|receipt| !settle_native_exec_predecessor(custody, region, zone, receipt))
     {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok(refuse(retire, ChildRetireRefusal::Invalid));
     }
     // An adopted exec whose successor retires before its settlement leaves
     // the exec owner unsettled.
@@ -269,32 +309,18 @@ fn service_terminal_operation(
             .lock()
             .abandon_settling(successor);
     }
-    if custody
+    // The shared stock answers in the record itself, accepting or refusing.
+    let retired = custody
         .fork_stock
         .lock()
         .owner
         .retire_child(execution, retire)
-        .is_err()
-    {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    }
-    let Some(zone) = carrick_el1_abi::zone_tables() else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    };
-    let Some(slot) = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    };
-    let identity = carrick_sched_core::ThreadIdentity {
-        tid: execution.binding.task.raw(),
-        generation: execution.binding.generation.raw(),
-        mm: execution.binding.mm.raw(),
-        serial: execution.binding.thread_generation.raw(),
-        ..Default::default()
-    };
-    if !zone.accept_terminal(slot, identity) {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    }
-    [METADATA_GRANT_SUCCESS, 0, 0, 0]
+        .is_ok();
+    Ok(accept(if retired {
+        METADATA_GRANT_SUCCESS
+    } else {
+        METADATA_GRANT_ERR_DENIED
+    }))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2648,7 +2674,7 @@ pub(crate) fn handle_metadata_grant_trap(
         let ttbr0 = vcpu
             .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
             .map_err(|e| TrapError::Hypervisor(format!("read terminal child root: {e}")))?;
-        service_terminal_operation(custody, generation, cpu, op, [arg1, arg2, arg3], ttbr0)
+        service_terminal_operation(custody, generation, cpu, op, [arg1, arg2, arg3], ttbr0)?
     } else {
         service_metadata_operation(custody, generation, cpu, execution, op, arg1, arg2, arg3)?
     };
