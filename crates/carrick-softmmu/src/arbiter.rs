@@ -16,8 +16,9 @@ pub trait HandoffSeat: Send + Sync {
     fn withdraw_handoff(&self);
 }
 
-/// Lock-free single-borrow cell sharing `T` between host-side callers and
-/// every `S` seat without `RawLock` debt. A borrower that must have the
+/// Single-borrow cell sharing `T` between host-side callers and every `S`
+/// seat without `RawLock` debt: the borrow itself is one atomic flag, and
+/// the FIFO of waiting borrowers lives in a leaf lock beside it. A borrower that must have the
 /// borrow and meets another's borrow treats it as "not now": it asks the
 /// recorded holder (the seat whose `run` holds the borrow, if one does) to
 /// hand it on at its next block boundary, enrols on the release and probes
@@ -36,8 +37,8 @@ pub struct SeatArbiter<T, S: HandoffSeat> {
     /// The carrier's seats, the root's first: cross-seat notifications
     /// iterate this list.
     seats: Mutex<Vec<Arc<S>>>,
-    /// How many host-side borrowers met another's borrow and waited for its
-    /// release.
+    /// How many host-side borrowers took a ticket and waited for their turn
+    /// (another's borrow, or a queued borrower ahead of them).
     contended: AtomicU64,
 }
 
