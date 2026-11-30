@@ -1787,7 +1787,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         }
         let rec = self.zone.record(record);
         let observed = rec.claim();
-        if rec.has_object_operation()
+        if rec.holds_custody()
             || rec.object.queue.load(Ordering::Relaxed) != 0
             || rec.entry_count() != 0
             || !matches!(observed, Claim::Free | Claim::OnCpu { .. })
@@ -2237,6 +2237,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// operation, this token has no external pin or adapter cleanup: its only
     /// resource is this record. Do not manufacture an orphan adapter handback.
     pub(crate) fn retire_terminal_metadata_operation(&self) {
+        // The owner's slot is settled only after its service has ended (the
+        // model's `RetireIgnoresServicePark`).
+        if self.service_parked() {
+            return;
+        }
         let claim = self.claim();
         let terminal = matches!(claim, Claim::Retiring { .. })
             || (self.is_cancelled()
@@ -2266,7 +2271,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// until the transfer owner settles cancellation. Unlike adapter operations
     /// it owns no external pin and needs no host handback.
     pub(super) fn retire_cancelled_anonymous_operation(&self) {
-        if !self.is_cancelled() {
+        if !self.is_cancelled() || self.service_parked() {
             return;
         }
         let Some(census) = self.object_wait_census() else {
@@ -2793,7 +2798,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         let rec = zone.record(record);
         let claim = rec.claim();
-        if rec.has_object_operation()
+        if rec.holds_custody()
             || rec.object.queue.load(Ordering::Acquire) != 0
             || rec.entry_count() != 0
             || !matches!(claim, Claim::Free | Claim::OnCpu { .. })
@@ -5614,6 +5619,73 @@ mod host_tests {
             "the owner's checkpoint still sees the request"
         );
         obligation.discharge(|_, _| true).unwrap();
+    }
+
+    /// #3368 P1, the model's `CancelReaderMissesService`: the group's
+    /// cancellation of a woken, queued service park whose owner slot is
+    /// empty must not discard the record at the executor's sweep. It reaches
+    /// its native checkpoint, where the service resumes and discharges its
+    /// row; only then may the closing owner retire it. On main a minted
+    /// service token read `has_adapter_operation() == false` here.
+    #[test]
+    fn a_cancelled_service_park_reaches_its_checkpoint() {
+        let zone = fixture(true);
+        let record = allocate(&zone, 104);
+        let record_ref = zone.record_ref(record);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .unwrap()
+        };
+        assert!(!zone.record(record).has_object_operation());
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        let Claim::Queued { slot, .. } = zone.record(record).claim() else {
+            panic!("the woken service is queued");
+        };
+        assert_eq!(
+            zone.claim_for_host(
+                record_ref,
+                None,
+                Handback::Cancelled,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new()
+            ),
+            HostClaim::El1Held { slot }
+        );
+        assert!(zone.record(record).is_cancelled());
+        assert_eq!(
+            zone.sweep_cancelled(slot, &OwedPasses::new()),
+            0,
+            "the sweep leaves a cancelled service park to its checkpoint"
+        );
+        assert!(zone.live(record_ref).is_some());
+        assert!(matches!(zone.record(record).claim(), Claim::Queued { .. }));
+        let switched = zone.switch_in_full(slot, &OwedPasses::new()).unwrap();
+        assert_eq!(switched.record, record);
+        let obligation = zone.record(record).consume_service_park(link).unwrap();
+        obligation.discharge(|_, _| true).unwrap();
+        assert!(!zone.record(record).service_parked());
     }
 
     /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:

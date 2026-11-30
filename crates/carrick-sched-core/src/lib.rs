@@ -1012,6 +1012,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
 
     pub fn handback(&self) -> Option<Handback> {
         if self.has_object_operation()
+            && !self.service_parked()
             && !self.is_cancelled()
             && self.host_wanted.kind(self.incarnation()) == Some(Handback::GroupStop)
         {
@@ -2328,6 +2329,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostTransfer<'_, C> {
             // handoff. Keep its interruption alongside that custody until
             // the executor consumes the record, instead of replacing it.
             if !matches!(rec.handback(), Some(Handback::Service))
+                && !rec.service_parked()
                 && rec.host_wanted.take(self.record.incarnation) == Some(Handback::GroupStop)
                 && rec.has_object_operation()
             {
@@ -2345,7 +2347,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostTransfer<'_, C> {
                 {
                     rec.retire_terminal_metadata_operation();
                     rec.retire_cancelled_anonymous_operation();
-                    if rec.has_object_operation() {
+                    if rec.holds_custody() {
                         // Cancellation must reach the adapter while its exact
                         // endpoint token is still retained by this incarnation.
                         rec.handback
@@ -3614,7 +3616,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let record = RecordId(cursor);
             let rec = self.record(record);
             cursor = rec.next.load(Ordering::Relaxed);
-            if !rec.is_cancelled() || rec.has_adapter_operation() {
+            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 continue;
             }
             let Claim::Queued { slot: owner, seq } = rec.claim() else {
@@ -3643,8 +3645,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record.retire_cancelled_anonymous_operation();
         // A pending operation owns an external endpoint pin. Keep this
         // record reachable until its adapter consumes/cancels that token;
-        // recycling it would lose the only completion authority.
-        if record.has_object_operation() {
+        // recycling it would lose the only completion authority. A service
+        // park owns its record until its resume.
+        if record.holds_custody() {
             return;
         }
         self.timers.cancel_record(id);
@@ -3658,7 +3661,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let id = identity.id;
         let record = self.record(id);
         record.retire_terminal_metadata_operation();
-        if record.has_object_operation() {
+        if record.holds_custody() {
             return;
         }
         self.timers.cancel_record(id);
@@ -5039,7 +5042,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         while cursor != NIL {
             let record = RecordId(cursor);
             let rec = self.record(record);
-            if !rec.is_cancelled() || rec.has_adapter_operation() {
+            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 return matches!(rec.claim(), Claim::Queued { slot: owner, .. } if owner == slot)
                     .then_some(record);
             }
@@ -5410,7 +5413,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             || lane.host_record() != Some(record)
             || owned.claim() != Claim::Free
             || owned.home.load(Ordering::Acquire) != slot.plus_one()
-            || owned.has_object_operation()
+            || owned.holds_custody()
         {
             return false;
         }
@@ -5523,8 +5526,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if !queued {
             return Requeue::Refused(observed);
         }
-        rec.handback
-            .store(Handback::Resumed as u32, Ordering::Release);
+        // A service park's yield keeps its owner's handback (the model's
+        // `YieldWritesOwnerHandback`).
+        if !rec.service_parked() {
+            rec.handback
+                .store(Handback::Resumed as u32, Ordering::Release);
+        }
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         let s = self.slot(slot);
         if s.current.load(Ordering::Acquire) == record.raw() {
@@ -6043,7 +6050,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 rec.retire_terminal_metadata_operation();
                 rec.handback
                     .store(Handback::Cancelled as u32, Ordering::Release);
-                let discard = !rec.has_object_operation();
+                let discard = !rec.holds_custody();
                 if discard {
                     drain.discarded += 1;
                 } else {
@@ -6100,7 +6107,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             rec.retire_terminal_metadata_operation();
             rec.handback
                 .store(Handback::Cancelled as u32, Ordering::Release);
-            if !rec.has_object_operation() {
+            if !rec.holds_custody() {
                 transfer.retire();
                 return CurrentHandback::Retired;
             }
@@ -6110,8 +6117,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 CurrentHandback::Retired
             };
         }
-        rec.handback
-            .store(Handback::Resumed as u32, Ordering::Release);
+        if !rec.service_parked() {
+            rec.handback
+                .store(Handback::Resumed as u32, Ordering::Release);
+        }
         self.counters
             .reconcile_resumed
             .fetch_add(1, Ordering::Relaxed);
@@ -6163,7 +6172,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             rec.retire_terminal_metadata_operation();
         }
         if owned
-            && rec.has_object_operation()
+            && rec.holds_custody()
             && self.unswitch_with(slot, record, wait, || finish.rollback(), passes)
         {
             return Some(CurrentRelease::Requeued);
