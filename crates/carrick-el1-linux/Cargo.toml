@@ -36,6 +36,7 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 wait-timeout = "0.2.1"
+carrick-model = { path = "../carrick-model" }
 carrick-el1 = { path = "../carrick-el1", features = ["host-test"] }
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-mem = { path = "../carrick-mem" }
