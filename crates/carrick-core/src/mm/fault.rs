@@ -158,6 +158,23 @@ pub enum RootFaultAdmission {
 
 use core::num::NonZeroU64;
 
+/// Why [`select_fault_window`] chose no supply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultWindowRefusal {
+    /// The page lies in one of the MM's owed returns (#3312): its retired
+    /// leaf still names a frame the carrier has not taken back. The fault
+    /// settles the MM's owed returns, then reruns; it never supplies over it.
+    OwedReturn,
+    /// The reservation root refused the plan.
+    Root(crate::mm::reservation::Refusal),
+}
+
+impl From<crate::mm::reservation::Refusal> for FaultWindowRefusal {
+    fn from(refusal: crate::mm::reservation::Refusal) -> Self {
+        Self::Root(refusal)
+    }
+}
+
 /// Select physical supply from the exact reservation owner. The selected
 /// window carries no descriptor authority; its generation is revalidated by
 /// the shared grant target before any terminal becomes visible.
@@ -171,8 +188,11 @@ pub fn select_fault_window<
     va: carrick_guest_arch::UserVa,
     max_len: carrick_guest_arch::GuestLen,
     protection: carrick_core_abi::ReservationProtection,
-) -> Result<carrick_core_abi::PortalGrantWindow, crate::mm::reservation::Refusal> {
+) -> Result<carrick_core_abi::PortalGrantWindow, FaultWindowRefusal> {
     use crate::mm::reservation::Refusal;
+    if root.owed_return_at(va.raw() & !4095) {
+        return Err(FaultWindowRefusal::OwedReturn);
+    }
     let plan = root.transfer_fault_plan(va.raw() & !4095, max_len.raw(), protection)?;
     let mapping = root.mapping(plan.range.start()).ok_or(Refusal::Stale)?;
     let host_backing = match mapping.host_backing {
