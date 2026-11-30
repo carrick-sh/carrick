@@ -43,8 +43,14 @@ mutant M2-root-drift "$TO" "        && base != root" "        && false" \
 # M3: the classifier files every task-only method frame as teardown (the
 # shape before the review fix).
 mutant M3-method-frames-teardown "$CLI" \
-    '(frame.contains("drop_in_place<") && frame.contains("Aarch64TaskOnlyEngineState<"))' \
-    'frame.contains("Aarch64TaskOnlyEngineState<")' \
+    '            && (frame.contains("drop_in_place<")' \
+    '            || (frame.contains("drop_in_place<")' \
+    task_only_state_drop_glue_is_teardown_and_its_methods_are_not \
+    -q -p carrick-cli --bin carrick --no-default-features --features "$CLI_PLATFORM"
+# M4: the classifier misses the Drop impl's own frame.
+mutant M4-drop-frame-missed "$CLI" \
+    '                || frame.contains(" as core::ops::drop::Drop>::drop")))' \
+    '                || false))' \
     task_only_state_drop_glue_is_teardown_and_its_methods_are_not \
     -q -p carrick-cli --bin carrick --no-default-features --features "$CLI_PLATFORM"
 exit $fail
