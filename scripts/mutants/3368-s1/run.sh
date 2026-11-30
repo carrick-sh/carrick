@@ -62,6 +62,8 @@ run_mutant() {
 W1=two_soft_seats_are_kicked_independently
 W2=a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat
 W3=a_store_exclusive_after_a_hand_off_fails
+W3R=a_store_exclusive_across_a_kicked_return_fails
+W3P=a_store_exclusive_across_a_wfi_park_fails
 W4=each_soft_seat_reads_its_own_affinity
 W4B=a_soft_seat_past_slot_15_reads_the_shared_affinity_layout
 W5=a_host_borrow_kicks_the_seat_that_holds_the_run
@@ -76,13 +78,14 @@ U5=arbiter::tests::a_held_borrow_stays_nested_after_another_arbiters_release
 U6=arbiter::tests::a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host
 U7=arbiter::tests::a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed
 
-for w in W1 W2 W3 W4 W4B W5 W6 W7 W8 U1 U2 U3 U4 U5 U6 U7; do
+for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 U1 U2 U3 U4 U5 U6 U7; do
     run_baseline "baseline-$w" "${!w}"
 done
 
 run_mutant M1 "$W1" "left on another seat's kick before its WFI"
 run_mutant M2 "$W2" "the spinning seat kept the stage-2 borrow"
-run_mutant M3 "$W3" "vCPU 0's store-exclusive after the hand-off fails"
+run_mutant M3R "$W3R" "vCPU 0's store-exclusive across the kicked return fails"
+run_mutant M3P "$W3P" "vCPU 0's store-exclusive across the WFI park fails"
 run_mutant M4 "$W4" "left: 2147483648"
 run_mutant M5 "$W5" "its holder, vCPU 1, was not kicked"
 run_mutant M6 "$W6" "the write is not now, never refused"

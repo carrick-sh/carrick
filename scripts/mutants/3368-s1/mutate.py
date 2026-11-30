@@ -34,11 +34,13 @@ MUTANTS = {
             "            }\n",
         )
     ],
-    # Giving up the borrow keeps the exclusive monitor.
-    "M3": [
+    # #3397 review P1-2: `run`'s return keeps the exclusive monitor.
+    "M3R": [
         (FACADE, "        self.monitor.clear();\n        exit\n", "        exit\n"),
+    ],
+    # #3397 review P1-2: the WFI park keeps the exclusive monitor.
+    "M3P": [
         (FACADE, "                    drop(stage2);\n                    self.monitor.clear();\n", "                    drop(stage2);\n"),
-        (FACADE, "                Stop::Handoff => {\n                    self.monitor.clear();\n", "                Stop::Handoff => {\n"),
     ],
     # #3392: the hand-off inside `run` keeps the exclusive monitor (the
     # give-up W3's hand-off now takes, since it no longer returns).

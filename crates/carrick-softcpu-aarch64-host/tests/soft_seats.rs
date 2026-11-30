@@ -16,9 +16,11 @@ use carrick_aarch64::{Aarch64Exit, Aarch64Vcpu, Aarch64Vmm};
 use carrick_hal::{Reg, TrapError, VcpuKick};
 use carrick_mem::memory::{AddressSpace, El1IrqMode, el1_idle_entry_va};
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
-use carrick_softcpu_aarch64::state::CpuState;
+use carrick_softcpu_aarch64::state::{CpuState, RegisterValue};
 use carrick_softcpu_aarch64::translate::{Terminator, TranslatedBlock};
-use carrick_softcpu_aarch64::{Hint, Instruction};
+use carrick_softcpu_aarch64::{
+    AddSubtract, Arithmetic, ArithmeticOperand, Hint, Instruction, Width,
+};
 use carrick_softcpu_aarch64_host::{GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm};
 
 const CODE_VA: u64 = 0x0040_0000;
@@ -71,7 +73,8 @@ const fn mrs(rt: u32, register: (u32, u32, u32, u32, u32)) -> u32 {
 }
 
 /// Reports each block's exit. Every guest word here is a block terminator
-/// the soft CPU's handlers retire.
+/// the soft CPU's handlers retire, or a flagless 64-bit ADD or SUB
+/// (immediate), which W9's increment loop needs and this applies itself.
 struct TerminatorExecutor;
 
 impl ExecuteBlock for TerminatorExecutor {
@@ -92,6 +95,21 @@ impl ExecuteBlock for TerminatorExecutor {
         for ins in instructions {
             match ins.instruction() {
                 Instruction::Hint(Hint::Nop) | Instruction::Barrier(_) => {}
+                Instruction::Arithmetic(Arithmetic {
+                    width: Width::X64,
+                    op,
+                    set_flags: false,
+                    rd,
+                    rn,
+                    operand: ArithmeticOperand::Immediate(imm),
+                }) => {
+                    let n = cpu.read_operand(rn).0;
+                    let value = match op {
+                        AddSubtract::Add => n.wrapping_add(imm.value()),
+                        AddSubtract::Subtract => n.wrapping_sub(imm.value()),
+                    };
+                    cpu.write_operand(rd, RegisterValue(value));
+                }
                 _ if ins.class().terminates() => {}
                 other => {
                     return Err(format!(
@@ -812,6 +830,165 @@ fn a_store_exclusive_after_a_hand_off_fails() {
     );
 }
 
+/// W3R (#3397 review P1-2): vCPU 0 opens an exclusive reservation and spins
+/// on a flag; a kick ends its `run` there. vCPU 1 then stores to the
+/// reserved word and clears the flag, and vCPU 0 runs again. Every return
+/// gives the borrow up, a context switch, so vCPU 0's store-exclusive fails
+/// and vCPU 1's value stays. Nothing but the return clears the monitor here:
+/// no hand-off and no park comes between the LDXR and the STXR.
+#[test]
+fn a_store_exclusive_across_a_kicked_return_fails() {
+    use carrick_aarch64::Aarch64Vmm as _;
+    use carrick_hal::GuestVmBackend as _;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[
+        A64_LDXR_X1_X0,
+        A64_LDR_W4_X5,
+        A64_TBNZ_W4_BACK1,
+        A64_STXR_W2_X3_X0,
+        A64_HVC_IDLE,
+    ]);
+    place(
+        &engine,
+        sibling_entry_va(),
+        &[A64_STR_X6_X0, A64_STR_WZR_X5, A64_HVC_IDLE],
+    );
+    engine
+        .backend()
+        .write_gpa(DATA_WORD, &0x1111_u64.to_le_bytes())
+        .unwrap();
+    engine
+        .backend()
+        .write_gpa(FLAG_WORD, &1_u32.to_le_bytes())
+        .unwrap();
+    let kick0 = engine.backend().kick_handle();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (3, 0xaaaa), (2, 7)] {
+        engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
+    }
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (6, 0xbbbb)] {
+        vcpu1.set_reg(Reg::X(reg), value).unwrap();
+    }
+    let kicked = std::thread::scope(|scope| {
+        let vcpu0 = engine.vcpu_mut();
+        let first = scope.spawn(move || vcpu0.run().map_err(|e| format!("{e:?}")));
+        // vCPU 0 has run its `ldxr` and spins on the flag; only then kick.
+        let spinning = seen.wait_for(el1_idle_entry_va() + 4);
+        kick0.kick();
+        let kicked = first.join().unwrap();
+        assert!(spinning, "vCPU 0 never reached its flag spin");
+        kicked
+    });
+    assert!(
+        matches!(kicked, Ok(Aarch64Exit::Kicked)),
+        "the kick ended vCPU 0's run in its spin: {kicked:?}"
+    );
+    let exit1 = vcpu1.run().map_err(|e| format!("{e:?}"));
+    assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
+    let exit0 = engine.vcpu_mut().run().map_err(|e| format!("{e:?}"));
+    assert!(matches!(exit0, Ok(Aarch64Exit::Halt)), "vCPU 0: {exit0:?}");
+    let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
+    assert_eq!(
+        (
+            engine.vcpu().get_reg(Reg::X(2)).unwrap(),
+            u64::from_le_bytes(word.try_into().unwrap())
+        ),
+        (1, 0xbbbb),
+        "vCPU 0's store-exclusive across the kicked return fails (status 1), and vCPU 1's store stays"
+    );
+}
+
+/// W3P (#3392 P2, #3397 review P1-2): vCPU 0 opens an exclusive reservation
+/// and parks in WFI, IRQs masked, which gives the borrow up. vCPU 1, which
+/// can take the borrow only once vCPU 0's park has dropped it, stores to the
+/// reserved word and sends vCPU 0 an SGI that ends the park. vCPU 0's
+/// store-exclusive, inside the same `run`, fails, and vCPU 1's value stays.
+/// Nothing but the park clears the monitor here: vCPU 0 never returns, and
+/// no hand-off comes between its LDXR and its STXR.
+#[test]
+fn a_store_exclusive_across_a_wfi_park_fails() {
+    use carrick_aarch64::Aarch64Vmm as _;
+    use carrick_hal::GuestVmBackend as _;
+    const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) =
+        watched(&[A64_LDXR_X1_X0, A64_WFI, A64_STXR_W2_X3_X0, A64_HVC_IDLE]);
+    place(
+        &engine,
+        sibling_entry_va(),
+        &[A64_STR_X6_X0, msr(ICC_SGI1R_EL1, 7), A64_HVC_IDLE],
+    );
+    engine
+        .backend()
+        .write_gpa(DATA_WORD, &0x1111_u64.to_le_bytes())
+        .unwrap();
+    let kick0 = engine.backend().kick_handle();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    for (reg, value) in [(0, DATA_WORD), (3, 0xaaaa), (2, 7)] {
+        engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
+    }
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    for (reg, value) in [
+        (0, DATA_WORD),
+        (6, 0xbbbb),
+        (
+            7,
+            carrick_guest_arch::sgi_target_of(0x8000_0000) | (RESCHED << 24),
+        ),
+    ] {
+        vcpu1.set_reg(Reg::X(reg), value).unwrap();
+    }
+    let (exit0, exit1) = std::thread::scope(|scope| {
+        let vcpu0 = engine.vcpu_mut();
+        let (tx0, rx0) = mpsc::channel();
+        let first = scope.spawn(move || {
+            let _ = tx0.send(vcpu0.run().map_err(|e| format!("{e:?}")));
+        });
+        // vCPU 0 has run its `ldxr` and entered its WFI block: no block
+        // boundary is left before the park, so vCPU 1's borrow waits for
+        // the park to drop vCPU 0's.
+        if !seen.wait_for(el1_idle_entry_va() + 4) {
+            kick0.kick();
+            panic!("vCPU 0 never reached its WFI");
+        }
+        let exit1 = vcpu1.run().map_err(|e| format!("{e:?}"));
+        let exit0 = match rx0.recv_timeout(DETECTOR) {
+            Ok(exit) => exit,
+            Err(err) => {
+                kick0.kick();
+                panic!("the SGI never woke vCPU 0 ({err}); vCPU 1: {exit1:?}");
+            }
+        };
+        first.join().unwrap();
+        (exit0, exit1)
+    });
+    assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
+    assert!(matches!(exit0, Ok(Aarch64Exit::Halt)), "vCPU 0: {exit0:?}");
+    assert_eq!(
+        engine.vcpu().idle_parks(),
+        1,
+        "vCPU 0 parked once between its LDXR and its STXR"
+    );
+    let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
+    assert_eq!(
+        (
+            engine.vcpu().get_reg(Reg::X(2)).unwrap(),
+            u64::from_le_bytes(word.try_into().unwrap())
+        ),
+        (1, 0xbbbb),
+        "vCPU 0's store-exclusive across the WFI park fails (status 1), and vCPU 1's store stays"
+    );
+}
+
 /// An anonymous shared host mapping, retained into the soft carrier's EL1
 /// metadata aperture.
 struct SharedBacking {
@@ -1212,5 +1389,129 @@ fn two_spinning_seats_keep_handing_the_borrow_to_each_other() {
         kicked.each_ref().map(|count| count.load(Ordering::Acquire)),
         [1, 1],
         "only the final kicks ended the seats' runs, never a hand-off"
+    );
+}
+
+/// W9's increments per seat: the loop below stops at bit 11 of `x10`.
+const LL_SC_N: u64 = 1 << 11;
+
+/// The LL/SC increment loop both seats of W9 run: `x0` the counter, `x10`
+/// the increments done, `x9` the failed store-exclusives. A seat stops
+/// (`hvc #5`) after `LL_SC_N` increments, or after 64 failures (bit 6 of
+/// `x9`), so a livelock ends the run instead of hanging it.
+const LL_SC_INCREMENTS: [u32; 11] = [
+    0xc85f_7c01,  // inc:  ldxr x1, [x0]
+    0x9100_0421,  //       add x1, x1, #1
+    0xc802_7c01,  //       stxr w2, x1, [x0]
+    0x3700_0082,  //       tbnz w2, #0, fail
+    0x9100_054a,  //       add x10, x10, #1
+    0x3758_00aa,  //       tbnz x10, #11, done
+    0x17ff_fffa,  //       b inc
+    0x9100_0529,  // fail: add x9, x9, #1
+    0x3730_0049,  //       tbnz x9, #6, done
+    0x17ff_fff7,  //       b inc
+    A64_HVC_IDLE, // done
+];
+
+/// W9, the LL/SC contract (#3392 item 2; `soft_smp`'s `exclusive-progress`):
+/// two seats on two threads each finish `N` LDXR/STXR increments of one
+/// counter. vCPU 0 first spins on a flag vCPU 1 clears, so the seats contend
+/// from vCPU 1's first block. A hand-off between a seat's LDXR and its STXR
+/// clears its monitor and fails the STXR; the hand-off rule withholds it
+/// while the window is open, so no store-exclusive fails and the counter
+/// ends at `2N`.
+#[test]
+fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive() {
+    use carrick_aarch64::Aarch64Vmm as _;
+    use carrick_hal::GuestVmBackend as _;
+    const N: u64 = LL_SC_N;
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut root_program = vec![A64_LDR_W4_X5, A64_TBNZ_W4_BACK1];
+    root_program.extend(LL_SC_INCREMENTS);
+    let (mut engine, seen, root) = watched(&root_program);
+    let mut sibling_program = vec![A64_STR_WZR_X5];
+    sibling_program.extend(LL_SC_INCREMENTS);
+    place(&engine, sibling_entry_va(), &sibling_program);
+    engine
+        .backend()
+        .write_gpa(DATA_WORD, &0_u64.to_le_bytes())
+        .unwrap();
+    engine
+        .backend()
+        .write_gpa(FLAG_WORD, &1_u32.to_le_bytes())
+        .unwrap();
+    let kick0 = engine.backend().kick_handle();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    let registers = [(0, DATA_WORD), (5, FLAG_WORD), (9, 0), (10, 0)];
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    for (reg, value) in registers {
+        engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
+        vcpu1.set_reg(Reg::X(reg), value).unwrap();
+    }
+    let abort = AtomicBool::new(false);
+    let (runs0, runs1) = std::thread::scope(|scope| {
+        let end_all = || {
+            abort.store(true, Ordering::Release);
+            kick0.kick();
+            kick1.kick();
+        };
+        let vcpu0 = engine.vcpu_mut();
+        let (tx0, rx0) = mpsc::channel();
+        let abort0 = &abort;
+        let first = scope.spawn(move || {
+            let _ = tx0.send(run_seat(vcpu0, abort0));
+        });
+        if !seen.wait_for(el1_idle_entry_va()) {
+            end_all();
+            panic!("vCPU 0 never entered its flag spin");
+        }
+        let (tx1, rx1) = mpsc::channel();
+        let vcpu1 = &mut vcpu1;
+        let abort1 = &abort;
+        let second = scope.spawn(move || {
+            let _ = tx1.send(run_seat(vcpu1, abort1));
+        });
+        let finish = |rx: mpsc::Receiver<SeatRuns>, seat: u32| match rx.recv_timeout(DETECTOR) {
+            Ok(runs) => runs,
+            Err(err) => {
+                end_all();
+                panic!("vCPU {seat} never finished its increments ({err})");
+            }
+        };
+        let runs1 = finish(rx1, 1);
+        let runs0 = finish(rx0, 0);
+        first.join().unwrap();
+        second.join().unwrap();
+        (runs0, runs1)
+    });
+    assert!(
+        matches!(runs0.last, Ok(Aarch64Exit::Halt)),
+        "vCPU 0: {runs0:?}"
+    );
+    assert!(
+        matches!(runs1.last, Ok(Aarch64Exit::Halt)),
+        "vCPU 1: {runs1:?}"
+    );
+    fn progress(vcpu: &impl Aarch64Vcpu) -> (u64, u64) {
+        (
+            vcpu.get_reg(Reg::X(9)).unwrap(),
+            vcpu.get_reg(Reg::X(10)).unwrap(),
+        )
+    }
+    let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
+    assert_eq!(
+        (
+            progress(&*engine.vcpu()),
+            progress(&vcpu1),
+            u64::from_le_bytes(word.try_into().unwrap())
+        ),
+        ((0, N), (0, N), 2 * N),
+        "no store-exclusive failed (x9), each seat finished its increments (x10), \
+         and the counter ends at 2N"
     );
 }
