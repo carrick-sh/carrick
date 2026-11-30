@@ -1460,7 +1460,7 @@ mod tests {
             );
         }
         assert!(
-            backend_ops.contains("materialize_hvpatch_sibling_without_vcpu"),
+            backend_ops.contains("materialize_sibling_without_vcpu"),
             "production HVPatch backend ops omitted task-only materialization"
         );
         assert!(
@@ -1553,7 +1553,7 @@ mod tests {
             );
         }
         assert!(
-            backend_ops.contains("materialize_hvpatch_process_without_vcpu"),
+            backend_ops.contains("materialize_process_without_vcpu"),
             "production HVPatch process ops omitted task-only materialization"
         );
         assert!(

@@ -1243,8 +1243,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::executor_boundary",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::<TaskOnlyNoExecutorAllocationGuard as Drop>::drop",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::<TaskOnlyNoExecutorAllocationGuard<V> as Drop>::drop",
+      "lane": "shared",
       "ceiling": 1
     },
     {
@@ -1670,15 +1670,15 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::mm_authority",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::attach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::attach_task_only_engine",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::mm_authority",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::detach_task_only_engine",
+      "lane": "shared",
       "ceiling": 1
     },
     {
@@ -1873,15 +1873,15 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::runtime_projection",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::attach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::attach_task_only_engine",
+      "lane": "shared",
       "ceiling": 2
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::runtime_projection",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::detach_task_only_engine",
+      "lane": "shared",
       "ceiling": 1
     },
     {
@@ -1999,22 +1999,22 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::task_activation",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState::activate_child",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<V>::activate_child",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::task_activation",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::attach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::attach_task_only_engine",
+      "lane": "shared",
       "ceiling": 2
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::task_activation",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::detach_task_only_engine",
+      "lane": "shared",
       "ceiling": 2
     },
     {
@@ -2062,8 +2062,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::task_backend_lifecycle",
-      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::<HvpatchTaskOnlyEngineState as Drop>::drop",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::task_only::<Aarch64TaskOnlyEngineState<V> as Drop>::drop",
+      "lane": "shared",
       "ceiling": 1
     },
     {

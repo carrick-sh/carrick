@@ -251,7 +251,7 @@ fn runtime_task_receipt_copy_drains_without_discharging_mm_authority() {
             execution_generation: 1,
             nonce: std::num::NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 223,
             thread_serial: 224,
             execution_generation: 1,
@@ -477,8 +477,8 @@ fn pending_fork_frame_authentication_false_and_error_paths_fail_closed() {
     assert!(error_branch.contains("carrick_fatal!"));
 }
 
-fn identity(generation: u64) -> HvpatchCarrierTaskIdentity {
-    HvpatchCarrierTaskIdentity {
+fn identity(generation: u64) -> carrick_aarch64::task_only::CarrierTaskIdentity {
+    carrick_aarch64::task_only::CarrierTaskIdentity {
         task_serial: 41,
         thread_serial: 73,
         execution_generation: generation,
@@ -2798,7 +2798,7 @@ fn owner_exec_hands_active_inventory_to_live_clone_vm_sharer() {
     let publish = |task_serial, thread_serial, task: HvpatchPreparedTaskAuthority| {
         directory
             .publish(
-                HvpatchCarrierTaskIdentity {
+                carrick_aarch64::task_only::CarrierTaskIdentity {
                     task_serial,
                     thread_serial,
                     execution_generation: 1,
@@ -2989,7 +2989,7 @@ fn root_parent_shared_process_interns_by_exact_kernel_mm_without_parent_row() {
     let publish = |task_serial, thread_serial, generation| {
         directory
             .publish(
-                HvpatchCarrierTaskIdentity {
+                carrick_aarch64::task_only::CarrierTaskIdentity {
                     task_serial,
                     thread_serial,
                     execution_generation: generation,

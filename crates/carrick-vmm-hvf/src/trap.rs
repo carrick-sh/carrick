@@ -1590,7 +1590,7 @@ pub(crate) struct ForkAliasSnapshot {
 /// on the worker while MM mappings, stage-1, inventory, and per-thread COW
 /// authority move with the binding.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvfTaskState {
+pub struct HvfTaskState {
     #[cfg(not(test))]
     custody: std::sync::Arc<CarrierVmCustody>,
     pub(crate) mappings: TaskMappingIndex,
@@ -3354,7 +3354,7 @@ impl ProcessSpec {
 /// Carrier service handles, with no vCPU, mailbox claim or pthread identity.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(::core::clone::Clone)]
-pub(crate) struct HvpatchThreadServices {
+pub struct HvpatchThreadServices {
     vm: applevisor::vm::VirtualMachineInstance<applevisor::vm::GicDisabled>,
     mailbox_slots: std::sync::Arc<MailboxSlotAllocator>,
     syscall_transport: HvfSyscallTransport,
@@ -3510,25 +3510,6 @@ impl Drop for HvpatchTaskOnlyBackendState {
     fn drop(&mut self) {
         self.cleanup_exact();
     }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::Ord,
-    ::core::cmp::PartialEq,
-    ::core::cmp::PartialOrd,
-)]
-pub struct HvpatchCarrierTaskIdentity {
-    pub task_serial: u64,
-    pub thread_serial: u64,
-    pub execution_generation: u64,
-    pub linux_pid: i32,
-    pub linux_tid: i32,
-    pub asid: u16,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -5817,10 +5798,10 @@ impl HvpatchCarrierTaskStateDirectory {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvpatchTaskRegistration {
+pub struct HvpatchTaskRegistration {
     directory: std::sync::Arc<HvpatchCarrierTaskStateDirectory>,
     key: HvpatchCarrierTaskStateKey,
-    expected_identity: HvpatchCarrierTaskIdentity,
+    expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity,
     foreign_mm_registration: Option<CarrierForeignMmRegistration>,
     task_mm: Option<std::sync::Arc<HvpatchTaskMmAuthority>>,
     cow_authority: Option<std::sync::Arc<dyn carrick_hal::FrameCowAuthority>>,
@@ -6227,8 +6208,8 @@ impl Drop for HvpatchTaskRegistration {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvpatchPreparedCarrierTaskState {
-    identity: HvpatchCarrierTaskIdentity,
+pub struct HvpatchPreparedCarrierTaskState {
+    identity: carrick_aarch64::task_only::CarrierTaskIdentity,
     state: Option<HvpatchCarrierTaskState>,
     task: Option<HvpatchPreparedTaskAuthority>,
 }
@@ -6236,7 +6217,7 @@ pub(crate) struct HvpatchPreparedCarrierTaskState {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl HvpatchPreparedCarrierTaskState {
     fn new(
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         state: HvpatchCarrierTaskState,
         task: HvpatchPreparedTaskAuthority,
     ) -> Self {
@@ -6248,14 +6229,14 @@ impl HvpatchPreparedCarrierTaskState {
     }
 
     pub(crate) fn sibling(
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         spec: ThreadSpec,
     ) -> Result<Self, TrapError> {
         Self::shared_mm_projection(identity, None, spec)
     }
 
     pub(crate) fn shared_process(
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         shared_kernel_mm: u64,
         spec: ThreadSpec,
     ) -> Result<Self, TrapError> {
@@ -6268,7 +6249,7 @@ impl HvpatchPreparedCarrierTaskState {
     }
 
     fn shared_mm_projection(
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         shared_kernel_mm: Option<u64>,
         spec: ThreadSpec,
     ) -> Result<Self, TrapError> {
@@ -6331,7 +6312,7 @@ impl HvpatchPreparedCarrierTaskState {
     }
 
     pub(crate) fn process(
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         spec: ProcessSpec,
     ) -> Result<Self, TrapError> {
         if !spec.persistent_vm_lifecycle {
@@ -6405,7 +6386,7 @@ impl Drop for HvpatchPreparedCarrierTaskState {
 impl HvpatchCarrierTaskStateDirectory {
     fn publish(
         self: &std::sync::Arc<Self>,
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         state: HvpatchCarrierTaskState,
         task: HvpatchPreparedTaskAuthority,
     ) -> Result<HvpatchTaskOnlyBackendState, TrapError> {
@@ -6414,7 +6395,7 @@ impl HvpatchCarrierTaskStateDirectory {
 
     fn publish_inner(
         self: &std::sync::Arc<Self>,
-        identity: HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         state: HvpatchCarrierTaskState,
         task: HvpatchPreparedTaskAuthority,
         failpoint: u8,

@@ -428,7 +428,7 @@ fn exec_predecessor_authority_test_fixture() -> (
             execution_generation: 1,
             nonce: std::num::NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 41,
             thread_serial: 73,
             execution_generation: 1,

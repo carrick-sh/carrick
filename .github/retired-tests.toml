@@ -495,3 +495,21 @@ test = "carrick_sched_core::object_wait::host_tests::service_custody_refuses_a_s
 reason = "#3368 P1: the service custody and its token are deleted. A service park beside an installed owner operation is now the expected case (the link park leaves the owner's slot alone), not a refusal; mutant ParkRefusesOccupiedOwner is killed by the replacement."
 replaced_by = "carrick_sched_core::object_wait::host_tests::service_link_park_keeps_the_owners_operation_and_wake_state"
 pr = 3404
+
+[[retired]]
+test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_runtime_projection_retains_one_exact_mm_binding"
+reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
+replaced_by = "carrick_aarch64::task_only::tests::task_only_runtime_projection_retains_one_exact_mm_binding"
+pr = 0
+
+[[retired]]
+test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_runtime_projection_slot_republishes_exec_replacement_exactly_once"
+reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
+replaced_by = "carrick_aarch64::task_only::tests::task_only_runtime_projection_slot_republishes_exec_replacement_exactly_once"
+pr = 0
+
+[[retired]]
+test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_projection_preflight_rejects_root_or_numeric_asid_drift"
+reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
+replaced_by = "carrick_aarch64::task_only::tests::task_only_projection_preflight_rejects_root_or_numeric_asid_drift"
+pr = 0

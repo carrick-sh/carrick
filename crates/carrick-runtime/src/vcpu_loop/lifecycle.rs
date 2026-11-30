@@ -95,7 +95,7 @@ pub(super) trait HvpatchCloneBackendOps<M: crate::vcpu_loop::threads::CloneTidMe
     fn prepare(
         &mut self,
         memory: &M,
-        identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         entry: carrick_hal::GuestEntryRegs,
         mm_generation: u64,
         asid_generation: u64,
@@ -233,7 +233,7 @@ pub(crate) trait HvpatchProcessBackendOps<E: ThreadedEngine, M: CurrentMmMemory>
         memory: &mut M,
         inventory: HvpatchProcessInventoryPreparation<'_>,
         request: carrick_hal::ProcessForkRequest,
-        identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         mm_generation: u64,
         asid_generation: u64,
     ) -> Result<HvpatchProcessPreparation<Self::Prepared>, RuntimeError>;
@@ -359,7 +359,7 @@ where
         memory: &mut E,
         inventory: HvpatchProcessInventoryPreparation<'_>,
         request: carrick_hal::ProcessForkRequest,
-        identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         mm_generation: u64,
         asid_generation: u64,
     ) -> Result<HvpatchProcessPreparation<Self::Prepared>, RuntimeError> {
@@ -387,7 +387,7 @@ where
                         ));
                     }
                 };
-                match carrick_vmm_hvf::hvf_aarch64_engine::materialize_hvpatch_process_without_vcpu_with_reservation(
+                match carrick_aarch64::task_only::materialize_process_without_vcpu_with_reservation(
                     identity,
                     *spec,
                     |frames, mappings, capacity| {
@@ -418,10 +418,8 @@ where
                     })?;
                 let spec = <HvfEngine as ThreadedEngine>::build_sibling_spec(engine, request.entry)
                     .map_err(RuntimeError::Trap)?;
-                carrick_vmm_hvf::hvf_aarch64_engine::materialize_hvpatch_shared_process_without_vcpu(
-                    identity,
-                    kernel_mm,
-                    spec,
+                carrick_aarch64::task_only::materialize_shared_process_without_vcpu(
+                    identity, kernel_mm, spec,
                 )
                 .map_err(RuntimeError::Trap)?
             }
@@ -608,7 +606,7 @@ impl<M: crate::vcpu_loop::threads::CloneTidMemory + 'static> HvpatchCloneBackend
     fn prepare(
         &mut self,
         memory: &M,
-        identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+        identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         entry: carrick_hal::GuestEntryRegs,
         mm_generation: u64,
         asid_generation: u64,
@@ -623,10 +621,7 @@ impl<M: crate::vcpu_loop::threads::CloneTidMemory + 'static> HvpatchCloneBackend
             })?;
         let spec = <HvfEngine as ThreadedEngine>::build_sibling_spec(engine, entry)
             .map_err(RuntimeError::Trap)?;
-        let prepared =
-            carrick_vmm_hvf::hvf_aarch64_engine::materialize_hvpatch_sibling_without_vcpu(
-                identity, spec,
-            )
+        let prepared = carrick_aarch64::task_only::materialize_sibling_without_vcpu(identity, spec)
             .map_err(RuntimeError::Trap)?;
         let cpu = prepared
             .initial_cpu_state(mm_generation, asid_generation)
@@ -1314,7 +1309,7 @@ pub(crate) mod tests {
             fn prepare(
                 &mut self,
                 _memory: &Memory,
-                _identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+                _identity: carrick_aarch64::task_only::CarrierTaskIdentity,
                 _entry: carrick_hal::GuestEntryRegs,
                 mm_generation: u64,
                 asid_generation: u64,
@@ -1709,7 +1704,7 @@ pub(crate) mod tests {
             _memory: &mut Memory,
             inventory: HvpatchProcessInventoryPreparation<'_>,
             request: carrick_hal::ProcessForkRequest,
-            _identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+            _identity: carrick_aarch64::task_only::CarrierTaskIdentity,
             mm_generation: u64,
             asid_generation: u64,
         ) -> Result<

@@ -4438,7 +4438,7 @@ fn copied_fork_child_activation_publishes_exact_foreign_mm_binding() {
             execution_generation: 1,
             nonce: NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 102,
             thread_serial: 102,
             execution_generation: 1,
@@ -4624,7 +4624,7 @@ fn production_manager_bound_through_runtime_task_state_grows_extension_arenas() 
             execution_generation: 1,
             nonce: NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 102,
             thread_serial: 102,
             execution_generation: 1,
@@ -4783,7 +4783,7 @@ fn production_resolver_under_manager_lock_does_not_deadlock_on_multi_arena_sync(
             execution_generation: 1,
             nonce: NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 103,
             thread_serial: 103,
             execution_generation: 1,
@@ -4979,7 +4979,7 @@ fn child_fork_replicates_multi_arena_stage1_page_tables() {
             execution_generation: 1,
             nonce: NonZeroU64::new(1).unwrap(),
         },
-        expected_identity: HvpatchCarrierTaskIdentity {
+        expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 104,
             thread_serial: 104,
             execution_generation: 1,
@@ -8300,7 +8300,7 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         std::num::NonZeroU64::new(1).unwrap(),
         verifier,
     ));
-    let identity = HvpatchCarrierTaskIdentity {
+    let identity = carrick_aarch64::task_only::CarrierTaskIdentity {
         task_serial: 102,
         thread_serial: 102,
         execution_generation: 1,
@@ -11175,7 +11175,7 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
         std::num::NonZeroU64::new(1).unwrap(),
         verifier_pub,
     ));
-    let identity_pub = HvpatchCarrierTaskIdentity {
+    let identity_pub = carrick_aarch64::task_only::CarrierTaskIdentity {
         task_serial: 301,
         thread_serial: 301,
         execution_generation: 1,

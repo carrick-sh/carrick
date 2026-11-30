@@ -1253,7 +1253,7 @@ where
         fork_stage_started = Instant::now();
         let (task_key, thread_key, _, generation) = prepared_fork.prepared_execution_identity();
         let asid_generation = prepared_mm.asid_generation();
-        let identity = carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity {
+        let identity = carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: task_key.serial.raw(),
             thread_serial: thread_key.serial.raw(),
             execution_generation: generation.raw(),
