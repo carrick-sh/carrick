@@ -24,6 +24,7 @@
 //! begins while the exclusion holds the editor), then the root guard inside
 //! each journal step.
 use super::*;
+use carrick_core_abi::service::refusal::BrokenReason;
 use carrick_el1_abi::{
     OwedReturnRetirement, Refusal, ReturnJournal, ReturnSettlementRequest,
     SettlementDoorbellAnswer, SettlementDoorbellReply,
@@ -253,16 +254,24 @@ fn settle_native_returns(
         let outcome =
             settle_ring_owned_returns(excluded, cow, &guard, loan_pending, &journal, &mut backend);
         if backend.failed {
-            return Err(TrapError::Hypervisor(format!(
-                "native owed return of MM {} changed under exclusion",
-                mm.raw()
-            )));
+            return Err(TrapError::ServiceBroken {
+                reason: BrokenReason::OwedReturnChangedUnderExclusion,
+                detail: format!("native owed return of MM {}", mm.raw()),
+            });
         }
+        // Contention is already the reply's (Editor, Reservations); only a
+        // backend refusal has none, and each is a broken invariant (#3312).
         pause_settlement(&outcome).map(Some).ok_or_else(|| {
-            TrapError::Hypervisor(format!(
-                "native owed return of MM {} holds a live terminal: {outcome:?}",
-                mm.raw()
-            ))
+            let reason = match &outcome {
+                Err(carrick_hal::return_settlement::ReturnSettlementError::Backend(refusal)) => {
+                    refusal.broken()
+                }
+                _ => BrokenReason::OwedReturnLiveTerminal,
+            };
+            TrapError::ServiceBroken {
+                reason,
+                detail: format!("native owed return of MM {}: {outcome:?}", mm.raw()),
+            }
         })
     })
     .unwrap_or(Ok(None))
@@ -278,11 +287,11 @@ pub(super) fn service_return_settlement(
     cpu: carrick_guest_arch::CpuId,
     args: [u64; 3],
     ttbr0: u64,
-) -> [u64; 4] {
+) -> Result<[u64; 4], TrapError> {
     use carrick_el1_abi::METADATA_GRANT_ERR_DENIED;
     let (Some(region), Some(zone)) = (retained_abi_region(custody), carrick_el1_abi::zone_tables())
     else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     let binding = stopped_records(region, cpu)
         .map(|(task, _)| carrick_core::entry::binding(&task.execution, &task.mm));
@@ -292,7 +301,7 @@ pub(super) fn service_return_settlement(
             .ok()
             .and_then(|slot| carrick_el1_abi::SettlementClaim::from_wire(slot, args[1])),
     ) else {
-        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     let child_root = custody.fork_stock.lock().owner.child_root(mm);
     let own = request_has_live_vm(custody, generation)
@@ -310,13 +319,11 @@ pub(super) fn service_return_settlement(
         claim,
         own,
     );
-    match answer {
-        Ok(answer) => {
-            let [word, holder, revision] = answer.to_words();
-            [METADATA_GRANT_SUCCESS, word, holder, revision]
-        }
-        _ => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
-    }
+    // A settlement or epilogue failure is a broken invariant: it ends the
+    // run as a named fatal, as on x86, never a denied doorbell the ring
+    // reads as a stale MM and forwards as a guest ENOSYS (#3312).
+    let [word, holder, revision] = answer?.to_words();
+    Ok([METADATA_GRANT_SUCCESS, word, holder, revision])
 }
 
 struct NativeDoorbell<'a> {
