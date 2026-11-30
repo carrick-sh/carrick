@@ -26,14 +26,19 @@ use crate::vmm::Aarch64Exit;
 /// values only the carrier can mint, the inventory commit
 /// (`carrick_hal::FrameInventoryCommit`) and `Self::MmRootRetirementProof`,
 /// not by the call having returned `Ok`.
-pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
+pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier + 'static {
     /// The authority a carrier hands its executor factory: it creates each
     /// worker's VM half and vCPU.
     type ExecutorFactoryAuthority: Aarch64ExecutorFactory<Self>;
     /// A parked native-service continuation an idle worker can take.
     type NativeService: Aarch64NativeService;
     /// Proof that a detached task's reusable stage-1 root slot was retired.
-    type MmRootRetirementProof;
+    type MmRootRetirementProof: carrick_core::mm::retirement::TerminalRootProof;
+    type OwnerToken: Copy + Eq + core::fmt::Debug + Send + Sync + 'static;
+    type VcpuIdentity: Copy + Eq + core::fmt::Debug + Send + Sync + 'static;
+
+    /// The in-guest lifecycle policy for running born threads.
+    const THREAD_EXECUTORS: carrick_el1_abi::ThreadExecutors;
 
     // ── Executors ───────────────────────────────────────────────────────────
 
@@ -42,21 +47,40 @@ pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
         engine: &mut Aarch64EngineCore<Self>,
     ) -> Result<Self::ExecutorFactoryAuthority, TrapError>;
     /// The identity of a worker's vCPU (stable for the worker's life).
-    fn persistent_vcpu_identity(vcpu: &Self::Vcpu) -> u64;
+    fn persistent_vcpu_identity(vcpu: &Self::Vcpu) -> Self::VcpuIdentity;
+    /// The calling host thread's owner token.
+    fn current_owner_token() -> Self::OwnerToken;
+    /// Encode the identity for the runtime's shared hardware-kick record.
+    fn hardware_kick_vcpu_id(vcpu: Self::VcpuIdentity) -> u64;
+    /// Encode the owner for the runtime's shared hardware-kick record.
+    fn hardware_kick_owner_id(owner: Self::OwnerToken) -> u32;
     /// The hardware kick for the vCPU an engine runs on: the handle, the vCPU
-    /// identity and the owner thread port.
-    fn persistent_hardware_kick(engine: &Aarch64EngineCore<Self>) -> (Self::KickHandle, u64, u32);
+    /// identity and the owner token.
+    fn persistent_hardware_kick(
+        engine: &Aarch64EngineCore<Self>,
+    ) -> (Self::KickHandle, Self::VcpuIdentity, Self::OwnerToken);
     /// The hardware kick for an idle worker's vCPU.
-    fn persistent_vcpu_hardware_kick(vcpu: &Self::Vcpu) -> (Self::KickHandle, u64, u32);
+    fn persistent_vcpu_hardware_kick(
+        vcpu: &Self::Vcpu,
+    ) -> (Self::KickHandle, Self::VcpuIdentity, Self::OwnerToken);
     /// The mailbox slot the engine's vCPU leases, if any.
     fn leased_mailbox_slot(engine: &Aarch64EngineCore<Self>) -> Option<usize>;
+    /// The mailbox slot the idle worker's vCPU leases, if any.
+    fn worker_mailbox_slot(vcpu: &Self::Vcpu) -> Option<usize>;
+    /// Fail the second terminal-root write on this vCPU in the signed witness.
+    #[cfg(feature = "test-support")]
+    fn fail_terminal_save_second_write_for_test(_vcpu: &mut Self::Vcpu) -> Result<(), TrapError> {
+        Err(TrapError::UnsupportedPlatform)
+    }
     /// Record which vCPU drives the scheduler zone slot `slot`.
-    fn bind_zone_slot_vcpu(slot: usize, vcpu: u64);
+    fn bind_zone_slot_vcpu(&self, slot: usize, vcpu: Self::VcpuIdentity);
     /// The interrupt target that reschedules `vcpu`.
-    fn reschedule_target(vcpu: u64) -> Result<u64, TrapError>;
+    fn reschedule_target(&self, vcpu: Self::VcpuIdentity) -> Result<u64, TrapError>;
     /// The carrier's maintenance TTBR, which the guest scheduler switches an
     /// idle vCPU to.
     fn carrier_maintenance_ttbr(&self) -> Result<u64, TrapError>;
+    /// Validate that the worker has no loaded task at a boundary.
+    fn audit_persistent_executor_idle(&self) -> Result<(), TrapError>;
     /// Destroy a worker's vCPU on its own thread as the worker exits.
     fn destroy_worker_vcpu(&mut self, vcpu: &mut Self::Vcpu);
     /// Invalidate `asid` on an idle worker's vCPU.

@@ -2,6 +2,26 @@
   "schema": 1,
   "authority_debt": [
     {
+      "from": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::audit_boundary",
+      "to": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::audit_boundary",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::destroy",
+      "to": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::destroy",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::run_until_boundary",
+      "to": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::run_until_boundary",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::save",
+      "to": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::save",
+      "issue": 3368
+    },
+    {
       "from": "carrick_runtime::vcpu_loop::signal::DescriptorLaneHatch::current::CARRICK_EL1_DESCRIPTOR_LANE",
       "to": "carrick_kernel::dispatch::carrier_loop::DescriptorLaneHatch::current::CARRICK_EL1_DESCRIPTOR_LANE",
       "issue": 2645

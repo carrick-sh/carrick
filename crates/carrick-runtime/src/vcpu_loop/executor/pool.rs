@@ -369,9 +369,7 @@ impl WorkerKick {
     }
 
     pub(crate) fn publish_hardware(&self, hardware: ExactHardwareKick) -> bool {
-        if hardware.owner_thread_port != current_owner_thread_port()
-            || self.hardware.lock().is_some()
-        {
+        if !hardware.is_current_owner() || self.hardware.lock().is_some() {
             return false;
         }
         *self.hardware.lock() = Some(hardware);
@@ -384,7 +382,7 @@ impl WorkerKick {
     }
 
     pub(crate) fn audit_hardware(&self, observed: &ExactHardwareKick) -> Result<(), TrapError> {
-        if observed.owner_thread_port != current_owner_thread_port() {
+        if !observed.is_current_owner() {
             return Err(TrapError::Hypervisor(
                 "hardware kick moved off its exact Mach owner".to_owned(),
             ));

@@ -3357,28 +3357,28 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:vcpu_loop::executor_lease",
-      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::audit_boundary",
+      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::audit_boundary",
       "lane": "shared",
       "ceiling": 2
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:vcpu_loop::executor_lease",
-      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::destroy",
+      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::destroy",
       "lane": "shared",
       "ceiling": 2
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:vcpu_loop::executor_lease",
-      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::run_until_boundary",
+      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::run_until_boundary",
       "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:vcpu_loop::executor_lease",
-      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::save",
+      "owner": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::save",
       "lane": "shared",
       "ceiling": 3
     },
