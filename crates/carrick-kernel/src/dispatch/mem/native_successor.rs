@@ -312,7 +312,16 @@ mod tests {
         let image = crate::memory::AddressSpace::load_elf_bytes(&two_segment_exec())
             .expect("two-segment image")
             .with_main_file_path("/bin/two");
-        let maps = crate::kernel::exec_transaction::proc_maps_from_address_space(&image);
+        use crate::kernel::exec_transaction::{
+            core_file_mappings_from_address_space, proc_maps_from_address_space,
+        };
+        let layout = MemoryLayout::hvf_default();
+        let maps = semantic_vmas_from_boot_regions(
+            &proc_maps_from_address_space(&image),
+            &core_file_mappings_from_address_space(&image),
+            layout,
+            layout.heap_base,
+        );
         let path_at = |address: u64| {
             maps.iter()
                 .find(|row| row.start <= address && address < row.end)

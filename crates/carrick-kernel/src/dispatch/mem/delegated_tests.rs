@@ -545,7 +545,7 @@ fn proc_rows(dispatcher: &SyscallDispatcher) -> Vec<ProcMapsEntry> {
         .address_space_regions
         .unwrap_or_default();
     rows.sort_by_key(|row| row.start);
-    rows
+    rows.into_iter().map(|row| row.range).collect()
 }
 
 fn proc_row_at(dispatcher: &SyscallDispatcher, address: u64) -> Option<ProcMapsEntry> {

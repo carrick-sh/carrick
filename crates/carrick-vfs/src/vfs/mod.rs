@@ -694,7 +694,7 @@ impl<'a, T: Clone> LazyField<'a, Option<Cow<'a, [T]>>> {
 #[derive(Debug, Clone, Default)]
 pub struct OpenContextMemorySnapshot<'a> {
     pub auxv: Cow<'a, [u8]>,
-    pub address_space_regions: Option<Cow<'a, [ProcMapsEntry]>>,
+    pub address_space_regions: Option<Cow<'a, [GuestVma]>>,
     pub locked_memory: Cow<'a, [GuestMemoryRange]>,
     pub brk_current: u64,
     pub mmap_next: u64,
@@ -763,6 +763,34 @@ pub struct ProcMapsEntry {
     pub execute: bool,
     pub sharing: ProcMapSharing,
     pub path: String,
+}
+
+/// Semantic guest VMA projected through the procfs open context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestVma {
+    pub range: ProcMapsEntry,
+    pub kind: GuestVmaKind,
+    pub file_offset: u64,
+    pub file_identity: Option<InodeIdentity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestVmaKind {
+    Anonymous,
+    File,
+    Heap,
+    Stack,
+    Vdso,
+    Vvar,
+    Sigreturn,
+}
+
+impl std::ops::Deref for GuestVma {
+    type Target = ProcMapsEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.range
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1018,7 +1046,7 @@ impl<'a> OpenContext<'a> {
         self.mem.get().map(|m| m.auxv.as_ref())
     }
 
-    pub fn address_space_regions(&self) -> Option<&[ProcMapsEntry]> {
+    pub fn address_space_regions(&self) -> Option<&[GuestVma]> {
         self.mem
             .get()
             .and_then(|m| m.address_space_regions.as_deref())

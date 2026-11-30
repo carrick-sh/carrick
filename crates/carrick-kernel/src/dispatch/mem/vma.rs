@@ -1096,8 +1096,10 @@ pub(crate) fn semantic_vmas_from_boot_regions(
         }
         let is_stack = region.path == "[stack]";
         let is_shared_aperture = region.path == "[shared]";
-        let is_special =
-            region.path == "[vdso]" || region.path == "[vvar]" || region.path == "[kernel]";
+        let is_special = matches!(
+            region.path.as_str(),
+            "[vdso]" | "[vvar]" | "[sigreturn]" | "[kernel]"
+        );
         // Physical boot regions can coalesce several PT_LOAD segments. File
         // identity belongs to their page-rounded subranges, not to the whole
         // physical allocation; full BSS pages retain anonymous provenance.
@@ -1120,7 +1122,7 @@ pub(crate) fn semantic_vmas_from_boot_regions(
             let file_mapping = file_mappings.iter().find(|fm| {
                 #[cfg(test)]
                 super::count_core_file_mapping_visit();
-                fm.start <= start && fm.end >= end
+                !is_stack && !is_heap && !is_special && fm.start <= start && fm.end >= end
             });
             let file_page_offset = file_mapping.map(|fm| {
                 fm.file_page_offset + ((start - fm.start) / crate::core_dump::GUEST_PAGE as u64)
@@ -1160,7 +1162,8 @@ pub(crate) fn semantic_vmas_from_boot_regions(
                 fork_policy: carrick_abi::VmaForkPolicy::DEFAULT,
                 dump_policy: carrick_abi::VmaDumpPolicy::Include,
                 droppable: false,
-                path: region.path.clone(),
+                path: file_mapping
+                    .map_or_else(|| region.path.clone(), |mapping| mapping.path.clone()),
                 file_page_offset,
             });
         }

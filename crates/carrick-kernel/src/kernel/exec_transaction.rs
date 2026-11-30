@@ -551,47 +551,34 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
             .max(stack_backing_start)
             & !(crate::linux_abi::LINUX_PAGE_SIZE - 1)
     });
-    let mut files: Vec<_> = image.file_mappings().iter().collect();
-    files.sort_by_key(|file| file.start);
-    let mut maps = Vec::new();
-    for region in image.guest_regions() {
-        let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
-        let row = |start: u64, end: u64, path: String| ProcMapsEntry {
-            start,
-            end,
-            read: region.perms.read,
-            write: region.perms.write,
-            execute: region.perms.execute,
-            sharing: ProcMapSharing::Private,
-            path,
-        };
-        if is_initial_stack {
-            maps.push(row(
-                initial_stack_vma_start.unwrap_or(region.start),
-                region.end,
-                "[stack]".to_owned(),
-            ));
-            continue;
-        }
-        // A row names a file exactly where an ELF image maps it (#3410):
-        // the image's file pages carry its path, its anonymous rest none.
-        let mut cursor = region.start;
-        for file in &files {
-            let (start, end) = (file.start.max(cursor), file.end.min(region.end));
-            if file.path.is_empty() || start >= end {
-                continue;
+    image
+        .guest_regions()
+        .iter()
+        .map(|region| {
+            let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
+            ProcMapsEntry {
+                start: if is_initial_stack {
+                    initial_stack_vma_start.unwrap_or(region.start)
+                } else {
+                    region.start
+                },
+                end: region.end,
+                read: region.perms.read,
+                write: region.perms.write,
+                execute: region.perms.execute,
+                sharing: ProcMapSharing::Private,
+                path: match region.kind {
+                    GuestImageRegionKind::Load => "",
+                    GuestImageRegionKind::Stack => "[stack]",
+                    GuestImageRegionKind::Heap => "[heap]",
+                    GuestImageRegionKind::Vdso
+                    | GuestImageRegionKind::Vvar
+                    | GuestImageRegionKind::Sigreturn => "",
+                }
+                .to_owned(),
             }
-            if cursor < start {
-                maps.push(row(cursor, start, String::new()));
-            }
-            maps.push(row(start, end, file.path.clone()));
-            cursor = end;
-        }
-        if cursor < region.end {
-            maps.push(row(cursor, region.end, String::new()));
-        }
-    }
-    maps
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -8102,7 +8102,20 @@ fn proc_regions_hides_the_mmap_arena_reservation_on_the_host_setup_lane() {
         true,
         false,
     );
-    mem.dynamic_maps.push(guest.clone());
+    let mut vmas = semantic_vmas_from_boot_regions(
+        mem.address_space_regions.as_deref().unwrap(),
+        &[],
+        layout,
+        layout.heap_base,
+    )
+    .into_vec();
+    vmas.extend(semantic_vmas_from_boot_regions(
+        &[guest.clone()],
+        &[],
+        layout,
+        layout.heap_base,
+    ));
+    mem.seed_semantic_vmas(VmaMap::from_vec(vmas));
 
     let regions = mem.proc_memory().unwrap().regions.expect("regions");
     let in_arena: Vec<_> = regions
@@ -8167,9 +8180,18 @@ fn proc_regions_hide_carricks_kernel_hole_and_el1_region() {
     ];
     let mut rows = vec![text.clone()];
     rows.extend(hole.iter().cloned());
-    mem.address_space_regions = Some(rows);
+    mem.seed_semantic_vmas(semantic_vmas_from_boot_regions(
+        &rows,
+        &[],
+        mem.layout,
+        mem.layout.heap_base,
+    ));
     let regions = mem.proc_memory().unwrap().regions.expect("regions");
-    assert_eq!(regions, vec![text], "only the guest's own row");
+    assert_eq!(
+        regions.into_iter().map(|row| row.range).collect::<Vec<_>>(),
+        vec![text],
+        "only the guest's own row"
+    );
 }
 
 /// mprotect(2)/proc(5): once a protected page is restored, its neighbours are
