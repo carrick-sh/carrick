@@ -1220,16 +1220,11 @@ pub enum CowSupplyStep {
     /// The root's transfer sequence is exhausted.
     Sequence,
     /// The root refused the COW window.
-    Window(carrick_core::mm::transaction::MmError),
+    Window,
     /// The CPU has no grant slot.
     Slot,
-    /// The lane slot was not idle: its state, stamp and held selection.
-    Publish {
-        state: u64,
-        stamp: u64,
-        held_mm: u64,
-        held_page: u64,
-    },
+    /// The lane slot was not idle: its state and held selection's page.
+    Publish { state: u64, held_page: u64 },
 }
 
 impl CowSupplyStep {
@@ -1241,7 +1236,7 @@ impl CowSupplyStep {
             Self::RootRefused => 3,
             Self::Carrier => 4,
             Self::Sequence => 5,
-            Self::Window(_) => 6,
+            Self::Window => 6,
             Self::Slot => 7,
             Self::Publish { .. } => 8,
         }
@@ -1759,8 +1754,8 @@ fn dispatch_classified_fault<
                             None,
                         ) {
                             Ok(window) => window,
-                            Err(error) => {
-                                at(CowSupplyStep::Window(error));
+                            Err(_) => {
+                                at(CowSupplyStep::Window);
                                 return None;
                             }
                         };
@@ -1772,11 +1767,9 @@ fn dispatch_classified_fault<
                         if grant.publish_cow_fault_selection(operation.sequence.get(), window) {
                             Some(())
                         } else {
-                            let (state, stamp, held) = grant.selection_snapshot();
+                            let (state, _, held) = grant.selection_snapshot();
                             at(CowSupplyStep::Publish {
                                 state,
-                                stamp,
-                                held_mm: held.map_or(0, |held| held.operation.mm.raw()),
                                 held_page: held.map_or(0, |held| held.fault_page),
                             });
                             None
