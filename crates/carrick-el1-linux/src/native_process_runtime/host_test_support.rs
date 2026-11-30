@@ -10450,7 +10450,38 @@ fn retained_ipc_supply_for<
                     | AdapterRefusal::ExitBusy
                     | AdapterRefusal::HostFileBusy
             );
-            if admission_busy {
+            if selected_lane.is_some() {
+                // Simulate a previous carrier request already held for the
+                // owner checkpoint. Seed it through production admission and
+                // use the real completion transport.
+                entry.hold_adapter_work_for_test(work).unwrap();
+                let notice = fixture.task.service_notice.take().unwrap().unwrap();
+                let queue = fixture
+                    .zone
+                    .object_wait(
+                        carrick_sched_core::object_wait::ObjectWaitKey::native_service(
+                            fixture.record,
+                        )
+                        .unwrap(),
+                        &carrick_sched_core::ShortLockSpin,
+                        &|owned| {
+                            crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+                        },
+                    )
+                    .unwrap();
+                // SAFETY: authenticate the notice for this member under its service queue.
+                let ticket = unsafe {
+                    ServiceCell::claim_notice(
+                        &fixture.control.service,
+                        notice,
+                        NonZeroU64::MIN,
+                        fixture.zone.record(fixture.record.id).identity(),
+                    )
+                }
+                .unwrap();
+                assert!(ticket.complete(true).is_ok());
+                drop(queue);
+            } else if admission_busy {
                 // The real member-wait check refuses admission once. The
                 // existing owner settles that wait before the next checkpoint.
                 fixture.runtime.graph.lock().insert_member_wait(
@@ -10469,6 +10500,13 @@ fn retained_ipc_supply_for<
                 refusal,
                 AdapterRefusal::Drain | AdapterRefusal::SelectedDrain
             ) {
+                assert!(
+                    fixture
+                        .runtime
+                        .graph
+                        .lock()
+                        .has_member_wait(&fixture.record)
+                );
                 entry.drain_owned_preparation();
                 assert!(entry.take_handoff_receipt().is_some());
                 // Contention withdrew the selection and retired its sequence:
@@ -10524,7 +10562,7 @@ fn retained_ipc_supply_for<
                 assert_eq!(entry.adapter_ready.as_ref().unwrap().identity, identity);
             }
             assert!(fixture.task.service_notice.take().unwrap().is_none());
-            if admission_busy {
+            if admission_busy && selected_lane.is_none() {
                 fixture
                     .runtime
                     .graph
@@ -10551,10 +10589,26 @@ fn retained_ipc_supply_for<
                     &mut service,
                 )
                 .unwrap();
+            if selected_lane.is_some() {
+                assert!(
+                    fixture
+                        .runtime
+                        .graph
+                        .lock()
+                        .has_member_wait(&fixture.record)
+                );
+            }
             assert!(matches!(
                 entry.resume_checkpoint(|_| Ok(None)).unwrap(),
                 NativeResume::RetrySyscall
             ));
+            assert!(
+                !fixture
+                    .runtime
+                    .graph
+                    .lock()
+                    .has_member_wait(&fixture.record)
+            );
             let retained = carrick_core::wait::take_object_operation(
                 fixture.zone,
                 fixture.slot,
@@ -10613,6 +10667,15 @@ fn retained_ipc_supply_for<
         // and the lane is idle while it parks.
         assert!(matches!(request.operation, ServiceOperation::Fault(_)));
         assert_eq!(request.fault_sequence, NonZeroU64::new(5));
+        let reply = ticket.reply_address().unwrap();
+        // SAFETY: the pending service owns this reply until the ticket completes.
+        let reply = unsafe { &*(reply.raw() as *const carrick_el1_abi::PortalGrantSlot) };
+        assert_eq!(
+            reply
+                .pending_fault_selection(*mm, copy_request.address.raw())
+                .map(|(sequence, _)| sequence),
+            Some(5)
+        );
         assert!(!lane.has_outstanding_for(*mm));
         return;
     }

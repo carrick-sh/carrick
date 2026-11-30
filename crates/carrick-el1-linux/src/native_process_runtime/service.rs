@@ -3395,6 +3395,30 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn hold_adapter_work_for_test(
+        &mut self,
+        operation: ServiceOperation,
+    ) -> Result<(), NativeProcessError> {
+        let PreparedService::Published(request, notice, true) = self.prepare_service_inner(
+            operation,
+            None,
+            None,
+            ServicePayload::Adapter(None),
+            true,
+            false,
+        )?
+        else {
+            return Err(NativeProcessError::Stale);
+        };
+        let queue = ObjectWaitKey::native_service(self.record).ok_or(NativeProcessError::Stale)?;
+        let held = self.hold_service(&request, queue);
+        // The fixture stages an unlinked park so the contended drain can
+        // perform the handoff itself.
+        notice.consume();
+        held
+    }
+
     // The caller retains the request snapshot through nested completion. Borrow
     // its full birth/MM identity instead of retaining another aggregate copy.
     #[inline(never)]
