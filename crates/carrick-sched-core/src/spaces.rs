@@ -136,6 +136,12 @@ impl EditAdmissionRefusal {
     }
 }
 
+/// A bound fault selection left its reply while its MM counted none: the
+/// fork gate's count no longer covers the replies (#3422), a broken
+/// invariant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UncountedSelection;
+
 /// One published address space.
 #[repr(C, align(64))]
 pub struct SpaceEntry {
@@ -1106,10 +1112,9 @@ impl AddressSpaces {
         true
     }
 
-    /// Uncount one bound selection of `mm` that left its reply. `Err` on an
-    /// uncounted selection: a broken invariant. An MM no longer published
-    /// has no fork to release: `Ok`.
-    pub fn unbind_selection(&self, mm: u64) -> Result<(), ()> {
+    /// Uncount one bound selection of `mm` that left its reply. An MM no
+    /// longer published has no fork to release: `Ok`.
+    pub fn unbind_selection(&self, mm: u64) -> Result<(), UncountedSelection> {
         let Some(index) = self.find(mm) else {
             return Ok(());
         };
@@ -1119,7 +1124,7 @@ impl AddressSpaces {
                 count.checked_sub(1)
             })
             .map(drop)
-            .map_err(drop)
+            .map_err(|_| UncountedSelection)
     }
 
     /// Host fixtures only: take `index`'s editor word as `owner` with no

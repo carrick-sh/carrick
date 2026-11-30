@@ -1635,7 +1635,7 @@ fn release_taken_selection(
             deliver: SpaceWakeDelivery::Function(deliver),
         },
     )
-    .map_err(|()| {
+    .map_err(|_| {
         TrapError::Hypervisor(format!(
             "native service took an uncounted fault selection of MM {}",
             mm.get()
