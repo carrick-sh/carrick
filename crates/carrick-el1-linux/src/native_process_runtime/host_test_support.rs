@@ -62,6 +62,59 @@ pub(crate) fn set_test_fault_slot(slot: Option<(&'static carrick_el1_abi::Portal
     TEST_FAULT_SLOT.with(|cell| cell.set(slot));
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LANE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// A preparation's selection, as the production venues publish it
+/// (`supply_backing`): the refused page goes on this CPU's lane for the
+/// copy's own MM, and the preparation answers `SupplySelected`, or `Busy`
+/// when the lane already holds a selection. A test that named a lane uses
+/// it, and that lane must name the same MM; otherwise this thread gets a
+/// lane of its own. No selected fault exists without one (#3393).
+#[cfg(test)]
+fn select_on_test_lane(mm: u64, address: UserVa) -> NativeProcessError {
+    let (lane, lane_mm) = TEST_FAULT_SLOT
+        .with(core::cell::Cell::get)
+        .unwrap_or_else(|| {
+            let lane: &'static carrick_el1_abi::PortalGrantSlot =
+                Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
+            set_test_fault_slot(Some((lane, mm)));
+            (lane, mm)
+        });
+    assert_eq!(
+        lane_mm, mm,
+        "a test's fault lane must name the copying member's own MM"
+    );
+    let sequence = TEST_LANE_SEQUENCE.with(|next| {
+        next.set(next.get() + 1);
+        next.get()
+    });
+    let page = address.raw() & !4095;
+    let window = carrick_el1_abi::PortalGrantWindow::decode([
+        1,
+        mm,
+        2,
+        sequence,
+        4,
+        page,
+        page + 4096,
+        3,
+        page,
+        0,
+        0,
+        0,
+        0,
+    ])
+    .expect("a page selection window is valid");
+    if lane.publish_fault_selection(sequence, window) {
+        NativeProcessError::SupplySelected
+    } else {
+        NativeProcessError::Busy
+    }
+}
+
 /// The commit effects each exec settlement carried, in order (#2305).
 #[cfg(test)]
 pub(super) fn take_exec_settle_effects() -> Vec<carrick_el1_abi::ExecCommitEffects> {
@@ -634,24 +687,17 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         &self,
         address: UserVa,
     ) -> Option<(carrick_guest_arch::FaultInfo, NonZeroU64)> {
-        if let Some((slot, mm)) = TEST_FAULT_SLOT.with(core::cell::Cell::get) {
-            let (sequence, _) = slot.pending_fault_selection(mm, address.raw())?;
-            return Some((
-                carrick_guest_arch::FaultInfo {
-                    address,
-                    access: carrick_guest_arch::Access::Write,
-                    cause: carrick_guest_arch::FaultCause::Translation,
-                },
-                NonZeroU64::new(sequence)?,
-            ));
-        }
-        matches!(self.child_copy_error, Some(NativeProcessError::NeedsSupply)).then_some((
+        // As production does, read the lane's published selection: a
+        // selected fault exists only if a preparation published it there.
+        let (slot, mm) = TEST_FAULT_SLOT.with(core::cell::Cell::get)?;
+        let (sequence, _) = slot.pending_fault_selection(mm, address.raw())?;
+        Some((
             carrick_guest_arch::FaultInfo {
                 address,
                 access: carrick_guest_arch::Access::Write,
                 cause: carrick_guest_arch::FaultCause::Translation,
             },
-            NonZeroU64::MIN,
+            NonZeroU64::new(sequence)?,
         ))
     }
     fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
@@ -695,7 +741,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     }
     fn prepare_owned_write(
         &mut self,
-        _: &Self::Mm,
+        mm: &Self::Mm,
         request: carrick_core::mm::transaction::CopyoutRequest,
     ) -> Result<(), NativeProcessError> {
         #[cfg(test)]
@@ -722,9 +768,18 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
                 .is_none_or(|at| request.address.raw() == at)
         {
             // As the production venues do, a preparation selects the page a
-            // copy could not supply and answers with that selection.
+            // copy could not supply on this CPU's lane and answers with that
+            // selection (or Busy when the lane is occupied).
             return Err(if error == NativeProcessError::NeedsSupply {
-                NativeProcessError::SupplySelected
+                #[cfg(test)]
+                {
+                    select_on_test_lane(mm.mm.raw().get(), request.address)
+                }
+                #[cfg(not(test))]
+                {
+                    let _ = mm;
+                    NativeProcessError::Unsupported
+                }
             } else {
                 error
             });
@@ -12794,34 +12849,6 @@ fn entropy_fault_completion(cancel_wait: bool) {
             set_test_fault_slot(None);
         }
     }
-    let mm = crate::common_entry::execution_binding(fixture.task)
-        .mm
-        .raw();
-    let page = if cancel_wait { 0x10000 } else { 0x11000 };
-    let lane: &'static carrick_el1_abi::PortalGrantSlot =
-        Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
-    assert!(
-        lane.publish_fault_selection(
-            3,
-            carrick_el1_abi::PortalGrantWindow::decode([
-                1,
-                mm,
-                2,
-                3,
-                4,
-                page,
-                page + 0x1000,
-                3,
-                page,
-                0,
-                0,
-                0,
-                0,
-            ])
-            .unwrap()
-        )
-    );
-    set_test_fault_slot(Some((lane, mm)));
     let _reset_lane = ResetTestFaultSlot;
     take_signal_copies();
     FAULT_REPLY_CALLS.with(|calls| calls.set(0));

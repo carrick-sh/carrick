@@ -2719,21 +2719,17 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
     let sibling = add_signal_sibling(&fixture, None, false);
     assert_eq!(fixture.page.live(), 2);
 
+    // This CPU's lane, named for the sibling's own MM. The frame page's
+    // selection is published on it by the production preparation below.
+    let mm = crate::common_entry::execution_binding(sibling.task)
+        .mm
+        .raw();
     let slot = Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
-    let window = carrick_el1_abi::PortalGrantWindow::decode([
-        1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0,
-    ])
-    .unwrap();
     let next_window = carrick_el1_abi::PortalGrantWindow::decode([
-        1, 77, 2, 4, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
+        1, mm, 2, 4, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
     ])
     .unwrap();
-    assert!(slot.publish_fault_selection(3, window));
-    assert!(
-        !slot.publish_fault_selection(4, next_window),
-        "occupied grant slot must reject a new selection until withdrawn or taken"
-    );
-    set_test_fault_slot(Some((slot, 77)));
+    set_test_fault_slot(Some((slot, mm)));
     let _reset_slot = ResetTestFaultSlot;
 
     let mut sibling_service = fixture.service();
@@ -2753,7 +2749,21 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
             &mut sibling_service,
         )
         .unwrap();
-    let (fault, sequence) = member.service.copyout_fault(UserVa::new(0x4000)).unwrap();
+    // The frame page is untouched: the production preparation selects it on
+    // the lane and answers with that selection.
+    let Ok(super::super::SignalCopyDeferral::Supply { fault, sequence }) = member
+        .prepare_signal_frame(carrick_core::user_copy::GuestCopyRequest {
+            address: UserVa::new(0x4000),
+            len: carrick_guest_arch::GuestLen::new(64),
+            access: carrick_guest_arch::Access::Write,
+        })
+    else {
+        panic!("an untouched frame page must be selected for supply");
+    };
+    assert!(
+        !slot.publish_fault_selection(4, next_window),
+        "occupied grant slot must reject a new selection until withdrawn or taken"
+    );
 
     let member_key = member.key;
     let action = carrick_signal_core::policy::Action {
