@@ -698,39 +698,6 @@ fn undo_word<B: OwnerForkMmu, W: LiveDescriptorWords + ?Sized>(
     Ok(false)
 }
 
-/// Where an absent, unowned terminal (no valid output, no EL1 custody) sits
-/// in the parent's reservation root, which decides what a native child gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AbsentTerminal {
-    /// Some parent mapping covers part of its span: the child inherits it.
-    Mapped,
-    /// No parent mapping covers it: it names nothing a child can see. On
-    /// AArch64 this is the root's sparse-arena PROT_NONE identity placeholder,
-    /// which only the root's host process ever replaces. A native child has
-    /// no such path, so it gets no terminal (a pristine span) and serves its
-    /// own mappings there in ring (#3408).
-    Unmapped,
-}
-
-fn covered_by_mapping(
-    mappings: &[Mapping],
-    base: u64,
-    span: u64,
-) -> Result<AbsentTerminal, ForkError> {
-    let end = base.checked_add(span).ok_or(ForkError::Invalid)?;
-    let first = mappings.partition_point(|mapping| mapping.range.end() <= base);
-    Ok(
-        if mappings
-            .get(first)
-            .is_some_and(|mapping| mapping.range.start() < end)
-        {
-            AbsentTerminal::Mapped
-        } else {
-            AbsentTerminal::Unmapped
-        },
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
     Keep,
@@ -990,13 +957,16 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     if level == 0 {
         return Err(ForkError::Core);
     }
+    // A Carrick reservation placeholder names no mapping and no frame: only
+    // the parent's host process replaces it, and a native child has none, so
+    // the child gets no terminal there (#3408). Every other absent word may
+    // still carry an output the child's fault path resolves (an untouched
+    // heap or host-mapped page), so it is inherited as it is.
+    if B::is_reservation_placeholder(descriptor) {
+        return Ok((descriptor, 0));
+    }
     if B::is_absent_unowned(descriptor) {
-        let span = 1u64 << SHIFTS[level];
-        let inherited = match covered_by_mapping(&scratch.mappings, va, span)? {
-            AbsentTerminal::Mapped => descriptor,
-            AbsentTerminal::Unmapped => 0,
-        };
-        return Ok((descriptor, inherited));
+        return Ok((descriptor, descriptor));
     }
     if B::is_retired(descriptor) {
         return Ok((descriptor, 0));

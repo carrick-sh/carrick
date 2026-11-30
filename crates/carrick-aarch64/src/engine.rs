@@ -6533,8 +6533,10 @@ impl<V: Aarch64Vmm> ThreadedEngine for Aarch64EngineCore<V> {
         // software manager solely to rediscover two no-ops.
         if self.process_asid.is_none() {
             if self.vm.sparse_mmap_arena_enabled() {
+                // Placeholders, not guest PROT_NONE: no mapping owns the
+                // arena yet, so a native fork child inherits none of it.
                 self.pt_edit_and_flush(|manager| {
-                    manager.set_prot_none(
+                    manager.reserve_placeholder(
                         carrick_mem::memory::LINUX_MMAP_BASE,
                         carrick_mem::memory::mmap_arena_size() as usize,
                     )

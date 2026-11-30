@@ -450,11 +450,14 @@ mod fork_cow {
         }
     }
 
-    /// #3408, the x86 half: an absent, unowned terminal no parent mapping
-    /// covers (a not-present word that still records an output) reaches no
-    /// native child; one inside a parent mapping is inherited as before.
+    /// #3408, the x86 lane: x86 address spaces have no Carrick reservation
+    /// placeholder (`OwnerForkMmu::is_reservation_placeholder` is `false`), so
+    /// a native child inherits every absent, unowned word as it is, inside a
+    /// mapping or past every one. An untouched heap span is such a word, and
+    /// the child's first write resolves through it. Bit 62, the AArch64
+    /// placeholder tag, means nothing here.
     #[test]
-    fn x86_fork_child_inherits_no_unmapped_absent_terminal() {
+    fn x86_fork_child_inherits_every_absent_word() {
         use carrick_core::mm::fork::{ForkCensus, census_table};
         let request = sample_request(1);
         let words = TestMemory::new();
@@ -462,10 +465,9 @@ mod fork_cow {
         let flags = PRESENT | WRITE | USER;
         words.store(root, pdpt | flags);
         words.store(pdpt, pd | flags);
-        // PDPT[2]: a 1 GiB not-present huge word; PD[64] and PD[1]: 2 MiB
-        // ones. A mapping starts inside PD[1]'s span; another ends exactly
-        // where PD[64]'s begins, so it covers none of it.
-        let gib = (2 << 30) | WRITE | USER | HUGE;
+        // PDPT[2]: a 1 GiB not-present huge word with bit 62; PD[64] and
+        // PD[1]: 2 MiB ones, the second inside a mapping that starts in it.
+        let gib = (2 << 30) | WRITE | USER | HUGE | (1 << 62);
         let unmapped = (64 << 21) | WRITE | USER | HUGE;
         let mapped = (1 << 21) | WRITE | USER | HUGE;
         words.store(pdpt + 2 * 8, gib);
@@ -479,7 +481,7 @@ mod fork_cow {
             generation: ReservationGeneration::new(1).unwrap(),
             host_backing: None,
         };
-        let mappings = vec![mapping((1 << 21) + 4096), mapping((64 << 21) - 4096)];
+        let mappings = vec![mapping((1 << 21) + 4096)];
         let mut census = ForkCensus {
             child: 0,
             parent: 0,
@@ -507,8 +509,12 @@ mod fork_cow {
         let offset = |word: u64| ((word & mask) - request.child_tables.base) as usize / 8;
         let child_pdpt = offset(scratch.child[0]);
         let child_pd = offset(scratch.child[child_pdpt]);
-        assert_eq!(scratch.child[child_pdpt + 2], 0, "unmapped 1 GiB word");
-        assert_eq!(scratch.child[child_pd + 64], 0, "unmapped 2 MiB word");
+        assert_eq!(scratch.child[child_pdpt + 2], gib, "an unmapped 1 GiB word");
+        assert_eq!(
+            scratch.child[child_pd + 64],
+            unmapped,
+            "an unmapped 2 MiB word"
+        );
         assert_eq!(scratch.child[child_pd + 1], mapped, "a mapped absent word");
         assert!(scratch.edits.is_empty(), "the parent keeps every word");
         assert_eq!(scratch.child_used, census.child);
