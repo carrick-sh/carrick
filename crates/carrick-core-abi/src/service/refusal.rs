@@ -76,14 +76,27 @@ pub enum BrokenReason {
     /// value moved off the lane before its thread leaves the CPU, only a
     /// second publication by the same thread can find it occupied.
     FaultSupplyLaneOccupied = 8,
-    /// A carrier took a fault request that awaits supply and carries no
-    /// selection: the ring forwards no such request.
-    FaultSupplyUnselected = 9,
 }
 
 impl BrokenReason {
     pub const fn code(self) -> u16 {
         self as u16
+    }
+
+    /// Decode a recorded invariant code.
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            1 => Some(Self::FaultSupplyNoRoots),
+            2 => Some(Self::FaultSupplyRootRefused),
+            3 => Some(Self::FaultSupplyNoWaitSource),
+            4 => Some(Self::FaultSupplyNoCarrier),
+            5 => Some(Self::FaultSupplySequenceExhausted),
+            6 => Some(Self::FaultSupplyWindow),
+            7 => Some(Self::FaultSupplyNoLane),
+            8 => Some(Self::FaultSupplyLaneOccupied),
+            // Code 9 (FaultSupplyUnselected) is retired.
+            _ => None,
+        }
     }
 }
 
@@ -112,10 +125,11 @@ mod tests {
             BrokenReason::FaultSupplyWindow,
             BrokenReason::FaultSupplyNoLane,
             BrokenReason::FaultSupplyLaneOccupied,
-            BrokenReason::FaultSupplyUnselected,
         ];
         for (index, reason) in all.iter().enumerate() {
             assert_eq!(usize::from(reason.code()), index + 1);
+            assert_eq!(BrokenReason::from_code(reason.code()), Some(*reason));
         }
+        assert_eq!(BrokenReason::from_code(9), None);
     }
 }
