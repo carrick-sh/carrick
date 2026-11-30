@@ -66,8 +66,9 @@
 //! - `SkipBindTakeFromLane` (main's intake before #3398, #3326): no bind,
 //!   and the host takes from its own CPU's lane. A claim on the selecting
 //!   CPU is supplied; a claim on the other CPU is `Stale`. Both `SkipBind`
-//!   mutants die first, at 4 steps, on `no-orphan`: an abandon after the
-//!   skipped bind drops an empty reply and leaves the lane held.
+//!   mutants die on `intake-exact`. Abandon and cancel also withdraw the
+//!   lane (`cancel_unpublished_fault`), as production does, so a skipped
+//!   bind leaves no orphan on those exits.
 //! - `KeepOnBusy` (#3398 `de3861d24`, `begin_service_inner`'s adapter arm):
 //!   a `Busy` before the bind keeps the selection on the lane across the
 //!   yield, so the next fault on that CPU meets an occupied lane.
@@ -82,6 +83,10 @@
 //!   second claimant takes the same selection again.
 //! - `ForkSeesLanesOnly` (#3398 head's fork gate, `fork.rs:653`): the gate
 //!   reads lanes, not replies, so a fork starts over a bound selection.
+//! - `YieldWithoutEnrol` (production's `yield_service_checkpoint` today):
+//!   the yielded operation reruns while admission is still held, with no
+//!   enrolment, so each rerun mints a new sequence: the unbounded reselect
+//!   loop dies on `sequence-bound`. Production must enrol.
 //!
 //! The liveness verdict is bounded honestly. Every op consumes a one-shot
 //! budget or advances a phase, so the graph has no cycles. "Every thread
@@ -107,6 +112,7 @@ pub(super) enum Mutant {
     AbandonWithoutWithdraw,
     DropTakenGuard,
     ForkSeesLanesOnly,
+    YieldWithoutEnrol,
 }
 crate::mutants!(Mutant {
     SkipBind,
@@ -117,6 +123,7 @@ crate::mutants!(Mutant {
     AbandonWithoutWithdraw,
     DropTakenGuard,
     ForkSeesLanesOnly,
+    YieldWithoutEnrol,
 });
 use crate::Mutant as _;
 
@@ -126,8 +133,10 @@ const THREADS: usize = 2;
 const HOLDER: usize = THREADS;
 const HOST: usize = THREADS + 1;
 const FORKER: usize = THREADS + 2;
-/// Sequences 1..=MAX_SEQUENCE fit the retired set's bits.
-const MAX_SEQUENCE: u8 = 31;
+/// Sequences 1..=MAX_SEQUENCE fit the retired set's bits. The correct
+/// protocol mints at most six: each thread selects once, plus once per
+/// admission window it yields in (two windows).
+const MAX_SEQUENCE: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Selection {
@@ -179,7 +188,7 @@ pub(super) struct World {
     supplies: [u8; THREADS],
     next_sequence: u8,
     /// Bit `n`: sequence `n` was withdrawn or dropped and may never bind.
-    retired: u32,
+    retired: u16,
     /// The member release wait's production revision.
     revision: u64,
     member_held: bool,
@@ -226,6 +235,8 @@ pub(super) enum Violation {
     UnselectedRequest,
     /// A fork started while a selection of the MM was live.
     ForkOverSelection,
+    /// The host's intake found no exact selection: `Stale`.
+    StaleIntake,
     SequenceOverflow,
 }
 
@@ -457,7 +468,7 @@ impl Protocol for SelectionCustody {
                 };
                 // Enrolled on the member release at the epoch read, one probe.
                 let observed = ledger.epoch(MEMBER);
-                if s.member_held {
+                if s.member_held && !mutant::is(Mutant::YieldWithoutEnrol) {
                     return Ok(Class::NotNow(MEMBER.at(observed)));
                 }
                 let kept_on_lane = s.lanes[usize::from(s.cpu[t])]
@@ -488,7 +499,12 @@ impl Protocol for SelectionCustody {
                             Self::withdraw_lane(s, t, sequence);
                         }
                     }
-                    Phase::Bound(_) => Self::drop_reply(s, t),
+                    Phase::Bound(bound) => {
+                        Self::drop_reply(s, t);
+                        if let Some(sequence) = bound {
+                            Self::withdraw_lane(s, t, sequence);
+                        }
+                    }
                     Phase::Selected(None) => {}
                     _ => return Ok(Class::Broken),
                 }
@@ -502,6 +518,9 @@ impl Protocol for SelectionCustody {
                 }
                 s.cancelled_racing_claim = true;
                 Self::drop_reply(s, t);
+                if let Phase::Parked(Some(sequence)) = s.phase[t] {
+                    Self::withdraw_lane(s, t, sequence);
+                }
                 s.phase[t] = Phase::Cancelled;
                 Class::Done
             }
@@ -545,7 +564,7 @@ impl Protocol for SelectionCustody {
                 };
                 if *slot != exact {
                     // `take_fault_selection`: `Stale`.
-                    return Ok(Class::Broken);
+                    return Err(Violation::StaleIntake);
                 }
                 if !mutant::is(Mutant::DropTakenGuard) {
                     *slot = None;
@@ -603,6 +622,7 @@ impl Protocol for SelectionCustody {
             Violation::RetiredSequence => "retired-never-bound",
             Violation::UnselectedRequest => "no-unselected-request",
             Violation::ForkOverSelection => "fork-excludes-selection",
+            Violation::StaleIntake => "intake-exact",
             Violation::SequenceOverflow => "sequence-bound",
         }
     }
@@ -680,12 +700,12 @@ fn each_selection_custody_mutant_dies_on_its_invariant() {
         (
             Mutant::SkipBind,
             Mutant::SkipBind.name(),
-            InvariantId::Protocol("no-orphan"),
+            InvariantId::Protocol("intake-exact"),
         ),
         (
             Mutant::SkipBindTakeFromLane,
             Mutant::SkipBindTakeFromLane.name(),
-            InvariantId::Protocol("no-orphan"),
+            InvariantId::Protocol("intake-exact"),
         ),
         (
             Mutant::KeepOnBusy,
@@ -716,6 +736,11 @@ fn each_selection_custody_mutant_dies_on_its_invariant() {
             Mutant::ForkSeesLanesOnly,
             Mutant::ForkSeesLanesOnly.name(),
             InvariantId::Protocol("fork-excludes-selection"),
+        ),
+        (
+            Mutant::YieldWithoutEnrol,
+            Mutant::YieldWithoutEnrol.name(),
+            InvariantId::Protocol("sequence-bound"),
         ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
