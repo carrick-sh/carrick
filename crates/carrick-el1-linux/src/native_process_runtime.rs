@@ -5709,7 +5709,7 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
                 .source
                 .zone
                 .record(self.record.id)
-                .has_owned_operation()
+                .needs_native_checkpoint()
     }
 
     /// Record an actual refusal by this signal owner. Final return consumes
@@ -8619,7 +8619,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // host syscall on a hostless vCPU. Native births keep their ring lane.
         if host_owned
             && !record.requires_native_entry()
-            && !record.has_object_operation()
+            && !record.holds_custody()
             && matches!(
                 resumed,
                 NativeResume::Returned(_)

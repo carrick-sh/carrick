@@ -418,7 +418,7 @@ fn resume_unregistered(
         }
     };
     let cancelled_on_slot = rec.is_cancelled()
-        || (!rec.has_owned_operation()
+        || (!rec.needs_native_checkpoint()
             && lifecycle.is_some_and(|(page, control)| control.terminal_requested(page)));
     // SAFETY: this exact record is selected by the execution owner.
     unsafe {
@@ -739,7 +739,7 @@ impl Drop for AdmissionHome {
         if owned.incarnation() == self.record.incarnation
             && owned.claim() == carrick_sched_core::Claim::Free
             && owned.home() == Some(self.source.slot)
-            && !owned.has_object_operation()
+            && !owned.holds_custody()
         {
             self.source
                 .zone

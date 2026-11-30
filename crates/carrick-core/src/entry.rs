@@ -407,7 +407,7 @@ pub fn yield_current_to_host<C: EntryContext>(
 ) -> Result<carrick_core_abi::EntryHandoffReceipt<C>, HostYieldRefusal> {
     let start = prepare_handoff(binding, source, record).ok_or(HostYieldRefusal::Binding)?;
     let retained = source.zone.record(record);
-    if retained.has_object_operation() {
+    if retained.holds_custody() {
         return Err(HostYieldRefusal::ObjectOperation);
     }
     if retained.resume_disposition()
