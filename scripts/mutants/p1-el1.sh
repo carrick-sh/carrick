@@ -43,12 +43,16 @@ host_request_during_service_park_yields_then_reparks
 host_takeover_before_yield_receipt_is_not_now"
 RETIRE_TESTS="arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exec"
 EXEC_TESTS="exec_settlement_retires_retained_ipc_operation_and_pin_once"
+# Two live threads, both ISAs: a group exit with a worker's service woken.
+TERMINAL_TESTS="sibling_exit_group_retires_an_entryless_leader_in_the_ring
+arm_busy_service_notice_cancellation_wakes_and_retires
+x86_busy_service_notice_cancellation_wakes_and_retires"
 
 # The unmutated head: every named witness green.
 BIN=$(build "$D/base.json" | tail -1)
 if [ -z "$BIN" ]; then echo "base build FAILED" >> "$S"; cat "$S"; exit 1; fi
 # shellcheck disable=SC2086
-run "$BIN" "$D/base.log" $T1_TESTS $RETIRE_TESTS $EXEC_TESTS
+run "$BIN" "$D/base.log" $T1_TESTS $RETIRE_TESTS $EXEC_TESTS $TERMINAL_TESTS
 echo "base $?" >> "$S"
 
 mutant() { # name, file, from, to, expected message (grep -E), tests...
@@ -95,11 +99,17 @@ mutant T1-HoldSequenceMin $OW "            record,
         })" "the yield must keep the exact service pending" $T1_TESTS
 # RetireIgnoresServicePark is in p1-sched-core.sh: the executor's terminal
 # handback is its production entry, and no el1 witness reaches it.
-# The 4.2 fatals: a resume that leaves SERVICE_PARK set reaches the exec
-# adoption or the terminal retire with the flag still up.
+# The 4.2 invariants: a resume that leaves SERVICE_PARK set reaches the
+# exec adoption (successor-clean, fatal 184's quarantine) or a lane's
+# terminal retire (terminal-release, fatal 185's) with the flag still up.
+# On a lifecycle entry each surfaces as its own run-failure reason.
+KEEP_FROM="        self.end_link_flag(SERVICE_PARK);
+        Ok(ServiceObligation { link })"
+KEEP_TO="        Ok(ServiceObligation { link })"
 # shellcheck disable=SC2086
-mutant ConsumeKeepsServicePark $OW "        self.end_link_flag(SERVICE_PARK);
-        Ok(ServiceObligation { link })" "        Ok(ServiceObligation { link })" "ExecAdoptServiceParked|TerminalServiceParked" $EXEC_TESTS $RETIRE_TESTS
+mutant ConsumeKeepsServicePark-ExecAdopt $OW "$KEEP_FROM" "$KEEP_TO" "reason: ExecAdoptServiceParked" $EXEC_TESTS
+# shellcheck disable=SC2086
+mutant ConsumeKeepsServicePark-Terminal $OW "$KEEP_FROM" "$KEEP_TO" "reason: TerminalServiceParked" $TERMINAL_TESTS
 
 git diff --stat >> "$S"
 cat "$S"
