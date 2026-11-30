@@ -2638,6 +2638,70 @@ pub(crate) fn owner_fork_child_has_live_private_cow_and_parent_stays_unchanged_o
     );
 }
 
+/// #3422, on the ARM owner MMU: a sibling's fault selection of the parent,
+/// bound into its parked request's reply, holds the fork's publication back
+/// and leaves the parent untouched; once the selection leaves the reply, the
+/// rerun publishes. This fixture has no scheduler zone, so the gate answers
+/// a bare `Busy`; with a zone it is `MmError::Wait` on the parent's
+/// `Selection` release (`compact_native_fork_waits_for_a_bound_fault_selection_then_publishes`,
+/// the same neutral gate on x86).
+#[test]
+fn owner_fork_waits_for_a_bound_fault_selection_then_publishes() {
+    let region = Region::new();
+    let spaces = AddressSpaces::new();
+    let parent = admit(&region, &spaces, 77, ROOT, 2, 128);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::new(1).unwrap(), region.table(), &spaces, &view);
+    let parent_tables = Tables::new(ROOT, IPA, 2);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let prepare = || {
+        portal
+            .prepare_fork(
+                request,
+                ForkScratch::new(request, portal.fork_mapping_count(parent, 0).unwrap()).unwrap(),
+                &words,
+                no_cow(),
+                0,
+            )
+            .unwrap()
+    };
+    // The ring counts the sibling's selection as it binds it into the reply.
+    assert!(spaces.bind_selection(parent.raw()));
+    let original = parent_tables.words[1536].load(Ordering::Acquire);
+    assert!(
+        matches!(
+            portal.publish_fork(prepare(), &words, 0),
+            Err(MmError::Busy)
+        ),
+        "a fork over a bound fault selection must not publish"
+    );
+    assert_eq!(
+        parent_tables.words[1536].load(Ordering::Acquire),
+        original,
+        "a held-back fork leaves the parent untouched"
+    );
+    assert!(
+        !region
+            .table()
+            .admitted(spaces.find(78).unwrap().index(), request.child_mm),
+        "no child is admitted"
+    );
+    // The selection leaves the reply (the host's take or the ring's drop).
+    spaces.unbind_selection(parent.raw()).unwrap();
+    let mut unpublished = portal.publish_fork(prepare(), &words, 0).unwrap();
+    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
+        parent_tables.words[1536].load(Ordering::Acquire)
+    ));
+    unpublished.abort(&portal, &words, 0).unwrap();
+}
+
 /// #3408: the root's sparse mmap arena is reserved as tagged placeholders,
 /// invalid words only the root's own host process replaces. A native child
 /// has no such path, so it inherits none: its backing probe read them as a

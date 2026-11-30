@@ -3073,6 +3073,17 @@ mod forward_execution_tests {
         // SAFETY: the pod page is retained RAM, aligned, zeroed above.
         let reply_slot = unsafe { &*reply_ptr.cast::<carrick_el1_abi::PortalGrantSlot>() };
         assert!(reply_slot.publish_fault_selection(fault_seq.get(), window));
+        // ...and counted it on the MM's space entry as it bound it (#3422).
+        assert!(zone.spaces.bind_selection(mm_key));
+        let selection_revision = || {
+            zone.space_entry(NonZeroU64::new(mm_key).unwrap())
+                .unwrap()
+                .live_notifications()
+                .unwrap()
+                .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Selection)
+                .revision()
+        };
+        let bound_revision = selection_revision();
         assert!(
             !fx.custody
                 .0
@@ -3109,6 +3120,17 @@ mod forward_execution_tests {
         else {
             panic!("a file-backed native fault must read its file outside custody (#3398)");
         };
+        // The host's take emptied the reply: the MM's count is given back and
+        // a fork waiting on it is released (#3422).
+        assert_eq!(
+            zone.spaces.bound_selections(space_idx),
+            0,
+            "the host take gives the bound selection back"
+        );
+        assert!(
+            selection_revision() > bound_revision,
+            "the host take publishes the MM's Selection release"
+        );
         let file = request.read().unwrap();
         fx.custody
             .0
