@@ -357,6 +357,17 @@ pub enum NativeServiceQuarantine {
     ClosingStatusMissing,
     ClosingHostCustody,
     ClosingLifecycleOutcome,
+    /// An exec adoption on a record whose service park was not ended. The
+    /// adoption runs inside the exec service's own resume, after
+    /// `consume_service_park`, so `SERVICE_PARK` is clear there by
+    /// construction (#3368 P1, invariant successor-clean).
+    ExecAdoptServiceParked,
+    /// A lane retiring its own record while that record's service park is
+    /// still set. An owner terminal under a live service wakes the service
+    /// first, and the record's native entry resumes (and consumes) it
+    /// before any terminal retire runs on the lane (#3368 P1, invariant
+    /// terminal-release).
+    TerminalServiceParked,
     ServiceBindBusy,
     ServiceCancelBusy,
     ServiceBirthReadBusy,
@@ -7955,8 +7966,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // installed IPC operation. Release the operation and its endpoint
         // pin before either closing caller gives up this record.
         if (owner_exit.is_some() || member_exit.is_some())
-            && let Err(error) = self
-                .settle_closing_adapter_operation(service::ClosingAdapterCustody::CancelInstalled)
+            && let Err(error) = self.closing_proof().and_then(|proof| {
+                self.settle_closing_slot(service::Closing::CancelInstalled, proof)
+            })
         {
             return Some(self.run_failed(retention_failure(error).run_failure_reason()));
         }
@@ -8113,8 +8125,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ClosingRawExitRole::Member(status)
             }
         };
-        if let Err(error) =
-            self.settle_closing_adapter_operation(service::ClosingAdapterCustody::CancelInstalled)
+        if let Err(error) = self
+            .closing_proof()
+            .and_then(|proof| self.settle_closing_slot(service::Closing::CancelInstalled, proof))
         {
             return Some(self.run_failed(retention_failure(error).run_failure_reason()));
         }
@@ -8478,6 +8491,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
         status: carrick_sched_core::process::TerminationStatus,
     ) -> Result<LifecycleOutcome, NativeFailure> {
+        // Terminal-release: the lane retires its own record only after its
+        // service, if any, was woken and consumed.
+        self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
+            .map_err(|_| {
+                NativeFailure::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked)
+            })?;
         self.discard_rerun_answers();
         let page = self
             .runtime
@@ -9510,6 +9529,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait_status: LinuxWaitStatus,
         entry: OwnerEntry,
     ) -> Result<LifecycleOutcome, NativeFailure> {
+        self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
+            .map_err(|_| {
+                NativeFailure::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked)
+            })?;
         let child_pid = self
             .runtime
             .graph

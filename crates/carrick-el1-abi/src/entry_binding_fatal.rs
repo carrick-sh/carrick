@@ -201,6 +201,8 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedNoticeParkChanged = 181,
     NativeServiceQuarantinedNoticeParkOccupied = 182,
     NativeServiceQuarantinedNoticeParkExhausted = 183,
+    NativeServiceQuarantinedExecAdoptServiceParked = 184,
+    NativeServiceQuarantinedTerminalServiceParked = 185,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
 }
@@ -379,6 +381,8 @@ impl EntryBindingFatalReason {
             181 => Some(Self::NativeServiceQuarantinedNoticeParkChanged),
             182 => Some(Self::NativeServiceQuarantinedNoticeParkOccupied),
             183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
+            184 => Some(Self::NativeServiceQuarantinedExecAdoptServiceParked),
+            185 => Some(Self::NativeServiceQuarantinedTerminalServiceParked),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
 

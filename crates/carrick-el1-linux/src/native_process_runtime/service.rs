@@ -324,9 +324,18 @@ enum ClosingMemberWait {
     Signal,
 }
 
-pub(super) enum ClosingAdapterCustody {
+/// What a closing owner does with an adapter still installed in its
+/// record's slot.
+pub(super) enum Closing {
     CancelInstalled,
     ForbidInstalled(NativeServiceQuarantine),
+}
+
+/// Service-ends-first (#3368 P1): this lane's record has no service left,
+/// its park ended and its row gone, so the closing owner may settle the
+/// owner's slot. Only `closing_proof` mints it.
+pub(super) struct ClosingProof {
+    record: RecordRef,
 }
 
 enum PendingServiceReply {
@@ -2728,9 +2737,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .settle_retained_service_for_closing_entry()
                     .map(PreparedService::Retired),
                 Some(ClosingMemberWait::Signal) => {
-                    self.settle_closing_adapter_operation(ClosingAdapterCustody::ForbidInstalled(
-                        NativeServiceQuarantine::SignalWaitAdapter,
-                    ))?;
+                    let proof = self.closing_proof()?;
+                    self.settle_closing_slot(
+                        Closing::ForbidInstalled(NativeServiceQuarantine::SignalWaitAdapter),
+                        proof,
+                    )?;
                     self.retire_closing_entry().map(PreparedService::Retired)
                 }
                 None => Err(NativeProcessError::Stale),
@@ -2898,7 +2909,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     // retained IPC owner before terminal retirement: the
                     // scheduler deliberately requeues records with operations
                     // still attached, and their endpoint pins must not leak.
-                    self.settle_closing_adapter_operation(ClosingAdapterCustody::CancelInstalled)?;
+                    let proof = self.closing_proof()?;
+                    self.settle_closing_slot(Closing::CancelInstalled, proof)?;
                     return self.retire_closing_entry().map(PreparedService::Retired);
                 }
                 return Err(error);
@@ -3013,19 +3025,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// published `OwnerContinuation` onto this record, preserve that terminal
     /// continuation across `retire_adapter_result`'s user-return cleanup so
     /// `resume_pending_lifecycle` consumes it cleanly.
-    pub(super) fn settle_closing_adapter_operation(
+    pub(super) fn settle_closing_slot(
         &mut self,
-        custody: ClosingAdapterCustody,
+        closing: Closing,
+        proof: ClosingProof,
     ) -> Result<(), NativeProcessError> {
+        if proof.record != self.record {
+            return Err(NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::TerminalServiceParked,
+            ));
+        }
         let record = self.source.zone.record(self.record.id);
         if !record.has_adapter_operation() {
             return Ok(());
         }
-        match custody {
-            ClosingAdapterCustody::ForbidInstalled(quarantine) => {
+        match closing {
+            Closing::ForbidInstalled(quarantine) => {
                 Err(NativeProcessError::ServiceQuarantined(quarantine))
             }
-            ClosingAdapterCustody::CancelInstalled => {
+            Closing::CancelInstalled => {
                 let continuation = match record.resume_disposition() {
                     carrick_sched_core::object_wait::ResumeDisposition::OwnerContinuation(
                         entry,
@@ -3119,6 +3137,45 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .lock()
             .service_wait(&self.record)
             .and_then(|pending| pending.link)
+    }
+
+    /// Mint the [`ClosingProof`] for this lane's record: its service park
+    /// ended and no service row is left for it. Anything else is the
+    /// terminal-release fatal: a closing owner runs only after its service
+    /// was woken and consumed.
+    #[inline(never)]
+    pub(super) fn closing_proof(&self) -> Result<ClosingProof, NativeProcessError> {
+        self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)?;
+        if self
+            .runtime
+            .graph
+            .lock()
+            .service_wait(&self.record)
+            .is_some()
+        {
+            return Err(NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::TerminalServiceParked,
+            ));
+        }
+        Ok(ClosingProof {
+            record: self.record,
+        })
+    }
+
+    /// The 4.2 fatals' one precondition (#3368 P1): a `SERVICE_PARK` flag
+    /// still set on this lane's own record after its service was woken and
+    /// consumed. Callers run only past that consume (the exec adoption in
+    /// the exec service's resume, a terminal retire on the lane), so a set
+    /// flag there is a broken invariant.
+    #[inline(never)]
+    pub(super) fn require_service_park_ended(
+        &self,
+        quarantine: NativeServiceQuarantine,
+    ) -> Result<(), NativeProcessError> {
+        if self.source.zone.record(self.record.id).service_parked() {
+            return Err(NativeProcessError::ServiceQuarantined(quarantine));
+        }
+        Ok(())
     }
 
     /// Record (or clear) the pending service's link in its row.
@@ -4483,6 +4540,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
         };
+        // Successor-clean: this adoption runs in the exec service's own
+        // resume, after `consume_service_park` ended its park. A record still
+        // service-parked here was adopted around its service, a broken
+        // invariant, never contention.
+        self.require_service_park_ended(NativeServiceQuarantine::ExecAdoptServiceParked)?;
         let successor = match self
             .service
             .adopt_exec_successor(request.identity, receipt, manifest)

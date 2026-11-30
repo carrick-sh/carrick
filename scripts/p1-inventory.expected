@@ -88,7 +88,7 @@ operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	ca
 operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	cancel_service	object_wait_census
 operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	prepare_service_inner	has_adapter_operation
 operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	retains_adapter_under	has_adapter_operation
-operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	settle_closing_adapter_operation	has_adapter_operation
+operation_pred	crates/carrick-el1-linux/src/native_process_runtime/service.rs	settle_closing_slot	has_adapter_operation
 operation_pred	crates/carrick-el1/src/sched.rs	load	has_object_operation
 operation_pred	crates/carrick-kernel/src/dispatch/carrier_loop.rs	publish_stopped_zone_slot	has_object_operation
 operation_pred	crates/carrick-runtime/src/vcpu_loop/executor/residency.rs	recycled_owner_wait_record_restores_one_root_to_both_halves[T]	has_object_operation
