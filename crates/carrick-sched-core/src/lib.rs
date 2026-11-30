@@ -3573,9 +3573,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             cursor = rec.next.load(Ordering::Relaxed);
             if !(rec.host_wanted() || rec.is_cancelled() && rec.has_adapter_operation())
                 || (rec.is_cancelled() && !rec.has_adapter_operation())
-                // A woken native service resumes in the ring first; its
-                // owner's checkpoint honours the request.
-                || rec.service_parked()
             {
                 continue;
             }
@@ -3591,7 +3588,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 if rec.is_cancelled() {
                     rec.handback
                         .store(Handback::Cancelled as u32, Ordering::Release);
-                } else if !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service)) {
+                } else if !rec.service_parked()
+                    && !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service))
+                {
+                    // A pending native service goes to its host continuation
+                    // with its owner's handback as it is: its native entry
+                    // (`requires_native_entry`) resumes the service, and the
+                    // owner's own interruption stays the owner's.
                     rec.handback
                         .store(Handback::Woken as u32, Ordering::Release);
                 }

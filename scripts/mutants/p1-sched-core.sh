@@ -41,12 +41,10 @@ mutant HostClaimTakesServicePark-Queued $F "                    if rec.service_p
                         rec.host_wanted.publish(r.incarnation, kind);" "                    if false {
                         rec.host_wanted.publish(r.incarnation, kind);"
 mutant HostClaimTakesServicePark-Parked $F "                    if rec.service_parked() && kind != Handback::Cancelled {" "                    if false && kind != Handback::Cancelled {"
-mutant ExecutorTakesWokenService $F "                || rec.service_parked()
-            {
-                continue;
-            }" "            {
-                continue;
-            }"
+# OWED (no killing witness in sched-core yet): ExecutorWritesOwnerHandback,
+# take_host_wanted's "} else if !rec.service_parked()" -> "} else if true".
+# The fixture's owner handback here is Resumed, which the store already
+# skips; G1a (an interrupted read's Signal handback) is the intended kill.
 mutant CancelReaderMissesService $F "            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 continue;" "            if !rec.is_cancelled() || rec.has_adapter_operation() {
                 continue;"

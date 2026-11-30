@@ -5670,10 +5670,11 @@ mod host_tests {
     }
 
     /// #3368 P1, the re-check's condition 2: a host request (a `Signal`)
-    /// on a woken, queued, service-parked record is the model's `HostClaim`.
-    /// The host takes nothing, no host value lands in the owner's wake
-    /// state, and the request waits in `host_wanted` for the owner's
-    /// checkpoint after the service resumes. The parked arm does the same.
+    /// on a parked or woken service-parked record is the model's `HostClaim`:
+    /// the claim takes nothing and no host value lands in the owner's wake
+    /// state; the request waits in `host_wanted`. The stopped executor then
+    /// hands the woken record to its host continuation, still with the
+    /// owner's wake state, whose native entry resumes the service.
     #[test]
     fn host_signal_on_a_woken_service_park_waits_for_its_owner() {
         let zone = fixture(true);
@@ -5742,21 +5743,26 @@ mod host_tests {
             "no host value in the owner's state"
         );
         assert!(rec.host_wanted());
+        // The stopped executor honours the request: the record goes to its
+        // host continuation with the owner's wake state untouched, and its
+        // native entry resumes the service there.
         let mut taken = 0;
         assert_eq!(
             zone.take_host_wanted(slot, &mut |_| taken += 1, &OwedPasses::new()),
-            0,
-            "the executor leaves a woken service to the ring"
+            1,
+            "the executor hands a pending service to its host continuation"
         );
-        assert_eq!(taken, 0);
-        let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-        assert_eq!(switched.record, record);
+        assert_eq!(taken, 1);
+        assert!(matches!(rec.claim(), Claim::Host { .. }));
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "the executor's take writes no host value into the owner's state"
+        );
+        assert!(rec.service_parked());
+        assert!(rec.requires_native_entry());
         let obligation = rec.consume_service_park(link).unwrap();
         assert_eq!(owner_wake_state(rec), owner);
-        assert!(
-            rec.host_wanted(),
-            "the owner's checkpoint still sees the request"
-        );
         obligation.discharge(|_, _| true).unwrap();
     }
 
