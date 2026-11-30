@@ -1167,6 +1167,16 @@ fn serial_host_native_child_madvise_dontneed_stays_in_ring() {
     native_child_madvise(&[], 7);
 }
 
+/// #3312: a live native child discards a touched RW page (its range becomes
+/// an owed return), touches it again (a new frame) and then edits it, which
+/// settles the owed return. The settlement must return only the retired
+/// frame and keep the new page: the child reads its new bytes and exits 0,
+/// and the carrier does not die on `holds a live terminal`.
+#[test]
+fn serial_host_native_child_retouch_after_dontneed_survives_owed_settlement() {
+    native_child_madvise(&["-DOWED_RETOUCH"], 7);
+}
+
 /// DONTFORK removes only the advised page from a real child. DOFORK restores
 /// inheritance of a subrange, and the live parent retains all its bytes.
 #[test]
