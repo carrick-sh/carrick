@@ -51,10 +51,17 @@ pub struct ExecutorAllocationCounts {
 /// [`Aarch64TaskOnlyEngineState`] is `Send` for every implementor. An
 /// implementor promises that its task-only types (`TaskOnlyBackend`,
 /// `ParkedTask`, `TaskRegistration`, `ThreadServices`, `CarrierCustody`,
-/// `MmAccessAuthority`) carry no vCPU, mailbox binding, VM owner or host-thread
-/// identity, only task-owned shared authorities and mapping metadata whose
-/// pointees the registration retains, so a parked task may move between host
-/// threads.
+/// `MmAccessAuthority`), including everything they own transitively, may be
+/// moved to, used on and dropped on any host thread:
+///
+/// - none owns a vCPU, a mailbox binding or claim, or the VM's owner, and none
+///   records a host-thread identity that a later use on another thread would
+///   contradict;
+/// - shared handles they hold (a cloneable VM service handle, a live-vCPU kick
+///   slot) are themselves safe to use from any thread, and confer no executor
+///   ownership;
+/// - raw pointers they hold name mapping metadata whose pointees the task's
+///   registration keeps alive for as long as the task exists.
 pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     /// The directory that owns committed carrier task rows.
     type CarrierTaskStateDirectory: Send + Sync;
@@ -404,10 +411,14 @@ pub fn loaded_engine_thread_birth_template<V: Aarch64TaskOnlyCarrier>(
 }
 
 impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
-    /// The parked task half, for carrier retirement helpers that act on it in
-    /// place while no executor holds the task.
-    pub fn parked_task(&self) -> &parking_lot::Mutex<Option<V::ParkedTask>> {
-        &self.parked_task
+    /// Run `f` on the parked task half in place, under the parked-task lock,
+    /// for carrier retirement helpers while no executor holds the task. The
+    /// caller gets the task, never the slot: it cannot take, replace or
+    /// publish the parked task, which only attach, detach, activation and
+    /// drop do.
+    pub fn with_parked_task<R>(&self, f: impl FnOnce(Option<&mut V::ParkedTask>) -> R) -> R {
+        let mut parked = self.parked_task.lock();
+        f(parked.as_mut())
     }
 
     pub fn thread_birth_template(&self) -> Result<Aarch64ThreadBirthTemplate<V>, TrapError> {
@@ -611,9 +622,13 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64PreparedTaskOnlyEngineState<V> {
     }
 }
 
+/// Fatal on drop if this host thread allocated executor-local state since
+/// [`Self::capture`]. The counts are per host thread, so the guard is neither
+/// `Send` nor `Sync`: it is dropped on the thread that captured it.
 pub struct TaskOnlyNoExecutorAllocationGuard<V: Aarch64TaskOnlyCarrier> {
     counts: ExecutorAllocationCounts,
     _carrier: std::marker::PhantomData<fn() -> V>,
+    _thread_affine: std::marker::PhantomData<*const ()>,
 }
 
 impl<V: Aarch64TaskOnlyCarrier> TaskOnlyNoExecutorAllocationGuard<V> {
@@ -621,6 +636,7 @@ impl<V: Aarch64TaskOnlyCarrier> TaskOnlyNoExecutorAllocationGuard<V> {
         Self {
             counts: V::current_thread_executor_allocations(),
             _carrier: std::marker::PhantomData,
+            _thread_affine: std::marker::PhantomData,
         }
     }
 }
