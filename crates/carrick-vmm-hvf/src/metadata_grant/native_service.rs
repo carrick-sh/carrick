@@ -1545,6 +1545,11 @@ pub(super) fn take(
                             ticket.request(),
                         ))
                     })?;
+                // The take emptied a bound reply: give its MM's count back
+                // and release a fork the count held back (#3422).
+                if cow.is_some() {
+                    release_taken_selection(zone, ticket.request().identity.birth.mm)?;
+                }
                 let exec_payload = match ticket.request().operation {
                     carrick_core_abi::service::ServiceOperation::Exec { payload, .. } => {
                         Some(retain_exec_payload(
@@ -1600,6 +1605,42 @@ pub(super) fn take(
         }
     })()?;
     Ok(Some(service))
+}
+
+/// The host took a bound fault selection out of its request's reply:
+/// uncount it on the MM's space entry, then publish the MM's `Selection`
+/// edge through the host venue (#3422). An uncounted take is a broken
+/// invariant: the fork gate's count no longer covers the replies.
+fn release_taken_selection(
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    handle: carrick_core_abi::El1MmHandle,
+) -> Result<(), TrapError> {
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    fn deliver<'z>(
+        zone: &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+        _: carrick_sched_core::Waker,
+        effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ) {
+        carrick_el1::substrate::sched::object_wait::deliver_host_completion(zone, effects);
+    }
+    let mm = core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?;
+    zone.release_bound_selection(
+        mm,
+        SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Function(deliver),
+        },
+    )
+    .map_err(|()| {
+        TrapError::Hypervisor(format!(
+            "native service took an uncounted fault selection of MM {}",
+            mm.get()
+        ))
+    })
 }
 
 fn retain_exec_payload(
