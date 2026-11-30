@@ -515,6 +515,12 @@ const FLAG_WORD: u64 = carrick_mem::memory::LINUX_SYSCALL_MAILBOX_BASE + 0xf40;
 struct Seen {
     pcs: Mutex<std::collections::BTreeSet<u64>>,
     cv: std::sync::Condvar,
+    /// The block start PC executed last, by any seat.
+    last: std::sync::atomic::AtomicU64,
+    /// How many executed blocks started at a PC other than the block
+    /// before them: with two seats spinning on different PCs, how many
+    /// times the borrow changed hands.
+    switches: std::sync::atomic::AtomicU64,
 }
 
 impl Seen {
@@ -550,7 +556,12 @@ impl ExecuteBlock for WatchExecutor {
     ) -> Result<usize, Self::Error> {
         let start = block.guest().start().0;
         let mut pcs = self.seen.pcs.lock().unwrap();
-        if pcs.insert(start) {
+        let previous = self.seen.last.swap(start, Ordering::AcqRel);
+        let switched = previous != 0 && previous != start;
+        if switched {
+            self.seen.switches.fetch_add(1, Ordering::AcqRel);
+        }
+        if pcs.insert(start) || switched {
             self.seen.cv.notify_all();
         }
         drop(pcs);
@@ -641,8 +652,9 @@ fn run_seat(vcpu: &mut impl Aarch64Vcpu, stop: &AtomicBool) -> SeatRuns {
 
 /// W2: a seat spinning in `b .` holds the only stage-2 borrow; a second
 /// seat's run asks for it, the spinner hands it over at a block boundary
-/// through the `Kicked` path, re-enters behind the waiter, and never meets
-/// its block budget.
+/// inside its `run` (a hand-off is not a kick, #3392: it never returns
+/// `Kicked` to the engine, which would make it a guest kick IRQ), queues
+/// behind the waiter, and never meets its block budget.
 #[test]
 fn a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat() {
     let _carrier_lock = lock_soft_carrier_test();
@@ -692,9 +704,9 @@ fn a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat() {
         matches!(runs0.last, Ok(Aarch64Exit::Kicked)),
         "the spinner's runs end only on a kick, never on its block budget: {runs0:?}"
     );
-    assert!(
-        runs0.kicked >= 2,
-        "the hand-off and the final kick each ended one of vCPU 0's runs: {runs0:?}"
+    assert_eq!(
+        runs0.kicked, 1,
+        "only the final kick ended vCPU 0's run, never the hand-off: {runs0:?}"
     );
 }
 
@@ -1159,13 +1171,10 @@ fn two_spinning_seats_keep_handing_the_borrow_to_each_other() {
         std::sync::atomic::AtomicU64::new(0),
         std::sync::atomic::AtomicU64::new(0),
     ];
-    let progress = (Mutex::new(()), std::sync::Condvar::new());
     let spin = |vcpu: &mut dyn FnMut() -> Result<Aarch64Exit, TrapError>, seat: usize| loop {
         match vcpu() {
             Ok(Aarch64Exit::Kicked) => {
                 kicked[seat].fetch_add(1, Ordering::AcqRel);
-                drop(progress.0.lock().unwrap());
-                progress.1.notify_all();
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -1178,31 +1187,30 @@ fn two_spinning_seats_keep_handing_the_borrow_to_each_other() {
         let first = scope.spawn(|| spin(&mut || vcpu0.run(), 0));
         let vcpu1 = &mut vcpu1;
         let second = scope.spawn(|| spin(&mut || vcpu1.run(), 1));
-        let both = || {
-            kicked
-                .iter()
-                .all(|count| count.load(Ordering::Acquire) >= EXCHANGES)
-        };
-        let guard = progress.0.lock().unwrap();
-        let _ = progress
-            .1
-            .wait_timeout_while(guard, DETECTOR, |_| !both())
+        let guard = seen.pcs.lock().unwrap();
+        let _ = seen
+            .cv
+            .wait_timeout_while(guard, DETECTOR, |_| {
+                seen.switches.load(Ordering::Acquire) < 2 * EXCHANGES
+            })
             .unwrap();
-        let counts = [
-            kicked[0].load(Ordering::Acquire),
-            kicked[1].load(Ordering::Acquire),
-        ];
+        let switches = seen.switches.load(Ordering::Acquire);
         stop.store(true, Ordering::Release);
         kick0.kick();
         kick1.kick();
         let runs = (first.join().unwrap(), second.join().unwrap());
-        (runs, counts)
+        (runs, switches)
     });
-    let _ = &seen;
     assert!(
-        counts.iter().all(|count| *count >= EXCHANGES),
-        "both spinning seats keep getting the borrow back: Kicked counts {counts:?} \
-         (want {EXCHANGES} each); runs {runs:?}"
+        counts >= 2 * EXCHANGES,
+        "both spinning seats keep getting the borrow back: {counts} hand-offs \
+         (want {}); runs {runs:?}",
+        2 * EXCHANGES
     );
     assert_eq!(runs, (Ok(()), Ok(())), "every run ended on a kick");
+    assert_eq!(
+        kicked.each_ref().map(|count| count.load(Ordering::Acquire)),
+        [1, 1],
+        "only the final kicks ended the seats' runs, never a hand-off"
+    );
 }
