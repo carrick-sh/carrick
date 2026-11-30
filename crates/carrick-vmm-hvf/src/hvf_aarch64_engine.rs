@@ -1306,7 +1306,7 @@ pub fn settle_detached_task_engine_declined_remainders(
 pub fn settle_detached_task_only_engine_declined_remainders(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor(
                 "detached task-only settlement has no parked task state".to_owned(),
@@ -1319,7 +1319,7 @@ pub fn settle_detached_task_only_engine_declined_remainders(
 pub fn retire_detached_task_only_engine(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor(
                 "detached task-only retirement has no parked task state".to_owned(),
@@ -1345,7 +1345,7 @@ pub fn retire_detached_task_only_engine_with_root_proof(
     ),
     TrapError,
 > {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor(
                 "detached task-only retirement has no parked task state".to_owned(),
@@ -1374,7 +1374,7 @@ pub fn retire_detached_task_only_shared_root_with_proof(
     expected_root_base: u64,
     expected_root_size: u64,
 ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor(
                 "detached task-only retirement has no parked task state".to_owned(),
@@ -1390,7 +1390,7 @@ pub fn retire_detached_task_only_shared_root_with_proof(
 pub fn retire_detached_task_only_shared_rootless_capacity(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor(
                 "detached task-only retirement has no parked task state".to_owned(),
@@ -1420,7 +1420,7 @@ pub fn retire_detached_exec_predecessor_with_root_proof(
 pub fn retire_detached_task_only_exec_predecessor(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
         })?;
@@ -1433,7 +1433,7 @@ pub fn retire_detached_task_only_exec_predecessor_with_root_proof(
     expected_root_base: u64,
     expected_root_size: u64,
 ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         let task = parked.ok_or_else(|| {
             TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
         })?;
@@ -1451,7 +1451,7 @@ pub fn cancel_dormant_task_engine(state: &mut HvpatchTaskEngineState) -> Result<
 pub fn cancel_dormant_task_only_engine(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    state.with_parked_task(|parked| {
+    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
         if let Some(task) = parked {
             HvfVmState::retire_task_state_dormant_authority(task)?;
         }
@@ -2684,6 +2684,17 @@ impl Aarch64Vmm for HvfAarch64Vmm {
     }
 }
 
+/// HVF's key to a parked task in place
+/// ([`carrick_aarch64::task_only::Aarch64TaskOnlyEngineState::with_parked_task`]).
+/// Only this crate constructs it.
+pub struct HvfParkedTaskAccess(());
+
+impl HvfParkedTaskAccess {
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
+}
+
 // SAFETY: this is the argument of the former `unsafe impl Send for
 // HvpatchTaskOnlyEngineState`, over the same fields. Every task-only type below is
 // a task-owned shared authority (Arc), a carrier directory row, or mapping
@@ -2702,16 +2713,24 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     type TaskRegistration = crate::trap::HvpatchTaskRegistration;
     type MmAccessAuthority = Arc<crate::trap::MmAccessState>;
     type CarrierCustody = Arc<crate::trap::CarrierVmCustody>;
+    type ParkedAccessKey = HvfParkedTaskAccess;
 
-    fn sibling_builder_services(builder: &ThreadSpec) -> Self::ThreadServices {
+    fn sibling_builder_services(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        builder: &ThreadSpec,
+    ) -> Self::ThreadServices {
         builder.thread_services()
     }
 
-    fn process_builder_services(builder: &ProcessSpec) -> Self::ThreadServices {
+    fn process_builder_services(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        builder: &ProcessSpec,
+    ) -> Self::ThreadServices {
         builder.thread_services()
     }
 
     fn stage_process_builder_with_reservation(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         builder: &mut ProcessSpec,
         reserve: impl FnMut(
             usize,
@@ -2722,23 +2741,31 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
         builder.stage_with_reservation_factory(reserve)
     }
 
-    fn loaded_sibling_builder(&self) -> Result<ThreadSpec, TrapError> {
+    fn loaded_sibling_builder(
+        &self,
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+    ) -> Result<ThreadSpec, TrapError> {
         self.state.build_thread_spec()
     }
 
     fn parked_sibling_builder(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         services: &Self::ThreadServices,
         parked: &HvfTaskState,
     ) -> ThreadSpec {
         services.sibling(parked)
     }
 
-    fn clear_sibling_builder_cow(builder: &mut ThreadSpec) {
+    fn clear_sibling_builder_cow(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        builder: &mut ThreadSpec,
+    ) {
         builder.cow_authority = None;
         builder.cow_identity = None;
     }
 
     fn prepare_sibling_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         builder: ThreadSpec,
     ) -> Result<Self::PreparedCarrierTask, TrapError> {
@@ -2746,6 +2773,7 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn prepare_shared_process_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         shared_kernel_mm: u64,
         builder: ThreadSpec,
@@ -2754,6 +2782,7 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn prepare_process_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         identity: carrick_aarch64::task_only::CarrierTaskIdentity,
         builder: ProcessSpec,
     ) -> Result<Self::PreparedCarrierTask, TrapError> {
@@ -2761,27 +2790,36 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn commit_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         prepared: Self::PreparedCarrierTask,
         directory: Arc<HvpatchCarrierTaskStateDirectory>,
     ) -> Result<Self::TaskOnlyBackend, TrapError> {
         prepared.commit(directory)
     }
 
-    fn abort_task(prepared: Self::PreparedCarrierTask) -> Result<(), TrapError> {
+    fn abort_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        prepared: Self::PreparedCarrierTask,
+    ) -> Result<(), TrapError> {
         prepared.abort()
     }
 
-    fn backend_custody(backend: &Self::TaskOnlyBackend) -> Result<Self::CarrierCustody, TrapError> {
+    fn backend_custody(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> Result<Self::CarrierCustody, TrapError> {
         backend.carrier_vm_custody()
     }
 
     fn custody_frame_cow_owner_inventory(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         custody: &Self::CarrierCustody,
     ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory> {
         crate::trap::carrier_frame_cow_owner_inventory_in(Arc::clone(custody))
     }
 
     fn backend_runtime_task(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         page_tables: carrick_aarch64::Stage1Authority,
         protections: carrick_guest_mem::UserMemoryAuthority,
@@ -2790,27 +2828,36 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn backend_register_foreign_mm(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
         task: &HvfTaskState,
     ) -> Result<(), TrapError> {
         backend.register_foreign_mm(task)
     }
 
-    fn backend_unregister_foreign_mm(backend: &mut Self::TaskOnlyBackend) {
+    fn backend_unregister_foreign_mm(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        backend: &mut Self::TaskOnlyBackend,
+    ) {
         backend.unregister_foreign_mm();
     }
 
-    fn backend_activate(backend: &Self::TaskOnlyBackend) -> Result<(), TrapError> {
+    fn backend_activate(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> Result<(), TrapError> {
         backend.activate()
     }
 
     fn backend_take_registration(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
     ) -> Option<Self::TaskRegistration> {
         backend.take_registration()
     }
 
     fn backend_bind_child_kernel(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
         binding: HvpatchChildKernelBinding,
     ) -> Result<(), TrapError> {
@@ -2818,6 +2865,7 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn backend_apply_inventory(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
@@ -2826,11 +2874,15 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
         backend.apply_inventory(apply)
     }
 
-    fn backend_shares_another_process_inventory(backend: &Self::TaskOnlyBackend) -> bool {
+    fn backend_shares_another_process_inventory(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> bool {
         backend.shares_another_process_inventory()
     }
 
     fn backend_prepare_inventory_retirement(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError> {
@@ -2838,6 +2890,7 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn backend_apply_inventory_retirement(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
@@ -2846,11 +2899,15 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
         backend.apply_inventory_retirement(apply)
     }
 
-    fn parked_mm_access(parked: &HvfTaskState) -> Self::MmAccessAuthority {
+    fn parked_mm_access(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        parked: &HvfTaskState,
+    ) -> Self::MmAccessAuthority {
         parked.mm_access_authority()
     }
 
     fn parked_authorities_match(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         parked: &HvfTaskState,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &carrick_aarch64::Stage1Authority,
@@ -2859,25 +2916,36 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
         parked.runtime_authorities_match(mm_access, page_tables, protections)
     }
 
-    fn parked_publish_pending_fork_frame_receipts(parked: &mut HvfTaskState) {
+    fn parked_publish_pending_fork_frame_receipts(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        parked: &mut HvfTaskState,
+    ) {
         parked.publish_pending_fork_frame_receipts();
     }
 
-    fn parked_registration(parked: &HvfTaskState) -> Option<&Self::TaskRegistration> {
+    fn parked_registration(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        parked: &HvfTaskState,
+    ) -> Option<&Self::TaskRegistration> {
         parked.registration.as_ref()
     }
 
-    fn parked_registration_mut(parked: &mut HvfTaskState) -> &mut Option<Self::TaskRegistration> {
+    fn parked_registration_mut(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        parked: &mut HvfTaskState,
+    ) -> &mut Option<Self::TaskRegistration> {
         &mut parked.registration
     }
 
     fn registration_shares_another_process_inventory(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         registration: &Self::TaskRegistration,
     ) -> bool {
         registration.shares_another_process_inventory()
     }
 
     fn registration_prepare_inventory_retirement(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         registration: &Self::TaskRegistration,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError> {
@@ -2885,6 +2953,7 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 
     fn registration_apply_inventory_retirement(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         registration: &Self::TaskRegistration,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
@@ -2893,28 +2962,39 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
         registration.apply_inventory_retirement(apply)
     }
 
-    fn registration_cleanup(registration: Self::TaskRegistration) -> Result<(), TrapError> {
+    fn registration_cleanup(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        registration: Self::TaskRegistration,
+    ) -> Result<(), TrapError> {
         registration.cleanup()
     }
 
-    fn swap_live_task(&mut self, parked: &mut HvfTaskState) {
+    fn swap_live_task(
+        &mut self,
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+        parked: &mut HvfTaskState,
+    ) {
         swap_hvpatch_task_state(&mut self.state.task, parked);
     }
 
-    fn publish_task_live_vcpu(&self) {
+    fn publish_task_live_vcpu(&self, _seal: carrick_aarch64::task_only::TaskOnlySeal) {
         self.state.publish_live_vcpu();
     }
 
-    fn clear_task_live_vcpu(&self) {
+    fn clear_task_live_vcpu(&self, _seal: carrick_aarch64::task_only::TaskOnlySeal) {
         self.state.clear_live_vcpu();
     }
 
-    fn live_task_mm_access(&self) -> Self::MmAccessAuthority {
+    fn live_task_mm_access(
+        &self,
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+    ) -> Self::MmAccessAuthority {
         self.state.task_mm_access_authority()
     }
 
     fn live_task_authorities_match(
         &self,
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &carrick_aarch64::Stage1Authority,
         protections: &carrick_guest_mem::UserMemoryAuthority,
@@ -2923,15 +3003,16 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
             .task_runtime_authorities_match(mm_access, page_tables, protections)
     }
 
-    fn current_thread_executor_allocations() -> carrick_aarch64::task_only::ExecutorAllocationCounts
-    {
+    fn current_thread_executor_allocations(
+        _seal: carrick_aarch64::task_only::TaskOnlySeal,
+    ) -> carrick_aarch64::task_only::ExecutorAllocationCounts {
         carrick_aarch64::task_only::ExecutorAllocationCounts {
             vcpu_creates: crate::trap::current_thread_vcpu_created_total(),
             mailbox_claims: crate::syscall_mailbox::current_thread_mailbox_slot_claims_total(),
         }
     }
 
-    fn note_task_only_materialization() {
+    fn note_task_only_materialization(_seal: carrick_aarch64::task_only::TaskOnlySeal) {
         #[cfg(test)]
         TASK_ONLY_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
