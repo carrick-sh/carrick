@@ -692,7 +692,12 @@ fn a_withheld_hand_off_does_not_end_every_chained_block() {
         set_x(&mut cpu, n, v);
     }
     let mut runner = HostBlockRunner::new().unwrap().with_chaining(true);
-    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    // Q = 1, so the request is due from the first boundary on and only the
+    // open monitor withholds it.
+    let mut tenure = Tenure::new(HandoffRule {
+        quantum: core::num::NonZeroU64::MIN,
+        ..HandoffRule::DEFAULT
+    });
     let report = run_controlled(
         &mut cpu,
         &mut ExclusiveMonitor::default(),

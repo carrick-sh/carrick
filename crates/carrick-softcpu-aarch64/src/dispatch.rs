@@ -111,8 +111,11 @@ pub struct HandoffRule {
 }
 
 impl HandoffRule {
-    /// The production `Q`, from the LL/SC contract's paired A/B (#3392).
-    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::MIN;
+    /// The production `Q`, from the LL/SC contract's paired A/B (#3392, W9
+    /// at Q = 1, 16, 256 and 4096, ten interleaved rounds on one host:
+    /// medians 419, 114, 82 and 90 ms). Q = 1 hands off nearly every block
+    /// (5x); past one chain quantum nothing is gained.
+    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::new(CHAIN_QUANTUM).unwrap();
     /// The production `CAP`: an LL/SC window is two to four boundaries (a
     /// CAS loop's LDXR, compare and STXR, plus a load), with room to spare.
     pub const DEFAULT_CAP: u32 = 8;
