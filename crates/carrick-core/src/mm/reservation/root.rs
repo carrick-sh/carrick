@@ -5020,6 +5020,64 @@ mod tests {
         root.refuse(request).unwrap();
     }
 
+    /// #3312: a discard's owed return is never supplied over. A first-touch
+    /// window stops at the owed range on either side, and a fault on an owed
+    /// page is the settlement's (`select_fault_window` answers `OwedReturn`)
+    /// until the return settles; then the whole mapping is supplied again.
+    #[test]
+    fn fault_supply_never_covers_an_owed_return() {
+        use crate::mm::fault::{FaultWindowRefusal, select_fault_window};
+        let table = table();
+        let mm = ReservationMm::new(901).unwrap();
+        table.publish(0, mm, layout()).unwrap();
+        let mut root = table.lock(0, mm).unwrap();
+        root.finish_import().unwrap();
+        let rw = ReservationProtection::READ_WRITE;
+        let decision = root.mmap(Placement::Fixed(0x200000), 0x10000, rw).unwrap();
+        complete(&mut root, decision);
+        // MADV_DONTNEED of the middle: the node stays, the range is owed.
+        let Decision::Work(request) = root.discard_range(range(0x204000, 0x208000)).unwrap() else {
+            panic!("discard proposal");
+        };
+        let slot = root.reserve_return(request.range).unwrap();
+        // SAFETY: this VM-free owner test models completed descriptor retirement.
+        let receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                request,
+                ReservationBackingReceipt {
+                    receipt: request.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete_deferring_return(receipt, slot).unwrap();
+        assert!(!root.owed_return_at(0x203000));
+        assert!(root.owed_return_at(0x204000));
+        assert!(root.owed_return_at(0x207000));
+        assert!(!root.owed_return_at(0x208000));
+        let carrier = core::num::NonZeroU64::new(7).unwrap();
+        let window = |root: &mut Reservations<'_>, va: u64| {
+            select_fault_window(root, carrier, UserVa::new(va), GuestLen::new(0x10000), rw)
+                .map(|window| window.range)
+        };
+        // Below the owed range the window ends at it; above, it starts after.
+        assert_eq!(window(&mut root, 0x201000), Ok(range(0x200000, 0x204000)));
+        assert_eq!(window(&mut root, 0x20a000), Ok(range(0x208000, 0x210000)));
+        // On it: the settlement first, never a supply.
+        for va in [0x204000, 0x205000, 0x207000] {
+            assert_eq!(window(&mut root, va), Err(FaultWindowRefusal::OwedReturn));
+            assert_eq!(
+                root.transfer_fault_plan(va, 0x10000, rw),
+                Err(Refusal::Busy)
+            );
+        }
+        settle_all(&mut root);
+        assert!(!root.owed_return_at(0x205000));
+        assert_eq!(window(&mut root, 0x205000), Ok(range(0x200000, 0x210000)));
+    }
+
     #[test]
     fn private_stock_plan_future_holes_are_exact_mm_and_revalidated() {
         let table = table();
