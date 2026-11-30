@@ -54,6 +54,8 @@ use super::*;
 use carrick_fatal::carrick_fatal;
 use carrick_hal::guest_arch::UserVaCeiling;
 use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
+pub(super) type ImageFileIdentities =
+    std::collections::BTreeMap<String, carrick_vfs::InodeIdentity>;
 
 pub use fault::core_data_runs;
 pub(crate) mod brk;
@@ -428,6 +430,7 @@ pub struct MemState {
     /// tracking the program break and the mmap arena end tracking `mmap_next`)
     /// instead of the hard-coded four-line summary.
     pub address_space_regions: Option<Vec<ProcMapsEntry>>,
+    pub(super) image_file_identities: Arc<ImageFileIdentities>,
     /// Linux-visible dynamic mappings created after exec. The boot address-space
     /// snapshot contains the backing arenas, but `/proc/self/maps` must show the
     /// VMAs Linux would have installed inside those arenas with their actual
@@ -617,6 +620,7 @@ impl MemState {
                 crate::memory::LINUX_PRIVATE_OVERLAY_SIZE,
             ),
             address_space_regions: None,
+            image_file_identities: Arc::default(),
             dynamic_maps: Vec::new(),
             host_alias_backed_ranges: Vec::new(),
             alias_vma_ranges: Vec::new(),

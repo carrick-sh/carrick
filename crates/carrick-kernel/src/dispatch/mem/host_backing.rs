@@ -15,7 +15,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SourceKey {
     Description(usize),
-    Image(usize, u64),
+    Image(usize, u64, (u64, u64)),
 }
 impl SourceKey {
     fn of(source: &PrivateFileBacking) -> Self {
@@ -26,7 +26,12 @@ impl SourceKey {
             PrivateFileBacking::LoadedImage {
                 initialized_offset,
                 bytes,
-            } => Self::Image(Arc::as_ptr(bytes) as usize, *initialized_offset),
+                file_position,
+            } => Self::Image(
+                Arc::as_ptr(bytes) as usize,
+                *initialized_offset,
+                *file_position,
+            ),
         }
     }
 }
@@ -118,18 +123,27 @@ impl HostBackingCustody {
         Some(HostBackingLease(record))
     }
 
-    pub(super) fn label(&self, identity: HostBackingIdentity) -> Option<String> {
+    pub(super) fn file_label_and_offset(
+        &self,
+        identity: HostBackingIdentity,
+    ) -> Option<(String, u64)> {
         if identity.generation() != NonZeroU64::MIN {
             return None;
         }
-        let weak = self
+        let record = self
             .state
             .lock()
             .records
             .get(&identity.handle().get())?
-            .clone();
-        let record = weak.upgrade()?;
-        Some(record.label.clone())
+            .upgrade()?;
+        let offset = match record.source {
+            PrivateFileBacking::LoadedImage {
+                file_position: (file, backing),
+                ..
+            } => file.checked_add(identity.offset().checked_sub(backing)?)?,
+            PrivateFileBacking::Description(_) => identity.offset(),
+        };
+        Some((record.label.clone(), offset))
     }
 
     pub(super) fn source(&self, identity: HostBackingIdentity) -> Option<PrivateFileBacking> {
@@ -261,6 +275,7 @@ mod tests {
             for _ in 0..count {
                 let lease = owner
                     .retain_source(PrivateFileBacking::LoadedImage {
+                        file_position: (0, 0),
                         initialized_offset: 0,
                         bytes: Arc::new(vec![0x5a]),
                     })
@@ -295,6 +310,7 @@ mod tests {
         let parent = Arc::new(HostBackingCustody::default());
         let lease = parent
             .retain_source(PrivateFileBacking::LoadedImage {
+                file_position: (0, 0),
                 initialized_offset: 4,
                 bytes: Arc::new(b"parent bytes".to_vec()),
             })
@@ -337,6 +353,7 @@ mod tests {
     fn repeated_source_retention_uses_one_physical_record() {
         let custody = Arc::new(HostBackingCustody::default());
         let source = PrivateFileBacking::LoadedImage {
+            file_position: (0, 0),
             initialized_offset: 0,
             bytes: Arc::new(b"file".to_vec()),
         };
@@ -357,6 +374,7 @@ mod tests {
         let retain = |custody: &Arc<HostBackingCustody>, bytes: &[u8]| {
             custody
                 .retain_source(PrivateFileBacking::LoadedImage {
+                    file_position: (0, 0),
                     initialized_offset: 0,
                     bytes: Arc::new(bytes.to_vec()),
                 })
@@ -375,6 +393,7 @@ mod tests {
         let custody = Arc::new(HostBackingCustody::default());
         let lease = custody
             .retain_source(PrivateFileBacking::LoadedImage {
+                file_position: (0, 0),
                 initialized_offset: 0,
                 bytes: Arc::new(b"file".to_vec()),
             })
@@ -388,6 +407,7 @@ mod tests {
         assert!(custody.state.lock().records.is_empty());
         let next = custody
             .retain_source(PrivateFileBacking::LoadedImage {
+                file_position: (0, 0),
                 initialized_offset: 0,
                 bytes: Arc::new(b"next".to_vec()),
             })

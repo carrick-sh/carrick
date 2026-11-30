@@ -1590,7 +1590,9 @@ impl AddressSpace {
         let rw_spans = crate::elf::rw_page_spans(&plan);
         let file_mappings = file_mappings_from_load_plan(&plan, "");
         let regions = regions_from_load_plan(file, &plan)?;
-        let mut image = Self::from_regions(plan.entry, regions)?.with_linux_runtime_regions()?;
+        let mut image =
+            Self::from_region_collections(plan.entry, regions, elf_guest_regions(&plan))?
+                .with_linux_runtime_regions()?;
         image.linux_auxv = linux_auxv;
         image.ro_spans = ro_spans;
         image.rw_spans = rw_spans;
@@ -1635,11 +1637,13 @@ impl AddressSpace {
         let plan = &program.executable;
         let mut file_mappings = file_mappings_from_load_plan(plan, "");
         let mut regions = regions_from_load_plan_with_shape(file, plan, shape)?;
+        let mut guest_regions = elf_guest_regions(plan);
         let mut ro_spans = crate::elf::ro_page_spans(plan);
         let mut rw_spans = crate::elf::rw_page_spans(plan);
 
         if let Some(interpreter) = &program.interpreter {
             let interpreter_plan = &interpreter.plan;
+            guest_regions.extend(elf_guest_regions(interpreter_plan));
             file_mappings.extend(file_mappings_from_load_plan(
                 interpreter_plan,
                 &interpreter.path,
@@ -1652,7 +1656,7 @@ impl AddressSpace {
             );
         }
         let linux_auxv = linux_auxv_from_load_plan(plan, program.interpreter_base());
-        let mut image = Self::from_regions(program.entry(), regions)?;
+        let mut image = Self::from_region_collections(program.entry(), regions, guest_regions)?;
         if include_runtime_regions {
             image = image.with_linux_runtime_regions()?;
         }
@@ -3278,6 +3282,50 @@ fn regions_from_load_plan_with_shape(
 /// own segments. Machine-agnostic; the aarch64 boot path does not use the
 /// page-aligned shape (it uses `HvfMerged`), so exposing this leaves aarch64
 /// byte-identical.
+/// PT_LOAD permissions describe guest pages even when the carrier merged
+/// several segments into a single more permissive host mapping.
+fn elf_guest_regions(plan: &LoadPlan) -> Vec<GuestImageRegion> {
+    const PAGE: u64 = 4096;
+    let spans: Vec<_> = plan
+        .segments
+        .iter()
+        .filter_map(|segment| {
+            if segment.memory_size == 0 {
+                return None;
+            }
+            let start = segment.virtual_address & !(PAGE - 1);
+            let end = segment
+                .virtual_address
+                .checked_add(segment.memory_size)?
+                .checked_add(PAGE - 1)?
+                & !(PAGE - 1);
+            Some((start, end, segment.perms))
+        })
+        .collect();
+    let mut boundaries: Vec<_> = spans
+        .iter()
+        .flat_map(|&(start, end, _)| [start, end])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            let &(_, _, perms) = spans
+                .iter()
+                .rev()
+                .find(|&&(lo, hi, _)| lo <= start && end <= hi)?;
+            Some(GuestImageRegion {
+                start,
+                end,
+                perms,
+                kind: GuestImageRegionKind::Load,
+            })
+        })
+        .collect()
+}
+
 fn file_mappings_from_load_plan(plan: &LoadPlan, path: &str) -> Vec<AddressSpaceFileMapping> {
     const PAGE: u64 = 0x1000;
     plan.segments

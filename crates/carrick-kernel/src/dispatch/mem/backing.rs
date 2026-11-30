@@ -188,6 +188,8 @@ pub enum PrivateFileBacking {
     LoadedImage {
         initialized_offset: u64,
         bytes: Arc<Vec<u8>>,
+        /// File byte position and its corresponding backing-relative byte position.
+        file_position: (u64, u64),
     },
 }
 
@@ -210,6 +212,10 @@ pub fn boot_private_file_backings(image: &crate::memory::AddressSpace) -> Vec<Pr
                 backing: PrivateFileBacking::LoadedImage {
                     initialized_offset,
                     bytes,
+                    file_position: (
+                        mapping.file_page_offset * LINUX_PAGE_SIZE + (start - mapping.start),
+                        start - region.start,
+                    ),
                 },
             });
         }
@@ -1226,6 +1232,7 @@ impl<'a> MemView<'a> {
                 PrivateFileBacking::LoadedImage {
                     initialized_offset,
                     bytes,
+                    ..
                 } => {
                     let mut restored = vec![0; len];
                     let initialized_end = initialized_offset
@@ -1855,6 +1862,7 @@ pub(super) fn snapshot_retained_source(
         PrivateFileBacking::LoadedImage {
             initialized_offset,
             bytes,
+            ..
         } => {
             let mut result = vec![0; length];
             let initialized_end = initialized_offset

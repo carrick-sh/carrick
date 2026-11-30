@@ -201,11 +201,14 @@ pub struct LinuxX8664Stat {
     pub __reserved: [i64; 3],
 }
 
+/// Device number exposed by Carrick's Linux stat encoders.
+pub const LINUX_STAT_FILESYSTEM_DEVICE: u64 = 1;
+
 impl LinuxX8664Stat {
     /// Encode the same facts as the asm-generic stat writer in x86 wire order.
     pub const fn from_fields(fields: &LinuxStatFields) -> Self {
         Self {
-            st_dev: 1,
+            st_dev: LINUX_STAT_FILESYSTEM_DEVICE,
             st_ino: fields.ino,
             st_nlink: fields.nlink as u64,
             st_mode: fields.mode,
@@ -256,7 +259,7 @@ impl LinuxStat {
     /// The canonical (asm-generic/aarch64) `struct stat` for `fields`.
     pub const fn from_fields(fields: &LinuxStatFields) -> Self {
         Self {
-            st_dev: 1,
+            st_dev: LINUX_STAT_FILESYSTEM_DEVICE,
             st_ino: fields.ino,
             st_mode: fields.mode,
             st_nlink: fields.nlink,

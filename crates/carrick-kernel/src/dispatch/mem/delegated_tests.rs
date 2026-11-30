@@ -835,6 +835,7 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
                         end: start + PAGE,
                         offset: 0,
                         backing: PrivateFileBacking::LoadedImage {
+                            file_position: (0, 0),
                             initialized_offset: 0,
                             bytes: Arc::new(vec![value; PAGE as usize]),
                         },
@@ -4764,6 +4765,7 @@ fn populated_host_setup_mm() -> (SyscallDispatcher, CountingMmapMemory, u64) {
                 end: IMAGE + 2 * PAGE,
                 offset: 0,
                 backing: super::backing::PrivateFileBacking::LoadedImage {
+                    file_position: (0, 0),
                     initialized_offset: 0,
                     bytes: Arc::new(vec![0; (2 * PAGE) as usize]),
                 },
@@ -9643,6 +9645,7 @@ mod private_file_owner {
                     end: start + PAGE,
                     offset: 0,
                     backing: PrivateFileBacking::LoadedImage {
+                        file_position: (0, 0),
                         initialized_offset: 0,
                         bytes: Arc::new(image.clone()),
                     },
