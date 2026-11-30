@@ -11,6 +11,12 @@ survivors=0
 
 mutate() {
   local name=$1 file=$2 test_crate=$3 filter=$4 old=$5 new=$6
+  mutate_target "$name" "$file" "$test_crate" --lib "$filter" "$old" "$new"
+}
+
+# As `mutate`, with the Cargo test target named (`--lib` or `--test <name>`).
+mutate_target() {
+  local name=$1 file=$2 test_crate=$3 target=$4 filter=$5 old=$6 new=$7
   python3 - "$file" "$old" "$new" <<'EOF' || { echo "APPLY-FAILED $name"; survivors=$((survivors+1)); return; }
 import sys
 path, old, new = sys.argv[1:4]
@@ -20,7 +26,7 @@ if s.count(old) != 1:
 open(path, 'w').write(s.replace(old, new))
 EOF
   echo "=== $name" >> "$LOG"
-  if cargo test -q -p "$test_crate" --lib -- --test-threads=1 $filter >> "$LOG" 2>&1; then
+  if cargo test -q -p "$test_crate" $target -- --test-threads=1 $filter >> "$LOG" 2>&1; then
     echo "SURVIVED $name"; survivors=$((survivors+1))
   else
     echo "KILLED $name"
@@ -84,6 +90,59 @@ mutate WindowCauseSwapped $FAULT carrick-el1 "cow_supply_steps_answer_by_type" \
 '            MmError::Fault if mapped => Self::Access,
             MmError::Fault => Self::Unmapped,' \
 '            MmError::Fault => Self::Access,'
+
+FORK=crates/carrick-el1-linux/src/mm_portal/fork.rs
+X86SVC=crates/carrick-x86-cpl0-host/src/cpl0_native_service.rs
+GATE="owner_fork_waits_for_a_bound_fault_selection_then_publishes"
+DROP="fatal_cancellation_during_signal_frame_supply_clears_retained_delivery"
+
+# #3422: the fork gate reads lanes only (the model's ForkSeesLanesOnly).
+mutate ForkSeesLanesOnly $FORK carrick-el1-linux "$GATE" \
+'        if self.spaces.bound_selections(index) != 0 {' \
+'        if false && self.spaces.bound_selections(index) != 0 {'
+mutate_target ForkSeesLanesOnlyX86 $FORK carrick-core "--test x86_acceleration" \
+"compact_native_fork_waits_for_a_bound_fault_selection_then_publishes" \
+'        if self.spaces.bound_selections(index) != 0 {' \
+'        if false && self.spaces.bound_selections(index) != 0 {'
+
+# #3422: the bind does not count its selection.
+mutate BindNotCounted $SVC carrick-el1-linux "$DROP" \
+'            if !self.source.zone.spaces.bind_selection(mm) {' \
+'            if false && !self.source.zone.spaces.bind_selection(mm) {'
+
+# #3422: the reply's drop withdraws without releasing (TakeWithoutRelease's
+# ring-side twin): the count stays and a waiting fork is never woken.
+mutate DropWithoutRelease $SVC carrick-el1-linux "$DROP" \
+'            self.release.release_selection(mm);
+        }
+    }
+}' \
+'            let _ = mm;
+        }
+    }
+}'
+
+# #3422: the host's take does not give the selection back (TakeWithoutRelease).
+mutate TakeWithoutRelease $X86SVC carrick-x86-cpl0-host \
+"service_native_notice_treats_raced_window_publication_as_supplied" \
+'                if selected.is_some() {
+                    self.release_taken_selection(' \
+'                if false {
+                    self.release_taken_selection('
+
+# P0-3 (review P2): a re-dispatched adapter keeps its preparation with the
+# sequence cleared, and publishes a fault request carrying no selection.
+mutate RerunWithNoSelection $NPR carrick-el1-linux "$P03" \
+'        let preparation = *preparation;
+        match self.begin_adapter_service(' \
+'        let preparation = *preparation;
+        self.adapter_ready = Some(Box::new(service::AdapterPreparation {
+            service: preparation.service,
+            sequence: None,
+            identity: preparation.identity,
+            reply: None,
+        }));
+        match self.begin_adapter_service('
 
 echo "survivors: $survivors (log $LOG)"
 exit $survivors
