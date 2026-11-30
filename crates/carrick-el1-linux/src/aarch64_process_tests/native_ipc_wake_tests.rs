@@ -27,6 +27,10 @@ struct SignalCase {
     /// An IRQ lands on the interrupted reader's rewound `svc` before its
     /// rerun, so the exception's `CarrierWork` service runs first (#3256 G1).
     irq_service: bool,
+    /// A host requester claims the member before its IRQ service parks, so
+    /// the park is refused and the service yields through its owner
+    /// checkpoint (#1467), then reparks (#3368 P1 G1a, the yield's arm).
+    contended: bool,
 }
 
 struct ByteCopy;
@@ -144,6 +148,24 @@ fn serial_host_irq_service_before_an_interrupted_pipe_read_keeps_its_eintr() {
         false,
         Some(SignalCase {
             irq_service: true,
+            ..Default::default()
+        }),
+    );
+}
+
+/// #3368 P1 G1a, the yield's arm: as above, but a host requester claims the
+/// member before its IRQ service parks. The park is refused, so the service
+/// yields through its owner checkpoint (#1467), the host takes and hands the
+/// record back, and the owner entry reparks the same service. Neither the
+/// yield's requeue nor the repark may write the owner's wake state: the
+/// read's `Signal` must survive both, and the rerun returns `-EINTR` (4).
+#[test]
+fn serial_host_contended_irq_service_before_an_interrupted_pipe_read_keeps_its_eintr() {
+    two_native_children_pipe_eof_wake(
+        false,
+        Some(SignalCase {
+            irq_service: true,
+            contended: true,
             ..Default::default()
         }),
     );
@@ -686,7 +708,12 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 (0x4000, Some(carrick_sched_core::SavedSyscallPc::AtSyscall)),
                 "the interrupted wait resumes on its SVC"
             );
-            if signal.is_some_and(|case| case.irq_service) {
+            // #3390: the service's wake requeues its member behind every
+            // queued sibling, and `activate_target` requeues a sibling it
+            // passes with `requeue_preempted` (`Handback::Resumed`). So the
+            // IRQ lands on the last queued child, which is then the only one
+            // queued, and the selection order is the run queue's.
+            if signal.is_some_and(|case| case.irq_service) && index + 1 == children.len() {
                 // #3256 G1. The signal left the owner's handback `Signal`
                 // with its pipe operation installed.
                 assert_eq!(
@@ -720,6 +747,26 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 ));
                 let mut irq_context = child.words;
                 crate::sched::ThreadCpu::save(&mut cpu, &irq, &mut irq_context);
+                let contended = signal.is_some_and(|case| case.contended);
+                if contended {
+                    // A host requester claims the running member first.
+                    assert_eq!(
+                        fixture.zone.claim_for_host(
+                            child.record,
+                            None,
+                            carrick_sched_core::Handback::Control,
+                            &ShortLockSpin,
+                            &|owned| {
+                                crate::sched::object_wait::deliver_host_completion(
+                                    owned.zone(),
+                                    owned,
+                                )
+                            },
+                            &carrick_sched_core::OwedPasses::new()
+                        ),
+                        carrick_sched_core::HostClaim::El1Held { slot: fixture.slot }
+                    );
+                }
                 let mut entry = runtime
                     .enter(source, &fixture.task, irq_context, &mut service)
                     .unwrap();
@@ -736,11 +783,72 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 ));
                 assert!(entry.take_run_failure().is_none());
                 drop(entry);
+                // The request was published before the park.
+                let notice = fixture.task.service_notice.take().unwrap().unwrap();
+                if contended {
+                    // The refused park yielded: the record is queued with its
+                    // service pending, and the yield's requeue kept the
+                    // owner's wake state.
+                    assert!(fixture.zone.record(child.record.id).service_parked());
+                    assert!(matches!(
+                        fixture.zone.record(child.record.id).claim(),
+                        Claim::Queued { .. }
+                    ));
+                    assert_eq!(
+                        fixture.zone.record(child.record.id).handback(),
+                        Some(carrick_sched_core::Handback::Signal),
+                        "the contended service's yield overwrote the interrupted read's handback"
+                    );
+                    // The stopped executor honours the request, and the
+                    // native handback places the exact record back.
+                    let mut wanted = Vec::new();
+                    assert_eq!(
+                        fixture.zone.take_host_wanted(
+                            fixture.slot,
+                            &mut |record| wanted.push(record),
+                            &carrick_sched_core::OwedPasses::new()
+                        ),
+                        1
+                    );
+                    assert_eq!(wanted.as_slice(), &[child.record]);
+                    assert!(
+                        fixture
+                            .zone
+                            .place_native_handback(
+                                child.record,
+                                &carrick_sched_core::OwedPasses::new()
+                            )
+                            .is_some()
+                    );
+                    assert_eq!(
+                        fixture.zone.record(child.record.id).handback(),
+                        Some(carrick_sched_core::Handback::Signal),
+                        "the host's handback overwrote the interrupted read's handback"
+                    );
+                    // Its owner entry reparks the same service.
+                    let switched = activate_target(source, &fixture.task, child);
+                    assert_eq!(switched.result, None, "a pending service owns its result");
+                    // SAFETY: activate_target owns this child's OnCpu record.
+                    let saved = unsafe { *fixture.zone.record(child.record.id).ctx_mut() };
+                    let mut entry = runtime
+                        .enter(source, &fixture.task, saved, &mut service)
+                        .unwrap();
+                    assert!(matches!(
+                        entry.resume_checkpoint(|_| Ok(None)),
+                        Ok(crate::native_process_runtime::NativeResume::Left(None))
+                    ));
+                    assert!(entry.take_run_failure().is_none());
+                    drop(entry);
+                    assert!(matches!(
+                        fixture.zone.record(child.record.id).claim(),
+                        Claim::Parked { .. }
+                    ));
+                    assert!(fixture.task.service_notice.take().unwrap().is_none());
+                }
                 // The carrier completes the work and wakes the member.
                 let service_key =
                     carrick_sched_core::object_wait::ObjectWaitKey::native_service(child.record)
                         .unwrap();
-                let notice = fixture.task.service_notice.take().unwrap().unwrap();
                 let identity = fixture.zone.record(child.record.id).identity();
                 // SAFETY: production fork retained this exact child's control.
                 let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
@@ -957,7 +1065,12 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     .is_queued()
             );
         }
-        assert_eq!(fixture.zone.counters.el1_parks.load(Ordering::Relaxed), 2);
+        // The two reads' parks, plus the IRQ service's one published park
+        // (a refused, contended park publishes none; its repark does).
+        assert_eq!(
+            fixture.zone.counters.el1_parks.load(Ordering::Relaxed),
+            2 + u64::from(signal.is_some_and(|case| case.irq_service))
+        );
         return;
     }
     // Every inherited writer is closed in the host venue while both children
