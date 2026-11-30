@@ -357,8 +357,10 @@ mod tests {
     /// The level-triggered hand-off (#3391's P0, the model's `handoff_due`):
     /// run A takes the borrow while run B is already queued behind it, and
     /// B enrolled while nobody held the borrow, so B asked nobody. Taking
-    /// the borrow must ask A itself. Deterministic: B's ticket is not served
-    /// until A's borrow is released, so A is always the one that takes it.
+    /// the borrow must ask A itself. B's ticket is not served until A's
+    /// borrow is released, so A is always the one that takes it. Not M10's
+    /// witness: B's wake from the release may also ask A once A holds, so
+    /// a missing self-request can pass here; W8 (`soft_seats`) kills M10.
     #[test]
     fn a_run_that_takes_the_borrow_while_another_waits_asks_itself() {
         let arbiter = SeatArbiter::new(());
