@@ -1413,6 +1413,42 @@ mod tests {
         assert_eq!(cpu.pstate.nzcv & 0b0100, 0b0100, "Z from the last subs");
     }
 
+    /// #3392 item 2: a hand-off requested before the run starts is served
+    /// only once the run has executed its quantum of blocks, `Q`, since it
+    /// took what it holds: never before a block (two runs that ask each
+    /// other would both stop before either ran), and not later.
+    #[test]
+    fn a_requested_hand_off_waits_for_the_quantum() {
+        for q in [1_u64, 3] {
+            let mut m = Flat::default();
+            m.code(ENTRY, &[0x14000000]); // b . (self loop)
+            let control = RunControl::default();
+            control.request_handoff();
+            let mut tenure = Tenure::new(HandoffRule {
+                quantum: NonZeroU64::new(q).unwrap(),
+                ..HandoffRule::DEFAULT
+            });
+            let r = run_controlled(
+                &mut el1(),
+                &mut ExclusiveMonitor::default(),
+                &mut m,
+                &mut GuestSemantics,
+                BlockLimits::default(),
+                10,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut DispatchCache::new(AARCH64_RESIDENCY),
+            );
+            assert_eq!(
+                (r.stop, r.blocks),
+                (Stop::Handoff, q),
+                "Q = {q}: the hand-off waits for the run's quantum of blocks"
+            );
+        }
+    }
+
     #[test]
     fn budget_fetch_and_mmu_enable_stop_with_exact_pcs() {
         let mut m = Flat::default();

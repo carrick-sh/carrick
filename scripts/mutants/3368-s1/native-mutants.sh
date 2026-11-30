@@ -21,8 +21,14 @@ witness() {
 }
 
 for t in "$N1" "$N2"; do
-    witness "$t" > "$LOG_DIR/baseline-$t.log" 2>&1 || {
-        echo "BASELINE-FAILED $t (log: $LOG_DIR/baseline-$t.log)" >&2
+    log="$LOG_DIR/baseline-$t.log"
+    witness "$t" > "$log" 2>&1 || {
+        echo "BASELINE-FAILED $t (log: $log)" >&2
+        exit 1
+    }
+    # A cfg-disabled binary or an unmatched filter runs no test and exits 0.
+    grep -F -q "test result: ok. 1 passed" "$log" || {
+        echo "BASELINE-RAN-NOTHING $t (log: $log)" >&2
         exit 1
     }
     echo "PASS baseline $t"
@@ -44,5 +50,5 @@ run_mutant() {
     echo "KILLED $name ($expected)"
 }
 
-run_mutant M23 "$N1" "the window ran to its \`hvc\`, never handing off inside it"
+run_mutant M23 "$N1" "the window ran out its loop and its STXR succeeded"
 run_mutant M24 "$N2" "the hand-off was served after exactly Q blocks"

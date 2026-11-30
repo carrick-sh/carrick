@@ -20,6 +20,7 @@ trap restore EXIT
 witness() {
     case "$1" in
     arbiter::*) cargo test --locked -p carrick-softmmu --lib -- --exact "$1" ;;
+    dispatch::*) cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact "$1" ;;
     *) cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$1" ;;
     esac
 }
@@ -71,6 +72,7 @@ W6=a_host_stage2_write_kicks_the_running_seat_and_then_succeeds
 W7=an_sgi_to_the_sibling_wakes_only_the_sibling
 W8=two_spinning_seats_keep_handing_the_borrow_to_each_other
 W9=two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive
+D1=dispatch::tests::a_requested_hand_off_waits_for_the_quantum
 U1=arbiter::tests::a_host_borrower_asks_the_running_holder_and_then_borrows
 U2=arbiter::tests::a_run_that_takes_the_borrow_while_another_waits_asks_itself
 U3=arbiter::tests::runs_take_the_borrow_in_ticket_order
@@ -79,7 +81,7 @@ U5=arbiter::tests::a_held_borrow_stays_nested_after_another_arbiters_release
 U6=arbiter::tests::a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host
 U7=arbiter::tests::a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed
 
-for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 U1 U2 U3 U4 U5 U6 U7; do
+for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 D1 U1 U2 U3 U4 U5 U6 U7; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -106,7 +108,7 @@ run_mutant M17 "$U6" "the re-entering run took the borrow ahead of the waiting h
 run_mutant M18 "$W3" "round 1: each open window withheld the hand-off CAP times"
 run_mutant M19 "$W3" "the spinning seat kept the stage-2 borrow"
 run_mutant M20 "$W3" "the spinning seat kept the stage-2 borrow"
-run_mutant M21 "$W8" "both spinning seats keep getting the borrow back"
+run_mutant M21 "$D1" "the hand-off waits for the run's quantum of blocks"
 run_mutant M22 "$W3" "round 2: each open window withheld the hand-off CAP times"
 # M23 and M24 die only on boot_probe's native-chain witnesses, which need
 # the aarch64 Linux host JIT: run them there with native-mutants.sh.

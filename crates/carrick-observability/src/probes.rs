@@ -6471,8 +6471,9 @@ mod real {
         fn kick__stats(_: u64, _: u64, _: u64) {}
         /// A soft AArch64 seat handed its stage-2 borrow on with its
         /// exclusive monitor open: the hand-off rule withheld it `deferred`
-        /// boundaries (its `CAP`) and then cut the guest's LDXR/STXR window,
-        /// so that STXR fails (#3392). `mpidr` is the seat's affinity.
+        /// boundaries (its `CAP`) and then cut the guest's LDXR/STXR window
+        /// by clearing the monitor, so a store-exclusive on that reservation
+        /// would fail (#3392). `mpidr` is the seat's affinity.
         fn soft__handoff__forced(_: u64, _: u64) {}
         /// A host syscall boundary found the EL1 current-task record of
         /// mailbox `slot` naming a thread or file table other than the one

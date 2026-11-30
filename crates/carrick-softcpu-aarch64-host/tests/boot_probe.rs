@@ -665,7 +665,8 @@ fn native_back_edge_services_pending_kick_and_timer_irq() {
 /// exclusive monitor open, a chained loop inside the LDXR/STXR window does
 /// not exit at every block (each exit would be one more withheld boundary,
 /// and `CAP` of them would force the hand-off and fail the STXR). The window
-/// runs 64 loop blocks, far past `CAP`, and its STXR succeeds.
+/// runs 64 loop blocks, far past `CAP`, its STXR succeeds, and the hand-off
+/// is served at the boundary after it.
 #[test]
 fn a_withheld_hand_off_does_not_end_every_chained_block() {
     const LOOP: u64 = 0x4000;
@@ -705,22 +706,14 @@ fn a_withheld_hand_off_does_not_end_every_chained_block() {
         },
         &mut DispatchCache::default(),
     );
-    assert!(
-        matches!(
-            report.stop,
-            Stop::Event {
-                event: Event::ProviderExit(_),
-                ..
-            }
-        ),
-        "the window ran to its `hvc`, never handing off inside it: {:?}, {} withheld",
-        report.stop,
-        tenure.withheld()
-    );
+    // The STXR closes the window, so the still-pending request is served at
+    // the next boundary, before the `hvc`.
     assert_eq!(
-        (x(&cpu, 9), x(&cpu, 2)),
-        (0, 0),
-        "the loop ran out inside the open window and the STXR succeeded"
+        (report.stop, report.pc, x(&cpu, 9), x(&cpu, 2)),
+        (Stop::Handoff, ProgramCounter(LOOP + 0x10), 0, 0),
+        "the window ran out its loop and its STXR succeeded, and only then was the hand-off \
+         served: {} withheld",
+        tenure.withheld()
     );
     assert!(
         tenure.withheld() < u64::from(HandoffRule::DEFAULT.cap),
