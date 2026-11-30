@@ -448,4 +448,53 @@ mod tests {
 
         assert_eq!(*order.lock().unwrap(), ["a", "b"]);
     }
+
+    /// #3392: the nesting check is per arbiter. A thread that holds one
+    /// carrier's borrow may borrow another carrier's: only a second borrow
+    /// of the same arbiter could wait for itself.
+    #[test]
+    fn one_thread_may_hold_two_arbiters_borrows() {
+        let first: SeatArbiter<u8, TestSeat> = SeatArbiter::new(1);
+        let second: SeatArbiter<u8, TestSeat> = SeatArbiter::new(2);
+        let held = first.borrow_when_released();
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            *second.borrow_when_released()
+        }));
+        drop(held);
+        assert_eq!(
+            other.ok(),
+            Some(2),
+            "borrowing a second arbiter while holding the first is refused as nesting"
+        );
+    }
+
+    /// Releasing one arbiter's borrow must not forget that the thread still
+    /// holds another's: a later re-borrow of the held one is the broken
+    /// invariant, never a wait for itself.
+    #[test]
+    fn a_held_borrow_stays_nested_after_another_arbiters_release() {
+        let first: SeatArbiter<u8, TestSeat> = SeatArbiter::new(1);
+        let second: SeatArbiter<u8, TestSeat> = SeatArbiter::new(2);
+        let held = first.borrow_when_released();
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(second.borrow_when_released());
+        }));
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A wait here would wait for this thread's own `held`: probe
+            // first, so a regression fails instead of hanging.
+            if first.try_borrow().is_none() {
+                drop(first.borrow_when_released());
+            }
+        }));
+        drop(held);
+        assert!(other.is_ok(), "the second arbiter's borrow is not nesting");
+        let message = nested
+            .err()
+            .and_then(|panic| panic.downcast_ref::<&'static str>().copied());
+        assert_eq!(
+            message,
+            Some("a nested seat borrow on one thread"),
+            "re-borrowing the held arbiter is the nesting invariant"
+        );
+    }
 }
