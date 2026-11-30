@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# #3312 mutants: each edit of the owed-return supply rule must fail the
-# neutral witness `fault_supply_never_covers_an_owed_return`.
+# #3312 mutants: each edit of the owed-return supply rule must fail its
+# witness: the root's `fault_supply_never_covers_an_owed_return` (OS rows),
+# both ISAs' `*_owed_page_fault_settles_before_supply` (FE rows) or
+# `owed_terminal_refusals_are_broken_invariants` (SW rows).
 # Usage: scripts/mutants/3312-owed-supply.sh  (from the checkout root)
 set -u
 cd "$(git rev-parse --show-toplevel)"
 root=crates/carrick-core/src/mm/reservation/root.rs
 fault=crates/carrick-core/src/mm/fault.rs
+entry=crates/carrick-el1/src/fault.rs
 witness=fault_supply_never_covers_an_owed_return
 status=0
 run() {
-    cargo test -q -p carrick-core --lib -- --exact "mm::reservation::root::tests::$witness" > /tmp/3312-mutant.log 2>&1
+    cargo test -q -p carrick-core --lib -- --exact "mm::reservation::root::tests::$witness" > /tmp/3312-mutant.log 2>&1 &&
+        cargo test -q -p carrick-el1 --lib -- owed_page_fault_settles_before_supply owed_terminal_refusals_are_broken_invariants >> /tmp/3312-mutant.log 2>&1
 }
 mutant() {
     local name=$1 file=$2 from=$3 to=$4
@@ -43,4 +47,17 @@ mutant OS4 "$root" "            } else {
             }" "            }"
 # OS5: owed_return_at answers by the start only.
 mutant OS5 "$root" "        self.deferred().any(|owed| owed.range.contains(page))" "        self.deferred().any(|owed| owed.range.start() == page)"
+# FE1: the fault entry never drives the settlement it recorded.
+mutant FE1 "$entry" "        if owner.outcome() == OwnerFaultSupplyOutcome::Settle {" "        if false && owner.outcome() == OwnerFaultSupplyOutcome::Settle {"
+# FE2: an owed window refusal records no settlement (unavailable instead).
+mutant FE2 "$entry" "                    owner.outcome.set(OwnerFaultSupplyOutcome::Settle);" "                    owner.outcome.set(OwnerFaultSupplyOutcome::Unavailable);"
+# FE3: a settled MM does not rerun the access.
+mutant FE3 "$entry" "            SettlementProbe::Rerun => Ok(true)," "            SettlementProbe::Rerun => Ok(false),"
+# FE4: a holder answer (own returns already settled) is unavailable.
+mutant FE4 "$entry" "            SettlementProbe::Holder(_) => Ok(true)," "            SettlementProbe::Holder(_) => Ok(false),"
+# FE5: a gone MM reruns forever instead of being unavailable.
+mutant FE5 "$entry" "            SettlementProbe::Stale => Ok(false)," "            SettlementProbe::Stale => Ok(true),"
+mem=crates/carrick-el1/src/memory.rs
+# SW1: a live terminal is reported as an unreadable word.
+mutant SW1 "$mem" "            Self::LiveTerminal { .. } => BrokenReason::OwedReturnLiveTerminal," "            Self::LiveTerminal { .. } => BrokenReason::OwedReturnUnreadable,"
 exit $status
