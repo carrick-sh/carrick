@@ -27,10 +27,22 @@
 static volatile int stop;
 static int with_sibling = 1;
 
-/* Name the failing stage and its errno on stderr, then exit with `code`. */
+static int report_fd = -1;
+
+/* Name the failing stage and its errno, then exit with `code`. The line goes
+ * to stderr with a raw write(2), and through a pipe to the parent, which
+ * prints it: the child's own output may not reach the run's stderr. */
 static int fail(int code, const char *stage, int error) {
-    fprintf(stderr, "child stage %s failed: %d (%s)\n", stage, error, strerror(error));
-    fflush(stderr);
+    char line[160];
+    char reason[64];
+    const char *text = strerror_r(error, reason, sizeof reason);
+    int len = snprintf(line, sizeof line, "child stage %s failed: errno %d (%s)\n", stage,
+                       error, text);
+    if (len > 0) {
+        (void)!write(2, line, (size_t)len);
+        if (report_fd >= 0)
+            (void)!write(report_fd, line, (size_t)len);
+    }
     return code;
 }
 static volatile unsigned long spins;
@@ -71,8 +83,11 @@ static int child_rounds(void) {
         for (unsigned long page = 0; page < PAGES; page++) {
             unsigned char want = page < PAGES / 2 ? (unsigned char)(0x80 + page) : 0;
             if (map[page * PAGE] != want) {
-                fprintf(stderr, "round %d page %lu reads %#x, want %#x\n", round, page,
-                        map[page * PAGE], want);
+                char line[96];
+                int len = snprintf(line, sizeof line, "round %d page %lu reads %#x, want %#x\n",
+                                   round, page, map[page * PAGE], want);
+                if (len > 0 && report_fd >= 0)
+                    (void)!write(report_fd, line, (size_t)len);
                 return 14;
             }
         }
@@ -89,11 +104,25 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "nothread") == 0)
         with_sibling = 0;
     for (int child = 0; child < CHILDREN; child++) {
+        int report[2];
+        if (pipe(report) != 0)
+            return 1;
         pid_t pid = fork();
         if (pid < 0)
             return 1;
-        if (pid == 0)
+        if (pid == 0) {
+            close(report[0]);
+            report_fd = report[1];
             _exit(child_rounds());
+        }
+        close(report[1]);
+        char why[256];
+        ssize_t got = read(report[0], why, sizeof why - 1);
+        close(report[0]);
+        if (got > 0) {
+            why[got] = 0;
+            printf("child %d: %s", child, why);
+        }
         int status = 0;
         if (waitpid(pid, &status, 0) != pid)
             return 1;
