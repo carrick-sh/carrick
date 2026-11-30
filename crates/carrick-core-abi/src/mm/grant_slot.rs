@@ -138,9 +138,7 @@ impl LaneFaultSelection<'_> {
     #[cold]
     #[inline(never)]
     fn withdraw(&self) {
-        let _ = self
-            .lane
-            .withdraw_native_demand(self.mm, self.sequence.get());
+        let _ = self.lane.withdraw_lane_selection(self.mm, self.sequence);
     }
     pub fn sequence(&self) -> NonZeroU64 {
         self.sequence
@@ -317,6 +315,28 @@ impl PortalGrantSlot {
                 mm,
                 sequence,
             })
+    }
+    /// Withdraw this lane's exact selection for `mm` stamped `sequence`, of
+    /// any kind it publishes (backing, COW or prepared), leaving the slot
+    /// empty. Another request's selection is left as it is.
+    fn withdraw_lane_selection(&self, mm: u64, sequence: NonZeroU64) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        if !matches!(state, 3 | 4 | Self::PREPARED_SELECTION_STATE)
+            || self
+                .state
+                .compare_exchange(state, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        let exact = self.fault_generation.load(Ordering::Relaxed) == sequence.get()
+            && PortalGrantWindow::decode(core::array::from_fn(|i| {
+                self.window[i].load(Ordering::Relaxed)
+            }))
+            .is_some_and(|window| window.operation.mm.raw() == mm);
+        self.state
+            .store(if exact { 0 } else { state }, Ordering::Release);
+        exact
     }
     /// Move this lane's exact selection stamped `sequence` into `into`, the
     /// fault request's own reply slot, leaving the lane empty. Both slots are
@@ -862,6 +882,35 @@ mod layout_manifest {
                 concat!(stringify!($record), "::", stringify!($field))
             );
         };
+    }
+
+    /// #3398 review P2: an unbound lane selection is withdrawn on drop in
+    /// every selection state the lane publishes, prepared (state 5)
+    /// included; `withdraw_native_demand` reads states 3 and 4 only.
+    #[test]
+    fn a_dropped_lane_selection_withdraws_every_kind() {
+        let window =
+            PortalGrantWindow::decode([1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0])
+                .unwrap();
+        let sequence = core::num::NonZeroU64::new(3).unwrap();
+        for publish in [
+            PortalGrantSlot::publish_fault_selection,
+            PortalGrantSlot::publish_cow_fault_selection,
+            PortalGrantSlot::publish_prepared_fault_selection,
+        ] {
+            let slot = PortalGrantSlot::new();
+            assert!(publish(&slot, 3, window));
+            let state = slot.selection_snapshot().0;
+            drop(
+                slot.lane_selection(77, sequence)
+                    .expect("the lane's own selection"),
+            );
+            assert_eq!(
+                slot.selection_snapshot().0,
+                0,
+                "state {state} left published"
+            );
+        }
     }
 
     /// #2976: a copy's COW demand that admission refused (or whose
