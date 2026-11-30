@@ -273,6 +273,14 @@ MUTANTS = {
             "                Stop::SgiSent => {\n                    self.monitor.clear();\n                    spent += report.blocks;\n",
         )
     ],
+    # The SGI stop is charged a whole quantum.
+    "M30": [
+        (
+            FACADE,
+            "                    spent += report.blocks;\n",
+            "                    spent = self.block_quantum;\n",
+        )
+    ],
     # The SGI stop ends the quantum's count: its blocks never carry.
     "M29": [
         (

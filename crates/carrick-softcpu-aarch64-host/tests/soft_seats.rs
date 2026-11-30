@@ -1667,20 +1667,19 @@ fn a_cross_seat_sgi_reaches_its_target_before_the_writers_next_block() {
         (writer.join().unwrap(), exit1)
     });
     assert_eq!(
-        *seen.probed.lock().unwrap(),
-        Some(1 << RESCHED),
-        "vCPU 0's next block started before its SGI reached vCPU 1's seat"
+        (
+            *seen.probed.lock().unwrap(),
+            runs0.kicked,
+            runs0.last.is_ok()
+        ),
+        (Some(1 << RESCHED), 1, true),
+        "vCPU 0's next block ran only after its SGI reached vCPU 1's seat, and only the final kick ended its run: {runs0:?}"
     );
     assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
     assert_eq!(
         (vcpu1.get_reg(Reg::X(0)).unwrap(), vcpu1.idle_parks()),
         (RESCHED, 1),
         "vCPU 1 parked once, the SGI ended the park, and vCPU 1 acknowledged it"
-    );
-    assert_eq!(
-        (runs0.kicked, runs0.last.is_ok()),
-        (1, true),
-        "only the final kick ended vCPU 0's run, never its SGI stop: {runs0:?}"
     );
 }
 
@@ -1774,16 +1773,19 @@ fn a_cross_seat_sgi_keeps_the_writers_exclusive_monitor() {
 }
 
 /// W12 (#3409): an SGI stop ends the launch, not the quantum. A guest that
-/// sends an SGI on every other block still meets its run's block bound
-/// (`block_quantum * max_quanta_per_exit`, here 8 * 2), and the run fails
-/// as a runaway instead of running without end.
+/// sends an SGI on every other block (`msr`; then `add x9, x9, #1; b .-8`)
+/// still meets its run's block bound (`block_quantum * max_quanta_per_exit`,
+/// here 8 * 2) after exactly 16 blocks, 8 of them the counting block, and
+/// the run fails as a runaway instead of running without end.
 #[test]
 fn a_guest_sending_sgis_without_end_still_meets_its_block_bound() {
     const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
-    /// C6.2.26 `b .-4`: back to the `msr`.
-    const A64_B_BACK1: u32 = 0x17ff_ffff;
+    /// C6.2.4 `add x9, x9, #1`.
+    const A64_ADD_X9_1: u32 = 0x9100_0529;
+    /// C6.2.26 `b .-8`: back to the `msr`.
+    const A64_B_BACK2: u32 = 0x17ff_fffe;
     let _carrier_lock = lock_soft_carrier_test();
-    let (mut engine, _seen, root) = watched(&[msr(ICC_SGI1R_EL1, 3), A64_B_BACK1]);
+    let (mut engine, _seen, root) = watched(&[msr(ICC_SGI1R_EL1, 3), A64_ADD_X9_1, A64_B_BACK2]);
     let kick0 = engine.backend().kick_handle();
     let vcpu1 = engine
         .backend_mut_for_persistent_factory()
@@ -1816,9 +1818,13 @@ fn a_guest_sending_sgis_without_end_still_meets_its_block_bound() {
         exit0
     });
     let error = exit0.expect_err("the run ends at its block bound");
-    assert!(
-        error.contains("soft CPU block budget (16) exhausted"),
-        "the run met its bound of 16 blocks: {error}"
+    assert_eq!(
+        (
+            engine.vcpu().get_reg(Reg::X(9)).unwrap(),
+            error.contains("soft CPU block budget (16) exhausted"),
+        ),
+        (8, true),
+        "the run met its bound after exactly 16 blocks: {error}"
     );
     assert_eq!(
         kick1.untaken_sgis(),
