@@ -18,7 +18,7 @@ import sys
 p, a, b = sys.argv[1:]
 s = open(p).read(); assert s.count(a) == 1, a; open(p, "w").write(s.replace(a, b))
 EOF
-  cargo test --locked -p carrick-sched-core --lib -- service_link_park_keeps host_signal_on_a_woken_service_park > "$D/mutant-$1.log" 2>&1
+  cargo test --locked -p carrick-sched-core --lib -- service_link_park_keeps host_signal_on_a_woken_service_park a_cancelled_service_park > "$D/mutant-$1.log" 2>&1
   rc=$?
   cp "$D/backup" "$2"
   if [ $rc -ne 0 ] && grep -q "panicked at crates/carrick-sched-core" "$D/mutant-$1.log"; then
@@ -47,6 +47,9 @@ mutant ExecutorTakesWokenService $F "                || rec.service_parked()
             }" "            {
                 continue;
             }"
+mutant CancelReaderMissesService $F "            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
+                continue;" "            if !rec.is_cancelled() || rec.has_adapter_operation() {
+                continue;"
 git diff --stat >> $S
 cat $S
 if grep -q "SURVIVED\|^fmt [1-9]\|^clippy [1-9]\|^sched-core-lib [1-9]" $S; then echo "MUTANTS FAIL"; exit 1; fi
