@@ -457,6 +457,7 @@ impl<
             Wire::PendingEdit => Cause::PendingEdit,
             Wire::Gate => Cause::Gate,
             Wire::Metadata => Cause::Metadata,
+            Wire::Selection => Cause::Selection,
             // Not MM resources: the pool has its own queue, and a host
             // readiness wait is observed on the waiting member's queue.
             Wire::ReservationPool | Wire::HostReadiness => return Err(MmError::Invalid),

@@ -18,9 +18,26 @@ pub enum SpaceWaitCause {
     PendingEdit,
     Gate,
     Metadata,
+    /// A fault selection of the MM left its reply (the host took it, or the
+    /// ring dropped or withdrew it): a fork the MM's bound selections held
+    /// back re-probes (#3422).
+    Selection,
 }
 impl SpaceWaitCause {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::PreparedOverlap,
+        Self::Editor,
+        Self::Reservations,
+        Self::PendingEdit,
+        Self::Gate,
+        Self::Metadata,
+        Self::Selection,
+    ];
+    /// The causes a held MM resource's release publishes: every cause but
+    /// `Selection`, which only a bound selection's exit publishes
+    /// ([`ZoneTables::release_bound_selection`]) and a retirement's terminal
+    /// edge. Kept apart so a resource release's frame does not grow.
+    pub const RESOURCE: [Self; 6] = [
         Self::PreparedOverlap,
         Self::Editor,
         Self::Reservations,
@@ -310,7 +327,8 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEntryHandle<'a, C> {
 struct ResourceRelease<'a, 'z, 'c, C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     word: Option<&'a AtomicU64>,
     unlocked: ResourceUnlocked,
-    publications: [Option<crate::object_wait::ObjectNotificationPublication<'z, 'c, C>>; 6],
+    publications: [Option<crate::object_wait::ObjectNotificationPublication<'z, 'c, C>>;
+        SpaceWaitCause::RESOURCE.len()],
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> ResourceRelease<'_, '_, '_, C> {
     fn unlock(&mut self) {
@@ -396,7 +414,16 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
         assert!(self.zone.spaces.active_editor(self.index).is_none());
         self.source.state.fetch_or(CLOSING, Ordering::SeqCst);
         // SAFETY: the caller supplies the same exact exclusive resource custody.
-        unsafe { self.release_resource(venue, word, unlocked, &SpaceWaitCause::ALL) };
+        unsafe { self.release_resource(venue, word, unlocked, &SpaceWaitCause::RESOURCE) };
+        // The fork gate's cause holds no resource: its terminal edge alone.
+        self.publish_selection_edge(venue);
+    }
+    /// Publish this source's `Selection` edge. Out of line: the root guard's
+    /// drop inlines its release, and this ticket must not grow that frame.
+    #[cold]
+    #[inline(never)]
+    pub fn publish_selection_edge(&self, venue: SpaceReleaseVenue<'_, C>) {
+        venue.publish(self.reserve(SpaceWaitCause::Selection));
     }
     /// Unlock before advancing revisions, then publish with retained source
     /// custody. A contender that refused the held resource cannot sample a
@@ -423,10 +450,10 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
         let mut release = ResourceRelease {
             word: Some(word),
             unlocked,
-            publications: [const { None }; 6],
+            publications: [const { None }; SpaceWaitCause::RESOURCE.len()],
         };
-        let tickets =
-            SpaceWaitCause::ALL.map(|cause| causes.contains(&cause).then(|| self.reserve(cause)));
+        let tickets = SpaceWaitCause::RESOURCE
+            .map(|cause| causes.contains(&cause).then(|| self.reserve(cause)));
         release.publications =
             release_notifications(tickets, || release.unlock(), venue.waker, &completion);
         drop(release);
@@ -457,6 +484,26 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             index,
             mm,
         })
+    }
+
+    /// A bound fault selection of `mm` left its reply: the host took it, or
+    /// the ring withdrew or dropped it (#3422). Uncount it, then publish the
+    /// MM's `Selection` release, so a fork its count held back re-probes
+    /// once. The count falls before the revision moves: a fork that sampled
+    /// the revision and then read a nonzero count is woken by this publish.
+    /// `Err` on an uncounted selection, a broken invariant.
+    pub fn release_bound_selection(
+        &self,
+        mm: NonZeroU64,
+        venue: SpaceReleaseVenue<'_, C>,
+    ) -> Result<(), ()> {
+        self.spaces.unbind_selection(mm.get())?;
+        if let Some(entry) = self.space_entry(mm)
+            && let Ok(lease) = entry.live_notifications()
+        {
+            lease.publish_selection_edge(venue);
+        }
+        Ok(())
     }
 
     /// Publish a carrier-wide `SpaceWaitCause::Metadata` wake to every
@@ -506,8 +553,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             {
                 return Err(ObjectWaitError::Stale);
             }
-            let mut pins: [Option<crate::object_wait::ObjectNotificationSource<'_, C>>; 6] =
-                core::array::from_fn(|_| None);
+            let mut pins: [Option<crate::object_wait::ObjectNotificationSource<'_, C>>;
+                SpaceWaitCause::ALL.len()] = core::array::from_fn(|_| None);
             for (at, cause) in SpaceWaitCause::ALL.into_iter().enumerate() {
                 let key = notification_key(index, identity.incarnation.get(), cause);
                 if self.notification_generation(key) != key.generation() {

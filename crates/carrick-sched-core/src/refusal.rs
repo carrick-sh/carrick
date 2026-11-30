@@ -241,10 +241,18 @@ where
     C: Copy + Send + Sync + zerocopy::FromZeros,
     S: ContentionSource<'z, C> + ?Sized,
 {
-    let mut observations = [const { None }; SpaceWaitCause::ALL.len() + 1];
+    // Contention is on an object or a resource cause; `Selection`, the fork
+    // gate's release (#3422), is observed by the fork itself, never here.
+    // Sized to the resource causes so this frame does not grow.
+    let mut observations = [const { None }; SpaceWaitCause::RESOURCE.len() + 1];
     loop {
-        let index = cause.index();
-        if let Some(custody) = observations[index].take() {
+        let Some(slot) = observations.get_mut(cause.index()) else {
+            return Err(Refusal::Invariant(InvariantKind {
+                domain: "contention_source",
+                code: 2,
+            }));
+        };
+        if let Some(custody) = slot.take() {
             return Err(Refusal::Contended(ReleaseTicket {
                 custody,
                 discharged: false,
@@ -256,7 +264,7 @@ where
                 code: 1,
             }));
         };
-        observations[index] = Some(Custody {
+        observations[cause.index()] = Some(Custody {
             notification,
             observed,
             cause,

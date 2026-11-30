@@ -162,16 +162,24 @@ pub struct SpaceEntry {
     journal_tail: AtomicU64,
     journal: [JournalSlot; VMA_JOURNAL_ENTRIES],
     notifications: NotificationSource,
+    /// Fault selections of this MM bound into a parked request's reply and
+    /// not yet taken by the host or withdrawn by the ring (#3422). A fork of
+    /// the MM is not now while it is nonzero: it waits on the
+    /// `SpaceWaitCause::Selection` release every reply exit publishes.
+    bound_selections: AtomicU64,
 }
 
-// The notification custody uses existing tail padding. Preserve every prior
-// entry field offset and the original 384-byte stride (no zone table moves).
+// The notification custody and the bound-selection count use existing tail
+// padding. Preserve every prior entry field offset and the original 384-byte
+// stride (no zone table moves).
 const _: () = assert!(core::mem::size_of::<SpaceEntry>() == 384);
 const _: () = assert!(core::mem::offset_of!(SpaceEntry, journal) == 88);
 const _: () = assert!(core::mem::offset_of!(SpaceEntry, notifications) == 344);
-pub const SPACE_NOTIFICATION_LAYOUT_HASH: u64 = 0x534e_4f54_4946_0001
+const _: () = assert!(core::mem::offset_of!(SpaceEntry, bound_selections) == 376);
+pub const SPACE_NOTIFICATION_LAYOUT_HASH: u64 = 0x534e_4f54_4946_0002
     ^ (core::mem::offset_of!(SpaceEntry, notifications) as u64)
-    ^ ((core::mem::size_of::<NotificationSource>() as u64) << 32);
+    ^ ((core::mem::size_of::<NotificationSource>() as u64) << 32)
+    ^ ((core::mem::offset_of!(SpaceEntry, bound_selections) as u64) << 16);
 
 /// The table, in the shared EL1 region inside the zone.
 #[repr(C, align(64))]
@@ -426,6 +434,7 @@ impl AddressSpaces {
                     journal_head: AtomicU64::new(0),
                     journal_tail: AtomicU64::new(0),
                     notifications: NotificationSource::new(),
+                    bound_selections: AtomicU64::new(0),
                     journal: [const {
                         JournalSlot {
                             start: AtomicU64::new(0),
@@ -513,6 +522,7 @@ impl AddressSpaces {
             entry.brk_current.store(brk_current, Ordering::Relaxed);
             entry.journal_head.store(0, Ordering::Relaxed);
             entry.journal_tail.store(0, Ordering::Relaxed);
+            entry.bound_selections.store(0, Ordering::Relaxed);
             // The key last: a reader that finds it sees the rest.
             entry.key.store(key, Ordering::SeqCst);
             return SpaceIndex::from_index(index);
@@ -1075,6 +1085,41 @@ impl AddressSpaces {
     /// Exact active guest editor (tests and diagnostics).
     pub fn active_editor(&self, index: SpaceIndex) -> Option<NonZeroU64> {
         NonZeroU64::new(self.entry(index).active_editor.load(Ordering::SeqCst))
+    }
+
+    /// The MM's fault selections bound into a reply and not yet taken or
+    /// withdrawn (#3422): the fork gate's reading.
+    pub fn bound_selections(&self, index: SpaceIndex) -> u64 {
+        self.entry(index).bound_selections.load(Ordering::SeqCst)
+    }
+
+    /// Count one selection of `mm` bound into its request's reply. `false`
+    /// when no live entry names `mm`: the bind must not proceed.
+    #[must_use]
+    pub fn bind_selection(&self, mm: u64) -> bool {
+        let Some(index) = self.find(mm) else {
+            return false;
+        };
+        self.entry(index)
+            .bound_selections
+            .fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Uncount one bound selection of `mm` that left its reply. `Err` on an
+    /// uncounted selection: a broken invariant. An MM no longer published
+    /// has no fork to release: `Ok`.
+    pub fn unbind_selection(&self, mm: u64) -> Result<(), ()> {
+        let Some(index) = self.find(mm) else {
+            return Ok(());
+        };
+        self.entry(index)
+            .bound_selections
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .map(drop)
+            .map_err(drop)
     }
 
     /// Host fixtures only: take `index`'s editor word as `owner` with no
