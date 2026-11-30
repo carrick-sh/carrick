@@ -727,8 +727,16 @@ mod tests {
 
     #[test]
     fn fatal_detail_round_trip_and_formatter() {
-        for raw in (1..=48).chain(60..=183).chain(200..=201) {
+        // Every named reason, read from the decoder itself: a reason added
+        // later is covered without editing a range here (#3430: P1's 184 and
+        // 185 fell outside the old literal ranges).
+        let named: std::vec::Vec<u64> = (0..=u64::from(u8::MAX))
+            .filter(|raw| EntryBindingFatalReason::from_raw(*raw).is_some())
+            .collect();
+        assert!(named.contains(&184) && named.contains(&185));
+        for raw in named.iter().copied() {
             let reason = EntryBindingFatalReason::from_raw(raw).unwrap();
+            assert_eq!(reason as u64, raw, "{reason:?} decodes from its own byte");
             for (line, column) in [(0, 0), (1646, 9), (u32::MAX, u32::MAX)] {
                 let detail = EntryBindingFatalDetail {
                     reason,
@@ -745,9 +753,21 @@ mod tests {
             format!("{}", FatalDetail(Some(3), Some((1646 << 32) | 9))),
             "reason=MissingNativeFrame at=1646:9"
         );
+        // P1's two quarantines are named; the first unnamed byte is unknown.
         assert_eq!(
             format!("{}", FatalDetail(Some(184), Some(0))),
-            "reason=unknown(0xb8) at=0:0"
+            "reason=NativeServiceQuarantinedExecAdoptServiceParked at=0:0"
+        );
+        assert_eq!(
+            format!("{}", FatalDetail(Some(185), Some(0))),
+            "reason=NativeServiceQuarantinedTerminalServiceParked at=0:0"
+        );
+        let unnamed = (1..=u64::from(u8::MAX))
+            .find(|raw| EntryBindingFatalReason::from_raw(*raw).is_none())
+            .unwrap();
+        assert_eq!(
+            format!("{}", FatalDetail(Some(unnamed), Some(0))),
+            format!("reason=unknown({unnamed:#x}) at=0:0")
         );
         assert_eq!(
             format!("{}", FatalDetail(None, None)),
