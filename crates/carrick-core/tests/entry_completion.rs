@@ -2554,3 +2554,103 @@ fn two_processes_at_a_full_table_both_park_on_the_holder_and_both_wake() {
         ));
     }
 }
+
+/// #3368 P1-5, the model's P15b and P15c (`ParkTakesOwnerSlot` and
+/// `ResumeConsumesOwner` at the shared wrappers): under a native service's
+/// link-only park the record's operation slot is its owner's. The shared
+/// owner-slot wrappers every entry calls (`carrick-el1`'s
+/// `sched::object_wait` and `carrick-x86-cpl0`'s anonymous replay) refuse a
+/// service-parked record as `Occupied`: `take_object_operation` must not move
+/// the owner's token out, and `restore_object_operation` must not install
+/// one into an empty owner slot. Once the service's resume consumed the park
+/// and its row was discharged, the owner takes back its exact token. Without
+/// the refusals the take answers the owner's token to the service, and the
+/// restore installs a token the owner never had.
+#[test]
+fn service_park_refuses_owner_slot_take_and_restore() {
+    use carrick_core::wait::restore_object_operation;
+    use carrick_sched_core::object_wait::ObjectWaitError;
+    for owner_holds_token in [true, false] {
+        let zone = zone();
+        let slot = SlotId::new(0);
+        let generation = 1;
+        let mm = 9;
+        zone.drive(slot, 3, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, mm, None, 0, &carrick_sched_core::OwedPasses::new());
+        let here = ExecutionSlot::zone(slot);
+        zone.occupancy.vacate_any(here);
+        assert!(zone.occupancy.replace(here, 0, mm));
+        zone.enter_guest(slot);
+        let space = zone.spaces.publish_closed(mm, 0x7000, 0x7000).unwrap();
+        zone.spaces.open(space);
+        assert!(zone.install_space(slot, mm).is_some());
+        let identity = ThreadIdentity {
+            tid: 41,
+            serial: 101,
+            mm,
+            file_table: 5,
+            generation,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 0,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let binding = ExecutionBinding {
+            task: EntryTaskKey::from_raw(41),
+            generation: SnapshotGeneration::from_raw(generation),
+            mm: EntryMmKey::from_raw(mm),
+            thread_generation: EntryThreadGeneration::from_raw(identity.serial),
+        };
+        let _entry = admit(
+            binding,
+            Some(carrick_core_abi::BornInZoneSource { zone: &zone, slot }),
+        )
+        .unwrap();
+        let record = zone.current_or_new(slot, identity).unwrap();
+        let owner = || OperationToken::new(17, generation).unwrap();
+        if owner_holds_token {
+            restore_object_operation(&zone, slot, identity, owner()).unwrap();
+        }
+        let record_ref = zone.record_ref(record);
+        // The production service park's unlinked hold (`hold_service`).
+        // SAFETY: this lane runs the exact record it parks.
+        let link = unsafe {
+            zone.record(record).hold_service_unlinked(
+                record_ref,
+                std::num::NonZeroU64::new(1).unwrap(),
+                ObjectWaitKey::native_service(record_ref).unwrap(),
+            )
+        }
+        .unwrap();
+        assert!(zone.record(record).service_parked());
+        assert_eq!(
+            take_object_operation(&zone, slot, identity),
+            Err(ObjectWaitError::Occupied),
+            "a take under a service park moved the owner's slot (owner token: {owner_holds_token})"
+        );
+        let foreign = || OperationToken::new(19, generation).unwrap();
+        assert_eq!(
+            restore_object_operation(&zone, slot, identity, foreign()),
+            Err((ObjectWaitError::Occupied, foreign())),
+            "a restore under a service park wrote the owner's slot (owner token: {owner_holds_token})"
+        );
+        assert_eq!(
+            zone.record(record)
+                .object_wait_census()
+                .map(|c| c.operation),
+            owner_holds_token.then(|| owner().index()),
+            "the owner's slot is as the owner left it"
+        );
+        // The service's resume ends the park; its row is discharged once.
+        zone.record(record)
+            .consume_service_park(link)
+            .unwrap()
+            .discharge(|_, _| true)
+            .unwrap();
+        assert_eq!(
+            take_object_operation(&zone, slot, identity).unwrap(),
+            owner_holds_token.then(owner),
+            "the owner takes back its exact token after the service"
+        );
+    }
+}
