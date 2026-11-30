@@ -32,13 +32,14 @@ step inventory python3 scripts/p1-inventory.py --check scripts/p1-inventory.expe
 step proofs-kat env P1_KAT_DIR="$D/kat" bash scripts/p1-proofs-kat.sh
 # The sched-core mutants, each killed by its named witness.
 step mutants env P1_MUTANT_DIR="$D/mutants" bash scripts/mutants/p1-sched-core.sh
+step mutants-el1 env P1_EL1_MUTANT_DIR="$D/mutants-el1" bash scripts/mutants/p1-el1.sh
 step check-kvm cargo check -p carrick-vmm-kvm --all-targets
 step check-linux just check-linux
 step build-cpl0 just build-cpl0
 step cross-check-macos just cross-check-macos
 step authority-debt just xtask authority-debt --source-only
 step contract-change just check-contract-change origin/main HEAD
-step retired-tests just xtask retired-tests
+step retired-tests just xtask retired-tests --base origin/main
 if [ $fail -eq 0 ]; then echo "P1 DONE" >> "$S"; else echo "P1 NOT DONE" >> "$S"; fi
 cat "$S"
 exit $fail

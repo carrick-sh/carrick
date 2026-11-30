@@ -483,3 +483,15 @@ test = "carrick_el1_linux::mm_portal::tests::anonymous_edit_wait_never_parks_for
 reason = "#3259: a delegated anonymous call that meets another supplier's held bank window now parks on its space's Metadata release (the window's close publishes it to every live space), so the witness that the coordinator refuses Metadata became the witness that the ARM venue parks on it and its close wakes the call."
 replaced_by = "carrick_el1_linux::mm_portal::tests::anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host"
 pr = 3301
+
+[[retired]]
+test = "carrick_sched_core::object_wait::host_tests::adopted_service_park_keeps_the_owners_interruption_and_expiry"
+reason = "#3368 P1: a native service no longer adopts its owner's operation into a custody; it parks by its link alone, so the adopted custody this witnessed is deleted. The witness that the owner's interruption and expiry survive the service is now the link-park test."
+replaced_by = "carrick_sched_core::object_wait::host_tests::service_link_park_keeps_the_owners_operation_and_wake_state"
+pr = 3404
+
+[[retired]]
+test = "carrick_sched_core::object_wait::host_tests::service_custody_refuses_a_second_token_beside_an_installed_one"
+reason = "#3368 P1: the service custody and its token are deleted. A service park beside an installed owner operation is now the expected case (the link park leaves the owner's slot alone), not a refusal; mutant ParkRefusesOccupiedOwner is killed by the replacement."
+replaced_by = "carrick_sched_core::object_wait::host_tests::service_link_park_keeps_the_owners_operation_and_wake_state"
+pr = 3404
