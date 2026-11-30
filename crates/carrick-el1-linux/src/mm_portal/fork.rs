@@ -425,10 +425,23 @@ impl<
             .spaces
             .find(request.operation.mm.raw())
             .ok_or(MmError::Stale)?;
+        // The fork gate (#3422): a selection of this MM bound into a parked
+        // request's reply waits for the host's intake, so the parent must
+        // not fork under it. Observed before the count is read: the reply's
+        // exit lowers the count, then publishes `Selection`, so a fork that
+        // finds the count nonzero enrols at this revision and is woken.
+        let handle = self.admitted_handle(request.operation.mm, worker)?;
+        if handle.incarnation() != request.operation.incarnation {
+            return Err(MmError::Stale);
+        }
+        let selection = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::Selection)?;
         let editor = self
             .space_access(worker)?
             .try_begin_edit(index, request.operation.mm.raw(), owner)
             .ok_or(MmError::Busy)?;
+        if self.spaces.bound_selections(index) != 0 {
+            return Err(selection.map_or(MmError::Busy, MmError::Wait));
+        }
         let child_index = self
             .spaces
             .find(request.child_mm.raw())
