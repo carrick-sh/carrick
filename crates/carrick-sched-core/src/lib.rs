@@ -5273,6 +5273,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
         let result = match rec.handback() {
+            // A pending native service resumes at its own continuation and
+            // owns its result; the owner's wake state waits for the owner.
+            _ if rec.service_parked() => None,
             Some(Handback::Resumed) => None,
             Some(Handback::Signal | Handback::Timeout)
                 if rec.is_native_owned()

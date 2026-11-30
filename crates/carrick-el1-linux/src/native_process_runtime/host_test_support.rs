@@ -8566,10 +8566,11 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
         0,
         "service cancellation must detach the enrolled portal waiter"
     );
-    assert_eq!(
-        fixture.zone.record(fixture.record.id).handback(),
-        Some(carrick_sched_core::Handback::Resumed)
-    );
+    // The wake ended the service's park by its link: the owner's handback
+    // is not written (the model's WakeWritesOwnerHandback), and the woken
+    // service waits for its native resume.
+    assert_eq!(fixture.zone.record(fixture.record.id).handback(), None);
+    assert!(fixture.zone.record(fixture.record.id).service_parked());
     let selected = fixture
         .zone
         .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
@@ -11253,24 +11254,32 @@ fn host_contended_service_park(
             Claim::Queued { .. }
         ));
     }
-    assert!(fixture.zone.record(record.id).has_object_operation());
+    assert!(fixture.zone.record(record.id).service_parked());
     assert!(fixture.runtime.graph.lock().has_member_wait(&record));
     // SAFETY: the real native owner retains this exact control allocation.
     let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
     let ticket =
         unsafe { ServiceCell::claim_notice(&control.service, notice, NonZeroU64::MIN, identity) }
             .unwrap();
-    // The yield retained this exact operation: the record's token names this
-    // record and the claimed request's sequence, and the request is unchanged.
+    // The yield kept this exact service pending: its row's link names this
+    // record, the claimed request's sequence and the member's own service
+    // queue, and the request is unchanged.
     assert_eq!(ticket.request().operation, operation);
-    let census = fixture.zone.record(record.id).object_wait_census().unwrap();
+    let link = fixture
+        .runtime
+        .graph
+        .lock()
+        .service_wait(&record)
+        .and_then(|pending| pending.link)
+        .unwrap();
     assert_eq!(
-        (census.operation, census.operation_generation),
+        (link.record(), link.sequence(), link.queue()),
         (
-            u64::from(record.id.raw()),
-            ticket.request().identity.sequence.get()
+            record,
+            ticket.request().identity.sequence,
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap()
         ),
-        "the yield must retain the exact service operation"
+        "the yield must keep the exact service pending"
     );
 
     // The stopped executor honours the request (`el1_zone::hand_back_wanted`),
@@ -11511,12 +11520,7 @@ fn host_request_during_owner_wait_park_yields_then_reparks() {
         fixture.zone.record(fixture.record.id).claim(),
         Claim::Queued { .. }
     ));
-    assert!(
-        fixture
-            .zone
-            .record(fixture.record.id)
-            .has_object_operation()
-    );
+    assert!(fixture.zone.record(fixture.record.id).service_parked());
     assert!(
         fixture
             .runtime
