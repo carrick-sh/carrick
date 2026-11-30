@@ -69,8 +69,7 @@ use crate::linux_abi::{
     LINUX_DEFAULT_TIMERSLACK_NS, LINUX_EACCES, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EROFS, LinuxErrno,
 };
 use crate::memory::{
-    LINUX_EL0_TRAMPOLINE_BASE, LINUX_EL1_VECTORS_BASE, LINUX_HEAP_BASE, LINUX_HEAP_SIZE,
-    LINUX_MMAP_BASE, LINUX_PAGE_TABLES_BASE, LINUX_RLIMIT_STACK_SOFT,
+    LINUX_HEAP_BASE, LINUX_HEAP_SIZE, LINUX_MMAP_BASE, LINUX_RLIMIT_STACK_SOFT,
     LINUX_SIGRETURN_TRAMPOLINE_BASE, LINUX_STACK_SIZE, LINUX_STACK_TOP,
 };
 
@@ -2669,7 +2668,7 @@ impl Vfs for ProcVfs {
 fn synthetic_proc_maps(ctx: &OpenContext<'_>) -> String {
     let exe = ctx.executable_path().unwrap_or("");
     if let Some(regions) = ctx.address_space_regions() {
-        return render_proc_maps_from_regions(regions, exe, ctx.brk_current(), ctx.mmap_next());
+        return render_proc_maps_from_regions(regions, ctx.brk_current(), ctx.mmap_next());
     }
     format!(
         "0000000000400000-0000000000410000 r-xp 00000000 00:00 0 {executable_path}\n\
@@ -2686,7 +2685,6 @@ fn synthetic_proc_maps(ctx: &OpenContext<'_>) -> String {
 
 fn render_proc_maps_from_regions(
     regions: &[ProcMapsEntry],
-    executable_path: &str,
     brk_current: u64,
     mmap_next: u64,
 ) -> String {
@@ -2694,7 +2692,7 @@ fn render_proc_maps_from_regions(
     sorted.sort_by_key(|r| r.start);
     let mut out = String::new();
     for region in sorted {
-        let (start, mut end, label) = label_for_region(region, executable_path);
+        let (start, mut end, label) = label_for_region(region);
         match label.as_str() {
             "[heap]" if brk_current > start && brk_current <= region.end => {
                 end = brk_current;
@@ -2720,7 +2718,7 @@ fn render_proc_maps_from_regions(
     out
 }
 
-fn label_for_region(region: &ProcMapsEntry, executable_path: &str) -> (u64, u64, String) {
+fn label_for_region(region: &ProcMapsEntry) -> (u64, u64, String) {
     let mut start = region.start;
     let end = region.end;
     let label = if start == LINUX_HEAP_BASE {
@@ -2737,20 +2735,12 @@ fn label_for_region(region: &ProcMapsEntry, executable_path: &str) -> (u64, u64,
         // (LINUX_STACK_SIZE > LINUX_RLIMIT_STACK_SOFT) below it.
         start = LINUX_STACK_TOP.saturating_sub(LINUX_RLIMIT_STACK_SOFT);
         "[stack]".to_owned()
-    } else if start == LINUX_EL0_TRAMPOLINE_BASE {
-        "[carrick-trampoline]".to_owned()
     } else if start == LINUX_SIGRETURN_TRAMPOLINE_BASE {
         "[carrick-sigreturn]".to_owned()
-    } else if start == LINUX_EL1_VECTORS_BASE {
-        "[carrick-vectors]".to_owned()
-    } else if start == LINUX_PAGE_TABLES_BASE {
-        "[carrick-pagetables]".to_owned()
-    } else if !region.path.is_empty() {
-        region.path.clone()
-    } else if region.execute {
-        executable_path.to_owned()
     } else {
-        String::new()
+        // A row names a file only when its mapping does: an executable
+        // region is not the main binary because it executes (#3410).
+        region.path.clone()
     };
     (start, end, label)
 }
@@ -4891,6 +4881,42 @@ mod tests {
         // VFS-owned brk_current drives the end rather than the reserved region end.
         assert!(maps.contains(&format!("{:08x}", LINUX_HEAP_BASE + 0x2000)));
         assert!(!maps.contains(&format!("{:08x}", LINUX_HEAP_BASE + 0x10000)));
+    }
+
+    /// #3410: a row names the file its mapping names, never the main binary
+    /// because it executes. HVF labelled Carrick's executable pages
+    /// `/w/owed-retouch`.
+    #[test]
+    fn proc_maps_names_only_a_rows_own_file() {
+        let row = |start: u64, path: &str| ProcMapsEntry {
+            start,
+            end: start + 0x1000,
+            read: true,
+            write: false,
+            execute: true,
+            sharing: ProcMapSharing::Private,
+            path: path.to_owned(),
+        };
+        let ctx = SyntheticProcContext {
+            executable_path: "/bin/demo".to_owned(),
+            address_space_regions: Some(vec![
+                row(0x40_0000, "/bin/demo"),
+                row(0x50_0000, ""),
+                row(0x60_0000, "/lib/libz.so"),
+            ]),
+            brk_current: LINUX_HEAP_BASE,
+            mmap_next: LINUX_MMAP_BASE,
+            ..SyntheticProcContext::default()
+        };
+        let maps = String::from_utf8(synthetic_file("/proc/self/maps", &ctx).unwrap()).unwrap();
+        let name = |start: u64| {
+            maps.lines()
+                .find(|line| line.starts_with(&format!("{start:08x}-")))
+                .map(|line| line.split_whitespace().nth(5).unwrap_or("").to_owned())
+        };
+        assert_eq!(name(0x40_0000).as_deref(), Some("/bin/demo"), "{maps}");
+        assert_eq!(name(0x50_0000).as_deref(), Some(""), "{maps}");
+        assert_eq!(name(0x60_0000).as_deref(), Some("/lib/libz.so"), "{maps}");
     }
 
     fn ctx() -> SyntheticProcContext {

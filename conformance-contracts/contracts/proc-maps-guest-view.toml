@@ -1,0 +1,27 @@
+# #3410: the first slice. `/proc/self/maps` lists only guest mappings and
+# names a file only where an ELF image maps it. True ELF protections, the
+# file offset and the device and inode columns are not yet claimed.
+schema_version = 1
+id = "proc.maps.guest-view"
+title = "/proc/self/maps shows only guest mappings, with their own files"
+guest_surfaces = [
+  "file:/proc/self/maps",
+  "file:/proc/self/smaps",
+]
+semantic_authority = [
+  "man 5 proc",
+]
+fixture = "probe:procmaps"
+scale_points = [1]
+rationale = "Linux lists a VMA for every guest mapping and nothing else. Carrick's kernel hole (EL0 entry trampoline, EL1 vectors, the stage-1 table alias, the identity page) and its EL1 region are not VMAs, so neither the host-setup nor the delegated projection lists them; is_carrick_kernel_only_range is the one definition. A row names a file only where its mapping maps one: an ELF image's file pages carry its path, and its bss and every Carrick runtime region carry none. Executing is no evidence of being the main binary."
+
+[bindings]
+vm_free = [
+  "carrick-kernel::dispatch::mem::tests::proc_regions_hide_carricks_kernel_hole_and_el1_region",
+  "carrick-kernel::vfs::proc::tests::proc_maps_names_only_a_rows_own_file",
+  "carrick-kernel::dispatch::mem::native_successor::tests::proc_maps_names_the_binary_only_on_its_file_pages",
+]
+
+[bindings.unresolved]
+embed = "A signed HVF run of a static binary's /proc/self/maps is pending (#3410)."
+docker = "The arm64 Docker oracle comparison is pending (#3410); the vm_free bindings assert proc(5) shape."

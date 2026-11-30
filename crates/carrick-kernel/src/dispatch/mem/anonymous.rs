@@ -831,11 +831,13 @@ impl MemState {
             // carrick's backing reservations, not Linux VMAs: they are `rwx`
             // and span the whole window, so rendering them beside the
             // guest's own rows misreports its protections and adds rows.
+            // Carrick's kernel hole and EL1 region are no VMA at all (#3410).
             // The heap backing row stays: `[heap]` is clamped to `brk`.
             let mut regions = self.address_space_regions.clone().map(|rows| {
                 rows.into_iter()
                     .filter(|row| {
-                        !super::boot_region_is_hidden_mmap_backing(row, self.layout)
+                        !super::boot_region_is_carrick_kernel_hole(row)
+                            && !super::boot_region_is_hidden_mmap_backing(row, self.layout)
                             && !super::boot_region_is_hidden_shared_aperture(row)
                             && !super::boot_region_is_hidden_private_overlay(row)
                     })
@@ -864,7 +866,10 @@ impl MemState {
             .address_space_regions
             .iter()
             .flatten()
-            .filter(|map| !super::boot_region_is_hidden_reservation(map, layout))
+            .filter(|map| {
+                !super::boot_region_is_carrick_kernel_hole(map)
+                    && !super::boot_region_is_hidden_reservation(map, layout)
+            })
             .chain(self.dynamic_maps.iter())
             .cloned()
             .collect();

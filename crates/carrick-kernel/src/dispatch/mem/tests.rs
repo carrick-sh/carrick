@@ -8126,6 +8126,52 @@ fn proc_regions_hides_the_mmap_arena_reservation_on_the_host_setup_lane() {
     assert!(regions.iter().any(|r| r.start == 0x1_0000_0000));
 }
 
+/// #3410: Carrick's kernel hole (EL0 entry trampoline, vectors, stage-1 table
+/// alias) and its EL1 region are no Linux VMA, so `/proc/self/maps` must not
+/// list them on either lane. HVF showed `[carrick-trampoline]`,
+/// `[carrick-vectors]`, `[carrick-pagetables]` and the 128 MiB EL1 region.
+#[test]
+fn proc_regions_hide_carricks_kernel_hole_and_el1_region() {
+    let mut mem = MemState::new();
+    let row = |start: u64, end: u64, execute: bool| ProcMapsEntry {
+        start,
+        end,
+        read: true,
+        write: !execute,
+        execute,
+        sharing: carrick_vfs::ProcMapSharing::Private,
+        path: String::new(),
+    };
+    let text = row(0x40_0000, 0x49_9000, true);
+    let hole = [
+        row(
+            crate::memory::LINUX_EL0_TRAMPOLINE_BASE,
+            crate::memory::LINUX_EL0_TRAMPOLINE_BASE + 0x4000,
+            true,
+        ),
+        row(
+            crate::memory::LINUX_EL1_VECTORS_BASE,
+            crate::memory::LINUX_EL1_VECTORS_BASE + 0x4000,
+            true,
+        ),
+        row(
+            crate::memory::LINUX_PAGE_TABLES_BASE,
+            crate::memory::LINUX_PAGE_TABLES_BASE + 0x1c_0000,
+            false,
+        ),
+        row(
+            crate::memory::LINUX_EL1_KERNEL_BASE,
+            crate::memory::LINUX_EL1_KERNEL_BASE + crate::memory::LINUX_EL1_KERNEL_SIZE,
+            true,
+        ),
+    ];
+    let mut rows = vec![text.clone()];
+    rows.extend(hole.iter().cloned());
+    mem.address_space_regions = Some(rows);
+    let regions = mem.proc_memory().unwrap().regions.expect("regions");
+    assert_eq!(regions, vec![text], "only the guest's own row");
+}
+
 /// mprotect(2)/proc(5): once a protected page is restored, its neighbours are
 /// identical again and Linux shows ONE `rw-p` row. Carrick kept the three
 /// rows the split produced (`el1_delegated_root_concurrent_vma_ops`: the

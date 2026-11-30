@@ -303,6 +303,35 @@ mod tests {
         elf
     }
 
+    /// #3410: `/proc/self/maps` names the binary exactly on its file pages (text
+    /// and the file part of data); bss and every Carrick runtime region name no
+    /// file. HVF named Carrick's executable regions after the binary and left
+    /// its data unnamed.
+    #[test]
+    fn proc_maps_names_the_binary_only_on_its_file_pages() {
+        let image = crate::memory::AddressSpace::load_elf_bytes(&two_segment_exec())
+            .expect("two-segment image")
+            .with_main_file_path("/bin/two");
+        let maps = crate::kernel::exec_transaction::proc_maps_from_address_space(&image);
+        let path_at = |address: u64| {
+            maps.iter()
+                .find(|row| row.start <= address && address < row.end)
+                .map(|row| row.path.as_str())
+        };
+        assert_eq!(path_at(0x40_0000), Some("/bin/two"), "text: {maps:#x?}");
+        assert_eq!(path_at(0x40_1000), Some("/bin/two"), "text: {maps:#x?}");
+        assert_eq!(path_at(0x40_2000), Some("/bin/two"), "data: {maps:#x?}");
+        assert_eq!(path_at(0x40_3000), Some(""), "bss: {maps:#x?}");
+        for row in &maps {
+            if row.path == "/bin/two" {
+                assert!(
+                    row.start >= 0x40_0000 && row.end <= 0x40_3000,
+                    "only file pages are named: {row:#x?}"
+                );
+            }
+        }
+    }
+
     /// A native successor's ELF pages are lazy root nodes (file pages with
     /// their loaded-image source, bss anonymous), its image regions are not
     /// carrier-mapped, and every other carrier-built user region is covered
