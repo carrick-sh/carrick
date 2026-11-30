@@ -144,5 +144,9 @@ mutate RerunWithNoSelection $NPR carrick-el1-linux "$P03" \
         }));
         match self.begin_adapter_service('
 
+# Review P2: a terminal adapter failure abandons a live lane selection.
+mutate AbandonWithoutWithdraw "$SVC" carrick-el1-linux "ipc_copy_selection_abandon_withdraws" \
+'            self.cancel_unpublished_fault(preparation.service, preparation.sequence);' ''
+
 echo "survivors: $survivors (log $LOG)"
 exit $survivors
