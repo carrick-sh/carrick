@@ -40,6 +40,7 @@ pub mod stage1_authority;
 pub mod stage2;
 pub mod staged_cpu;
 pub mod stopped_abi;
+pub mod task_only;
 pub mod user_transfer;
 pub mod vmm;
 
