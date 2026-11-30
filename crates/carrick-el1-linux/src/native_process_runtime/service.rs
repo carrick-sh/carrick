@@ -3608,6 +3608,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         } else {
             self.park_service(&request, false)
         };
+        let result = match result {
+            Err(error) => return Some(Err(error)),
+            ok => ok,
+        };
         // Discharge the resumed row's obligation once, on every branch: the
         // finish removed this request's row under this lane, a follow-on
         // request replaced it, or the service parked (or held) again under
