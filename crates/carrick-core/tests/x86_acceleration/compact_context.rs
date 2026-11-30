@@ -226,6 +226,21 @@ fn compact_parked_context_owner_clones_two_roots_and_selects_exact_cow_supply() 
 
 #[test]
 fn compact_native_portal_prepares_and_publishes_initial_private_ranges() {
+    compact_native_fork(false);
+}
+
+/// #3422: a sibling's fault selection of the parent, bound into its parked
+/// request's reply, holds the fork's publication back: the production gate
+/// answers `MmError::Wait` on the parent's `Selection` release at the
+/// revision it observed, and leaves the parent untouched (not now, never an
+/// errno). The selection leaving the reply moves that revision, and the
+/// rerun publishes and commits: wait once, then success.
+#[test]
+fn compact_native_fork_waits_for_a_bound_fault_selection_then_publishes() {
+    compact_native_fork(true);
+}
+
+fn compact_native_fork(bound_selection: bool) {
     type Portal<'a> = MmPortal<
         'a,
         NoPin,
@@ -418,6 +433,76 @@ fn compact_native_portal_prepares_and_publishes_initial_private_ranges() {
             ..
         }
     )));
+    let plan = if bound_selection {
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
+        let parent_mm = NonZeroU64::new(mms[0].raw()).unwrap();
+        // The ring counts the sibling's selection as it binds it into the
+        // reply (`prepare_service_inner`).
+        assert!(zone.spaces.bind_selection(parent_mm.get()));
+        let before = [
+            parent.words[1536].load(Ordering::Acquire),
+            parent.words[1537].load(Ordering::Acquire),
+        ];
+        let wait = match portal.publish_fork(plan, &words, 0) {
+            Err(MmError::Wait(wait)) => wait,
+            Err(error) => panic!("a fork over a bound selection must wait, not refuse: {error:?}"),
+            Ok(_) => panic!("a fork published over a bound fault selection"),
+        };
+        assert_eq!(wait.cause(), PortalWaitCause::Selection);
+        assert_eq!(wait.handle().mm(), mms[0]);
+        assert_eq!(
+            [
+                parent.words[1536].load(Ordering::Acquire),
+                parent.words[1537].load(Ordering::Acquire)
+            ],
+            before,
+            "a waiting fork leaves the parent untouched"
+        );
+        assert!(
+            portal.admitted_handle(mms[1], 0).is_err(),
+            "no child is admitted"
+        );
+        let source = zone
+            .space_entry(parent_mm)
+            .unwrap()
+            .live_notifications()
+            .unwrap();
+        assert_eq!(
+            source.observe(SpaceWaitCause::Selection).revision(),
+            wait.revision(),
+            "the fork enrols at the current revision"
+        );
+        // The host takes the selection out of the reply.
+        zone.release_bound_selection(
+            parent_mm,
+            SpaceReleaseVenue {
+                zone,
+                waker: Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(
+                    deliver,
+                ),
+            },
+        )
+        .unwrap();
+        assert_eq!(zone.spaces.bound_selections(indices[0]), 0);
+        assert!(
+            source.observe(SpaceWaitCause::Selection).revision() > wait.revision(),
+            "the selection's exit releases the fork's enrolment"
+        );
+        drop(source);
+        let scratch = portal.census_fork(request, &words, 0).unwrap();
+        portal
+            .prepare_fork(
+                request,
+                scratch,
+                &words,
+                &carrick_el1_abi::CowGrantPool::new(),
+                0,
+            )
+            .unwrap()
+    } else {
+        plan
+    };
     let mut pending = portal.publish_fork(plan, &words, 0).unwrap();
     pending.commit(&portal, 0).unwrap();
     assert_eq!(parent.words[1537].load(Ordering::Acquire) & WRITE, 0);

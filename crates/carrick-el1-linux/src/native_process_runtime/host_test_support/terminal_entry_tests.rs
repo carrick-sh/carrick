@@ -2731,6 +2731,26 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
     .unwrap();
     set_test_fault_slot(Some((slot, mm)));
     let _reset_slot = ResetTestFaultSlot;
+    // The MM's notification source, as root admission publishes it in
+    // production: a fork's `Selection` wait enrols on it (#3422).
+    {
+        let handle = fixture
+            .service()
+            .service_mm_handle(&fixture.address)
+            .unwrap();
+        fixture
+            .zone
+            .space_entry(NonZeroU64::new(handle.mm().raw()).unwrap())
+            .unwrap()
+            .admit_notifications(
+                handle.incarnation(),
+                &carrick_sched_core::BoundedSpin(0),
+                &|effects| {
+                    let _ = effects.defer_handbacks();
+                },
+            )
+            .unwrap();
+    }
 
     let mut sibling_service = fixture.service();
     sibling_service.waker_slot = sibling.slot;
@@ -2801,6 +2821,25 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
             .has_member_wait(&sibling.record),
         "the sibling waits on its frame supply"
     );
+    // #3422: the selection in the parked request's reply is counted on the
+    // MM's space entry, which holds a fork of the MM back.
+    let space = fixture.zone.spaces.find(mm).unwrap();
+    assert_eq!(
+        fixture.zone.spaces.bound_selections(space),
+        1,
+        "a bound selection is counted while its request is parked"
+    );
+    let selection_revision = || {
+        fixture
+            .zone
+            .space_entry(NonZeroU64::new(mm).unwrap())
+            .unwrap()
+            .live_notifications()
+            .unwrap()
+            .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Selection)
+            .revision()
+    };
+    let parked_revision = selection_revision();
 
     // While the supply is outstanding, the root's production
     // `kill(41, SIGKILL)` publishes FatalSignal cancellation and queues
@@ -2956,6 +2995,18 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
     assert!(
         slot.publish_fault_selection(4, next_window),
         "cancelled supply must withdraw the unpublished selection"
+    );
+    // The cancellation dropped the reply with the selection the host never
+    // took: its drop withdrew it, gave the count back and released a fork
+    // waiting on the MM (#3422).
+    assert_eq!(
+        fixture.zone.spaces.bound_selections(space),
+        0,
+        "the reply's drop gives its bound selection back"
+    );
+    assert!(
+        selection_revision() > parked_revision,
+        "the reply's drop publishes the MM's Selection release"
     );
     assert_ne!(
         frame.elr, 0x2000,
