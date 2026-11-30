@@ -57,6 +57,7 @@ handback_store	crates/carrick-sched-core/src/lib.rs	take_host_wanted	store
 handback_store	crates/carrick-sched-core/src/lib.rs	take_service_head	store
 handback_store	crates/carrick-sched-core/src/lib.rs	take_service_head_for_executor	store
 handback_store	crates/carrick-sched-core/src/lib.rs	wake	store
+handback_store	crates/carrick-sched-core/src/object_wait.rs	host_claim_on_a_held_service_park_waits_for_its_owner[T]	store
 handback_store	crates/carrick-sched-core/src/object_wait.rs	host_signal_on_a_woken_service_park_waits_for_its_owner[T]	store
 handback_store	crates/carrick-sched-core/src/object_wait.rs	retained_park_host_claim_keeps_the_settled_wait[T]	store
 handback_store	crates/carrick-sched-core/src/object_wait.rs	retained_park_keeps_a_woken_result_through_an_el1_release[T]	store
