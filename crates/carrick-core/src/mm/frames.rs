@@ -1380,6 +1380,337 @@ pub struct FrameReferences {
     mapping_count: u32,
     retire_on_last_unmap: bool,
 }
+
+#[cfg(test)]
+mod owed_window_publication_tests {
+    use super::{GrantApplyOutcome, grant_target, try_apply_grant};
+    use crate::mm::reservation::{ReservationGeometry, ReservationPolicy, SharedReservations};
+    use crate::mm::transaction::{MmPortal, OwnerVenue, SelectionVenues, TransferStep};
+    use crate::mm::transfer::resolver::{NoopCowResolver, NoopPreparedResolver};
+    use carrick_core_abi::{
+        Decision, FrameGrantResidencyTable, MetadataExtent, PinnedMetadataExtent, PortalGrantSlot,
+        ReservationBackingReceipt, ReservationCompletion, ReservationMm, ReservationProtection,
+        ReservationRange,
+    };
+    use carrick_guest_arch::UserVa;
+    use carrick_mmu_core::aarch64::descriptor_txn::{
+        BackingIdentity, DescriptorOp, DescriptorOutcome, DescriptorRefusal, DescriptorTxn,
+        DescriptorTxnId, LiveDescriptorWords, PageSpan, TableGrants,
+    };
+    use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
+    use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerGrantMmu};
+    use carrick_mmu_core::x86::owner_mmu::X86Mmu;
+    use carrick_sched_core::{AddressSpaces, SlotId, ThreadCtx};
+    use core::cell::RefCell;
+    use core::num::NonZeroU64;
+    use core::ptr::NonNull;
+    use std::boxed::Box;
+    use std::collections::BTreeMap;
+
+    const CARRIER: u64 = 1;
+    const MM: u64 = 3312;
+    const ROOT: u64 = 0x8000_0000;
+    const VA: u64 = 0x4000_0000;
+    const IPA: u64 = 0x9000_0000;
+
+    #[derive(Default)]
+    struct Words(RefCell<BTreeMap<u64, u64>>);
+
+    impl Words {
+        fn snapshot(&self) -> BTreeMap<u64, u64> {
+            self.0.borrow().clone()
+        }
+    }
+
+    impl LiveDescriptorWords for Words {
+        fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+            Ok(self.0.borrow().get(&pa).copied().unwrap_or(0))
+        }
+
+        fn compare_exchange(
+            &self,
+            pa: u64,
+            before: u64,
+            after: u64,
+        ) -> Result<bool, DescriptorRefusal> {
+            let mut words = self.0.borrow_mut();
+            if words.get(&pa).copied().unwrap_or(0) != before {
+                return Ok(false);
+            }
+            words.insert(pa, after);
+            Ok(true)
+        }
+
+        fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+            self.0.borrow_mut().insert(pa, value);
+            Ok(())
+        }
+
+        fn publish_barrier(&self) {}
+        fn invalidate_range(&self, _: u64, _: u64) {}
+    }
+
+    enum NoPin {}
+    // SAFETY: uninhabited; the fixture uses only the table's inline nodes.
+    unsafe impl PinnedMetadataExtent for NoPin {
+        fn extent(&self) -> MetadataExtent {
+            match *self {}
+        }
+
+        fn host_base(&self) -> NonNull<u8> {
+            match *self {}
+        }
+    }
+
+    struct TestVenue;
+    impl OwnerVenue<ThreadCtx> for TestVenue {
+        fn space_access(
+            zone: &carrick_sched_core::ZoneTables<ThreadCtx>,
+            _: SlotId,
+        ) -> carrick_sched_core::spaces::notification::SpaceAccess<'_, ThreadCtx> {
+            carrick_sched_core::spaces::notification::SpaceAccess::source_free_with_context(
+                &zone.spaces,
+            )
+        }
+
+        fn deliver_completion(
+            _: &carrick_sched_core::ZoneTables<ThreadCtx>,
+            _: SlotId,
+            effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, ThreadCtx>,
+        ) {
+            let _ = effects.defer_handbacks();
+        }
+
+        fn encode_error(_: crate::mm::transaction::MmError) -> u32 {
+            1
+        }
+
+        fn cancelled_copy_code() -> u32 {
+            1
+        }
+    }
+
+    type Policy = carrick_personality_linux::mm::LinuxReservationPolicy;
+    type Geometry = carrick_el1::memory::reservations::NativeReservationGeometry;
+    type Table = SharedReservations<Policy, Geometry>;
+
+    fn table() -> Box<Table> {
+        let ptr = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::new::<Table>()) };
+        assert!(!ptr.is_null());
+        // SAFETY: the reservation table's atomic fields are zero-valid and
+        // admission initializes each selected root before it is observed.
+        unsafe { Box::from_raw(ptr.cast()) }
+    }
+
+    fn residency() -> Box<FrameGrantResidencyTable> {
+        let ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<FrameGrantResidencyTable>())
+        };
+        assert!(!ptr.is_null());
+        // SAFETY: the table is a zero-valid ABI record retained by this box.
+        unsafe { Box::from_raw(ptr.cast()) }
+    }
+
+    fn admit(table: &Table, spaces: &AddressSpaces, mm: u64) -> ReservationMm {
+        let index = spaces.publish_closed(mm, ROOT, ROOT).unwrap();
+        let mm = ReservationMm::new(mm).unwrap();
+        table
+            .publish(
+                index.index(),
+                mm,
+                carrick_personality_linux::mm::LinuxReservationLayout {
+                    heap: ReservationRange::new(0x1000, VA).unwrap(),
+                    arena: ReservationRange::new(VA, VA + 0x1000_0000).unwrap(),
+                    brk: 0x1000,
+                    address_limit: u64::MAX,
+                    data_limit: u64::MAX,
+                    external_address_bytes: 0,
+                    external_data_bytes: 0,
+                },
+            )
+            .unwrap();
+        let mut root = table.lock(index.index(), mm).unwrap();
+        root.import(
+            ReservationRange::new(VA, VA + 16 * 4096).unwrap(),
+            ReservationProtection::READ_WRITE,
+            true,
+        )
+        .unwrap();
+        root.finish_import().unwrap();
+        drop(root);
+        spaces.open(index);
+        mm
+    }
+
+    fn exercise<B, Policy, Geometry, Venue, Context>(
+        portal: &MmPortal<'_, NoPin, Policy, Geometry, Venue, B, Context>,
+        mm: ReservationMm,
+        words: &Words,
+        residency: &FrameGrantResidencyTable,
+    ) where
+        B: OwnerGrantMmu,
+        Policy: ReservationPolicy,
+        Geometry: ReservationGeometry,
+        Venue: OwnerVenue<Context>,
+        Context: Copy + Send + Sync + zerocopy::FromZeros,
+    {
+        let handle = portal.admitted_handle(mm, 0).unwrap();
+        let transfer = portal
+            .begin(
+                handle,
+                carrick_guest_arch::GuestVa::new(VA),
+                4,
+                carrick_core_abi::PortalTransferIntent::UserWrite,
+                0,
+            )
+            .unwrap();
+        let TransferStep::Supply(window) = portal
+            .select(
+                &transfer,
+                words,
+                SelectionVenues {
+                    prepared: &mut NoopPreparedResolver,
+                    cow: &mut NoopCowResolver,
+                    residency,
+                    slot: 0,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("anonymous first touch must select a supply window");
+        };
+
+        let owed = ReservationRange::new(VA + 0x4000, VA + 0x8000).unwrap();
+        {
+            let mut root = portal.root(mm, 0).unwrap();
+            let Decision::Work(request) = root.discard_range(owed).unwrap() else {
+                panic!("discard must propose a return");
+            };
+            let return_slot = root.reserve_return(request.range).unwrap();
+            // SAFETY: this descriptor-free fixture completed the proposed
+            // anonymous discard and retains its return in the real journal.
+            let receipt = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            root.complete_deferring_return(receipt, return_slot)
+                .unwrap();
+        }
+
+        let nz = |value| NonZeroU64::new(value).unwrap();
+        let txn = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: nz(mm.raw()),
+                generation: nz(1),
+            },
+            root: SubstrateGpa(ROOT),
+            op: DescriptorOp::Prepare {
+                publication: GuestLeafPublication {
+                    va: window.range.start(),
+                    ipa: IPA,
+                    len: window.range.len(),
+                    writable: true,
+                    executable: false,
+                },
+                resident: PageSpan::new(VA, 4096),
+                backing: BackingIdentity {
+                    frame_id: nz(2),
+                    mapping_id: nz(3),
+                    owner_generation: nz(4),
+                    inventory_revision: nz(5),
+                },
+            },
+            tables: TableGrants::new(&[
+                SubstrateGpa(ROOT + 0x1000),
+                SubstrateGpa(ROOT + 0x2000),
+                SubstrateGpa(ROOT + 0x3000),
+            ])
+            .unwrap(),
+        };
+        let slot = PortalGrantSlot::new();
+        assert!(slot.submit(window, &txn));
+        let before = words.snapshot();
+        let target = grant_target(portal, &window, 0).unwrap();
+        let GrantApplyOutcome::Completed(refused) =
+            try_apply_grant::<B, _>(&slot, words, residency, target, || {})
+        else {
+            panic!("stale grant must complete with a refusal");
+        };
+        assert_eq!(
+            refused.outcome,
+            DescriptorOutcome::Refused(DescriptorRefusal::StaleRoot)
+        );
+        assert_eq!(words.snapshot(), before);
+        assert_eq!(slot.take_receipt(window, &txn), Some(refused));
+
+        {
+            let mut root = portal.root(mm, 0).unwrap();
+            crate::mm::reservation::root::settle_all_for_test(&mut root);
+        }
+        assert!(slot.submit(window, &txn));
+        let target = grant_target(portal, &window, 0).unwrap();
+        let GrantApplyOutcome::Completed(applied) =
+            try_apply_grant::<B, _>(&slot, words, residency, target, || {})
+        else {
+            panic!("settled grant must complete");
+        };
+        assert!(matches!(applied.outcome, DescriptorOutcome::Applied(_)));
+        assert_ne!(words.snapshot(), before);
+        assert_eq!(slot.take_receipt(window, &txn), Some(applied));
+        assert_eq!(
+            B::translate(
+                words,
+                B::root(ROOT).unwrap(),
+                UserVa::new(VA),
+                carrick_mmu_core::aarch64::LeafAccess::Write,
+                true,
+            )
+            .unwrap()
+            .unwrap()
+            .output
+            .raw(),
+            IPA
+        );
+    }
+
+    #[test]
+    fn owed_window_publication_is_refused_on_both_isas() {
+        let arm_table = table();
+        let arm_spaces = AddressSpaces::new();
+        let arm_mm = admit(&arm_table, &arm_spaces, MM);
+        let arm_portal = MmPortal::<_, _, _, TestVenue, Aarch64Mmu, ThreadCtx> {
+            backend: core::marker::PhantomData,
+            carrier: NonZeroU64::new(CARRIER).unwrap(),
+            roots: &arm_table,
+            spaces: &arm_spaces,
+            nodes: None,
+            zone: None,
+            vma_visits: core::sync::atomic::AtomicUsize::new(0),
+        };
+        exercise::<Aarch64Mmu, _, _, _, _>(&arm_portal, arm_mm, &Words::default(), &residency());
+
+        let x86_table = table();
+        let x86_spaces = AddressSpaces::new();
+        let x86_mm = admit(&x86_table, &x86_spaces, MM + 1);
+        let x86_portal = MmPortal::<_, _, _, TestVenue, X86Mmu, ThreadCtx> {
+            backend: core::marker::PhantomData,
+            carrier: NonZeroU64::new(CARRIER).unwrap(),
+            roots: &x86_table,
+            spaces: &x86_spaces,
+            nodes: None,
+            zone: None,
+            vma_visits: core::sync::atomic::AtomicUsize::new(0),
+        };
+        exercise::<X86Mmu, _, _, _, _>(&x86_portal, x86_mm, &Words::default(), &residency());
+    }
+}
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
