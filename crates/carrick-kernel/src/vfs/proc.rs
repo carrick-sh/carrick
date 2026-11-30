@@ -4893,6 +4893,15 @@ mod tests {
         assert_eq!(name(0x60_0000).as_deref(), Some("/lib/libz.so"), "{maps}");
     }
 
+    #[test]
+    fn proc_maps_without_a_snapshot_does_not_fabricate_rows() {
+        let ctx = SyntheticProcContext {
+            executable_path: "/bin/known-executable".into(),
+            ..SyntheticProcContext::default()
+        };
+        assert_eq!(synthetic_file("/proc/self/maps", &ctx), Some(Vec::new()));
+    }
+
     fn ctx() -> SyntheticProcContext {
         SyntheticProcContext::default()
     }

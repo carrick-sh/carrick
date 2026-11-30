@@ -264,12 +264,12 @@ impl SyscallDispatcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// An ET_EXEC AArch64 image with an R-X text page at 0x400000 and an RW
     /// data segment at 0x402000: one file page of data, then two bss pages.
-    fn two_segment_exec() -> Vec<u8> {
+    pub(in crate::dispatch::mem) fn two_segment_exec() -> Vec<u8> {
         const PT_LOAD: u32 = 1;
         let mut elf = vec![0_u8; 0x3000];
         elf[0..4].copy_from_slice(b"\x7fELF");

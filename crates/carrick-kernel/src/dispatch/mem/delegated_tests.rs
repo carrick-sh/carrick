@@ -554,6 +554,138 @@ fn proc_row_at(dispatcher: &SyscallDispatcher, address: u64) -> Option<ProcMapsE
         .find(|row| row.start <= address && address < row.end)
 }
 
+fn proc_maps_image_for_witness() -> SyscallDispatcher {
+    use crate::kernel::exec_transaction::{
+        core_file_mappings_from_address_space, proc_maps_from_address_space,
+    };
+
+    let image = crate::memory::AddressSpace::load_elf_bytes(
+        &super::native_successor::tests::two_segment_exec(),
+    )
+    .unwrap()
+    .with_main_file_path("/bin/two")
+    .with_vdso()
+    .unwrap()
+    .with_el0_trampoline()
+    .unwrap();
+    let mut dispatcher = SyscallDispatcher::new();
+    dispatcher
+        .publish_initial_image_state(
+            proc_maps_from_address_space(&image),
+            image.linux_auxv_image().to_vec(),
+            core_file_mappings_from_address_space(&image),
+            super::backing::boot_private_file_backings(&image),
+        )
+        .unwrap();
+    dispatcher
+}
+
+fn read_proc_maps_rows(dispatcher: &mut SyscallDispatcher) -> Vec<String> {
+    use crate::linux_abi::{LINUX_AT_FDCWD, SYS_CLOSE, SYS_OPENAT, SYS_READ};
+    const BUFFER: u64 = 0x10000;
+    let mut memory = CountingMmapMemory::new(BUFFER, PAGE as usize);
+    let path = b"/proc/self/maps\0";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    )) as u64;
+    let len = returned(call(
+        dispatcher,
+        &mut memory,
+        SYS_READ,
+        [fd, BUFFER, PAGE, 0, 0, 0],
+    ));
+    assert!(
+        len >= 0 && len < PAGE as i64,
+        "one read must reach the end of maps"
+    );
+    assert_eq!(
+        returned(call(
+            dispatcher,
+            &mut memory,
+            SYS_READ,
+            [fd, BUFFER + PAGE - 1, 1, 0, 0, 0]
+        )),
+        0
+    );
+    assert_eq!(
+        returned(call(
+            dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd, 0, 0, 0, 0, 0]
+        )),
+        0
+    );
+    std::str::from_utf8(&memory.bytes[..len as usize])
+        .unwrap()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+fn expected_proc_maps_image_rows() -> Vec<String> {
+    let inode = crate::dispatch::inode_for_path(std::path::Path::new("/bin/two"));
+    vec![
+        format!("00400000-00402000 r-xp 00000000 00:01 {inode} /bin/two"),
+        format!("00402000-00403000 rw-p 00002000 00:01 {inode} /bin/two"),
+        "00403000-00405000 rw-p 00000000 00:00 0".into(),
+        "2e00000000-2e00001000 r--p 00000000 00:00 0 [vvar]".into(),
+        "2e00010000-2e00011000 r-xp 00000000 00:00 0 [vdso]".into(),
+        "3000000000-3000004000 r-xp 00000000 00:00 0 [sigreturn]".into(),
+    ]
+}
+
+fn add_proc_maps_arena_base_mapping(root: &Root) -> String {
+    let address = root
+        .guest_mmap(Placement::Anywhere, PAGE, ReservationProtection::READ_WRITE)
+        .unwrap();
+    assert_eq!(address, LINUX_MMAP_BASE);
+    format!("{address:08x}-{:08x} rw-p 00000000 00:00 0", address + PAGE)
+}
+
+#[test]
+fn proc_maps_run_root_shows_exact_guest_rows() {
+    let mut dispatcher = proc_maps_image_for_witness();
+    let mut expected = expected_proc_maps_image_rows();
+    assert_eq!(
+        read_proc_maps_rows(&mut dispatcher),
+        expected,
+        "host-setup image"
+    );
+    let root = Root::admit(&dispatcher);
+    expected.push(add_proc_maps_arena_base_mapping(&root));
+    assert_eq!(
+        read_proc_maps_rows(&mut dispatcher),
+        expected,
+        "delegated run root"
+    );
+}
+
+#[test]
+fn proc_maps_fork_child_shows_exact_owner_rows() {
+    let mut parent = proc_maps_image_for_witness();
+    let root = Root::admit(&parent);
+    let mut expected = expected_proc_maps_image_rows();
+    expected.push(add_proc_maps_arena_base_mapping(&root));
+    let mut child = fork_child(&parent);
+    let _child_root = root.publish_child(&child);
+    assert_eq!(fork_commit(&parent, &child), Ok(El1Admission::Delegated));
+    assert_eq!(
+        read_proc_maps_rows(&mut child),
+        expected,
+        "owner-exclusive fork child"
+    );
+    assert_eq!(
+        read_proc_maps_rows(&mut parent),
+        expected,
+        "live fork parent"
+    );
+}
+
 #[test]
 fn delegated_el1_mmap_then_host_file_mmap_anywhere_never_overlap() {
     let mut dispatcher = SyscallDispatcher::new();
