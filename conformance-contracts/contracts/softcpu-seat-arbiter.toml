@@ -9,13 +9,13 @@ semantic_authority = [
 ]
 fixture = "carrick-softcpu-aarch64-host::soft_seats"
 scale_points = [2]
-rationale = "The soft carriers' seats serialise on one executor (the AArch64 soft carrier's stage-2 borrow, `carrick_softmmu::arbiter::SeatArbiter`). A run takes it in ticket order, a waiter (run or host borrower) asks its holder to hand it on at a block boundary, a run that takes it while anyone waits asks itself, and the nesting check is per arbiter. Its cost budget (hand-offs per LL/SC increment) lands with #3392's hand-off rule, which bounds it."
+rationale = "The soft carriers' seats serialise on one executor (the AArch64 soft carrier's stage-2 borrow, `carrick_softmmu::arbiter::SeatArbiter`). Runs and host borrowers take it in one ticket order (a host borrower's fast path only while nobody is queued), a waiter asks its holder to hand it on at a block boundary, a run that takes it while anyone waits asks itself, and the nesting check is per arbiter. Its cost budget (hand-offs per LL/SC increment) lands with #3392's hand-off rule, which bounds it."
 structural_budgets = []
 
 [bindings]
 vm_free = [
   "carrick-softcpu-aarch64-host::soft_seats::{two_soft_seats_are_kicked_independently,a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat,a_store_exclusive_after_a_hand_off_fails,each_soft_seat_reads_its_own_affinity,a_soft_seat_past_slot_15_reads_the_shared_affinity_layout,a_host_borrow_kicks_the_seat_that_holds_the_run,a_host_stage2_write_kicks_the_running_seat_and_then_succeeds,an_sgi_to_the_sibling_wakes_only_the_sibling,two_spinning_seats_keep_handing_the_borrow_to_each_other} (mutants: scripts/mutants/3368-s1/run.sh)",
-  "carrick-softmmu::arbiter::tests::{a_host_borrower_asks_the_running_holder_and_then_borrows,a_run_that_takes_the_borrow_while_another_waits_asks_itself,runs_take_the_borrow_in_ticket_order,one_thread_may_hold_two_arbiters_borrows,a_held_borrow_stays_nested_after_another_arbiters_release} (both ISAs)",
+  "carrick-softmmu::arbiter::tests::{a_host_borrower_asks_the_running_holder_and_then_borrows,a_run_that_takes_the_borrow_while_another_waits_asks_itself,runs_take_the_borrow_in_ticket_order,one_thread_may_hold_two_arbiters_borrows,a_held_borrow_stays_nested_after_another_arbiters_release,a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host,a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed} (both ISAs; mutants: scripts/mutants/3368-s1/run.sh)",
 ]
 
 [bindings.unresolved]
