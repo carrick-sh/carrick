@@ -2007,6 +2007,40 @@ pub fn drive_return_settlement<
     }
 }
 
+/// Settle the caller's MM's owed returns for a user-memory transfer whose
+/// next page lies in one (#3312), on either ISA: `ring` is the venue's
+/// settlement doorbell. The caller observed the MM's releases before this
+/// rings, so a [`carrick_core::mm::transaction::OwedSettlement::NotNow`]
+/// parks on a release it cannot miss. A holder answer means this MM's own
+/// returns settled; only a call that journals a return needs the shared
+/// table's other slots, and a transfer journals none.
+pub fn settle_owed_for_transfer<
+    G: ReservationGeometry,
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+>(
+    current: &CurrentTask,
+    spaces: SpaceAccess<'_, C>,
+    table: &carrick_core::mm::reservation::SharedReservations<LinuxReservationPolicy, G>,
+    slot: u32,
+    ring: impl FnOnce(&mut carrick_el1_abi::ReturnSettlementDoorbell),
+) -> carrick_core::mm::transaction::OwedSettlement {
+    use carrick_core::mm::transaction::OwedSettlement;
+    use carrick_el1_abi::PortalWaitCause as Wire;
+    match drive_return_settlement(current, spaces, table, slot, ring) {
+        SettlementProbe::Rerun | SettlementProbe::Holder(_) => OwedSettlement::Settled,
+        SettlementProbe::Park(cause) => OwedSettlement::NotNow(match cause {
+            SpaceWaitCause::Editor => Wire::Editor,
+            SpaceWaitCause::Reservations => Wire::Reservations,
+            SpaceWaitCause::PendingEdit => Wire::PendingEdit,
+            SpaceWaitCause::Gate => Wire::Gate,
+            SpaceWaitCause::Metadata => Wire::Metadata,
+            // The doorbell answers no prepared overlap.
+            SpaceWaitCause::PreparedOverlap => return OwedSettlement::Unavailable,
+        }),
+        SettlementProbe::Stale => OwedSettlement::Unavailable,
+    }
+}
+
 /// A file source a venue retained for one `mmap`, by the pages it gives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeFileSource {

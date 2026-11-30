@@ -367,6 +367,10 @@ pub fn select_transfer_hw(frame: &mut carrick_el1_abi::TrapFrame) {
                 }
             }
             TransferStep::Suspended => Err(MmError::Busy),
+            // A host-driven copy serves the host venue's MM, whose venue
+            // settles its owed returns before serving (#3312): an owed page
+            // here means the host served without settling, a stale request.
+            TransferStep::SettleOwed => Err(MmError::Stale),
             TransferStep::Complete => Err(MmError::Invalid),
         }
     };
