@@ -1837,6 +1837,17 @@ impl<'a> Stage1Editor<'a> {
             .invalidate(base, size, self.arena_source.as_deref_mut())
     }
 
+    /// [`PageTableManager::reserve_placeholder`]: the root's sparse mmap
+    /// arena, which no guest mapping owns yet (#3408).
+    pub fn reserve_placeholder(
+        &mut self,
+        base: u64,
+        size: usize,
+    ) -> Result<PageTableApplyOutcome, PageTableError> {
+        self.manager
+            .reserve_placeholder(base, size, self.arena_source.as_deref_mut())
+    }
+
     pub fn unmap_aliased(
         &mut self,
         base: u64,

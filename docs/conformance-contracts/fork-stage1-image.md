@@ -177,3 +177,21 @@ creates 16k children this way, and allocating a fresh image per fork produced
   `clock_gettime` never reaches the vDSO) and spends 5.5 microseconds per
   syscall against Docker's 0.69. No per-operation budget is violated there,
   so a contract for that class must budget the syscall round trip itself.
+
+A native fork child inherits no Carrick reservation placeholder (#3408). On
+AArch64 the root's sparse mmap arena is reserved with
+`reserve_placeholder`: invalid words tagged `SW_RESERVATION_PLACEHOLDER`
+that keep their identity output for the root's host process. Inherited, they
+made the child's backing probe read a foreign block, and its first anonymous
+`mmap` there left the ring as ENOSYS. Every other terminal edit drops the tag,
+so a guest `PROT_NONE` or a host mapping is never a placeholder; fork arming
+keeps it. The child gets no terminal for a placeholder and inherits every
+other absent word unchanged: an untouched `[heap]` or host-mapped page lies
+outside every reservation node, yet the child's COW write resolves through its
+retained output (dropping those SIGSEGVed the child, at 6423cd1fe).
+`owner_fork_child_drops_only_reservation_placeholders` (the production owner
+fork entry) was red on main and on 6423cd1fe;
+`x86_fork_child_inherits_every_absent_word` guards the x86 lane, which has no
+placeholder; `reserve_placeholder_tags_the_arena_and_every_other_edit_drops_the_tag`
+pins the encoding. `scripts/mutants/3408-fork-absent-terminal.sh` names the
+mutants they kill.

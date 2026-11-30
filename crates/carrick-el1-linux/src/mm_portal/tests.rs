@@ -2638,6 +2638,78 @@ pub(crate) fn owner_fork_child_has_live_private_cow_and_parent_stays_unchanged_o
     );
 }
 
+/// #3408: the root's sparse mmap arena is reserved as tagged placeholders,
+/// invalid words only the root's own host process replaces. A native child
+/// has no such path, so it inherits none: its backing probe read them as a
+/// foreign block, and its anonymous `mmap` there left the ring as ENOSYS.
+/// Every other absent word is inherited as it is. An untouched `[heap]` or
+/// host-mapped page lies outside every reservation node, yet the child's COW
+/// write resolves through its retained output (dropping it SIGSEGVed the
+/// child on HVF).
+#[test]
+fn owner_fork_child_drops_only_reservation_placeholders() {
+    // A live user block or page, invalidated: VALID clear, nG set, the
+    // output retained.
+    const BLOCK: u64 = 1 | (1 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54);
+    // `SW_RESERVATION_PLACEHOLDER`, as `reserve_placeholder` sets it (the
+    // mmu-core witness pins the bit).
+    const PLACEHOLDER: u64 = 1 << 62;
+    let invalid = |output: u64, flags: u64| (output | flags) & !1 | (1 << 11);
+    let region = Region::new();
+    let spaces = AddressSpaces::new();
+    let parent = admit(&region, &spaces, 77, ROOT, 2, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::new(1).unwrap(), region.table(), &spaces, &view);
+    let parent_tables = Tables::new(ROOT, IPA, 2);
+    // L1[2] and L2[64]: whole 1 GiB and 2 MiB placeholders past every
+    // mapping. L2[65]: an untagged absent 2 MiB word past every mapping (an
+    // untouched heap span). L3[1]: an untagged absent page of the imported
+    // mapping `[VA, VA + 8 KiB)`. L3[2]: a guest PROT_NONE page beside it,
+    // L3[3]: what is left of a placeholder block the host split there.
+    let gib = invalid(2 << 30, BLOCK) | PLACEHOLDER;
+    let two_mib = invalid(VA + (64 << 21), BLOCK) | PLACEHOLDER;
+    let heap = invalid(VA + (65 << 21), BLOCK);
+    let mapped = invalid(IPA + 4096, RW);
+    let prot_none = invalid(VA + 2 * 4096, RW);
+    let split = invalid(VA + 3 * 4096, RW) | PLACEHOLDER;
+    let words = [
+        (512 + 2, gib),
+        (1024 + 64, two_mib),
+        (1024 + 65, heap),
+        (1536 + 1, mapped),
+        (1536 + 2, prot_none),
+        (1536 + 3, split),
+    ];
+    for (index, word) in words {
+        parent_tables.words[index].store(word, Ordering::Relaxed);
+    }
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
+    let arenas = [&parent_tables, &child, &supply];
+    let fork_words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let plan = portal.census_fork(request, &fork_words, 0).unwrap();
+    let plan = portal
+        .prepare_fork(request, plan, &fork_words, no_cow(), 0)
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &fork_words, 0).unwrap();
+    let child_word = |index: usize| child.words[index].load(Ordering::Acquire);
+    assert_eq!(child_word(512 + 2), 0, "1 GiB placeholder");
+    assert_eq!(child_word(1024 + 64), 0, "2 MiB placeholder");
+    assert_eq!(child_word(1536 + 3), 0, "split placeholder page");
+    assert_eq!(child_word(1024 + 65), heap, "an untouched heap span");
+    assert_eq!(child_word(1536 + 1), mapped, "a mapped absent page");
+    assert_eq!(child_word(1536 + 2), prot_none, "a guest PROT_NONE page");
+    // The parent keeps every word: its host process still owns the arena.
+    for (index, word) in words {
+        assert_eq!(parent_tables.words[index].load(Ordering::Acquire), word);
+    }
+    unpublished.abort(&portal, &fork_words, 0).unwrap();
+}
+
 #[test]
 fn owner_fork_refuses_stale_unchanged_shared_leaf_during_custody() {
     let region = Region::new();

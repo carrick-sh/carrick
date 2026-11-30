@@ -1489,8 +1489,10 @@ fn prepare_global_exec_plan_for_arena(
             ))
         })?;
     }
+    // Placeholders, not guest PROT_NONE: no mapping owns the arena yet
+    // (#3408). A ring-owned image clears them below.
     page_tables
-        .set_prot_none(
+        .reserve_placeholder(
             crate::memory::LINUX_MMAP_BASE,
             crate::memory::mmap_arena_size() as usize,
             None,

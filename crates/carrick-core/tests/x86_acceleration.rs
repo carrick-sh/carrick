@@ -450,6 +450,77 @@ mod fork_cow {
         }
     }
 
+    /// #3408, the x86 lane: x86 address spaces have no Carrick reservation
+    /// placeholder (`OwnerForkMmu::is_reservation_placeholder` is `false`), so
+    /// a native child inherits every absent, unowned word as it is, inside a
+    /// mapping or past every one. An untouched heap span is such a word, and
+    /// the child's first write resolves through it. Bit 62, the AArch64
+    /// placeholder tag, means nothing here.
+    #[test]
+    fn x86_fork_child_inherits_every_absent_word() {
+        use carrick_core::mm::fork::{ForkCensus, census_table};
+        let request = sample_request(1);
+        let words = TestMemory::new();
+        let [root, pdpt, pd] = [0x10_0000, 0x10_1000, 0x10_2000];
+        let flags = PRESENT | WRITE | USER;
+        words.store(root, pdpt | flags);
+        words.store(pdpt, pd | flags);
+        // PDPT[2]: a 1 GiB not-present huge word with bit 62; PD[64] and
+        // PD[1]: 2 MiB ones, the second inside a mapping that starts in it.
+        let gib = (2 << 30) | WRITE | USER | HUGE | (1 << 62);
+        let unmapped = (64 << 21) | WRITE | USER | HUGE;
+        let mapped = (1 << 21) | WRITE | USER | HUGE;
+        words.store(pdpt + 2 * 8, gib);
+        words.store(pd + 64 * 8, unmapped);
+        words.store(pd + 8, mapped);
+        let mapping = |start: u64| Mapping {
+            range: ReservationRange::new(start, start + 4096).unwrap(),
+            protection: ReservationProtection::READ_WRITE,
+            anonymous: true,
+            flags: ReservationNodeFlags::PRIVATE,
+            generation: ReservationGeneration::new(1).unwrap(),
+            host_backing: None,
+        };
+        let mappings = vec![mapping((1 << 21) + 4096)];
+        let mut census = ForkCensus {
+            child: 0,
+            parent: 0,
+            live: 0,
+            custody: 0,
+        };
+        census_table::<X86Mmu, _, _>(&LinuxForkPolicy, &words, &mappings, root, 0, 0, &mut census)
+            .unwrap();
+        let mut scratch = ForkScratch::new(request, mappings.len()).unwrap();
+        scratch.mappings = mappings;
+        copy_table::<X86Mmu, _, _>(
+            &LinuxForkPolicy,
+            &words,
+            request,
+            &mut scratch,
+            ForkTableCursor {
+                table: root,
+                level: 0,
+                base: 0,
+                child_offset: 0,
+            },
+        )
+        .unwrap();
+        let mask = carrick_mmu_core::x86::descriptor_txn::ADDRESS;
+        let offset = |word: u64| ((word & mask) - request.child_tables.base) as usize / 8;
+        let child_pdpt = offset(scratch.child[0]);
+        let child_pd = offset(scratch.child[child_pdpt]);
+        assert_eq!(scratch.child[child_pdpt + 2], gib, "an unmapped 1 GiB word");
+        assert_eq!(
+            scratch.child[child_pd + 64],
+            unmapped,
+            "an unmapped 2 MiB word"
+        );
+        assert_eq!(scratch.child[child_pd + 1], mapped, "a mapped absent word");
+        assert!(scratch.edits.is_empty(), "the parent keeps every word");
+        assert_eq!(scratch.child_used, census.child);
+        assert_eq!(census.custody, 0);
+    }
+
     #[test]
     fn x86_fork_clones_private_upper_branch_and_keeps_supervisor_sharing() {
         use carrick_core::mm::fork::{ForkCensus, census_table};

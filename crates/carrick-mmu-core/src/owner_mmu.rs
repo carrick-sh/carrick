@@ -75,6 +75,12 @@ pub trait OwnerForkMmu: OwnerMmu {
     fn is_user(word: u64) -> bool;
     fn is_retired(word: u64) -> bool;
     fn is_absent_unowned(word: u64) -> bool;
+    /// A Carrick reservation placeholder: an absent word no guest mapping
+    /// owns, which a native fork child does not inherit (#3408). ISAs whose
+    /// address spaces have none answer `false`.
+    fn is_reservation_placeholder(_word: u64) -> bool {
+        false
+    }
     fn is_owned_resident(word: u64) -> bool;
     fn is_writable_user(word: u64) -> bool;
     fn is_executable_control(word: u64) -> bool;

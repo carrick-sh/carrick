@@ -253,6 +253,23 @@ pub fn terminal_descriptor_is_relink_staged(descriptor: u64) -> bool {
     descriptor & (VALID | SW_RELINK_STAGED) == SW_RELINK_STAGED
 }
 
+/// A Carrick reservation placeholder (#3408): an invalid, untagged terminal
+/// that [`PageTableManager::reserve_placeholder`] left over a root's sparse
+/// mmap arena. It keeps its identity output only for the root's own host
+/// process, whose `mmap` replaces it; no guest mapping owns it. Every other
+/// edit of the terminal drops the tag, so a guest `PROT_NONE` (or any host
+/// mapping) there is never a placeholder. Only an invalid word carries it
+/// (bits 62:59 are PBHA on a valid one).
+const SW_RESERVATION_PLACEHOLDER: u64 = 1 << 62;
+
+/// Whether `descriptor` is a Carrick reservation placeholder: no guest
+/// mapping and no EL1 custody, so a native fork child inherits nothing for it.
+pub fn terminal_descriptor_is_reservation_placeholder(descriptor: u64) -> bool {
+    descriptor
+        & (VALID | SW_EL1_PRIVATE | SW_RETIRED | SW_RELINK_STAGED | SW_RESERVATION_PLACEHOLDER)
+        == SW_RESERVATION_PLACEHOLDER
+}
+
 /// An aarch64 terminal leaf word that no move holds staged (#3232). Only
 /// [`StableLeaf::read`] mints one outside this crate, so a reader holding a
 /// `LeafWord` holds a settled leaf.
@@ -1500,6 +1517,19 @@ pub(crate) fn pt_terminal_edit(
     level: usize,
     block_start: u64,
 ) -> Option<u64> {
+    if desc & SW_RESERVATION_PLACEHOLDER != 0 && desc & VALID == 0 {
+        // Fork arming restricts guest mappings, and a placeholder is none.
+        // Any other edit makes the span a mapping's: it loses the tag even
+        // when the untagged word already satisfies the edit.
+        if matches!(op, PtOp::ForkReadOnly) {
+            return None;
+        }
+        let untagged = desc & !SW_RESERVATION_PLACEHOLDER;
+        return Some(
+            pt_terminal_edit(asid_scoped_leaves, op, untagged, level, block_start)
+                .unwrap_or(untagged),
+        );
+    }
     let empty = !PageTableManager::records_output(desc, level);
     let tagged = match op {
         PtOp::ReadWrite { exec } => private_permission_tags(desc & !SW_EL1_COW, true, exec),
@@ -6070,6 +6100,51 @@ impl PageTableManager {
         Ok(())
     }
 
+    /// Reserve `[va, va+len)` as Carrick placeholders: invalidate it like
+    /// [`Self::set_prot_none`], then tag every untagged, unretired terminal
+    /// there [`terminal_descriptor_is_reservation_placeholder`]. Only the root's
+    /// sparse mmap arena is reserved this way; its words keep their identity
+    /// output for the root's host process, and a native fork child inherits
+    /// none of them (#3408). Covering terminals are tagged whole; only a
+    /// boundary block is split. A tag on an invalid word needs no TLB
+    /// maintenance.
+    pub fn reserve_placeholder(
+        &mut self,
+        va: u64,
+        len: usize,
+        source: Option<&mut dyn TableArenaSource>,
+    ) -> Result<PageTableApplyOutcome, PageTableError> {
+        let mut outcome = self.set_prot_none(va, len, source)?;
+        let end = va
+            .checked_add(len as u64)
+            .ok_or(PageTableError::BadAddress)?;
+        let mut current = va;
+        while current < end {
+            let (location, level) = self.leaf_offset(current, false, None)?;
+            let descriptor = self.read_desc(location)?;
+            let (span, mask) = Self::level_span(level);
+            let start = current & mask;
+            let next = start.checked_add(span).ok_or(PageTableError::BadAddress)?;
+            if descriptor == 0 || descriptor & VALID != 0 {
+                current = next.min(end);
+            } else if current == start && next <= end || level == 3 {
+                if el1_private_leaf_state(descriptor) == El1PrivateLeafState::Unowned
+                    && !terminal_descriptor_is_retired(descriptor)
+                    && !terminal_descriptor_is_relink_staged(descriptor)
+                    && descriptor & SW_RESERVATION_PLACEHOLDER == 0
+                {
+                    self.write_desc(location, descriptor | SW_RESERVATION_PLACEHOLDER)?;
+                    outcome.changed = true;
+                }
+                current = next.min(end);
+            } else {
+                self.split_block(location, level, None)?;
+                outcome.changed = true;
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Live physical outputs within a semantic VMA. A reservation can contain
     /// pristine pages with retired predecessor outputs; those pages have no
     /// backing to protect or inherit. Walk covering terminals, not every page
@@ -8907,6 +8982,54 @@ mod tests {
             mgr.is_valid(va.wrapping_sub(0x1000)),
             "prev page stays mapped"
         );
+    }
+
+    /// #3408: the root's sparse arena is reserved as tagged placeholders,
+    /// and every edit except fork arming makes a span a mapping's again.
+    #[test]
+    fn reserve_placeholder_tags_the_arena_and_every_other_edit_drops_the_tag() {
+        // The owner-fork witness in carrick-el1-linux builds this bit by hand.
+        assert_eq!(SW_RESERVATION_PLACEHOLDER, 1 << 62);
+        let mut mgr = manager();
+        let base = LINUX_MMAP_BASE;
+        let len = 0x40_0000;
+        let word = |mgr: &PageTableManager, va: u64| terminal_descriptor(mgr.debug_walk(va));
+        let placeholder = |mgr: &PageTableManager, va: u64| {
+            terminal_descriptor_is_reservation_placeholder(word(mgr, va))
+        };
+        assert!(mgr.is_valid(base + len), "the arena starts mapped");
+        mgr.reserve_placeholder(base, len as usize, None)
+            .expect("reserve");
+        for va in [base, base + 0x20_0000, base + len - 0x1000] {
+            assert!(placeholder(&mgr, va), "{va:#x}: {:#x}", word(&mgr, va));
+            assert!(!mgr.is_valid(va));
+        }
+        assert!(mgr.is_valid(base + len), "past the range stays mapped");
+        assert!(!placeholder(&mgr, base + len));
+        // Reserving again changes nothing.
+        let before = word(&mgr, base);
+        mgr.reserve_placeholder(base, len as usize, None)
+            .expect("reserve again");
+        assert_eq!(word(&mgr, base), before);
+        // A guest PROT_NONE page: no longer a placeholder; its neighbours are.
+        mgr.set_prot_none(base + 0x1000, 0x1000, None).unwrap();
+        assert!(!placeholder(&mgr, base + 0x1000));
+        assert_eq!(word(&mgr, base + 0x1000) & VALID, 0);
+        assert!(placeholder(&mgr, base));
+        assert!(placeholder(&mgr, base + 0x2000));
+        // A host mapping: valid and untagged.
+        mgr.set_rw(base + 0x20_0000, 0x1000, false, None).unwrap();
+        assert!(mgr.is_valid(base + 0x20_0000));
+        assert_eq!(word(&mgr, base + 0x20_0000) & SW_RESERVATION_PLACEHOLDER, 0);
+        assert!(placeholder(&mgr, base + 0x20_1000));
+        // munmap: retired, not a placeholder.
+        mgr.apply(base + 0x3000, 0x1000, PtOp::Retire, None)
+            .unwrap();
+        assert!(terminal_descriptor_is_retired(word(&mgr, base + 0x3000)));
+        assert!(!placeholder(&mgr, base + 0x3000));
+        // Fork arming restricts mappings only: a placeholder keeps its tag.
+        mgr.set_fork_readonly(base + 0x4000, 0x1000, None).unwrap();
+        assert!(placeholder(&mgr, base + 0x4000));
     }
 
     #[test]
