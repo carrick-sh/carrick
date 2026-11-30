@@ -1,0 +1,38 @@
+schema_version = 1
+id = "kernel.native.fault-selection"
+title = "A native fault's supply selection travels with its request, and an unselected supply is answered by type, never a forwarded SIGSEGV"
+guest_surfaces = [
+  "kernel:el1_fault_entry",
+  "kernel:native_service",
+  "isa:aarch64",
+  "isa:x86_64",
+  "vmm:hvf",
+  "vmm:kvm",
+]
+semantic_authority = [
+  "man 7 signal / man 2 sigaction: SIGSEGV is delivered only for an invalid memory reference; SEGV_MAPERR means no mapping covers the address and SEGV_ACCERR means the mapping refuses the access. A copy-on-write write to a private writable mapping is never a SIGSEGV.",
+  "AGENTS.md: contention is 'not now' (enrol on the release, probe once), and only a broken invariant is fatal; authority follows the execution lane, never a CPU.",
+  "The carrick-model fault_selection_custody protocol (#3398): a selection is a linear value minted on the CPU lane, moved into the request's reply before the thread leaves the CPU, withdrawn on every exit that does not park, reselected by the re-dispatched operation, and taken once from the reply.",
+]
+fixture = "carrick-el1-linux::native_process_runtime::host_test_support"
+scale_points = [2]
+rationale = "#3393: go-hello on HVF took SIGSEGV(SEGV_ACCERR) on valid writable memory because a sibling's COW selection was left on the CPU lane and the next fault on that lane went to the host unselected, where refuse() answered it with the hardware cause. The fix moves the selection into the request's own reply (the earlier commits of #3398), withdraws it on every contended or abandoned IPC copy (P0-3), and types every unselected step through carrick_core_abi::service::refusal::ServiceRefusal (P0-4): the owner's wait is not now, the root's own refusal of the window is a guest fault with the root's cause (Linux SIGSEGV), and every other step ends the run as a broken invariant. No CPU's lane is read by a service. Cost: one reply allocation per selected fault, reserved before an IPC copy can select; no new loop."
+structural_budgets = []
+
+[bindings]
+vm_free = [
+  "carrick-el1-linux::native_process_runtime::host_test_support::{arm_ipc_copy_selection_contention_withdraws_and_reselects,x86_ipc_copy_selection_contention_withdraws_and_reselects} (P0-3: the shipping copy refusal selects on the lane, meets the record's own retained wait, withdraws and retires its sequence, and the re-dispatched copy selects a fresh sequence into its reply; both ISAs)",
+  "carrick-el1::fault::tests::{unselected_cow_supply_control_selects_on_an_idle_lane,unselected_cow_supply_on_an_occupied_lane_is_a_broken_invariant,unselected_cow_supply_without_a_carrier_is_a_broken_invariant,cow_supply_steps_answer_by_type} (P0-4: the shared fault policy, ARM EL1 and x86 CPL0, never forwards an unselected COW supply)",
+  "carrick-el1-linux::aarch64_process_tests::native_fault_supply_tests (a parked fault request leaves its CPU lane idle; the selection moves exactly)",
+  "carrick-core-abi::service::refusal::tests::{only_a_broken_invariant_is_fatal,broken_reason_codes_are_distinct_and_stable}",
+  "carrick-x86-cpl0-host::cpl0_boot::forward_execution_tests::service_native_notice_treats_raced_window_publication_as_supplied (x86 intake reads the reply's selection, including a file-backed window)",
+  "carrick-model::fault_selection_custody (the protocol and its rejecting mutants)",
+]
+
+[bindings.unresolved]
+embed_structural = "No embed fixture counts selections yet: the structural claim (a lane holds a selection only while its thread runs there) is asserted by the VM-free witnesses above on the production entry points."
+embed_timing = "No timing claim: the change adds one reply reservation per selected IPC copy refusal and no loop."
+signed = "HVF go-hello x9 on the PR head runs on the director Mac (requested on #3398); the HVF intake hunks are compile-checked here."
+kvm = "just test-kvm on the PR head runs on the hosted x86 KVM dispatch (requested on #3398)."
+docker = "The guest-visible claim (no SIGSEGV on a valid COW write under sibling faults) is the go-hello row against the Docker oracle, which the signed run covers."
+fork_gate = "The ring's fork gate (MmPortalSlots::has_outstanding_transfer) still reads lanes and portal slots only, not bound replies (the model's ForkSeesLanesOnly); tracked as a follow-up on #3398."

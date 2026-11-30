@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# #3398 claim -> witness -> mutant runner. Each mutant edits one production
+# site, runs the witnesses that claim it, and must make at least one fail.
+# Prints "KILLED <name>" or "SURVIVED <name>"; exits non-zero on a survivor.
+# Run from the repository root on a clean tree; restores every file it edits.
+set -u
+cd "$(git rev-parse --show-toplevel)"
+LOG=${MUTANT_LOG:-/tmp/3398-mutants.log}
+: > "$LOG"
+survivors=0
+
+mutate() {
+  local name=$1 file=$2 test_crate=$3 filter=$4 old=$5 new=$6
+  python3 - "$file" "$old" "$new" <<'EOF' || { echo "APPLY-FAILED $name"; survivors=$((survivors+1)); return; }
+import sys
+path, old, new = sys.argv[1:4]
+s = open(path).read()
+if s.count(old) != 1:
+    sys.exit(f"{path}: {s.count(old)} matches")
+open(path, 'w').write(s.replace(old, new))
+EOF
+  echo "=== $name" >> "$LOG"
+  if cargo test -q -p "$test_crate" --lib -- --test-threads=1 $filter >> "$LOG" 2>&1; then
+    echo "SURVIVED $name"; survivors=$((survivors+1))
+  else
+    echo "KILLED $name"
+  fi
+  git checkout -- "$file"
+}
+
+SVC=crates/carrick-el1-linux/src/native_process_runtime/service.rs
+NPR=crates/carrick-el1-linux/src/native_process_runtime.rs
+FAULT=crates/carrick-el1/src/fault.rs
+P03="ipc_copy_selection_contention_withdraws_and_reselects"
+
+# P0-3: the adapter's contention keeps its selection on the lane.
+mutate KeepOnBusy $SVC carrick-el1-linux "$P03" \
+'            Err(error) => {
+                self.cancel_unpublished_fault(operation, fault_sequence);
+                return Err(error);
+            }' \
+'            Err(error) => {
+                if !matches!(error, NativeProcessError::Busy) {
+                    self.cancel_unpublished_fault(operation, fault_sequence);
+                }
+                return Err(error);
+            }'
+
+# P0-3: the contended drain keeps the old sequence owed.
+mutate RetryOldSequence $NPR carrick-el1-linux "$P03" \
+'        let preparation = *preparation;
+        match self.begin_adapter_service(' \
+'        let preparation = *preparation;
+        let kept = (preparation.service, preparation.sequence, preparation.identity);
+        self.adapter_ready = Some(Box::new(service::AdapterPreparation {
+            service: kept.0,
+            sequence: kept.1,
+            identity: kept.2,
+            reply: None,
+        }));
+        match self.begin_adapter_service('
+
+# P0-3: the copy does not reserve its reply before it selects.
+mutate ReplyNotReserved $NPR carrick-el1-linux "$P03" \
+'            Some(sequence),
+            Some(reply.zeroed()),
+        );' \
+'            Some(sequence),
+            None,
+        );'
+
+# P0-4: a broken invariant is forwarded instead of ending the run.
+mutate ForwardBroken $FAULT carrick-el1 "unselected_cow_supply" \
+'                                ServiceRefusal::Broken(reason) => fault_supply_broken(reason),' \
+'                                ServiceRefusal::Broken(_) => {}'
+
+# P0-4: an occupied lane is treated as contention.
+mutate OccupiedLaneNotNow $FAULT carrick-el1 "unselected_cow_supply cow_supply_steps_answer_by_type" \
+'            Self::Publish { .. } => broken(Broken::FaultSupplyLaneOccupied),' \
+'            Self::Publish { .. } => ServiceRefusal::Rerun,'
+
+# P0-4: the window's Linux cause is the syndrome's, not the root's.
+mutate WindowCauseSwapped $FAULT carrick-el1 "cow_supply_steps_answer_by_type" \
+'            MmError::Fault if mapped => Self::Access,
+            MmError::Fault => Self::Unmapped,' \
+'            MmError::Fault => Self::Access,'
+
+echo "survivors: $survivors (log $LOG)"
+exit $survivors
