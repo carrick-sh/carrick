@@ -498,12 +498,13 @@ unsafe impl carrick_hal::retained_metadata::RetainedMetadataBacking for SharedBa
 /// The reservation provider's metadata access on the soft carrier, against
 /// a vCPU whose `run` holds the stage-2 borrow while it executes guest code:
 /// - mapping a bank must edit stage 2, so it meets the running vCPU's borrow
-///   once ("not now"), kicks the vCPU out of `run`, and maps once the borrow
-///   is released, never refusing `Busy`;
+///   once ("not now"), asks the vCPU to hand it on at a block boundary, and
+///   maps once the borrow is released, never refusing `Busy`. The hand-off
+///   stays inside the vCPU's `run` (#3392: it is not a kick);
 /// - a pin reads only the grant records, so it succeeds while the vCPU runs
 ///   again, holding the borrow, with no wait;
 /// - retiring the bank must unmap its window, so it waits out the vCPU's
-///   borrow the same way, once.
+///   borrow the same way, once. Only the final kick ends the run.
 #[test]
 fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
     use carrick_el1_abi::{MetadataExtentResolver as _, PinnedMetadataExtent as _};
@@ -511,7 +512,7 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
         RetainedMetadataExtent as _, RetainedMetadataMapper as _,
     };
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Condvar, mpsc};
+    use std::sync::{Arc, Condvar};
 
     let _carrier_lock = lock_soft_carrier_test();
     let armed = Arc::new(AtomicBool::new(false));
@@ -530,7 +531,7 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
     assert_eq!(access.contended_stage2_borrows(), 0);
     let root = engine.backend().carrier_maintenance_root().unwrap();
     let returned = Arc::new(AtomicU32::new(0));
-    let (mapped_tx, mapped_rx) = mpsc::channel::<()>();
+    let kick = engine.backend().kick_handle();
 
     let wait_entered = |runs: u32| {
         let (count, cv) = &*entered;
@@ -540,18 +541,24 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
         }
     };
 
-    let (exits, contended) = std::thread::scope(|scope| {
+    let (exit, contended) = std::thread::scope(|scope| {
         let mapper = scope.spawn(|| {
-            // Owned here, so a failed map ends the main thread's wait too.
-            let mapped_tx = mapped_tx;
+            // Whatever happens here, end the vCPU's run on the way out.
+            struct EndRun<'a>(&'a carrick_softcpu_aarch64_host::SoftKickHandle);
+            impl Drop for EndRun<'_> {
+                fn drop(&mut self) {
+                    carrick_hal::VcpuKick::kick(self.0);
+                }
+            }
+            let _end = EndRun(&kick);
             // The vCPU is executing guest code: its run holds the borrow.
             wait_entered(1);
             let mapping = access
                 .map_retained(Arc::new(SharedBacking::new(0x4000)))
                 .expect("mapping a bank waits out the running vCPU's borrow, never Busy");
             let after_map = engine_contended(&access);
-            mapped_tx.send(()).unwrap();
-            // The vCPU runs again, holding the borrow.
+            // The same run takes the borrow back and executes again.
+            armed.store(true, Ordering::Release);
             wait_entered(2);
             let pin = mapping.pin().expect("pin beside the running vCPU");
             let extent = pin.extent();
@@ -561,8 +568,8 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
             assert_eq!(resolved.host_base(), pin.host_base());
             assert_eq!(
                 returned.load(Ordering::Acquire),
-                1,
-                "the pins were taken while the second run still held the borrow"
+                0,
+                "the hand-off stayed inside the vCPU's run, which never returned"
             );
             let after_pins = engine_contended(&access);
             drop((pin, resolved));
@@ -583,24 +590,15 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
             .unwrap();
         vcpu.set_reg(Reg::Pc, el1_idle_entry_va()).unwrap();
         vcpu.set_reg(Reg::Pstate, 0x3c5).unwrap();
-        let mut exits = Vec::new();
-        for run in 0..2 {
-            if run == 1 {
-                // Re-enter only once the bank is mapped.
-                mapped_rx.recv().unwrap();
-            }
-            armed.store(true, Ordering::Release);
-            exits.push(vcpu.run().map_err(|e| format!("{e:?}")));
-            returned.fetch_add(1, Ordering::AcqRel);
-        }
-        (exits, mapper.join().unwrap())
+        armed.store(true, Ordering::Release);
+        let exit = vcpu.run().map_err(|e| format!("{e:?}"));
+        returned.fetch_add(1, Ordering::AcqRel);
+        (exit, mapper.join().unwrap())
     });
-    for exit in &exits {
-        assert!(
-            matches!(exit, Ok(Aarch64Exit::Kicked)),
-            "each wait kicked the running vCPU out of run: {exits:?}"
-        );
-    }
+    assert!(
+        matches!(exit, Ok(Aarch64Exit::Kicked)),
+        "only the final kick ended the running vCPU's run: {exit:?}"
+    );
     assert_eq!(
         contended,
         (1, 1, 2),
