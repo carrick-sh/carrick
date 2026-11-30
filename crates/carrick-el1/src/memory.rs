@@ -2931,6 +2931,42 @@ pub fn try_serve_mprotect<E: AnonymousPermissionEditor>(
 
 #[cfg(test)]
 mod tests {
+    /// #3312: every refusal an owed return's settlement can meet is a
+    /// broken invariant with its own stable code, never contention or a
+    /// guest answer: both venues end the run with it.
+    #[test]
+    fn owed_terminal_refusals_are_broken_invariants() {
+        use carrick_core_abi::service::refusal::{BrokenReason, ServiceRefusal};
+        for (refusal, reason, code) in [
+            (
+                OwedTerminalRefusal::BadRange,
+                BrokenReason::OwedReturnBadRange,
+                12,
+            ),
+            (
+                OwedTerminalRefusal::Unreadable,
+                BrokenReason::OwedReturnUnreadable,
+                11,
+            ),
+            (
+                OwedTerminalRefusal::LiveTerminal {
+                    owed_va: 0x60_0000_0000,
+                    owed_len: 0x1_0000,
+                    at: 0x60_0000_0000,
+                    level: 3,
+                    descriptor: 0x0360_009b_4021_0f43,
+                },
+                BrokenReason::OwedReturnLiveTerminal,
+                10,
+            ),
+        ] {
+            assert_eq!(refusal.broken(), reason);
+            assert_eq!(refusal.broken().code(), code);
+            assert!(ServiceRefusal::Broken(refusal.broken()).is_fatal());
+        }
+        assert_eq!(BrokenReason::OwedReturnChangedUnderExclusion.code(), 13);
+    }
+
     #[test]
     fn x86_private_classifier_regression() {
         use carrick_mmu_core::x86::descriptor_txn::{PREPARED, PRESENT, PRIVATE, RETIRED};

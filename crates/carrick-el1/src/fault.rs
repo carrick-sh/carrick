@@ -2789,6 +2789,182 @@ mod tests {
         );
     }
 
+    /// What the test doorbell answers, standing in for the carrier.
+    #[derive(Clone, Copy)]
+    enum SettleAnswer {
+        Settled,
+        Holder,
+        Editor,
+        Stale,
+    }
+
+    /// #3312: a first touch of a page its MM's discard left owed rings the
+    /// settlement doorbell, exactly once, and never selects a supply over
+    /// the retired leaf. The carrier's answer decides the rest: a settled MM
+    /// (or one whose own returns settled before a holder answer) reruns the
+    /// access; contention parks the fault on the owner's release; a gone MM
+    /// is unavailable. Both ISAs' fault entries.
+    fn owed_page_fault_settles_before_supply(x86: bool, answer: SettleAnswer) {
+        use crate::memory::reservations::Decision;
+        use carrick_el1_abi::{
+            ReservationBackingReceipt, ReservationCompletion, ReservationMm, ReservationRange,
+            SettlementDoorbellReply,
+        };
+        const MM: u64 = 81;
+        const BASE: u64 = 0x4000_0000;
+        const VA: u64 = BASE + 0x5000;
+        let spaces = published_space(MM, 0x8800_0000);
+        let roots = admitted_root(&spaces, MM, &[(BASE, 0x10000, 3)]);
+        let raw = ReservationMm::new(MM).unwrap();
+        let index = spaces.find(MM).unwrap().index();
+        {
+            // MADV_DONTNEED of [BASE+0x4000, BASE+0x8000): the node stays,
+            // the range is owed until the carrier settles it.
+            let mut model = roots.lock(index, raw).unwrap();
+            let Ok(Decision::Work(request)) =
+                model.discard_range(ReservationRange::new(BASE + 0x4000, BASE + 0x8000).unwrap())
+            else {
+                panic!("a discard of resident memory is a transaction");
+            };
+            let slot = model.reserve_return(request.range).unwrap();
+            // SAFETY: this VM-free test models completed descriptor retirement.
+            let completion = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete_deferring_return(completion, slot).unwrap();
+            assert!(model.owed_return_at(VA));
+        }
+        let task = CurrentTask::new();
+        task.mm.key.store(MM, Ordering::Release);
+        let slots = unsafe {
+            let ptr = std::alloc::alloc_zeroed(std::alloc::Layout::new::<
+                carrick_el1_abi::MmPortalSlots,
+            >());
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr.cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(slots.bind_carrier(NonZeroU64::new(9).unwrap()));
+        let rings = core::cell::Cell::new(0u32);
+        let ring = |record: &mut carrick_el1_abi::ReturnSettlementDoorbell| {
+            rings.set(rings.get() + 1);
+            let (mm, claim) = record.decode().expect("the ring names its claim");
+            assert_eq!(mm, raw);
+            // The carrier's epilogue releases the claim whatever it answers.
+            assert!(roots.release_return_settlement(claim));
+            match answer {
+                SettleAnswer::Settled => record.answer(SettlementDoorbellReply::Settled),
+                SettleAnswer::Holder => {
+                    record.answer(carrick_el1_abi::SettlementDoorbellAnswer::Holder(
+                        carrick_el1_abi::HolderWait::new(
+                            ReservationMm::new(MM + 1).unwrap(),
+                            carrick_el1_abi::HolderRefusal::Reservations,
+                            1,
+                        ),
+                    ))
+                }
+                SettleAnswer::Editor => record.answer(SettlementDoorbellReply::Editor),
+                SettleAnswer::Stale => record.answer(SettlementDoorbellReply::Stale),
+            }
+        };
+        let supply = OwnerFaultSupply::new(&slots).with_settlement(&ring);
+        let residency = carrick_el1_abi::FrameGrantResidencyTable::new();
+        let mut resolver = RetiredResidencyResolver {
+            descriptor: 0,
+            selections: 0,
+        };
+        let prepared = Some(PreparedFaultPath::<_> {
+            residency: &residency,
+            resolver: &mut resolver,
+            roots: Some(&roots),
+            file_slots: None,
+        });
+        let action = if x86 {
+            dispatch_x86_fault_with_prepared(
+                carrick_guest_arch::CpuId::new(0),
+                carrick_guest_arch::FaultInfo {
+                    address: carrick_guest_arch::UserVa::new(VA),
+                    access: carrick_guest_arch::Access::Write,
+                    cause: carrick_guest_arch::FaultCause::Translation,
+                },
+                &Counters::default(),
+                &task,
+                SpaceAccess::source_free(&spaces),
+                FaultSupply::Owner(&supply),
+                prepared,
+                &mut NoopCowResolver,
+            )
+        } else {
+            dispatch_fault_with_prepared(
+                &mut write_translation_fault(0, VA),
+                &Counters::default(),
+                &[task],
+                SpaceAccess::source_free(&spaces),
+                FaultSupply::Owner(&supply),
+                prepared,
+                &mut NoopCowResolver,
+            )
+        };
+        assert_eq!(
+            rings.get(),
+            1,
+            "the owed page rings the doorbell exactly once"
+        );
+        assert_eq!(
+            resolver.selections, 0,
+            "no supply is selected over the owed leaf"
+        );
+        assert!(
+            slots
+                .grant(0)
+                .unwrap()
+                .pending_fault_selection(MM, VA)
+                .is_none()
+        );
+        match answer {
+            SettleAnswer::Settled | SettleAnswer::Holder => {
+                assert_eq!(action, Action::Served, "the settled MM reruns the access");
+            }
+            // With no owner handle, contention has no release to enrol on
+            // in this VM-free fixture; it and a gone MM are unavailable.
+            SettleAnswer::Editor | SettleAnswer::Stale => {
+                assert_eq!(action, Action::Forward);
+                assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Unavailable);
+            }
+        }
+    }
+
+    #[test]
+    fn arm_owed_page_fault_settles_before_supply() {
+        for answer in [
+            SettleAnswer::Settled,
+            SettleAnswer::Holder,
+            SettleAnswer::Editor,
+            SettleAnswer::Stale,
+        ] {
+            owed_page_fault_settles_before_supply(false, answer);
+        }
+    }
+
+    #[test]
+    fn x86_owed_page_fault_settles_before_supply() {
+        for answer in [
+            SettleAnswer::Settled,
+            SettleAnswer::Holder,
+            SettleAnswer::Editor,
+            SettleAnswer::Stale,
+        ] {
+            owed_page_fault_settles_before_supply(true, answer);
+        }
+    }
+
     #[test]
     fn arm_retired_leaf_with_stale_residency_selects_fresh_owner_grant() {
         retired_leaf_with_stale_residency_selects_fresh_owner_grant(false);
