@@ -776,6 +776,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         service: &mut S,
     ) -> Result<(), NativeFailure> {
         let member = self.zone.record(record.id);
+        #[cfg(test)]
+        let _stop = super::host_test_support::CancelStop(self, record);
         // The link's owner decides the pairing (the model's
         // `CancelPairsOwnerTokenWithLink`): under `SERVICE_PARK` the link is
         // the service's, even when it parks on the queue its owner's
@@ -2950,6 +2952,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .root_generation(),
             );
         }
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Began,
+            self.runtime,
+            self.record,
+        );
         // The service parks by its link alone (#3368 P1): whatever the
         // owner holds in the record's operation slot (an IPC adapter's
         // operation, a woken edit's replay receipt, or nothing) stays there.
@@ -3052,6 +3060,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         proof: ClosingProof,
     ) -> Result<(), NativeProcessError> {
         let ClosingProof { _closed_gate: () } = proof;
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Settled,
+            self.runtime,
+            self.record,
+        );
         let record = self.source.zone.record(self.record.id);
         if !record.has_adapter_operation() {
             return Ok(());
@@ -3249,6 +3263,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::RetainOperation)
         })?;
         self.record_service_link(Some(link));
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Held,
+            self.runtime,
+            self.record,
+        );
         Ok(())
     }
 
@@ -3548,6 +3568,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Err(_) => return Some(Err(NativeProcessError::Stale)),
         };
         self.record_service_link(None);
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Resumed,
+            self.runtime,
+            self.record,
+        );
         let (wait, notice_wait, checkpoints_owner, adapter) =
             self.runtime.graph.lock().service_wait(&self.record).map_or(
                 (None, None, false, false),
@@ -3596,6 +3622,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     pending.request.identity.sequence != sequence || pending.link.is_some()
                 })
         });
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Discharged,
+            self.runtime,
+            self.record,
+        );
         match (result, discharged) {
             (Err(error), _) => Some(Err(error)),
             (Ok(_), Err(_)) => Some(Err(NativeProcessError::Stale)),
@@ -4562,6 +4594,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // resume, after `consume_service_park` ended its park. A record still
         // service-parked here was adopted around its service, a broken
         // invariant, never contention.
+        #[cfg(test)]
+        super::host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Retired { adopt: true },
+            self.runtime,
+            self.record,
+        );
         self.require_service_park_ended(NativeServiceQuarantine::ExecAdoptServiceParked)?;
         let successor = match self
             .service

@@ -1954,3 +1954,33 @@ fn a_follow_on_before_the_discharge_meets_a_retired_record_under_exit_group() {
         );
     });
 }
+
+/// #3368 P2: every seeded mutant has exactly one production row
+/// (`service_park_view::PRODUCTION_ROWS`), keyed by name.
+#[test]
+fn every_mutant_has_one_production_row() {
+    use crate::service_park_view::PRODUCTION_ROWS;
+    for mutant in <Mutant as crate::Mutant>::ALL {
+        let name = crate::Mutant::name(*mutant);
+        let rows = PRODUCTION_ROWS
+            .iter()
+            .filter(|(row, _)| *row == name)
+            .count();
+        assert_eq!(rows, 1, "{name} has {rows} production rows");
+    }
+    assert_eq!(PRODUCTION_ROWS.len(), <Mutant as crate::Mutant>::ALL.len());
+}
+
+/// #3368 P2: no model mutant is left undecided against production. A row
+/// is retired only by a ruling (`Structural`, `Equivalent` or
+/// `BlindLiveness`), never dropped.
+#[test]
+fn no_production_row_is_unsited() {
+    use crate::service_park_view::{PRODUCTION_ROWS, ProductionRow};
+    let unsited: Vec<&str> = PRODUCTION_ROWS
+        .iter()
+        .filter(|(_, row)| *row == ProductionRow::Unsited)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(unsited.is_empty(), "unsited model mutants: {unsited:?}");
+}

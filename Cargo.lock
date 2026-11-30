@@ -578,6 +578,7 @@ dependencies = [
  "carrick-kernel",
  "carrick-mem",
  "carrick-mmu-core",
+ "carrick-model",
  "carrick-personality-linux",
  "carrick-sched-core",
  "carrick-signal-core",

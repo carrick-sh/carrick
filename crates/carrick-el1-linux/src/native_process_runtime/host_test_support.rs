@@ -120,6 +120,126 @@ pub(super) fn run_service_published_hook(runtime: usize) {
     }
 }
 
+// #3368 P2: the service-park model's stops on production state. Each
+// stop reads one record's `ParkView` (the zone record, and its service row
+// under the graph lock) and checks it with the model's `check_view`; a
+// violation is the model's invariant, by name. The owner's state when the
+// service began is kept per record, so the owner-untouched stops compare
+// against it. `cfg(test)` only: carrick-model is a dev-dependency, never a
+// product crate's dependency (#2822).
+#[cfg(test)]
+std::thread_local! {
+    static PARK_FOUND: std::cell::RefCell<
+        std::collections::BTreeMap<(u32, u64), carrick_model::service_park_view::Found>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+#[cfg(test)]
+fn park_view<M: Clone, C: ProcessContext>(
+    runtime: &NativeProcessRuntime<'_, M, C>,
+    record: RecordRef,
+) -> carrick_model::service_park_view::ParkView {
+    use carrick_model::service_park_view::{ParkView, RowView};
+    use carrick_sched_core::object_wait::OperationKind;
+    let rec = runtime.zone.record(record.id);
+    let census = rec.object_wait_census();
+    let handback = rec.handback();
+    let row = runtime
+        .graph
+        .lock()
+        .service_wait(&record)
+        .map(|pending| RowView {
+            link: pending.link.is_some(),
+        });
+    ParkView {
+        service_park: rec.service_parked(),
+        linked: census.is_some_and(|census| census.queue != 0),
+        operation: census.map_or(0, |census| census.operation),
+        operation_generation: census.map_or(0, |census| census.operation_generation),
+        generation_paired: rec.object_operation_kind() == Some(OperationKind::AnonymousEdit)
+            && census.is_some_and(|census| census.generation == census.operation_generation),
+        adapter: rec.has_adapter_operation(),
+        handback: handback.map_or(0, |handback| handback as u8),
+        handback_cancelled: handback == Some(carrick_sched_core::Handback::Cancelled),
+        cancellation_published: rec.is_cancelled(),
+        owner_expired: rec.object_wait_expired(),
+        row,
+    }
+}
+
+/// Run the model's check at `stop` for `record`. At
+/// [`ParkStop::Cancelled`](carrick_model::service_park_view::ParkStop) the
+/// canceller holds the record's service queue while it reads, as every
+/// waker of that record does; every other stop runs on the lane that owns
+/// the record.
+#[cfg(test)]
+pub(super) fn model_stop<M: Clone, C: ProcessContext>(
+    stop: carrick_model::service_park_view::ParkStop,
+    runtime: &NativeProcessRuntime<'_, M, C>,
+    record: RecordRef,
+) {
+    use carrick_model::service_park_view::{ParkStop, check_view};
+    let queue = (stop == ParkStop::Cancelled)
+        .then(|| carrick_sched_core::object_wait::ObjectWaitKey::native_service(record))
+        .flatten()
+        .and_then(|key| {
+            runtime
+                .zone
+                .object_wait(key, &carrick_sched_core::ShortLockSpin, &|owned| {
+                    crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
+                })
+                .ok()
+        });
+    let view = park_view(runtime, record);
+    drop(queue);
+    let key = (record.id.raw(), record.incarnation);
+    if stop == ParkStop::Began {
+        PARK_FOUND.with(|found| found.borrow_mut().insert(key, view.found()));
+    }
+    // The owner's state is compared while this service is live: once its
+    // row is discharged (or the record settles or retires) the next service
+    // captures its own.
+    let found = PARK_FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        if matches!(
+            stop,
+            ParkStop::Discharged | ParkStop::Settled | ParkStop::Retired { .. }
+        ) {
+            found.remove(&key)
+        } else {
+            found.get(&key).copied()
+        }
+    });
+    if let Err(violation) = check_view(found.as_ref(), &view, stop) {
+        panic!(
+            "model invariant {} at {}: {} (found {found:?}, view {view:?})",
+            violation.invariant,
+            stop.point().0,
+            violation.why
+        );
+    }
+}
+
+/// `cancel_service`'s stop, on every return: run when the cancel ends.
+#[cfg(test)]
+pub(super) struct CancelStop<'r, 'a, M: Clone, C: ProcessContext>(
+    pub(super) &'r NativeProcessRuntime<'a, M, C>,
+    pub(super) RecordRef,
+);
+
+#[cfg(test)]
+impl<M: Clone, C: ProcessContext> Drop for CancelStop<'_, '_, M, C> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            model_stop(
+                carrick_model::service_park_view::ParkStop::Cancelled,
+                self.0,
+                self.1,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     // Inject the other lane's close between notice contention and the park probe.

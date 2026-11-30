@@ -205,6 +205,7 @@ pub mod mutant;
 mod ring_root_lifecycle;
 #[cfg(test)]
 mod service_park_slot;
+pub mod service_park_view;
 #[cfg(test)]
 mod settlement_wait;
 #[cfg(test)]
