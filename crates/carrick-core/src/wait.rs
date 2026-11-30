@@ -608,7 +608,17 @@ where
     // bank window's: MetadataRequired is served by synchronous provisioning,
     // and a provisioning that meets another supplier's held window parks
     // here until its close publishes `Metadata` to every live space (#3259).
-    const CAUSES: [SpaceWaitCause; 6] = SpaceWaitCause::ALL;
+    // An edit never waits on `Selection`, the fork gate's release (#3422):
+    // it is not observed here, which keeps this frame within its EL1 stack
+    // budget. A probe naming it finds no snapshot and refuses.
+    const CAUSES: [SpaceWaitCause; 6] = [
+        SpaceWaitCause::PreparedOverlap,
+        SpaceWaitCause::Editor,
+        SpaceWaitCause::Reservations,
+        SpaceWaitCause::PendingEdit,
+        SpaceWaitCause::Gate,
+        SpaceWaitCause::Metadata,
+    ];
     loop {
         if !source.is_live() {
             return EditWaitOutcome::Refused;
