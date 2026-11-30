@@ -483,27 +483,6 @@ pub use crate::trap::{
 /// (runtime.rs `run_threaded_hvf_loop`, the vcpu loop) is unchanged.
 pub type HvfAarch64Engine = Aarch64EngineCore<HvfAarch64Vmm>;
 
-pub fn persistent_vcpu_identity(vcpu: &HvfAarch64Vcpu) -> u64 {
-    vcpu.executor_vcpu().inner.id()
-}
-
-pub fn persistent_hardware_kick(
-    engine: &HvfAarch64Engine,
-) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
-    persistent_vcpu_hardware_kick(&engine.vcpu())
-}
-
-pub fn persistent_vcpu_hardware_kick(
-    vcpu: &HvfAarch64Vcpu,
-) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
-    let live = vcpu.executor_vcpu();
-    let raw_vcpu_id = live.inner.id();
-    let slot = live.mailbox.slot().raw() as usize;
-    let handle = crate::vcpu_kick::VcpuKickHandle::with_mailbox_slot(live.inner.get_handle(), slot);
-    let owner_thread_port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
-    (handle, raw_vcpu_id, owner_thread_port)
-}
-
 /// Build a container root's engine from a loaded image: map the guest address
 /// space into the carrier VM (creating the VM for the carrier's first root)
 /// and stage the root's first-instruction registers as data. No vCPU is
@@ -670,12 +649,6 @@ impl HvfAarch64Vcpu {
             .leased_slot()
             .map(|slot| usize::from(slot.raw()))
     }
-}
-
-/// The mailbox slot `engine`'s vCPU leases right now; see
-/// [`HvfAarch64Vcpu::leased_mailbox_slot`].
-pub fn leased_mailbox_slot(engine: &HvfAarch64Engine) -> Option<usize> {
-    engine.vcpu().leased_mailbox_slot()
 }
 
 fn os_to_trap(e: carrick_hal::OsError) -> TrapError {
@@ -1227,367 +1200,10 @@ pub type HvpatchThreadBirthTemplate =
 static TASK_ONLY_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-pub fn attach_task_engine(
-    mut state: HvpatchTaskEngineState,
-    executor: &mut HvfAarch64Vmm,
-    vcpu: HvfAarch64Vcpu,
-) -> HvfAarch64Engine {
-    state.backend_mut().swap_persistent_executor_local(executor);
-    state.backend_mut().publish_live_vcpu();
-    Aarch64EngineCore::from_task_state_and_vcpu(state, vcpu)
-}
-pub fn detach_task_engine(
-    engine: HvfAarch64Engine,
-    executor: &mut HvfAarch64Vmm,
-) -> (HvpatchTaskEngineState, HvfAarch64Vcpu) {
-    let (mut state, vcpu) = engine.into_task_state_and_vcpu();
-    state.backend_mut().clear_live_vcpu();
-    state.backend_mut().swap_persistent_executor_local(executor);
-    (state, vcpu)
-}
-
-pub fn retire_detached_task_engine(
-    state: &mut HvpatchTaskEngineState,
-) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
-    let backend = state.backend_mut();
-    backend.state.retire_process_mappings()?;
-    backend.state.take_retirement_inventory().ok_or_else(|| {
-        TrapError::Hypervisor(
-            "detached HVPatch task retirement produced no inventory commit".to_owned(),
-        )
-    })
-}
-
-pub fn retire_detached_task_engine_with_root_proof(
-    state: &mut HvpatchTaskEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<
-    (
-        carrick_hal::FrameInventoryCommit<()>,
-        HvpatchMmRootRetirementProof,
-    ),
-    TrapError,
-> {
-    let backend = state.backend_mut();
-    let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
-        &mut backend.state.task,
-        (expected_root_base, expected_root_size),
-    )?;
-    let inventory = backend.state.take_retirement_inventory().ok_or_else(|| {
-        TrapError::Hypervisor(
-            "detached HVPatch task retirement produced no inventory commit".to_owned(),
-        )
-    })?;
-    Ok((inventory, proof))
-}
-
-pub fn retire_detached_task_shared_root_with_proof(
-    state: &mut HvpatchTaskEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    HvfVmState::retire_task_state_mm_root_only(
-        &mut state.backend_mut().state.task,
-        (expected_root_base, expected_root_size),
-    )
-}
-
-/// Retire the owners this detached task's process retirement left once the
-/// Kernel applied it (see `DeclinedLeaseRemainder`).
-pub fn settle_detached_task_engine_declined_remainders(
-    state: &mut HvpatchTaskEngineState,
-) -> Result<(), TrapError> {
-    HvfVmState::settle_task_state_declined_lease_remainders(&state.backend_mut().state.task)
-        .map(|_| ())
-}
-
-/// [`settle_detached_task_engine_declined_remainders`] for a task-only engine.
-pub fn settle_detached_task_only_engine_declined_remainders(
-    state: &HvpatchTaskOnlyEngineState,
-) -> Result<(), TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only settlement has no parked task state".to_owned(),
-            )
-        })?;
-        HvfVmState::settle_task_state_declined_lease_remainders(task).map(|_| ())
-    })
-}
-
-pub fn retire_detached_task_only_engine(
-    state: &HvpatchTaskOnlyEngineState,
-) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only retirement has no parked task state".to_owned(),
-            )
-        })?;
-        HvfVmState::retire_task_state_process_mappings(task)?;
-        HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only retirement produced no inventory commit".to_owned(),
-            )
-        })
-    })
-}
-
-pub fn retire_detached_task_only_engine_with_root_proof(
-    state: &HvpatchTaskOnlyEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<
-    (
-        carrick_hal::FrameInventoryCommit<()>,
-        HvpatchMmRootRetirementProof,
-    ),
-    TrapError,
-> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only retirement has no parked task state".to_owned(),
-            )
-        })?;
-        let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
-            task,
-            (expected_root_base, expected_root_size),
-        )?;
-        let inventory =
-            HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
-                TrapError::Hypervisor(
-                    "detached task-only retirement produced no inventory commit".to_owned(),
-                )
-            })?;
-        Ok((inventory, proof))
-    })
-}
-
-/// Retire only the exact structural page-table backing for a final task whose
-/// user-frame inventory is shared with another process. The shared ledger is
-/// untouched; successful return proves the reusable stage-1 slot is no longer
-/// occupied in the carrier's stage-2 map.
-pub fn retire_detached_task_only_shared_root_with_proof(
-    state: &HvpatchTaskOnlyEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only retirement has no parked task state".to_owned(),
-            )
-        })?;
-        HvfVmState::retire_task_state_mm_root_only(task, (expected_root_base, expected_root_size))
-    })
-}
-
-/// The final shared-inventory owner may have a relocated bootstrap root,
-/// which has no reusable-root ticket. Retire its table capacity without
-/// touching the frame ledger shared with its predecessor.
-pub fn retire_detached_task_only_shared_rootless_capacity(
-    state: &HvpatchTaskOnlyEngineState,
-) -> Result<(), TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor(
-                "detached task-only retirement has no parked task state".to_owned(),
-            )
-        })?;
-        HvfVmState::retire_task_state_shared_inventory_table_capacity(task)
-    })
-}
-
-pub fn retire_detached_exec_predecessor(
-    state: &mut HvpatchTaskEngineState,
-) -> Result<(), TrapError> {
-    HvfVmState::retire_task_state_exec_predecessor(&mut state.backend_mut().state.task)
-}
-
-pub fn retire_detached_exec_predecessor_with_root_proof(
-    state: &mut HvpatchTaskEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
-        &mut state.backend_mut().state.task,
-        (expected_root_base, expected_root_size),
-    )
-}
-
-pub fn retire_detached_task_only_exec_predecessor(
-    state: &HvpatchTaskOnlyEngineState,
-) -> Result<(), TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
-        })?;
-        HvfVmState::retire_task_state_exec_predecessor(task)
-    })
-}
-
-pub fn retire_detached_task_only_exec_predecessor_with_root_proof(
-    state: &HvpatchTaskOnlyEngineState,
-    expected_root_base: u64,
-    expected_root_size: u64,
-) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        let task = parked.ok_or_else(|| {
-            TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
-        })?;
-        HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
-            task,
-            (expected_root_base, expected_root_size),
-        )
-    })
-}
-
-pub fn cancel_dormant_task_engine(state: &mut HvpatchTaskEngineState) -> Result<(), TrapError> {
-    HvfVmState::retire_task_state_dormant_authority(&mut state.backend_mut().state.task)
-}
-
-pub fn cancel_dormant_task_only_engine(
-    state: &HvpatchTaskOnlyEngineState,
-) -> Result<(), TrapError> {
-    state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
-        if let Some(task) = parked {
-            HvfVmState::retire_task_state_dormant_authority(task)?;
-        }
-        Ok(())
-    })
-}
-pub fn split_initial_task_engine(
-    engine: HvfAarch64Engine,
-) -> (HvpatchTaskEngineState, HvfAarch64Vcpu) {
-    engine.into_task_state_and_vcpu()
-}
-pub fn destroy_worker_vcpu(vmm: &mut HvfAarch64Vmm, vcpu: &mut HvfAarch64Vcpu) {
-    <HvfAarch64Vmm as Aarch64Vmm>::destroy_vcpu_on_thread_exit(vmm, vcpu);
-}
-
-pub fn invalidate_worker_asid(
-    vmm: &mut HvfAarch64Vmm,
-    vcpu: &mut HvfAarch64Vcpu,
-    asid: u16,
-) -> Result<(), TrapError> {
-    let live = vcpu.live()?;
-    vmm.state
-        .audit_persistent_worker_vcpu_boundary(&live.inner, &live.mailbox)?;
-    let carrier_root = vmm.state.carrier_maintenance_root()?;
-    Aarch64EngineCore::<HvfAarch64Vmm>::invalidate_asid_on_vcpu(vcpu, asid, carrier_root)
-}
-
-/// Take the ring's exact owned request after the idle lane has parked it.
-pub fn take_worker_native_service(
-    vmm: &HvfAarch64Vmm,
-    slot: carrick_guest_arch::SlotId,
-) -> Result<Option<crate::metadata_grant::NativeService>, TrapError> {
-    crate::metadata_grant::take_native_service(
-        &vmm.state.carrier_vm_custody(),
-        carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
-    )
-}
-
-/// Run the executor's own vCPU, with no task attached, in the EL1 scheduler
-/// (EL1 plan 1d): see `Aarch64EngineCore::run_idle_entry_on_vcpu`.
-pub fn run_worker_idle_entry(
-    vmm: &mut HvfAarch64Vmm,
-    vcpu: &mut HvfAarch64Vcpu,
-    frame_va: u64,
-) -> Result<carrick_aarch64::Aarch64Exit, TrapError> {
-    let live = vcpu.live()?;
-    vmm.state
-        .audit_persistent_worker_vcpu_boundary(&live.inner, &live.mailbox)?;
-    let carrier_root = vmm.state.carrier_maintenance_root()?;
-    let exit =
-        Aarch64EngineCore::<HvfAarch64Vmm>::run_idle_entry_on_vcpu(vcpu, carrier_root, frame_va);
-    // The idle entry runs EL1 on the slot's stack (SP_EL1 at the frame); an
-    // exit that abandons it mid-EL1 (a kick outside the image) leaves SP_EL1
-    // there. Every host boundary of an executor vCPU has SP_EL1 on its
-    // mailbox slot, which the syscall hook derives the slot from.
-    let live = vcpu.live()?;
-    live.inner
-        .set_sys_reg(
-            applevisor::prelude::SysReg::SP_EL1,
-            live.mailbox.slot().guest_address(),
-        )
-        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-    exit
-}
-
-/// The carrier's maintenance root as `TTBR0_EL1`/`TTBR1_EL1` hold it (ASID
-/// 0, the kernel hole and the EL1 region only): what a vCPU with no address
-/// space installed runs. Guest EL1 switches between address spaces through
-/// it (EL1 increment 2).
-pub fn carrier_maintenance_ttbr(vmm: &HvfAarch64Vmm) -> Result<u64, TrapError> {
-    Ok(vmm.state.carrier_maintenance_root()?.raw())
-}
-
 /// Fail the second terminal-root write on this vCPU only.
 #[cfg(feature = "terminal-save-test-support")]
 pub fn fail_terminal_save_second_write_for_test(vcpu: &mut HvfAarch64Vcpu) {
     vcpu.terminal_save_fail_second_write = true;
-}
-
-/// After a terminal entry, no task CPU snapshot is meaningful. Remove its
-/// exact stage-1 root from the idle worker vCPU before the root-slot owner can
-/// retire and reuse that physical slot.
-pub fn retire_terminal_resident_vcpu_root(
-    vmm: &HvfAarch64Vmm,
-    vcpu: &mut HvfAarch64Vcpu,
-) -> Result<(), TrapError> {
-    let neutral = carrier_maintenance_ttbr(vmm)?;
-    vcpu.set_sys_reg(SysReg::Ttbr0, neutral)?;
-    #[cfg(feature = "terminal-save-test-support")]
-    if std::mem::take(&mut vcpu.terminal_save_fail_second_write) {
-        return Err(TrapError::Hypervisor(
-            "injected terminal TTBR1 write failure".into(),
-        ));
-    }
-    vcpu.set_sys_reg(SysReg::Ttbr1, neutral)
-}
-
-/// A root exit crossed on this idle vCPU while it ran the exiting process's
-/// address space, and the crossing abandoned EL1's stack before EL1's own
-/// `leave_space`. Do what that would have done, in its order: drop this
-/// vCPU's TLB entries for the exiting ASID, then switch it to the carrier's
-/// maintenance root. Only then may the slot's occupancy word be retired,
-/// which is what lets the space's tables be freed: the vCPU can no longer
-/// walk them or hit stale translations of them.
-pub fn retire_idle_root_exit_vcpu_root(
-    vmm: &mut HvfAarch64Vmm,
-    vcpu: &mut HvfAarch64Vcpu,
-) -> Result<(), TrapError> {
-    let neutral = carrier_maintenance_ttbr(vmm)?;
-    let ttbr0 = vcpu.get_sys_reg(SysReg::Ttbr0)?;
-    if ttbr0 != neutral {
-        let asid = (ttbr0 >> 48) as u16;
-        if asid != 0 {
-            invalidate_worker_asid(vmm, vcpu, asid)?;
-        }
-    }
-    retire_terminal_resident_vcpu_root(vmm, vcpu)
-}
-
-/// Service an exact-ASID generation on a loaded owner vCPU without detaching
-/// the task or reacquiring runtime page-table exclusion.
-pub fn invalidate_loaded_asid(engine: &mut HvfAarch64Engine, asid: u16) -> Result<(), TrapError> {
-    let carrier_root = engine.vm().state.carrier_maintenance_root()?;
-    Aarch64EngineCore::<HvfAarch64Vmm>::invalidate_asid_on_vcpu(
-        engine.vcpu_mut(),
-        asid,
-        carrier_root,
-    )
-}
-
-pub fn persistent_executor_factory_authority(
-    engine: &mut HvfAarch64Engine,
-) -> Result<HvpatchPersistentExecutorFactoryAuthority, TrapError> {
-    engine
-        .backend_mut_for_persistent_factory()
-        .take_persistent_executor_factory_authority()
 }
 
 impl HvpatchPersistentExecutorFactoryAuthority {
@@ -3018,6 +2634,414 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 }
 
+impl carrick_aarch64::persistent::Aarch64PersistentCarrier for HvfAarch64Vmm {
+    type ExecutorFactoryAuthority = HvpatchPersistentExecutorFactoryAuthority;
+    type NativeService = crate::metadata_grant::NativeService;
+    type MmRootRetirementProof = HvpatchMmRootRetirementProof;
+
+    fn bind_zone_slot_vcpu(slot: usize, vcpu: u64) {
+        crate::vcpu_kick::bind_zone_slot_vcpu(slot, vcpu)
+    }
+
+    fn reschedule_target(vcpu: u64) -> Result<u64, TrapError> {
+        crate::gic::reschedule_target(vcpu)
+    }
+
+    fn persistent_vcpu_identity(vcpu: &HvfAarch64Vcpu) -> u64 {
+        vcpu.executor_vcpu().inner.id()
+    }
+
+    fn persistent_hardware_kick(
+        engine: &HvfAarch64Engine,
+    ) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
+        Self::persistent_vcpu_hardware_kick(&engine.vcpu())
+    }
+
+    fn persistent_vcpu_hardware_kick(
+        vcpu: &HvfAarch64Vcpu,
+    ) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
+        let live = vcpu.executor_vcpu();
+        let raw_vcpu_id = live.inner.id();
+        let slot = live.mailbox.slot().raw() as usize;
+        let handle =
+            crate::vcpu_kick::VcpuKickHandle::with_mailbox_slot(live.inner.get_handle(), slot);
+        let owner_thread_port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+        (handle, raw_vcpu_id, owner_thread_port)
+    }
+
+    /// The mailbox slot `engine`'s vCPU leases right now; see
+    /// [`HvfAarch64Vcpu::leased_mailbox_slot`].
+    fn leased_mailbox_slot(engine: &HvfAarch64Engine) -> Option<usize> {
+        engine.vcpu().leased_mailbox_slot()
+    }
+
+    fn attach_task_engine(
+        mut state: HvpatchTaskEngineState,
+        executor: &mut HvfAarch64Vmm,
+        vcpu: HvfAarch64Vcpu,
+    ) -> HvfAarch64Engine {
+        state.backend_mut().swap_persistent_executor_local(executor);
+        state.backend_mut().publish_live_vcpu();
+        Aarch64EngineCore::from_task_state_and_vcpu(state, vcpu)
+    }
+
+    fn detach_task_engine(
+        engine: HvfAarch64Engine,
+        executor: &mut HvfAarch64Vmm,
+    ) -> (HvpatchTaskEngineState, HvfAarch64Vcpu) {
+        let (mut state, vcpu) = engine.into_task_state_and_vcpu();
+        state.backend_mut().clear_live_vcpu();
+        state.backend_mut().swap_persistent_executor_local(executor);
+        (state, vcpu)
+    }
+
+    fn retire_detached_task_engine(
+        state: &mut HvpatchTaskEngineState,
+    ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
+        let backend = state.backend_mut();
+        backend.state.retire_process_mappings()?;
+        backend.state.take_retirement_inventory().ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached HVPatch task retirement produced no inventory commit".to_owned(),
+            )
+        })
+    }
+
+    fn retire_detached_task_engine_with_root_proof(
+        state: &mut HvpatchTaskEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<
+        (
+            carrick_hal::FrameInventoryCommit<()>,
+            HvpatchMmRootRetirementProof,
+        ),
+        TrapError,
+    > {
+        let backend = state.backend_mut();
+        let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
+            &mut backend.state.task,
+            (expected_root_base, expected_root_size),
+        )?;
+        let inventory = backend.state.take_retirement_inventory().ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached HVPatch task retirement produced no inventory commit".to_owned(),
+            )
+        })?;
+        Ok((inventory, proof))
+    }
+
+    fn retire_detached_task_shared_root_with_proof(
+        state: &mut HvpatchTaskEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
+        HvfVmState::retire_task_state_mm_root_only(
+            &mut state.backend_mut().state.task,
+            (expected_root_base, expected_root_size),
+        )
+    }
+
+    /// Retire the owners this detached task's process retirement left once the
+    /// Kernel applied it (see `DeclinedLeaseRemainder`).
+    fn settle_detached_task_engine_declined_remainders(
+        state: &mut HvpatchTaskEngineState,
+    ) -> Result<(), TrapError> {
+        HvfVmState::settle_task_state_declined_lease_remainders(&state.backend_mut().state.task)
+            .map(|_| ())
+    }
+
+    /// [`Self::settle_detached_task_engine_declined_remainders`] for a task-only engine.
+    fn settle_detached_task_only_engine_declined_remainders(
+        state: &HvpatchTaskOnlyEngineState,
+    ) -> Result<(), TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only settlement has no parked task state".to_owned(),
+                )
+            })?;
+            HvfVmState::settle_task_state_declined_lease_remainders(task).map(|_| ())
+        })
+    }
+
+    fn retire_detached_task_only_engine(
+        state: &HvpatchTaskOnlyEngineState,
+    ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement has no parked task state".to_owned(),
+                )
+            })?;
+            HvfVmState::retire_task_state_process_mappings(task)?;
+            HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement produced no inventory commit".to_owned(),
+                )
+            })
+        })
+    }
+
+    fn retire_detached_task_only_engine_with_root_proof(
+        state: &HvpatchTaskOnlyEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<
+        (
+            carrick_hal::FrameInventoryCommit<()>,
+            HvpatchMmRootRetirementProof,
+        ),
+        TrapError,
+    > {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement has no parked task state".to_owned(),
+                )
+            })?;
+            let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
+                task,
+                (expected_root_base, expected_root_size),
+            )?;
+            let inventory =
+                HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "detached task-only retirement produced no inventory commit".to_owned(),
+                    )
+                })?;
+            Ok((inventory, proof))
+        })
+    }
+
+    /// Retire only the exact structural page-table backing for a final task whose
+    /// user-frame inventory is shared with another process. The shared ledger is
+    /// untouched; successful return proves the reusable stage-1 slot is no longer
+    /// occupied in the carrier's stage-2 map.
+    fn retire_detached_task_only_shared_root_with_proof(
+        state: &HvpatchTaskOnlyEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement has no parked task state".to_owned(),
+                )
+            })?;
+            HvfVmState::retire_task_state_mm_root_only(
+                task,
+                (expected_root_base, expected_root_size),
+            )
+        })
+    }
+
+    /// The final shared-inventory owner may have a relocated bootstrap root,
+    /// which has no reusable-root ticket. Retire its table capacity without
+    /// touching the frame ledger shared with its predecessor.
+    fn retire_detached_task_only_shared_rootless_capacity(
+        state: &HvpatchTaskOnlyEngineState,
+    ) -> Result<(), TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement has no parked task state".to_owned(),
+                )
+            })?;
+            HvfVmState::retire_task_state_shared_inventory_table_capacity(task)
+        })
+    }
+
+    fn retire_detached_exec_predecessor(
+        state: &mut HvpatchTaskEngineState,
+    ) -> Result<(), TrapError> {
+        HvfVmState::retire_task_state_exec_predecessor(&mut state.backend_mut().state.task)
+    }
+
+    fn retire_detached_exec_predecessor_with_root_proof(
+        state: &mut HvpatchTaskEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
+        HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
+            &mut state.backend_mut().state.task,
+            (expected_root_base, expected_root_size),
+        )
+    }
+
+    fn retire_detached_task_only_exec_predecessor(
+        state: &HvpatchTaskOnlyEngineState,
+    ) -> Result<(), TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
+            })?;
+            HvfVmState::retire_task_state_exec_predecessor(task)
+        })
+    }
+
+    fn retire_detached_task_only_exec_predecessor_with_root_proof(
+        state: &HvpatchTaskOnlyEngineState,
+        expected_root_base: u64,
+        expected_root_size: u64,
+    ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            let task = parked.ok_or_else(|| {
+                TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
+            })?;
+            HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
+                task,
+                (expected_root_base, expected_root_size),
+            )
+        })
+    }
+
+    fn cancel_dormant_task_engine(state: &mut HvpatchTaskEngineState) -> Result<(), TrapError> {
+        HvfVmState::retire_task_state_dormant_authority(&mut state.backend_mut().state.task)
+    }
+
+    fn cancel_dormant_task_only_engine(
+        state: &HvpatchTaskOnlyEngineState,
+    ) -> Result<(), TrapError> {
+        state.with_parked_task(HvfParkedTaskAccess::new(), |parked| {
+            if let Some(task) = parked {
+                HvfVmState::retire_task_state_dormant_authority(task)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn split_initial_task_engine(
+        engine: HvfAarch64Engine,
+    ) -> (HvpatchTaskEngineState, HvfAarch64Vcpu) {
+        engine.into_task_state_and_vcpu()
+    }
+
+    fn destroy_worker_vcpu(&mut self, vcpu: &mut HvfAarch64Vcpu) {
+        <HvfAarch64Vmm as Aarch64Vmm>::destroy_vcpu_on_thread_exit(self, vcpu);
+    }
+
+    fn invalidate_worker_asid(
+        &mut self,
+        vcpu: &mut HvfAarch64Vcpu,
+        asid: u16,
+    ) -> Result<(), TrapError> {
+        let live = vcpu.live()?;
+        self.state
+            .audit_persistent_worker_vcpu_boundary(&live.inner, &live.mailbox)?;
+        let carrier_root = self.state.carrier_maintenance_root()?;
+        Aarch64EngineCore::<HvfAarch64Vmm>::invalidate_asid_on_vcpu(vcpu, asid, carrier_root)
+    }
+
+    /// Take the ring's exact owned request after the idle lane has parked it.
+    fn take_worker_native_service(
+        &self,
+        slot: carrick_guest_arch::SlotId,
+    ) -> Result<Option<crate::metadata_grant::NativeService>, TrapError> {
+        crate::metadata_grant::take_native_service(
+            &self.state.carrier_vm_custody(),
+            carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
+        )
+    }
+
+    /// Run the executor's own vCPU, with no task attached, in the EL1 scheduler
+    /// (EL1 plan 1d): see `Aarch64EngineCore::run_idle_entry_on_vcpu`.
+    fn run_worker_idle_entry(
+        &mut self,
+        vcpu: &mut HvfAarch64Vcpu,
+        frame_va: u64,
+    ) -> Result<carrick_aarch64::Aarch64Exit, TrapError> {
+        let live = vcpu.live()?;
+        self.state
+            .audit_persistent_worker_vcpu_boundary(&live.inner, &live.mailbox)?;
+        let carrier_root = self.state.carrier_maintenance_root()?;
+        let exit = Aarch64EngineCore::<HvfAarch64Vmm>::run_idle_entry_on_vcpu(
+            vcpu,
+            carrier_root,
+            frame_va,
+        );
+        // The idle entry runs EL1 on the slot's stack (SP_EL1 at the frame); an
+        // exit that abandons it mid-EL1 (a kick outside the image) leaves SP_EL1
+        // there. Every host boundary of an executor vCPU has SP_EL1 on its
+        // mailbox slot, which the syscall hook derives the slot from.
+        let live = vcpu.live()?;
+        live.inner
+            .set_sys_reg(
+                applevisor::prelude::SysReg::SP_EL1,
+                live.mailbox.slot().guest_address(),
+            )
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+        exit
+    }
+
+    /// The carrier's maintenance root as `TTBR0_EL1`/`TTBR1_EL1` hold it (ASID
+    /// 0, the kernel hole and the EL1 region only): what a vCPU with no address
+    /// space installed runs. Guest EL1 switches between address spaces through
+    /// it (EL1 increment 2).
+    fn carrier_maintenance_ttbr(&self) -> Result<u64, TrapError> {
+        Ok(self.state.carrier_maintenance_root()?.raw())
+    }
+
+    /// After a terminal entry, no task CPU snapshot is meaningful. Remove its
+    /// exact stage-1 root from the idle worker vCPU before the root-slot owner can
+    /// retire and reuse that physical slot.
+    fn retire_terminal_resident_vcpu_root(
+        &self,
+        vcpu: &mut HvfAarch64Vcpu,
+    ) -> Result<(), TrapError> {
+        let neutral = self.carrier_maintenance_ttbr()?;
+        vcpu.set_sys_reg(SysReg::Ttbr0, neutral)?;
+        #[cfg(feature = "terminal-save-test-support")]
+        if std::mem::take(&mut vcpu.terminal_save_fail_second_write) {
+            return Err(TrapError::Hypervisor(
+                "injected terminal TTBR1 write failure".into(),
+            ));
+        }
+        vcpu.set_sys_reg(SysReg::Ttbr1, neutral)
+    }
+
+    /// A root exit crossed on this idle vCPU while it ran the exiting process's
+    /// address space, and the crossing abandoned EL1's stack before EL1's own
+    /// `leave_space`. Do what that would have done, in its order: drop this
+    /// vCPU's TLB entries for the exiting ASID, then switch it to the carrier's
+    /// maintenance root. Only then may the slot's occupancy word be retired,
+    /// which is what lets the space's tables be freed: the vCPU can no longer
+    /// walk them or hit stale translations of them.
+    fn retire_idle_root_exit_vcpu_root(
+        &mut self,
+        vcpu: &mut HvfAarch64Vcpu,
+    ) -> Result<(), TrapError> {
+        let neutral = self.carrier_maintenance_ttbr()?;
+        let ttbr0 = vcpu.get_sys_reg(SysReg::Ttbr0)?;
+        if ttbr0 != neutral {
+            let asid = (ttbr0 >> 48) as u16;
+            if asid != 0 {
+                self.invalidate_worker_asid(vcpu, asid)?;
+            }
+        }
+        self.retire_terminal_resident_vcpu_root(vcpu)
+    }
+
+    /// Service an exact-ASID generation on a loaded owner vCPU without detaching
+    /// the task or reacquiring runtime page-table exclusion.
+    fn invalidate_loaded_asid(engine: &mut HvfAarch64Engine, asid: u16) -> Result<(), TrapError> {
+        let carrier_root = engine.vm().state.carrier_maintenance_root()?;
+        Aarch64EngineCore::<HvfAarch64Vmm>::invalidate_asid_on_vcpu(
+            engine.vcpu_mut(),
+            asid,
+            carrier_root,
+        )
+    }
+
+    fn persistent_executor_factory_authority(
+        engine: &mut HvfAarch64Engine,
+    ) -> Result<HvpatchPersistentExecutorFactoryAuthority, TrapError> {
+        engine
+            .backend_mut_for_persistent_factory()
+            .take_persistent_executor_factory_authority()
+    }
+}
+
 #[cfg(test)]
 mod persistent_worker_tests {
 
@@ -3099,19 +3123,16 @@ mod persistent_worker_tests {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let source = include_str!("hvf_aarch64_engine.rs");
         let create = source
-            .split("pub fn persistent_executor_factory_authority")
+            .split("    fn persistent_executor_factory_authority")
             .nth(1)
-            .and_then(|tail| {
-                tail.split("impl HvpatchPersistentExecutorFactoryAuthority")
-                    .next()
-            })
+            .and_then(|tail| tail.split("\n}\n").next())
             .expect("persistent executor factory publication");
         assert!(!create.contains("write_gpa"));
         let invalidate = source
-            .split("pub fn invalidate_worker_asid")
+            .split("    fn invalidate_worker_asid")
             .nth(1)
             .and_then(|tail| {
-                tail.split("pub fn persistent_executor_factory_authority")
+                tail.split("    fn persistent_executor_factory_authority")
                     .next()
             })
             .expect("persistent scoped ASID invalidation");
