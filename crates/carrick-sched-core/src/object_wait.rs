@@ -5446,6 +5446,10 @@ mod host_tests {
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
         let record_ref = zone.record_ref(record);
+        // The owner's own interrupted wait (G1a's shape): its `Signal` must
+        // survive the service and the executor's take.
+        rec.handback
+            .store(Handback::Signal as u32, Ordering::Release);
         let owner = owner_wake_state(rec);
         let key = ObjectWaitKey::native_service(record_ref).unwrap();
         zone.bind_object_wait(key, &SpinForever, &|owned| {
