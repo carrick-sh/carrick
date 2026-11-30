@@ -73,8 +73,10 @@ U2=arbiter::tests::a_run_that_takes_the_borrow_while_another_waits_asks_itself
 U3=arbiter::tests::runs_take_the_borrow_in_ticket_order
 U4=arbiter::tests::one_thread_may_hold_two_arbiters_borrows
 U5=arbiter::tests::a_held_borrow_stays_nested_after_another_arbiters_release
+U6=arbiter::tests::a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host
+U7=arbiter::tests::a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed
 
-for w in W1 W2 W3 W4 W4B W5 W6 W7 W8 U1 U2 U3 U4 U5; do
+for w in W1 W2 W3 W4 W4B W5 W6 W7 W8 U1 U2 U3 U4 U5 U6 U7; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -95,3 +97,4 @@ run_mutant M13 "$W2" "a nested seat borrow on one thread"
 run_mutant M14 "$U4" "type annotations needed"
 run_mutant M3B "$W3" "vCPU 0's store-exclusive after the hand-off fails"
 run_mutant M15 "$W2" "only the final kick ended vCPU 0's run, never the hand-off"
+run_mutant M16 "$U7" "the host's fast path took the borrow the queued run was owed"
