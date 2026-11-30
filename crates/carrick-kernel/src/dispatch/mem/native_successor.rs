@@ -89,9 +89,13 @@ pub(in crate::dispatch) fn successor_plan(
     let mut rows = Vec::new();
     let mut lazy_regions = Vec::new();
     for region in image.regions() {
-        if crate::memory::is_carrick_kernel_only_range(region.start, region.end) {
+        let Some(guest_region) = image
+            .guest_regions()
+            .iter()
+            .find(|guest| guest.start < region.end && region.start < guest.end)
+        else {
             continue;
-        }
+        };
         let map = ProcMapsEntry {
             start: region.start,
             end: region.end,
@@ -116,16 +120,18 @@ pub(in crate::dispatch) fn successor_plan(
             .any(|mapping| mapping.start < region.end && mapping.end > region.start)
         {
             // Carrier-built (stack, vDSO): an obstacle the ring never edits.
-            let stack = region.end == crate::memory::LINUX_STACK_TOP;
+            let label =
+                crate::kernel::exec_transaction::guest_image_special_label(guest_region.kind);
+            let mut flags =
+                ReservationNodeFlags::PRIVATE.union(super::anonymous::guest_special_flags(label));
+            if guest_region.kind == crate::memory::GuestImageRegionKind::Stack {
+                flags = flags.union(ReservationNodeFlags::GROWSDOWN);
+            }
             rows.push(SuccessorRow {
                 range,
                 protection: protection(region.perms.read, region.perms.write, region.perms.execute)
                     .ok_or(LINUX_ENOMEM)?,
-                flags: if stack {
-                    ReservationNodeFlags::PRIVATE.union(ReservationNodeFlags::GROWSDOWN)
-                } else {
-                    ReservationNodeFlags::PRIVATE
-                },
+                flags,
                 source: None,
             });
             continue;

@@ -331,6 +331,27 @@ fn proc_row(vma: &SemanticVma) -> ProcMapsEntry {
     }
 }
 
+pub(super) fn guest_special_flags(label: &str) -> ReservationNodeFlags {
+    match label {
+        "[vvar]" => ReservationNodeFlags::VVAR,
+        "[vdso]" => ReservationNodeFlags::VDSO,
+        "[sigreturn]" => ReservationNodeFlags::SIGRETURN,
+        "[stack]" => ReservationNodeFlags::INITIAL_STACK,
+        _ => ReservationNodeFlags::EMPTY,
+    }
+}
+
+fn guest_special_label(flags: ReservationNodeFlags) -> Option<&'static str> {
+    [
+        (ReservationNodeFlags::VVAR, "[vvar]"),
+        (ReservationNodeFlags::VDSO, "[vdso]"),
+        (ReservationNodeFlags::SIGRETURN, "[sigreturn]"),
+        (ReservationNodeFlags::INITIAL_STACK, "[stack]"),
+    ]
+    .into_iter()
+    .find_map(|(kind, label)| flags.contains(kind).then_some(label))
+}
+
 fn guest_proc_row(vma: &SemanticVma) -> GuestVma {
     let kind = match vma.provenance {
         VmaBackingProvenance::PrivateFile | VmaBackingProvenance::SharedFile => GuestVmaKind::File,
@@ -470,6 +491,12 @@ pub(in crate::dispatch) fn opaque_flags(vma: &SemanticVma, mem: &MemState) -> Re
     }
     if vma.dump_policy != carrick_abi::VmaDumpPolicy::Include {
         flags = flags.union(ReservationNodeFlags::DONTDUMP);
+    }
+    if !matches!(
+        vma.provenance,
+        VmaBackingProvenance::PrivateFile | VmaBackingProvenance::SharedFile
+    ) {
+        flags = flags.union(guest_special_flags(&vma.path));
     }
     flags
 }
@@ -788,8 +815,8 @@ impl MemState {
             .map(|source| source.offset() / LINUX_PAGE_SIZE);
         if let Some(source) = mapping.host_backing {
             row.path = self.host_backing_custody.label(source).unwrap_or_default();
-        } else if mapping.flags.contains(ReservationNodeFlags::GROWSDOWN) {
-            row.path = "[stack]".into();
+        } else if let Some(label) = guest_special_label(mapping.flags) {
+            row.path = label.into();
         }
         row
     }

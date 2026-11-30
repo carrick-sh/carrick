@@ -536,6 +536,17 @@ pub fn core_file_mappings_from_address_space(
         .collect()
 }
 
+pub(crate) const fn guest_image_special_label(kind: GuestImageRegionKind) -> &'static str {
+    match kind {
+        GuestImageRegionKind::Load => "",
+        GuestImageRegionKind::Heap => "[heap]",
+        GuestImageRegionKind::Stack => "[stack]",
+        GuestImageRegionKind::Vdso => "[vdso]",
+        GuestImageRegionKind::Vvar => "[vvar]",
+        GuestImageRegionKind::Sigreturn => "[sigreturn]",
+    }
+}
+
 pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> {
     // Linux reserves RLIMIT_STACK as the maximum grow-down extent, but the
     // initial [stack] VMA covers only the argument/environment tail plus the
@@ -567,15 +578,7 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
                 write: region.perms.write,
                 execute: region.perms.execute,
                 sharing: ProcMapSharing::Private,
-                path: match region.kind {
-                    GuestImageRegionKind::Load => "",
-                    GuestImageRegionKind::Stack => "[stack]",
-                    GuestImageRegionKind::Heap => "[heap]",
-                    GuestImageRegionKind::Vdso
-                    | GuestImageRegionKind::Vvar
-                    | GuestImageRegionKind::Sigreturn => "",
-                }
-                .to_owned(),
+                path: guest_image_special_label(region.kind).to_owned(),
             }
         })
         .collect()

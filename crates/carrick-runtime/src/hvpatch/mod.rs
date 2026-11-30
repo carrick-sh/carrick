@@ -1450,7 +1450,7 @@ fn prepare_image(mut image: AddressSpace) -> Result<PreparedImage, PrepareError>
     };
     let island_bases: Vec<u64> = islands.iter().map(|(base, _)| *base).collect();
     for (island_base, island_bytes) in islands {
-        image = image.with_region_bytes(island_base, rx, false, island_bytes)?;
+        image = image.with_carrier_region_bytes(island_base, rx, false, island_bytes)?;
     }
 
     Ok(PreparedImage {

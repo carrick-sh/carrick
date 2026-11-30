@@ -1961,7 +1961,7 @@ impl AddressSpace {
 
     /// Append one fully-backed region while preserving all loaded-image
     /// metadata (stack, auxv, runtime entry points, and read-only spans).
-    pub fn with_region_bytes(
+    pub fn with_carrier_region_bytes(
         self,
         start: u64,
         perms: SegmentPerms,

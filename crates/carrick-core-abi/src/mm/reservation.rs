@@ -349,6 +349,12 @@ impl ReservationNodeFlags {
     /// retires them into private custody. Minted only by a file mapping
     /// proposal ([`FileMapSharing::Shared`]); carried by splits and fork.
     pub const SHARED_WINDOW: Self = Self(1 << 12);
+    /// Initial image VMAs import their names with the owner node. These are
+    /// opaque rows and the flags survive the owner's fork import.
+    pub const VVAR: Self = Self(1 << 13);
+    pub const VDSO: Self = Self(1 << 14);
+    pub const SIGRETURN: Self = Self(1 << 15);
+    pub const INITIAL_STACK: Self = Self(1 << 16);
     pub const ANONYMOUS_PRIVATE: Self = Self(Self::ANONYMOUS.0 | Self::PRIVATE.0);
     /// Attributes the host sets with `set_flags` (`mlock`, `madvise`).
     pub const ATTRIBUTES: Self = Self(
@@ -379,7 +385,11 @@ impl ReservationNodeFlags {
         | Self::IMAGE.0
         | Self::PLACED_OUTSIDE_LAYOUT.0
         | Self::SHARED_READ_ONLY.0
-        | Self::SHARED_WINDOW.0;
+        | Self::SHARED_WINDOW.0
+        | Self::VVAR.0
+        | Self::VDSO.0
+        | Self::SIGRETURN.0
+        | Self::INITIAL_STACK.0;
 
     pub const fn from_bits(bits: u32) -> Option<Self> {
         if bits & !Self::ALL == 0 {
