@@ -274,7 +274,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 deliver: SpaceWakeDelivery::Captured(&deliver),
             },
         )
-        .map_err(|()| fail("native service took an uncounted fault selection"))?;
+        .map_err(|_| fail("native service took an uncounted fault selection"))?;
         if sink.take_undelivered().is_some() {
             return Err(fail("native selection release reschedule not delivered"));
         }

@@ -496,7 +496,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         &self,
         mm: NonZeroU64,
         venue: SpaceReleaseVenue<'_, C>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), super::UncountedSelection> {
         self.spaces.unbind_selection(mm.get())?;
         if let Some(entry) = self.space_entry(mm)
             && let Ok(lease) = entry.live_notifications()
