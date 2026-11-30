@@ -605,6 +605,14 @@ impl NativeFailure {
             Self::NoMemory => R::NativeNoMemory,
             Self::Fault => R::NativeFault,
             Self::Unsupported => R::NativeUnsupported,
+            // The 4.2 invariants keep their own reason on every lifecycle
+            // entry, so a post-mortem names the broken invariant.
+            Self::ServiceQuarantined(NativeServiceQuarantine::ExecAdoptServiceParked) => {
+                R::ExecAdoptServiceParked
+            }
+            Self::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked) => {
+                R::TerminalServiceParked
+            }
             Self::Quarantined | Self::ServiceQuarantined(_) => R::NativeQuarantined,
             Self::NoChild => R::NativeNoChild,
             Self::GroupExitCustody => R::X86GroupExitCustody,

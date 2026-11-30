@@ -19,6 +19,12 @@ pub(crate) const fn native_process_error_from_run_failure(
         R::NativeQuarantined | R::BirthSettlement | R::ClaimRollback | R::BornEnqueueRefused => {
             E::Quarantined
         }
+        R::ExecAdoptServiceParked => E::ServiceQuarantined(
+            crate::native_process_runtime::NativeServiceQuarantine::ExecAdoptServiceParked,
+        ),
+        R::TerminalServiceParked => E::ServiceQuarantined(
+            crate::native_process_runtime::NativeServiceQuarantine::TerminalServiceParked,
+        ),
         R::NativeNoChild => E::NoChild,
     }
 }
