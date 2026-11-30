@@ -1,5 +1,6 @@
 //! In-guest EL1 fault handling and dispatch.
 
+use carrick_core::mm::fault::FaultWindowRefusal;
 use carrick_el1_abi::{
     Action, Counters, CurrentTask, FrameGrantMailbox, FrameGrantMailboxes, ReservationIncarnation,
     TrapFrame,
@@ -1118,6 +1119,10 @@ pub enum OwnerFaultSupplyOutcome {
     Wait(carrick_el1_abi::PortalOwnerWait),
     Unavailable,
     PolicyDeclined(SegvCause),
+    /// The faulting page lies in an owed return (#3312): the fault entry
+    /// settles the MM's owed returns through the settlement doorbell, then
+    /// reruns the fault. Nothing was selected or published.
+    Settle,
     Selected,
     CowSelected,
 }
@@ -1159,6 +1164,8 @@ pub enum FaultVerdict {
     /// or a sibling's `mprotect` after the admission).
     WindowDenied,
     WindowRefused,
+    /// The page lies in an owed return: settle, then rerun (#3312).
+    OwedReturn,
     /// The descriptor owner refused the selected backing window.
     BackingWindowRefused(carrick_mmu_core::descriptor_refusal::DescriptorRefusal),
     /// The selection could not be built or published, at the step named
@@ -1203,6 +1210,7 @@ impl FaultVerdict {
             Self::SelectionUnavailable(Some(step)) => 0x12 | ((step as u64 + 1) << 8),
             Self::Selected => 0x13,
             Self::WindowDenied => 0x14,
+            Self::OwedReturn => 0x15,
         }
     }
 }
@@ -2093,7 +2101,7 @@ fn dispatch_classified_fault<
                     .ok_or(at(Step::Protection))?,
             ) {
                 Ok(window) => window,
-                Err(crate::memory::reservations::Refusal::Hole) => {
+                Err(FaultWindowRefusal::Root(crate::memory::reservations::Refusal::Hole)) => {
                     // The root admitted the page, but its window found no
                     // mapping there.
                     owner
@@ -2102,7 +2110,7 @@ fn dispatch_classified_fault<
                     supply.note(FaultVerdict::WindowHole);
                     return Err(None);
                 }
-                Err(crate::memory::reservations::Refusal::Limit) => {
+                Err(FaultWindowRefusal::Root(crate::memory::reservations::Refusal::Limit)) => {
                     // The page is mapped and its protection denies this
                     // access: Linux's SEGV_ACCERR, never a hole (#3170).
                     owner
@@ -2111,7 +2119,14 @@ fn dispatch_classified_fault<
                     supply.note(FaultVerdict::WindowDenied);
                     return Err(None);
                 }
-                Err(_) => {
+                // The page is owed back (#3312): settle the MM's owed
+                // returns, then rerun the fault as a plain first touch.
+                Err(FaultWindowRefusal::OwedReturn) => {
+                    owner.outcome.set(OwnerFaultSupplyOutcome::Settle);
+                    supply.note(FaultVerdict::OwedReturn);
+                    return Err(None);
+                }
+                Err(FaultWindowRefusal::Root(_)) => {
                     supply.note(FaultVerdict::WindowRefused);
                     return Err(None);
                 }
