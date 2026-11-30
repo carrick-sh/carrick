@@ -55,9 +55,15 @@
 //! - **`Claim(t, cpu)`** (`ServiceTicket::take_fault_selection` from the
 //!   reply, on host CPU `cpu`): it takes the exact selection once
 //!   (`selection_taken`). Anything else is `Stale`, a broken invariant.
-//! - **`Fork`** (`handle_fork`'s `has_outstanding_transfer` gate): a fork of
-//!   the MM starts only when no selection of the MM is live, on a lane or in
-//!   a reply. A gate that finds one answers busy, at most twice.
+//! - **`Fork`** (the parent publication's selection gate,
+//!   `SpaceEntry::bound_selections` read beside the lanes): a fork of the MM
+//!   starts only when no selection of the MM is live, on a lane or in a
+//!   reply. The gate reads the lanes and the MM's bound-selection count,
+//!   which `Bind` raises and every reply exit (`Claim`, the reply's drop on
+//!   `Publish`'s yield, `Abandon`, `Cancel`) lowers exactly once. A gate that
+//!   finds one is not now: the fork enrols on the MM's selection release at
+//!   the epoch it read, probes once, and reruns. The release is published
+//!   when the count falls to zero and when a lane selection is withdrawn.
 //!
 //! Known bad constructions, each a seeded mutant that must die:
 //!
@@ -81,8 +87,15 @@
 //!   withdraw): the exited thread's selection stays on the lane.
 //! - `DropTakenGuard`: the ticket's `selection_taken` guard is gone, so a
 //!   second claimant takes the same selection again.
-//! - `ForkSeesLanesOnly` (#3398 head's fork gate, `fork.rs:653`): the gate
-//!   reads lanes, not replies, so a fork starts over a bound selection.
+//! - `ForkSeesLanesOnly` (#3398 before the gate, `fork.rs:653`): the gate
+//!   reads lanes, not the bound-selection count, so a fork starts over a
+//!   bound selection.
+//! - `TakeWithoutRelease` (a reply exit that lowers the count without
+//!   publishing the release): a fork enrolled over the selection is never
+//!   woken.
+//! - `ReleaseTwice` (a reply exit that lowers the count again, the host take
+//!   and the ring's drop both counting one selection): the count underflows
+//!   while a sibling's selection is still bound, and the gate opens over it.
 //! - `YieldWithoutEnrol` (production's `yield_service_checkpoint` today):
 //!   the yielded operation reruns while admission is still held, with no
 //!   enrolment, so each rerun mints a new sequence: the unbounded reselect
@@ -113,6 +126,8 @@ pub(super) enum Mutant {
     DropTakenGuard,
     ForkSeesLanesOnly,
     YieldWithoutEnrol,
+    TakeWithoutRelease,
+    ReleaseTwice,
 }
 crate::mutants!(Mutant {
     SkipBind,
@@ -124,11 +139,15 @@ crate::mutants!(Mutant {
     DropTakenGuard,
     ForkSeesLanesOnly,
     YieldWithoutEnrol,
+    TakeWithoutRelease,
+    ReleaseTwice,
 });
 use crate::Mutant as _;
 
 /// The member admission's release a yielded operation waits on.
 const MEMBER: WaitId = WaitId::software(1);
+/// The MM's selection release a gated fork waits on.
+const SELECTION: WaitId = WaitId::software(2);
 const THREADS: usize = 2;
 const HOLDER: usize = THREADS;
 const HOST: usize = THREADS + 1;
@@ -193,7 +212,10 @@ pub(super) struct World {
     revision: u64,
     member_held: bool,
     reacquired: bool,
-    fork_attempts: u8,
+    /// The MM's bound-selection count (`SpaceEntry::bound_selections`).
+    bound: u8,
+    /// The selection release's production revision.
+    selection_revision: u64,
     forked: bool,
     // Coverage only.
     yielded_before_bind: bool,
@@ -201,14 +223,16 @@ pub(super) struct World {
     claimed_cross_cpu: bool,
     cancelled_racing_claim: bool,
     abandoned: bool,
+    /// A selection was bound while the MM had not forked yet.
     fork_refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Op {
     Select(u8),
-    Bind(u8),
-    Publish(u8),
+    /// `held`: the member admission is held when the bind runs.
+    Bind(u8, bool),
+    Publish(u8, bool),
     Redispatch(u8),
     Abandon(u8),
     Cancel(u8),
@@ -237,6 +261,8 @@ pub(super) enum Violation {
     ForkOverSelection,
     /// The host's intake found no exact selection: `Stale`.
     StaleIntake,
+    /// The bound-selection count fell below the selections it counts.
+    CountUnderflow,
     SequenceOverflow,
 }
 
@@ -248,6 +274,13 @@ impl SelectionCustody {
     }
     fn is_retired(s: &World, sequence: u8) -> bool {
         s.retired & (1 << sequence) != 0
+    }
+    /// Publish the MM's selection release: the gate's answer may have
+    /// changed.
+    fn release_selection(s: &mut World, ledger: &mut WaitLedger) {
+        s.selection_revision += 1;
+        ledger.advance_to(SELECTION, s.selection_revision);
+        ledger.wake(SELECTION);
     }
     /// Withdraw `t`'s exact selection from its CPU's lane.
     fn withdraw_lane(s: &mut World, t: usize, sequence: u8) {
@@ -262,15 +295,42 @@ impl SelectionCustody {
         }
         Self::retire(s, sequence);
     }
+    /// A selection left a reply: lower the count once, and release a gated
+    /// fork when it reaches zero.
+    fn unbind(s: &mut World) {
+        let by = if mutant::is(Mutant::ReleaseTwice) {
+            2
+        } else {
+            1
+        };
+        s.bound = s.bound.saturating_sub(by);
+    }
     /// Drop `t`'s reply box with whatever selection it holds.
     fn drop_reply(s: &mut World, t: usize) {
         if let Some(selection) = s.replies[t].take() {
             Self::retire(s, selection.sequence);
+            Self::unbind(s);
         }
     }
-    fn live_selection(s: &World, include_replies: bool) -> bool {
+    /// The ops that publish the MM's selection release (production raises
+    /// it on every lane withdraw and every reply exit): a contended bind's
+    /// withdraw, a contended publication's reply drop, an abandon, a cancel,
+    /// and the host take.
+    fn releases(op: Op) -> bool {
+        match op {
+            Op::Bind(_, true) => !mutant::is(Mutant::KeepOnBusy),
+            Op::Publish(_, true) | Op::Abandon(_) | Op::Cancel(_) => true,
+            Op::Claim(..) => !mutant::is(Mutant::TakeWithoutRelease),
+            _ => false,
+        }
+    }
+    /// The gate's predicate: a selection on a lane, or a nonzero count.
+    fn gate_busy(s: &World) -> bool {
         s.lanes.iter().any(Option::is_some)
-            || (include_replies && s.replies.iter().any(Option::is_some))
+            || (!mutant::is(Mutant::ForkSeesLanesOnly) && s.bound != 0)
+    }
+    fn live_selection(s: &World) -> bool {
+        s.lanes.iter().any(Option::is_some) || s.replies.iter().any(Option::is_some)
     }
 }
 
@@ -298,7 +358,8 @@ impl Protocol for SelectionCustody {
             revision: 0,
             member_held: true,
             reacquired: false,
-            fork_attempts: 0,
+            bound: 0,
+            selection_revision: 0,
             forked: false,
             yielded_before_bind: false,
             yielded_after_bind: false,
@@ -315,11 +376,11 @@ impl Protocol for SelectionCustody {
             match s.phase[t] {
                 Phase::Running => out.push(Op::Select(id)),
                 Phase::Selected(_) => {
-                    out.push(Op::Bind(id));
+                    out.push(Op::Bind(id, s.member_held));
                     out.push(Op::Abandon(id));
                 }
                 Phase::Bound(_) => {
-                    out.push(Op::Publish(id));
+                    out.push(Op::Publish(id, s.member_held));
                     out.push(Op::Abandon(id));
                 }
                 // The yielded operation resumes once its CPU is free.
@@ -351,7 +412,7 @@ impl Protocol for SelectionCustody {
         } else if !s.reacquired {
             out.push(Op::Acquire);
         }
-        if !s.forked && s.fork_attempts < 2 {
+        if !s.forked {
             out.push(Op::Fork);
         }
     }
@@ -359,8 +420,8 @@ impl Protocol for SelectionCustody {
     fn actor(&self, op: Op) -> usize {
         match op {
             Op::Select(t)
-            | Op::Bind(t)
-            | Op::Publish(t)
+            | Op::Bind(t, _)
+            | Op::Publish(t, _)
             | Op::Redispatch(t)
             | Op::Abandon(t)
             | Op::Cancel(t)
@@ -374,229 +435,24 @@ impl Protocol for SelectionCustody {
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::Release => OpKind::Finish(Effects::publish(MEMBER)),
+            _ if Self::releases(op) => OpKind::Finish(Effects::publish(SELECTION)),
             _ => OpKind::Begin,
         }
     }
 
     fn step(&self, s: &mut World, op: Op, ledger: &mut WaitLedger) -> Result<Class, Violation> {
-        Ok(match op {
-            Op::Select(t) => {
-                let t = usize::from(t);
-                let lane = usize::from(s.cpu[t]);
-                if s.lanes[lane].is_some() {
-                    return Err(Violation::Occupied);
-                }
-                let sequence = s.next_sequence;
-                if sequence > MAX_SEQUENCE {
-                    return Err(Violation::SequenceOverflow);
-                }
-                s.next_sequence = sequence + 1;
-                s.lanes[lane] = Some(Selection {
-                    thread: t as u8,
-                    sequence,
-                });
-                s.phase[t] = Phase::Selected(Some(sequence));
-                Class::Done
-            }
-            Op::Bind(t) => {
-                let t = usize::from(t);
-                let Phase::Selected(selected) = s.phase[t] else {
-                    return Ok(Class::Broken);
-                };
-                let Some(sequence) = selected else {
-                    // No selection to bind: the request goes out bare.
-                    s.phase[t] = Phase::Bound(None);
-                    return Ok(Class::Done);
-                };
-                if Self::is_retired(s, sequence) {
-                    return Err(Violation::RetiredSequence);
-                }
-                let lane = usize::from(s.cpu[t]);
-                let exact = Some(Selection {
-                    thread: t as u8,
-                    sequence,
-                });
-                if s.lanes[lane] != exact {
-                    // `lane_selection` finds nothing: `Stale`.
-                    return Ok(Class::Broken);
-                }
-                if s.member_held {
-                    s.yielded_before_bind = true;
-                    if !mutant::is(Mutant::KeepOnBusy) {
-                        Self::withdraw_lane(s, t, sequence);
-                    }
-                    s.phase[t] = Phase::Yielded(None);
-                    return Ok(Class::Done);
-                }
-                if !mutant::is(Mutant::SkipBind) && !mutant::is(Mutant::SkipBindTakeFromLane) {
-                    s.lanes[lane] = None;
-                    s.replies[t] = exact;
-                }
-                s.phase[t] = Phase::Bound(Some(sequence));
-                Class::Done
-            }
-            Op::Publish(t) => {
-                let t = usize::from(t);
-                let Phase::Bound(bound) = s.phase[t] else {
-                    return Ok(Class::Broken);
-                };
-                if bound.is_some_and(|sequence| Self::is_retired(s, sequence)) {
-                    return Err(Violation::RetiredSequence);
-                }
-                if s.member_held {
-                    // The reply box drops with the selection in it.
-                    s.yielded_after_bind = true;
-                    Self::drop_reply(s, t);
-                    if let Some(sequence) = bound {
-                        Self::retire(s, sequence);
-                    }
-                    let kept = if mutant::is(Mutant::RetryOldSequence) {
-                        bound
-                    } else {
-                        None
-                    };
-                    s.phase[t] = Phase::Yielded(kept);
-                    return Ok(Class::Done);
-                }
-                s.phase[t] = Phase::Parked(bound);
-                Class::Done
-            }
-            Op::Redispatch(t) => {
-                let t = usize::from(t);
-                let Phase::Yielded(kept) = s.phase[t] else {
-                    return Ok(Class::Broken);
-                };
-                // Enrolled on the member release at the epoch read, one probe.
-                let observed = ledger.epoch(MEMBER);
-                if s.member_held && !mutant::is(Mutant::YieldWithoutEnrol) {
-                    return Ok(Class::NotNow(MEMBER.at(observed)));
-                }
-                let kept_on_lane = s.lanes[usize::from(s.cpu[t])]
-                    .filter(|selection| usize::from(selection.thread) == t);
-                s.phase[t] = match (kept, kept_on_lane) {
-                    // The dropped sequence is prepared again.
-                    (Some(sequence), _) => Phase::Selected(Some(sequence)),
-                    // A selection kept on this lane is retried.
-                    (None, Some(selection)) => Phase::Selected(Some(selection.sequence)),
-                    // `adapter_ready` kept, its sequence cleared.
-                    (None, None) if mutant::is(Mutant::RerunWithNoSelection) => {
-                        Phase::Selected(None)
-                    }
-                    // Correct: the retained IPC operation runs again and its
-                    // copy selects again.
-                    (None, None) => Phase::Running,
-                };
-                Class::Done
-            }
-            Op::Abandon(t) => {
-                let t = usize::from(t);
-                s.abandoned = true;
-                match s.phase[t] {
-                    Phase::Selected(Some(sequence)) => {
-                        if mutant::is(Mutant::AbandonWithoutWithdraw) {
-                            Self::retire(s, sequence);
-                        } else {
-                            Self::withdraw_lane(s, t, sequence);
-                        }
-                    }
-                    Phase::Bound(bound) => {
-                        Self::drop_reply(s, t);
-                        if let Some(sequence) = bound {
-                            Self::withdraw_lane(s, t, sequence);
-                        }
-                    }
-                    Phase::Selected(None) => {}
-                    _ => return Ok(Class::Broken),
-                }
-                s.phase[t] = Phase::Exited;
-                Class::Done
-            }
-            Op::Cancel(t) => {
-                let t = usize::from(t);
-                if s.claimed[t] || !matches!(s.phase[t], Phase::Parked(_)) {
-                    return Ok(Class::Broken);
-                }
-                s.cancelled_racing_claim = true;
-                Self::drop_reply(s, t);
-                if let Phase::Parked(Some(sequence)) = s.phase[t] {
-                    Self::withdraw_lane(s, t, sequence);
-                }
-                s.phase[t] = Phase::Cancelled;
-                Class::Done
-            }
-            Op::Migrate(t) => {
-                let t = usize::from(t);
-                s.cpu[t] = 1 - s.cpu[t];
-                s.migrated[t] = true;
-                Class::Done
-            }
-            Op::Release => {
-                s.member_held = false;
-                s.revision += 1;
-                ledger.advance_to(MEMBER, s.revision);
-                ledger.wake(MEMBER);
-                Class::Done
-            }
-            Op::Acquire => {
-                s.member_held = true;
-                s.reacquired = true;
-                Class::Done
-            }
-            Op::Claim(t, host_cpu) => {
-                let t = usize::from(t);
-                let Phase::Parked(published) = s.phase[t] else {
-                    return Ok(Class::Broken);
-                };
-                let Some(sequence) = published else {
-                    return Err(Violation::UnselectedRequest);
-                };
-                let exact = Some(Selection {
-                    thread: t as u8,
-                    sequence,
-                });
-                if usize::from(host_cpu) != usize::from(s.cpu[t]) {
-                    s.claimed_cross_cpu = true;
-                }
-                let slot = if mutant::is(Mutant::SkipBindTakeFromLane) {
-                    &mut s.lanes[usize::from(host_cpu)]
-                } else {
-                    &mut s.replies[t]
-                };
-                if *slot != exact {
-                    // `take_fault_selection`: `Stale`.
-                    return Err(Violation::StaleIntake);
-                }
-                if !mutant::is(Mutant::DropTakenGuard) {
-                    *slot = None;
-                }
-                s.claimed[t] = true;
-                s.supplies[t] += 1;
-                if s.supplies[t] > 1 {
-                    return Err(Violation::SuppliedTwice);
-                }
-                if !mutant::is(Mutant::DropTakenGuard) {
-                    s.phase[t] = Phase::Supplied;
-                }
-                Class::Done
-            }
-            Op::Fork => {
-                s.fork_attempts += 1;
-                let live_seen = Self::live_selection(s, !mutant::is(Mutant::ForkSeesLanesOnly));
-                if live_seen {
-                    // The gate answers busy; the fork tries again later.
-                    s.fork_refused = true;
-                    return Ok(Class::Done);
-                }
-                if Self::live_selection(s, true) {
-                    return Err(Violation::ForkOverSelection);
-                }
-                s.forked = true;
-                Class::Done
-            }
-        })
+        let class = step_inner(s, op, ledger)?;
+        if matches!(class, Class::Done) && Self::releases(op) {
+            Self::release_selection(s, ledger);
+        }
+        Ok(class)
     }
 
     fn check(&self, s: &World) -> Result<(), Violation> {
+        let in_replies = s.replies.iter().filter(|reply| reply.is_some()).count();
+        if usize::from(s.bound) < in_replies {
+            return Err(Violation::CountUnderflow);
+        }
         for t in 0..THREADS {
             if !s.phase[t].terminal() {
                 continue;
@@ -623,6 +479,7 @@ impl Protocol for SelectionCustody {
             Violation::UnselectedRequest => "no-unselected-request",
             Violation::ForkOverSelection => "fork-excludes-selection",
             Violation::StaleIntake => "intake-exact",
+            Violation::CountUnderflow => "count-covers-replies",
             Violation::SequenceOverflow => "sequence-bound",
         }
     }
@@ -655,9 +512,239 @@ impl Protocol for SelectionCustody {
             coverage.note("abandoned before the park");
         }
         if s.fork_refused && s.forked {
-            coverage.note("fork refused over a live selection, then started");
+            coverage.note("a selection bound before the fork, the fork then started");
         }
     }
+}
+
+/// One step of the protocol; [`SelectionCustody::step`] publishes the
+/// selection release after the ops that raise it.
+fn step_inner(s: &mut World, op: Op, ledger: &mut WaitLedger) -> Result<Class, Violation> {
+    Ok(match op {
+        Op::Select(t) => {
+            let t = usize::from(t);
+            let lane = usize::from(s.cpu[t]);
+            if s.lanes[lane].is_some() {
+                return Err(Violation::Occupied);
+            }
+            let sequence = s.next_sequence;
+            if sequence > MAX_SEQUENCE {
+                return Err(Violation::SequenceOverflow);
+            }
+            s.next_sequence = sequence + 1;
+            s.lanes[lane] = Some(Selection {
+                thread: t as u8,
+                sequence,
+            });
+            s.phase[t] = Phase::Selected(Some(sequence));
+            Class::Done
+        }
+        Op::Bind(t, held) => {
+            if held != s.member_held {
+                return Ok(Class::Broken);
+            }
+            let t = usize::from(t);
+            let Phase::Selected(selected) = s.phase[t] else {
+                return Ok(Class::Broken);
+            };
+            let Some(sequence) = selected else {
+                // No selection to bind: the request goes out bare.
+                s.phase[t] = Phase::Bound(None);
+                return Ok(Class::Done);
+            };
+            if SelectionCustody::is_retired(s, sequence) {
+                return Err(Violation::RetiredSequence);
+            }
+            let lane = usize::from(s.cpu[t]);
+            let exact = Some(Selection {
+                thread: t as u8,
+                sequence,
+            });
+            if s.lanes[lane] != exact {
+                // `lane_selection` finds nothing: `Stale`.
+                return Ok(Class::Broken);
+            }
+            if s.member_held {
+                s.yielded_before_bind = true;
+                if !mutant::is(Mutant::KeepOnBusy) {
+                    SelectionCustody::withdraw_lane(s, t, sequence);
+                }
+                s.phase[t] = Phase::Yielded(None);
+                return Ok(Class::Done);
+            }
+            if !mutant::is(Mutant::SkipBind) && !mutant::is(Mutant::SkipBindTakeFromLane) {
+                s.lanes[lane] = None;
+                s.replies[t] = exact;
+                s.bound += 1;
+                s.fork_refused |= !s.forked;
+            }
+            s.phase[t] = Phase::Bound(Some(sequence));
+            Class::Done
+        }
+        Op::Publish(t, held) => {
+            if held != s.member_held {
+                return Ok(Class::Broken);
+            }
+            let t = usize::from(t);
+            let Phase::Bound(bound) = s.phase[t] else {
+                return Ok(Class::Broken);
+            };
+            if bound.is_some_and(|sequence| SelectionCustody::is_retired(s, sequence)) {
+                return Err(Violation::RetiredSequence);
+            }
+            if s.member_held {
+                // The reply box drops with the selection in it.
+                s.yielded_after_bind = true;
+                SelectionCustody::drop_reply(s, t);
+                if let Some(sequence) = bound {
+                    SelectionCustody::retire(s, sequence);
+                }
+                let kept = if mutant::is(Mutant::RetryOldSequence) {
+                    bound
+                } else {
+                    None
+                };
+                s.phase[t] = Phase::Yielded(kept);
+                return Ok(Class::Done);
+            }
+            s.phase[t] = Phase::Parked(bound);
+            Class::Done
+        }
+        Op::Redispatch(t) => {
+            let t = usize::from(t);
+            let Phase::Yielded(kept) = s.phase[t] else {
+                return Ok(Class::Broken);
+            };
+            // Enrolled on the member release at the epoch read, one probe.
+            let observed = ledger.epoch(MEMBER);
+            if s.member_held && !mutant::is(Mutant::YieldWithoutEnrol) {
+                return Ok(Class::NotNow(MEMBER.at(observed)));
+            }
+            let kept_on_lane = s.lanes[usize::from(s.cpu[t])]
+                .filter(|selection| usize::from(selection.thread) == t);
+            s.phase[t] = match (kept, kept_on_lane) {
+                // The dropped sequence is prepared again.
+                (Some(sequence), _) => Phase::Selected(Some(sequence)),
+                // A selection kept on this lane is retried.
+                (None, Some(selection)) => Phase::Selected(Some(selection.sequence)),
+                // `adapter_ready` kept, its sequence cleared.
+                (None, None) if mutant::is(Mutant::RerunWithNoSelection) => Phase::Selected(None),
+                // Correct: the retained IPC operation runs again and its
+                // copy selects again.
+                (None, None) => Phase::Running,
+            };
+            Class::Done
+        }
+        Op::Abandon(t) => {
+            let t = usize::from(t);
+            s.abandoned = true;
+            match s.phase[t] {
+                Phase::Selected(Some(sequence)) => {
+                    if mutant::is(Mutant::AbandonWithoutWithdraw) {
+                        SelectionCustody::retire(s, sequence);
+                    } else {
+                        SelectionCustody::withdraw_lane(s, t, sequence);
+                    }
+                }
+                Phase::Bound(bound) => {
+                    SelectionCustody::drop_reply(s, t);
+                    if let Some(sequence) = bound {
+                        SelectionCustody::withdraw_lane(s, t, sequence);
+                    }
+                }
+                Phase::Selected(None) => {}
+                _ => return Ok(Class::Broken),
+            }
+            s.phase[t] = Phase::Exited;
+            Class::Done
+        }
+        Op::Cancel(t) => {
+            let t = usize::from(t);
+            if s.claimed[t] || !matches!(s.phase[t], Phase::Parked(_)) {
+                return Ok(Class::Broken);
+            }
+            s.cancelled_racing_claim = true;
+            SelectionCustody::drop_reply(s, t);
+            if let Phase::Parked(Some(sequence)) = s.phase[t] {
+                SelectionCustody::withdraw_lane(s, t, sequence);
+            }
+            s.phase[t] = Phase::Cancelled;
+            Class::Done
+        }
+        Op::Migrate(t) => {
+            let t = usize::from(t);
+            s.cpu[t] = 1 - s.cpu[t];
+            s.migrated[t] = true;
+            Class::Done
+        }
+        Op::Release => {
+            s.member_held = false;
+            s.revision += 1;
+            ledger.advance_to(MEMBER, s.revision);
+            ledger.wake(MEMBER);
+            Class::Done
+        }
+        Op::Acquire => {
+            s.member_held = true;
+            s.reacquired = true;
+            Class::Done
+        }
+        Op::Claim(t, host_cpu) => {
+            let t = usize::from(t);
+            let Phase::Parked(published) = s.phase[t] else {
+                return Ok(Class::Broken);
+            };
+            let Some(sequence) = published else {
+                return Err(Violation::UnselectedRequest);
+            };
+            let exact = Some(Selection {
+                thread: t as u8,
+                sequence,
+            });
+            if usize::from(host_cpu) != usize::from(s.cpu[t]) {
+                s.claimed_cross_cpu = true;
+            }
+            let from_lane = mutant::is(Mutant::SkipBindTakeFromLane);
+            let slot = if from_lane {
+                &mut s.lanes[usize::from(host_cpu)]
+            } else {
+                &mut s.replies[t]
+            };
+            if *slot != exact {
+                // `take_fault_selection`: `Stale`.
+                return Err(Violation::StaleIntake);
+            }
+            if !mutant::is(Mutant::DropTakenGuard) {
+                *slot = None;
+                // The host take lowers the count and releases.
+                if !from_lane {
+                    SelectionCustody::unbind(s);
+                }
+            }
+            s.claimed[t] = true;
+            s.supplies[t] += 1;
+            if s.supplies[t] > 1 {
+                return Err(Violation::SuppliedTwice);
+            }
+            if !mutant::is(Mutant::DropTakenGuard) {
+                s.phase[t] = Phase::Supplied;
+            }
+            Class::Done
+        }
+        Op::Fork => {
+            // Enrolled on the selection release at the epoch read, one
+            // probe of the gate under the MM editor.
+            let observed = ledger.epoch(SELECTION);
+            if SelectionCustody::gate_busy(s) {
+                return Ok(Class::NotNow(SELECTION.at(observed)));
+            }
+            if SelectionCustody::live_selection(s) {
+                return Err(Violation::ForkOverSelection);
+            }
+            s.forked = true;
+            Class::Done
+        }
+    })
 }
 
 const DEPTH: usize = 48;
@@ -665,7 +752,9 @@ const DEPTH: usize = 48;
 /// The correct protocol's distinct states, closed. A pin: a change that
 /// moves it must say why.
 /// First run: 54,246 states, 166,607 transitions, 3,477 quiescent.
-const STATES: usize = 54_246;
+/// With the fork's selection gate and its release (#3422): 199,102 states,
+/// 545,640 transitions, 11,204 quiescent.
+const STATES: usize = 199_102;
 
 #[test]
 fn the_selection_custody_protocol_is_live_and_covers_each_exit() {
@@ -687,7 +776,7 @@ fn the_selection_custody_protocol_is_live_and_covers_each_exit() {
         "claimed on a CPU other than the selecting one",
         "cancelled before the claim",
         "abandoned before the park",
-        "fork refused over a live selection, then started",
+        "a selection bound before the fork, the fork then started",
     ] {
         assert!(report.coverage.has(shape), "missing coverage: {shape}");
     }
@@ -741,6 +830,16 @@ fn each_selection_custody_mutant_dies_on_its_invariant() {
             Mutant::YieldWithoutEnrol,
             Mutant::YieldWithoutEnrol.name(),
             InvariantId::Protocol("sequence-bound"),
+        ),
+        (
+            Mutant::TakeWithoutRelease,
+            Mutant::TakeWithoutRelease.name(),
+            InvariantId::I1,
+        ),
+        (
+            Mutant::ReleaseTwice,
+            Mutant::ReleaseTwice.name(),
+            InvariantId::Protocol("count-covers-replies"),
         ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
