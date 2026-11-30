@@ -1682,7 +1682,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     /// receipt, a metadata receipt, or nothing) is its owner's again when
     /// the service resumes. The park stores this queue's generation in
     /// `object.generation`; the flag's clear restores the owner's
-    /// ([`ZoneRecord::end_link_flag`]). `deadline` (0: untimed) arms this
+    /// (`ZoneRecord::end_link_flag`). `deadline` (0: untimed) arms this
     /// park's own timer ticket.
     ///
     /// The queue is the service's wait: its member's native-service queue,
