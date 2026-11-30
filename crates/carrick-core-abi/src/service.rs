@@ -1,6 +1,7 @@
 //! Exact native service operations. The ring retains semantic custody until
 //! an exact completion or cancellation acknowledgment is consumed.
 pub mod entropy;
+pub mod refusal;
 use crate::{El1MmHandle, EntryThreadGeneration, ReservationMm, SnapshotGeneration};
 use carrick_guest_arch::{
     Access, FaultCause, FaultInfo, GuestLen, GuestVa, NativeOrdinal, SegvCause,
