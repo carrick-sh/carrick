@@ -1149,7 +1149,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                             | Handback::Timeout
                     )
                 ))
-            || (self.is_cancelled() && self.has_adapter_operation())
+            || (self.is_cancelled() && self.needs_native_checkpoint())
     }
 
     /// The host asked for the thread back while EL1 held its record.
@@ -3571,8 +3571,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let record = RecordId(cursor);
             let rec = self.record(record);
             cursor = rec.next.load(Ordering::Relaxed);
-            if !(rec.host_wanted() || rec.is_cancelled() && rec.has_adapter_operation())
-                || (rec.is_cancelled() && !rec.has_adapter_operation())
+            if !(rec.host_wanted() || rec.is_cancelled() && rec.needs_native_checkpoint())
+                || (rec.is_cancelled() && !rec.needs_native_checkpoint())
             {
                 continue;
             }
@@ -5783,7 +5783,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             record: ticket.record,
             seq: ticket.seq,
             deadline: CounterTick::new(ticket.deadline),
-            completion: if rec.has_object_operation() {
+            completion: if rec.holds_custody() {
                 NativeTimerCompletion::Object
             } else {
                 NativeTimerCompletion::Scalar(NativeReturnWord(ticket.result))

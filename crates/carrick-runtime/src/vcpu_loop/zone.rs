@@ -1475,7 +1475,7 @@ where
         let rec = zone.live(record).ok_or_else(|| {
             RuntimeError::Configuration(format!("EL1 zone resume: record {record:?} is gone"))
         })?;
-        if rec.has_object_operation() {
+        if rec.holds_custody() {
             // An IPC operation parked with this thread: the thread is at its
             // SVC with the original registers; the operation (not a wake
             // value) decides the result.

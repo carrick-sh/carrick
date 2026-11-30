@@ -192,7 +192,7 @@ pub(crate) fn materialize_zone_at(
             }
             ZoneResumeOrigin::GuestRecord => false,
         };
-        if !rec.has_object_operation() || !valid_origin {
+        if !rec.holds_custody() || !valid_origin {
             return Err(TrapError::Hypervisor(
                 "host-owned zone wait lost its operation or completion origin".to_owned(),
             ));

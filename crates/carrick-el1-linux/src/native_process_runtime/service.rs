@@ -846,7 +846,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             // Its queue owns cancellation and the existing deferred handback.
             // This is only a snapshot. The queue owner authenticates the
             // exact record incarnation and operation under its guard below.
-            if !member.has_object_operation() {
+            if !member.holds_custody() {
                 return Ok(());
             }
             let Some(census) = member.object_wait_census() else {

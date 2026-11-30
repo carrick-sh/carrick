@@ -4748,7 +4748,7 @@ impl<
                 .zone
                 .slot(source.slot)
                 .current()
-                .is_some_and(|record| source.zone.record(record).has_object_operation())
+                .is_some_and(|record| source.zone.record(record).holds_custody())
         })
     }
     fn ipc_available(&self) -> bool {

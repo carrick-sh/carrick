@@ -782,9 +782,9 @@ mod test_support {
             return;
         }
         let rec = source.zone.record(selected.record);
-        let kind = if rec.has_owned_operation() {
+        let kind = if rec.needs_native_checkpoint() {
             GATE_OPERATION
-        } else if selected.result.is_some() && !rec.has_object_operation() {
+        } else if selected.result.is_some() && !rec.holds_custody() {
             GATE_RESULT
         } else {
             return;
