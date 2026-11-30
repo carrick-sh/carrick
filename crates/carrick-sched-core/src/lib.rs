@@ -7182,6 +7182,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     if seq.is_some_and(|wanted| wanted != current) {
                         return HostClaim::Stale;
                     }
+                    // A pending native service held for a driver: as when
+                    // parked, the request waits for its owner's checkpoint
+                    // and no host value lands in the owner's wake state (the
+                    // model's `HostClaim`). Only `Cancelled` transfers it.
+                    if rec.service_parked() && kind != Handback::Cancelled {
+                        rec.host_wanted.publish(r.incarnation, kind);
+                        if rec.claim() != claim {
+                            continue;
+                        }
+                        self.counters
+                            .el1_held_refusals
+                            .fetch_add(1, Ordering::Relaxed);
+                        return HostClaim::Deferred;
+                    }
                     if let Some(transfer) = self.begin_host_transfer(r, claim) {
                         rec.settle_claimed_handback(kind);
                         if let Some(counter) = self.counters.host_claims.get(kind as usize) {

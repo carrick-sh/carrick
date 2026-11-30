@@ -5541,6 +5541,105 @@ mod host_tests {
         obligation.discharge(|_, _| true).unwrap();
     }
 
+    /// #3404 re-check (#3411's first question): a pending service the
+    /// executor took to its host continuation, with no driver left to place
+    /// it, waits as `Held`. A host claim on that `Held` record must not land
+    /// its value in the owner's wake state either: the owner's interrupted
+    /// wait (`Signal`, its operation installed) survives, and the request
+    /// waits for the owner's checkpoint (the model's `HostClaim`).
+    #[test]
+    fn host_claim_on_a_held_service_park_waits_for_its_owner() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        rec.handback
+            .store(Handback::Signal as u32, Ordering::Release);
+        let owner = owner_wake_state(rec);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap()
+        };
+        zone.clear_current(SLOT);
+        let claim = |kind| {
+            zone.claim_for_host(
+                record_ref,
+                None,
+                kind,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            )
+        };
+        assert_eq!(claim(Handback::Signal), HostClaim::Deferred);
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        let Claim::Queued { slot, .. } = rec.claim() else {
+            panic!("the woken service is queued: {:?}", rec.claim());
+        };
+        assert_eq!(
+            zone.take_host_wanted(slot, &mut |_| {}, &OwedPasses::new()),
+            1
+        );
+        assert!(matches!(rec.claim(), Claim::Host { .. }));
+        // Its home slot's driver leaves the guest: the native handback holds
+        // the record until a driver returns.
+        zone.leave_guest(SLOT, &SpinForever, &OwedPasses::new());
+        assert!(zone.leave_slot(
+            SLOT,
+            u64::from(SLOT.raw()) + 1,
+            &mut |_| {},
+            &mut |_| {},
+            &OwedPasses::new()
+        ));
+        assert_eq!(
+            zone.place_native_handback(record_ref, &OwedPasses::new()),
+            Some(crate::NativePlacement::Held)
+        );
+        assert!(matches!(rec.claim(), Claim::Held { .. }));
+        assert_eq!(owner_wake_state(rec), owner);
+        // A host request on the held service.
+        let claimed = claim(Handback::Control);
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "a host claim on a held service park wrote the owner's wake state"
+        );
+        assert_eq!(claimed, HostClaim::Deferred);
+        assert!(matches!(rec.claim(), Claim::Held { .. }));
+        assert!(rec.service_parked());
+        let obligation = rec.consume_service_park(link).unwrap();
+        assert_eq!(owner_wake_state(rec), owner);
+        obligation.discharge(|_, _| true).unwrap();
+    }
+
     /// #3368 P1 review P1-5: a service park owns the record's link, so an
     /// owner-operation wake on the service's own queue never matches it,
     /// even with the owner's operation installed and the queue's key and
