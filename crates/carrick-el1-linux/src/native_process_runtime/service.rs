@@ -331,11 +331,19 @@ pub(super) enum Closing {
     ForbidInstalled(NativeServiceQuarantine),
 }
 
-/// Service-ends-first (#3368 P1): this lane's record has no service left,
-/// its park ended and its row gone, so the closing owner may settle the
-/// owner's slot. Only `closing_proof` mints it.
+/// Service-ends-first (#3368 P1): the model's closed gate (`Publish` on a
+/// cancelled record publishes no row, so no obligation is owed). This lane's
+/// record has no service left, its park ended and its row gone, so the
+/// closing owner may settle the owner's slot. Only `closing_proof` mints it,
+/// on the lane that settles: it is neither `Clone` nor `Copy`, and
+/// `settle_closing_slot` consumes it.
+///
+/// Every `settle_closing_slot` caller is such a closing gate, so there is
+/// no `Discharged` arm (#3404 review P1-1, addendum 3): a discharge ends the
+/// row inside `resume_service`, and no closing settle follows it on the same
+/// path.
 pub(super) struct ClosingProof {
-    record: RecordRef,
+    _closed_gate: (),
 }
 
 enum PendingServiceReply {
@@ -3036,11 +3044,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         closing: Closing,
         proof: ClosingProof,
     ) -> Result<(), NativeProcessError> {
-        if proof.record != self.record {
-            return Err(NativeProcessError::ServiceQuarantined(
-                NativeServiceQuarantine::TerminalServiceParked,
-            ));
-        }
+        let ClosingProof { _closed_gate: () } = proof;
         let record = self.source.zone.record(self.record.id);
         if !record.has_adapter_operation() {
             return Ok(());
@@ -3163,9 +3167,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 NativeServiceQuarantine::TerminalServiceParked,
             ));
         }
-        Ok(ClosingProof {
-            record: self.record,
-        })
+        Ok(ClosingProof { _closed_gate: () })
     }
 
     /// The 4.2 fatals' one precondition (#3368 P1): a `SERVICE_PARK` flag
