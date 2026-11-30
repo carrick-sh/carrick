@@ -16,6 +16,8 @@
 #   PH5: fork arming drops the tag: mmu.
 #   PH6: reserve_placeholder tags nothing: mmu.
 #   PH7: x86 reads every absent word as a placeholder: x86.
+#   PH8: fork clears the parent's placeholder too: arm (the parent keeps
+#        every word).
 # A mutant counts as killed only when a test result reads FAILED; a build
 # error is reported NOT RUN.
 set -euo pipefail
@@ -53,6 +55,11 @@ mutate() {
     PH7) replace '    fn is_reservation_placeholder(_word: u64) -> bool {
         false' '    fn is_reservation_placeholder(_word: u64) -> bool {
         true' "$2/$trait_mmu" ;;
+    PH8) replace '        return Ok((descriptor, 0));
+    }
+    if B::is_absent_unowned(descriptor) {' '        return Ok((0, 0));
+    }
+    if B::is_absent_unowned(descriptor) {' "$2/$fork" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$2" diff --quiet; then
@@ -70,7 +77,7 @@ witness() {
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PH1 PH2 PH3 PH4 PH5 PH6 PH7); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(PH1 PH2 PH3 PH4 PH5 PH6 PH7 PH8); fi
 tree=$(mktemp -d)
 git -C "$repo" worktree add -q --detach "$tree" HEAD
 for m in "${mutants[@]}"; do
