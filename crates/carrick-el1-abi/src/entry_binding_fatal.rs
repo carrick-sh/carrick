@@ -203,6 +203,10 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedNoticeParkExhausted = 183,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
+    /// A fault supply's step broke an invariant (#3398 P0-4: a
+    /// `carrick_core_abi::service::refusal::BrokenReason`); the fault was not
+    /// forwarded for the host to answer with `SIGSEGV`.
+    FaultSupplyBroken = 202,
 }
 impl EntryBindingFatalReason {
     pub const fn from_raw(raw: u64) -> Option<Self> {
@@ -381,6 +385,7 @@ impl EntryBindingFatalReason {
             183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
+            202 => Some(Self::FaultSupplyBroken),
 
             _ => None,
         }
@@ -723,7 +728,7 @@ mod tests {
 
     #[test]
     fn fatal_detail_round_trip_and_formatter() {
-        for raw in (1..=48).chain(60..=183).chain(200..=201) {
+        for raw in (1..=48).chain(60..=183).chain(200..=202) {
             let reason = EntryBindingFatalReason::from_raw(raw).unwrap();
             for (line, column) in [(0, 0), (1646, 9), (u32::MAX, u32::MAX)] {
                 let detail = EntryBindingFatalDetail {
@@ -1132,7 +1137,7 @@ mod tests {
             observed.claim = claim;
             observed.claim_after = claim;
             // Every named reason, the longest included, and an unknown one.
-            for reason in (1..=48).chain(60..=183).chain([200, 201, u64::MAX]) {
+            for reason in (1..=48).chain(60..=183).chain([200, 201, 202, u64::MAX]) {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
                 assert!(
