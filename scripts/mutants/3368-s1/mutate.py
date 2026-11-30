@@ -152,6 +152,28 @@ MUTANTS = {
             "        if let Some(guard) = self.probe(false)\n",
         )
     ],
+    # #3392: a host borrower waits without a ticket (the model's HostBarges),
+    # so a run that hands off and retakes the borrow at once wins the race.
+    "M17": [
+        (
+            ARBITER,
+            "        self.contended.fetch_add(1, Ordering::Relaxed);\n"
+            "        let ticket = queue.next_ticket;\n"
+            "        queue.next_ticket += 1;\n"
+            "        loop {\n"
+            "            if queue.serving == ticket\n"
+            "                && let Some(guard) = self.probe(false)\n"
+            "            {\n"
+            "                queue.serving += 1;\n"
+            "                return guard;\n"
+            "            }\n",
+            "        self.contended.fetch_add(1, Ordering::Relaxed);\n"
+            "        loop {\n"
+            "            if let Some(guard) = self.probe(false) {\n"
+            "                return guard;\n"
+            "            }\n",
+        )
+    ],
 }
 
 
