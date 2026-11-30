@@ -464,8 +464,8 @@ fn host_owned_signal_resume(pending_work: bool, inline_ack: bool, defer_race: bo
     if (pending_work && !inline_ack) || defer_race {
         let parked = fixture.zone.record(member.id);
         assert!(
-            parked.has_object_operation(),
-            "the exact service operation must survive a ready-reply owner yield"
+            parked.service_parked(),
+            "the exact service must stay pending across a ready-reply owner yield"
         );
         assert!(
             parked.requires_native_entry(),
@@ -1062,8 +1062,8 @@ impl crate::sched::ThreadCpu for HostResumeCpu<'_> {
                 // run_ready can select the already-ACKed continuation again.
                 let retained = self.fixture.zone.record(record);
                 assert!(
-                    retained.has_object_operation(),
-                    "the exact service token must survive ready-reply yielding"
+                    retained.service_parked(),
+                    "the exact service must stay pending across ready-reply yielding"
                 );
                 assert!(retained.requires_native_entry());
                 assert_eq!(
