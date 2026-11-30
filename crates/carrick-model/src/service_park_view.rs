@@ -290,11 +290,11 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
     // one discharge only checks that row under the graph lock: no discharge
     // follows a handoff to reorder.
     ("ExecDischargesAfterHandoff", ProductionRow::Structural),
-    ("ExecSkipsSettle", ProductionRow::Model("successor-clean")),
-    (
-        "PreparedSurvivesExit",
-        ProductionRow::Model("terminal-release"),
-    ),
+    // R7a quarantines first; R7b returns Quarantined before `retired`.
+    ("ExecSkipsSettle", ProductionRow::Blind),
+    // R8a and R8c return NativeStale, and R8b reports duplicate custody,
+    // before any terminal-retire stop can inspect the surviving row.
+    ("PreparedSurvivesExit", ProductionRow::Blind),
     // As `ExecDischargesAfterHandoff`, for a cancelled exec.
     (
         "CancelledExecDischargesAfterHandoff",
@@ -316,15 +316,15 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
     ("AbortBypassesObligation", ProductionRow::Blind),
     ("ClosedGateKeepsReceipt", ProductionRow::Structural),
     ("ReparkKeepsLink", ProductionRow::Model("link-owner")),
-    ("ErrorLeavesRow", ProductionRow::Model("terminal-release")),
+    // R19 shares R8b's site and fails at the duplicate-custody bridge.
+    ("ErrorLeavesRow", ProductionRow::Blind),
     ("WakeWritesOwnerHandback", ProductionRow::Blind),
     ("RetainedWakeEndsService", ProductionRow::Blind),
     ("CancelReaderMissesService", ProductionRow::Blind),
     ("SettleUnderLiveService", ProductionRow::Equivalent),
-    (
-        "YieldWritesOwnerHandback",
-        ProductionRow::Model("owner-untouched"),
-    ),
+    // Y1 writes from sched-core's yield path; no resumed stop sees it
+    // before the interrupted-poll witness rejects the wrong handback.
+    ("YieldWritesOwnerHandback", ProductionRow::Blind),
     (
         "FlagClearKeepsParkGeneration",
         ProductionRow::Model("owner-untouched"),
@@ -335,10 +335,9 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
     // arm is unreachable today. The model's `Timed` service is ahead of it.
     ("ExpireSetsOwnerExpired", ProductionRow::Equivalent),
     ("RetireIgnoresServicePark", ProductionRow::Blind),
-    (
-        "CancelPairsOwnerTokenWithLink",
-        ProductionRow::Model("owner-untouched"),
-    ),
+    // R28's cancellation witness rejects the owner's overwritten handback;
+    // the cancelled stop has no captured live-service baseline there.
+    ("CancelPairsOwnerTokenWithLink", ProductionRow::Blind),
     ("NativeEntryMissesServicePark", ProductionRow::Blind),
     ("HostClaimTakesServicePark", ProductionRow::Blind),
 ];
