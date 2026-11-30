@@ -1145,8 +1145,9 @@ pub enum FaultVerdict {
     EditorBusy,
     /// The COW classifier or repoint declined the armed write.
     CowRefused(Option<carrick_el1_abi::CowDecline>),
-    /// The COW needs a replacement frame and none could be selected.
-    CowSupplyUnselected,
+    /// The COW needs a replacement frame and none could be selected, at the
+    /// step named (`None` before the selection's first step decides).
+    CowSupplyUnselected(Option<CowSupplyStep>),
     /// A protection fault the root permits and no resolver here serves.
     ProtectionForwarded,
     NotTranslation,
@@ -1185,7 +1186,8 @@ impl FaultVerdict {
             Self::EditorBusy => 0x09,
             Self::CowRefused(None) => 0x0a,
             Self::CowRefused(Some(reason)) => 0x0a | ((reason as u64 + 1) << 8),
-            Self::CowSupplyUnselected => 0x0b,
+            Self::CowSupplyUnselected(None) => 0x0b,
+            Self::CowSupplyUnselected(Some(step)) => 0x0b | ((step.code() + 1) << 8),
             Self::ProtectionForwarded => 0x0c,
             Self::NotTranslation => 0x0d,
             Self::PreparedCommitRefused => 0x0e,
@@ -1196,6 +1198,52 @@ impl FaultVerdict {
             Self::SelectionUnavailable(Some(step)) => 0x12 | ((step as u64 + 1) << 8),
             Self::Selected => 0x13,
             Self::WindowDenied => 0x14,
+        }
+    }
+}
+
+/// The step at which a copy-on-write supply selection was not made
+/// (diagnostic only, #3393): the failure-only record names it with the
+/// lane slot's real values when publication lost to an occupied slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CowSupplyStep {
+    /// The dispatch carried no prepared path with reservation roots.
+    Roots,
+    /// The root contended and the supply carries the owner's wait.
+    RootWait,
+    /// The root contended with no notification source to wait on.
+    RootNoWaitSource,
+    /// The root lock refused for a reason other than contention.
+    RootRefused,
+    /// The owner's portal is bound to no carrier.
+    Carrier,
+    /// The root's transfer sequence is exhausted.
+    Sequence,
+    /// The root refused the COW window.
+    Window(carrick_core::mm::transaction::MmError),
+    /// The CPU has no grant slot.
+    Slot,
+    /// The lane slot was not idle: its state, stamp and held selection.
+    Publish {
+        state: u64,
+        stamp: u64,
+        held_mm: u64,
+        held_page: u64,
+    },
+}
+
+impl CowSupplyStep {
+    const fn code(self) -> u64 {
+        match self {
+            Self::Roots => 0,
+            Self::RootWait => 1,
+            Self::RootNoWaitSource => 2,
+            Self::RootRefused => 3,
+            Self::Carrier => 4,
+            Self::Sequence => 5,
+            Self::Window(_) => 6,
+            Self::Slot => 7,
+            Self::Publish { .. } => 8,
         }
     }
 }
@@ -1662,35 +1710,77 @@ fn dispatch_classified_fault<
                 return Action::Forward;
             }
             CowResolution::NeedsSupply => {
-                supply.note(FaultVerdict::CowSupplyUnselected);
+                supply.note(FaultVerdict::CowSupplyUnselected(None));
                 if let FaultSupply::Owner(owner) = supply {
+                    let at = |step: CowSupplyStep| {
+                        supply.note(FaultVerdict::CowSupplyUnselected(Some(step)));
+                    };
                     let selected = (|| {
-                        let roots = prepared.as_ref()?.roots?;
+                        let roots = prepared.as_ref().and_then(|path| path.roots);
+                        let Some(roots) = roots else {
+                            at(CowSupplyStep::Roots);
+                            return None;
+                        };
                         let mm = carrick_el1_abi::ReservationMm::new(mm_key)?;
-                        let mut root = supply
-                            .contend(spaces, mm_key, || {
-                                lock_supply_root(roots, spaces, index.index(), mm, slot)
-                            })
-                            .flatten()?;
+                        let mut root = match supply.contend(spaces, mm_key, || {
+                            lock_supply_root(roots, spaces, index.index(), mm, slot)
+                        }) {
+                            Some(Some(root)) => root,
+                            Some(None) => {
+                                at(CowSupplyStep::RootRefused);
+                                return None;
+                            }
+                            None => {
+                                at(match owner.outcome() {
+                                    OwnerFaultSupplyOutcome::Wait(_) => CowSupplyStep::RootWait,
+                                    _ => CowSupplyStep::RootNoWaitSource,
+                                });
+                                return None;
+                            }
+                        };
+                        let Some(carrier) = owner.slots.carrier() else {
+                            at(CowSupplyStep::Carrier);
+                            return None;
+                        };
+                        let Ok(sequence) = root.next_transfer_sequence() else {
+                            at(CowSupplyStep::Sequence);
+                            return None;
+                        };
                         let operation = carrick_el1_abi::PortalOperation {
-                            carrier: owner.slots.carrier()?,
+                            carrier,
                             mm,
                             incarnation: NonZeroU64::new(root.incarnation().raw())?,
-                            sequence: root.next_transfer_sequence().ok()?,
+                            sequence,
                         };
-                        let window = carrick_core::mm::fault::select_cow_supply_window(
+                        let window = match carrick_core::mm::fault::select_cow_supply_window(
                             &mut root,
                             operation,
                             carrick_guest_arch::UserVa::new(far),
                             None,
-                        )
-                        .ok()?;
+                        ) {
+                            Ok(window) => window,
+                            Err(error) => {
+                                at(CowSupplyStep::Window(error));
+                                return None;
+                            }
+                        };
                         drop(root);
-                        owner
-                            .slots
-                            .grant(slot as usize)?
-                            .publish_cow_fault_selection(operation.sequence.get(), window)
-                            .then_some(())
+                        let Some(grant) = owner.slots.grant(slot as usize) else {
+                            at(CowSupplyStep::Slot);
+                            return None;
+                        };
+                        if grant.publish_cow_fault_selection(operation.sequence.get(), window) {
+                            Some(())
+                        } else {
+                            let (state, stamp, held) = grant.selection_snapshot();
+                            at(CowSupplyStep::Publish {
+                                state,
+                                stamp,
+                                held_mm: held.map_or(0, |held| held.operation.mm.raw()),
+                                held_page: held.map_or(0, |held| held.fault_page),
+                            });
+                            None
+                        }
                     })();
                     if selected.is_some() {
                         owner.outcome.set(OwnerFaultSupplyOutcome::CowSelected);
