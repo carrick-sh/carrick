@@ -1772,3 +1772,57 @@ fn a_cross_seat_sgi_keeps_the_writers_exclusive_monitor() {
         "vCPU 1 took the SGI"
     );
 }
+
+/// W12 (#3409): an SGI stop ends the launch, not the quantum. A guest that
+/// sends an SGI on every other block still meets its run's block bound
+/// (`block_quantum * max_quanta_per_exit`, here 8 * 2), and the run fails
+/// as a runaway instead of running without end.
+#[test]
+fn a_guest_sending_sgis_without_end_still_meets_its_block_bound() {
+    const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
+    /// C6.2.26 `b .-4`: back to the `msr`.
+    const A64_B_BACK1: u32 = 0x17ff_ffff;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, _seen, root) = watched(&[msr(ICC_SGI1R_EL1, 3), A64_B_BACK1]);
+    let kick0 = engine.backend().kick_handle();
+    let vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    engine
+        .vcpu_mut()
+        .set_reg(
+            Reg::X(3),
+            carrick_guest_arch::sgi_target_of(0x8000_0001) | (RESCHED << 24),
+        )
+        .unwrap();
+    engine.vcpu_mut().set_block_bound(8, 2);
+    let exit0 = std::thread::scope(|scope| {
+        let (tx0, rx0) = mpsc::channel();
+        let vcpu0 = engine.vcpu_mut();
+        let sender = scope.spawn(move || {
+            let _ = tx0.send(vcpu0.run().map_err(|e| format!("{e:?}")));
+        });
+        let exit0 = match rx0.recv_timeout(DETECTOR) {
+            Ok(exit) => exit,
+            Err(err) => {
+                kick0.kick();
+                panic!("the SGI loop outran its run's block bound ({err})");
+            }
+        };
+        sender.join().unwrap();
+        exit0
+    });
+    let error = exit0.expect_err("the run ends at its block bound");
+    assert!(
+        error.contains("soft CPU block budget (16) exhausted"),
+        "the run met its bound of 16 blocks: {error}"
+    );
+    assert_eq!(
+        kick1.untaken_sgis(),
+        1 << RESCHED,
+        "every SGI reached vCPU 1's seat"
+    );
+}

@@ -1694,6 +1694,15 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         self.tenure.rule()
     }
 
+    /// Bound one `run` to `max_quanta_per_exit` quanta of `block_quantum`
+    /// blocks each, so a witness can reach the bound in a few blocks.
+    /// Production keeps the defaults.
+    #[doc(hidden)]
+    pub fn set_block_bound(&mut self, block_quantum: u64, max_quanta_per_exit: u64) {
+        self.block_quantum = block_quantum;
+        self.max_quanta_per_exit = max_quanta_per_exit;
+    }
+
     /// Cross-thread kick handle interrupting this vCPU's own seat.
     #[must_use]
     pub fn kick_handle(&self) -> SoftKickHandle {
@@ -1722,6 +1731,11 @@ where
         self.tenure.acquire();
         let mut discarded = DispatchCache::default();
         let mut quanta = 0;
+        // Blocks of the current quantum spent by launches an SGI ended: that
+        // stop ends the launch, not the quantum, so the run's block bound
+        // (`block_quantum * max_quanta_per_exit`) holds however often the
+        // guest sends one.
+        let mut spent = 0;
         while quanta < self.max_quanta_per_exit {
             self.absorb_sgis();
             self.sample_counter();
@@ -1738,7 +1752,7 @@ where
                 &mut *stage2,
                 &mut self.executor,
                 BlockLimits::default(),
-                self.block_quantum,
+                self.block_quantum - spent,
                 Controls {
                     control: &self.seat.control,
                     tenure: &mut self.tenure,
@@ -1748,7 +1762,21 @@ where
             self.work.accumulate(report.work);
             self.deliver_sgis(&stage2_owner);
             match report.stop {
-                Stop::Budget => quanta += 1,
+                Stop::Budget => {
+                    quanta += 1;
+                    spent = 0;
+                }
+                // The SGI was delivered above, before this seat runs another
+                // block (#3409). The stop keeps the borrow, so the monitor
+                // stays: no context switch happened, and the guest is owed
+                // no kick.
+                Stop::SgiSent => {
+                    spent += report.blocks;
+                    if spent >= self.block_quantum {
+                        quanta += 1;
+                        spent = 0;
+                    }
+                }
                 Stop::Kicked => return Ok(Aarch64Exit::Kicked),
                 // A hand-off is not a kick (#3392): the borrow goes to the
                 // borrower first in line and this run queues behind it,
