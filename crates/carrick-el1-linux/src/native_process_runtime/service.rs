@@ -3112,6 +3112,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// This member's pending service's link, while its park is pending.
+    #[inline(never)]
     fn service_link(&self) -> Option<ServiceLink> {
         self.runtime
             .graph
@@ -3121,6 +3122,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     /// Record (or clear) the pending service's link in its row.
+    #[inline(never)]
     fn record_service_link(&self, link: Option<ServiceLink>) {
         if let Some(pending) = self.runtime.graph.lock().service_wait_mut(&self.record) {
             pending.link = link;
@@ -3130,6 +3132,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// The model's `Repark`: a woken or held service that parks again under
     /// its same row first ends its pending link, and that link's obligation
     /// is discharged into the row it keeps. Nothing pending: no change.
+    #[inline(never)]
     fn repark_pending_service(&self) -> Result<(), NativeProcessError> {
         let Some(link) = self.service_link() else {
             return Ok(());
@@ -3157,6 +3160,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// A park that a host request or a ready completion closed: keep the
     /// service pending without a queue link, so this record still reaches
     /// its native resume through the owner checkpoint.
+    #[inline(never)]
     fn hold_service(
         &self,
         request: &ServiceRequest,

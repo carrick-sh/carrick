@@ -194,6 +194,7 @@ where
 /// before any waker can end it, so the service's row holds its link before
 /// its resume can look for it. A refused park leaves the record as it was.
 #[allow(clippy::too_many_arguments)] // One link-park transaction.
+#[inline(always)]
 pub fn park_service_link_record<'a, S, R, L, C: carrick_core_abi::EntryContext>(
     zone: &'a ZoneTables<C>,
     slot: SlotId,
@@ -210,6 +211,40 @@ where
     R: FnOnce() -> bool,
     L: FnOnce(carrick_sched_core::object_wait::ServiceLink),
 {
+    // One body for every caller (the EL1 image budget): the closures run
+    // at most once each, through `dyn`.
+    let (mut save, mut recheck, mut linked) =
+        (Some(save_context), Some(still_blocked), Some(on_linked));
+    park_service_link_dyn(
+        zone,
+        slot,
+        request,
+        sequence,
+        entry,
+        completion,
+        &mut || save.take().map_or(Err(ObjectWaitError::Stale), |f| f()),
+        &mut || recheck.take().is_some_and(|f| f()),
+        &mut |link| {
+            if let Some(f) = linked.take() {
+                f(link)
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // One link-park transaction.
+#[inline(never)]
+fn park_service_link_dyn<'a, C: carrick_core_abi::EntryContext>(
+    zone: &'a ZoneTables<C>,
+    slot: SlotId,
+    request: ServiceParkRequest,
+    sequence: core::num::NonZeroU64,
+    entry: carrick_sched_core::object_wait::OwnerEntry,
+    completion: &dyn Fn(OwnedObjectWakeEffects<'_, C>),
+    save_context: &mut dyn FnMut() -> Result<(RecordId, bool), ObjectWaitError>,
+    still_blocked: &mut dyn FnMut() -> bool,
+    on_linked: &mut dyn FnMut(carrick_sched_core::object_wait::ServiceLink),
+) -> Result<ObjectParked<'a, C>, ObjectWaitError> {
     if request.deadline.is_some() && !may_time_park(zone, slot) {
         return Err(ObjectWaitError::Occupied);
     }
