@@ -1536,6 +1536,13 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                     carrick_el1_abi::NativeForkFailureStage::ChildRetireRefusedInvalid,
                 );
             }
+            // Contention for the retiring MM's editor: not now, never a
+            // failed exit. The stock stays charged for a later reclaim.
+            Some(Err(carrick_el1_abi::ChildRetireRefusal::Busy)) => {
+                carrick_el1_abi::record_native_fork_failure(
+                    carrick_el1_abi::NativeForkFailureStage::ChildRetireRefusedBusy,
+                );
+            }
             None => fatal(),
         }
         // The MM never runs again (its gate is closed): forget its live

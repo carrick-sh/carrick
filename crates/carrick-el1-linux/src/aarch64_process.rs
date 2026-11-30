@@ -2946,13 +2946,18 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         let Some(mut retire) = carrick_el1_abi::NativeChildRetire::new(binding, mm) else {
             fatal();
         };
-        if self
+        // The carrier answers in the record, as on x86 (#3312): a typed
+        // refusal fails only this process's stock return (the stock stays
+        // charged and is never reissued) and the exit still completes. Only
+        // a missing or foreign reply, or a crossing that reported success
+        // without accepting, is a crossing integrity fault.
+        let crossed = self
             .crossing
-            .cross_child_retire(&raw mut retire as u64, u64::from(self.worker()))
-            .is_err()
-            || !matches!(retire.take(binding, mm), Some(Ok(())))
-        {
-            fatal();
+            .cross_child_retire(&raw mut retire as u64, u64::from(self.worker()));
+        match retire.take(binding, mm) {
+            Some(Ok(())) if crossed.is_ok() => {}
+            Some(Err(_)) if crossed.is_err() => {}
+            _ => fatal(),
         }
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {

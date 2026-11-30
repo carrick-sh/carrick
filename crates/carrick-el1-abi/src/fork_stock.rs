@@ -987,6 +987,10 @@ pub enum ChildRetireRefusal {
     Stale,
     /// The carrier could not accept the record for any other reason.
     Invalid,
+    /// Another editor held the retiring MM when the carrier tried to exclude
+    /// it (contention, never a broken invariant): the stock return waits for
+    /// a later reclaim instead of failing the exit.
+    Busy,
 }
 
 /// A child process has left the shared owner graph. Its physical table pages
@@ -1008,6 +1012,7 @@ impl NativeChildRetire {
     pub const REFUSED_STALE: u64 = 2;
     pub const REFUSED_INVALID: u64 = 3;
     pub const CONSUMED: u64 = 4;
+    pub const REFUSED_BUSY: u64 = 5;
 
     pub fn new(binding: ExecutionBinding, context: AddressContext<RootGpa>) -> Option<Self> {
         (binding.issued() && binding.mm.raw() == context.mm.raw().get()).then_some(Self {
@@ -1063,6 +1068,7 @@ impl NativeChildRetire {
         self.reply(match refusal {
             ChildRetireRefusal::Stale => Self::REFUSED_STALE,
             ChildRetireRefusal::Invalid => Self::REFUSED_INVALID,
+            ChildRetireRefusal::Busy => Self::REFUSED_BUSY,
         })
     }
 
@@ -1079,6 +1085,7 @@ impl NativeChildRetire {
             Self::QUARANTINED => Ok(()),
             Self::REFUSED_STALE => Err(ChildRetireRefusal::Stale),
             Self::REFUSED_INVALID => Err(ChildRetireRefusal::Invalid),
+            Self::REFUSED_BUSY => Err(ChildRetireRefusal::Busy),
             _ => return None,
         };
         self.words[7] = Self::CONSUMED;
@@ -1504,6 +1511,17 @@ mod tests {
         assert!(!garbage.request_matches(binding, context));
         assert_eq!(garbage.take(binding, context), None);
         assert!(!garbage.accept() && !garbage.refuse(ChildRetireRefusal::Invalid));
+
+        // Every refusal round-trips as its own typed reply (#3312).
+        for refusal in [
+            ChildRetireRefusal::Stale,
+            ChildRetireRefusal::Invalid,
+            ChildRetireRefusal::Busy,
+        ] {
+            let mut record = NativeChildRetire::new(binding, context).unwrap();
+            assert!(record.refuse(refusal));
+            assert_eq!(record.take(binding, context), Some(Err(refusal)));
+        }
     }
 
     #[test]

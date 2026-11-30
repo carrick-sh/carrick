@@ -7481,6 +7481,8 @@ pub enum NativeForkFailureStage {
     ChildRetireRefusedStale = 62,
     /// The carrier refused a fork child's retirement because the record was invalid.
     ChildRetireRefusedInvalid = 63,
+    /// The carrier could not exclude a fork child's MM editor to retire it.
+    ChildRetireRefusedBusy = 64,
 }
 
 #[cfg(target_os = "none")]
