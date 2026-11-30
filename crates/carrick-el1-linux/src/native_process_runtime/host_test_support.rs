@@ -9677,6 +9677,9 @@ enum AdapterRefusal {
     ExitDeferred,
     Transient(NativeProcessError),
     Invariant(NativeProcessError),
+    /// The production copy path selects a fault on its CPU's lane, then its
+    /// admission meets this record's own retained wait (#3398 P0-3).
+    SelectedDrain,
     /// A readiness set's host record, staged while its set's operation is
     /// retained, meets contention before publication (#1051).
     HostFileBusy,
@@ -9781,6 +9784,32 @@ fn retained_ipc_supply_for<
     };
     let mut service = fixture.service();
     service.native_ipc = Some(shared.region());
+    // The CPU lane the copy's fault policy selects on, and the page window.
+    let selected_lane = matches!(refusal, AdapterRefusal::SelectedDrain).then(|| {
+        struct ResetTestFaultSlot;
+        impl Drop for ResetTestFaultSlot {
+            fn drop(&mut self) {
+                set_test_fault_slot(None);
+            }
+        }
+        let lane: &'static carrick_el1_abi::PortalGrantSlot =
+            Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
+        let mm = binding.mm.raw();
+        let window = move |sequence: u64| {
+            carrick_el1_abi::PortalGrantWindow::decode([
+                1, mm, 2, sequence, 4, 0x10000, 0x11000, 3, 0x10000, 0, 0, 0, 0,
+            ])
+            .unwrap()
+        };
+        assert!(lane.publish_fault_selection(3, window(3)));
+        set_test_fault_slot(Some((lane, mm)));
+        service.prepare_copy_error = Some(NativeProcessError::SupplySelected);
+        (lane, mm, window, ResetTestFaultSlot)
+    });
+    let copy_request = carrick_core::mm::transaction::CopyoutRequest {
+        address: UserVa::new(0x10000),
+        len: carrick_guest_arch::GuestLen::new(8),
+    };
     {
         let mut entry = fixture
             .runtime
@@ -9797,6 +9826,12 @@ fn retained_ipc_supply_for<
             assert!(matches!(
                 entry.yield_owned_operation(token),
                 carrick_core::mm::transaction::OwnedOperationYield::Suspended
+            ));
+        } else if selected_lane.is_some() {
+            // The shipping copy refusal: its preparation selects the page.
+            assert!(matches!(
+                entry.prepare_owned_copyout(copy_request, token),
+                carrick_core::mm::transaction::CopyoutPreparation::Suspended
             ));
         } else {
             entry.suspend_adapter_operation(
@@ -9829,7 +9864,10 @@ fn retained_ipc_supply_for<
         if !matches!(refusal, AdapterRefusal::None | AdapterRefusal::Invariant(_)) {
             let admission_busy = matches!(
                 refusal,
-                AdapterRefusal::Drain | AdapterRefusal::ExitBusy | AdapterRefusal::HostFileBusy
+                AdapterRefusal::Drain
+                    | AdapterRefusal::SelectedDrain
+                    | AdapterRefusal::ExitBusy
+                    | AdapterRefusal::HostFileBusy
             );
             if admission_busy {
                 // The real member-wait check refuses admission once. The
@@ -9846,9 +9884,25 @@ fn retained_ipc_supply_for<
                     }),
                 );
             }
-            if matches!(refusal, AdapterRefusal::Drain) {
+            if matches!(
+                refusal,
+                AdapterRefusal::Drain | AdapterRefusal::SelectedDrain
+            ) {
                 entry.drain_owned_preparation();
                 assert!(entry.take_handoff_receipt().is_some());
+                // Contention withdrew the selection and retired its sequence:
+                // nothing is owed, and the CPU's lane is idle before the
+                // record leaves it (the model's `KeepOnBusy`, `RetryOldSequence`).
+                assert!(
+                    entry.adapter_ready.is_none(),
+                    "a contended adapter must not keep its preparation's sequence"
+                );
+                if let Some((lane, mm, ..)) = &selected_lane {
+                    assert!(
+                        !lane.has_outstanding_for(*mm),
+                        "a contended adapter must withdraw its selection before it leaves the CPU"
+                    );
+                }
             } else if matches!(refusal, AdapterRefusal::HostFileBusy) {
                 // The production entry of a staged host record: contention
                 // before publication is "not now", and the set's retained
@@ -9882,7 +9936,12 @@ fn retained_ipc_supply_for<
                     NativeResume::Left(None)
                 ));
             }
-            assert_eq!(entry.adapter_ready.as_ref().unwrap().identity, identity);
+            if !matches!(
+                refusal,
+                AdapterRefusal::Drain | AdapterRefusal::SelectedDrain
+            ) {
+                assert_eq!(entry.adapter_ready.as_ref().unwrap().identity, identity);
+            }
             assert!(fixture.task.service_notice.take().unwrap().is_none());
             if admission_busy {
                 fixture
@@ -9923,10 +9982,20 @@ fn retained_ipc_supply_for<
             .unwrap()
             .unwrap();
             assert_eq!(retained.identity(), identity);
-            assert!(matches!(
-                entry.yield_owned_operation(retained),
-                carrick_core::mm::transaction::OwnedOperationYield::Suspended
-            ));
+            if let Some((lane, _, window, _)) = &selected_lane {
+                // The re-dispatched operation's copy selects again, on the CPU
+                // it resumed on, with a fresh sequence.
+                assert!(lane.publish_fault_selection(5, window(5)));
+                assert!(matches!(
+                    entry.prepare_owned_copyout(copy_request, retained),
+                    carrick_core::mm::transaction::CopyoutPreparation::Suspended
+                ));
+            } else {
+                assert!(matches!(
+                    entry.yield_owned_operation(retained),
+                    carrick_core::mm::transaction::OwnedOperationYield::Suspended
+                ));
+            }
         }
         entry.drain_owned_preparation();
         assert!(entry.take_handoff_receipt().is_some());
@@ -9957,6 +10026,14 @@ fn retained_ipc_supply_for<
             request.operation,
             ServiceOperation::CarrierWork { .. }
         ));
+    }
+    if let Some((lane, mm, ..)) = &selected_lane {
+        // The rerun's request carries the fresh selection in its own reply,
+        // and the lane is idle while it parks.
+        assert!(matches!(request.operation, ServiceOperation::Fault(_)));
+        assert_eq!(request.fault_sequence, NonZeroU64::new(5));
+        assert!(!lane.has_outstanding_for(*mm));
+        return;
     }
     assert!(ticket.complete(supplied).is_ok());
     queue
@@ -10472,6 +10549,25 @@ fn ipc_busy_yield_retains_operation_and_pin_through_carrier_work() {
 #[test]
 fn ipc_preparation_busy_once_requeues_then_completes_exact_operation() {
     retained_ipc_supply(true, false, true, AdapterRefusal::Drain);
+}
+
+/// #3398 P0-3, both ISAs: an IPC copy selects a fault on its CPU's lane,
+/// its admission meets this record's own retained wait, and the record
+/// leaves the CPU. The selection is withdrawn and its sequence retired;
+/// after the wait's release the re-dispatched copy selects afresh.
+#[cfg(test)]
+#[test]
+fn arm_ipc_copy_selection_contention_withdraws_and_reselects() {
+    retained_ipc_supply_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, true, false, false, AdapterRefusal::SelectedDrain);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_ipc_copy_selection_contention_withdraws_and_reselects() {
+    retained_ipc_supply(true, false, false, AdapterRefusal::SelectedDrain);
 }
 
 #[cfg(test)]
