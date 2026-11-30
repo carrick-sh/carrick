@@ -1077,10 +1077,22 @@ fn an_sgi_to_the_sibling_wakes_only_the_sibling() {
         (exit0, exit1)
     });
     assert!(matches!(exit0, Ok(Aarch64Exit::Halt)), "vCPU 0: {exit0:?}");
+    let first_ack0 = engine.vcpu().get_reg(Reg::X(0)).unwrap();
+    // The writer acknowledges again after its quantum ended and the write
+    // was delivered, so a copy raised on the writer would show here.
+    engine
+        .vcpu_mut()
+        .set_reg(Reg::Pc, el1_idle_entry_va() + 4)
+        .unwrap();
+    let again0 = engine.vcpu_mut().run().map_err(|e| format!("{e:?}"));
+    assert!(
+        matches!(again0, Ok(Aarch64Exit::Halt)),
+        "vCPU 0: {again0:?}"
+    );
     assert_eq!(
-        engine.vcpu().get_reg(Reg::X(0)).unwrap(),
-        SPURIOUS,
-        "the SGI is not pending on its writer"
+        (first_ack0, engine.vcpu().get_reg(Reg::X(0)).unwrap()),
+        (SPURIOUS, SPURIOUS),
+        "the SGI is not pending on its writer, before or after delivery"
     );
     assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
     assert_eq!(

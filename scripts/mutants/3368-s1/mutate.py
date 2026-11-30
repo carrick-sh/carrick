@@ -103,6 +103,14 @@ MUTANTS = {
             "",
         )
     ],
+    # An SGI to another seat is also raised on its writer (Codex pre-review).
+    "M11": [
+        (
+            FACADE,
+            "                    seat.raise_sgi(intid);\n",
+            "                    seat.raise_sgi(intid);\n                    self.seat.raise_sgi(intid);\n",
+        )
+    ],
 }
 
 
