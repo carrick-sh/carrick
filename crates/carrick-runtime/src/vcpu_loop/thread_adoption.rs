@@ -311,10 +311,8 @@ pub(super) fn engine_thread_birth_template<E: ThreadedEngine + 'static>(
     if let Some(engine) = (engine as &dyn std::any::Any)
         .downcast_ref::<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Engine>()
     {
-        return carrick_vmm_hvf::hvf_aarch64_engine::loaded_engine_thread_birth_template(
-            engine, cpu,
-        )
-        .map(|template| Some(BackendBirthTemplate::Hvf(Box::new(template))));
+        return carrick_aarch64::task_only::loaded_engine_thread_birth_template(engine, cpu)
+            .map(|template| Some(BackendBirthTemplate::Hvf(Box::new(template))));
     }
     let _ = (engine, cpu);
     #[cfg(test)]
@@ -427,17 +425,15 @@ where
                         else {
                             return None;
                         };
-                        let identity =
-                            carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity {
-                                task_serial: self.owner.serial.raw(),
-                                thread_serial: thread.serial.raw(),
-                                execution_generation:
-                                    carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL
-                                        .raw(),
-                                linux_pid: process.pid(),
-                                linux_tid: thread.tid.raw(),
-                                asid: (cpu.ttbr0 >> 48) as u16,
-                            };
+                        let identity = carrick_aarch64::task_only::CarrierTaskIdentity {
+                            task_serial: self.owner.serial.raw(),
+                            thread_serial: thread.serial.raw(),
+                            execution_generation:
+                                carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
+                            linux_pid: process.pid(),
+                            linux_tid: thread.tid.raw(),
+                            asid: (cpu.ttbr0 >> 48) as u16,
+                        };
                         template
                             .reserve(
                                 identity,

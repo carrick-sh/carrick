@@ -3223,7 +3223,7 @@ pub(crate) mod tests {
         fn prepare(
             &mut self,
             _memory: &Memory,
-            _identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+            _identity: carrick_aarch64::task_only::CarrierTaskIdentity,
             _entry: carrick_hal::GuestEntryRegs,
             mm_generation: u64,
             asid_generation: u64,
@@ -3342,7 +3342,7 @@ pub(crate) mod tests {
             _memory: &mut Memory,
             inventory: HvpatchProcessInventoryPreparation<'_>,
             request: carrick_hal::ProcessForkRequest,
-            _identity: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity,
+            _identity: carrick_aarch64::task_only::CarrierTaskIdentity,
             mm_generation: u64,
             asid_generation: u64,
         ) -> Result<

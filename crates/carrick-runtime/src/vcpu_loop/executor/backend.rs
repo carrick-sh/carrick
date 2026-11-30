@@ -406,7 +406,7 @@ impl HvpatchTaskEngineBindingState {
     ) -> Result<Option<crate::vcpu_loop::thread_adoption::BackendBirthTemplate>, TrapError> {
         match &mut self.payload {
             HvpatchTaskEngineBindingPayload::Resident(state) => {
-                carrick_vmm_hvf::hvf_aarch64_engine::resident_thread_birth_template(state, cpu).map(
+                carrick_aarch64::task_only::resident_thread_birth_template(state, cpu).map(
                     |template| {
                         Some(
                             crate::vcpu_loop::thread_adoption::BackendBirthTemplate::Hvf(Box::new(
@@ -1310,7 +1310,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                     TrapError::Hypervisor("HVPatch task-only load lost worker lifecycle".into())
                 })?;
                 let identity = task.binding().identity();
-                let engine = carrick_vmm_hvf::hvf_aarch64_engine::attach_task_only_engine(
+                let engine = carrick_aarch64::task_only::attach_task_only_engine(
                     &state,
                     lifecycle,
                     vcpu,
@@ -1693,7 +1693,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         }
         let (backend, vcpu) = if let Some(task_only) = self.loaded_task_only.take() {
             let (lifecycle, vcpu) =
-                carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine(&task_only, engine);
+                carrick_aarch64::task_only::detach_task_only_engine(&task_only, engine);
             if self.lifecycle.replace(lifecycle).is_some() {
                 carrick_fatal!(
                     "vcpu_loop::executor_lease",
@@ -1866,9 +1866,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             let _ = engine.restore_persistent_executor_invariants();
             let (backend, vcpu) = if let Some(task_only) = self.loaded_task_only.take() {
                 let (lifecycle, vcpu) =
-                    carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine(
-                        &task_only, engine,
-                    );
+                    carrick_aarch64::task_only::detach_task_only_engine(&task_only, engine);
                 if self.lifecycle.replace(lifecycle).is_some() {
                     return Err(TrapError::Hypervisor(
                         "HvpatchPersistentExecutor lifecycle slot unexpectedly occupied during engine detachment in detach_loaded_task".into(),
@@ -1909,9 +1907,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             }));
             let (backend, vcpu) = if let Some(task_only) = self.loaded_task_only.take() {
                 let (lifecycle, vcpu) =
-                    carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine(
-                        &task_only, engine,
-                    );
+                    carrick_aarch64::task_only::detach_task_only_engine(&task_only, engine);
                 if self.lifecycle.replace(lifecycle).is_some() {
                     carrick_fatal!(
                         "vcpu_loop::executor_lease",

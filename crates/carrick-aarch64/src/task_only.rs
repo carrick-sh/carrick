@@ -16,8 +16,12 @@ use std::sync::Arc;
 use carrick_guest_mem::UserMemoryAuthority;
 use carrick_hal::TrapError;
 
+use crate::engine::{
+    Aarch64EngineCore, Aarch64ProcessSpec, Aarch64SiblingSpec, Aarch64TaskEngineState,
+    Aarch64TaskRuntimeProjection,
+};
 use crate::stage1_authority::Stage1Authority;
-use crate::vmm::Aarch64Vmm;
+use crate::vmm::{Aarch64VcpuSnapshot, Aarch64Vmm};
 
 /// The identity of one carrier task row. Plain data: the carrier keys its
 /// directory rows on it, and the runtime builds it from the task's kernel
@@ -208,4 +212,790 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     /// Count one task-only materialization (a carrier test hook; production
     /// carriers leave it empty).
     fn note_task_only_materialization() {}
+}
+
+// ─── Task-only engine state ──────────────────────────────────────────────────
+
+/// A task's backend authority while no executor holds it: the committed carrier
+/// row, its parked task half, and the runtime projection an executor takes while
+/// it runs the task.
+pub struct Aarch64TaskOnlyEngineState<V: Aarch64TaskOnlyCarrier> {
+    thread_services: V::ThreadServices,
+    backend: V::TaskOnlyBackend,
+    snapshot: Aarch64VcpuSnapshot,
+    runtime_projection: TaskOnlyRuntimeProjectionSlot,
+    parked_task: parking_lot::Mutex<Option<V::ParkedTask>>,
+    custody: V::CarrierCustody,
+}
+// SAFETY: `Aarch64TaskOnlyCarrier`'s `# Safety` section promises every task-only
+// type the carrier names carries no vCPU, mailbox binding, VM owner, or
+// host-thread identity.
+unsafe impl<V: Aarch64TaskOnlyCarrier> Send for Aarch64TaskOnlyEngineState<V> {}
+
+pub struct TaskOnlyRuntimeProjectionSlot {
+    projection: parking_lot::Mutex<Option<Aarch64TaskRuntimeProjection>>,
+}
+
+impl TaskOnlyRuntimeProjectionSlot {
+    pub fn new(projection: Aarch64TaskRuntimeProjection) -> Self {
+        Self {
+            projection: parking_lot::Mutex::new(Some(projection)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_loaded(&self) -> bool {
+        self.projection.lock().is_none()
+    }
+
+    pub fn take(&self) -> Result<Aarch64TaskRuntimeProjection, TrapError> {
+        self.projection.lock().take().ok_or_else(|| {
+            TrapError::Hypervisor("HVPatch task runtime projection is already loaded".to_owned())
+        })
+    }
+
+    pub fn put(&self, projection: Aarch64TaskRuntimeProjection) -> Result<(), TrapError> {
+        let mut slot = self.projection.lock();
+        if slot.is_some() {
+            return Err(TrapError::Hypervisor(
+                "HVPatch task runtime projection was published twice".to_owned(),
+            ));
+        }
+        *slot = Some(projection);
+        Ok(())
+    }
+
+    /// Bind runtime lifetime directly under the slot lock. No fork caller can
+    /// extract a pair of host authorities as a child policy input.
+    pub fn prepare_runtime_task<V: Aarch64TaskOnlyCarrier>(
+        &self,
+        backend: &V::TaskOnlyBackend,
+    ) -> Result<V::ParkedTask, TrapError> {
+        let slot = self.projection.lock();
+        let projection = slot.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("HVPatch task runtime projection is loaded".to_owned())
+        })?;
+        V::backend_runtime_task(
+            backend,
+            projection.page_tables.clone(),
+            projection.protections.clone(),
+        )
+    }
+
+    pub fn validate_cpu(
+        &self,
+        cpu: &carrick_hal::threaded::GuestCpuState,
+    ) -> Result<(), TrapError> {
+        let slot = self.projection.lock();
+        let projection = slot.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("HVPatch task runtime projection is loaded".to_owned())
+        })?;
+        validate_task_only_runtime_projection(projection, cpu)
+    }
+
+    pub fn validate_parked_task<V: Aarch64TaskOnlyCarrier>(
+        &self,
+        parked: &V::ParkedTask,
+    ) -> Result<(), TrapError> {
+        let slot = self.projection.lock();
+        let projection = slot.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("HVPatch task runtime projection is loaded".to_owned())
+        })?;
+        let mm_access = V::parked_mm_access(parked);
+        if !V::parked_authorities_match(
+            parked,
+            &mm_access,
+            &projection.page_tables,
+            &projection.protections,
+        ) {
+            return Err(TrapError::Hypervisor(
+                "HVPatch task runtime projection does not match parked task state".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Owned Send recipe. No executor-local handle is retained or allocated.
+pub struct Aarch64ThreadBirthTemplate<V: Aarch64TaskOnlyCarrier> {
+    spec: V::SiblingBuilder,
+    projection: Aarch64TaskRuntimeProjection,
+    snapshot: Aarch64VcpuSnapshot,
+}
+impl<V: Aarch64TaskOnlyCarrier> Aarch64ThreadBirthTemplate<V> {
+    pub fn reserve(
+        &self,
+        identity: CarrierTaskIdentity,
+        directory: Arc<V::CarrierTaskStateDirectory>,
+    ) -> Result<Aarch64TaskOnlyEngineState<V>, TrapError> {
+        let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
+        let spec = self.spec.clone();
+        let thread_services = V::sibling_builder_services(&spec);
+        Aarch64PreparedTaskOnlyEngineState::<V> {
+            carrier: V::prepare_sibling_task(identity, spec)?,
+            thread_services,
+            snapshot: self.snapshot.clone(),
+            page_tables: self.projection.page_tables.clone(),
+            protections: self.projection.protections.clone(),
+            process_asid: self.projection.process_asid,
+            _not_send: std::marker::PhantomData,
+        }
+        .commit(directory)
+    }
+}
+
+fn build_thread_birth_template<V: Aarch64TaskOnlyCarrier>(
+    vm: &V,
+    projection: Aarch64TaskRuntimeProjection,
+    cpu: &carrick_hal::threaded::GuestCpuState,
+) -> Result<Aarch64ThreadBirthTemplate<V>, TrapError> {
+    let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = cpu else {
+        return Err(TrapError::Hypervisor(
+            "thread birth template requires AArch64".into(),
+        ));
+    };
+    let mut spec = vm.loaded_sibling_builder()?;
+    V::clear_sibling_builder_cow(&mut spec);
+    let snapshot = Aarch64VcpuSnapshot {
+        gprs: cpu.gprs,
+        pc: cpu.pc,
+        pstate: cpu.pstate,
+        sp_el0: cpu.sp_el0,
+        sp_el1: 0,
+        elr_el1: cpu.elr_el1,
+        spsr_el1: cpu.spsr_el1,
+        ttbr0: cpu.ttbr0,
+        ttbr1: cpu.ttbr1,
+        tcr: cpu.tcr,
+        sctlr: cpu.sctlr_el1,
+        mair: cpu.mair_el1,
+        vbar: cpu.vbar_el1,
+        cpacr: cpu.cpacr_el1,
+        cntkctl_el1: cpu.cntkctl_el1,
+        tpidr_el0: cpu.tpidr_el0,
+        tpidrro_el0: cpu.tpidrro_el0,
+        tpidr_el1: cpu.tpidr_el1,
+        contextidr_el1: cpu.contextidr_el1,
+        actlr_el1: cpu.actlr_el1,
+        vregs: cpu.vregs,
+        fpsr: cpu.fpsr,
+        fpcr: cpu.fpcr,
+    };
+    Ok(Aarch64ThreadBirthTemplate {
+        spec,
+        projection,
+        snapshot,
+    })
+}
+
+pub fn resident_thread_birth_template<V: Aarch64TaskOnlyCarrier>(
+    state: &mut Aarch64TaskEngineState<V>,
+    cpu: &carrick_hal::threaded::GuestCpuState,
+) -> Result<Aarch64ThreadBirthTemplate<V>, TrapError> {
+    let projection = state.runtime_projection();
+    build_thread_birth_template(state.backend_mut(), projection, cpu)
+}
+
+pub fn loaded_engine_thread_birth_template<V: Aarch64TaskOnlyCarrier>(
+    engine: &Aarch64EngineCore<V>,
+    cpu: &carrick_hal::threaded::GuestCpuState,
+) -> Result<Aarch64ThreadBirthTemplate<V>, TrapError> {
+    build_thread_birth_template(engine.vm(), engine.runtime_projection(), cpu)
+}
+
+impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
+    /// The parked task half, for carrier retirement helpers that act on it in
+    /// place while no executor holds the task.
+    pub fn parked_task(&self) -> &parking_lot::Mutex<Option<V::ParkedTask>> {
+        &self.parked_task
+    }
+
+    pub fn thread_birth_template(&self) -> Result<Aarch64ThreadBirthTemplate<V>, TrapError> {
+        let projection = self.runtime_projection.projection.lock();
+        let projection = projection
+            .as_ref()
+            .ok_or_else(|| TrapError::Hypervisor("birth template task is loaded".into()))?;
+        let parked = self.parked_task.lock();
+        let parked = parked
+            .as_ref()
+            .ok_or_else(|| TrapError::Hypervisor("birth template task is not active".into()))?;
+        Ok(Aarch64ThreadBirthTemplate {
+            spec: {
+                let mut spec = V::parked_sibling_builder(&self.thread_services, parked);
+                V::clear_sibling_builder_cow(&mut spec);
+                spec
+            },
+            projection: Aarch64TaskRuntimeProjection {
+                page_tables: projection.page_tables.clone(),
+                protections: projection.protections.clone(),
+                process_asid: projection.process_asid,
+            },
+            snapshot: self.snapshot.clone(),
+        })
+    }
+
+    pub fn frame_cow_owner_inventory(&self) -> Arc<dyn carrick_hal::FrameCowOwnerInventory> {
+        V::custody_frame_cow_owner_inventory(&self.custody)
+    }
+
+    pub fn preflight_runtime_projection(
+        &self,
+        cpu: &carrick_hal::threaded::GuestCpuState,
+    ) -> Result<(), TrapError> {
+        self.runtime_projection.validate_cpu(cpu)?;
+        let parked = self.parked_task.lock();
+        let parked = parked.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("HVPatch task runtime state is already loaded".to_owned())
+        })?;
+        self.runtime_projection.validate_parked_task::<V>(parked)?;
+        Ok(())
+    }
+
+    pub fn initial_cpu_state(
+        &self,
+        mm_generation: u64,
+        asid_generation: u64,
+    ) -> Result<carrick_hal::threaded::GuestCpuState, TrapError> {
+        crate::engine::sibling_task_cpu_state(&self.snapshot, mm_generation, asid_generation)
+    }
+
+    pub fn apply_inventory(
+        &self,
+        apply: impl FnOnce(
+            carrick_hal::FrameInventoryCommit<()>,
+        ) -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
+    ) -> Result<(), TrapError> {
+        V::backend_apply_inventory(&self.backend, apply)
+    }
+
+    /// True when this task shares another process's frame-inventory ledger —
+    /// a vfork/`CLONE_VM` task — and therefore has no inventory of its own to
+    /// retire.
+    pub fn shares_another_process_inventory(&self) -> bool {
+        if let Some(parked) = self.parked_task.lock().as_ref()
+            && let Some(reg) = V::parked_registration(parked)
+        {
+            return V::registration_shares_another_process_inventory(reg);
+        }
+        V::backend_shares_another_process_inventory(&self.backend)
+    }
+
+    pub fn prepare_inventory_retirement(
+        &self,
+        commit: carrick_hal::FrameInventoryCommit<()>,
+    ) -> Result<(), TrapError> {
+        if let Some(parked) = self.parked_task.lock().as_ref()
+            && let Some(reg) = V::parked_registration(parked)
+        {
+            return V::registration_prepare_inventory_retirement(reg, commit);
+        }
+        V::backend_prepare_inventory_retirement(&self.backend, commit)
+    }
+
+    pub fn apply_inventory_retirement(
+        &self,
+        apply: impl FnOnce(
+            carrick_hal::FrameInventoryCommit<()>,
+        ) -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
+    ) -> Result<(), TrapError> {
+        if let Some(parked) = self.parked_task.lock().as_ref()
+            && let Some(reg) = V::parked_registration(parked)
+        {
+            return V::registration_apply_inventory_retirement(reg, apply);
+        }
+        V::backend_apply_inventory_retirement(&self.backend, apply)
+    }
+
+    pub fn bind_child_kernel(&mut self, binding: V::ChildKernelBinding) -> Result<(), TrapError> {
+        V::backend_bind_child_kernel(&mut self.backend, binding)
+    }
+
+    pub fn activate_child(&mut self) -> Result<(), TrapError> {
+        if self.parked_task.lock().is_some() {
+            return Err(TrapError::Hypervisor(
+                "HVPatch task runtime state was activated twice".to_owned(),
+            ));
+        }
+        let mut task = self
+            .runtime_projection
+            .prepare_runtime_task::<V>(&self.backend)?;
+        V::backend_register_foreign_mm(&mut self.backend, &task)?;
+        if let Err(error) = V::backend_activate(&self.backend) {
+            V::backend_unregister_foreign_mm(&mut self.backend);
+            return Err(error);
+        }
+        V::parked_publish_pending_fork_frame_receipts(&mut task);
+        *V::parked_registration_mut(&mut task) = V::backend_take_registration(&mut self.backend);
+        if self.parked_task.lock().replace(task).is_some() {
+            carrick_fatal::carrick_fatal!(
+                "hvpatch::task_activation",
+                "resident parked task already exists during activate_child"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn retire(self) -> Result<(), TrapError> {
+        // The backend registration owns the exact directory instance/token;
+        // cleanup cannot be redirected through a caller-supplied directory.
+        drop(self);
+        Ok(())
+    }
+}
+
+impl<V: Aarch64TaskOnlyCarrier> Drop for Aarch64TaskOnlyEngineState<V> {
+    fn drop(&mut self) {
+        if let Some(mut parked) = self.parked_task.lock().take()
+            && let Some(reg) = V::parked_registration_mut(&mut parked).take()
+        {
+            V::registration_cleanup(reg).unwrap_or_else(|error| {
+                carrick_fatal::carrick_fatal!(
+                    "hvpatch::task_backend_lifecycle",
+                    "parked task registration cleanup failed during Drop: error={error}"
+                );
+            });
+        }
+    }
+}
+
+pub struct Aarch64PreparedTaskOnlyEngineState<V: Aarch64TaskOnlyCarrier> {
+    thread_services: V::ThreadServices,
+    carrier: V::PreparedCarrierTask,
+    snapshot: Aarch64VcpuSnapshot,
+    page_tables: Stage1Authority,
+    protections: UserMemoryAuthority,
+    process_asid: Option<u16>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl<V: Aarch64TaskOnlyCarrier> Aarch64PreparedTaskOnlyEngineState<V> {
+    pub fn initial_cpu_state(
+        &self,
+        mm_generation: u64,
+        asid_generation: u64,
+    ) -> Result<carrick_hal::threaded::GuestCpuState, TrapError> {
+        crate::engine::sibling_task_cpu_state(&self.snapshot, mm_generation, asid_generation)
+    }
+
+    pub fn commit(
+        self,
+        directory: Arc<V::CarrierTaskStateDirectory>,
+    ) -> Result<Aarch64TaskOnlyEngineState<V>, TrapError> {
+        let Self {
+            carrier,
+            thread_services,
+            snapshot,
+            page_tables,
+            protections,
+            process_asid,
+            _not_send: _,
+        } = self;
+        let backend = V::commit_task(carrier, directory)?;
+        let custody = V::backend_custody(&backend)?;
+        Ok(Aarch64TaskOnlyEngineState {
+            backend,
+            thread_services,
+            snapshot,
+            runtime_projection: TaskOnlyRuntimeProjectionSlot::new(Aarch64TaskRuntimeProjection {
+                page_tables,
+                protections,
+                process_asid,
+            }),
+            parked_task: parking_lot::Mutex::new(None),
+            custody,
+        })
+    }
+
+    pub fn abort(self) -> Result<(), TrapError> {
+        V::abort_task(self.carrier)
+    }
+}
+
+pub struct TaskOnlyNoExecutorAllocationGuard<V: Aarch64TaskOnlyCarrier> {
+    counts: ExecutorAllocationCounts,
+    _carrier: std::marker::PhantomData<fn() -> V>,
+}
+
+impl<V: Aarch64TaskOnlyCarrier> TaskOnlyNoExecutorAllocationGuard<V> {
+    pub fn capture() -> Self {
+        Self {
+            counts: V::current_thread_executor_allocations(),
+            _carrier: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<V: Aarch64TaskOnlyCarrier> Drop for TaskOnlyNoExecutorAllocationGuard<V> {
+    fn drop(&mut self) {
+        let now = V::current_thread_executor_allocations();
+        if self.counts != now {
+            carrick_fatal::carrick_fatal!(
+                "hvpatch::executor_boundary",
+                "task-only materializer allocated executor-local state: vcpu_creates={}/{} mailbox_claims={}/{}",
+                self.counts.vcpu_creates,
+                now.vcpu_creates,
+                self.counts.mailbox_claims,
+                now.mailbox_claims
+            );
+        }
+    }
+}
+
+pub fn materialize_sibling_without_vcpu<V: Aarch64TaskOnlyCarrier>(
+    identity: CarrierTaskIdentity,
+    spec: Aarch64SiblingSpec<V>,
+) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
+    let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
+    let parts = spec.into_task_only_parts();
+    let thread_services = V::sibling_builder_services(&parts.builder);
+    let carrier = V::prepare_sibling_task(identity, parts.builder)?;
+    V::note_task_only_materialization();
+    Ok(Aarch64PreparedTaskOnlyEngineState {
+        carrier,
+        thread_services,
+        snapshot: parts.snapshot,
+        page_tables: parts.page_tables,
+        protections: parts.protections,
+        process_asid: parts.process_asid,
+        _not_send: std::marker::PhantomData,
+    })
+}
+
+pub fn materialize_process_without_vcpu<V: Aarch64TaskOnlyCarrier>(
+    identity: CarrierTaskIdentity,
+    spec: Aarch64ProcessSpec<V>,
+) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
+    let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
+    let parts = spec.into_task_only_parts();
+    let thread_services = V::process_builder_services(&parts.builder);
+    let carrier = V::prepare_process_task(identity, parts.builder)?;
+    V::note_task_only_materialization();
+    Ok(Aarch64PreparedTaskOnlyEngineState {
+        carrier,
+        thread_services,
+        snapshot: parts.snapshot,
+        page_tables: parts.page_tables,
+        protections: parts.protections,
+        process_asid: Some(parts.process_asid),
+        _not_send: std::marker::PhantomData,
+    })
+}
+
+pub fn materialize_process_without_vcpu_with_reservation<V: Aarch64TaskOnlyCarrier>(
+    identity: CarrierTaskIdentity,
+    spec: Aarch64ProcessSpec<V>,
+    reserve: impl FnMut(
+        usize,
+        usize,
+        carrick_hal::FrameEventCapacity,
+    ) -> Result<carrick_hal::FrameInventoryReservation, TrapError>,
+) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
+    let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
+    let mut parts = spec.into_task_only_parts();
+    V::stage_process_builder_with_reservation(&mut parts.builder, reserve)?;
+    let thread_services = V::process_builder_services(&parts.builder);
+    let carrier = V::prepare_process_task(identity, parts.builder)?;
+    V::note_task_only_materialization();
+    Ok(Aarch64PreparedTaskOnlyEngineState {
+        carrier,
+        thread_services,
+        snapshot: parts.snapshot,
+        page_tables: parts.page_tables,
+        protections: parts.protections,
+        process_asid: Some(parts.process_asid),
+        _not_send: std::marker::PhantomData,
+    })
+}
+
+pub fn materialize_shared_process_without_vcpu<V: Aarch64TaskOnlyCarrier>(
+    identity: CarrierTaskIdentity,
+    shared_kernel_mm: u64,
+    spec: Aarch64SiblingSpec<V>,
+) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
+    let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
+    let parts = spec.into_task_only_parts();
+    parts.page_tables.share_with_vfork_child();
+    let thread_services = V::sibling_builder_services(&parts.builder);
+    let carrier = V::prepare_shared_process_task(identity, shared_kernel_mm, parts.builder)?;
+    V::note_task_only_materialization();
+    Ok(Aarch64PreparedTaskOnlyEngineState {
+        carrier,
+        thread_services,
+        snapshot: parts.snapshot,
+        page_tables: parts.page_tables,
+        protections: parts.protections,
+        process_asid: parts.process_asid,
+        _not_send: std::marker::PhantomData,
+    })
+}
+
+pub fn attach_task_only_engine<V: Aarch64TaskOnlyCarrier>(
+    state: &Aarch64TaskOnlyEngineState<V>,
+    mut executor: V,
+    vcpu: V::Vcpu,
+    mm_generation: u64,
+    asid_generation: u64,
+    cpu: &carrick_hal::threaded::GuestCpuState,
+) -> Aarch64EngineCore<V> {
+    let projection = state.runtime_projection.take().unwrap_or_else(|error| {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::runtime_projection",
+            "missing runtime projection authority during attach: mm_generation={mm_generation} asid_generation={asid_generation} error={error}"
+        );
+    });
+    if let Err(error) = validate_task_only_runtime_projection(&projection, cpu) {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::runtime_projection",
+            "runtime projection validation failed during attach: mm_generation={mm_generation} asid_generation={asid_generation} error={error}"
+        );
+    }
+    let mut parked = state.parked_task.lock().take().unwrap_or_else(|| {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::task_activation",
+            "parked task state missing during task-only engine attach: mm_generation={mm_generation} asid_generation={asid_generation}"
+        );
+    });
+    let expected_mm_access = V::parked_mm_access(&parked);
+    executor.swap_live_task(&mut parked);
+    executor.publish_task_live_vcpu();
+    if !executor.live_task_authorities_match(
+        &expected_mm_access,
+        &projection.page_tables,
+        &projection.protections,
+    ) {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::mm_authority",
+            "task runtime authorities mismatch after attach swap: mm_generation={mm_generation} asid_generation={asid_generation}"
+        );
+    }
+    if state.parked_task.lock().replace(parked).is_some() {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::task_activation",
+            "concurrent replacement of parked task state during attach: mm_generation={mm_generation} asid_generation={asid_generation}"
+        );
+    }
+    Aarch64EngineCore::from_injected_task_only_backend(
+        executor,
+        vcpu,
+        projection.page_tables,
+        projection.protections,
+        projection.process_asid,
+        mm_generation,
+        asid_generation,
+    )
+}
+
+fn validate_task_only_runtime_projection(
+    projection: &Aarch64TaskRuntimeProjection,
+    cpu: &carrick_hal::threaded::GuestCpuState,
+) -> Result<(), TrapError> {
+    let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = cpu else {
+        return Err(TrapError::Hypervisor(
+            "HVPatch AArch64 task projection rejected non-AArch64 CPU state".to_owned(),
+        ));
+    };
+    let Some(process_asid) = projection.process_asid else {
+        return Err(TrapError::Hypervisor(
+            "HVPatch task projection has no numeric process ASID".to_owned(),
+        ));
+    };
+    let cpu_asid = (cpu.ttbr0 >> 48) as u16;
+    if cpu.ttbr0 != cpu.ttbr1 || cpu_asid != process_asid {
+        return Err(TrapError::Hypervisor(format!(
+            "HVPatch task projection ASID {process_asid} does not match CPU TTBR pair 0x{:x}/0x{:x}",
+            cpu.ttbr0, cpu.ttbr1
+        )));
+    }
+    const TTBR_ROOT_MASK: u64 = (1_u64 << 48) - 1;
+    let root = cpu.ttbr0 & TTBR_ROOT_MASK;
+    if let Some(base) = projection.page_tables.root_base()
+        && base != root
+    {
+        return Err(TrapError::Hypervisor(format!(
+            "HVPatch task projection manager root 0x{:x} does not match CPU TTBR root 0x{root:x}",
+            base
+        )));
+    }
+    Ok(())
+}
+
+pub fn detach_task_only_engine<V: Aarch64TaskOnlyCarrier>(
+    state: &Aarch64TaskOnlyEngineState<V>,
+    engine: Aarch64EngineCore<V>,
+) -> (V, V::Vcpu) {
+    let (mut executor, vcpu, projection) = engine.into_injected_task_only_backend();
+    let expected_mm_access = executor.live_task_mm_access();
+    if !executor.live_task_authorities_match(
+        &expected_mm_access,
+        &projection.page_tables,
+        &projection.protections,
+    ) {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::mm_authority",
+            "task runtime authorities mismatch during detach"
+        );
+    }
+    let mut parked = state.parked_task.lock().take().unwrap_or_else(|| {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::task_activation",
+            "parked task placeholder missing during detach"
+        );
+    });
+    executor.clear_task_live_vcpu();
+    executor.swap_live_task(&mut parked);
+    if state.parked_task.lock().replace(parked).is_some() {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::task_activation",
+            "restoring parked task during detach encountered unexpected resident state"
+        );
+    }
+    if let Err(error) = state.runtime_projection.put(projection) {
+        carrick_fatal::carrick_fatal!(
+            "hvpatch::runtime_projection",
+            "restoring runtime projection during detach failed: error={error}"
+        );
+    }
+    (executor, vcpu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_state(ttbr: u64) -> carrick_hal::threaded::GuestCpuState {
+        carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+            carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                gprs: [0; 31],
+                pc: 0,
+                pstate: 0,
+                trap_pc: 0,
+                trap_pstate: 0,
+                sp_el0: 0,
+                elr_el1: 0,
+                spsr_el1: 0,
+                ttbr0: ttbr,
+                ttbr1: ttbr,
+                tcr: 0,
+                sctlr_el1: 0,
+                mair_el1: 0,
+                vbar_el1: 0,
+                cpacr_el1: 0,
+                cntkctl_el1: 0,
+                tpidr_el1: 0,
+                actlr_el1: 0,
+                tpidr_el0: 0,
+                tpidrro_el0: 0,
+                contextidr_el1: 0,
+                vregs: [0; 32],
+                fpsr: 0,
+                fpcr: 0,
+                pending_resume_pc: None,
+                last_syscall_nr: None,
+                last_syscall_orig_x0: 0,
+                last_fault_esr: 0,
+                last_exit_class: 0,
+                is_forked_child: false,
+                syscall_continuation: None,
+                mm_generation: 1,
+                asid_generation: 1,
+            },
+        )
+    }
+
+    fn runtime_projection(root: u64, asid: u16) -> Aarch64TaskRuntimeProjection {
+        let initial_root = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let mut manager = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            initial_root,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        if root != initial_root {
+            manager.rebase(root, None).expect("rebase test manager");
+        }
+        Aarch64TaskRuntimeProjection {
+            page_tables: Stage1Authority::new_with_manager(Some(manager)),
+            protections: carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
+                carrick_guest_mem::protections::MemoryProtections::default(),
+            )),
+            process_asid: Some(asid),
+        }
+    }
+
+    #[test]
+    fn task_only_runtime_projection_retains_one_exact_mm_binding() {
+        let root = 0x9a_0000_0000;
+        let projection = runtime_projection(root, 2);
+        let expected_page_tables = projection.page_tables.clone();
+        let expected_protections = projection.protections.clone();
+        let slot = TaskOnlyRuntimeProjectionSlot::new(projection);
+        let retained = slot.take().expect("take exact runtime binding");
+        assert!(retained.shares_exact_mm_authority(&expected_page_tables, &expected_protections));
+        assert_eq!(retained.page_tables.root_base(), Some(root));
+        assert!(slot.take().is_err());
+        slot.put(retained).expect("republish same runtime binding");
+    }
+
+    #[test]
+    fn task_only_runtime_projection_slot_republishes_exec_replacement_exactly_once() {
+        let old_root = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let replacement_root = 0x9a_0000_0000;
+        let slot = TaskOnlyRuntimeProjectionSlot::new(runtime_projection(old_root, 1));
+
+        let old = slot.take().expect("take predecessor projection");
+        assert_eq!(old.page_tables.root_base(), Some(old_root));
+        assert!(slot.take().is_err(), "a loaded projection is non-cloneable");
+
+        let replacement = runtime_projection(replacement_root, 2);
+        let replacement_protections = replacement.protections.clone();
+        slot.put(replacement).expect("publish exec replacement");
+        assert!(
+            slot.put(old).is_err(),
+            "detach cannot overwrite an already-published projection"
+        );
+
+        let reloaded = slot.take().expect("reload replacement projection");
+        assert_eq!(reloaded.process_asid, Some(2));
+        assert_eq!(reloaded.page_tables.root_base(), Some(replacement_root));
+        assert!(
+            reloaded
+                .protections
+                .same_authority(&replacement_protections)
+        );
+    }
+
+    #[test]
+    fn task_only_projection_preflight_rejects_root_or_numeric_asid_drift() {
+        let root = 0x9a_0000_0000;
+        let projection = runtime_projection(root, 2);
+        let exact_ttbr = (2_u64 << 48) | root;
+        let signed_failure_projection =
+            runtime_projection(carrick_mem::memory::LINUX_PAGE_TABLES_BASE, 1);
+        assert!(
+            validate_task_only_runtime_projection(
+                &signed_failure_projection,
+                &cpu_state(exact_ttbr),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("does not match CPU TTBR pair"),
+            "the exact signed old-projection/new-CPU state must fail before attach"
+        );
+        validate_task_only_runtime_projection(&projection, &cpu_state(exact_ttbr))
+            .expect("exact task-only projection");
+
+        let wrong_root = (2_u64 << 48) | (root + 0x4000);
+        assert!(
+            validate_task_only_runtime_projection(&projection, &cpu_state(wrong_root))
+                .unwrap_err()
+                .to_string()
+                .contains("manager root")
+        );
+        let wrong_asid = (3_u64 << 48) | root;
+        assert!(
+            validate_task_only_runtime_projection(&projection, &cpu_state(wrong_asid))
+                .unwrap_err()
+                .to_string()
+                .contains("does not match CPU TTBR pair")
+        );
+    }
 }

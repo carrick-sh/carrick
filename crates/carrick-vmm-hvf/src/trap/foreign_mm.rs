@@ -368,7 +368,7 @@ pub(crate) struct RetiredMmRootStage2 {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct MmAccessState {
+pub struct MmAccessState {
     pub(crate) host_cow_stats: crate::hvf_aarch64_engine::HostCowStats,
     #[cfg(any(test, feature = "foreign-cow-test-support"))]
     native_activation_leaf_checks: std::sync::atomic::AtomicU64,

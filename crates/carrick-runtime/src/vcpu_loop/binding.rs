@@ -2657,7 +2657,7 @@ where
             )
         })?;
         let asid_generation = process.asid_generation();
-        let carrier_identity = carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskIdentity {
+        let carrier_identity = carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: task_key.serial.raw(),
             thread_serial: thread_key.serial.raw(),
             execution_generation: expected_generation.raw(),
