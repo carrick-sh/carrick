@@ -103,8 +103,10 @@ run_mutant M3B "$W3" "vCPU 0's store-exclusive after the hand-off fails"
 run_mutant M15 "$W2" "only the final kick ended vCPU 0's run, never the hand-off"
 run_mutant M16 "$U7" "the host's fast path took the borrow the queued run was owed"
 run_mutant M17 "$U6" "the re-entering run took the borrow ahead of the waiting host borrower"
-run_mutant M18 "$W9" "no store-exclusive failed (x9)"
+run_mutant M18 "$W3" "round 1: each open window withheld the hand-off CAP times"
 run_mutant M19 "$W3" "the spinning seat kept the stage-2 borrow"
 run_mutant M20 "$W3" "the spinning seat kept the stage-2 borrow"
-run_mutant M21 "$W9" "never finished its increments"
-run_mutant M22 "$W9" "no store-exclusive failed (x9)"
+run_mutant M21 "$W8" "both spinning seats keep getting the borrow back"
+run_mutant M22 "$W3" "round 2: each open window withheld the hand-off CAP times"
+# M23 and M24 die only on boot_probe's native-chain witnesses, which need
+# the aarch64 Linux host JIT: run them there with native-mutants.sh.
