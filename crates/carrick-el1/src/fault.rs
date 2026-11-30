@@ -4543,6 +4543,97 @@ mod tests {
         }
     }
 
+    /// The production COW supply dispatch with an empty pool, its owner's
+    /// portal bound (or not) to a carrier, and its CPU lane prepared by
+    /// `lane` (#3398 P0-4).
+    fn dispatch_unselected_cow_supply(
+        bind_carrier: bool,
+        lane: impl FnOnce(&carrick_el1_abi::PortalGrantSlot, u64),
+    ) -> (Action, OwnerFaultSupplyOutcome) {
+        use crate::cow::test_support::{Arena, OLD, ROOT, VA};
+        use carrick_el1_abi::FrameGrantResidencyTable;
+        const RW: u64 = 3 | (1 << 6) | (1 << 10) | (1 << 54);
+        struct EmptyPool;
+        impl CowResolver for EmptyPool {
+            fn resolve_cow(&mut self, _: u64, _: u64, _: u64) -> bool {
+                panic!("typed COW outcome must survive fault dispatch")
+            }
+            fn resolve_cow_outcome(&mut self, _: u64, _: u64, _: u64) -> CowResolution {
+                CowResolution::NeedsSupply
+            }
+        }
+        let mm = 77;
+        let spaces = published_space(mm, ROOT);
+        let roots = admitted_root(&spaces, mm, &[(VA, 4096, 3)]);
+        let tables = Arena::new(false);
+        tables.set_leaf(VA, OLD | RW | (3 << 6) | (1 << 55) | (1 << 56) | (1 << 57));
+        let resident_ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<FrameGrantResidencyTable>())
+        };
+        assert!(!resident_ptr.is_null());
+        let residency =
+            unsafe { std::boxed::Box::from_raw(resident_ptr.cast::<FrameGrantResidencyTable>()) };
+        let ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(!ptr.is_null());
+        let slots =
+            unsafe { std::boxed::Box::from_raw(ptr.cast::<carrick_el1_abi::MmPortalSlots>()) };
+        if bind_carrier {
+            assert!(slots.bind_carrier(NonZeroU64::new(9).unwrap()));
+        }
+        lane(slots.grant(0).unwrap(), mm);
+        let supply = OwnerFaultSupply::new(&slots);
+        let task = CurrentTask::new();
+        task.mm.key.store(mm, Ordering::Release);
+        let action = dispatch_classified_fault(
+            0,
+            VA + 3,
+            FaultClass::WritePermission,
+            &Counters::default(),
+            Some(&task),
+            SpaceAccess::source_free(&spaces),
+            FaultSupply::Owner(&supply),
+            Some(PreparedFaultPath::<_> {
+                residency: &residency,
+                resolver: &mut NoopPreparedResolver,
+                roots: Some(&roots),
+                file_slots: None,
+            }),
+            &mut EmptyPool,
+        );
+        (action, supply.outcome())
+    }
+
+    /// The idle-lane control: the same dispatch selects.
+    #[test]
+    fn unselected_cow_supply_control_selects_on_an_idle_lane() {
+        let (action, outcome) = dispatch_unselected_cow_supply(true, |_, _| {});
+        assert_eq!(action, Action::Forward);
+        assert_eq!(outcome, OwnerFaultSupplyOutcome::CowSelected);
+    }
+
+    /// An occupied lane is a broken invariant, never a forwarded fault the
+    /// host answers with `SIGSEGV` (#3398 P0-4; #3393's measured shape).
+    #[test]
+    #[should_panic(expected = "FaultSupplyLaneOccupied")]
+    fn unselected_cow_supply_on_an_occupied_lane_is_a_broken_invariant() {
+        dispatch_unselected_cow_supply(true, |lane, mm| {
+            let held = carrick_el1_abi::PortalGrantWindow::decode([
+                9, mm, 2, 3, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
+            ])
+            .unwrap();
+            assert!(lane.publish_fault_selection(3, held));
+        });
+    }
+
+    /// An unbound portal is a broken invariant (#3398 P0-4).
+    #[test]
+    #[should_panic(expected = "FaultSupplyNoCarrier")]
+    fn unselected_cow_supply_without_a_carrier_is_a_broken_invariant() {
+        dispatch_unselected_cow_supply(false, |_, _| {});
+    }
+
     #[test]
     fn cow_supply_publish_code_packs_state_and_page() {
         assert_eq!(
