@@ -23,6 +23,14 @@ pub enum NativeRunFailureReason {
     BornEnqueueRefused = 12,
     /// Kernel memory for the operation could not be allocated (`ENOMEM`).
     NativeNoMemory = 13,
+    /// A lane reached its exec adoption with its own record still
+    /// service-parked (#3368 P1, the 4.2 invariant successor-clean; fatal
+    /// 184 on the service-completion path): a broken invariant.
+    ExecAdoptServiceParked = 14,
+    /// A lane reached a terminal retire or closing settle with its own record
+    /// still service-parked (#3368 P1, the 4.2 invariant terminal-release;
+    /// fatal 185 on the service-completion path): a broken invariant.
+    TerminalServiceParked = 15,
 }
 impl NativeRunFailureReason {
     pub const fn as_str(self) -> &'static str {
@@ -40,6 +48,8 @@ impl NativeRunFailureReason {
             Self::ClaimRollback => "native claim rollback",
             Self::BornEnqueueRefused => "native birth enqueue refused",
             Self::NativeNoMemory => "native process out of memory",
+            Self::ExecAdoptServiceParked => "native exec adopt under a service park",
+            Self::TerminalServiceParked => "native terminal retire under a service park",
         }
     }
     pub const fn from_raw(raw: u64) -> Option<Self> {
@@ -57,6 +67,8 @@ impl NativeRunFailureReason {
             11 => Some(Self::ClaimRollback),
             12 => Some(Self::BornEnqueueRefused),
             13 => Some(Self::NativeNoMemory),
+            14 => Some(Self::ExecAdoptServiceParked),
+            15 => Some(Self::TerminalServiceParked),
             _ => None,
         }
     }
