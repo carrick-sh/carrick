@@ -1123,3 +1123,74 @@ fn a_soft_seat_past_slot_15_reads_the_shared_affinity_layout() {
         "slot 15 is Aff0 15; slot 16 is Aff1 1, Aff0 0"
     );
 }
+
+/// W8 (Fable P0-1 on #3391): two seats that both spin keep handing the one
+/// borrow to each other. A hand-off owed to a run that queued while nobody
+/// held the borrow must still reach the run that takes it next, so neither
+/// seat waits forever.
+#[test]
+fn two_spinning_seats_keep_handing_the_borrow_to_each_other() {
+    const EXCHANGES: u64 = 200;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[A64_B_SELF]);
+    place(&engine, sibling_entry_va(), &[A64_B_SELF]);
+    let kick0 = engine.backend().kick_handle();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    let stop = AtomicBool::new(false);
+    let kicked = [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ];
+    let progress = (Mutex::new(()), std::sync::Condvar::new());
+    let spin = |vcpu: &mut dyn FnMut() -> Result<Aarch64Exit, TrapError>, seat: usize| loop {
+        match vcpu() {
+            Ok(Aarch64Exit::Kicked) => {
+                kicked[seat].fetch_add(1, Ordering::AcqRel);
+                drop(progress.0.lock().unwrap());
+                progress.1.notify_all();
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+            }
+            other => return Err(format!("{other:?}")),
+        }
+    };
+    let (runs, counts) = std::thread::scope(|scope| {
+        let vcpu0 = engine.vcpu_mut();
+        let first = scope.spawn(|| spin(&mut || vcpu0.run(), 0));
+        let vcpu1 = &mut vcpu1;
+        let second = scope.spawn(|| spin(&mut || vcpu1.run(), 1));
+        let both = || {
+            kicked
+                .iter()
+                .all(|count| count.load(Ordering::Acquire) >= EXCHANGES)
+        };
+        let guard = progress.0.lock().unwrap();
+        let _ = progress
+            .1
+            .wait_timeout_while(guard, DETECTOR, |_| !both())
+            .unwrap();
+        let counts = [
+            kicked[0].load(Ordering::Acquire),
+            kicked[1].load(Ordering::Acquire),
+        ];
+        stop.store(true, Ordering::Release);
+        kick0.kick();
+        kick1.kick();
+        let runs = (first.join().unwrap(), second.join().unwrap());
+        (runs, counts)
+    });
+    let _ = &seen;
+    assert!(
+        counts.iter().all(|count| *count >= EXCHANGES),
+        "both spinning seats keep getting the borrow back: Kicked counts {counts:?} \
+         (want {EXCHANGES} each); runs {runs:?}"
+    );
+    assert_eq!(runs, (Ok(()), Ok(())), "every run ended on a kick");
+}
