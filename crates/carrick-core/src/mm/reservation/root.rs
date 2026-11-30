@@ -2007,6 +2007,12 @@ impl<
             && self.pending().is_none_or(|p| {
                 p.range.end() <= plan.range.start() || p.range.start() >= plan.range.end()
             })
+            // A window selected before a discard owed part of it back may
+            // not publish over the retired leaves (#3312): the fault reruns,
+            // settles, and selects again.
+            && self.deferred().all(|owed| {
+                owed.range.end() <= plan.range.start() || owed.range.start() >= plan.range.end()
+            })
             && self.node(plan.fault_page).is_some_and(|(m, incarnation)| {
                 incarnation == plan.mapping_incarnation
                     && (if let Some(backing) = backing {
@@ -5035,6 +5041,10 @@ mod tests {
         let rw = ReservationProtection::READ_WRITE;
         let decision = root.mmap(Placement::Fixed(0x200000), 0x10000, rw).unwrap();
         complete(&mut root, decision);
+        // A window selected before the discard: it authenticates now.
+        let early = root.transfer_fault_plan(0x201000, 0x10000, rw).unwrap();
+        assert_eq!(early.range, range(0x200000, 0x210000));
+        assert!(root.authenticate_fault(early));
         // MADV_DONTNEED of the middle: the node stays, the range is owed.
         let Decision::Work(request) = root.discard_range(range(0x204000, 0x208000)).unwrap() else {
             panic!("discard proposal");
@@ -5057,6 +5067,9 @@ mod tests {
         assert!(root.owed_return_at(0x204000));
         assert!(root.owed_return_at(0x207000));
         assert!(!root.owed_return_at(0x208000));
+        // The early window may no longer publish over the owed leaves: its
+        // grant is refused at publication and the fault reselects.
+        assert!(!root.authenticate_fault(early));
         let carrier = core::num::NonZeroU64::new(7).unwrap();
         let window = |root: &mut Reservations<'_>, va: u64| {
             select_fault_window(root, carrier, UserVa::new(va), GuestLen::new(0x10000), rw)
@@ -5075,6 +5088,10 @@ mod tests {
         }
         settle_all(&mut root);
         assert!(!root.owed_return_at(0x205000));
+        assert!(
+            root.authenticate_fault(early),
+            "settled: the window is whole again"
+        );
         assert_eq!(window(&mut root, 0x205000), Ok(range(0x200000, 0x210000)));
     }
 

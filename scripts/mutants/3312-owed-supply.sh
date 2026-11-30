@@ -45,6 +45,8 @@ mutant OS3 "$root" "                end = end.min(owed.range.start());" "       
 mutant OS4 "$root" "            } else {
                 return Err(Refusal::Busy);
             }" "            }"
+# AU1: a window selected before a discard still publishes over its owed leaves.
+mutant AU1 "$root" "            && self.deferred().all(|owed| {" "            && self.deferred().all(|_owed| true) && self.deferred().all(|owed| true || {"
 # OS5: owed_return_at answers by the start only.
 mutant OS5 "$root" "        self.deferred().any(|owed| owed.range.contains(page))" "        self.deferred().any(|owed| owed.range.start() == page)"
 # FE1: the fault entry never drives the settlement it recorded.
