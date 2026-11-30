@@ -249,17 +249,18 @@ impl<M: CarrierMemoryIo> carrick_hal::return_settlement::SettlementDoorbellServi
     for Cpl0Doorbell<'_, M>
 {
     type Error = TrapError;
-    fn settle(
+    fn settle_own(
         &mut self,
         mm: carrick_el1_abi::ReservationMm,
+    ) -> Result<SettlementDoorbellReply, TrapError> {
+        self.0.ring_settlement(mm)
+    }
+    fn drain_table(
+        &mut self,
+        mm: carrick_el1_abi::ReservationMm,
+        _: carrick_hal::return_settlement::OwnSettled,
     ) -> Result<SettlementDoorbellAnswer, TrapError> {
-        self.0.ring_settlement(mm).and_then(|reply| {
-            if reply == SettlementDoorbellReply::Settled {
-                self.0.drain_owed_return_table(mm)
-            } else {
-                Ok(reply.into())
-            }
-        })
+        self.0.drain_owed_return_table(mm)
     }
     fn release(
         &mut self,

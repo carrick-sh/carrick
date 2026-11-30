@@ -3763,11 +3763,14 @@ fn settlement_doorbell_failure_and_exit_group_preserve_single_flight() {
         index: usize,
         calls: usize,
         releases: usize,
-        body: &'a mut dyn FnMut() -> Result<SettlementDoorbellAnswer, &'static str>,
+        body: &'a mut dyn FnMut() -> Result<SettlementDoorbellReply, &'static str>,
     }
     impl SettlementDoorbellService for Doorbell<'_> {
         type Error = &'static str;
-        fn settle(&mut self, mm: ReservationMm) -> Result<SettlementDoorbellAnswer, &'static str> {
+        fn settle_own(
+            &mut self,
+            mm: ReservationMm,
+        ) -> Result<SettlementDoorbellReply, &'static str> {
             self.calls += 1;
             assert!(
                 self.table
@@ -3778,6 +3781,13 @@ fn settlement_doorbell_failure_and_exit_group_preserve_single_flight() {
                 "no takeover during service"
             );
             (self.body)()
+        }
+        fn drain_table(
+            &mut self,
+            _: ReservationMm,
+            _: carrick_hal::return_settlement::OwnSettled,
+        ) -> Result<SettlementDoorbellAnswer, &'static str> {
+            Ok(SettlementDoorbellReply::Settled.into())
         }
         fn release(
             &mut self,
@@ -3886,7 +3896,7 @@ fn settlement_doorbell_failure_and_exit_group_preserve_single_flight() {
             if fail_once.replace(false) {
                 Err("injected doorbell service failure")
             } else {
-                Ok(SettlementDoorbellReply::Settled.into())
+                Ok(SettlementDoorbellReply::Settled)
             }
         };
         let mut doorbell = Doorbell {

@@ -333,17 +333,18 @@ struct NativeDoorbell<'a> {
 }
 impl carrick_hal::return_settlement::SettlementDoorbellService for NativeDoorbell<'_> {
     type Error = TrapError;
-    fn settle(
+    fn settle_own(
         &mut self,
         mm: carrick_el1_abi::ReservationMm,
+    ) -> Result<SettlementDoorbellReply, TrapError> {
+        settle_at_doorbell(self.custody, self.zone, mm)
+    }
+    fn drain_table(
+        &mut self,
+        mm: carrick_el1_abi::ReservationMm,
+        _: carrick_hal::return_settlement::OwnSettled,
     ) -> Result<SettlementDoorbellAnswer, TrapError> {
-        settle_at_doorbell(self.custody, self.zone, mm).and_then(|reply| {
-            if reply == SettlementDoorbellReply::Settled {
-                drain_owed_return_table(self.custody, self.region, self.zone, mm)
-            } else {
-                Ok(reply.into())
-            }
-        })
+        drain_owed_return_table(self.custody, self.region, self.zone, mm)
     }
     fn release(
         &mut self,
