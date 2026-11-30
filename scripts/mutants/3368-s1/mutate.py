@@ -45,7 +45,7 @@ MUTANTS = {
     # #3392: the hand-off inside `run` keeps the exclusive monitor (the
     # give-up W3's hand-off now takes, since it no longer returns).
     "M3B": [
-        (FACADE, "                Stop::Handoff => {\n                    self.monitor.clear();\n", "                Stop::Handoff => {\n"),
+        (FACADE, "                    self.monitor.clear();\n                    drop(stage2);\n", "                    drop(stage2);\n"),
     ],
     # #3392: a hand-off ends the run as a kick again.
     "M15": [
@@ -100,9 +100,9 @@ MUTANTS = {
     "M9": [
         (
             DISPATCH,
-            "            if blocks > 0 && control.take(RunControl::HANDOFF) {\n"
-            "                break Stop::Handoff;\n"
-            "            }\n",
+            "                    Boundary::HandOff if control.take(RunControl::HANDOFF) => {\n"
+            "                        break Stop::Handoff;\n"
+            "                    }\n",
             "",
         )
     ],
@@ -174,6 +174,48 @@ MUTANTS = {
             "            if let Some(guard) = self.probe(false) {\n"
             "                return guard;\n"
             "            }\n",
+        )
+    ],
+    # #3392 item 2, the model's HandoffInsideExclusive: the hand-off rule
+    # ignores the open monitor (the rule before the tenure).
+    "M18": [
+        (
+            DISPATCH,
+            "        self.has_quantum() && (!monitor_open || self.deferred >= self.rule.cap)\n",
+            "        self.has_quantum()\n",
+        )
+    ],
+    # The model's NoTenureCap: the open monitor alone withholds the hand-off.
+    "M19": [
+        (
+            DISPATCH,
+            "        self.has_quantum() && (!monitor_open || self.deferred >= self.rule.cap)\n",
+            "        self.has_quantum() && !monitor_open\n",
+        )
+    ],
+    # The model's DeferConsumesRequest: withholding takes the request bit.
+    "M20": [
+        (
+            DISPATCH,
+            "                    Boundary::Withhold | Boundary::HandOff | Boundary::Run => {}\n",
+            "                    Boundary::Withhold => control.withdraw_handoff(),\n"
+            "                    Boundary::HandOff | Boundary::Run => {}\n",
+        )
+    ],
+    # No quantum: a run hands off before it has run a block.
+    "M21": [
+        (
+            DISPATCH,
+            "        self.ran >= self.rule.quantum.get()\n",
+            "        true\n",
+        )
+    ],
+    # Taking the borrow again keeps the last tenure's withheld count.
+    "M22": [
+        (
+            DISPATCH,
+            "    pub fn acquire(&mut self) {\n        self.ran = 0;\n        self.deferred = 0;\n",
+            "    pub fn acquire(&mut self) {\n        self.ran = 0;\n",
         )
     ],
 }

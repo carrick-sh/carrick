@@ -22,7 +22,7 @@ use carrick_softmmu::block_cache::{
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
 use core::fmt;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Permission-checked virtual page tags and RAM loans, live for one launch.
@@ -50,11 +50,11 @@ impl RunControl {
         self.0.fetch_or(Self::KICK, Ordering::Release);
     }
 
-    /// Ask the run to give up what it holds at its next block boundary once
-    /// it has run a block in this call, stopping as [`Stop::Handoff`]. A run
-    /// that waits for what this run holds asks; the "has run a block" rule
-    /// is what keeps two runs that ask each other from both stopping before
-    /// either runs (a livelock with no progress).
+    /// Ask the run to give up what it holds at a block boundary where its
+    /// [`Tenure`] makes the hand-off due, stopping as [`Stop::Handoff`]. A
+    /// run that waits for what this run holds asks. The request stays set
+    /// while a hand-off is withheld; only the boundary that serves it takes
+    /// it.
     pub fn request_handoff(&self) {
         self.0.fetch_or(Self::HANDOFF, Ordering::Release);
     }
@@ -76,8 +76,142 @@ impl RunControl {
     }
 
     fn take(&self, mask: u8) -> bool {
+        self.pending(mask) && self.0.fetch_and(!mask, Ordering::AcqRel) & mask != 0
+    }
+
+    fn pending(&self, mask: u8) -> bool {
         self.0.load(Ordering::Acquire) & mask != 0
-            && self.0.fetch_and(!mask, Ordering::AcqRel) & mask != 0
+    }
+}
+
+/// How long a run keeps what it took before a hand-off is due (#3392 item 2;
+/// `carrick-model`'s `soft_smp` hand-off rule, with its `Q` and `CAP`).
+///
+/// At a block boundary the hand-off is due when it is requested, the run has
+/// executed `quantum` blocks since it took what it holds, and its exclusive
+/// monitor is closed or the hand-off was already withheld `cap` times.
+/// Otherwise, with the monitor open, the boundary withholds it once and
+/// leaves the request set: an LDXR/STXR window is not split by a hand-off,
+/// which would clear the monitor and fail the STXR.
+///
+/// **Stated limit:** `cap` counts dispatcher boundaries, not blocks. While a
+/// hand-off is withheld a native chain does not exit for it, so one withheld
+/// boundary can span up to [`CHAIN_QUANTUM`] chained blocks, and a waiter
+/// waits at most `quantum + cap * CHAIN_QUANTUM` blocks of a run it asked.
+/// A guest window longer than `cap` boundaries is cut (a *forced* hand-off),
+/// and its STXR fails; under contention such a guest can livelock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffRule {
+    /// `Q`: blocks run since taking what it holds before a hand-off is due.
+    /// At least 1, so two runs that ask each other cannot both stop before
+    /// either runs.
+    pub quantum: NonZeroU64,
+    /// `CAP`: boundaries at which an open monitor may withhold a hand-off.
+    pub cap: u32,
+}
+
+impl HandoffRule {
+    /// The production `Q`, from the LL/SC contract's paired A/B (#3392).
+    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::MIN;
+    /// The production `CAP`: an LL/SC window is two to four boundaries (a
+    /// CAS loop's LDXR, compare and STXR, plus a load), with room to spare.
+    pub const DEFAULT_CAP: u32 = 8;
+    pub const DEFAULT: Self = Self {
+        quantum: Self::DEFAULT_QUANTUM,
+        cap: Self::DEFAULT_CAP,
+    };
+}
+
+impl Default for HandoffRule {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// What a run did since it took what it holds: blocks run (saturating at
+/// `Q`) and hand-offs withheld. [`Self::acquire`] resets both when the run
+/// takes it again; [`Self::withheld`] counts every withheld boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tenure {
+    rule: HandoffRule,
+    ran: u64,
+    deferred: u32,
+    withheld: u64,
+}
+
+/// What a block boundary does with a hand-off request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// Run on: nothing asked, or the run has not had its quantum.
+    Run,
+    /// Asked, but the monitor is open: withheld once, the request kept.
+    Withhold,
+    /// Due: serve it.
+    HandOff,
+}
+
+impl Tenure {
+    #[must_use]
+    pub const fn new(rule: HandoffRule) -> Self {
+        Self {
+            rule,
+            ran: 0,
+            deferred: 0,
+            withheld: 0,
+        }
+    }
+
+    /// The run took what it holds (again): its tenure starts over.
+    pub fn acquire(&mut self) {
+        self.ran = 0;
+        self.deferred = 0;
+    }
+
+    #[must_use]
+    pub const fn rule(&self) -> HandoffRule {
+        self.rule
+    }
+
+    /// Boundaries that withheld a hand-off, across every tenure.
+    #[must_use]
+    pub const fn withheld(&self) -> u64 {
+        self.withheld
+    }
+
+    /// Hand-offs withheld since the run took what it holds.
+    #[must_use]
+    pub const fn deferred(&self) -> u32 {
+        self.deferred
+    }
+
+    fn has_quantum(&self) -> bool {
+        self.ran >= self.rule.quantum.get()
+    }
+
+    /// Blocks left before the quantum is met.
+    fn quantum_left(&self) -> u64 {
+        self.rule.quantum.get().saturating_sub(self.ran)
+    }
+
+    fn may_hand_off(&self, monitor_open: bool) -> bool {
+        self.has_quantum() && (!monitor_open || self.deferred >= self.rule.cap)
+    }
+
+    fn ran_blocks(&mut self, blocks: u64) {
+        self.ran = self.ran.saturating_add(blocks).min(self.rule.quantum.get());
+    }
+
+    /// One block boundary: counts a withheld hand-off, never the request.
+    fn boundary(&mut self, requested: bool, monitor_open: bool) -> Boundary {
+        if !requested || !self.has_quantum() {
+            Boundary::Run
+        } else if self.may_hand_off(monitor_open) {
+            Boundary::HandOff
+        } else {
+            self.deferred = self.deferred.saturating_add(1);
+            self.withheld = self.withheld.saturating_add(1);
+            Boundary::Withhold
+        }
     }
 }
 
@@ -580,7 +714,14 @@ pub fn run<X: ExecuteBlock>(
     )
 }
 
-/// Like [`run`], with asynchronous requests serviced at block boundaries.
+/// The requests a controlled run services, and its tenure of what it holds.
+pub struct Controls<'a> {
+    pub control: &'a RunControl,
+    pub tenure: &'a mut Tenure,
+}
+
+/// Like [`run`], with asynchronous requests serviced at block boundaries,
+/// and a hand-off served when `controls.tenure` makes it due.
 /// Masked IRQs remain pending across calls until the guest unblocks them.
 /// `cache` carries compiled code from one call to the next.
 #[allow(clippy::too_many_arguments)]
@@ -591,7 +732,7 @@ pub fn run_controlled<X: ExecuteBlock>(
     executor: &mut X,
     limits: BlockLimits,
     budget: u64,
-    control: &RunControl,
+    controls: Controls<'_>,
     cache: &mut DispatchCache<X::Code>,
 ) -> Report<X::Error> {
     run_inner(
@@ -601,7 +742,7 @@ pub fn run_controlled<X: ExecuteBlock>(
         executor,
         limits,
         budget,
-        Some(control),
+        Some(controls),
         cache,
     )
 }
@@ -614,9 +755,13 @@ fn run_inner<X: ExecuteBlock>(
     executor: &mut X,
     limits: BlockLimits,
     budget: u64,
-    control: Option<&RunControl>,
+    controls: Option<Controls<'_>>,
     residency: &mut DispatchCache<X::Code>,
 ) -> Report<X::Error> {
+    let (control, mut tenure) = match controls {
+        Some(Controls { control, tenure }) => (Some(control), Some(tenure)),
+        None => (None, None),
+    };
     let retain_blocks = executor.retain_blocks();
     let retain_stage1 = executor.retain_stage1() && memory.stage1_is_local();
     let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
@@ -661,8 +806,16 @@ fn run_inner<X: ExecuteBlock>(
             if control.take(RunControl::KICK) {
                 break Stop::Kicked;
             }
-            if blocks > 0 && control.take(RunControl::HANDOFF) {
-                break Stop::Handoff;
+            if let Some(tenure) = tenure.as_deref_mut() {
+                match tenure.boundary(control.pending(RunControl::HANDOFF), monitor.is_open()) {
+                    Boundary::HandOff if control.take(RunControl::HANDOFF) => {
+                        break Stop::Handoff;
+                    }
+                    // A withheld hand-off keeps the request: a take-then-
+                    // decline would lose the hand-off owed once the window
+                    // closes (#3391's lost hand-off again).
+                    Boundary::Withhold | Boundary::HandOff | Boundary::Run => {}
+                }
             }
         }
         // D1.13.4: an unmasked IRQ is taken at the next instruction
@@ -691,6 +844,9 @@ fn run_inner<X: ExecuteBlock>(
                     // itself faults cannot spin without bound.
                     take_exception(cpu, exception);
                     blocks += 1;
+                    if let Some(tenure) = tenure.as_deref_mut() {
+                        tenure.ran_blocks(1);
+                    }
                     continue;
                 }
                 None => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
@@ -788,15 +944,28 @@ fn run_inner<X: ExecuteBlock>(
                 BlockMemory::default()
             };
         let result = if chain_exit {
-            // A chained launch runs at least one block, so a hand-off
-            // request may end it too.
+            // A chained launch runs at least one block. It exits for a
+            // hand-off request only where the next boundary would serve it:
+            // not while the monitor withholds it (each exit would be one
+            // more withheld boundary), and not before the quantum, which
+            // instead bounds the launch to end where the quantum is met.
+            let handoff = tenure
+                .as_deref()
+                .is_some_and(|tenure| tenure.may_hand_off(monitor.is_open()));
             let poll_mask = RunControl::KICK
-                | RunControl::HANDOFF
+                | if handoff { RunControl::HANDOFF } else { 0 }
                 | if cpu.pstate.daif.irq_masked() {
                     0
                 } else {
                     RunControl::IRQ
                 };
+            let until_quantum =
+                tenure
+                    .as_deref()
+                    .map_or(u64::MAX, |tenure| match tenure.quantum_left() {
+                        0 => u64::MAX,
+                        left => left,
+                    });
             executor.execute_chain(
                 block,
                 executable,
@@ -804,7 +973,7 @@ fn run_inner<X: ExecuteBlock>(
                 inline_ram,
                 ChainBudget {
                     steps: if resident.is_some() {
-                        (budget - blocks).min(CHAIN_QUANTUM)
+                        (budget - blocks).min(CHAIN_QUANTUM).min(until_quantum)
                     } else {
                         1
                     },
@@ -822,6 +991,9 @@ fn run_inner<X: ExecuteBlock>(
             Err(e) => break Stop::Execute(e),
         };
         blocks += 1 + result.preceding_blocks;
+        if let Some(tenure) = tenure.as_deref_mut() {
+            tenure.ran_blocks(1 + result.preceding_blocks);
+        }
         work.executed_blocks += result.preceding_blocks;
         work.retired_instructions += result.preceding_instructions;
         let block = result.last.as_ref().map_or(block, |last| last.prepared().0);

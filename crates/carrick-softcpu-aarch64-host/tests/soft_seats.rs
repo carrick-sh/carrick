@@ -828,6 +828,15 @@ fn a_store_exclusive_after_a_hand_off_fails() {
         (1, 0xbbbb),
         "vCPU 0's store-exclusive after the hand-off fails (status 1), and vCPU 1's store stays"
     );
+    // vCPU 0's window stays open in the spin, so the hand-off rule withholds
+    // vCPU 1's hand-off at `CAP` boundaries, then forces it (#3392).
+    let census = engine.vcpu().handoff_census();
+    let cap = u64::from(engine.vcpu().handoff_rule().cap);
+    assert_eq!(
+        (census.forced, census.withheld),
+        (1, cap),
+        "vCPU 0's open window withheld the hand-off CAP times, then the rule forced it: {census:?}"
+    );
 }
 
 /// W3R (#3397 review P1-2): vCPU 0 opens an exclusive reservation and spins
@@ -1514,4 +1523,31 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
         "no store-exclusive failed (x9), each seat finished its increments (x10), \
          and the counter ends at 2N"
     );
+    // The cost budget: every served hand-off ended a tenure of at least `Q`
+    // blocks, none cut an open window, and the seats did contend.
+    let seats = [
+        (
+            engine.vcpu().handoff_census(),
+            engine.vcpu().handoff_rule(),
+            engine.vcpu().run_work(),
+        ),
+        (
+            vcpu1.handoff_census(),
+            vcpu1.handoff_rule(),
+            vcpu1.run_work(),
+        ),
+    ];
+    for (seat, (census, rule, work)) in seats.into_iter().enumerate() {
+        assert_eq!(
+            census.forced, 0,
+            "vCPU {seat}'s hand-off rule never cut an open window: {census:?}"
+        );
+        assert!(
+            census.handoffs >= 1 && census.handoffs * rule.quantum.get() <= work.executed_blocks,
+            "vCPU {seat} handed the borrow on, each time after its quantum of {} blocks: \
+             {census:?}, {} blocks",
+            rule.quantum,
+            work.executed_blocks
+        );
+    }
 }

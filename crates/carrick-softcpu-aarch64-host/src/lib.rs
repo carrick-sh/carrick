@@ -14,9 +14,9 @@ pub mod rootfs_command;
 pub mod runner;
 
 pub use facade::{
-    GUEST_PAGE_BYTES, MappingGeometry, SOFT_ALIAS_GPA_BASE, SoftAarch64Engine, SoftAarch64Vcpu,
-    SoftAarch64Vmm, SoftKickHandle, SoftRetainedExtent, SoftRetainedMetadata, SoftStage2,
-    Stage2Abort, Stage2AbortAccess, Stage2AbortReason,
+    GUEST_PAGE_BYTES, HandoffCensus, MappingGeometry, SOFT_ALIAS_GPA_BASE, SoftAarch64Engine,
+    SoftAarch64Vcpu, SoftAarch64Vmm, SoftKickHandle, SoftRetainedExtent, SoftRetainedMetadata,
+    SoftStage2, Stage2Abort, Stage2AbortAccess, Stage2AbortReason,
 };
 pub use memory::SoftMemory;
 pub use runner::{
