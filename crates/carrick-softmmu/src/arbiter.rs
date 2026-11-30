@@ -250,14 +250,6 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
             .unwrap_or_else(|p| p.into_inner())
             .next_ticket
     }
-
-    #[cfg(test)]
-    fn host_waiters(&self) -> u64 {
-        self.release
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .host_waiters
-    }
 }
 
 #[cfg(test)]
@@ -334,72 +326,73 @@ mod tests {
         assert_eq!(arbiter.contended(), 1);
     }
 
+    /// The level-triggered hand-off (#3391's P0, the model's `handoff_due`):
+    /// run A takes the borrow while run B is already queued behind it, and
+    /// B enrolled while nobody held the borrow, so B asked nobody. Taking
+    /// the borrow must ask A itself. Deterministic: B's ticket is not served
+    /// until A's borrow is released, so A is always the one that takes it.
     #[test]
-    fn a_run_that_takes_the_borrow_while_a_host_waits_asks_itself() {
-        for _attempt in 0..16 {
-            let arbiter = SeatArbiter::new(());
-            let seat = Arc::new(TestSeat::default());
+    fn a_run_that_takes_the_borrow_while_another_waits_asks_itself() {
+        let arbiter = SeatArbiter::new(());
+        let seat_a = Arc::new(TestSeat::default());
+        let seat_b = Arc::new(TestSeat::default());
+        let mut main_guard = Some(arbiter.try_borrow().expect("initial try_borrow"));
 
-            let h_done = AtomicBool::new(false);
-            let mut main_guard = Some(arbiter.try_borrow().expect("initial try_borrow"));
-
-            let (asked, host_went_first) = std::thread::scope(|scope| {
-                let arbiter_ref = &arbiter;
-                let seat_ref = &seat;
-                let h_done_ref = &h_done;
-
-                let (r_done_tx, r_done_rx) = mpsc::channel();
-                let r = scope.spawn(move || {
-                    let guard = arbiter_ref.borrow_for_run(seat_ref);
-                    let saw_ask = poll_until(|| {
-                        seat_ref.asked.load(Ordering::Acquire) > 0
-                            || h_done_ref.load(Ordering::Acquire)
-                    });
-                    let asked = seat_ref.asked.load(Ordering::Acquire);
-                    let host_first = h_done_ref.load(Ordering::Acquire);
-                    drop(guard);
-                    let _ = r_done_tx.send((saw_ask, asked, host_first));
-                });
-
-                if !poll_until(|| arbiter.tickets_issued() == 1) {
-                    drop(main_guard.take());
-                    panic!("run borrower never took its ticket");
-                }
-
-                let (h_done_tx, h_done_rx) = mpsc::channel();
-                let h = scope.spawn(move || {
-                    let guard = arbiter_ref.borrow_when_released();
-                    drop(guard);
-                    h_done_ref.store(true, Ordering::Release);
-                    let _ = h_done_tx.send(());
-                });
-
-                if !poll_until(|| arbiter.contended() == 1 && arbiter.host_waiters() == 1) {
-                    drop(main_guard.take());
-                    panic!("host borrower never enrolled");
-                }
-
-                drop(main_guard.take());
-
-                let (saw_ask, asked, host_first) = match r_done_rx.recv_timeout(WAIT_BOUND) {
-                    Ok(res) => res,
-                    Err(err) => panic!("run thread never finished ({err})"),
-                };
-                if let Err(err) = h_done_rx.recv_timeout(WAIT_BOUND) {
-                    panic!("host borrower never finished ({err})");
-                }
-                h.join().unwrap();
-                r.join().unwrap();
-                assert!(saw_ask, "run never saw asked > 0 while holding");
-                (asked, host_first)
+        let (a_saw_ask, b_was_asked) = std::thread::scope(|scope| {
+            let arbiter_ref = &arbiter;
+            let (seat_a_ref, seat_b_ref) = (&seat_a, &seat_b);
+            let (a_tx, a_rx) = mpsc::channel();
+            let (b_tx, b_rx) = mpsc::channel();
+            let a = scope.spawn(move || {
+                let guard = arbiter_ref.borrow_for_run(seat_a_ref);
+                let saw = poll_until(|| seat_a_ref.asked.load(Ordering::Acquire) > 0);
+                drop(guard);
+                let _ = a_tx.send(saw);
             });
-
-            if !host_went_first {
-                assert!(asked >= 1);
-                return;
+            if !poll_until(|| arbiter.tickets_issued() == 1) {
+                drop(main_guard.take());
+                panic!("run A never took ticket 0");
             }
-        }
-        panic!("host borrower always beat run borrower across 16 attempts");
+            let b = scope.spawn(move || {
+                let guard = arbiter_ref.borrow_for_run(seat_b_ref);
+                drop(guard);
+                let _ = b_tx.send(());
+            });
+            if !poll_until(|| arbiter.tickets_issued() == 2) {
+                drop(main_guard.take());
+                panic!("run B never took ticket 1");
+            }
+            // Neither run has held the borrow, so no holder was recorded and
+            // neither enrolment asked anyone.
+            let b_was_asked = seat_b.asked.load(Ordering::Acquire);
+            assert_eq!(
+                seat_a.asked.load(Ordering::Acquire),
+                0,
+                "A asked before it held"
+            );
+            drop(main_guard.take());
+            let a_saw_ask = match a_rx.recv_timeout(WAIT_BOUND) {
+                Ok(saw) => saw,
+                Err(err) => panic!("run A never finished ({err})"),
+            };
+            if let Err(err) = b_rx.recv_timeout(WAIT_BOUND) {
+                panic!("run B never took the borrow after A's release ({err})");
+            }
+            a.join().unwrap();
+            b.join().unwrap();
+            (a_saw_ask, b_was_asked)
+        });
+
+        assert!(
+            a_saw_ask,
+            "run A took the borrow with run B queued and was never asked for the hand-off"
+        );
+        assert_eq!(b_was_asked, 0);
+        assert_eq!(
+            seat_a.withdrawn.load(Ordering::Acquire),
+            1,
+            "A withdrew once, on taking"
+        );
     }
 
     #[test]
