@@ -429,6 +429,12 @@ pub fn take_object_operation<C: carrick_core_abi::EntryContext>(
     if !owns_operation_record(zone, slot, record, expected) {
         return Err(ObjectWaitError::Stale);
     }
+    // A service-parked record's slot is its owner's: the service never takes
+    // it (#3368 P1, the model's `ParkTakesOwnerSlot`/`ResumeConsumesOwner`),
+    // and the owner settles only after the service's resume consumed the park.
+    if rec.service_parked() {
+        return Err(ObjectWaitError::Occupied);
+    }
     // SAFETY: the common entry owner authenticated this executing or host-loaded
     // record and exact MM; a waker detached any prior queue registration.
     Ok(unsafe { rec.take_object_operation() })
@@ -453,6 +459,10 @@ pub fn restore_object_operation<C: carrick_core_abi::EntryContext>(
     let rec = zone.record(record);
     if !owns_operation_record(zone, slot, record, expected) {
         return Err((ObjectWaitError::Stale, operation));
+    }
+    // As `take_object_operation`: no slot edit under a service park.
+    if rec.service_parked() {
+        return Err((ObjectWaitError::Occupied, operation));
     }
     // SAFETY: the lane's exact record/MM custody was checked above.
     unsafe { rec.restore_object_operation(operation) }

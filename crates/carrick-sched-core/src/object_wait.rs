@@ -1915,8 +1915,12 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         passes: &OwedPasses,
     ) -> Option<OwnedObjectWakeEffects<'a, C>> {
         let rec = self.zone.live(record)?;
+        // A service park owns the record's link (the model's link owner), so
+        // an owner-operation wake never matches it, even on the service's
+        // own queue with the owner's operation installed.
         if rec.object.queue.load(Ordering::Acquire) != self.key.index
             || rec.object.generation.load(Ordering::Relaxed) != self.key.generation
+            || rec.service_parked()
             || rec.installed_identity() != Some(operation)
         {
             return None;
@@ -5533,6 +5537,60 @@ mod host_tests {
         let obligation = rec.consume_service_park(link).unwrap();
         assert_eq!(owner_wake_state(rec), owner);
         obligation.discharge(|_, _| true).unwrap();
+    }
+
+    /// #3368 P1 review P1-5: a service park owns the record's link, so an
+    /// owner-operation wake on the service's own queue never matches it,
+    /// even with the owner's operation installed and the queue's key and
+    /// generation on the record.
+    #[test]
+    fn owner_operation_wake_refuses_a_service_parked_record() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        let operation = rec.installed_identity().expect("the owner's operation");
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let queue = zone
+            .object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        queue
+            .park_service_rechecked(
+                queue.snapshot(),
+                record,
+                SERVICE_SEQUENCE,
+                0,
+                OwnerEntry::Syscall,
+                || true,
+            )
+            .unwrap();
+        zone.clear_current(SLOT);
+        assert!(matches!(rec.claim(), Claim::Parked { .. }));
+        assert_eq!(rec.installed_identity(), Some(operation));
+        let woken = queue.wake_owner_operation(
+            record_ref,
+            operation,
+            SLOT,
+            Handback::Resumed,
+            &OwedPasses::new(),
+        );
+        let took = woken.is_some();
+        if let Some(owned) = woken {
+            let _ = owned.into_parts();
+        }
+        assert!(
+            !took,
+            "an owner-operation wake took a service-parked record"
+        );
+        assert!(matches!(rec.claim(), Claim::Parked { .. }));
+        assert_eq!(rec.object_wait_census().unwrap().queue, key.index());
+        assert!(rec.service_parked());
     }
 
     /// #3368 P1, the model's `CancelReaderMissesService`: the group's
