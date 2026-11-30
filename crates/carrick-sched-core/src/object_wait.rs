@@ -34,7 +34,8 @@ pub const ORIGINAL_OBJECT_WAIT_QUEUES: usize =
 const METADATA_WAIT_INDEX: usize = ADDRESS_SPACE_WAIT_BASE;
 const RESERVATION_POOL_WAIT_INDEX: usize = ADDRESS_SPACE_WAIT_BASE + 1 + spaces::ADDRESS_SPACES;
 const IPC_OPERATION_SLOT_WAIT_INDEX: usize = RESERVATION_POOL_WAIT_INDEX + 1;
-pub const EXTRA_CAUSE_QUEUES: usize = 5 * spaces::ADDRESS_SPACES;
+pub const EXTRA_CAUSE_QUEUES: usize =
+    (spaces::notification::SpaceWaitCause::ALL.len() - 1) * spaces::ADDRESS_SPACES;
 const DELEGATED_FILE_WAIT_BASE: usize = ORIGINAL_OBJECT_WAIT_QUEUES + EXTRA_CAUSE_QUEUES;
 const NATIVE_SERVICE_WAIT_BASE: usize = DELEGATED_FILE_WAIT_BASE + DELEGATED_FILE_WAIT_QUEUES;
 const MEMBER_RELEASE_WAIT_BASE: usize = NATIVE_SERVICE_WAIT_BASE + ZONE_RECORDS;
@@ -435,7 +436,8 @@ const fn operation_kind(index: u64) -> OperationKind {
 
 /// Whether `index` is one of an address space's cause queues: the
 /// `PreparedOverlap` lane, or the `EXTRA_CAUSE_QUEUES` lanes of every other
-/// cause through `Metadata`, the bank window's release (#3259). An anonymous
+/// cause through `Selection` (#3422; `Metadata`, the bank window's release,
+/// #3259). An anonymous
 /// edit may wait on each of them.
 const fn anonymous_edit_key(index: u32) -> bool {
     let index = index as usize;
@@ -446,7 +448,7 @@ const fn anonymous_edit_key(index: u32) -> bool {
 const _: () = assert!(
     cause_queue_index(
         spaces::ADDRESS_SPACES - 1,
-        spaces::notification::SpaceWaitCause::Metadata
+        spaces::notification::SpaceWaitCause::Selection
     ) + 1
         == DELEGATED_FILE_WAIT_BASE
 );

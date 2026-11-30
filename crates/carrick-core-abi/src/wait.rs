@@ -204,6 +204,7 @@ impl<'a, C: EntryContext> PortalWaitEnrollment<'a, C> {
             PortalWaitCause::PendingEdit => SpaceWaitCause::PendingEdit,
             PortalWaitCause::Gate => SpaceWaitCause::Gate,
             PortalWaitCause::Metadata => SpaceWaitCause::Metadata,
+            PortalWaitCause::Selection => SpaceWaitCause::Selection,
             // Neither is an MM resource cause: the reservation pool has its
             // own queue, and a host readiness wait parks on the member's.
             PortalWaitCause::ReservationPool | PortalWaitCause::HostReadiness => {
@@ -561,6 +562,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ReleaseTicketPortalExt<C>
                     SpaceWaitCause::PendingEdit => crate::PortalWaitCause::PendingEdit,
                     SpaceWaitCause::Gate => crate::PortalWaitCause::Gate,
                     SpaceWaitCause::Metadata => crate::PortalWaitCause::Metadata,
+                    SpaceWaitCause::Selection => crate::PortalWaitCause::Selection,
                     SpaceWaitCause::PreparedOverlap => return Err(bad()),
                 };
                 // SAFETY: the sealed probe retained this exact admitted source and

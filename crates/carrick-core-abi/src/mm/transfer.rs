@@ -75,6 +75,9 @@ pub enum PortalWaitCause {
     /// watch, and its queue is the member's own
     /// (`ObjectWaitKey::native_host_ready`), not an MM resource's.
     HostReadiness = 7,
+    /// A bound fault selection of the MM left its reply (#3422): a fork the
+    /// MM's bound selections held back re-probes.
+    Selection = 8,
 }
 impl PortalWaitCause {
     pub const fn encode(self) -> u64 {
@@ -89,6 +92,7 @@ impl PortalWaitCause {
             5 => Some(Self::Metadata),
             6 => Some(Self::ReservationPool),
             7 => Some(Self::HostReadiness),
+            8 => Some(Self::Selection),
             _ => None,
         }
     }
@@ -877,6 +881,7 @@ mod prepared_tests {
             PortalWaitCause::Gate,
             PortalWaitCause::Metadata,
             PortalWaitCause::ReservationPool,
+            PortalWaitCause::Selection,
         ] {
             let slot = PortalTransferSlot::new();
             let request = super::tests::request(1);
