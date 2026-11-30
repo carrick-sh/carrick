@@ -84,13 +84,13 @@ fn serial_host_el1_descriptor_service_executes_and_settles() {
     let mut staged = new_hvf_trap_engine(&image).expect("signed HVF VM");
     let cpu = staged.snapshot_guest_state_for_publication().unwrap();
     let factory =
-        carrick_vmm_hvf::hvf_aarch64_engine::persistent_executor_factory_authority(&mut staged)
+        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_executor_factory_authority(&mut staged)
             .unwrap();
-    let (task, staged_cpu) = carrick_vmm_hvf::hvf_aarch64_engine::split_initial_task_engine(staged);
+    let (task, staged_cpu) = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::split_initial_task_engine(staged);
     drop(staged_cpu);
     let (mut lifecycle, vcpu) = factory.create_executor_parts().unwrap();
     let mut engine =
-        carrick_vmm_hvf::hvf_aarch64_engine::attach_task_engine(task, &mut lifecycle, vcpu);
+        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::attach_task_engine(task, &mut lifecycle, vcpu);
     engine.overlay_task_state_on_live_executor(&cpu).unwrap();
     assert_eq!(engine.next_syscall().unwrap().unwrap().number.raw(), 93);
     // Adopt the actual boot tables before transferring this isolated root.

@@ -127,7 +127,7 @@ pub(super) fn enter_hvpatch_guest_or_service_invalidation(
                         "foreign COW invalidation reached a non-HVF owner engine".to_owned(),
                     )
                 })?;
-            carrick_vmm_hvf::hvf_aarch64_engine::invalidate_loaded_asid(engine, asid)
+            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::invalidate_loaded_asid(engine, asid)
         },
     )
 }

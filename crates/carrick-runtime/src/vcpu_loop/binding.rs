@@ -6946,7 +6946,7 @@ where
                     prepared.fail_exact();
                     return VcpuLoopLaunch::Direct(Err(RuntimeError::Trap(error)));
                 }
-                match carrick_vmm_hvf::hvf_aarch64_engine::persistent_executor_factory_authority(
+                match <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_executor_factory_authority(
                     engine,
                 ) {
                     Ok(authority) => authority,
@@ -7046,7 +7046,7 @@ where
             }
         };
         let (task_backend, staged_cpu) =
-            carrick_vmm_hvf::hvf_aarch64_engine::split_initial_task_engine(hvf_engine);
+            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::split_initial_task_engine(hvf_engine);
         // The staged registers already travel in `exact_cpu`; the staged
         // stage-1 maintenance debt travels in `task_backend`.
         drop(staged_cpu);

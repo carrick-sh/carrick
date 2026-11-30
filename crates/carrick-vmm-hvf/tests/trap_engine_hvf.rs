@@ -28,6 +28,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use carrick_aarch64::persistent::Aarch64PersistentCarrier as _;
 use carrick_guest_mem::GuestMemory;
 use carrick_hal::{SyscallTrap, ThreadedEngine};
 use carrick_mem::elf::SegmentPerms;
@@ -35,8 +36,7 @@ use carrick_mem::memory::{
     AddressSpace, IDENTITY_OFF_PID, IDENTITY_OFF_SHIM_ENABLED, LINUX_IDENTITY_PAGE_BASE,
 };
 use carrick_vmm_hvf::hvf_aarch64_engine::{
-    HvfAarch64Vmm, HvpatchPersistentExecutorFactoryAuthority, attach_task_engine,
-    persistent_executor_factory_authority, split_initial_task_engine,
+    HvfAarch64Vmm, HvpatchPersistentExecutorFactoryAuthority,
 };
 use carrick_vmm_hvf::trap::{
     HvfTrapEngine, TrapBackend, TrapError, hvf_capabilities, new_hvf_trap_engine,
@@ -190,14 +190,14 @@ fn load_on_executor(image: &AddressSpace) -> LoadedEngine {
     let cpu = staged
         .snapshot_guest_state_for_publication()
         .expect("snapshot the staged root CPU");
-    let factory =
-        persistent_executor_factory_authority(&mut staged).expect("carrier executor factory");
-    let (task, staged_cpu) = split_initial_task_engine(staged);
+    let factory = HvfAarch64Vmm::persistent_executor_factory_authority(&mut staged)
+        .expect("carrier executor factory");
+    let (task, staged_cpu) = HvfAarch64Vmm::split_initial_task_engine(staged);
     drop(staged_cpu);
     let (mut lifecycle, vcpu) = factory
         .create_executor_parts()
         .expect("create the executor's live vCPU");
-    let mut engine = attach_task_engine(task, &mut lifecycle, vcpu);
+    let mut engine = HvfAarch64Vmm::attach_task_engine(task, &mut lifecycle, vcpu);
     engine
         .overlay_task_state_on_live_executor(&cpu)
         .expect("overlay the root CPU on the live executor");
