@@ -79,6 +79,17 @@ pub enum BrokenReason {
     /// A carrier took a fault request that awaits supply and carries no
     /// selection: the ring forwards no such request.
     FaultSupplyUnselected = 9,
+    /// An owed return's range holds a live, prepared or foreign terminal at
+    /// settlement: a page was published over a retired leaf before its
+    /// return settled (#3312).
+    OwedReturnLiveTerminal = 10,
+    /// An owed return's table word could not be read under the exclusion.
+    OwedReturnUnreadable = 11,
+    /// An owed return's journaled range is unaligned or overflows.
+    OwedReturnBadRange = 12,
+    /// A retired terminal changed between the settlement's observation and
+    /// its clear, under the exclusion that forbids it.
+    OwedReturnChangedUnderExclusion = 13,
 }
 
 impl BrokenReason {

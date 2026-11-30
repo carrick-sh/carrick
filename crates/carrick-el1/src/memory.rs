@@ -1396,6 +1396,19 @@ pub enum OwedTerminalRefusal {
     },
 }
 
+impl OwedTerminalRefusal {
+    /// The broken invariant this refusal reports: every arm is one, never
+    /// contention or a guest answer (#3312).
+    pub const fn broken(self) -> carrick_core_abi::service::refusal::BrokenReason {
+        use carrick_core_abi::service::refusal::BrokenReason;
+        match self {
+            Self::BadRange => BrokenReason::OwedReturnBadRange,
+            Self::Unreadable => BrokenReason::OwedReturnUnreadable,
+            Self::LiveTerminal { .. } => BrokenReason::OwedReturnLiveTerminal,
+        }
+    }
+}
+
 /// The retired terminals of one owed return `[va, va + len)` in `root`, for
 /// either ISA: the observation half of its settlement at an exclusion of the
 /// MM (#1369 slice 3), shared by every carrier. An owed range holds only
