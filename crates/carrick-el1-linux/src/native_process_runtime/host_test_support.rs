@@ -14212,6 +14212,208 @@ fn owner_copyout_invariant_is_a_run_failure() {
 #[cfg(all(test, not(target_os = "macos")))]
 #[test]
 fn native_zone_poll_signal_before_enrolment_completes_eintr_and_delivers_once() {
+    native_zone_poll_signal_eintr(false);
+}
+
+/// #3368 P1 G1a, x86 (`ParkedContextWords`): a signal interrupts a parked
+/// ppoll (handback `Signal`, its IPC adapter operation installed). Before the
+/// owner's rerun, a host requester claims the running member and a carrier
+/// service begins on it: the park is refused, so the service yields through
+/// its owner checkpoint (#1467), the host hands the record back, the owner
+/// entry reparks the same service, and the carrier completes it. Neither the
+/// yield's requeue, the host's handback, the repark nor the completion may
+/// write the owner's wake state: `Signal` survives each, and the rerun
+/// returns `-EINTR` (4).
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn contended_service_yield_keeps_an_interrupted_polls_signal() {
+    native_zone_poll_signal_eintr(true);
+}
+
+/// The contended carrier service of
+/// `contended_service_yield_keeps_an_interrupted_polls_signal`, on the
+/// fixture's switched-in root record, which holds an interrupted poll
+/// (`Signal`, adapter installed). It returns with the service complete and
+/// the record switched in again for the owner's rerun.
+#[cfg(all(test, not(target_os = "macos")))]
+fn contended_service_before_the_owners_rerun(
+    fixture: &NativeSignalFixture,
+    source: BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
+    service: &mut Physical<'static, carrick_sched_core::ParkedContextWords>,
+) {
+    use carrick_core_abi::service::{CarrierDemand, ServiceCell, ServiceOperation};
+    use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry};
+    use carrick_sched_core::{Claim, Handback, HostClaim, ShortLockSpin};
+
+    let record = fixture.record;
+    let owner_state = || {
+        let rec = fixture.zone.record(record.id);
+        (rec.handback(), rec.has_adapter_operation())
+    };
+    assert_eq!(owner_state(), (Some(Handback::Signal), true));
+    let identity = fixture.zone.record(record.id).identity();
+    // A host requester claims the running member first (#1467).
+    assert_eq!(
+        fixture.zone.claim_for_host(
+            record,
+            None,
+            Handback::Control,
+            &ShortLockSpin,
+            &|owned| { crate::sched::object_wait::deliver_host_completion(owned.zone(), owned) },
+            &carrick_sched_core::OwedPasses::new()
+        ),
+        HostClaim::El1Held { slot: fixture.slot }
+    );
+    let operation = ServiceOperation::CarrierWork {
+        entry: OwnerEntry::Syscall,
+        demand: CarrierDemand::Work,
+    };
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                service,
+            )
+            .unwrap();
+        let parked = entry.begin_service(operation, None);
+        assert!(
+            matches!(parked, Ok(NativeResume::Left(None))),
+            "a host request during the service park must yield: {:?}",
+            parked.as_ref().err()
+        );
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    assert!(fixture.zone.record(record.id).service_parked());
+    assert!(matches!(
+        fixture.zone.record(record.id).claim(),
+        Claim::Queued { .. }
+    ));
+    assert_eq!(
+        owner_state(),
+        (Some(Handback::Signal), true),
+        "the service's yield overwrote the interrupted poll's handback"
+    );
+    let notice = fixture.task.service_notice.take().unwrap().unwrap();
+    // The stopped executor honours the request; the native handback places
+    // the exact record back.
+    let mut wanted = alloc::vec::Vec::new();
+    assert_eq!(
+        fixture.zone.take_host_wanted(
+            fixture.slot,
+            &mut |wanted_record| wanted.push(wanted_record),
+            &carrick_sched_core::OwedPasses::new()
+        ),
+        1
+    );
+    assert_eq!(wanted.as_slice(), &[record]);
+    assert!(
+        fixture
+            .zone
+            .place_native_handback(record, &carrick_sched_core::OwedPasses::new())
+            .is_some()
+    );
+    assert_eq!(
+        owner_state(),
+        (Some(Handback::Signal), true),
+        "the host's handback overwrote the interrupted poll's handback"
+    );
+    // Its owner entry reparks the same service.
+    let reselect = || {
+        let selected = fixture
+            .zone
+            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        assert_eq!(selected.record, record.id);
+        assert_eq!(selected.result, None, "a pending service owns its result");
+    };
+    reselect();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::Left(None))
+        ));
+    }
+    assert!(matches!(
+        fixture.zone.record(record.id).claim(),
+        Claim::Parked { .. }
+    ));
+    assert!(fixture.task.service_notice.take().unwrap().is_none());
+    // The carrier completes the service and wakes its member.
+    // SAFETY: the real native owner retains this exact control allocation.
+    let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+    {
+        let queue = fixture
+            .zone
+            .object_wait(
+                ObjectWaitKey::native_service(record).unwrap(),
+                &ShortLockSpin,
+                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+            )
+            .unwrap();
+        // SAFETY: the exact member's service queue authenticates its notice.
+        let ticket = unsafe {
+            ServiceCell::claim_notice(&control.service, notice, NonZeroU64::MIN, identity)
+        }
+        .unwrap();
+        assert_eq!(ticket.request().operation, operation);
+        assert!(ticket.complete(true).is_ok());
+        queue
+            .notify_object(
+                fixture.slot,
+                &mut carrick_sched_core::WakeEffects::default(),
+            )
+            .unwrap();
+    }
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    reselect();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(
+            resumed.is_ok(),
+            "the service's resume failed: {:?}",
+            resumed.err()
+        );
+        assert!(entry.take_run_failure().is_none());
+    }
+    assert!(!fixture.zone.record(record.id).service_parked());
+    assert_eq!(
+        owner_state(),
+        (Some(Handback::Signal), true),
+        "the finished service overwrote the interrupted poll's handback"
+    );
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+fn native_zone_poll_signal_eintr(contended_service: bool) {
     use crate::file_table::{LINUX_POLLIN, PollFd};
     use carrick_el1_abi::ipc::{IpcBacking, IpcLimits, fd, pipe::End, pipe::WaitFor};
     use carrick_kernel::el1_ipc::{HostIpc, HostTable};
@@ -14457,6 +14659,59 @@ fn native_zone_poll_signal_before_enrolment_completes_eintr_and_delivers_once() 
         .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .expect("post-enrolment signal wake must requeue the parked poll record");
     assert_eq!(selected.record, fixture.record.id);
+
+    if contended_service {
+        contended_service_before_the_owners_rerun(&fixture, source, &mut service);
+        // The owner's rerun: the retried poll consumes the surviving
+        // `Signal`, retires its adapter operation and returns -EINTR.
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        let route = crate::dispatch::dispatch_syscall_with_native::<
+            _,
+            crate::sched::FakeCpu,
+            crate::sched::HardwareUserWord,
+            _,
+            carrick_sched_core::ParkedContextWords,
+        >(
+            &mut frame,
+            &carrick_el1_abi::Counters::new(),
+            core::slice::from_ref(fixture.task),
+            &[],
+            &[],
+            &[],
+            &[],
+            &carrick_el1_abi::InotifyNameCache::new(),
+            None,
+            Some(&venue),
+            None,
+            Some(&mut *entry),
+            Some(source),
+            None,
+            |_| core::ptr::null_mut(),
+        );
+        assert_eq!(route, CompletionRoute::Served);
+        assert_eq!(
+            frame.0.x[0] as i64, -4,
+            "the owner's rerun must settle its interrupted poll as EINTR"
+        );
+        assert!(
+            !fixture
+                .zone
+                .record(fixture.record.id)
+                .has_adapter_operation(),
+            "the rerun retires the adapter operation on EINTR"
+        );
+        return;
+    }
 
     // 3. On resume_checkpoint (RetrySyscall), the adapter token is still attached,
     // so matches_signal_return is false and deliver_signal_on_syscall_return is a no-op.
