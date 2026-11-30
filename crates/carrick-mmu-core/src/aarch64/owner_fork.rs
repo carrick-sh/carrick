@@ -156,6 +156,10 @@ impl OwnerForkMmu for Aarch64Mmu {
                 == crate::aarch64::El1PrivateLeafState::Unowned
     }
 
+    fn is_reservation_placeholder(word: u64) -> bool {
+        crate::aarch64::terminal_descriptor_is_reservation_placeholder(word)
+    }
+
     fn is_owned_resident(word: u64) -> bool {
         crate::aarch64::el1_private_leaf_state(word)
             == crate::aarch64::El1PrivateLeafState::Resident
