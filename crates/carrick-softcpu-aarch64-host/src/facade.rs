@@ -1607,6 +1607,16 @@ impl VcpuKick for SoftKickHandle {
     }
 }
 
+impl SoftKickHandle {
+    /// The SGIs (one bit per INTID 0-15) other seats delivered to this seat
+    /// that its redistributor has not taken yet: what a witness reads to
+    /// order a delivery against the sender's next block (#3409).
+    #[doc(hidden)]
+    pub fn untaken_sgis(&self) -> u32 {
+        self.seat.sgis.load(Ordering::Acquire)
+    }
+}
+
 /// The stage-2 hand-offs a soft vCPU served, how many of them its hand-off
 /// rule forced through an open exclusive monitor (each fires
 /// `carrick:soft-handoff-forced`, and its guest's STXR fails), and the block

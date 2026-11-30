@@ -539,6 +539,10 @@ struct Seen {
     /// before them: with two seats spinning on different PCs, how many
     /// times the borrow changed hands.
     switches: std::sync::atomic::AtomicU64,
+    /// A seat's kick handle and a block start PC: the first time any seat
+    /// starts that block, [`Self::probed`] records the handle's untaken SGIs.
+    probe: Mutex<Option<(u64, carrick_softcpu_aarch64_host::SoftKickHandle)>>,
+    probed: Mutex<Option<u32>>,
 }
 
 impl Seen {
@@ -573,6 +577,15 @@ impl ExecuteBlock for WatchExecutor {
         cpu: &mut CpuState,
     ) -> Result<usize, Self::Error> {
         let start = block.guest().start().0;
+        if let Some((pc, handle)) = self.seen.probe.lock().unwrap().as_ref()
+            && *pc == start
+        {
+            self.seen
+                .probed
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| handle.untaken_sgis());
+        }
         let mut pcs = self.seen.pcs.lock().unwrap();
         let previous = self.seen.last.swap(start, Ordering::AcqRel);
         let switched = previous != 0 && previous != start;
@@ -1580,4 +1593,182 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
             work.executed_blocks
         );
     }
+}
+
+/// W10 (#3409): an `ICC_SGI1R_EL1` write that reaches another PE ends the
+/// writer's launch, and the SGI reaches its target before the writer starts
+/// another block, not when the writer's quantum runs out. vCPU 1 parks in
+/// its WFI with IRQs masked; vCPU 0 sends it the reschedule SGI, then spins.
+/// vCPU 0 holds the stage-2 borrow from its `msr` to its spin, so vCPU 1
+/// cannot take the SGI in between: what vCPU 0's first spin block reads on
+/// vCPU 1's seat is exactly what was delivered before it. vCPU 0's run then
+/// hands the borrow to vCPU 1, which acknowledges the SGI, and a final kick
+/// ends vCPU 0: the SGI stop itself is never a `Kicked` return.
+#[test]
+fn a_cross_seat_sgi_reaches_its_target_before_the_writers_next_block() {
+    const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[msr(ICC_SGI1R_EL1, 3), A64_B_SELF]);
+    place(
+        &engine,
+        sibling_entry_va(),
+        &[
+            msr(CNTV_CVAL_EL0, 1),
+            msr(CNTV_CTL_EL0, 2),
+            A64_WFI,
+            mrs(0, ICC_IAR1_EL1),
+            A64_HVC_IDLE,
+        ],
+    );
+    let kick0 = engine.backend().kick_handle();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    *seen.probe.lock().unwrap() = Some((el1_idle_entry_va() + 4, kick1.clone()));
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    engine
+        .vcpu_mut()
+        .set_reg(
+            Reg::X(3),
+            carrick_guest_arch::sgi_target_of(0x8000_0001) | (RESCHED << 24),
+        )
+        .unwrap();
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    vcpu1.set_reg(Reg::X(2), 0).unwrap();
+    let stop0 = AtomicBool::new(false);
+    let (runs0, exit1) = std::thread::scope(|scope| {
+        let (tx1, rx1) = mpsc::channel();
+        let vcpu1 = &mut vcpu1;
+        let sibling = scope.spawn(move || {
+            let _ = tx1.send(vcpu1.run().map_err(|e| format!("{e:?}")));
+        });
+        if !seen.wait_for(sibling_entry_va() + 8) {
+            kick1.kick();
+            panic!("vCPU 1 never reached its WFI");
+        }
+        let vcpu0 = engine.vcpu_mut();
+        let writer = scope.spawn(|| run_seat(vcpu0, &stop0));
+        let end_writer = || {
+            stop0.store(true, Ordering::Release);
+            kick0.kick();
+        };
+        let exit1 = match rx1.recv_timeout(DETECTOR) {
+            Ok(exit) => exit,
+            Err(err) => {
+                end_writer();
+                kick1.kick();
+                panic!("the SGI never woke vCPU 1 ({err})");
+            }
+        };
+        sibling.join().unwrap();
+        end_writer();
+        (writer.join().unwrap(), exit1)
+    });
+    assert_eq!(
+        *seen.probed.lock().unwrap(),
+        Some(1 << RESCHED),
+        "vCPU 0's next block started before its SGI reached vCPU 1's seat"
+    );
+    assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
+    assert_eq!(
+        (vcpu1.get_reg(Reg::X(0)).unwrap(), vcpu1.idle_parks()),
+        (RESCHED, 1),
+        "vCPU 1 parked once, the SGI ended the park, and vCPU 1 acknowledged it"
+    );
+    assert_eq!(
+        (runs0.kicked, runs0.last.is_ok()),
+        (1, true),
+        "only the final kick ended vCPU 0's run, never its SGI stop: {runs0:?}"
+    );
+}
+
+/// W11 (#3409): the SGI stop keeps the writer's stage-2 borrow, so it is no
+/// context switch and keeps the exclusive monitor (D1.7.2). vCPU 0 opens a
+/// reservation, sends vCPU 1 (parked, live) the reschedule SGI, and its
+/// store-exclusive then succeeds, with no hand-off between them.
+#[test]
+fn a_cross_seat_sgi_keeps_the_writers_exclusive_monitor() {
+    const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
+    use carrick_hal::GuestVmBackend as _;
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[
+        A64_LDXR_X1_X0,
+        msr(ICC_SGI1R_EL1, 7),
+        A64_STXR_W2_X3_X0,
+        A64_HVC_IDLE,
+    ]);
+    place(
+        &engine,
+        sibling_entry_va(),
+        &[
+            msr(CNTV_CVAL_EL0, 1),
+            msr(CNTV_CTL_EL0, 2),
+            A64_WFI,
+            mrs(0, ICC_IAR1_EL1),
+            A64_HVC_IDLE,
+        ],
+    );
+    engine
+        .backend()
+        .write_gpa(DATA_WORD, &0x1111_u64.to_le_bytes())
+        .unwrap();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+    for (reg, value) in [
+        (0, DATA_WORD),
+        (3, 0xaaaa),
+        (2, 7),
+        (
+            7,
+            carrick_guest_arch::sgi_target_of(0x8000_0001) | (RESCHED << 24),
+        ),
+    ] {
+        engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
+    }
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    vcpu1.set_reg(Reg::X(2), 0).unwrap();
+    let (exit0, exit1) = std::thread::scope(|scope| {
+        let (tx1, rx1) = mpsc::channel();
+        let vcpu1 = &mut vcpu1;
+        let sibling = scope.spawn(move || {
+            let _ = tx1.send(vcpu1.run().map_err(|e| format!("{e:?}")));
+        });
+        if !seen.wait_for(sibling_entry_va() + 8) {
+            kick1.kick();
+            panic!("vCPU 1 never reached its WFI");
+        }
+        let exit0 = engine.vcpu_mut().run().map_err(|e| format!("{e:?}"));
+        let exit1 = match rx1.recv_timeout(DETECTOR) {
+            Ok(exit) => exit,
+            Err(err) => {
+                kick1.kick();
+                panic!("the SGI never woke vCPU 1 ({err}); vCPU 0: {exit0:?}");
+            }
+        };
+        sibling.join().unwrap();
+        (exit0, exit1)
+    });
+    assert!(matches!(exit0, Ok(Aarch64Exit::Halt)), "vCPU 0: {exit0:?}");
+    assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "vCPU 1: {exit1:?}");
+    let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
+    assert_eq!(
+        (
+            engine.vcpu().get_reg(Reg::X(2)).unwrap(),
+            u64::from_le_bytes(word.try_into().unwrap()),
+            engine.vcpu().handoff_census().handoffs,
+        ),
+        (0, 0xaaaa, 0),
+        "vCPU 0's store-exclusive succeeded across its SGI stop, with no hand-off"
+    );
+    assert_eq!(
+        vcpu1.get_reg(Reg::X(0)).unwrap(),
+        RESCHED,
+        "vCPU 1 took the SGI"
+    );
 }
