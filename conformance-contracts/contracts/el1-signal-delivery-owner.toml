@@ -1,3 +1,6 @@
+# #3433 (process.exec.custody): The host fixture edits exercise an exec
+# service reply and the group drain. Existing signal delivery fixtures
+# retain their bindings.
 # #2645 slice C: an owner that cannot publish a caught signal's frame leaves
 # an rt_sigaction installing a handler unrouted (counted ENOSYS) rather than
 # accepting a handler it never delivers. The shared personality asks the
