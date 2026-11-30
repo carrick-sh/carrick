@@ -751,8 +751,8 @@ mod tests {
             "reason=MissingNativeFrame at=1646:9"
         );
         assert_eq!(
-            format!("{}", FatalDetail(Some(184), Some(0))),
-            "reason=unknown(0xb8) at=0:0"
+            format!("{}", FatalDetail(Some(199), Some(0))),
+            "reason=unknown(0xc7) at=0:0"
         );
         assert_eq!(
             format!("{}", FatalDetail(None, None)),
