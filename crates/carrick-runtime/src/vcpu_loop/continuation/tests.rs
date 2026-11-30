@@ -59,13 +59,25 @@ fn hvpatch_launch_callgraph_never_constructs_the_compatibility_loop_future() {
         .0;
     for required in [
         "HvpatchLoopJob::production",
-        "HvpatchTaskBinding::new_with_stage1_mm",
+        "HvpatchTaskBinding::new_with_aarch64_backend",
     ] {
         assert!(
             logical_job.contains(required),
             "reusable HVPatch logical-job constructor omitted {required}"
         );
     }
+    let typed_binding = include_str!("quantum.rs")
+        .split_once("fn new_with_aarch64_backend")
+        .expect("typed AArch64 task binding constructor")
+        .1
+        .split_once("fn inspect_aarch64_residency")
+        .expect("end of typed AArch64 task binding constructor")
+        .0;
+    assert!(
+        typed_binding.contains("Self::new_with_stage1_mm("),
+        "the typed AArch64 binding must retain strong stage-1 MM admission"
+    );
+
     let persistent = source
         .split_once("fn launch_persistent_hvpatch_job")
         .expect("persistent HVPatch launcher")
