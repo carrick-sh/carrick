@@ -44,6 +44,22 @@ pub struct ExecutorAllocationCounts {
     pub mailbox_claims: u64,
 }
 
+/// The proof that a carrier method is being called by this module.
+///
+/// Every [`Aarch64TaskOnlyCarrier`] method takes one. Only `task_only` can
+/// construct it, so no other crate can drive a carrier's task rows, parked
+/// tasks or registrations around the invariants this module keeps (the
+/// projection checks, the parked-slot order, the registration's cleanup).
+///
+/// ```compile_fail
+/// let _ = carrick_aarch64::task_only::TaskOnlySeal(());
+/// ```
+pub struct TaskOnlySeal(());
+
+fn seal() -> TaskOnlySeal {
+    TaskOnlySeal(())
+}
+
 /// The carrier half of task-only engine state.
 ///
 /// # Safety
@@ -82,12 +98,23 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     type MmAccessAuthority;
     /// The carrier VM custody a committed task row retains.
     type CarrierCustody;
+    /// The key [`Aarch64TaskOnlyEngineState::with_parked_task`] requires: only
+    /// the carrier can construct it, so only the carrier's own retirement
+    /// helpers reach a parked task in place.
+    type ParkedAccessKey;
 
     // ── Builders ────────────────────────────────────────────────────────────
 
-    fn sibling_builder_services(builder: &Self::SiblingBuilder) -> Self::ThreadServices;
-    fn process_builder_services(builder: &Self::ProcessBuilder) -> Self::ThreadServices;
+    fn sibling_builder_services(
+        _seal: TaskOnlySeal,
+        builder: &Self::SiblingBuilder,
+    ) -> Self::ThreadServices;
+    fn process_builder_services(
+        _seal: TaskOnlySeal,
+        builder: &Self::ProcessBuilder,
+    ) -> Self::ThreadServices;
     fn stage_process_builder_with_reservation(
+        _seal: TaskOnlySeal,
         builder: &mut Self::ProcessBuilder,
         reserve: impl FnMut(
             usize,
@@ -96,73 +123,101 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
         ) -> Result<carrick_hal::FrameInventoryReservation, TrapError>,
     ) -> Result<(), TrapError>;
     /// A sibling builder for the task currently loaded on this VM.
-    fn loaded_sibling_builder(&self) -> Result<Self::SiblingBuilder, TrapError>;
+    fn loaded_sibling_builder(
+        &self,
+        _seal: TaskOnlySeal,
+    ) -> Result<Self::SiblingBuilder, TrapError>;
     /// A sibling builder for a parked task.
     fn parked_sibling_builder(
+        _seal: TaskOnlySeal,
         services: &Self::ThreadServices,
         parked: &Self::ParkedTask,
     ) -> Self::SiblingBuilder;
     /// Drop the builder's COW authority and identity: a birth template must
     /// not carry the parent's.
-    fn clear_sibling_builder_cow(builder: &mut Self::SiblingBuilder);
+    fn clear_sibling_builder_cow(_seal: TaskOnlySeal, builder: &mut Self::SiblingBuilder);
 
     // ── Carrier task rows ───────────────────────────────────────────────────
 
     fn prepare_sibling_task(
+        _seal: TaskOnlySeal,
         identity: CarrierTaskIdentity,
         builder: Self::SiblingBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn prepare_shared_process_task(
+        _seal: TaskOnlySeal,
         identity: CarrierTaskIdentity,
         shared_kernel_mm: u64,
         builder: Self::SiblingBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn prepare_process_task(
+        _seal: TaskOnlySeal,
         identity: CarrierTaskIdentity,
         builder: Self::ProcessBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn commit_task(
+        _seal: TaskOnlySeal,
         prepared: Self::PreparedCarrierTask,
         directory: Arc<Self::CarrierTaskStateDirectory>,
     ) -> Result<Self::TaskOnlyBackend, TrapError>;
-    fn abort_task(prepared: Self::PreparedCarrierTask) -> Result<(), TrapError>;
+    fn abort_task(
+        _seal: TaskOnlySeal,
+        prepared: Self::PreparedCarrierTask,
+    ) -> Result<(), TrapError>;
 
     // ── A committed row (no executor) ───────────────────────────────────────
 
-    fn backend_custody(backend: &Self::TaskOnlyBackend) -> Result<Self::CarrierCustody, TrapError>;
+    fn backend_custody(
+        _seal: TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> Result<Self::CarrierCustody, TrapError>;
     fn custody_frame_cow_owner_inventory(
+        _seal: TaskOnlySeal,
         custody: &Self::CarrierCustody,
     ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory>;
     fn backend_runtime_task(
+        _seal: TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         page_tables: Stage1Authority,
         protections: UserMemoryAuthority,
     ) -> Result<Self::ParkedTask, TrapError>;
     fn backend_register_foreign_mm(
+        _seal: TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
         task: &Self::ParkedTask,
     ) -> Result<(), TrapError>;
-    fn backend_unregister_foreign_mm(backend: &mut Self::TaskOnlyBackend);
-    fn backend_activate(backend: &Self::TaskOnlyBackend) -> Result<(), TrapError>;
+    fn backend_unregister_foreign_mm(_seal: TaskOnlySeal, backend: &mut Self::TaskOnlyBackend);
+    fn backend_activate(
+        _seal: TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> Result<(), TrapError>;
     fn backend_take_registration(
+        _seal: TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
     ) -> Option<Self::TaskRegistration>;
     fn backend_bind_child_kernel(
+        _seal: TaskOnlySeal,
         backend: &mut Self::TaskOnlyBackend,
         binding: Self::ChildKernelBinding,
     ) -> Result<(), TrapError>;
     fn backend_apply_inventory(
+        _seal: TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
         ) -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
     ) -> Result<(), TrapError>;
-    fn backend_shares_another_process_inventory(backend: &Self::TaskOnlyBackend) -> bool;
+    fn backend_shares_another_process_inventory(
+        _seal: TaskOnlySeal,
+        backend: &Self::TaskOnlyBackend,
+    ) -> bool;
     fn backend_prepare_inventory_retirement(
+        _seal: TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError>;
     fn backend_apply_inventory_retirement(
+        _seal: TaskOnlySeal,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
@@ -171,42 +226,58 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
 
     // ── A parked task and its registration ──────────────────────────────────
 
-    fn parked_mm_access(parked: &Self::ParkedTask) -> Self::MmAccessAuthority;
+    fn parked_mm_access(_seal: TaskOnlySeal, parked: &Self::ParkedTask) -> Self::MmAccessAuthority;
     fn parked_authorities_match(
+        _seal: TaskOnlySeal,
         parked: &Self::ParkedTask,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &Stage1Authority,
         protections: &UserMemoryAuthority,
     ) -> bool;
-    fn parked_publish_pending_fork_frame_receipts(parked: &mut Self::ParkedTask);
-    fn parked_registration(parked: &Self::ParkedTask) -> Option<&Self::TaskRegistration>;
+    fn parked_publish_pending_fork_frame_receipts(
+        _seal: TaskOnlySeal,
+        parked: &mut Self::ParkedTask,
+    );
+    fn parked_registration(
+        _seal: TaskOnlySeal,
+        parked: &Self::ParkedTask,
+    ) -> Option<&Self::TaskRegistration>;
     fn parked_registration_mut(
+        _seal: TaskOnlySeal,
         parked: &mut Self::ParkedTask,
     ) -> &mut Option<Self::TaskRegistration>;
 
-    fn registration_shares_another_process_inventory(registration: &Self::TaskRegistration)
-    -> bool;
+    fn registration_shares_another_process_inventory(
+        _seal: TaskOnlySeal,
+        registration: &Self::TaskRegistration,
+    ) -> bool;
     fn registration_prepare_inventory_retirement(
+        _seal: TaskOnlySeal,
         registration: &Self::TaskRegistration,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError>;
     fn registration_apply_inventory_retirement(
+        _seal: TaskOnlySeal,
         registration: &Self::TaskRegistration,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
         ) -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
     ) -> Result<(), TrapError>;
-    fn registration_cleanup(registration: Self::TaskRegistration) -> Result<(), TrapError>;
+    fn registration_cleanup(
+        _seal: TaskOnlySeal,
+        registration: Self::TaskRegistration,
+    ) -> Result<(), TrapError>;
 
     // ── The executor's live task half ───────────────────────────────────────
 
     /// Exchange the executor's live task half with a parked one.
-    fn swap_live_task(&mut self, parked: &mut Self::ParkedTask);
-    fn publish_task_live_vcpu(&self);
-    fn clear_task_live_vcpu(&self);
-    fn live_task_mm_access(&self) -> Self::MmAccessAuthority;
+    fn swap_live_task(&mut self, _seal: TaskOnlySeal, parked: &mut Self::ParkedTask);
+    fn publish_task_live_vcpu(&self, _seal: TaskOnlySeal);
+    fn clear_task_live_vcpu(&self, _seal: TaskOnlySeal);
+    fn live_task_mm_access(&self, _seal: TaskOnlySeal) -> Self::MmAccessAuthority;
     fn live_task_authorities_match(
         &self,
+        _seal: TaskOnlySeal,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &Stage1Authority,
         protections: &UserMemoryAuthority,
@@ -215,10 +286,10 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     // ── The no-executor-allocation boundary ─────────────────────────────────
 
     /// This host thread's executor-local allocation counts.
-    fn current_thread_executor_allocations() -> ExecutorAllocationCounts;
+    fn current_thread_executor_allocations(_seal: TaskOnlySeal) -> ExecutorAllocationCounts;
     /// Count one task-only materialization (a carrier test hook; production
     /// carriers leave it empty).
-    fn note_task_only_materialization() {}
+    fn note_task_only_materialization(_seal: TaskOnlySeal) {}
 }
 
 // ─── Task-only engine state ──────────────────────────────────────────────────
@@ -250,7 +321,6 @@ impl TaskOnlyRuntimeProjectionSlot {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_loaded(&self) -> bool {
         self.projection.lock().is_none()
     }
@@ -283,6 +353,7 @@ impl TaskOnlyRuntimeProjectionSlot {
             TrapError::Hypervisor("HVPatch task runtime projection is loaded".to_owned())
         })?;
         V::backend_runtime_task(
+            seal(),
             backend,
             projection.page_tables.clone(),
             projection.protections.clone(),
@@ -308,8 +379,9 @@ impl TaskOnlyRuntimeProjectionSlot {
         let projection = slot.as_ref().ok_or_else(|| {
             TrapError::Hypervisor("HVPatch task runtime projection is loaded".to_owned())
         })?;
-        let mm_access = V::parked_mm_access(parked);
+        let mm_access = V::parked_mm_access(seal(), parked);
         if !V::parked_authorities_match(
+            seal(),
             parked,
             &mm_access,
             &projection.page_tables,
@@ -337,9 +409,9 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64ThreadBirthTemplate<V> {
     ) -> Result<Aarch64TaskOnlyEngineState<V>, TrapError> {
         let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
         let spec = self.spec.clone();
-        let thread_services = V::sibling_builder_services(&spec);
+        let thread_services = V::sibling_builder_services(seal(), &spec);
         Aarch64PreparedTaskOnlyEngineState::<V> {
-            carrier: V::prepare_sibling_task(identity, spec)?,
+            carrier: V::prepare_sibling_task(seal(), identity, spec)?,
             thread_services,
             snapshot: self.snapshot.clone(),
             page_tables: self.projection.page_tables.clone(),
@@ -361,8 +433,8 @@ fn build_thread_birth_template<V: Aarch64TaskOnlyCarrier>(
             "thread birth template requires AArch64".into(),
         ));
     };
-    let mut spec = vm.loaded_sibling_builder()?;
-    V::clear_sibling_builder_cow(&mut spec);
+    let mut spec = vm.loaded_sibling_builder(seal())?;
+    V::clear_sibling_builder_cow(seal(), &mut spec);
     let snapshot = Aarch64VcpuSnapshot {
         gprs: cpu.gprs,
         pc: cpu.pc,
@@ -416,7 +488,11 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
     /// caller gets the task, never the slot: it cannot take, replace or
     /// publish the parked task, which only attach, detach, activation and
     /// drop do.
-    pub fn with_parked_task<R>(&self, f: impl FnOnce(Option<&mut V::ParkedTask>) -> R) -> R {
+    pub fn with_parked_task<R>(
+        &self,
+        _key: V::ParkedAccessKey,
+        f: impl FnOnce(Option<&mut V::ParkedTask>) -> R,
+    ) -> R {
         let mut parked = self.parked_task.lock();
         f(parked.as_mut())
     }
@@ -432,8 +508,8 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
             .ok_or_else(|| TrapError::Hypervisor("birth template task is not active".into()))?;
         Ok(Aarch64ThreadBirthTemplate {
             spec: {
-                let mut spec = V::parked_sibling_builder(&self.thread_services, parked);
-                V::clear_sibling_builder_cow(&mut spec);
+                let mut spec = V::parked_sibling_builder(seal(), &self.thread_services, parked);
+                V::clear_sibling_builder_cow(seal(), &mut spec);
                 spec
             },
             projection: Aarch64TaskRuntimeProjection {
@@ -446,7 +522,7 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
     }
 
     pub fn frame_cow_owner_inventory(&self) -> Arc<dyn carrick_hal::FrameCowOwnerInventory> {
-        V::custody_frame_cow_owner_inventory(&self.custody)
+        V::custody_frame_cow_owner_inventory(seal(), &self.custody)
     }
 
     pub fn preflight_runtime_projection(
@@ -476,7 +552,7 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
             carrick_hal::FrameInventoryCommit<()>,
         ) -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
     ) -> Result<(), TrapError> {
-        V::backend_apply_inventory(&self.backend, apply)
+        V::backend_apply_inventory(seal(), &self.backend, apply)
     }
 
     /// True when this task shares another process's frame-inventory ledger —
@@ -484,11 +560,11 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
     /// retire.
     pub fn shares_another_process_inventory(&self) -> bool {
         if let Some(parked) = self.parked_task.lock().as_ref()
-            && let Some(reg) = V::parked_registration(parked)
+            && let Some(reg) = V::parked_registration(seal(), parked)
         {
-            return V::registration_shares_another_process_inventory(reg);
+            return V::registration_shares_another_process_inventory(seal(), reg);
         }
-        V::backend_shares_another_process_inventory(&self.backend)
+        V::backend_shares_another_process_inventory(seal(), &self.backend)
     }
 
     pub fn prepare_inventory_retirement(
@@ -496,11 +572,11 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError> {
         if let Some(parked) = self.parked_task.lock().as_ref()
-            && let Some(reg) = V::parked_registration(parked)
+            && let Some(reg) = V::parked_registration(seal(), parked)
         {
-            return V::registration_prepare_inventory_retirement(reg, commit);
+            return V::registration_prepare_inventory_retirement(seal(), reg, commit);
         }
-        V::backend_prepare_inventory_retirement(&self.backend, commit)
+        V::backend_prepare_inventory_retirement(seal(), &self.backend, commit)
     }
 
     pub fn apply_inventory_retirement(
@@ -510,15 +586,15 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
         ) -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
     ) -> Result<(), TrapError> {
         if let Some(parked) = self.parked_task.lock().as_ref()
-            && let Some(reg) = V::parked_registration(parked)
+            && let Some(reg) = V::parked_registration(seal(), parked)
         {
-            return V::registration_apply_inventory_retirement(reg, apply);
+            return V::registration_apply_inventory_retirement(seal(), reg, apply);
         }
-        V::backend_apply_inventory_retirement(&self.backend, apply)
+        V::backend_apply_inventory_retirement(seal(), &self.backend, apply)
     }
 
     pub fn bind_child_kernel(&mut self, binding: V::ChildKernelBinding) -> Result<(), TrapError> {
-        V::backend_bind_child_kernel(&mut self.backend, binding)
+        V::backend_bind_child_kernel(seal(), &mut self.backend, binding)
     }
 
     pub fn activate_child(&mut self) -> Result<(), TrapError> {
@@ -530,13 +606,14 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
         let mut task = self
             .runtime_projection
             .prepare_runtime_task::<V>(&self.backend)?;
-        V::backend_register_foreign_mm(&mut self.backend, &task)?;
-        if let Err(error) = V::backend_activate(&self.backend) {
-            V::backend_unregister_foreign_mm(&mut self.backend);
+        V::backend_register_foreign_mm(seal(), &mut self.backend, &task)?;
+        if let Err(error) = V::backend_activate(seal(), &self.backend) {
+            V::backend_unregister_foreign_mm(seal(), &mut self.backend);
             return Err(error);
         }
-        V::parked_publish_pending_fork_frame_receipts(&mut task);
-        *V::parked_registration_mut(&mut task) = V::backend_take_registration(&mut self.backend);
+        V::parked_publish_pending_fork_frame_receipts(seal(), &mut task);
+        *V::parked_registration_mut(seal(), &mut task) =
+            V::backend_take_registration(seal(), &mut self.backend);
         if self.parked_task.lock().replace(task).is_some() {
             carrick_fatal::carrick_fatal!(
                 "hvpatch::task_activation",
@@ -557,9 +634,9 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64TaskOnlyEngineState<V> {
 impl<V: Aarch64TaskOnlyCarrier> Drop for Aarch64TaskOnlyEngineState<V> {
     fn drop(&mut self) {
         if let Some(mut parked) = self.parked_task.lock().take()
-            && let Some(reg) = V::parked_registration_mut(&mut parked).take()
+            && let Some(reg) = V::parked_registration_mut(seal(), &mut parked).take()
         {
-            V::registration_cleanup(reg).unwrap_or_else(|error| {
+            V::registration_cleanup(seal(), reg).unwrap_or_else(|error| {
                 carrick_fatal::carrick_fatal!(
                     "hvpatch::task_backend_lifecycle",
                     "parked task registration cleanup failed during Drop: error={error}"
@@ -601,8 +678,8 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64PreparedTaskOnlyEngineState<V> {
             process_asid,
             _not_send: _,
         } = self;
-        let backend = V::commit_task(carrier, directory)?;
-        let custody = V::backend_custody(&backend)?;
+        let backend = V::commit_task(seal(), carrier, directory)?;
+        let custody = V::backend_custody(seal(), &backend)?;
         Ok(Aarch64TaskOnlyEngineState {
             backend,
             thread_services,
@@ -618,7 +695,7 @@ impl<V: Aarch64TaskOnlyCarrier> Aarch64PreparedTaskOnlyEngineState<V> {
     }
 
     pub fn abort(self) -> Result<(), TrapError> {
-        V::abort_task(self.carrier)
+        V::abort_task(seal(), self.carrier)
     }
 }
 
@@ -634,7 +711,7 @@ pub struct TaskOnlyNoExecutorAllocationGuard<V: Aarch64TaskOnlyCarrier> {
 impl<V: Aarch64TaskOnlyCarrier> TaskOnlyNoExecutorAllocationGuard<V> {
     pub fn capture() -> Self {
         Self {
-            counts: V::current_thread_executor_allocations(),
+            counts: V::current_thread_executor_allocations(seal()),
             _carrier: std::marker::PhantomData,
             _thread_affine: std::marker::PhantomData,
         }
@@ -643,7 +720,7 @@ impl<V: Aarch64TaskOnlyCarrier> TaskOnlyNoExecutorAllocationGuard<V> {
 
 impl<V: Aarch64TaskOnlyCarrier> Drop for TaskOnlyNoExecutorAllocationGuard<V> {
     fn drop(&mut self) {
-        let now = V::current_thread_executor_allocations();
+        let now = V::current_thread_executor_allocations(seal());
         if self.counts != now {
             carrick_fatal::carrick_fatal!(
                 "hvpatch::executor_boundary",
@@ -663,9 +740,9 @@ pub fn materialize_sibling_without_vcpu<V: Aarch64TaskOnlyCarrier>(
 ) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
     let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
     let parts = spec.into_task_only_parts();
-    let thread_services = V::sibling_builder_services(&parts.builder);
-    let carrier = V::prepare_sibling_task(identity, parts.builder)?;
-    V::note_task_only_materialization();
+    let thread_services = V::sibling_builder_services(seal(), &parts.builder);
+    let carrier = V::prepare_sibling_task(seal(), identity, parts.builder)?;
+    V::note_task_only_materialization(seal());
     Ok(Aarch64PreparedTaskOnlyEngineState {
         carrier,
         thread_services,
@@ -683,9 +760,9 @@ pub fn materialize_process_without_vcpu<V: Aarch64TaskOnlyCarrier>(
 ) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
     let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
     let parts = spec.into_task_only_parts();
-    let thread_services = V::process_builder_services(&parts.builder);
-    let carrier = V::prepare_process_task(identity, parts.builder)?;
-    V::note_task_only_materialization();
+    let thread_services = V::process_builder_services(seal(), &parts.builder);
+    let carrier = V::prepare_process_task(seal(), identity, parts.builder)?;
+    V::note_task_only_materialization(seal());
     Ok(Aarch64PreparedTaskOnlyEngineState {
         carrier,
         thread_services,
@@ -708,10 +785,10 @@ pub fn materialize_process_without_vcpu_with_reservation<V: Aarch64TaskOnlyCarri
 ) -> Result<Aarch64PreparedTaskOnlyEngineState<V>, TrapError> {
     let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
     let mut parts = spec.into_task_only_parts();
-    V::stage_process_builder_with_reservation(&mut parts.builder, reserve)?;
-    let thread_services = V::process_builder_services(&parts.builder);
-    let carrier = V::prepare_process_task(identity, parts.builder)?;
-    V::note_task_only_materialization();
+    V::stage_process_builder_with_reservation(seal(), &mut parts.builder, reserve)?;
+    let thread_services = V::process_builder_services(seal(), &parts.builder);
+    let carrier = V::prepare_process_task(seal(), identity, parts.builder)?;
+    V::note_task_only_materialization(seal());
     Ok(Aarch64PreparedTaskOnlyEngineState {
         carrier,
         thread_services,
@@ -731,9 +808,10 @@ pub fn materialize_shared_process_without_vcpu<V: Aarch64TaskOnlyCarrier>(
     let _no_executor_allocation = TaskOnlyNoExecutorAllocationGuard::<V>::capture();
     let parts = spec.into_task_only_parts();
     parts.page_tables.share_with_vfork_child();
-    let thread_services = V::sibling_builder_services(&parts.builder);
-    let carrier = V::prepare_shared_process_task(identity, shared_kernel_mm, parts.builder)?;
-    V::note_task_only_materialization();
+    let thread_services = V::sibling_builder_services(seal(), &parts.builder);
+    let carrier =
+        V::prepare_shared_process_task(seal(), identity, shared_kernel_mm, parts.builder)?;
+    V::note_task_only_materialization(seal());
     Ok(Aarch64PreparedTaskOnlyEngineState {
         carrier,
         thread_services,
@@ -771,10 +849,11 @@ pub fn attach_task_only_engine<V: Aarch64TaskOnlyCarrier>(
             "parked task state missing during task-only engine attach: mm_generation={mm_generation} asid_generation={asid_generation}"
         );
     });
-    let expected_mm_access = V::parked_mm_access(&parked);
-    executor.swap_live_task(&mut parked);
-    executor.publish_task_live_vcpu();
+    let expected_mm_access = V::parked_mm_access(seal(), &parked);
+    executor.swap_live_task(seal(), &mut parked);
+    executor.publish_task_live_vcpu(seal());
     if !executor.live_task_authorities_match(
+        seal(),
         &expected_mm_access,
         &projection.page_tables,
         &projection.protections,
@@ -840,8 +919,9 @@ pub fn detach_task_only_engine<V: Aarch64TaskOnlyCarrier>(
     engine: Aarch64EngineCore<V>,
 ) -> (V, V::Vcpu) {
     let (mut executor, vcpu, projection) = engine.into_injected_task_only_backend();
-    let expected_mm_access = executor.live_task_mm_access();
+    let expected_mm_access = executor.live_task_mm_access(seal());
     if !executor.live_task_authorities_match(
+        seal(),
         &expected_mm_access,
         &projection.page_tables,
         &projection.protections,
@@ -857,8 +937,8 @@ pub fn detach_task_only_engine<V: Aarch64TaskOnlyCarrier>(
             "parked task placeholder missing during detach"
         );
     });
-    executor.clear_task_live_vcpu();
-    executor.swap_live_task(&mut parked);
+    executor.clear_task_live_vcpu(seal());
+    executor.swap_live_task(seal(), &mut parked);
     if state.parked_task.lock().replace(parked).is_some() {
         carrick_fatal::carrick_fatal!(
             "hvpatch::task_activation",

@@ -724,7 +724,7 @@ fn classify_lifecycle_frame(frame: &str) -> Option<LifecycleClass> {
         || frame.contains("apply_inventory_retirement")
         || frame.contains("apply_detached_address_space_retirement")
         || frame.contains("apply_retirement_with_receipt")
-        || frame.contains("Aarch64TaskOnlyEngineState<")
+        || (frame.contains("drop_in_place<") && frame.contains("Aarch64TaskOnlyEngineState<"))
         || frame.contains("begin_persistent_exit_sibling_drain")
     {
         return Some(LifecycleClass::Teardown);
@@ -2051,5 +2051,28 @@ mod tests {
             table.resolve(0, 0x3001).as_deref(),
             Some("tail+0x1 (in carrick)")
         );
+    }
+
+    /// Only the task-only state's drop glue is teardown (as the pre-move
+    /// `HvpatchTaskOnlyEngineState>` match was). Its methods also name the
+    /// generic type, and birth and activation must not be filed as teardown.
+    #[test]
+    fn task_only_state_drop_glue_is_teardown_and_its_methods_are_not() {
+        assert_eq!(
+            classify_lifecycle_frame(
+                "core::ptr::drop_in_place<carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm>>+0x24 (in carrick)"
+            ),
+            Some(LifecycleClass::Teardown)
+        );
+        for method in [
+            "activate_child",
+            "thread_birth_template",
+            "preflight_runtime_projection",
+        ] {
+            let frame = format!(
+                "carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm>::{method}+0x40 (in carrick)"
+            );
+            assert_eq!(classify_lifecycle_frame(&frame), None, "{frame}");
+        }
     }
 }
