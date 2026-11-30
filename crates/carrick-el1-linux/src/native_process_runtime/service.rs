@@ -370,11 +370,79 @@ pub(super) struct ClosingProof {
     _closed_gate: (),
 }
 
-enum PendingServiceReply {
-    Fault(Box<carrick_el1_abi::PortalGrantSlot>),
+/// Releases an MM's bound fault selection from ring code (#3422): uncount
+/// it, then publish the MM's `Selection` edge through the slot-free host
+/// completion venue, since the reply's exit names no current slot.
+pub(super) trait BoundSelectionRelease: Sync {
+    fn release_selection(&self, mm: core::num::NonZeroU64);
+}
+impl<C: ProcessContext> BoundSelectionRelease for ZoneTables<C> {
+    fn release_selection(&self, mm: core::num::NonZeroU64) {
+        fn deliver<C: ProcessContext>(
+            zone: &ZoneTables<C>,
+            _: carrick_sched_core::Waker,
+            effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>,
+        ) {
+            crate::sched::object_wait::deliver_host_completion(zone, effects);
+        }
+        use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+        let venue = SpaceReleaseVenue {
+            zone: self,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Function(deliver::<C>),
+        };
+        if ZoneTables::release_bound_selection(self, mm, venue).is_err() {
+            // An uncounted selection left a reply: the count no longer
+            // covers the replies, so the fork gate cannot be trusted.
+            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding);
+        }
+    }
+}
+
+/// A fault request's own reply slot. Once a selection is bound into it, the
+/// MM's bound-selection count covers it (#3422), and the reply's exit gives
+/// it back exactly once: the host's take empties the slot and releases
+/// there; any other exit (cancel, abandon, a contended publication, a
+/// rollback, `exit_group`) withdraws it here, on drop. The slot is boxed: its
+/// address is published in the request.
+pub(super) struct FaultReply<'a> {
+    slot: Box<carrick_el1_abi::PortalGrantSlot>,
+    bound: Option<(core::num::NonZeroU64, core::num::NonZeroU64)>,
+    release: &'a dyn BoundSelectionRelease,
+}
+impl<'a> FaultReply<'a> {
+    fn new(
+        slot: Box<carrick_el1_abi::PortalGrantSlot>,
+        release: &'a dyn BoundSelectionRelease,
+    ) -> Self {
+        Self {
+            slot,
+            bound: None,
+            release,
+        }
+    }
+}
+impl core::ops::Deref for FaultReply<'_> {
+    type Target = carrick_el1_abi::PortalGrantSlot;
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
+}
+impl Drop for FaultReply<'_> {
+    fn drop(&mut self) {
+        if let Some((mm, sequence)) = self.bound.take()
+            && self.slot.withdraw_bound_selection(mm.get(), sequence)
+        {
+            self.release.release_selection(mm);
+        }
+    }
+}
+
+enum PendingServiceReply<'a> {
+    Fault(FaultReply<'a>),
     Exec(Box<ExecSuccessorManifest>),
 }
-impl PendingServiceReply {
+impl PendingServiceReply<'_> {
     fn address(&self) -> carrick_guest_arch::KernelVa {
         let address = match self {
             Self::Fault(reply) => core::ptr::from_ref(&**reply).addr(),
@@ -548,7 +616,7 @@ enum ServicePayload<'a> {
 }
 
 pub(super) struct PendingService<'a> {
-    reply: Option<PendingServiceReply>,
+    reply: Option<PendingServiceReply<'a>>,
     /// Exec input is ring-owned guest memory. Its virtual address is published
     /// in the request and cannot be recycled until completion/cancellation ACK.
     _exec_payload: Option<Box<[u8]>>,
@@ -2885,14 +2953,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // (#3393) and, for a backing supply, the reply.
         let mut reply = match operation {
             ServiceOperation::Fault(_) if fault_sequence.is_some() => {
-                Some(PendingServiceReply::Fault(match reserved_reply.take() {
-                    Some(reply) => reply,
-                    // An adapter's copy reserves its reply before it selects.
-                    None if adapter => return Err(NativeProcessError::Stale),
-                    None => {
-                        FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve()?.zeroed()
-                    }
-                }))
+                Some(PendingServiceReply::Fault(FaultReply::new(
+                    match reserved_reply.take() {
+                        Some(reply) => reply,
+                        // An adapter's copy reserves its reply before it selects.
+                        None if adapter => return Err(NativeProcessError::Stale),
+                        None => {
+                            FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve()?.zeroed()
+                        }
+                    },
+                    self.source.zone,
+                )))
             }
             ServiceOperation::Exec { .. } => Some(PendingServiceReply::Exec(
                 FallibleBox::<ExecSuccessorManifest>::try_reserve()?.zeroed(),
@@ -2900,17 +2971,32 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             _ => None,
         };
         // The selection leaves this CPU's lane with its request (#3393).
-        if let (Some(sequence), Some(PendingServiceReply::Fault(slot))) = (fault_sequence, &reply) {
+        if let (Some(sequence), Some(PendingServiceReply::Fault(reply))) =
+            (fault_sequence, &mut reply)
+        {
             let mm = self
                 .current
                 .mm
                 .key
                 .load(core::sync::atomic::Ordering::Acquire);
-            self.service
+            let counted = core::num::NonZeroU64::new(mm).ok_or(NativeProcessError::Stale)?;
+            // Counted before the selection reaches the reply, so a fork gate
+            // that reads the count never misses it (#3422).
+            if !self.source.zone.spaces.bind_selection(mm) {
+                return Err(NativeProcessError::Stale);
+            }
+            if self
+                .service
                 .fault_lane()
                 .and_then(|lane| lane.lane_selection(mm, sequence))
-                .and_then(|selection| selection.bind_into(slot))
-                .ok_or(NativeProcessError::Stale)?;
+                .and_then(|selection| selection.bind_into(&reply.slot))
+                .is_none()
+            {
+                // Nothing reached the reply: give the count back at once.
+                reply.release.release_selection(counted);
+                return Err(NativeProcessError::Stale);
+            }
+            reply.bound = Some((counted, sequence));
         }
         self.service_phase = NativeServicePhase::Park;
         let owner_queue = owner_wait

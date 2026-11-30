@@ -236,6 +236,51 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok((ticket, execution, key))
     }
 
+    /// The host took a bound fault selection out of its request's reply:
+    /// uncount it on the MM's space entry, then publish the MM's
+    /// `Selection` edge, delivered as this stopped CPU's wakes are (#3422).
+    /// An uncounted take is a broken invariant: the fork gate's count no
+    /// longer covers the replies.
+    fn release_taken_selection(
+        &self,
+        stopped_cpu: carrick_guest_arch::CpuId,
+        handle: carrick_core_abi::El1MmHandle,
+    ) -> Result<(), TrapError> {
+        use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+        let zone_pointer = self
+            .ram
+            .host_ptr(
+                META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                size_of::<X86Cpl0Zone>(),
+            )
+            .ok_or_else(|| fail("native service zone absent"))?;
+        // SAFETY: boot initialized this aligned fixed zone; custody retains RAM.
+        let zone = unsafe { &*zone_pointer.cast::<X86Cpl0Zone>() };
+        let sink = self.carrier_zone_wake()?;
+        let deliver =
+            |_: &carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+             _: carrick_sched_core::Waker,
+             owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_sched_core::ParkedContextWords,
+            >| self.complete_object_wake(stopped_cpu, &*sink, owned);
+        let mm = core::num::NonZeroU64::new(handle.mm().raw())
+            .ok_or_else(|| fail("native fault selection MM is zero"))?;
+        zone.release_bound_selection(
+            mm,
+            SpaceReleaseVenue {
+                zone,
+                waker: carrick_sched_core::Waker::Host,
+                deliver: SpaceWakeDelivery::Captured(&deliver),
+            },
+        )
+        .map_err(|()| fail("native service took an uncounted fault selection"))?;
+        if sink.take_undelivered().is_some() {
+            return Err(fail("native selection release reschedule not delivered"));
+        }
+        Ok(())
+    }
+
     pub(in crate::cpl0_boot) fn service_native_notice<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
@@ -365,6 +410,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 let selected = ticket
                     .take_fault_selection(reply.map(|(_, slot)| slot))
                     .map_err(|_| fail("native fault selection identity"))?;
+                // The take emptied a bound reply: give its MM's count back
+                // and release a fork the count held back (#3422).
+                if selected.is_some() {
+                    self.release_taken_selection(lease.cpu, ticket.request().identity.birth.mm)?;
+                }
                 match (selected, reply) {
                     (
                         Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)),

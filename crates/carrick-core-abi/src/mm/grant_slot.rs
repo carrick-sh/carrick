@@ -338,6 +338,13 @@ impl PortalGrantSlot {
             .store(if exact { 0 } else { state }, Ordering::Release);
         exact
     }
+    /// Withdraw the exact selection of `mm` stamped `sequence` from a
+    /// request's reply slot, when the ring drops the reply before the host
+    /// took it (#3422). `true` only for the one withdrawal of a selection
+    /// still there: a host take or an earlier withdrawal leaves `false`.
+    pub fn withdraw_bound_selection(&self, mm: u64, sequence: NonZeroU64) -> bool {
+        self.withdraw_lane_selection(mm, sequence)
+    }
     /// Move this lane's exact selection stamped `sequence` into `into`, the
     /// fault request's own reply slot, leaving the lane empty. Both slots are
     /// reserved while the words move, so neither a host intake nor a
