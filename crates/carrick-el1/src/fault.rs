@@ -1225,7 +1225,8 @@ pub enum CowSupplyStep {
     /// The root's transfer sequence is exhausted.
     Sequence,
     /// The root refused the COW window, for the cause named: only
-    /// [`WindowCause::Fault`] is a guest fault (#3398 review P0-4).
+    /// [`WindowCause::Unmapped`] and [`WindowCause::Access`] are guest
+    /// faults (#3398 review P0-4).
     Window(WindowCause),
     /// The CPU has no grant slot.
     Slot,
@@ -1237,10 +1238,14 @@ pub enum CowSupplyStep {
 /// (`carrick_core::mm::fault::select_cow_supply_window`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowCause {
-    /// No mapping, or one that does not permit read-write: a guest fault.
-    Fault,
-    /// A fork is pending without this write's authority: contention.
-    Busy,
+    /// No mapping covers the page any more: a guest fault (`SEGV_MAPERR`).
+    Unmapped,
+    /// The mapping does not permit read-write: a guest fault (`SEGV_ACCERR`).
+    Access,
+    /// A fork is pending without this write's authority. The root was
+    /// locked for this fault refusing a fork-pending root, so here it is a
+    /// broken invariant, not contention.
+    ForkPending,
     /// The operation's MM or incarnation differs from the locked root.
     Stale,
     /// Any other refusal.
@@ -1248,11 +1253,14 @@ pub enum WindowCause {
 }
 
 impl WindowCause {
-    pub const fn of(error: carrick_core::mm::transaction::MmError) -> Self {
+    /// `mapped`: whether the locked root still maps the page, which splits a
+    /// window's `MmError::Fault` into its two Linux causes.
+    pub const fn of(error: carrick_core::mm::transaction::MmError, mapped: bool) -> Self {
         use carrick_core::mm::transaction::MmError;
         match error {
-            MmError::Fault => Self::Fault,
-            MmError::Busy => Self::Busy,
+            MmError::Fault if mapped => Self::Access,
+            MmError::Fault => Self::Unmapped,
+            MmError::Busy => Self::ForkPending,
             MmError::Stale => Self::Stale,
             _ => Self::Other,
         }
@@ -1275,6 +1283,63 @@ impl CowSupplyStep {
             }
         }
     }
+
+    /// What an unselected COW supply answers (#3398 P0-4), through the
+    /// shared [`ServiceRefusal`]: the owner's wait is "not now", a window
+    /// the root no longer permits is Linux's `SIGSEGV`, and every other
+    /// step is a broken invariant. None forwards a fault unselected.
+    ///
+    /// [`ServiceRefusal`]: carrick_core_abi::service::refusal::ServiceRefusal
+    pub fn refusal(
+        self,
+        outcome: OwnerFaultSupplyOutcome,
+    ) -> carrick_core_abi::service::refusal::ServiceRefusal {
+        use carrick_core_abi::service::refusal::{
+            BrokenReason as Broken, GuestRefusal, ServiceRefusal, ServiceWait,
+        };
+        let broken = |reason| ServiceRefusal::Broken(reason);
+        match self {
+            Self::RootWait => match outcome {
+                OwnerFaultSupplyOutcome::Wait(wait) => ServiceRefusal::NotNow(ServiceWait(wait)),
+                _ => broken(Broken::FaultSupplyNoWaitSource),
+            },
+            Self::Window(WindowCause::Unmapped) => {
+                ServiceRefusal::Guest(GuestRefusal::Fault(SegvCause::Unmapped))
+            }
+            Self::Window(WindowCause::Access) => {
+                ServiceRefusal::Guest(GuestRefusal::Fault(SegvCause::Access))
+            }
+            // The root was locked for this fault, refusing a fork-pending
+            // root first, and the operation was built from it.
+            Self::Window(WindowCause::ForkPending | WindowCause::Stale | WindowCause::Other) => {
+                broken(Broken::FaultSupplyWindow)
+            }
+            Self::Roots => broken(Broken::FaultSupplyNoRoots),
+            Self::RootNoWaitSource => broken(Broken::FaultSupplyNoWaitSource),
+            Self::RootRefused => broken(Broken::FaultSupplyRootRefused),
+            Self::Carrier => broken(Broken::FaultSupplyNoCarrier),
+            Self::Sequence => broken(Broken::FaultSupplySequenceExhausted),
+            Self::Slot => broken(Broken::FaultSupplyNoLane),
+            Self::Publish { .. } => broken(Broken::FaultSupplyLaneOccupied),
+        }
+    }
+}
+
+/// A fault supply's broken invariant ends the run on either ISA; it is never
+/// forwarded as a fault the host would answer with `SIGSEGV` (#3398 P0-4).
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn fault_supply_broken(reason: carrick_core_abi::service::refusal::BrokenReason) -> ! {
+    #[cfg(target_os = "none")]
+    {
+        let _ = reason;
+        crate::substrate::sched::hw::fatal_entry_binding(
+            carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
+        )
+    }
+    #[cfg(not(target_os = "none"))]
+    panic!("fault supply invariant broken: {reason:?}")
 }
 
 pub struct OwnerFaultSupply<'a> {
@@ -1741,44 +1806,32 @@ fn dispatch_classified_fault<
             CowResolution::NeedsSupply => {
                 supply.note(FaultVerdict::CowSupplyUnselected(None));
                 if let FaultSupply::Owner(owner) = supply {
-                    let at = |step: CowSupplyStep| {
-                        supply.note(FaultVerdict::CowSupplyUnselected(Some(step)));
-                    };
-                    let selected = (|| {
+                    let selected = (|| -> Result<(), CowSupplyStep> {
                         let roots = prepared.as_ref().and_then(|path| path.roots);
-                        let Some(roots) = roots else {
-                            at(CowSupplyStep::Roots);
-                            return None;
-                        };
-                        let mm = carrick_el1_abi::ReservationMm::new(mm_key)?;
+                        let roots = roots.ok_or(CowSupplyStep::Roots)?;
+                        let mm = carrick_el1_abi::ReservationMm::new(mm_key)
+                            .ok_or(CowSupplyStep::Roots)?;
                         let mut root = match supply.contend(spaces, mm_key, || {
                             lock_supply_root(roots, spaces, index.index(), mm, slot)
                         }) {
                             Some(Some(root)) => root,
-                            Some(None) => {
-                                at(CowSupplyStep::RootRefused);
-                                return None;
-                            }
+                            Some(None) => return Err(CowSupplyStep::RootRefused),
                             None => {
-                                at(match owner.outcome() {
+                                return Err(match owner.outcome() {
                                     OwnerFaultSupplyOutcome::Wait(_) => CowSupplyStep::RootWait,
                                     _ => CowSupplyStep::RootNoWaitSource,
                                 });
-                                return None;
                             }
                         };
-                        let Some(carrier) = owner.slots.carrier() else {
-                            at(CowSupplyStep::Carrier);
-                            return None;
-                        };
-                        let Ok(sequence) = root.next_transfer_sequence() else {
-                            at(CowSupplyStep::Sequence);
-                            return None;
-                        };
+                        let carrier = owner.slots.carrier().ok_or(CowSupplyStep::Carrier)?;
+                        let sequence = root
+                            .next_transfer_sequence()
+                            .map_err(|_| CowSupplyStep::Sequence)?;
                         let operation = carrick_el1_abi::PortalOperation {
                             carrier,
                             mm,
-                            incarnation: NonZeroU64::new(root.incarnation().raw())?,
+                            incarnation: NonZeroU64::new(root.incarnation().raw())
+                                .ok_or(CowSupplyStep::Window(WindowCause::Stale))?,
                             sequence,
                         };
                         let window = match carrick_core::mm::fault::select_cow_supply_window(
@@ -1789,29 +1842,50 @@ fn dispatch_classified_fault<
                         ) {
                             Ok(window) => window,
                             Err(error) => {
-                                at(CowSupplyStep::Window(WindowCause::of(error)));
-                                return None;
+                                let mapped = root.node(far).is_some();
+                                return Err(CowSupplyStep::Window(WindowCause::of(error, mapped)));
                             }
                         };
                         drop(root);
-                        let Some(grant) = owner.slots.grant(slot as usize) else {
-                            at(CowSupplyStep::Slot);
-                            return None;
-                        };
+                        let grant = owner
+                            .slots
+                            .grant(slot as usize)
+                            .ok_or(CowSupplyStep::Slot)?;
                         if grant.publish_cow_fault_selection(operation.sequence.get(), window) {
-                            Some(())
+                            Ok(())
                         } else {
                             let (state, _, held) = grant.selection_snapshot();
-                            at(CowSupplyStep::Publish {
+                            Err(CowSupplyStep::Publish {
                                 state,
                                 held_page: held.map_or(0, |held| held.fault_page),
-                            });
-                            None
+                            })
                         }
                     })();
-                    if selected.is_some() {
-                        owner.outcome.set(OwnerFaultSupplyOutcome::CowSelected);
-                        supply.note(FaultVerdict::Selected);
+                    match selected {
+                        Ok(()) => {
+                            owner.outcome.set(OwnerFaultSupplyOutcome::CowSelected);
+                            supply.note(FaultVerdict::Selected);
+                        }
+                        Err(step) => {
+                            use carrick_core_abi::service::refusal::{
+                                GuestRefusal, ServiceRefusal,
+                            };
+                            supply.note(FaultVerdict::CowSupplyUnselected(Some(step)));
+                            match step.refusal(owner.outcome()) {
+                                // The owner's wait is already the outcome.
+                                ServiceRefusal::NotNow(_) => {}
+                                ServiceRefusal::Rerun => return Action::Served,
+                                ServiceRefusal::Guest(GuestRefusal::Fault(cause)) => {
+                                    supply.decline(cause);
+                                }
+                                ServiceRefusal::Guest(GuestRefusal::Errno(_)) => {
+                                    fault_supply_broken(
+                                        carrick_core_abi::service::refusal::BrokenReason::FaultSupplyWindow,
+                                    )
+                                }
+                                ServiceRefusal::Broken(reason) => fault_supply_broken(reason),
+                            }
+                        }
                     }
                 }
             }
@@ -4632,6 +4706,63 @@ mod tests {
     #[should_panic(expected = "FaultSupplyNoCarrier")]
     fn unselected_cow_supply_without_a_carrier_is_a_broken_invariant() {
         dispatch_unselected_cow_supply(false, |_, _| {});
+    }
+
+    /// Every unselected step's typed answer: the owner's wait is not now,
+    /// the root's own refusal of the window is Linux's `SIGSEGV` with the
+    /// root's cause, and the rest are broken invariants (#3398 P0-4).
+    #[test]
+    fn cow_supply_steps_answer_by_type() {
+        use carrick_core_abi::service::refusal::{
+            BrokenReason as B, GuestRefusal, ServiceRefusal as R,
+        };
+        let none = OwnerFaultSupplyOutcome::Unavailable;
+        assert_eq!(
+            CowSupplyStep::Window(WindowCause::Unmapped).refusal(none),
+            R::Guest(GuestRefusal::Fault(SegvCause::Unmapped))
+        );
+        assert_eq!(
+            CowSupplyStep::Window(WindowCause::Access).refusal(none),
+            R::Guest(GuestRefusal::Fault(SegvCause::Access))
+        );
+        assert_eq!(
+            WindowCause::of(carrick_core::mm::transaction::MmError::Fault, false),
+            WindowCause::Unmapped
+        );
+        assert_eq!(
+            WindowCause::of(carrick_core::mm::transaction::MmError::Fault, true),
+            WindowCause::Access
+        );
+        for (step, reason) in [
+            (CowSupplyStep::Roots, B::FaultSupplyNoRoots),
+            (CowSupplyStep::RootWait, B::FaultSupplyNoWaitSource),
+            (CowSupplyStep::RootNoWaitSource, B::FaultSupplyNoWaitSource),
+            (CowSupplyStep::RootRefused, B::FaultSupplyRootRefused),
+            (CowSupplyStep::Carrier, B::FaultSupplyNoCarrier),
+            (CowSupplyStep::Sequence, B::FaultSupplySequenceExhausted),
+            (
+                CowSupplyStep::Window(WindowCause::ForkPending),
+                B::FaultSupplyWindow,
+            ),
+            (
+                CowSupplyStep::Window(WindowCause::Stale),
+                B::FaultSupplyWindow,
+            ),
+            (
+                CowSupplyStep::Window(WindowCause::Other),
+                B::FaultSupplyWindow,
+            ),
+            (CowSupplyStep::Slot, B::FaultSupplyNoLane),
+            (
+                CowSupplyStep::Publish {
+                    state: 4,
+                    held_page: 0x6000,
+                },
+                B::FaultSupplyLaneOccupied,
+            ),
+        ] {
+            assert_eq!(step.refusal(none), R::Broken(reason), "{step:?}");
+        }
     }
 
     #[test]
