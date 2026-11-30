@@ -1,19 +1,19 @@
-# /proc/self/maps guest view
+# /proc/self/maps guest image rows
 
-`/proc/self/maps` shows what Linux would: one row per guest mapping, and a
-file name only where the mapping maps that file (proc(5)). #3410 found three
-wrongs on arm64 HVF: Carrick's own regions were listed, those regions took
-the binary's path, and ELF text read `rwxp`.
+The VM-free contract exercises guest `openat` and `read` against the ARM image
+publication path. It compares exact rows in host setup, after root admission,
+and in the fork child with its parent still alive. The fixture checks ELF text
+and data permissions, the data file offset, the guest device and inode, and
+anonymous BSS. It checks that the carrier entry trampoline is absent and that
+vvar, vDSO, and the separate signal return page have their own labels. The file
+layout and column meanings follow proc(5).
 
-This first slice fixes the first two:
-- Both `proc_regions_from` projections (host-setup and delegated) drop rows
-  that `is_carrick_kernel_only_range` names: the kernel hole (the EL0 entry
-  trampoline, the EL1 vectors, the stage-1 table alias) and the EL1 region.
-  `project_core_maps` already did this for core dumps.
-- `proc_maps_from_address_space` names a row from the image's file mappings
-  (text and the file part of data). The renderer no longer gives an
-  executable row the main binary's path.
+The guest image collection omits the backing reservations, patch islands,
+clock stub, and privileged boot pages. Procfs consumes semantic VMAs and the
+reservation owner's mappings. Its renderer assigns labels by VMA kind and
+returns an empty view when image metadata is unavailable.
 
-Still open on #3410: the ELF segments' own protections (text `r-xp`), the
-file offset, device and inode columns, the `[carrick-sigreturn]` page
-(Linux has `[vdso]`), and the Docker arm64 oracle comparison.
+The separate `[sigreturn]` row records executable guest code. Moving that code
+into the vDSO image is follow-up work. File identity for general dynamic
+mappings, CPL0 run-root image publication, signed HVF verification, and a
+native arm64 Docker differential are outside the current evidence.
