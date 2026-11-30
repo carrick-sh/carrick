@@ -15,7 +15,7 @@ use std::time::Duration;
 use carrick_aarch64::{Aarch64Exit, Aarch64Vcpu, Aarch64Vmm};
 use carrick_hal::{Reg, TrapError, VcpuKick};
 use carrick_mem::memory::{AddressSpace, El1IrqMode, el1_idle_entry_va};
-use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
+use carrick_softcpu_aarch64::dispatch::{CHAIN_QUANTUM, ExecuteBlock, SpawnExecutor};
 use carrick_softcpu_aarch64::state::{CpuState, RegisterValue};
 use carrick_softcpu_aarch64::translate::{Terminator, TranslatedBlock};
 use carrick_softcpu_aarch64::{
@@ -1550,7 +1550,7 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
          and the counter ends at 2N"
     );
     // The cost budget: no hand-off cut an open window, and the hand-offs
-    // are at most one per `Q` blocks run. How often the seats contend after
+    // are at most one per chain quantum of blocks run. How often the seats contend after
     // vCPU 1's first block is the host scheduler's, so no count of
     // hand-offs is asserted; W3 and W8 witness the rule's mechanism.
     let seats = [
@@ -1570,10 +1570,12 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
             census.forced, 0,
             "vCPU {seat}'s hand-off rule never cut an open window: {census:?}"
         );
+        // The budget is the dispatcher's chain quantum, not the seat's own
+        // `Q`, so a smaller `Q` (the paired A/B's 5x at `Q = 1`) fails it.
         assert!(
-            census.handoffs * rule.quantum.get() <= work.executed_blocks,
-            "vCPU {seat} handed the borrow on at most once per quantum of {} blocks: \
-             {census:?}, {} blocks",
+            census.handoffs * CHAIN_QUANTUM <= work.executed_blocks,
+            "vCPU {seat} handed the borrow on at most once per {CHAIN_QUANTUM} blocks \
+             (Q = {}): {census:?}, {} blocks",
             rule.quantum,
             work.executed_blocks
         );
