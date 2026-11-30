@@ -8560,6 +8560,223 @@ fn copy_preparation_selects_backing(read: bool) {
     );
 }
 
+#[test]
+fn owed_page_transfer_settles_before_supply() {
+    use carrick_core::mm::transaction::{
+        OwedSettlement, SelectionVenues, UserWriteError, UserWriteRequest, UserWriteTarget,
+        UserWriteVenue, VenueRefusal,
+    };
+    use carrick_el1::memory::reservations::Decision;
+    use carrick_el1_abi::{
+        Aarch64ParkedContext, ChunkAcknowledgement, OwedReturnRetirement, PortalGrantWindow,
+        PortalWaitCause, ReservationBackingReceipt, ReservationCompletion, ReturnJournal,
+        ReturnSettlementRequest, SettlementBound,
+    };
+
+    struct NoBacking;
+    impl OwedReturnRetirement for NoBacking {
+        type Prepared = ();
+        type Error = core::convert::Infallible;
+
+        fn prepare(&mut self, _: &ReturnSettlementRequest) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn apply(&mut self, (): ()) {}
+    }
+
+    struct TransferVenue<'a, F> {
+        prepared: NoopPreparedResolver,
+        cow: NoopCowResolver,
+        residency: &'a FrameGrantResidencyTable,
+        settle: F,
+        settlements: usize,
+        selections: usize,
+        window: Option<PortalGrantWindow>,
+    }
+
+    impl<F: FnMut() -> OwedSettlement> UserWriteVenue<Aarch64ParkedContext> for TransferVenue<'_, F> {
+        type Prepared = NoopPreparedResolver;
+        type Cow = NoopCowResolver;
+        type Error = ();
+
+        fn selection_venues(&mut self) -> SelectionVenues<'_, Self::Prepared, Self::Cow> {
+            self.selections += 1;
+            SelectionVenues {
+                prepared: &mut self.prepared,
+                cow: &mut self.cow,
+                residency: self.residency,
+                slot: 0,
+            }
+        }
+
+        fn settle_completions(&mut self, _: &UserWriteRequest<'_>) -> Result<(), VenueRefusal<()>> {
+            Ok(())
+        }
+
+        fn settle_owed_returns(&mut self) -> OwedSettlement {
+            self.settlements += 1;
+            assert_eq!(self.settlements, 1, "one settlement attempt per page");
+            (self.settle)()
+        }
+
+        fn supply_cow(&mut self, _: PortalGrantWindow) -> Result<(), VenueRefusal<()>> {
+            panic!("discarded anonymous memory needs backing");
+        }
+
+        fn supply_backing(
+            &mut self,
+            window: PortalGrantWindow,
+        ) -> Option<Result<(), VenueRefusal<()>>> {
+            assert_eq!(
+                self.settlements, 1,
+                "settlement must precede backing supply"
+            );
+            assert_eq!(self.window.replace(window), None, "one backing request");
+            Some(Err(().into()))
+        }
+
+        fn copy(
+            &mut self,
+            _: &carrick_core::mm::transfer::ValidatedChunk<'_, Aarch64ParkedContext>,
+            _: &[u8],
+        ) -> bool {
+            panic!("preparation cannot publish guest output");
+        }
+    }
+
+    for (answer, clear_journal) in [
+        (OwedSettlement::Settled, true),
+        (OwedSettlement::Settled, false),
+        (OwedSettlement::NotNow(PortalWaitCause::Reservations), false),
+        (OwedSettlement::Unavailable, false),
+    ] {
+        let region = Region::new();
+        let zone = region.zone();
+        let mm = admit_notified(&region, 77, ROOT, 1, 0);
+        let view = nodes(&region);
+        let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &zone.spaces, &view)
+            .with_zone(zone)
+            .unwrap();
+        let handle = portal.admitted_handle(mm, 0).unwrap();
+        // The zero leaf models completed descriptor retirement.
+        let tables = Tables::new(ROOT, IPA, 0);
+        {
+            let mut root = portal.root(mm, 0).unwrap();
+            let range = ReservationRange::new(VA, VA + 4096).unwrap();
+            let Decision::Work(request) = root.discard_range(range).unwrap() else {
+                panic!("discard must propose a return");
+            };
+            let slot = root.reserve_return(request.range).unwrap();
+            // SAFETY: the fixture already has the discarded leaf retired.
+            let completion = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            root.complete_deferring_return(completion, slot).unwrap();
+            assert!(root.owed_return_at(VA));
+        }
+
+        let observe_reservations = || {
+            portal
+                .observe_wait(handle, PortalWaitCause::Reservations)
+                .unwrap()
+                .unwrap()
+        };
+        let reservations_at_settlement = core::cell::Cell::new(None);
+        let residency = residency();
+        let mut venue = TransferVenue {
+            prepared: NoopPreparedResolver,
+            cow: NoopCowResolver,
+            residency: &residency,
+            settle: || {
+                if let OwedSettlement::NotNow(_) = answer {
+                    // Selection releases precede this crossing. The park must
+                    // cite the revision current when the venue is called.
+                    reservations_at_settlement.set(Some(observe_reservations()));
+                }
+                if clear_journal {
+                    let mut root = portal.root(mm, 0).unwrap();
+                    let request = root.owed_returns().unwrap();
+                    // As in the fork settlement test, model physical retirement
+                    // under a fixture exclusion, then acknowledge the real journal.
+                    let fixture = Box::new(AddressSpaces::new());
+                    let excluded = fixture.unpublished(mm.raw()).unwrap();
+                    let settled = request
+                        .retire_and_apply(&excluded, SettlementBound::WholeRequest, &mut NoBacking)
+                        .unwrap()
+                        .unwrap();
+                    let [chunk] =
+                        <[_; 1]>::try_from(settled.into_chunks().collect::<Vec<_>>()).unwrap();
+                    assert_eq!(
+                        root.acknowledge_chunk(chunk),
+                        Ok(ChunkAcknowledgement::Freed)
+                    );
+                }
+                answer
+            },
+            settlements: 0,
+            selections: 0,
+            window: None,
+        };
+        let result = portal.prepare_user_write(
+            UserWriteTarget {
+                handle,
+                address: carrick_guest_arch::UserVa::new(VA),
+                len: carrick_guest_arch::GuestLen::new(8),
+                slot: carrick_guest_arch::SlotId::new(0),
+            },
+            &tables.live(&CallerInvalidatesAsid),
+            &mut venue,
+        );
+
+        let expected = match answer {
+            OwedSettlement::Settled if clear_journal => Err(UserWriteError::Mechanics(())),
+            OwedSettlement::NotNow(cause) => {
+                let observed = reservations_at_settlement.get().unwrap();
+                assert_eq!(observed.cause(), cause);
+                assert_eq!(
+                    observe_reservations().revision(),
+                    observed.revision(),
+                    "settlement must not publish the release it parks on"
+                );
+                Err(UserWriteError::Owner(MmError::Wait(observed)))
+            }
+            OwedSettlement::Settled | OwedSettlement::Unavailable => Err(UserWriteError::Busy),
+        };
+        assert_eq!(
+            result, expected,
+            "{answer:?}, clear journal = {clear_journal}"
+        );
+        assert_eq!(venue.settlements, 1);
+        assert_eq!(
+            portal.root(mm, 0).unwrap().owed_return_at(VA),
+            !clear_journal
+        );
+        assert_eq!(
+            venue.selections,
+            if answer == OwedSettlement::Settled {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            venue
+                .window
+                .map(|window| (window.operation.mm, window.fault_page)),
+            clear_journal.then_some((mm, VA)),
+        );
+    }
+}
+
 /// #1478 (slice 1 of #1369), through the production in-ring entry: an
 /// owner's `munmap` of resident EL1-private pages journals an owed return,
 /// and the next `mmap(NULL)` (musl's stdout buffer in the signed
