@@ -555,13 +555,6 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
     // 8 MiB mapping. The backing remains the full RLIMIT-sized region so deep
     // recursion still has the same capacity as Linux.
     const INITIAL_STACK_VMA_EXPANSION: u64 = 128 * 1024;
-    let stack_backing_start = crate::memory::LINUX_STACK_TOP - crate::memory::LINUX_STACK_SIZE;
-    let initial_stack_vma_start = image.initial_stack_pointer().map(|stack_pointer| {
-        stack_pointer
-            .saturating_sub(INITIAL_STACK_VMA_EXPANSION)
-            .max(stack_backing_start)
-            & !(crate::linux_abi::LINUX_PAGE_SIZE - 1)
-    });
     image
         .guest_regions()
         .iter()
@@ -569,7 +562,11 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
             let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
             ProcMapsEntry {
                 start: if is_initial_stack {
-                    initial_stack_vma_start.unwrap_or(region.start)
+                    image.initial_stack_pointer().map_or(region.start, |sp| {
+                        (sp.saturating_sub(INITIAL_STACK_VMA_EXPANSION)
+                            & !(crate::linux_abi::LINUX_PAGE_SIZE - 1))
+                            .max(region.start)
+                    })
                 } else {
                     region.start
                 },
