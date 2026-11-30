@@ -124,6 +124,10 @@ int main(int argc, char **argv) {
      * single-threaded child. */
     if (argc > 1 && strcmp(argv[1], "nothread") == 0)
         with_sibling = 0;
+    /* The same mode for a run that passes no arguments. */
+#ifdef OWED_RETOUCH_NOTHREAD
+    with_sibling = 0;
+#endif
     /* `childnone`: the child exits at once, mapping nothing; its census is
      * the baseline a `nothread` census is compared against. */
     if (argc > 1 && strcmp(argv[1], "maps") == 0) {
