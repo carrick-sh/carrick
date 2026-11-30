@@ -761,7 +761,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         service: &mut S,
     ) -> Result<(), NativeFailure> {
         let member = self.zone.record(record.id);
-        if let Some(census) = member.object_wait_census()
+        // The link's owner decides the pairing (the model's
+        // `CancelPairsOwnerTokenWithLink`): under `SERVICE_PARK` the link is
+        // the service's, even when it parks on the queue its owner's
+        // anonymous edit names, so the pending service is cancelled below
+        // and the owner's edit is left for the owner.
+        if !member.service_parked()
+            && let Some(census) = member.object_wait_census()
             && census.is_anonymous_edit()
         {
             let terminal = {
