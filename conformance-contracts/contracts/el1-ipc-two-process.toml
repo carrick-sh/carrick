@@ -1,3 +1,6 @@
+# #3433 (process.exec.custody): The classification is entered for a pending
+# exec close. IPC completion keeps its existing adapter and operation-pin
+# bindings.
 # #2655: an x86 fork whose rows outgrow the residency table is refused
 # "not now" (`ForkStockRefusal::Residency`); the guest grows the table and
 # reruns the fork. Witnesses are bound under kernel.el1.fork-cow.

@@ -1,3 +1,6 @@
+# #3433 (process.exec.custody): The host fixture edits stage exec replies
+# and check terminal retirement. Namespace mutation fixtures retain their
+# bindings.
 # #2306: wait_query parks pre-reap status-copy OwnerWait via the existing
 # owner-service continuation. The host fixture gains a status-copy refusal
 # and a real fork/exit/wait witness under kernel.memory.owner-wait.

@@ -1,3 +1,5 @@
+# #3433 (process.exec.custody): The classification reads the caller of a
+# pending exec. Time service routing retains its existing bindings.
 # #2306: wait_query parks pre-reap status-copy OwnerWait via the existing
 # owner-service continuation. The host fixture gains a status-copy refusal
 # and a real fork/exit/wait witness under kernel.memory.owner-wait.

@@ -1,3 +1,6 @@
+# #3433 (process.exec.custody): The classifier selects the exec caller by
+# its record. Non-owner lanes use the existing member retirement and receipt
+# transfer.
 # #2645 slice A: behaviour-preserving move. The HVF BIND/open helpers
 # (enter_mm_executor_then_register, the leased-root check and
 # open_first_address_space) and the stopped zone-slot publication move to
