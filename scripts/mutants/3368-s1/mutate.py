@@ -218,6 +218,23 @@ MUTANTS = {
             "    pub fn acquire(&mut self) {\n        self.ran = 0;\n",
         )
     ],
+    # The native chain polls HANDOFF while the monitor withholds it, so each
+    # chained block is one more withheld boundary.
+    "M23": [
+        (
+            DISPATCH,
+            "                | if handoff { RunControl::HANDOFF } else { 0 }\n",
+            "                | RunControl::HANDOFF\n",
+        )
+    ],
+    # A chained launch before the quantum is not bounded to end at it.
+    "M24": [
+        (
+            DISPATCH,
+            "(budget - blocks).min(CHAIN_QUANTUM).min(until_quantum)",
+            "(budget - blocks).min(CHAIN_QUANTUM)",
+        )
+    ],
 }
 
 

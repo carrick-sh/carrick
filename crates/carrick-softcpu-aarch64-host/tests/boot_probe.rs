@@ -661,6 +661,112 @@ fn native_back_edge_services_pending_kick_and_timer_irq() {
     }
 }
 
+/// #3392 item 2, the native chain: with a hand-off requested and the
+/// exclusive monitor open, a chained loop inside the LDXR/STXR window does
+/// not exit at every block (each exit would be one more withheld boundary,
+/// and `CAP` of them would force the hand-off and fail the STXR). The window
+/// runs 64 loop blocks, far past `CAP`, and its STXR succeeds.
+#[test]
+fn a_withheld_hand_off_does_not_end_every_chained_block() {
+    const LOOP: u64 = 0x4000;
+    const DATA: u64 = 0x9000;
+    let control = RunControl::default();
+    control.request_handoff();
+    let mut memory = Pages::default();
+    // ldxr x1, [x0]; l: subs x9, x9, #1; b.ne l; stxr w2, x3, [x0]; hvc #2.
+    load_words(
+        &mut memory,
+        LOOP,
+        &[
+            0xc85f_7c01,
+            0xf100_0529,
+            0x54ff_ffe1,
+            0xc802_7c03,
+            0xd400_0042,
+        ],
+    );
+    memory.load(DATA, &0x1111_u64.to_le_bytes());
+    let mut cpu = el1_at(LOOP);
+    for (n, v) in [(0, DATA), (2, 7), (3, 0xaaaa), (9, 64)] {
+        set_x(&mut cpu, n, v);
+    }
+    let mut runner = HostBlockRunner::new().unwrap().with_chaining(true);
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    let report = run_controlled(
+        &mut cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        4 * CHAIN_QUANTUM,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut DispatchCache::default(),
+    );
+    assert!(
+        matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ),
+        "the window ran to its `hvc`, never handing off inside it: {:?}, {} withheld",
+        report.stop,
+        tenure.withheld()
+    );
+    assert_eq!(
+        (x(&cpu, 9), x(&cpu, 2)),
+        (0, 0),
+        "the loop ran out inside the open window and the STXR succeeded"
+    );
+    assert!(
+        tenure.withheld() < u64::from(HandoffRule::DEFAULT.cap),
+        "the chain did not exit for the withheld hand-off at each block: {} withheld",
+        tenure.withheld()
+    );
+}
+
+/// #3392 item 2, the quantum on a native chain: with a hand-off requested
+/// and `Q = 4`, a resident self loop launched before its quantum is bounded
+/// to end where the quantum is met, and the hand-off is served there, after
+/// exactly `Q` blocks, not after a full chain quantum.
+#[test]
+fn a_chained_launch_before_the_quantum_ends_where_the_quantum_is_met() {
+    const LOOP: u64 = 0x4000;
+    const Q: u64 = 4;
+    let control = RunControl::default();
+    control.request_handoff();
+    let mut memory = Pages::default();
+    load_words(&mut memory, LOOP, &[0x9100_04a5, 0x17ff_ffff]); // add x5, x5, #1; b to add.
+    let mut cpu = el1_at(LOOP);
+    let mut runner = HostBlockRunner::new().unwrap().with_chaining(true);
+    let mut tenure = Tenure::new(HandoffRule {
+        quantum: core::num::NonZeroU64::new(Q).unwrap(),
+        ..HandoffRule::DEFAULT
+    });
+    let report = run_controlled(
+        &mut cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        4 * CHAIN_QUANTUM,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut DispatchCache::default(),
+    );
+    assert_eq!(
+        (report.stop, report.blocks, x(&cpu, 5)),
+        (Stop::Handoff, Q, Q),
+        "the hand-off was served after exactly Q blocks"
+    );
+}
+
 #[test]
 fn chain_stops_on_exact_step_budget() {
     const LOOP: u64 = 0x4000;

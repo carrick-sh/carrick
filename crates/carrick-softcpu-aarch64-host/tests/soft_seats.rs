@@ -729,9 +729,13 @@ fn a_spinning_seat_hands_the_stage2_borrow_to_a_waiting_seat() {
 }
 
 /// W3: vCPU 0 opens an exclusive reservation, then spins on a flag vCPU 1
-/// clears after storing to the reserved word. The hand-off between them is a
+/// clears after storing to the reserved word. vCPU 0's window stays open in
+/// the spin, so the hand-off rule withholds vCPU 1's hand-off at `CAP`
+/// boundaries, then forces it (#3392). The hand-off between them is a
 /// context switch, so vCPU 0's store-exclusive fails and vCPU 1's value
-/// stays.
+/// stays. It runs twice on the same seats: a seat's withheld count starts
+/// over each time it takes the borrow, so the second window is withheld
+/// `CAP` times again.
 #[test]
 fn a_store_exclusive_after_a_hand_off_fails() {
     use carrick_aarch64::Aarch64Vmm as _;
@@ -749,94 +753,102 @@ fn a_store_exclusive_after_a_hand_off_fails() {
         sibling_entry_va(),
         &[A64_STR_X6_X0, A64_STR_WZR_X5, A64_HVC_IDLE],
     );
-    engine
-        .backend()
-        .write_gpa(DATA_WORD, &0x1111_u64.to_le_bytes())
-        .unwrap();
-    engine
-        .backend()
-        .write_gpa(FLAG_WORD, &1_u32.to_le_bytes())
-        .unwrap();
     let kick0 = engine.backend().kick_handle();
     let mut vcpu1 = engine
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("add sibling vCPU 1");
-    program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
-    for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (3, 0xaaaa), (2, 7)] {
-        engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
-    }
-    program_entry(&mut vcpu1, root, sibling_entry_va());
-    for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (6, 0xbbbb)] {
-        vcpu1.set_reg(Reg::X(reg), value).unwrap();
-    }
-    let abort0 = AtomicBool::new(false);
-    let (runs0, runs1) = std::thread::scope(|scope| {
-        let vcpu0 = engine.vcpu_mut();
-        let (tx0, rx0) = mpsc::channel();
-        let abort = &abort0;
-        let first = scope.spawn(move || {
-            let _ = tx0.send(run_seat(vcpu0, abort));
-        });
-        let end_first = || {
-            abort0.store(true, Ordering::Release);
-            kick0.kick();
-        };
-        // vCPU 0 has run its `ldxr` and spins on the flag.
-        if !seen.wait_for(el1_idle_entry_va() + 4) {
-            end_first();
-            panic!("vCPU 0 never reached its flag spin");
-        }
-        let (tx1, rx1) = mpsc::channel();
-        let vcpu1 = &mut vcpu1;
-        let second = scope.spawn(move || {
-            let never = AtomicBool::new(false);
-            let _ = tx1.send(run_seat(vcpu1, &never));
-        });
-        let runs1 = match rx1.recv_timeout(DETECTOR) {
-            Ok(runs) => runs,
-            Err(err) => {
-                end_first();
-                panic!("the spinning seat kept the stage-2 borrow: vCPU 1 never ran ({err})");
-            }
-        };
-        second.join().unwrap();
-        let runs0 = match rx0.recv_timeout(DETECTOR) {
-            Ok(runs) => runs,
-            Err(err) => {
-                end_first();
-                panic!("vCPU 0 never saw the cleared flag ({err}); vCPU 1: {runs1:?}");
-            }
-        };
-        first.join().unwrap();
-        (runs0, runs1)
-    });
-    assert!(
-        matches!(runs1.last, Ok(Aarch64Exit::Halt)),
-        "vCPU 1: {runs1:?}"
-    );
-    assert!(
-        matches!(runs0.last, Ok(Aarch64Exit::Halt)),
-        "vCPU 0: {runs0:?}"
-    );
-    let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
-    assert_eq!(
-        (
-            engine.vcpu().get_reg(Reg::X(2)).unwrap(),
-            u64::from_le_bytes(word.try_into().unwrap())
-        ),
-        (1, 0xbbbb),
-        "vCPU 0's store-exclusive after the hand-off fails (status 1), and vCPU 1's store stays"
-    );
-    // vCPU 0's window stays open in the spin, so the hand-off rule withholds
-    // vCPU 1's hand-off at `CAP` boundaries, then forces it (#3392).
-    let census = engine.vcpu().handoff_census();
     let cap = u64::from(engine.vcpu().handoff_rule().cap);
-    assert_eq!(
-        (census.forced, census.withheld),
-        (1, cap),
-        "vCPU 0's open window withheld the hand-off CAP times, then the rule forced it: {census:?}"
-    );
+    for round in 1..=2_u64 {
+        engine
+            .backend()
+            .write_gpa(DATA_WORD, &0x1111_u64.to_le_bytes())
+            .unwrap();
+        engine
+            .backend()
+            .write_gpa(FLAG_WORD, &1_u32.to_le_bytes())
+            .unwrap();
+        seen.pcs.lock().unwrap().clear();
+        program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
+        for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (3, 0xaaaa), (2, 7)] {
+            engine.vcpu_mut().set_reg(Reg::X(reg), value).unwrap();
+        }
+        program_entry(&mut vcpu1, root, sibling_entry_va());
+        for (reg, value) in [(0, DATA_WORD), (5, FLAG_WORD), (6, 0xbbbb)] {
+            vcpu1.set_reg(Reg::X(reg), value).unwrap();
+        }
+        let abort0 = AtomicBool::new(false);
+        let (runs0, runs1) = std::thread::scope(|scope| {
+            let vcpu0 = engine.vcpu_mut();
+            let (tx0, rx0) = mpsc::channel();
+            let abort = &abort0;
+            let first = scope.spawn(move || {
+                let _ = tx0.send(run_seat(vcpu0, abort));
+            });
+            let end_first = || {
+                abort0.store(true, Ordering::Release);
+                kick0.kick();
+            };
+            // vCPU 0 has run its `ldxr` and spins on the flag.
+            if !seen.wait_for(el1_idle_entry_va() + 4) {
+                end_first();
+                panic!("round {round}: vCPU 0 never reached its flag spin");
+            }
+            let (tx1, rx1) = mpsc::channel();
+            let vcpu1 = &mut vcpu1;
+            let second = scope.spawn(move || {
+                let never = AtomicBool::new(false);
+                let _ = tx1.send(run_seat(vcpu1, &never));
+            });
+            let runs1 = match rx1.recv_timeout(DETECTOR) {
+                Ok(runs) => runs,
+                Err(err) => {
+                    end_first();
+                    panic!(
+                        "round {round}: the spinning seat kept the stage-2 borrow: \
+                         vCPU 1 never ran ({err})"
+                    );
+                }
+            };
+            second.join().unwrap();
+            let runs0 = match rx0.recv_timeout(DETECTOR) {
+                Ok(runs) => runs,
+                Err(err) => {
+                    end_first();
+                    panic!(
+                        "round {round}: vCPU 0 never saw the cleared flag ({err}); vCPU 1: {runs1:?}"
+                    );
+                }
+            };
+            first.join().unwrap();
+            (runs0, runs1)
+        });
+        assert!(
+            matches!(runs1.last, Ok(Aarch64Exit::Halt)),
+            "round {round}: vCPU 1: {runs1:?}"
+        );
+        assert!(
+            matches!(runs0.last, Ok(Aarch64Exit::Halt)),
+            "round {round}: vCPU 0: {runs0:?}"
+        );
+        let word = engine.backend().read_gpa(DATA_WORD, 8).unwrap();
+        assert_eq!(
+            (
+                engine.vcpu().get_reg(Reg::X(2)).unwrap(),
+                u64::from_le_bytes(word.try_into().unwrap())
+            ),
+            (1, 0xbbbb),
+            "round {round}: vCPU 0's store-exclusive after the hand-off fails (status 1), \
+             and vCPU 1's store stays"
+        );
+        let census = engine.vcpu().handoff_census();
+        assert_eq!(
+            (census.forced, census.withheld),
+            (round, round * cap),
+            "round {round}: each open window withheld the hand-off CAP times, then the rule \
+             forced it: {census:?}"
+        );
+    }
 }
 
 /// W3R (#3397 review P1-2): vCPU 0 opens an exclusive reservation and spins
@@ -969,7 +981,21 @@ fn a_store_exclusive_across_a_wfi_park_fails() {
             kick0.kick();
             panic!("vCPU 0 never reached its WFI");
         }
-        let exit1 = vcpu1.run().map_err(|e| format!("{e:?}"));
+        // vCPU 1 runs on its own thread, so a park that kept the borrow
+        // meets the detector instead of blocking this thread.
+        let (tx1, rx1) = mpsc::channel();
+        let vcpu1 = &mut vcpu1;
+        let second = scope.spawn(move || {
+            let _ = tx1.send(vcpu1.run().map_err(|e| format!("{e:?}")));
+        });
+        let exit1 = match rx1.recv_timeout(DETECTOR) {
+            Ok(exit) => exit,
+            Err(err) => {
+                kick0.kick();
+                panic!("vCPU 1 never took the borrow vCPU 0's park gave up ({err})");
+            }
+        };
+        second.join().unwrap();
         let exit0 = match rx0.recv_timeout(DETECTOR) {
             Ok(exit) => exit,
             Err(err) => {
@@ -1523,8 +1549,10 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
         "no store-exclusive failed (x9), each seat finished its increments (x10), \
          and the counter ends at 2N"
     );
-    // The cost budget: every served hand-off ended a tenure of at least `Q`
-    // blocks, none cut an open window, and the seats did contend.
+    // The cost budget: no hand-off cut an open window, and the hand-offs
+    // are at most one per `Q` blocks run. How often the seats contend after
+    // vCPU 1's first block is the host scheduler's, so no count of
+    // hand-offs is asserted; W3 and W8 witness the rule's mechanism.
     let seats = [
         (
             engine.vcpu().handoff_census(),
@@ -1543,8 +1571,8 @@ fn two_soft_seats_finish_their_ll_sc_increments_with_no_failed_store_exclusive()
             "vCPU {seat}'s hand-off rule never cut an open window: {census:?}"
         );
         assert!(
-            census.handoffs >= 1 && census.handoffs * rule.quantum.get() <= work.executed_blocks,
-            "vCPU {seat} handed the borrow on, each time after its quantum of {} blocks: \
+            census.handoffs * rule.quantum.get() <= work.executed_blocks,
+            "vCPU {seat} handed the borrow on at most once per quantum of {} blocks: \
              {census:?}, {} blocks",
             rule.quantum,
             work.executed_blocks
