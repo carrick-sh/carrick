@@ -724,7 +724,6 @@ fn classify_lifecycle_frame(frame: &str) -> Option<LifecycleClass> {
         || frame.contains("apply_inventory_retirement")
         || frame.contains("apply_detached_address_space_retirement")
         || frame.contains("apply_retirement_with_receipt")
-        || frame.contains("HvpatchTaskOnlyEngineState>")
         || frame.contains("Aarch64TaskOnlyEngineState<")
         || frame.contains("begin_persistent_exit_sibling_drain")
     {
