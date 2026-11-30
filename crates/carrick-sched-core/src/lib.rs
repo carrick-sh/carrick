@@ -5528,10 +5528,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         // A service park's yield keeps its owner's handback (the model's
         // `YieldWritesOwnerHandback`).
-        if !rec.service_parked() {
-            rec.handback
-                .store(Handback::Resumed as u32, Ordering::Release);
-        }
+        rec.handback
+            .store(Handback::Resumed as u32, Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         let s = self.slot(slot);
         if s.current.load(Ordering::Acquire) == record.raw() {
@@ -6117,10 +6115,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 CurrentHandback::Retired
             };
         }
-        if !rec.service_parked() {
-            rec.handback
-                .store(Handback::Resumed as u32, Ordering::Release);
-        }
+        rec.handback
+            .store(Handback::Resumed as u32, Ordering::Release);
         self.counters
             .reconcile_resumed
             .fetch_add(1, Ordering::Relaxed);
