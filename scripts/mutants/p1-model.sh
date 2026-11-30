@@ -33,7 +33,7 @@ python3 -I - "$TABLE" > "$D/table" <<'PY'
 import re, sys
 s = open(sys.argv[1]).read()
 s = s[s.index("pub const PRODUCTION_ROWS"):]
-for m in re.finditer(r'\(\s*"(\w+)",\s*ProductionRow::(\w+)(?:\("([\w-]+)"\))?\s*,?\s*\)', s):
+for m in re.finditer(r'\(\s*"(\w+)",\s*ProductionRow::(\w+)(?:\((?:"([\w-]+)"|\d+)\))?\s*,?\s*\)', s):
     print(m.group(1), m.group(2), m.group(3) or "-")
 PY
 [ -s "$D/table" ] || { echo "cannot read PRODUCTION_ROWS" >> "$S"; cat "$S"; exit 1; }
@@ -363,7 +363,13 @@ site FlagClearKeepsParkGeneration R25 $OW 'if self.object_operation_kind() == So
 site CancelPairsOwnerTokenWithLink R28 $SV '        if !member.service_parked()
             && let Some(census) = member.object_wait_census()' '        if let Some(census) = member.object_wait_census()' $W28
 
-# --- rulings, verbatim from p1-rows.sh ---
+# --- production rulings, including the six previously unsited model rows ---
+ruling ExecDischargesAfterHandoff Structural "the service row is removed before a close handoff; discharge cannot follow that handoff"
+ruling CancelledExecDischargesAfterHandoff Structural "as for ExecDischargesAfterHandoff, the cancelled exec removes its row before close handoff"
+ruling LoserStaleAtCheckpoint Gap "#3433: a losing concurrent exec reaches NativeStale at resume_checkpoint; this row needs its production fix before a model kill can be claimed"
+ruling OwnerCancelSpins BlindLiveness "the closing adapter cancel can spin on the endpoint backing lock; no finite model stop observes lost progress"
+ruling AbortBypassesObligation Blind "abort_unpublished_service fails at duplicate-custody bridge settlement before a model stop can inspect its row"
+ruling ExpireSetsOwnerExpired Equivalent "no production service park carries a deadline: every ServiceParkRequest constructor passes None and the link park arms no timer"
 ruling CancelledExecNeverDischarges Structural "the model's one-discharge for a cancelled exec. No per-closing-branch discharge exists to skip: ServiceObligation (sched-core) is minted only by consume_service_park in resume_service, discharged at its one site after every follow-on (a cancelled exec's close included), and #[must_use] with a Drop that is a fatal in every build. A branch that never discharges is that fatal, not a silent leak (R15's witness kills the drop)."
 ruling FollowOnBeforeDischarge Structural "the model's round-23 late discharge onto a retired record. resume_service has one discharge site, after the follow-on, and its predicate accepts the row only as removed, replaced by a follow-on request, or parked again (link set); the follow-on begins under the same row and lane, so no late discharge can meet a retired record. Inverting that order is a code move, not a site mutant."
 ruling ClosedGateKeepsReceipt Structural "removed with ClosingProof (77bb1ee84, addendum 3): settle_closing_slot takes the closed gate's ClosingProof token and settles only an adapter; it has no receipt arm. A replay or metadata receipt retires through the terminal checkpoint's own release (the anonymous edit's terminal release, retire_terminal_metadata_operation), witnessed by W17 (arm_terminal_entries_release_parked_anonymous_edit) and W25's exec_entry_cancels_parked_anonymous_edit_without_effects."
