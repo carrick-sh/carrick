@@ -137,9 +137,30 @@ pub trait UserWriteVenue<Context: Copy + Send + Sync + zerocopy::FromZeros> {
         Ok(())
     }
 
+    /// Settle the MM's owed returns through the carrier (#3312): the next
+    /// page lies in one, and only its settlement makes it suppliable. A venue
+    /// with no settlement doorbell answers that it cannot.
+    fn settle_owed_returns(&mut self) -> OwedSettlement {
+        OwedSettlement::Unavailable
+    }
+
     /// Copy only while the exact owner fence is live; the bytes are the
     /// selected slice of the original kernel source, never a replayed prefix.
     fn copy(&mut self, fence: &ValidatedChunk<'_, Context>, bytes: &[u8]) -> bool;
+}
+
+/// A venue's answer to [`UserWriteVenue::settle_owed_returns`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwedSettlement {
+    /// The MM's own returns settled (a holder answer included: the shared
+    /// table's other slots matter only to a call that journals a return):
+    /// select again.
+    Settled,
+    /// Not now: the release of `cause` on the MM, observed before the
+    /// doorbell rang, ends it.
+    NotNow(carrick_core_abi::PortalWaitCause),
+    /// The MM is gone, or this venue has no doorbell.
+    Unavailable,
 }
 
 impl<
@@ -196,6 +217,37 @@ impl<
         self.write_user_target(target, None, PortalTransferIntent::UserRead, words, venue)
     }
 
+    /// The venue settles the MM's owed returns for the continuation's next
+    /// page (#3312). Out of line: its observations stay off the copy's
+    /// stack chain, which the EL1 frame budget bounds.
+    #[inline(never)]
+    fn settle_owed_step<V: UserWriteVenue<Context>>(
+        &self,
+        handle: El1MmHandle,
+        venue: &mut V,
+    ) -> Result<(), UserWriteError<V::Error>> {
+        use carrick_core_abi::PortalWaitCause as Cause;
+        // Observed before the doorbell rings, so a release in between
+        // wakes the park instead of being missed.
+        let observed = [Cause::Editor, Cause::Reservations, Cause::PendingEdit]
+            .map(|cause| self.observe_wait(handle, cause));
+        match venue.settle_owed_returns() {
+            OwedSettlement::Settled => Ok(()),
+            OwedSettlement::NotNow(cause) => {
+                let wait = match cause {
+                    Cause::Editor => observed[0],
+                    Cause::Reservations => observed[1],
+                    Cause::PendingEdit => observed[2],
+                    _ => Ok(None),
+                }?;
+                Err(wait.map_or(UserWriteError::Busy, |wait| {
+                    UserWriteError::Owner(MmError::Wait(wait))
+                }))
+            }
+            OwedSettlement::Unavailable => Err(UserWriteError::Busy),
+        }
+    }
+
     fn write_user_target<W: LiveDescriptorWords + ?Sized, V: UserWriteVenue<Context>>(
         &self,
         target: UserWriteTarget,
@@ -216,6 +268,9 @@ impl<
         // continuation. A venue that merely acknowledges the crossing may
         // not keep an EL1 worker inside an unbounded selection loop.
         let mut awaiting_supply_progress = false;
+        // One owed-return settlement per page: a page still owed after its
+        // MM settled is not this call's progress to make (#3312).
+        let mut settled_owed = false;
         while !continuation.is_complete() {
             let venues = venue.selection_venues();
             if venues.slot != slot {
@@ -265,6 +320,7 @@ impl<
                     }
                     fence.complete(&mut continuation)?;
                     awaiting_supply_progress = false;
+                    settled_owed = false;
                 }
                 TransferStep::Supply(window) => {
                     if awaiting_supply_progress {
@@ -288,6 +344,13 @@ impl<
                     }
                 }
                 TransferStep::Suspended => return Err(UserWriteError::Busy),
+                TransferStep::SettleOwed => {
+                    if settled_owed {
+                        return Err(UserWriteError::Busy);
+                    }
+                    self.settle_owed_step(target.handle, venue)?;
+                    settled_owed = true;
+                }
                 TransferStep::Complete => break,
             }
         }
