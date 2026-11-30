@@ -1502,32 +1502,9 @@ pub(super) fn take(
         drop(claim_backing);
         match ticket {
             Ok(mut ticket) => {
-                let portal = region
-                    .record_ptr::<carrick_el1_abi::MmPortalSlots>(
-                        carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize,
-                    )
-                    .ok_or_else(|| stale())?;
-                // SAFETY: initialized portal in the retained carrier ABI region.
-                let portal = unsafe { &*portal };
-                let slot = portal.grant(cpu.raw() as usize).ok_or_else(|| stale())?;
-                // Diagnostic (#3326): a refused selection names the lane slot
-                // and the retained request with real values, on the failure
-                // path only. The snapshot is read-only and grants nothing.
-                let before = slot.selection_snapshot();
-                let cow = ticket.take_fault_selection(slot).map_err(|error| {
-                    TrapError::Hypervisor(format!(
-                        "native service fault selection refused ({error:?}) cpu={} \
-                         before={before:?} after={:?} request={:?}",
-                        cpu.raw(),
-                        slot.selection_snapshot(),
-                        ticket.request(),
-                    ))
-                })?;
                 let (reply, reply_pin) = if let Some(address) = ticket.reply_address() {
                     match ticket.request().operation {
-                        carrick_core_abi::service::ServiceOperation::Fault(fault)
-                            if fault.cause.awaits_supply() =>
-                        {
+                        carrick_core_abi::service::ServiceOperation::Fault(_) => {
                             let (pointer, pin) = retain_reply::<carrick_el1_abi::PortalGrantSlot>(
                                 custody, region, address,
                             )?;
@@ -1545,6 +1522,29 @@ pub(super) fn take(
                 } else {
                     (None, None)
                 };
+                // The selection travels in the request's own reply slot, bound
+                // there before the ring released its CPU, so the claiming CPU's
+                // lane is never read (#3393, #3326).
+                let selection_slot = match &reply {
+                    // SAFETY: retained above with its pin for this ticket.
+                    Some(NativeServiceReply::Fault(pointer)) => Some(unsafe { pointer.as_ref() }),
+                    _ => None,
+                };
+                // Diagnostic (#3326): a refused selection names the reply slot
+                // and the retained request with real values, on the failure
+                // path only. The snapshot is read-only and grants nothing.
+                let before = selection_slot.map(|slot| slot.selection_snapshot());
+                let cow = ticket
+                    .take_fault_selection(selection_slot)
+                    .map_err(|error| {
+                        TrapError::Hypervisor(format!(
+                            "native service fault selection refused ({error:?}) cpu={} \
+                         before={before:?} after={:?} request={:?}",
+                            cpu.raw(),
+                            selection_slot.map(|slot| slot.selection_snapshot()),
+                            ticket.request(),
+                        ))
+                    })?;
                 let exec_payload = match ticket.request().operation {
                     carrick_core_abi::service::ServiceOperation::Exec { payload, .. } => {
                         Some(retain_exec_payload(

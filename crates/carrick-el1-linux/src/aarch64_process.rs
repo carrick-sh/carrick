@@ -3097,6 +3097,24 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             None
         }
     }
+    fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+        {
+            // SAFETY: boot maps the initialized per-CPU portal slots at EL1_MM_PORTAL_BASE.
+            let slots = unsafe {
+                &*(carrick_el1_abi::EL1_MM_PORTAL_BASE as *const carrick_el1_abi::MmPortalSlots)
+            };
+            slots.grant(usize::from(self.slot.raw()))
+        }
+        #[cfg(all(test, not(target_os = "none")))]
+        {
+            test_fault_lane::get(self.slot)
+        }
+        #[cfg(not(any(test, all(target_os = "none", target_arch = "aarch64"))))]
+        {
+            None
+        }
+    }
     fn cancel_copyout_fault(&self, address: UserVa, sequence: NonZeroU64) {
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {
@@ -3237,4 +3255,27 @@ pub fn cross_root_exit<X: ForkStockCrossing>(
 #[track_caller]
 fn fatal() -> ! {
     panic!("native aarch64 process service failure")
+}
+
+/// Host tests' stand-in for the boot-mapped per-CPU portal: the lane slots a
+/// test's fault policy published to, by CPU slot.
+#[cfg(all(test, not(target_os = "none")))]
+pub(crate) mod test_fault_lane {
+    std::thread_local! {
+        static LANES: core::cell::Cell<*const carrick_el1_abi::MmPortalSlots> =
+            const { core::cell::Cell::new(core::ptr::null()) };
+    }
+    /// Name `slots` as this thread's per-CPU portal until the next call. The
+    /// test keeps `slots` alive while any service of this thread may read it.
+    pub(crate) fn set(slots: Option<&carrick_el1_abi::MmPortalSlots>) {
+        LANES.with(|lanes| lanes.set(slots.map_or(core::ptr::null(), core::ptr::from_ref)));
+    }
+    pub(crate) fn get<'a>(
+        slot: carrick_sched_core::SlotId,
+    ) -> Option<&'a carrick_el1_abi::PortalGrantSlot> {
+        let slots = LANES.with(core::cell::Cell::get);
+        // SAFETY: `set`'s caller keeps the named portal alive while services
+        // of this thread run (test-only).
+        unsafe { slots.as_ref() }?.grant(usize::from(slot.raw()))
+    }
 }
