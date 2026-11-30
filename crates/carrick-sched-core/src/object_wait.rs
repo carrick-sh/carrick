@@ -1109,6 +1109,16 @@ const OWNER_EXCEPTION_ENTRY: u32 = 8;
 /// wake, result and operation were settled before the park, which only
 /// defers when it runs. A wake re-queues it without replacing them.
 const RETAINED_WAIT: u32 = 16;
+/// The record is linked by [`ObjectWaitGuard::park_service_rechecked`]: a
+/// native service parks by its link alone (#3368 P1, model
+/// `service_park_slot`). The owner's operation slot and wake state
+/// (`handback`, `result`, `deadline`, [`OBJECT_EXPIRED`]) stay its owner's
+/// for the whole service. Set until the service's resume consumes it
+/// ([`ZoneRecord::consume_service_park`]); a wake unlinks but keeps it.
+const SERVICE_PARK: u32 = 32;
+/// A timed service park ended at its deadline: the service's own expiry,
+/// never the owner's [`OBJECT_EXPIRED`].
+const SERVICE_EXPIRED: u32 = 64;
 
 /// The entry whose native context the retained owner parked.
 #[derive(
@@ -1220,6 +1230,8 @@ struct EnrollmentRollback<'g, 'z, C: Copy + Send + Sync + zerocopy::FromZeros = 
     armed: bool,
     /// The park installed its operation (a retained park installed none).
     installed_operation: bool,
+    /// The park is a service link: roll back its `SERVICE_PARK`.
+    service_link: bool,
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_, '_, C> {
     fn drop(&mut self) {
@@ -1228,6 +1240,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_
             let rec = self.queue.zone.record(self.record);
             if self.installed_operation {
                 rec.object.operation.store(0, Ordering::Release);
+            } else if self.service_link {
+                rec.end_link_flag(SERVICE_PARK);
             } else {
                 rec.end_retained_wait();
             }
@@ -1651,6 +1665,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             record,
             armed: true,
             installed_operation: false,
+            service_link: false,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err(ObjectWaitError::Changed);
@@ -1663,6 +1678,93 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         }
         rollback.armed = false;
         Ok(())
+    }
+
+    /// Park a native service by its link alone (#3368 P1; the model
+    /// `service_park_slot`'s `Take`). The record joins this queue and sets
+    /// `SERVICE_PARK`; its operation slot, `handback`, `result`, `deadline`
+    /// and owner completion bits are never read or written, so whatever its
+    /// owner holds (an IPC adapter's operation, a woken edit's replay
+    /// receipt, a metadata receipt, or nothing) is its owner's again when
+    /// the service resumes. The park stores this queue's generation in
+    /// `object.generation`; the flag's clear restores the owner's
+    /// ([`ZoneRecord::end_link_flag`]). `deadline` (0: untimed) arms this
+    /// park's own timer ticket.
+    ///
+    /// The record must be `Free` or `OnCpu` on its slot, unlinked, with no
+    /// `SERVICE_PARK` already set (one link). A false recheck, a moved epoch
+    /// or a host request that won `OnCpu` leaves it exactly as it was.
+    pub fn park_service_rechecked(
+        &self,
+        snapshot: ObjectWaitSnapshot,
+        record: RecordId,
+        sequence: core::num::NonZeroU64,
+        deadline: u64,
+        still_blocked: impl FnOnce() -> bool,
+    ) -> Result<ServiceLink, ObjectWaitError> {
+        if ObjectWaitKey::native_service(self.zone.record_ref(record)) != Some(self.key) {
+            return Err(ObjectWaitError::Stale);
+        }
+        if deadline != 0 && self.queue().completion_mode.load(Ordering::Acquire) != 0 {
+            return Err(ObjectWaitError::Occupied);
+        }
+        if snapshot.key != self.key {
+            return Err(ObjectWaitError::Stale);
+        }
+        if snapshot.epoch != self.queue().epoch.load(Ordering::Relaxed) {
+            return Err(ObjectWaitError::Changed);
+        }
+        let rec = self.zone.record(record);
+        let observed = rec.claim();
+        if rec.object.queue.load(Ordering::Relaxed) != 0
+            || rec.entry_count() != 0
+            || rec.object.expired.load(Ordering::Relaxed) & (SERVICE_PARK | RETAINED_WAIT) != 0
+            || !matches!(observed, Claim::Free | Claim::OnCpu { .. })
+        {
+            return Err(ObjectWaitError::Occupied);
+        }
+        rec.object
+            .generation
+            .store(self.key.generation, Ordering::Relaxed);
+        rec.object.expired.fetch_or(SERVICE_PARK, Ordering::Relaxed);
+        let tail = self.queue().tail.load(Ordering::Relaxed);
+        rec.object.prev.store(tail, Ordering::Relaxed);
+        rec.object.next.store(NIL, Ordering::Relaxed);
+        rec.object.queue.store(self.key.index, Ordering::Release);
+        if let Some(tail) = RecordId::from_raw(tail) {
+            self.zone
+                .record(tail)
+                .object
+                .next
+                .store(record.raw(), Ordering::Relaxed);
+        } else {
+            self.queue().head.store(record.raw(), Ordering::Relaxed);
+        }
+        self.queue().tail.store(record.raw(), Ordering::Relaxed);
+        let mut rollback = EnrollmentRollback {
+            queue: self,
+            record,
+            armed: true,
+            installed_operation: false,
+            service_link: true,
+        };
+        if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
+            return Err(ObjectWaitError::Changed);
+        }
+        if !self.zone.publish_service_park(
+            record,
+            self.zone.next_seq(record),
+            observed,
+            (deadline != 0).then_some(deadline),
+        ) {
+            return Err(ObjectWaitError::Occupied);
+        }
+        rollback.armed = false;
+        Ok(ServiceLink {
+            record: self.zone.record_ref(record),
+            sequence,
+            queue_generation: self.key.generation,
+        })
     }
     #[allow(clippy::too_many_arguments)] // One enrollment transaction for both execution destinations.
     fn park_until_rechecked(
@@ -1720,6 +1822,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             record,
             armed: true,
             installed_operation: true,
+            service_link: false,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err((ObjectWaitError::Changed, operation));
@@ -2003,13 +2106,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// the incarnation it was issued for (its token generation, by
     /// construction), which census checks pair with it.
     pub(super) fn end_retained_wait(&self) -> bool {
-        if self
-            .object
-            .expired
-            .fetch_and(!RETAINED_WAIT, Ordering::AcqRel)
-            & RETAINED_WAIT
-            == 0
-        {
+        self.end_link_flag(RETAINED_WAIT)
+    }
+
+    /// End a link-only park's flag (`RETAINED_WAIT` or `SERVICE_PARK`); true
+    /// when it was set. Both borrowed only the link, so an anonymous-edit
+    /// replay token gets back the incarnation it was issued for (the model's
+    /// `clear_flag`: every flag clear restores the owner's generation).
+    pub(super) fn end_link_flag(&self, flag: u32) -> bool {
+        if self.object.expired.fetch_and(!flag, Ordering::AcqRel) & flag == 0 {
             return false;
         }
         if self.object_operation_kind() == Some(OperationKind::AnonymousEdit) {
@@ -2043,6 +2148,53 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         )
     }
 
+    /// Whether a native service's link-only park owns this record's link
+    /// (`SERVICE_PARK`), linked or woken and not yet resumed.
+    pub fn service_parked(&self) -> bool {
+        self.object.expired.load(Ordering::Acquire) & SERVICE_PARK != 0
+    }
+
+    /// The owner's operation, or a native service park. On main before
+    /// #3368 P1 a service-parked record always held a token in its slot, so
+    /// this is what the slot answered for it then.
+    pub fn holds_custody(&self) -> bool {
+        self.has_object_operation() || self.service_parked()
+    }
+
+    /// The record must reach its native checkpoint: its owner settles an
+    /// adapter's operation, or its service resumes.
+    pub fn needs_native_checkpoint(&self) -> bool {
+        self.has_adapter_operation() || self.service_parked()
+    }
+
+    /// Whether a timed service park ended at its deadline.
+    pub fn service_park_expired(&self) -> bool {
+        self.object.expired.load(Ordering::Acquire) & SERVICE_EXPIRED != 0
+    }
+
+    /// The service's resume (the model's `Resume`): end `SERVICE_PARK` and
+    /// `SERVICE_EXPIRED` on the exact unlinked record its link names, and
+    /// mint the row's obligation. The owner's slot is not read.
+    pub fn consume_service_park(
+        &self,
+        link: ServiceLink,
+    ) -> Result<ServiceObligation, ObjectWaitError> {
+        if self.incarnation() != link.record.incarnation {
+            return Err(ObjectWaitError::Stale);
+        }
+        if self.object.queue.load(Ordering::Acquire) != 0 {
+            return Err(ObjectWaitError::Occupied);
+        }
+        if self.object.expired.load(Ordering::Acquire) & SERVICE_PARK == 0 {
+            return Err(ObjectWaitError::Stale);
+        }
+        self.object
+            .expired
+            .fetch_and(!SERVICE_EXPIRED, Ordering::AcqRel);
+        self.end_link_flag(SERVICE_PARK);
+        Ok(ServiceObligation { link })
+    }
+
     pub fn object_operation_kind(&self) -> Option<OperationKind> {
         let index = self.object.operation.load(Ordering::Acquire);
         if index == 0 {
@@ -2056,7 +2208,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     pub(super) fn mark_object_timeout(&self) {
         self.object
             .expired
-            .fetch_or(OBJECT_EXPIRED, Ordering::Release);
+            .fetch_or(self.expiry_flag(), Ordering::Release);
+    }
+
+    /// A service park's deadline is the service's, never the owner's
+    /// (the model's `ExpireSetsOwnerExpired`).
+    fn expiry_flag(&self) -> u32 {
+        if self.service_parked() {
+            SERVICE_EXPIRED
+        } else {
+            OBJECT_EXPIRED
+        }
     }
 
     /// Whether the last object park ended at its deadline, after claim.
@@ -2259,6 +2421,96 @@ pub enum ServiceCustodyError {
     /// request's native token at publication, or, at take or resume, any
     /// operation but the decided one. A broken invariant, never contention.
     Foreign,
+}
+
+/// A native service's link-only park (#3368 P1): the record, the service
+/// request's sequence, and the service queue's generation the park stored.
+/// Only [`ObjectWaitGuard::park_service_rechecked`] builds one. It lives in
+/// the service's row, never in the record's operation slot.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+pub struct ServiceLink {
+    record: RecordRef,
+    sequence: core::num::NonZeroU64,
+    queue_generation: u64,
+}
+
+impl ServiceLink {
+    pub const fn record(&self) -> RecordRef {
+        self.record
+    }
+    pub const fn sequence(&self) -> core::num::NonZeroU64 {
+        self.sequence
+    }
+    pub const fn queue_generation(&self) -> u64 {
+        self.queue_generation
+    }
+}
+
+/// A resumed service's row is owed exactly one removal (the model's
+/// `Owed`). [`ZoneRecord::consume_service_park`] mints it and
+/// [`Self::discharge`] is its one consumer. Dropping it is a broken
+/// invariant in every build (signed lanes are release builds).
+#[must_use = "a resumed service's row must be discharged exactly once"]
+#[derive(::core::fmt::Debug)]
+pub struct ServiceObligation {
+    link: ServiceLink,
+}
+
+/// Proof that a service's row was removed: the closing owner may then
+/// settle the owner's slot for this exact record and request.
+#[derive(::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
+pub struct Discharged {
+    record: RecordRef,
+    sequence: core::num::NonZeroU64,
+}
+
+impl Discharged {
+    pub const fn record(&self) -> RecordRef {
+        self.record
+    }
+    pub const fn sequence(&self) -> core::num::NonZeroU64 {
+        self.sequence
+    }
+}
+
+impl ServiceObligation {
+    pub const fn link(&self) -> ServiceLink {
+        self.link
+    }
+
+    /// Remove the row this obligation names. `remove_row` removes the
+    /// lane's own row for `(record, sequence)` under the graph lock and
+    /// answers whether it did; a handed-off record has no row under this
+    /// lane and reads [`ObjectWaitError::Stale`] (the model's `!held`).
+    pub fn discharge(
+        self,
+        remove_row: impl FnOnce(RecordRef, core::num::NonZeroU64) -> bool,
+    ) -> Result<Discharged, ObjectWaitError> {
+        let link = self.link;
+        core::mem::forget(self);
+        if remove_row(link.record, link.sequence) {
+            Ok(Discharged {
+                record: link.record,
+                sequence: link.sequence,
+            })
+        } else {
+            Err(ObjectWaitError::Stale)
+        }
+    }
+}
+
+impl Drop for ServiceObligation {
+    fn drop(&mut self) {
+        // A broken invariant in every build: each resumed row is removed
+        // exactly once, through `discharge`.
+        unreachable!("undischarged native service obligation: {:?}", self.link);
+    }
 }
 
 impl ServiceParkCustody {
@@ -3050,7 +3302,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         rec.object
             .expired
-            .fetch_or(OBJECT_EXPIRED, Ordering::Release);
+            .fetch_or(rec.expiry_flag(), Ordering::Release);
         guard.unlink(record);
         self.mark_woken(rec, 0);
         self.push_locked(&slot_guard, record, None);
@@ -5155,6 +5407,207 @@ mod host_tests {
 
     /// A timed object park that expired, then switched in: what a retained
     /// deferral must hand back unchanged on its next switch-in.
+    /// The owner's whole wake state, which a service's link-only park must
+    /// leave alone (the model's owner-untouched invariant).
+    fn owner_wake_state(rec: &ZoneRecord) -> (Option<Handback>, u64, u64, u64, bool, Option<u64>) {
+        (
+            rec.handback(),
+            rec.result(),
+            rec.object.operation.load(Ordering::Acquire),
+            rec.object.operation_generation.load(Ordering::Acquire),
+            rec.object_wait_expired(),
+            rec.deadline(),
+        )
+    }
+
+    /// #3368 P1: a native service parks by its link alone on a record whose
+    /// slot holds its owner's expired, interrupted adapter operation. The
+    /// park, the wake and the resume never write the owner's operation,
+    /// handback, result, expiry or deadline; the link names the record, the
+    /// request's sequence and the service queue's generation; and the
+    /// resume mints the one obligation that discharges the row.
+    #[test]
+    fn service_link_park_keeps_the_owners_operation_and_wake_state() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        rec.handback
+            .store(Handback::Signal as u32, Ordering::Release);
+        let owner = owner_wake_state(rec);
+        assert_eq!(owner.0, Some(Handback::Signal));
+        assert!(owner.4, "the owner's park expired");
+        let record_ref = zone.record_ref(record);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .unwrap()
+        };
+        zone.clear_current(SLOT);
+        assert_eq!(
+            (
+                link.record(),
+                link.sequence().get(),
+                link.queue_generation()
+            ),
+            (record_ref, 41, key.generation())
+        );
+        assert!(rec.service_parked());
+        assert!(rec.holds_custody());
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "the park wrote no owner state"
+        );
+        let census = rec.object_wait_census().unwrap();
+        assert_eq!(
+            (census.queue, census.generation),
+            (key.index(), key.generation())
+        );
+        // One link: a second park of the flagged record is refused.
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            assert!(matches!(
+                queue
+                    .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true),
+                Err(ObjectWaitError::Occupied)
+            ));
+        }
+        // The carrier's completion wakes the member; its wake writes none of
+        // the owner's state and keeps the flag until the resume.
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "the wake wrote no owner state"
+        );
+        assert!(rec.service_parked());
+        let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+        assert_eq!(switched.record, record);
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "the switch-in wrote no owner state"
+        );
+        let obligation = rec.consume_service_park(link).unwrap();
+        assert!(!rec.service_parked());
+        assert!(!rec.service_park_expired());
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "the resume wrote no owner state"
+        );
+        let discharged = obligation
+            .discharge(|record, sequence| record == record_ref && sequence == SERVICE_SEQUENCE)
+            .unwrap();
+        assert_eq!(
+            (discharged.record(), discharged.sequence().get()),
+            (record_ref, 41)
+        );
+        // A second resume of the same link finds no service park.
+        assert!(matches!(
+            rec.consume_service_park(link),
+            Err(ObjectWaitError::Stale)
+        ));
+    }
+
+    /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:
+    /// dropping a resumed service's obligation is a broken invariant in
+    /// every build, not a debug check.
+    #[test]
+    #[should_panic(expected = "undischarged native service obligation")]
+    fn a_dropped_service_obligation_is_fatal() {
+        let zone = fixture(true);
+        let record = allocate(&zone, 102);
+        let record_ref = zone.record_ref(record);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .unwrap()
+        };
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            queue.notify_object(SLOT, &mut effects).unwrap();
+        }
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        drop(zone.record(record).consume_service_park(link).unwrap());
+    }
+
+    /// A discharge that finds no row under this lane (a handed-off record)
+    /// is `Stale`, the model's `!held`.
+    #[test]
+    fn a_discharge_without_its_row_is_stale() {
+        let zone = fixture(true);
+        let record = allocate(&zone, 103);
+        let record_ref = zone.record_ref(record);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .unwrap()
+        };
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            queue.notify_object(SLOT, &mut effects).unwrap();
+        }
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        let obligation = zone.record(record).consume_service_park(link).unwrap();
+        assert!(matches!(
+            obligation.discharge(|_, _| false),
+            Err(ObjectWaitError::Stale)
+        ));
+    }
+
     fn switched_in_expired_operation(zone: &ZoneTables) -> RecordId {
         let record = park_home_until(zone, 1, 1_000);
         assert_eq!(

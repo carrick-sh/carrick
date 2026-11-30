@@ -1041,6 +1041,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// ring checkpoint. A syscall continuation without such an operation can
     /// still belong to the existing host wait/terminal owner.
     pub fn requires_native_entry(&self) -> bool {
+        // A native service's link-only park resumes only in its native
+        // owner, whatever its owner's slot holds (the model's
+        // `NativeEntryMissesServicePark`).
+        if self.service_parked() {
+            return true;
+        }
         match self.resume_disposition() {
             object_wait::ResumeDisposition::OwnerContinuation(
                 object_wait::OwnerEntry::Exception,
@@ -3830,10 +3836,41 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// record keeps its handback and deadline, and no timer is armed (its
     /// wait already ended; only the queue's release ends this park).
     pub(crate) fn publish_retained_park(&self, record: RecordId, seq: u32, from: Claim) -> bool {
-        let rec = self.record(record);
         if !matches!(from, Claim::OnCpu { .. }) {
             return false;
         }
+        self.publish_link_park(record, seq, from, None)
+    }
+
+    /// [`Self::publish_object_park`] for a native service's link-only park
+    /// ([`object_wait::ObjectWaitGuard::park_service_rechecked`]): the
+    /// record keeps its owner's handback and deadline; a timed service arms
+    /// its own timer ticket with `deadline`, never `rec.deadline`.
+    pub(crate) fn publish_service_park(
+        &self,
+        record: RecordId,
+        seq: u32,
+        from: Claim,
+        deadline: Option<u64>,
+    ) -> bool {
+        if !matches!(from, Claim::Free | Claim::OnCpu { .. }) {
+            return false;
+        }
+        self.publish_link_park(record, seq, from, deadline)
+    }
+
+    fn publish_link_park(
+        &self,
+        record: RecordId,
+        seq: u32,
+        from: Claim,
+        deadline: Option<u64>,
+    ) -> bool {
+        let rec = self.record(record);
+        let timer = deadline.and_then(|deadline| {
+            self.timers
+                .admission(self.record_ref(record), seq, deadline)
+        });
         let previous_seq = rec.last_seq.load(Ordering::Relaxed);
         rec.last_seq.store(seq, Ordering::Relaxed);
         if !rec.cas(from, Claim::Parked { seq }) {
@@ -3841,6 +3878,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return false;
         }
         rec.host_wanted.clear();
+        if let Some(timer) = timer {
+            self.timers.activate(timer);
+        }
         true
     }
 
@@ -4570,8 +4610,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     }
 
     fn mark_woken(&self, rec: &ZoneRecord<C>, result: u64) {
-        // A retained deferral resumes with what its own wake settled.
-        if rec.end_retained_wait() {
+        // A retained deferral resumes with what its own wake settled, and a
+        // service park's wake leaves its owner's wake state alone (the
+        // model's `WakeWritesOwnerHandback`): the service reads its own
+        // completion from its row. `RETAINED_WAIT` ends first.
+        if rec.end_retained_wait() || rec.service_parked() {
             return;
         }
         rec.result.store(result, Ordering::Relaxed);
