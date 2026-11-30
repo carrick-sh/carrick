@@ -8507,6 +8507,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     ) -> Result<LifecycleOutcome, NativeFailure> {
         // Terminal-release: the lane retires its own record only after its
         // service, if any, was woken and consumed.
+        #[cfg(test)]
+        host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Retired { adopt: false },
+            self.runtime,
+            self.record,
+        );
         self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
             .map_err(|_| {
                 NativeFailure::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked)
@@ -9543,6 +9549,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait_status: LinuxWaitStatus,
         entry: OwnerEntry,
     ) -> Result<LifecycleOutcome, NativeFailure> {
+        #[cfg(test)]
+        host_test_support::model_stop(
+            carrick_model::service_park_view::ParkStop::Retired { adopt: false },
+            self.runtime,
+            self.record,
+        );
         self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
             .map_err(|_| {
                 NativeFailure::ServiceQuarantined(NativeServiceQuarantine::TerminalServiceParked)
