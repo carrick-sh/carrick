@@ -285,6 +285,9 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
             found.get(&key).copied()
         }
     });
+    // The known-answer switch (`scripts/mutants/p1-model.sh`, `P1_MODEL_KAT=1`):
+    // drop the owner's baseline so the owner-untouched rows must go unseen.
+    let found = found.filter(|_| std::env::var_os("CARRICK_P2_KAT_IGNORE_OWNER").is_none());
     if let Err(violation) = check_view(found.as_ref(), &view, stop) {
         panic!(
             "model invariant {} at {}: {} (found {found:?}, view {view:?})",
