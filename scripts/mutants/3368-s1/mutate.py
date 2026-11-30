@@ -235,6 +235,14 @@ MUTANTS = {
             "(budget - blocks).min(CHAIN_QUANTUM)",
         )
     ],
+    # The production Q falls back to 1 block (the A/B's 5x).
+    "M25": [
+        (
+            DISPATCH,
+            "    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::new(CHAIN_QUANTUM).unwrap();\n",
+            "    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::MIN;\n",
+        )
+    ],
 }
 
 
