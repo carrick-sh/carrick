@@ -82,13 +82,14 @@ const fn cause_queue_index(index: usize, cause: spaces::notification::SpaceWaitC
         ORIGINAL_OBJECT_WAIT_QUEUES + (cause as usize - 1) * spaces::ADDRESS_SPACES + index
     }
 }
-pub const OBJECT_WAIT_PROTOCOL: u64 = 19;
+pub const OBJECT_WAIT_PROTOCOL: u64 = 20;
 pub const OBJECT_WAIT_LAYOUT_HASH: u64 = {
     let words = [
         OBJECT_WAIT_PROTOCOL,
         PREPARED_EDIT_OPERATION_TAG,
         ANONYMOUS_EDIT_OPERATION_TAG,
-        NATIVE_SERVICE_OPERATION_TAG,
+        SERVICE_PARK as u64,
+        SERVICE_EXPIRED as u64,
         OBJECT_EXPIRED as u64,
         OBJECT_HOST_CONTINUATION as u64,
         OWNER_CONTINUATION as u64,
@@ -393,10 +394,7 @@ pub struct OperationToken {
 const PREPARED_EDIT_OPERATION_TAG: u64 = 1 << 63;
 const ANONYMOUS_EDIT_OPERATION_TAG: u64 = 1 << 62;
 const EDIT_OPERATION_TAGS: u64 = PREPARED_EDIT_OPERATION_TAG | ANONYMOUS_EDIT_OPERATION_TAG;
-/// A native member's own service token (record id, request sequence). It
-/// owns no adapter arena entry, so it never decodes as `Adapter` (#3247).
-const NATIVE_SERVICE_OPERATION_TAG: u64 = 1 << 61;
-const OPERATION_TAGS: u64 = EDIT_OPERATION_TAGS | NATIVE_SERVICE_OPERATION_TAG;
+const OPERATION_TAGS: u64 = EDIT_OPERATION_TAGS;
 
 /// The operation authority, independent of the queue it currently waits on.
 /// Replay tokens own no adapter pin, even after their queue is unlinked.
@@ -412,9 +410,6 @@ pub enum OperationKind {
     Metadata,
     PreparedEdit,
     AnonymousEdit,
-    /// A native member's service park token, minted only by
-    /// [`ServiceParkCustody`]; its pending service row owns it.
-    NativeService,
 }
 
 impl OperationKind {
@@ -433,8 +428,6 @@ const fn operation_kind(index: u64) -> OperationKind {
         OperationKind::PreparedEdit
     } else if index & ANONYMOUS_EDIT_OPERATION_TAG != 0 {
         OperationKind::AnonymousEdit
-    } else if index & NATIVE_SERVICE_OPERATION_TAG != 0 {
-        OperationKind::NativeService
     } else {
         OperationKind::Adapter
     }
@@ -479,16 +472,6 @@ impl OperationIdentity {
     /// Whether this identity names the operation installed on `census`.
     pub const fn is_installed_in(self, census: &ObjectWaitCensus) -> bool {
         census.operation == self.index && census.operation_generation == self.generation
-    }
-
-    /// A native member's service token for one request (#3247). Private:
-    /// only [`ServiceParkCustody`] mints one, so no caller can build a
-    /// second token beside an operation its record already holds.
-    const fn native_service(record: RecordId, sequence: core::num::NonZeroU64) -> Self {
-        Self {
-            index: NATIVE_SERVICE_OPERATION_TAG | record.raw() as u64,
-            generation: sequence.get(),
-        }
     }
 }
 
@@ -2214,17 +2197,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         matches!(self.object_operation_kind(), Some(OperationKind::Adapter))
     }
 
-    /// Whether this record holds an operation its owner must settle itself
-    /// (an adapter's, or a native service row's own token), as opposed to a
-    /// scheduler replay receipt. The readers that treated both as "adapter"
-    /// before native tokens had their own kind (#3247) keep that meaning here.
-    pub fn has_owned_operation(&self) -> bool {
-        matches!(
-            self.object_operation_kind(),
-            Some(OperationKind::Adapter | OperationKind::NativeService)
-        )
-    }
-
     /// Whether a native service's link-only park owns this record's link
     /// (`SERVICE_PARK`), linked or woken and not yet resumed.
     pub fn service_parked(&self) -> bool {
@@ -2446,9 +2418,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         let generation = self.object.operation_generation.load(Ordering::Relaxed);
         if index == u64::MAX {
             OperationToken::metadata_request(generation)
-        } else if index & NATIVE_SERVICE_OPERATION_TAG != 0 && index & EDIT_OPERATION_TAGS == 0 {
-            (index & !NATIVE_SERVICE_OPERATION_TAG != 0 && generation != 0)
-                .then_some(OperationToken { index, generation })
         } else if index & EDIT_OPERATION_TAGS != 0 {
             OperationToken::stored_edit(index, generation)
         } else {
@@ -2463,82 +2432,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
             generation: self.object.operation_generation.load(Ordering::Relaxed),
         })
     }
-}
-
-/// What a native service parks its member under. A record has one operation
-/// slot: the service either adopts the operation another owner left there,
-/// or mints its own token into an empty slot. Decided once, from the slot,
-/// when the service row is published, and compared at take and at resume
-/// (#3247). This is the only constructor of a native service token.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub enum ServiceParkCustody {
-    /// Another owner's operation was installed (a suspended IPC call's, a
-    /// readiness set's, a thread-stock wait's). The service parks under that
-    /// exact operation and leaves it, with the interruption that ended its
-    /// wait, to that owner.
-    Adopted(AdoptedOperation),
-    /// The slot was empty, or held this request's own token retained by a
-    /// refused park. The service parks under its own token, and its resume
-    /// consumes exactly that token.
-    Minted(OperationIdentity),
-}
-
-/// An adopted operation's exact identity, and the wait state its owner's
-/// rerun reads: the handback (a `Signal` or `Timeout` interruption, or none),
-/// the completion flags (the deadline marker) and the deadline. A service
-/// park publishes a new park, which clears the record's handback and rewrites
-/// its completion flags and deadline; the finished service puts all three
-/// back exactly, so the owner's rerun settles EINTR, a partial transfer or an
-/// expired wait as it would have without the service.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub struct AdoptedOperation {
-    identity: OperationIdentity,
-    handback: u32,
-    completion: u32,
-    deadline: u64,
-}
-
-impl AdoptedOperation {
-    pub const fn identity(self) -> OperationIdentity {
-        self.identity
-    }
-    /// The interruption that ended the owner's wait, if any.
-    pub fn interrupted(self) -> Option<Handback> {
-        match Handback::from_raw(self.handback) {
-            Some(kind @ (Handback::Signal | Handback::Timeout)) => Some(kind),
-            _ => None,
-        }
-    }
-}
-
-/// Why the slot cannot give a service its custody.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub enum ServiceCustodyError {
-    /// A scheduler replay receipt is installed. A service never adopts one:
-    /// the path that runs a service over it borrows it first.
-    Replay(OperationKind),
-    /// The slot holds an operation this custody does not name: another
-    /// request's native token at publication, or, at take or resume, any
-    /// operation but the decided one. A broken invariant, never contention.
-    Foreign,
 }
 
 /// A native service's link-only park (#3368 P1): the record, the service
@@ -2634,134 +2527,6 @@ impl Drop for ServiceObligation {
         // A broken invariant in every build: each resumed row is removed
         // exactly once, through `discharge`.
         unreachable!("undischarged native service obligation: {:?}", self.link);
-    }
-}
-
-impl ServiceParkCustody {
-    /// Decide from the record's slot, the only authority. `record` and
-    /// `sequence` name this service request.
-    pub fn decide<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        rec: &ZoneRecord<C>,
-        record: RecordId,
-        sequence: core::num::NonZeroU64,
-    ) -> Result<Self, ServiceCustodyError> {
-        let own = OperationIdentity::native_service(record, sequence);
-        let Some(installed) = rec.installed_identity() else {
-            return Ok(Self::Minted(own));
-        };
-        match installed.kind() {
-            _ if installed == own => Ok(Self::Minted(own)),
-            OperationKind::NativeService => Err(ServiceCustodyError::Foreign),
-            kind @ (OperationKind::Metadata
-            | OperationKind::PreparedEdit
-            | OperationKind::AnonymousEdit) => Err(ServiceCustodyError::Replay(kind)),
-            OperationKind::Adapter => Ok(Self::Adopted(AdoptedOperation {
-                identity: installed,
-                handback: rec.handback.load(Ordering::Acquire),
-                completion: rec.object.expired.load(Ordering::Acquire),
-                deadline: rec.deadline.load(Ordering::Acquire),
-            })),
-        }
-    }
-
-    /// The exact operation this service parks under: what its wakers and
-    /// its resume authenticate, whether or not it is installed right now.
-    pub const fn identity(self) -> OperationIdentity {
-        match self {
-            Self::Adopted(adopted) => adopted.identity,
-            Self::Minted(identity) => identity,
-        }
-    }
-
-    pub const fn is_adopted(self) -> bool {
-        matches!(self, Self::Adopted(_))
-    }
-
-    /// Take the park's token: the adopted operation, or this request's own
-    /// token (minted now, or retained by an earlier refused park). Any other
-    /// installed operation is [`ServiceCustodyError::Foreign`], so a second
-    /// token beside an installed one cannot be built.
-    ///
-    /// # Safety
-    /// As [`ZoneRecord::take_object_operation`].
-    pub unsafe fn take<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        self,
-        rec: &ZoneRecord<C>,
-    ) -> Result<OperationToken, ServiceCustodyError> {
-        let identity = self.identity();
-        match rec.installed_identity() {
-            None if !self.is_adopted() => Ok(OperationToken {
-                index: identity.index,
-                generation: identity.generation,
-            }),
-            // SAFETY: the caller's custody, as documented.
-            Some(installed) if installed == identity => unsafe { rec.take_object_operation() }
-                .filter(|token| token.identity() == identity)
-                .ok_or(ServiceCustodyError::Foreign),
-            _ => Err(ServiceCustodyError::Foreign),
-        }
-    }
-
-    /// Settle custody when the service resumes. An adopted operation must
-    /// still be installed and unlinked; a minted token is consumed, and must
-    /// be this request's. The owner's interruption comes back only when the
-    /// service finishes ([`Self::return_to_owner`]): until then the service's
-    /// own completion reads the record's wait state as its own park's.
-    ///
-    /// # Safety
-    /// As [`ZoneRecord::take_object_operation`]: the caller exclusively owns
-    /// the running record.
-    pub unsafe fn resume<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        self,
-        rec: &ZoneRecord<C>,
-    ) -> Result<(), ServiceCustodyError> {
-        match self {
-            Self::Adopted(adopted) => {
-                if rec.object.queue.load(Ordering::Acquire) != 0
-                    || rec.installed_identity() != Some(adopted.identity)
-                {
-                    return Err(ServiceCustodyError::Foreign);
-                }
-                Ok(())
-            }
-            Self::Minted(identity) => {
-                if rec.installed_identity() != Some(identity) {
-                    return Err(ServiceCustodyError::Foreign);
-                }
-                // SAFETY: the caller's custody, as documented.
-                match unsafe { rec.take_object_operation() } {
-                    Some(token) if token.identity() == identity => Ok(()),
-                    _ => Err(ServiceCustodyError::Foreign),
-                }
-            }
-        }
-    }
-
-    /// A finished service returns an adopted operation to its owner exactly
-    /// as it found it: still installed and unlinked, with the handback,
-    /// completion flags and deadline its owner's wait ended with. A minted
-    /// custody has nothing to return.
-    ///
-    /// # Safety
-    /// As [`Self::resume`].
-    pub unsafe fn return_to_owner<C: Copy + Send + Sync + zerocopy::FromZeros>(
-        self,
-        rec: &ZoneRecord<C>,
-    ) -> Result<(), ServiceCustodyError> {
-        let Self::Adopted(adopted) = self else {
-            return Ok(());
-        };
-        if rec.object.queue.load(Ordering::Acquire) != 0
-            || rec.installed_identity() != Some(adopted.identity)
-        {
-            return Err(ServiceCustodyError::Foreign);
-        }
-        rec.handback.store(adopted.handback, Ordering::Release);
-        rec.object
-            .expired
-            .store(adopted.completion, Ordering::Release);
-        rec.deadline.store(adopted.deadline, Ordering::Release);
-        Ok(())
     }
 }
 
@@ -5983,157 +5748,6 @@ mod host_tests {
     }
 
     const SERVICE_SEQUENCE: core::num::NonZeroU64 = core::num::NonZeroU64::new(41).unwrap();
-
-    /// #3247 (Codex P0-2): a native service that adopts an owner's expired,
-    /// interrupted operation parks through the production owner park, which
-    /// clears the record's handback and rewrites its completion flags. The
-    /// adopted resume gives the owner back the exact operation, its `Signal`
-    /// and its deadline marker, so its rerun settles them as if no service
-    /// had run.
-    #[test]
-    fn adopted_service_park_keeps_the_owners_interruption_and_expiry() {
-        let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
-        let rec = zone.record(record);
-        rec.handback
-            .store(Handback::Signal as u32, Ordering::Release);
-        let owner = rec.object_wait_census().unwrap();
-        let owner_deadline = rec.deadline();
-        let custody = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
-        let ServiceParkCustody::Adopted(adopted) = custody else {
-            panic!("an installed adapter operation is adopted, never minted: {custody:?}");
-        };
-        assert!(adopted.identity().is_installed_in(&owner));
-        assert_eq!(adopted.interrupted(), Some(Handback::Signal));
-        // SAFETY: the test owns the switched-in record.
-        let token = unsafe { custody.take(rec) }.unwrap();
-        assert_eq!(token.identity(), adopted.identity());
-        let guard = zone
-            .object_wait(key(2), &SpinForever, &|owned| {
-                let _ = owned.into_parts();
-            })
-            .unwrap();
-        guard
-            .park_owner_until(guard.snapshot(), record, token, 0, OwnerEntry::Exception)
-            .unwrap();
-        drop(guard);
-        zone.clear_current(SLOT);
-        assert_eq!(
-            rec.handback(),
-            None,
-            "the service park cleared the handback"
-        );
-        assert!(
-            !rec.object_wait_expired(),
-            "and rewrote the completion flags"
-        );
-        assert_eq!(notify(&zone, 2).0.queued, 1);
-        assert_eq!(
-            zone.switch_in_full(SLOT, &OwedPasses::new())
-                .unwrap()
-                .record,
-            record
-        );
-        // SAFETY: the test owns the switched-in record.
-        unsafe { custody.resume(rec) }.unwrap();
-        assert_eq!(
-            rec.handback(),
-            Some(Handback::Resumed),
-            "the service's own wake is what its completion reads"
-        );
-        // SAFETY: the test owns the switched-in record.
-        unsafe { custody.return_to_owner(rec) }.unwrap();
-        assert_eq!(rec.handback(), Some(Handback::Signal));
-        assert!(rec.object_wait_expired());
-        assert_eq!(rec.deadline(), owner_deadline, "and its deadline");
-        let census = rec.object_wait_census().unwrap();
-        assert_eq!(census.queue, 0);
-        assert_eq!(
-            (census.operation, census.operation_generation),
-            (owner.operation, owner.operation_generation),
-            "the owner's exact operation stays installed for its rerun"
-        );
-    }
-
-    /// #3247: the slot holds one operation. A minted custody cannot take its
-    /// token beside an installed one, an adopted custody cannot take or
-    /// resume anything but its exact operation, and a replay receipt or
-    /// another request's native token is never adopted.
-    #[test]
-    fn service_custody_refuses_a_second_token_beside_an_installed_one() {
-        let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
-        let rec = zone.record(record);
-        let minted =
-            ServiceParkCustody::Minted(OperationIdentity::native_service(record, SERVICE_SEQUENCE));
-        // SAFETY: the test owns the switched-in record.
-        assert_eq!(
-            unsafe { minted.take(rec) },
-            Err(ServiceCustodyError::Foreign),
-            "no second token beside the installed adapter operation"
-        );
-        assert!(
-            rec.has_adapter_operation(),
-            "the refusal leaves it installed"
-        );
-        let adopted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
-        // SAFETY: the test owns the switched-in record.
-        let token = unsafe { rec.take_object_operation() }.unwrap();
-        let other = OperationToken::new(token.index() + 1, token.generation()).unwrap();
-        // SAFETY: the test owns the switched-in record.
-        unsafe { rec.restore_object_operation(other) }.unwrap();
-        // SAFETY: the test owns the switched-in record.
-        assert_eq!(
-            unsafe { adopted.take(rec) },
-            Err(ServiceCustodyError::Foreign)
-        );
-        // SAFETY: the test owns the switched-in record.
-        assert_eq!(
-            unsafe { adopted.resume(rec) },
-            Err(ServiceCustodyError::Foreign)
-        );
-        // SAFETY: the test owns the switched-in record.
-        let _ = unsafe { rec.take_object_operation() }.unwrap();
-
-        // An empty slot mints this request's own tagged token, which the
-        // adapter decoder refuses and its resume consumes exactly once.
-        let minted = ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE).unwrap();
-        assert!(!minted.is_adopted());
-        // SAFETY: the test owns the switched-in record.
-        let token = unsafe { minted.take(rec) }.unwrap();
-        assert_eq!(token.kind(), OperationKind::NativeService);
-        assert!(OperationToken::new(token.index(), token.generation()).is_none());
-        // SAFETY: the test owns the switched-in record.
-        unsafe { rec.restore_object_operation(token) }.unwrap();
-        assert!(!rec.has_adapter_operation() && rec.has_owned_operation());
-        // A refused park's retained token is still this request's own.
-        assert_eq!(
-            ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE),
-            Ok(minted)
-        );
-        // Another request's token is broken custody, never adopted.
-        assert_eq!(
-            ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE.checked_add(1).unwrap()),
-            Err(ServiceCustodyError::Foreign)
-        );
-        // SAFETY: the test owns the switched-in record.
-        unsafe { minted.resume(rec) }.unwrap();
-        assert!(!rec.has_object_operation());
-        // SAFETY: the test owns the switched-in record.
-        assert_eq!(
-            unsafe { minted.resume(rec) },
-            Err(ServiceCustodyError::Foreign),
-            "consumed once"
-        );
-
-        let replay = OperationToken::metadata_request(17).unwrap();
-        // SAFETY: the test owns the switched-in record.
-        unsafe { rec.restore_object_operation(replay) }.unwrap();
-        assert_eq!(
-            ServiceParkCustody::decide(rec, record, SERVICE_SEQUENCE),
-            Err(ServiceCustodyError::Replay(OperationKind::Metadata))
-        );
-    }
 
     /// #2660: a record whose space refused its install parks on the release
     /// queue with its settled wait (operation, expiry, handback, result,

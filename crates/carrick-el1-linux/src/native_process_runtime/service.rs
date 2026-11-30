@@ -1405,18 +1405,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(None);
         };
         let resources = task.native_mut().resources_mut();
-        let Some(mut pending) = resources.pending_signal_deliveries.remove(&self.record) else {
+        let Some(pending) = resources.pending_signal_deliveries.remove(&self.record) else {
             return Ok(None);
         };
-        if let Some(operation) = pending.borrowed_operation.take() {
-            carrick_core::wait::restore_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                operation,
-            )
-            .map_err(|_| NativeProcessError::Stale)?;
-        }
         // A terminal cancellation outranks a delivery retained for its frame
         // supply (#3018). Replaying it would skip the fatal signal's own
         // selection and request again the supply the cancellation discards,
@@ -1485,7 +1476,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 return Err(NativeProcessError::Stale);
             };
-            let mut retained = Box::new(PendingSignalDelivery::new(
+            let retained = Box::new(PendingSignalDelivery::new(
                 expected_host,
                 sig,
                 info.take(),
@@ -1494,34 +1485,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 thread_blocked,
             ));
             // A caught signal's handler borrows execution while the wait it
-            // interrupted keeps its replay operation on the record. The frame
-            // copy's park needs the record's operation slot for its own
-            // service token, so the retained delivery holds the borrowed one
-            // until it reruns. Custody moves under the graph lock that
-            // publishes the delivery: a sibling's close then drops both
-            // together. An adapter's operation (an IPC pin) is not borrowed:
-            // its owner retires it, and the frame copy's service parks under
-            // it (`ServiceParkCustody::Adopted`, #3247).
-            let record = self.source.zone.record(self.record.id);
-            if record
-                .object_operation_kind()
-                .is_some_and(carrick_sched_core::object_wait::OperationKind::replays_syscall)
-            {
-                match carrick_core::wait::take_object_operation(
-                    self.source.zone,
-                    self.source.slot,
-                    record.identity(),
-                ) {
-                    Ok(operation) => retained.borrowed_operation = operation,
-                    Err(_) => {
-                        drop(graph);
-                        if let SignalCopyDeferral::Supply { fault, sequence } = deferral {
-                            self.service.cancel_copyout_fault(fault.address, sequence);
-                        }
-                        return Err(NativeProcessError::Stale);
-                    }
-                }
-            }
+            // interrupted keeps its operation (a replay receipt or an IPC
+            // pin) installed on the record: the frame copy's service parks
+            // by its link alone (#3368 P1), so nothing is borrowed.
             resources
                 .pending_signal_deliveries
                 .insert(self.record, retained);
