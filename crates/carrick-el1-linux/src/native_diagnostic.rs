@@ -94,7 +94,7 @@ pub(crate) fn fault_verdict(
     verdict: carrick_el1::fault::FaultVerdict,
 ) {
     emit(format_args!(
-        "fault-verdict esr={:#x} pc={:#x} far={:#x} mm={mm} native={native} code={:#x} verdict={verdict:?}",
+        "fault-verdict esr={:#x} pc={:#x} far={:#x} mm={mm} native={native} code={:#x}",
         frame.esr,
         frame.elr,
         frame.far,
@@ -138,10 +138,7 @@ mod tests {
         );
         assert_eq!(
             super::take(),
-            [
-                "fault-verdict esr=0x9200004f pc=0x401076 far=0x40000001 mm=3 native=true \
-                 code=0x90a verdict=CowRefused(Some(Executable))"
-            ]
+            ["fault-verdict esr=0x9200004f pc=0x401076 far=0x40000001 mm=3 native=true code=0x90a"]
         );
     }
 
