@@ -2946,6 +2946,13 @@ jobs:
       - macos-build
       - macos-unit-a
       - macos-unit-b
+      # The Linux host-unit shards gate ci-ok (#2809 step two): with the
+      # macOS jobs off they are the only lane that runs the host unit set,
+      # and a red unit test landed through the queue while they were
+      # advisory (#3430). Their own `if` skips drafts, which ci-ok reads as
+      # a pass.
+      - linux-unit-arm
+      - linux-unit-x86
       - macos-integration
       - cross-check-linux
       - kernel-linux-native
