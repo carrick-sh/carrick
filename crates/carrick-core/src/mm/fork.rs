@@ -698,6 +698,39 @@ fn undo_word<B: OwnerForkMmu, W: LiveDescriptorWords + ?Sized>(
     Ok(false)
 }
 
+/// Where an absent, unowned terminal (no valid output, no EL1 custody) sits
+/// in the parent's reservation root, which decides what a native child gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbsentTerminal {
+    /// Some parent mapping covers part of its span: the child inherits it.
+    Mapped,
+    /// No parent mapping covers it: it names nothing a child can see. On
+    /// AArch64 this is the root's sparse-arena PROT_NONE identity placeholder,
+    /// which only the root's host process ever replaces. A native child has
+    /// no such path, so it gets no terminal (a pristine span) and serves its
+    /// own mappings there in ring (#3408).
+    Unmapped,
+}
+
+fn covered_by_mapping(
+    mappings: &[Mapping],
+    base: u64,
+    span: u64,
+) -> Result<AbsentTerminal, ForkError> {
+    let end = base.checked_add(span).ok_or(ForkError::Invalid)?;
+    let first = mappings.partition_point(|mapping| mapping.range.end() <= base);
+    Ok(
+        if mappings
+            .get(first)
+            .is_some_and(|mapping| mapping.range.start() < end)
+        {
+            AbsentTerminal::Mapped
+        } else {
+            AbsentTerminal::Unmapped
+        },
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
     Keep,
@@ -958,7 +991,12 @@ pub fn copy_entry<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
         return Err(ForkError::Core);
     }
     if B::is_absent_unowned(descriptor) {
-        return Ok((descriptor, descriptor));
+        let span = 1u64 << SHIFTS[level];
+        let inherited = match covered_by_mapping(&scratch.mappings, va, span)? {
+            AbsentTerminal::Mapped => descriptor,
+            AbsentTerminal::Unmapped => 0,
+        };
+        return Ok((descriptor, inherited));
     }
     if B::is_retired(descriptor) {
         return Ok((descriptor, 0));
