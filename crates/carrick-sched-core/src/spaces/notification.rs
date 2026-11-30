@@ -457,6 +457,11 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
         release.publications =
             release_notifications(tickets, || release.unlock(), venue.waker, &completion);
         drop(release);
+        // `Selection` holds no resource; a caller that names it gets its edge
+        // after the unlock, out of this frame.
+        if causes.contains(&SpaceWaitCause::Selection) {
+            self.publish_selection_edge(venue);
+        }
     }
 
     pub fn observe(&self, cause: SpaceWaitCause) -> ObjectWaitSnapshot {
@@ -1213,7 +1218,8 @@ mod tests {
         }
         assert_eq!(
             core::mem::size_of_val(&zone.space_cause_waits),
-            5 * super::super::ADDRESS_SPACES
+            (SpaceWaitCause::ALL.len() - 1)
+                * super::super::ADDRESS_SPACES
                 * core::mem::size_of::<crate::object_wait::ObjectQueue>()
         );
         assert_eq!(core::mem::size_of::<super::super::SpaceEntry>(), 384);
