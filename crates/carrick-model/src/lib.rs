@@ -190,6 +190,8 @@ mod bank_window;
 #[cfg(any(test, feature = "std"))]
 pub mod explore;
 #[cfg(test)]
+mod fault_selection_custody;
+#[cfg(test)]
 mod host_signal_blocked_root;
 #[cfg(test)]
 mod kats;
