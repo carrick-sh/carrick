@@ -190,6 +190,31 @@
       "from": "carrick_vmm_kvm::kvm::KvmVcpu::fd",
       "to": "carrick_vmm_kvm::kvm::KvmVcpu::vcpu_fd",
       "issue": 2962
+    },
+    {
+      "from": "carrick_vmm_hvf::hvf_aarch64_engine::<HvpatchTaskOnlyEngineState as Drop>::drop",
+      "to": "carrick_aarch64::task_only::<Aarch64TaskOnlyEngineState<V> as Drop>::drop",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_vmm_hvf::hvf_aarch64_engine::<TaskOnlyNoExecutorAllocationGuard as Drop>::drop",
+      "to": "carrick_aarch64::task_only::<TaskOnlyNoExecutorAllocationGuard<V> as Drop>::drop",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState::activate_child",
+      "to": "carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<V>::activate_child",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_vmm_hvf::hvf_aarch64_engine::attach_task_only_engine",
+      "to": "carrick_aarch64::task_only::attach_task_only_engine",
+      "issue": 3368
+    },
+    {
+      "from": "carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine",
+      "to": "carrick_aarch64::task_only::detach_task_only_engine",
+      "issue": 3368
     }
   ],
   "authority_debt_admissions": [

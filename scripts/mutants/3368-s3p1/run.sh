@@ -10,6 +10,11 @@ LOG_DIR=${LOG_DIR:-$PWD/target/mutants/3368-s3p1}
 mkdir -p "$LOG_DIR"
 TO=crates/carrick-aarch64/src/task_only.rs
 CLI=crates/carrick-cli/src/hvpatch_carrier_cpu_attribution_profile.rs
+# carrick-cli builds only for its host's platform feature.
+case "$(uname -s)" in
+    Darwin) CLI_PLATFORM=platform-macos ;;
+    *) CLI_PLATFORM=platform-linux ;;
+esac
 git diff --quiet -- "$TO" "$CLI" || { echo "dirty sources"; exit 2; }
 fail=0
 # mutant NAME FILE OLD NEW TEST-NAME CARGO-TEST-ARGS...
@@ -41,5 +46,5 @@ mutant M3-method-frames-teardown "$CLI" \
     '(frame.contains("drop_in_place<") && frame.contains("Aarch64TaskOnlyEngineState<"))' \
     'frame.contains("Aarch64TaskOnlyEngineState<")' \
     task_only_state_drop_glue_is_teardown_and_its_methods_are_not \
-    -q -p carrick-cli --bin carrick
+    -q -p carrick-cli --bin carrick --no-default-features --features "$CLI_PLATFORM"
 exit $fail
