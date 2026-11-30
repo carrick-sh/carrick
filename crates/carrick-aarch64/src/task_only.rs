@@ -51,13 +51,16 @@ pub struct ExecutorAllocationCounts {
 /// tasks or registrations around the invariants this module keeps (the
 /// projection checks, the parked-slot order, the registration's cleanup).
 ///
-/// ```compile_fail
-/// let _ = carrick_aarch64::task_only::TaskOnlySeal(());
+/// The seal names its carrier, so a seal minted for one carrier's methods can
+/// never be passed to another's.
+///
+/// ```compile_fail,E0423
+/// let _ = carrick_aarch64::task_only::TaskOnlySeal::<()>(core::marker::PhantomData);
 /// ```
-pub struct TaskOnlySeal(());
+pub struct TaskOnlySeal<V>(std::marker::PhantomData<fn() -> V>);
 
-fn seal() -> TaskOnlySeal {
-    TaskOnlySeal(())
+fn seal<V>() -> TaskOnlySeal<V> {
+    TaskOnlySeal(std::marker::PhantomData)
 }
 
 /// The carrier half of task-only engine state.
@@ -106,15 +109,15 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     // ── Builders ────────────────────────────────────────────────────────────
 
     fn sibling_builder_services(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         builder: &Self::SiblingBuilder,
     ) -> Self::ThreadServices;
     fn process_builder_services(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         builder: &Self::ProcessBuilder,
     ) -> Self::ThreadServices;
     fn stage_process_builder_with_reservation(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         builder: &mut Self::ProcessBuilder,
         reserve: impl FnMut(
             usize,
@@ -125,99 +128,102 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     /// A sibling builder for the task currently loaded on this VM.
     fn loaded_sibling_builder(
         &self,
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
     ) -> Result<Self::SiblingBuilder, TrapError>;
     /// A sibling builder for a parked task.
     fn parked_sibling_builder(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         services: &Self::ThreadServices,
         parked: &Self::ParkedTask,
     ) -> Self::SiblingBuilder;
     /// Drop the builder's COW authority and identity: a birth template must
     /// not carry the parent's.
-    fn clear_sibling_builder_cow(_seal: TaskOnlySeal, builder: &mut Self::SiblingBuilder);
+    fn clear_sibling_builder_cow(_seal: TaskOnlySeal<Self>, builder: &mut Self::SiblingBuilder);
 
     // ── Carrier task rows ───────────────────────────────────────────────────
 
     fn prepare_sibling_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         identity: CarrierTaskIdentity,
         builder: Self::SiblingBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn prepare_shared_process_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         identity: CarrierTaskIdentity,
         shared_kernel_mm: u64,
         builder: Self::SiblingBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn prepare_process_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         identity: CarrierTaskIdentity,
         builder: Self::ProcessBuilder,
     ) -> Result<Self::PreparedCarrierTask, TrapError>;
     fn commit_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         prepared: Self::PreparedCarrierTask,
         directory: Arc<Self::CarrierTaskStateDirectory>,
     ) -> Result<Self::TaskOnlyBackend, TrapError>;
     fn abort_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         prepared: Self::PreparedCarrierTask,
     ) -> Result<(), TrapError>;
 
     // ── A committed row (no executor) ───────────────────────────────────────
 
     fn backend_custody(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
     ) -> Result<Self::CarrierCustody, TrapError>;
     fn custody_frame_cow_owner_inventory(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         custody: &Self::CarrierCustody,
     ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory>;
     fn backend_runtime_task(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
         page_tables: Stage1Authority,
         protections: UserMemoryAuthority,
     ) -> Result<Self::ParkedTask, TrapError>;
     fn backend_register_foreign_mm(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &mut Self::TaskOnlyBackend,
         task: &Self::ParkedTask,
     ) -> Result<(), TrapError>;
-    fn backend_unregister_foreign_mm(_seal: TaskOnlySeal, backend: &mut Self::TaskOnlyBackend);
+    fn backend_unregister_foreign_mm(
+        _seal: TaskOnlySeal<Self>,
+        backend: &mut Self::TaskOnlyBackend,
+    );
     fn backend_activate(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
     ) -> Result<(), TrapError>;
     fn backend_take_registration(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &mut Self::TaskOnlyBackend,
     ) -> Option<Self::TaskRegistration>;
     fn backend_bind_child_kernel(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &mut Self::TaskOnlyBackend,
         binding: Self::ChildKernelBinding,
     ) -> Result<(), TrapError>;
     fn backend_apply_inventory(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
         ) -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
     ) -> Result<(), TrapError>;
     fn backend_shares_another_process_inventory(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
     ) -> bool;
     fn backend_prepare_inventory_retirement(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError>;
     fn backend_apply_inventory_retirement(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         backend: &Self::TaskOnlyBackend,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
@@ -226,58 +232,61 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
 
     // ── A parked task and its registration ──────────────────────────────────
 
-    fn parked_mm_access(_seal: TaskOnlySeal, parked: &Self::ParkedTask) -> Self::MmAccessAuthority;
+    fn parked_mm_access(
+        _seal: TaskOnlySeal<Self>,
+        parked: &Self::ParkedTask,
+    ) -> Self::MmAccessAuthority;
     fn parked_authorities_match(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         parked: &Self::ParkedTask,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &Stage1Authority,
         protections: &UserMemoryAuthority,
     ) -> bool;
     fn parked_publish_pending_fork_frame_receipts(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         parked: &mut Self::ParkedTask,
     );
     fn parked_registration(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         parked: &Self::ParkedTask,
     ) -> Option<&Self::TaskRegistration>;
     fn parked_registration_mut(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         parked: &mut Self::ParkedTask,
     ) -> &mut Option<Self::TaskRegistration>;
 
     fn registration_shares_another_process_inventory(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         registration: &Self::TaskRegistration,
     ) -> bool;
     fn registration_prepare_inventory_retirement(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         registration: &Self::TaskRegistration,
         commit: carrick_hal::FrameInventoryCommit<()>,
     ) -> Result<(), TrapError>;
     fn registration_apply_inventory_retirement(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         registration: &Self::TaskRegistration,
         apply: impl FnOnce(
             carrick_hal::FrameInventoryCommit<()>,
         ) -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
     ) -> Result<(), TrapError>;
     fn registration_cleanup(
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         registration: Self::TaskRegistration,
     ) -> Result<(), TrapError>;
 
     // ── The executor's live task half ───────────────────────────────────────
 
     /// Exchange the executor's live task half with a parked one.
-    fn swap_live_task(&mut self, _seal: TaskOnlySeal, parked: &mut Self::ParkedTask);
-    fn publish_task_live_vcpu(&self, _seal: TaskOnlySeal);
-    fn clear_task_live_vcpu(&self, _seal: TaskOnlySeal);
-    fn live_task_mm_access(&self, _seal: TaskOnlySeal) -> Self::MmAccessAuthority;
+    fn swap_live_task(&mut self, _seal: TaskOnlySeal<Self>, parked: &mut Self::ParkedTask);
+    fn publish_task_live_vcpu(&self, _seal: TaskOnlySeal<Self>);
+    fn clear_task_live_vcpu(&self, _seal: TaskOnlySeal<Self>);
+    fn live_task_mm_access(&self, _seal: TaskOnlySeal<Self>) -> Self::MmAccessAuthority;
     fn live_task_authorities_match(
         &self,
-        _seal: TaskOnlySeal,
+        _seal: TaskOnlySeal<Self>,
         mm_access: &Self::MmAccessAuthority,
         page_tables: &Stage1Authority,
         protections: &UserMemoryAuthority,
@@ -286,10 +295,10 @@ pub unsafe trait Aarch64TaskOnlyCarrier: Aarch64Vmm<SiblingBuilder: Clone> {
     // ── The no-executor-allocation boundary ─────────────────────────────────
 
     /// This host thread's executor-local allocation counts.
-    fn current_thread_executor_allocations(_seal: TaskOnlySeal) -> ExecutorAllocationCounts;
+    fn current_thread_executor_allocations(_seal: TaskOnlySeal<Self>) -> ExecutorAllocationCounts;
     /// Count one task-only materialization (a carrier test hook; production
     /// carriers leave it empty).
-    fn note_task_only_materialization(_seal: TaskOnlySeal) {}
+    fn note_task_only_materialization(_seal: TaskOnlySeal<Self>) {}
 }
 
 // ─── Task-only engine state ──────────────────────────────────────────────────
