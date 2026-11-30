@@ -8110,7 +8110,7 @@ fn proc_regions_hides_the_mmap_arena_reservation_on_the_host_setup_lane() {
     )
     .into_vec();
     vmas.extend(semantic_vmas_from_boot_regions(
-        &[guest.clone()],
+        std::slice::from_ref(&guest),
         &[],
         layout,
         layout.heap_base,
