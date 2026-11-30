@@ -170,6 +170,19 @@ refused_in_ring:
     movb $0x55, (%r14)
     cmpb $0x55, (%r14)
     jne rw_bytes_failed
+#ifdef OWED_RETOUCH
+    /* #3312: the discard above left its range owed, and the touch above
+     * gave the page a new frame. An edit of that range settles the owed
+     * return now: the settlement returns only what the discard retired,
+     * never the page the touch supplied, and the new bytes survive. */
+    mov %r14, %rdi
+    mov $0x1000, %esi
+    mov $3, %edx
+    mov $78, %ebx
+    call protect
+    cmpb $0x55, (%r14)
+    jne rw_bytes_failed
+#endif
 
     /* Hint advice and a never-touched range return 0 without an effect. */
     mov %r14, %rdi

@@ -1,0 +1,91 @@
+/* #3312: a live native child discards touched private pages (MADV_DONTNEED
+ * leaves the range an owed return), touches part of the range again (new
+ * frames inside the owed range), then edits the range (mprotect settles the
+ * owed return) and exits with exit_group while a sibling thread still runs
+ * (the child MM retires). The parent stays live and waits. Linux keeps the
+ * new bytes and the discarded pages read zero.
+ *
+ * Exit status: 0 on success; 10+ a child stage failed; 1 a parent stage.
+ * Written against man pages only (madvise(2), mprotect(2), fork(2)).
+ */
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PAGE 4096UL
+#define PAGES 16UL
+#define ROUNDS 8
+#define CHILDREN 4
+
+static volatile int stop;
+static volatile unsigned long spins;
+
+static void *sibling(void *arg) {
+    (void)arg;
+    /* A live second thread of the child MM, on another CPU when one is free. */
+    while (!stop) {
+        spins++;
+        if ((spins & 1023) == 0)
+            (void)getpid();
+    }
+    return NULL;
+}
+
+static int child_rounds(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, sibling, NULL) != 0)
+        return 10;
+    for (int round = 0; round < ROUNDS; round++) {
+        unsigned char *map = mmap(NULL, PAGES * PAGE, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED)
+            return 11;
+        for (unsigned long page = 0; page < PAGES; page++)
+            map[page * PAGE] = (unsigned char)(0x40 + page);
+        if (madvise(map, PAGES * PAGE, MADV_DONTNEED) != 0)
+            return 12;
+        /* Touch the first half again: new frames inside the owed range. */
+        for (unsigned long page = 0; page < PAGES / 2; page++)
+            map[page * PAGE] = (unsigned char)(0x80 + page);
+        /* An edit of the owed range settles its return. */
+        if (mprotect(map, PAGES * PAGE, PROT_READ | PROT_WRITE) != 0)
+            return 13;
+        for (unsigned long page = 0; page < PAGES; page++) {
+            unsigned char want = page < PAGES / 2 ? (unsigned char)(0x80 + page) : 0;
+            if (map[page * PAGE] != want)
+                return 14;
+        }
+        if (munmap(map, PAGES * PAGE) != 0)
+            return 15;
+    }
+    /* exit_group with the sibling still running: the child MM retires. */
+    _exit(0);
+}
+
+int main(void) {
+    for (int child = 0; child < CHILDREN; child++) {
+        pid_t pid = fork();
+        if (pid < 0)
+            return 1;
+        if (pid == 0)
+            _exit(child_rounds());
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid)
+            return 1;
+        if (!WIFEXITED(status)) {
+            printf("child %d signaled %d\n", child, WTERMSIG(status));
+            return 1;
+        }
+        if (WEXITSTATUS(status) != 0) {
+            printf("child %d exited %d\n", child, WEXITSTATUS(status));
+            return 1;
+        }
+    }
+    printf("owed retouch ok\n");
+    return 0;
+}
