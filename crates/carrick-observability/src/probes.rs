@@ -6469,6 +6469,11 @@ mod real {
         /// EL1 trampoline), `kick_inject` (EL0 kick-path signal injections),
         /// `inject_at_el1` (carrick-vs-guest invariant violations — must be 0).
         fn kick__stats(_: u64, _: u64, _: u64) {}
+        /// A soft AArch64 seat handed its stage-2 borrow on with its
+        /// exclusive monitor open: the hand-off rule withheld it `deferred`
+        /// boundaries (its `CAP`) and then cut the guest's LDXR/STXR window,
+        /// so that STXR fails (#3392). `mpidr` is the seat's affinity.
+        fn soft__handoff__forced(_: u64, _: u64) {}
         /// A host syscall boundary found the EL1 current-task record of
         /// mailbox `slot` naming a thread or file table other than the one
         /// that trapped (`recorded_tid`/`recorded_table` vs `tid`/`table`):
@@ -8891,6 +8896,10 @@ mod real {
         carrick_usdt::kick__stats!(|| (el1_resumed, kick_inject, inject_at_el1));
     }
 
+    pub fn soft_handoff_forced(mpidr: u64, deferred: u64) {
+        carrick_usdt::soft__handoff__forced!(|| (mpidr, deferred));
+    }
+
     pub fn el1_task_record_stale(
         slot: u64,
         recorded_tid: u64,
@@ -10076,6 +10085,7 @@ mod stub {
     stub!(el1_zone_requeue_operation(slot: u32, syscall_exit: u32, record: u64));
     stub!(owed_kick_settle(pc: u64, pstate: u64, el0_state: u64));
     stub!(kick_stats(el1_resumed: u64, kick_inject: u64, inject_at_el1: u64));
+    stub!(soft_handoff_forced(mpidr: u64, deferred: u64));
     stub!(el1_task_record_stale(slot: u64, recorded_tid: u64, recorded_table: u64, tid: u64, table: u64));
     stub!(mem_watch(syscall_nr: u64, addr: u64, value: u64));
     stub!(sigaction_read(signum: i32, w0: u64, w1: u64, w2: u64, w3: u64));

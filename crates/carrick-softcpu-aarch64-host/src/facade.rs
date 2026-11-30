@@ -56,8 +56,8 @@ use carrick_mem::memory::{
 };
 use carrick_mmu_core::aarch64::PageTableError;
 use carrick_softcpu_aarch64::dispatch::{
-    AARCH64_RESIDENCY, DispatchCache, ExecuteBlock, RunControl, RunWork, SpawnExecutor, Stop,
-    run_controlled,
+    AARCH64_RESIDENCY, Controls, DispatchCache, ExecuteBlock, HandoffRule, RunControl, RunWork,
+    SpawnExecutor, Stop, Tenure, run_controlled,
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
@@ -1607,6 +1607,17 @@ impl VcpuKick for SoftKickHandle {
     }
 }
 
+/// The stage-2 hand-offs a soft vCPU served, how many of them its hand-off
+/// rule forced through an open exclusive monitor (each fires
+/// `carrick:soft-handoff-forced`, and its guest's STXR fails), and the block
+/// boundaries at which an open monitor withheld one (#3392).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffCensus {
+    pub handoffs: u64,
+    pub forced: u64,
+    pub withheld: u64,
+}
+
 /// Soft AArch64 vCPU implementing [`carrick_aarch64::Aarch64Vcpu`].
 pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     cpu: CpuState,
@@ -1630,6 +1641,9 @@ pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     max_quanta_per_exit: u64,
     work: RunWork,
     idle_parks: u64,
+    /// This vCPU's tenure of the stage-2 borrow, under its hand-off rule.
+    tenure: Tenure,
+    handoffs: HandoffCensus,
     /// The vCPU has run guest code. Until its first run it caches no
     /// translation: its stage-1 TLB model and block cache start empty.
     ran: bool,
@@ -1653,6 +1667,21 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     #[must_use]
     pub const fn idle_parks(&self) -> u64 {
         self.idle_parks
+    }
+
+    /// The stage-2 hand-offs this vCPU served across every `run`.
+    #[must_use]
+    pub const fn handoff_census(&self) -> HandoffCensus {
+        HandoffCensus {
+            withheld: self.tenure.withheld(),
+            ..self.handoffs
+        }
+    }
+
+    /// The hand-off rule this vCPU's runs keep the stage-2 borrow under.
+    #[must_use]
+    pub const fn handoff_rule(&self) -> HandoffRule {
+        self.tenure.rule()
     }
 
     /// Cross-thread kick handle interrupting this vCPU's own seat.
@@ -1680,6 +1709,7 @@ where
         self.sync_shared_overrides();
         let stage2_owner = Arc::clone(&self.stage2);
         let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+        self.tenure.acquire();
         let mut discarded = DispatchCache::default();
         let mut quanta = 0;
         while quanta < self.max_quanta_per_exit {
@@ -1699,7 +1729,10 @@ where
                 &mut self.executor,
                 BlockLimits::default(),
                 self.block_quantum,
-                &self.seat.control,
+                Controls {
+                    control: &self.seat.control,
+                    tenure: &mut self.tenure,
+                },
                 code,
             );
             self.work.accumulate(report.work);
@@ -1714,10 +1747,22 @@ where
                 // under the borrow. Giving the borrow up is a context
                 // switch, which may clear the local monitor (D1.7.2), and
                 // is not a quantum.
+                //
+                // The hand-off rule withholds a hand-off while the monitor is
+                // open, up to its `CAP`; one served with it open is forced.
                 Stop::Handoff => {
+                    self.handoffs.handoffs += 1;
+                    if self.monitor.is_open() {
+                        self.handoffs.forced += 1;
+                        carrick_kernel::probes::soft_handoff_forced(
+                            self.seat.mpidr,
+                            u64::from(self.tenure.deferred()),
+                        );
+                    }
                     self.monitor.clear();
                     drop(stage2);
                     stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+                    self.tenure.acquire();
                 }
                 // The WFI retired. It completes when the GIC asserts this
                 // PE's IRQ input, masked or not; until then the thread parks
@@ -1742,6 +1787,7 @@ where
                     self.idle_parks += 1;
                     self.seat.park(deadline);
                     stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+                    self.tenure.acquire();
                 }
                 Stop::Event {
                     event: Event::Hint(Hint::Wfe),
@@ -2269,6 +2315,20 @@ enum PendingAliasInventory {
     Committed(FrameInventoryCommit<()>),
 }
 
+/// The hand-off rule, with `Q` from `CARRICK_SOFT_AARCH64_HANDOFF_QUANTUM`
+/// when it is set to a positive block count: the knob the LL/SC contract's
+/// paired A/B measures (#3392).
+fn default_handoff_rule() -> HandoffRule {
+    let quantum = std::env::var("CARRICK_SOFT_AARCH64_HANDOFF_QUANTUM")
+        .ok()
+        .and_then(|value| value.parse::<NonZeroU64>().ok())
+        .unwrap_or(HandoffRule::DEFAULT_QUANTUM);
+    HandoffRule {
+        quantum,
+        ..HandoffRule::DEFAULT
+    }
+}
+
 fn default_handoff_cache<C: CodeFootprint>() -> Option<DispatchCache<C>> {
     (std::env::var_os("CARRICK_SOFT_AARCH64_HANDOFF_CACHE").as_deref()
         != Some(std::ffi::OsStr::new("0")))
@@ -2339,6 +2399,8 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             max_quanta_per_exit: DEFAULT_MAX_QUANTA_PER_EXIT,
             work: RunWork::default(),
             idle_parks: 0,
+            tenure: Tenure::new(default_handoff_rule()),
+            handoffs: HandoffCensus::default(),
             ran: false,
         }
     }
