@@ -18,7 +18,10 @@ restore() {
 trap restore EXIT
 
 witness() {
-    cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$1"
+    case "$1" in
+    arbiter::*) cargo test --locked -p carrick-softmmu --lib -- --exact "$1" ;;
+    *) cargo test --locked -p carrick-softcpu-aarch64-host --test soft_seats -- --exact "$1" ;;
+    esac
 }
 
 run_baseline() {
@@ -65,8 +68,13 @@ W5=a_host_borrow_kicks_the_seat_that_holds_the_run
 W6=a_host_stage2_write_kicks_the_running_seat_and_then_succeeds
 W7=an_sgi_to_the_sibling_wakes_only_the_sibling
 W8=two_spinning_seats_keep_handing_the_borrow_to_each_other
+U1=arbiter::tests::a_host_borrower_asks_the_running_holder_and_then_borrows
+U2=arbiter::tests::a_run_that_takes_the_borrow_while_another_waits_asks_itself
+U3=arbiter::tests::runs_take_the_borrow_in_ticket_order
+U4=arbiter::tests::one_thread_may_hold_two_arbiters_borrows
+U5=arbiter::tests::a_held_borrow_stays_nested_after_another_arbiters_release
 
-for w in W1 W2 W3 W4 W4B W5 W6 W7 W8; do
+for w in W1 W2 W3 W4 W4B W5 W6 W7 W8 U1 U2 U3 U4 U5; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -81,3 +89,8 @@ run_mutant M8 "$W4B" "left: (2147483663, 2147483664)"
 run_mutant M9 "$W2" "the spinning seat kept the stage-2 borrow"
 run_mutant M10 "$W8" "both spinning seats keep getting the borrow back"
 run_mutant M11 "$W7" "the SGI is not pending on its writer, before or after delivery"
+run_mutant M10 "$U2" "was never asked for the hand-off"
+run_mutant M5 "$U1" "running holder never saw request_handoff"
+run_mutant M12 "$U5" "re-borrowing the held arbiter waited for itself"
+run_mutant M13 "$W2" "a nested seat borrow on one thread"
+run_mutant M14 "$U4" "type annotations needed"

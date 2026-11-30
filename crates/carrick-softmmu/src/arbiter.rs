@@ -507,13 +507,26 @@ mod tests {
         let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(second.borrow_when_released());
         }));
-        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // A wait here would wait for this thread's own `held`: probe
-            // first, so a regression fails instead of hanging.
-            if first.try_borrow().is_none() {
-                drop(first.borrow_when_released());
+        // A regression waits here for this thread's own `held`, which
+        // nothing can release (the borrow is not `Send`): end the test
+        // binary loudly at the bound instead of hanging it.
+        let (done, watched) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if watched.recv_timeout(WAIT_BOUND) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // Straight to the stderr handle: the harness captures
+                // `eprintln!`, and an abort never prints what it captured.
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"re-borrowing the held arbiter waited for itself\n",
+                );
+                std::process::abort();
             }
+        });
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(first.borrow_when_released());
         }));
+        let _ = done.send(());
+        watchdog.join().unwrap();
         drop(held);
         assert!(other.is_ok(), "the second arbiter's borrow is not nesting");
         let message = nested
