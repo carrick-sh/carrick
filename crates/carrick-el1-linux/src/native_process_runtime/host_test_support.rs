@@ -4036,6 +4036,48 @@ mod anonymous_wait_cancellation_tests {
     /// `AdapterOperationIdentity`.
     #[test]
     fn irq_service_before_a_parked_anonymous_edit_keeps_the_edit() {
+        service_before_a_released_anonymous_edit(EditService::ExceptionWork);
+    }
+
+    /// #3368 P1, W-anon's syscall variant on x86: x86's production service
+    /// entry is `begin_host_file_call` (`x86-cpl0 linux_personality.rs`). A
+    /// host-file call made before the edit's replay (a signal handler's call
+    /// while the edit is held) begins a service on the record that holds the
+    /// edit, the x86-reachable route to the same refusal.
+    #[test]
+    fn syscall_service_before_a_parked_anonymous_edit_keeps_the_edit() {
+        service_before_a_released_anonymous_edit(EditService::HostFileCall);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EditService {
+        /// The shared `begin_service` with an exception-entry `CarrierWork`.
+        ExceptionWork,
+        /// The production x86 entry, `begin_host_file_call`.
+        HostFileCall,
+    }
+
+    /// A host-backed `lseek(3, 0, SEEK_CUR)`: a host-file call with no output.
+    fn lseek_record() -> Box<[u8]> {
+        use carrick_core_abi::host_file::{self, HostFileHeader, HostFileOp};
+        let mut record = vec![0; host_file::record_len(0, 0).unwrap()].into_boxed_slice();
+        host_file::encode(
+            &mut record,
+            HostFileHeader {
+                op: HostFileOp::Lseek,
+                table: [0; 3],
+                fd: 3,
+                flags: 0,
+                args: [0, 1, 0, 0],
+            },
+            &[],
+            0,
+        )
+        .unwrap();
+        record
+    }
+
+    fn service_before_a_released_anonymous_edit(kind: EditService) {
         use carrick_core_abi::service::{CarrierDemand, ServiceCell, ServiceOperation};
         use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry};
 
@@ -4135,14 +4177,32 @@ mod anonymous_wait_cancellation_tests {
                 .unwrap();
             // Host work lands before the replayed call: the exception-entry
             // CarrierWork service begins on the record that holds the edit.
-            let result = entry.begin_service(
-                ServiceOperation::CarrierWork {
-                    entry: OwnerEntry::Exception,
-                    demand: CarrierDemand::Work,
-                },
-                None,
-            );
-            let settled = entry.settle_service_exit(result);
+            let settled = match kind {
+                EditService::ExceptionWork => {
+                    let result = entry.begin_service(
+                        ServiceOperation::CarrierWork {
+                            entry: OwnerEntry::Exception,
+                            demand: CarrierDemand::Work,
+                        },
+                        None,
+                    );
+                    entry.settle_service_exit(result)
+                }
+                EditService::HostFileCall => {
+                    let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+                    entry.begin_host_file_call(
+                        lseek_record(),
+                        None,
+                        false,
+                        None,
+                        false,
+                        NativeServiceCall::new(
+                            carrick_guest_arch::NativeOrdinal::new(270),
+                            counters,
+                        ),
+                    )
+                }
+            };
             let shown = match &settled {
                 Ok(NativeResume::Left(None)) => "Ok(Left(None))".to_string(),
                 Ok(_) => "Ok(<resume other than Left(None)>)".to_string(),
@@ -4150,7 +4210,7 @@ mod anonymous_wait_cancellation_tests {
             };
             assert!(
                 matches!(settled, Ok(NativeResume::Left(None))),
-                "the exception's CarrierWork service must not quarantine the parked edit: {shown}"
+                "the {kind:?} service must not quarantine the parked edit: {shown}"
             );
             assert!(entry.take_run_failure().is_none());
             assert!(entry.take_handoff_receipt().is_some());
