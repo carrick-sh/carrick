@@ -100,8 +100,7 @@ operation_pred	crates/carrick-sched-core/src/lib.rs	publish	object_wait_census
 operation_pred	crates/carrick-sched-core/src/lib.rs	requires_native_entry	has_object_operation
 operation_pred	crates/carrick-sched-core/src/lib.rs	settle_claimed_handback	has_object_operation
 operation_pred	crates/carrick-sched-core/src/lib.rs	settle_vacated_handback	has_object_operation
-operation_pred	crates/carrick-sched-core/src/lib.rs	steal_from	object_operation_kind
-operation_pred	crates/carrick-sched-core/src/lib.rs	switch_in_full	object_operation_kind
+operation_pred	crates/carrick-sched-core/src/lib.rs	switch_in_result	object_operation_kind
 operation_pred	crates/carrick-sched-core/src/lib.rs	take_service_head	has_adapter_operation
 operation_pred	crates/carrick-sched-core/src/lib.rs	take_service_head_for_executor	has_adapter_operation
 operation_pred	crates/carrick-sched-core/src/lib.rs	write_census	object_wait_census
@@ -119,6 +118,8 @@ operation_pred	crates/carrick-sched-core/src/object_wait.rs	host_request_after_a
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	host_signal_on_a_woken_service_park_waits_for_its_owner[T]	object_wait_census
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	ipc_operation_slot_release_before_enrollment_cannot_park_stale_probe[T]	has_object_operation
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	needs_native_checkpoint	has_adapter_operation
+operation_pred	crates/carrick-sched-core/src/object_wait.rs	owner_operation_wake_refuses_a_service_parked_record[T]	installed_identity
+operation_pred	crates/carrick-sched-core/src/object_wait.rs	owner_operation_wake_refuses_a_service_parked_record[T]	object_wait_census
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	readiness_custody_two_threads	has_object_operation
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	readiness_lock_custody_rejects_foreign_domains_before_transfer[T]	has_object_operation
 operation_pred	crates/carrick-sched-core/src/object_wait.rs	restore_object_operation	has_object_operation
