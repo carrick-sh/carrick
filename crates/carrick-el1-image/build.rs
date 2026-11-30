@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), allow(clippy::expect_used, clippy::panic))]
 
 mod frame_budget;
+mod image_budget;
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -408,14 +409,21 @@ fn main() {
     }
 
     // Reuse the existing artifact inspection, with no additional host file
-    // access. Keep the report tied to the ABI's image limit.
-    let limit = carrick_el1_abi::EL1_IMAGE_SIZE.raw();
-    let headroom = limit
-        .checked_sub(image_size)
-        .expect("EL1 image exceeds the ABI image budget");
+    // access. Hold the image to the ABI's capacity less the ring image
+    // margin, under whichever feature set this build has (#3336).
+    let fit = image_budget::fit(
+        image_size,
+        carrick_el1_abi::EL1_IMAGE_SIZE.raw(),
+        image_budget::RING_IMAGE_MARGIN,
+    )
+    .unwrap_or_else(|error| panic!("EL1 image budget: {error}"));
     // Cargo warnings are visible in ordinary CI builds without `-vv`.
     println!(
-        "cargo:warning=EL1 image budget: {image_size} bytes loaded / {limit} bytes; {headroom} bytes headroom"
+        "cargo:warning=EL1 image budget: {} bytes loaded / {} bytes; {} bytes headroom (margin {})",
+        fit.loaded,
+        fit.capacity,
+        fit.headroom,
+        image_budget::RING_IMAGE_MARGIN
     );
 
     // Derive rerun-if-changed from the nested build's Makefile-style dep-info
