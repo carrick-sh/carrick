@@ -1306,25 +1306,31 @@ pub fn settle_detached_task_engine_declined_remainders(
 pub fn settle_detached_task_only_engine_declined_remainders(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    let parked = state.parked_task().lock();
-    let task = parked.as_ref().ok_or_else(|| {
-        TrapError::Hypervisor("detached task-only settlement has no parked task state".to_owned())
-    })?;
-    HvfVmState::settle_task_state_declined_lease_remainders(task).map(|_| ())
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only settlement has no parked task state".to_owned(),
+            )
+        })?;
+        HvfVmState::settle_task_state_declined_lease_remainders(task).map(|_| ())
+    })
 }
 
 pub fn retire_detached_task_only_engine(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached task-only retirement has no parked task state".to_owned())
-    })?;
-    HvfVmState::retire_task_state_process_mappings(task)?;
-    HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
-        TrapError::Hypervisor(
-            "detached task-only retirement produced no inventory commit".to_owned(),
-        )
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only retirement has no parked task state".to_owned(),
+            )
+        })?;
+        HvfVmState::retire_task_state_process_mappings(task)?;
+        HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only retirement produced no inventory commit".to_owned(),
+            )
+        })
     })
 }
 
@@ -1339,20 +1345,24 @@ pub fn retire_detached_task_only_engine_with_root_proof(
     ),
     TrapError,
 > {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached task-only retirement has no parked task state".to_owned())
-    })?;
-    let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
-        task,
-        (expected_root_base, expected_root_size),
-    )?;
-    let inventory = HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
-        TrapError::Hypervisor(
-            "detached task-only retirement produced no inventory commit".to_owned(),
-        )
-    })?;
-    Ok((inventory, proof))
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only retirement has no parked task state".to_owned(),
+            )
+        })?;
+        let proof = HvfVmState::retire_task_state_process_mappings_with_root_proof(
+            task,
+            (expected_root_base, expected_root_size),
+        )?;
+        let inventory =
+            HvfVmState::take_task_state_retirement_inventory(task).ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "detached task-only retirement produced no inventory commit".to_owned(),
+                )
+            })?;
+        Ok((inventory, proof))
+    })
 }
 
 /// Retire only the exact structural page-table backing for a final task whose
@@ -1364,11 +1374,14 @@ pub fn retire_detached_task_only_shared_root_with_proof(
     expected_root_base: u64,
     expected_root_size: u64,
 ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached task-only retirement has no parked task state".to_owned())
-    })?;
-    HvfVmState::retire_task_state_mm_root_only(task, (expected_root_base, expected_root_size))
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only retirement has no parked task state".to_owned(),
+            )
+        })?;
+        HvfVmState::retire_task_state_mm_root_only(task, (expected_root_base, expected_root_size))
+    })
 }
 
 /// The final shared-inventory owner may have a relocated bootstrap root,
@@ -1377,11 +1390,14 @@ pub fn retire_detached_task_only_shared_root_with_proof(
 pub fn retire_detached_task_only_shared_rootless_capacity(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached task-only retirement has no parked task state".to_owned())
-    })?;
-    HvfVmState::retire_task_state_shared_inventory_table_capacity(task)
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor(
+                "detached task-only retirement has no parked task state".to_owned(),
+            )
+        })?;
+        HvfVmState::retire_task_state_shared_inventory_table_capacity(task)
+    })
 }
 
 pub fn retire_detached_exec_predecessor(
@@ -1404,11 +1420,12 @@ pub fn retire_detached_exec_predecessor_with_root_proof(
 pub fn retire_detached_task_only_exec_predecessor(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
-    })?;
-    HvfVmState::retire_task_state_exec_predecessor(task)
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
+        })?;
+        HvfVmState::retire_task_state_exec_predecessor(task)
+    })
 }
 
 pub fn retire_detached_task_only_exec_predecessor_with_root_proof(
@@ -1416,14 +1433,15 @@ pub fn retire_detached_task_only_exec_predecessor_with_root_proof(
     expected_root_base: u64,
     expected_root_size: u64,
 ) -> Result<HvpatchMmRootRetirementProof, TrapError> {
-    let mut parked = state.parked_task().lock();
-    let task = parked.as_mut().ok_or_else(|| {
-        TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
-    })?;
-    HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
-        task,
-        (expected_root_base, expected_root_size),
-    )
+    state.with_parked_task(|parked| {
+        let task = parked.ok_or_else(|| {
+            TrapError::Hypervisor("detached exec cleanup has no parked task state".to_owned())
+        })?;
+        HvfVmState::retire_task_state_exec_predecessor_with_root_proof(
+            task,
+            (expected_root_base, expected_root_size),
+        )
+    })
 }
 
 pub fn cancel_dormant_task_engine(state: &mut HvpatchTaskEngineState) -> Result<(), TrapError> {
@@ -1433,11 +1451,12 @@ pub fn cancel_dormant_task_engine(state: &mut HvpatchTaskEngineState) -> Result<
 pub fn cancel_dormant_task_only_engine(
     state: &HvpatchTaskOnlyEngineState,
 ) -> Result<(), TrapError> {
-    let mut parked = state.parked_task().lock();
-    if let Some(task) = parked.as_mut() {
-        HvfVmState::retire_task_state_dormant_authority(task)?;
-    }
-    Ok(())
+    state.with_parked_task(|parked| {
+        if let Some(task) = parked {
+            HvfVmState::retire_task_state_dormant_authority(task)?;
+        }
+        Ok(())
+    })
 }
 pub fn split_initial_task_engine(
     engine: HvfAarch64Engine,
@@ -2665,9 +2684,14 @@ impl Aarch64Vmm for HvfAarch64Vmm {
     }
 }
 
-// SAFETY: every task-only type below is a task-owned shared authority, a carrier
-// directory row, or mapping metadata whose pointees the registration retains. None
-// carries a vCPU, mailbox binding, VM owner, or host-thread identity.
+// SAFETY: this is the argument of the former `unsafe impl Send for
+// HvpatchTaskOnlyEngineState`, over the same fields. Every task-only type below is
+// a task-owned shared authority (Arc), a carrier directory row, or mapping
+// metadata whose raw pointees the registration retains for the task's life. None
+// owns a vCPU, mailbox binding or claim, or the VM owner, or records a host
+// thread. `HvpatchThreadServices` holds the applevisor VM handle (Arc-backed and
+// usable from any thread) and the mailbox *allocator*, not a claim; `HvfTaskState`
+// holds the task's `LiveVcpuSlot`, a kick target any thread may read.
 unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm {
     type CarrierTaskStateDirectory = HvpatchCarrierTaskStateDirectory;
     type ChildKernelBinding = HvpatchChildKernelBinding;
@@ -3212,12 +3236,17 @@ mod task_only_materializer_tests {
             .nth(1)
             .and_then(|tail| tail.split("pub struct ExecutorAllocationCounts").next())
             .expect("exact child identity shape");
+        // The child binding is the HAL's child-kernel token, re-exported just
+        // before the carrier's directory key.
         let child_token_shape = include_str!("trap.rs")
-            .split("pub use carrick_hal::HvpatchChildKernelToken as HvpatchChildKernelBinding")
-            .nth(1)
-            .and_then(|tail| tail.split("struct HvpatchCarrierTaskStateKey").next())
+            .split("struct HvpatchCarrierTaskStateKey")
+            .next()
+            .and_then(|head| head.rsplit("pub use carrick_hal::").next())
             .expect("exact child kernel binding shape");
-        assert!(child_token_shape.contains("HvpatchChildKernelToken"));
+        assert!(
+            child_token_shape.starts_with("HvpatchChildKernelToken as HvpatchChildKernelBinding;"),
+            "child binding is not the HAL token: {child_token_shape}"
+        );
         for required in [
             "task_serial: u64",
             "thread_serial: u64",
