@@ -8,6 +8,7 @@ semantic_authority = [
   "The carrick-model soft_smp protocol (#3368 E1 S0, #3392): mandatory hand-off at block entry, executor conservation, no lost wake.",
 ]
 fixture = "carrick-softcpu-aarch64-host::soft_seats"
+scale_points = [2]
 rationale = "The soft carriers' seats serialise on one executor (the AArch64 soft carrier's stage-2 borrow, `carrick_softmmu::arbiter::SeatArbiter`). A run takes it in ticket order, a waiter (run or host borrower) asks its holder to hand it on at a block boundary, a run that takes it while anyone waits asks itself, and the nesting check is per arbiter. Its cost budget (hand-offs per LL/SC increment) lands with #3392's hand-off rule, which bounds it."
 structural_budgets = []
 
