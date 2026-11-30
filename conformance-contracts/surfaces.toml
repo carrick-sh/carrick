@@ -250,6 +250,8 @@ surfaces = [
   { path = "crates/carrick-el1-image/frame_budget_tests.rs", contract = "kernel.el1.ipc-fd-authority" },
   { path = "crates/carrick-el1-image/frame_budget_tests.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-el1-image/frame_budget_tests.rs", contract = "kernel.el1.thread-lifecycle" },
+  # Build-time ring image size rule shared by the EL1 and CPL0 image builders (#3336); no guest-visible behaviour.
+  { path = "crates/carrick-el1-image/image_budget.rs", contracts = [] },
   { path = "crates/carrick-el1-image/src/lib.rs", contract = "kernel.el1.ipc-two-process" },
   { path = "crates/carrick-el1-linux/src/aarch64_process.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-el1-linux/src/aarch64_process.rs", contract = "kernel.el1.fork-cow" },
