@@ -1224,12 +1224,39 @@ pub enum CowSupplyStep {
     Carrier,
     /// The root's transfer sequence is exhausted.
     Sequence,
-    /// The root refused the COW window.
-    Window,
+    /// The root refused the COW window, for the cause named: only
+    /// [`WindowCause::Fault`] is a guest fault (#3398 review P0-4).
+    Window(WindowCause),
     /// The CPU has no grant slot.
     Slot,
     /// The lane slot was not idle: its state and held selection's page.
     Publish { state: u64, held_page: u64 },
+}
+
+/// Why the root refused a COW supply window
+/// (`carrick_core::mm::fault::select_cow_supply_window`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowCause {
+    /// No mapping, or one that does not permit read-write: a guest fault.
+    Fault,
+    /// A fork is pending without this write's authority: contention.
+    Busy,
+    /// The operation's MM or incarnation differs from the locked root.
+    Stale,
+    /// Any other refusal.
+    Other,
+}
+
+impl WindowCause {
+    pub const fn of(error: carrick_core::mm::transaction::MmError) -> Self {
+        use carrick_core::mm::transaction::MmError;
+        match error {
+            MmError::Fault => Self::Fault,
+            MmError::Busy => Self::Busy,
+            MmError::Stale => Self::Stale,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl CowSupplyStep {
@@ -1241,7 +1268,7 @@ impl CowSupplyStep {
             Self::RootRefused => 3,
             Self::Carrier => 4,
             Self::Sequence => 5,
-            Self::Window => 6,
+            Self::Window(cause) => 6 | ((cause as u64) << 8),
             Self::Slot => 7,
             Self::Publish { state, held_page } => {
                 8 | ((state & 0xff) << 8) | ((held_page >> 12) << 16)
@@ -1761,8 +1788,8 @@ fn dispatch_classified_fault<
                             None,
                         ) {
                             Ok(window) => window,
-                            Err(_) => {
-                                at(CowSupplyStep::Window);
+                            Err(error) => {
+                                at(CowSupplyStep::Window(WindowCause::of(error)));
                                 return None;
                             }
                         };
