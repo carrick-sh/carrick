@@ -43,10 +43,26 @@ pub(in crate::cpl0_boot) struct PendingNativeExec {
     pub(in crate::cpl0_boot) root_generation: core::num::NonZeroU64,
     pub(in crate::cpl0_boot) payload: Vec<u8>,
 }
+/// A file-backed native fault, claimed and authenticated, whose selection
+/// came from the request's own reply slot: its file is read with custody
+/// released, then [`Cpl0HostCustody::finish_native_backing_file`] prepares
+/// the grant from that same selection. No CPU lane is read (#3398).
+pub(in crate::cpl0_boot) struct PendingNativeBackingFile {
+    ticket: ServiceTicket<Cpl0ServicePin>,
+    execution: GrantExecution,
+    key: ObjectWaitKey,
+    address: KernelVa,
+    window: PortalGrantWindow,
+}
 pub(in crate::cpl0_boot) enum NativeNoticeStep {
     Settled,
     HostFile(Box<PendingNativeHostFile>),
     Exec(Box<PendingNativeExec>),
+    /// Read `request`'s file with custody released, then finish `pending`.
+    BackingFile {
+        pending: Box<PendingNativeBackingFile>,
+        request: anonymous_owner::FileSupplyRequest,
+    },
 }
 
 impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
@@ -223,19 +239,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     pub(in crate::cpl0_boot) fn service_native_notice<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
-        file: Option<anonymous_owner::FileSupply>,
         native_entropy: NativeEntropyService,
     ) -> Result<NativeNoticeStep, TrapError> {
         let (mut ticket, execution, key) = self.claim_native_notice(lease)?;
-        let zone_pointer = self
-            .ram
-            .host_ptr(
-                META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
-                size_of::<X86Cpl0Zone>(),
-            )
-            .ok_or_else(|| fail("native service zone absent"))?;
-        // SAFETY: boot initializes this fixed aligned region, retained by custody.
-        let zone = unsafe { &*zone_pointer.cast::<X86Cpl0Zone>() };
         let mut owner_wait = None;
         let supplied = match ticket.request().operation {
             ServiceOperation::HostFile { payload, .. } => {
@@ -367,26 +373,24 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         if self.native_backing_pending.contains_key(&address) {
                             return Err(fail("native fault reply already retained"));
                         }
-                        match self.prepare_native_backing_grant(execution, window, file, reply)? {
-                            Ok(anonymous_owner::BackingPreparation::Prepared(pending)) => {
-                                self.native_backing_pending.insert(address, *pending);
-                                true
-                            }
-                            Ok(
-                                anonymous_owner::BackingPreparation::FilePastEnd
-                                | anonymous_owner::BackingPreparation::TablesExhausted,
-                            ) => false,
-                            // A peer published into the fault window or closed MM
-                            // release after this selection was staged. Report
-                            // `Supplied` with an empty reply slot so the ring
-                            // reruns user copy or fault resolution against live
-                            // descriptors instead of trapping the carrier (#2975 P0 7).
-                            Ok(anonymous_owner::BackingPreparation::Raced) => true,
-                            Err(wait) => {
-                                owner_wait = Some(wait);
-                                false
-                            }
+                        // A file-backed window's bytes are read with custody
+                        // released, from this same selection (#3398).
+                        if let Some(request) = self.file_supply_for_window(execution, window)? {
+                            return Ok(NativeNoticeStep::BackingFile {
+                                pending: Box::new(PendingNativeBackingFile {
+                                    ticket,
+                                    execution,
+                                    key,
+                                    address,
+                                    window,
+                                }),
+                                request,
+                            });
                         }
+                        let (supplied, wait) =
+                            self.native_backing_supplied(execution, window, None, address, reply)?;
+                        owner_wait = wait;
+                        supplied
                     }
                     // No physical supply was selected (including an inaccessible
                     // backing): the shared copyout owner returns EFAULT or prefix.
@@ -395,6 +399,61 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             _ => return Err(fail("unsupported CPL0 native service operation")),
         };
+        self.acknowledge_native_notice(lease, key, ticket, supplied, owner_wait)?;
+        Ok(NativeNoticeStep::Settled)
+    }
+
+    /// Prepare a selected backing window's grant into the request's reply
+    /// slot: whether the ring is told `Supplied`, or the owner wait it parks
+    /// on instead.
+    fn native_backing_supplied(
+        &mut self,
+        execution: GrantExecution,
+        window: PortalGrantWindow,
+        file: Option<anonymous_owner::FileSupply>,
+        address: KernelVa,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+    ) -> Result<(bool, Option<carrick_core_abi::PortalOwnerWait>), TrapError> {
+        Ok(
+            match self.prepare_native_backing_grant(execution, window, file, reply)? {
+                Ok(anonymous_owner::BackingPreparation::Prepared(pending)) => {
+                    self.native_backing_pending.insert(address, *pending);
+                    (true, None)
+                }
+                Ok(
+                    anonymous_owner::BackingPreparation::FilePastEnd
+                    | anonymous_owner::BackingPreparation::TablesExhausted,
+                ) => (false, None),
+                // A peer published into the fault window or closed MM
+                // release after this selection was staged. Report
+                // `Supplied` with an empty reply slot so the ring
+                // reruns user copy or fault resolution against live
+                // descriptors instead of trapping the carrier (#2975 P0 7).
+                Ok(anonymous_owner::BackingPreparation::Raced) => (true, None),
+                Err(wait) => (false, Some(wait)),
+            },
+        )
+    }
+
+    /// Answer a claimed native service: its owner wait, or whether it was
+    /// supplied, then wake any peer parked on this holder's release.
+    fn acknowledge_native_notice<I: CarrierCpuIo>(
+        &self,
+        lease: &StoppedCpuLease<'_, I>,
+        key: ObjectWaitKey,
+        ticket: ServiceTicket<Cpl0ServicePin>,
+        supplied: bool,
+        owner_wait: Option<carrick_core_abi::PortalOwnerWait>,
+    ) -> Result<(), TrapError> {
+        let zone_pointer = self
+            .ram
+            .host_ptr(
+                META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                size_of::<X86Cpl0Zone>(),
+            )
+            .ok_or_else(|| fail("native service zone absent"))?;
+        // SAFETY: boot initializes this fixed aligned region, retained by custody.
+        let zone = unsafe { &*zone_pointer.cast::<X86Cpl0Zone>() };
         let sink = self.carrier_zone_wake()?;
         let completion = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
             '_,
@@ -428,7 +487,41 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         if sink.take_undelivered().is_some() {
             return Err(fail("native service reschedule not delivered"));
         }
-        Ok(NativeNoticeStep::Settled)
+        Ok(())
+    }
+
+    /// Finish a file-backed native fault once its file was read with
+    /// custody released: prepare the grant from the selection the request's
+    /// reply slot carried, then acknowledge it (#3398).
+    pub(in crate::cpl0_boot) fn finish_native_backing_file<I: CarrierCpuIo>(
+        &mut self,
+        lease: &StoppedCpuLease<'_, I>,
+        pending: PendingNativeBackingFile,
+        file: anonymous_owner::FileSupply,
+    ) -> Result<(), TrapError> {
+        if self.physical_execution(lease)?.context != pending.execution.context {
+            return Err(fail("native backing file completion context changed"));
+        }
+        if self.native_backing_pending.contains_key(&pending.address) {
+            return Err(fail("native fault reply already retained"));
+        }
+        let pointer = self.native_service_pointer(
+            pending.execution.context,
+            pending.address,
+            size_of::<carrick_el1_abi::PortalGrantSlot>(),
+            align_of::<carrick_el1_abi::PortalGrantSlot>(),
+        )?;
+        // SAFETY: the ticket retains this authenticated isolated reply
+        // until ACK, then the ring's pending owner retains it to settlement.
+        let reply = unsafe { &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>() };
+        let (supplied, owner_wait) = self.native_backing_supplied(
+            pending.execution,
+            pending.window,
+            Some(file),
+            pending.address,
+            reply,
+        )?;
+        self.acknowledge_native_notice(lease, pending.key, pending.ticket, supplied, owner_wait)
     }
 
     pub(in crate::cpl0_boot) fn finish_native_host_file<I: CarrierCpuIo>(
