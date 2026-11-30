@@ -10,7 +10,7 @@
 #   IB3: an image past its capacity reads as a margin miss
 #        (`checked_sub` becomes `saturating_sub`): an_image_at_capacity_is_
 #        inside_the_margin_and_past_it_overlaps must fail.
-#   IB4: the margin is dropped to zero: the_margin_is_sixteen_kib must fail.
+#   IB4: the margin is halved to 8 KiB: the_margin_is_sixteen_kib must fail.
 # A mutant counts as killed only when a test result reads FAILED; a build
 # error is reported NOT RUN.
 set -euo pipefail
@@ -28,7 +28,7 @@ mutate() {
     IB2) replace '    if headroom < margin {' '    if headroom + 1 < margin {' "$2/$file" ;;
     IB3) replace '    let Some(headroom) = capacity.checked_sub(loaded) else {' \
         '    let Some(headroom) = Some(capacity.saturating_sub(loaded)) else {' "$2/$file" ;;
-    IB4) replace 'pub const RING_IMAGE_MARGIN: u64 = 16 * 1024;' 'pub const RING_IMAGE_MARGIN: u64 = 0;' "$2/$file" ;;
+    IB4) replace 'pub const RING_IMAGE_MARGIN: u64 = 16 * 1024;' 'pub const RING_IMAGE_MARGIN: u64 = 8 * 1024;' "$2/$file" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$2" diff --quiet; then
