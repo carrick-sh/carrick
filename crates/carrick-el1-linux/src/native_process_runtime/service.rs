@@ -497,6 +497,8 @@ pub(super) struct AdapterPreparation {
     pub service: ServiceOperation,
     pub sequence: Option<NonZeroU64>,
     pub identity: carrick_sched_core::object_wait::OperationIdentity,
+    /// The selected fault's reply, reserved before its copy selected.
+    pub reply: Option<Box<carrick_el1_abi::PortalGrantSlot>>,
 }
 
 #[derive(::core::clone::Clone, ::core::marker::Copy)]
@@ -531,7 +533,10 @@ enum ServicePayload<'a> {
     EntropyPreparation(EntropyPreparation),
     StagePrefix(RefusedStagePrefix<'a>),
     Copyout(OwnedCopyout<'a>),
-    Adapter,
+    /// A retained IPC operation's service, with the reply its copy reserved
+    /// before it selected (#3398 P0-3): an adapter fault never allocates
+    /// once a selection exists, so `Exhausted` cannot follow one.
+    Adapter(Option<Box<carrick_el1_abi::PortalGrantSlot>>),
     Exec(Box<[u8]>),
     HostFile(PendingHostFile<'a>),
     Entropy {
@@ -1401,7 +1406,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
         failure: NativeFailure,
     ) -> Result<NativeResume, NativeProcessError> {
-        self.adapter_ready = None;
+        self.abandon_adapter_preparation();
         let answer = self.retire_adapter_result(SyscallResult::new(failure.errno()))?;
         if let Some(saved) = self.control.take_forwarded_wait_mask() {
             self.control.init_blocked(saved);
@@ -1482,6 +1487,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     && member.expected_host == pending.expected_host
             }))
         .then_some(pending))
+    }
+
+    /// Drop an owed adapter preparation on an exit that will not publish
+    /// it, withdrawing its unbound selection from this CPU's lane (#3398
+    /// P0-3, the model's `Abandon`; `AbandonWithoutWithdraw` orphans it).
+    pub(super) fn abandon_adapter_preparation(&mut self) {
+        if let Some(preparation) = self.adapter_ready.take() {
+            self.cancel_unpublished_fault(preparation.service, preparation.sequence);
+        }
     }
 
     fn cancel_unpublished_fault(&self, operation: ServiceOperation, sequence: Option<NonZeroU64>) {
@@ -1629,6 +1643,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         operation: ServiceOperation,
         sequence: Option<NonZeroU64>,
         identity: carrick_sched_core::object_wait::OperationIdentity,
+        reply: Option<Box<carrick_el1_abi::PortalGrantSlot>>,
     ) -> Result<NativeResume, NativeProcessError> {
         let census = self
             .source
@@ -1647,7 +1662,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             operation,
             sequence,
             None,
-            ServicePayload::Adapter,
+            ServicePayload::Adapter(reply),
             ServiceCompletion::RetrySyscall,
         )
     }
@@ -2541,7 +2556,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Publish into the existing boxed pending owner before descending into
         // completion. Admission's payload/manifests and rollback locals must
         // unwind before a ready reply walks four descriptor-table levels.
-        let adapter = matches!(&payload, ServicePayload::Adapter);
         let prepared = match self.prepare_service_inner(
             operation,
             fault_sequence,
@@ -2555,15 +2569,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 PreparedService::Retired(result)
             }
             Ok(other) => other,
+            // Every exit that does not park withdraws an unbound selection,
+            // an adapter's contention included (#3398 P0-3, the model's
+            // `KeepOnBusy`): its rerun re-dispatches the retained IPC
+            // operation, whose copy selects again with a fresh sequence.
             Err(error) => {
-                if !(adapter
-                    && matches!(
-                        error,
-                        NativeProcessError::Busy | NativeProcessError::Exhausted
-                    ))
-                {
-                    self.cancel_unpublished_fault(operation, fault_sequence);
-                }
+                self.cancel_unpublished_fault(operation, fault_sequence);
                 return Err(error);
             }
         };
@@ -2628,6 +2639,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             &payload,
             ServicePayload::Copyin | ServicePayload::SignalFrame
         );
+        let mut reserved_reply = None;
         let (payload, copyout, adapter) = match payload {
             ServicePayload::Copyin | ServicePayload::SignalFrame => {
                 (ServicePayload::None, None, false)
@@ -2635,7 +2647,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             ServicePayload::Copyout(output) => {
                 (ServicePayload::None, Some(Box::new(output)), false)
             }
-            ServicePayload::Adapter => (ServicePayload::None, None, true),
+            ServicePayload::Adapter(reply) => {
+                reserved_reply = reply;
+                (ServicePayload::None, None, true)
+            }
             // A readiness set's carrier record (#1051): the set's IPC
             // operation stays retained on this record across the service,
             // exactly as an adapter's does, and the service parks under it.
@@ -2706,7 +2721,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ServicePayload::Copyout(_)
                 | ServicePayload::Copyin
                 | ServicePayload::SignalFrame
-                | ServicePayload::Adapter
+                | ServicePayload::Adapter(_)
                 | ServicePayload::EntropyPreparation(_)
                 | ServicePayload::ClockSample(_)
                 | ServicePayload::StagePrefix(_),
@@ -2870,9 +2885,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // (#3393) and, for a backing supply, the reply.
         let mut reply = match operation {
             ServiceOperation::Fault(_) if fault_sequence.is_some() => {
-                Some(PendingServiceReply::Fault(
-                    FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve()?.zeroed(),
-                ))
+                Some(PendingServiceReply::Fault(match reserved_reply.take() {
+                    Some(reply) => reply,
+                    // An adapter's copy reserves its reply before it selects.
+                    None if adapter => return Err(NativeProcessError::Stale),
+                    None => {
+                        FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve()?.zeroed()
+                    }
+                }))
             }
             ServiceOperation::Exec { .. } => Some(PendingServiceReply::Exec(
                 FallibleBox::<ExecSuccessorManifest>::try_reserve()?.zeroed(),
@@ -3105,7 +3125,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     _ => None,
                 };
                 self.retire_adapter_result(SyscallResult::new(0))?;
-                self.adapter_ready = None;
+                self.abandon_adapter_preparation();
                 if let Some(entry) = continuation {
                     // SAFETY: this admitted lane still owns the exact closing
                     // record and restores the terminal continuation published
