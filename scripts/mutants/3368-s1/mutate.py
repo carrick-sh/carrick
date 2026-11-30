@@ -243,6 +243,44 @@ MUTANTS = {
             "    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::MIN;\n",
         )
     ],
+    # #3409: a cross-seat SGI does not end the writer's launch.
+    "M26": [
+        (
+            DISPATCH,
+            "            if !cpu.sgi_writes.is_empty() {\n                break Stop::SgiSent;\n            }\n",
+            "",
+        )
+    ],
+    # The SGI stop returns `Kicked` to the engine (a guest kick IRQ).
+    "M27": [
+        (
+            FACADE,
+            "                Stop::SgiSent => {\n"
+            "                    spent += report.blocks;\n"
+            "                    if spent >= self.block_quantum {\n"
+            "                        quanta += 1;\n"
+            "                        spent = 0;\n"
+            "                    }\n"
+            "                }\n",
+            "                Stop::SgiSent => return Ok(Aarch64Exit::Kicked),\n",
+        )
+    ],
+    # The SGI stop is a context switch: it clears the exclusive monitor.
+    "M28": [
+        (
+            FACADE,
+            "                Stop::SgiSent => {\n                    spent += report.blocks;\n",
+            "                Stop::SgiSent => {\n                    self.monitor.clear();\n                    spent += report.blocks;\n",
+        )
+    ],
+    # The SGI stop ends the quantum's count: its blocks never carry.
+    "M29": [
+        (
+            FACADE,
+            "                    spent += report.blocks;\n",
+            "                    spent += 0;\n",
+        )
+    ],
 }
 
 

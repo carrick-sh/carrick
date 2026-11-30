@@ -333,6 +333,11 @@ pub enum Stop<E> {
     /// guest block boundary. Not a kick: the guest is owed nothing, so the
     /// owner gives up what it holds and runs on (#3392).
     Handoff,
+    /// The block before `cpu.pc` wrote `ICC_SGI1R_EL1` with a target set
+    /// that reaches another PE (`cpu.sgi_writes` holds it). The provider
+    /// routes it to the other seats before this PE runs another block, and
+    /// keeps what it holds: not a kick, not a hand-off (#3409).
+    SgiSent,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
     /// The first word of a block could not be fetched.
@@ -410,6 +415,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
         match self.stop {
             Stop::Kicked => write!(f, "stops at a host kick"),
             Stop::Handoff => write!(f, "stops to hand off at a block boundary"),
+            Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
             Stop::Event {
@@ -806,6 +812,11 @@ fn run_inner<X: ExecuteBlock>(
             break Stop::Budget;
         }
         if let Some(control) = control {
+            // An SGI to another PE is owed to it now (12.2.21), not when this
+            // launch ends: the next block waits until the provider routes it.
+            if !cpu.sgi_writes.is_empty() {
+                break Stop::SgiSent;
+            }
             if control.take(RunControl::KICK) {
                 break Stop::Kicked;
             }

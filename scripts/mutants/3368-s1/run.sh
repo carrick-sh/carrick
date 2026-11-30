@@ -80,8 +80,11 @@ U4=arbiter::tests::one_thread_may_hold_two_arbiters_borrows
 U5=arbiter::tests::a_held_borrow_stays_nested_after_another_arbiters_release
 U6=arbiter::tests::a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host
 U7=arbiter::tests::a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed
+W10=a_cross_seat_sgi_reaches_its_target_before_the_writers_next_block
+W11=a_cross_seat_sgi_keeps_the_writers_exclusive_monitor
+W12=a_guest_sending_sgis_without_end_still_meets_its_block_bound
 
-for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 D1 U1 U2 U3 U4 U5 U6 U7; do
+for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 W10 W11 W12 D1 U1 U2 U3 U4 U5 U6 U7; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -111,5 +114,9 @@ run_mutant M20 "$W3" "the spinning seat kept the stage-2 borrow"
 run_mutant M21 "$D1" "the hand-off waits for the run's quantum of blocks"
 run_mutant M22 "$W3" "round 2: each open window withheld the hand-off CAP times"
 run_mutant M25 "$W9" "handed the borrow on at most once per 256 blocks"
+run_mutant M26 "$W10" "vCPU 0's next block started before its SGI reached vCPU 1's seat"
+run_mutant M27 "$W10" "only the final kick ended vCPU 0's run, never its SGI stop"
+run_mutant M28 "$W11" "store-exclusive succeeded across its SGI stop"
+run_mutant M29 "$W12" "the SGI loop outran its run's block bound"
 # M23 and M24 die only on boot_probe's native-chain witnesses, which need
 # the aarch64 Linux host JIT: run them there with native-mutants.sh.
