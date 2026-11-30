@@ -2638,6 +2638,60 @@ pub(crate) fn owner_fork_child_has_live_private_cow_and_parent_stays_unchanged_o
     );
 }
 
+/// #3408: a root's sparse mmap arena keeps PROT_NONE identity placeholders,
+/// invalid untagged terminals at L1 and L2 that only the root's own host
+/// process ever replaces. A native child has no such path, so a placeholder no
+/// parent mapping covers must not reach the child: there the ring's backing
+/// probe reads it as a foreign block and the child's anonymous `mmap` over it
+/// left the ring as ENOSYS. The child gets no terminal (a pristine span); a
+/// terminal inside a parent mapping is inherited as before.
+#[test]
+fn owner_fork_child_inherits_no_unmapped_absent_terminal() {
+    // A live user block, then `PtOp::Invalidate`: VALID clear, nG set, the
+    // identity output retained.
+    const BLOCK: u64 = 1 | (1 << 6) | (3 << 8) | (1 << 10) | (1 << 53) | (1 << 54);
+    let placeholder = |va: u64| (va | BLOCK) & !1 | (1 << 11);
+    let region = Region::new();
+    let spaces = AddressSpaces::new();
+    let parent = admit(&region, &spaces, 77, ROOT, 2, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::new(1).unwrap(), region.table(), &spaces, &view);
+    let parent_tables = Tables::new(ROOT, IPA, 2);
+    // L1[2]: the 1 GiB above the test MM's tables; L2[64]: 128 MiB into the
+    // arena, past every mapping; L3[1]: the second page of the imported
+    // mapping `[VA, VA + 8 KiB)`, left invalid and untagged.
+    let gib = placeholder(2 << 30);
+    let two_mib = placeholder(VA + (64 << 21));
+    let mapped = (IPA + 4096) | (RW & !1);
+    parent_tables.words[512 + 2].store(gib, Ordering::Relaxed);
+    parent_tables.words[1024 + 64].store(two_mib, Ordering::Relaxed);
+    parent_tables.words[1536 + 1].store(mapped, Ordering::Relaxed);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let plan = portal.census_fork(request, &words, 0).unwrap();
+    let plan = portal
+        .prepare_fork(request, plan, &words, no_cow(), 0)
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
+    let child_word = |index: usize| child.words[index].load(Ordering::Acquire);
+    assert_eq!(child_word(512 + 2), 0, "unmapped 1 GiB placeholder");
+    assert_eq!(child_word(1024 + 64), 0, "unmapped 2 MiB placeholder");
+    assert_eq!(child_word(1536 + 1), mapped, "a mapped absent terminal");
+    // The parent keeps every word: its host process still owns the arena.
+    assert_eq!(parent_tables.words[512 + 2].load(Ordering::Acquire), gib);
+    assert_eq!(
+        parent_tables.words[1024 + 64].load(Ordering::Acquire),
+        two_mib
+    );
+    unpublished.abort(&portal, &words, 0).unwrap();
+}
+
 #[test]
 fn owner_fork_refuses_stale_unchanged_shared_leaf_during_custody() {
     let region = Region::new();

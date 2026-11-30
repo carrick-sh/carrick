@@ -450,6 +450,71 @@ mod fork_cow {
         }
     }
 
+    /// #3408, the x86 half: an absent, unowned terminal no parent mapping
+    /// covers (a not-present word that still records an output) reaches no
+    /// native child; one inside a parent mapping is inherited as before.
+    #[test]
+    fn x86_fork_child_inherits_no_unmapped_absent_terminal() {
+        use carrick_core::mm::fork::{ForkCensus, census_table};
+        let request = sample_request(1);
+        let words = TestMemory::new();
+        let [root, pdpt, pd] = [0x10_0000, 0x10_1000, 0x10_2000];
+        let flags = PRESENT | WRITE | USER;
+        words.store(root, pdpt | flags);
+        words.store(pdpt, pd | flags);
+        // PDPT[2]: a 1 GiB not-present huge word; PD[64] and PD[1]: 2 MiB
+        // ones. A mapping starts inside PD[1]'s span; another ends exactly
+        // where PD[64]'s begins, so it covers none of it.
+        let gib = (2 << 30) | WRITE | USER | HUGE;
+        let unmapped = (64 << 21) | WRITE | USER | HUGE;
+        let mapped = (1 << 21) | WRITE | USER | HUGE;
+        words.store(pdpt + 2 * 8, gib);
+        words.store(pd + 64 * 8, unmapped);
+        words.store(pd + 8, mapped);
+        let mapping = |start: u64| Mapping {
+            range: ReservationRange::new(start, start + 4096).unwrap(),
+            protection: ReservationProtection::READ_WRITE,
+            anonymous: true,
+            flags: ReservationNodeFlags::PRIVATE,
+            generation: ReservationGeneration::new(1).unwrap(),
+            host_backing: None,
+        };
+        let mappings = vec![mapping((1 << 21) + 4096), mapping((64 << 21) - 4096)];
+        let mut census = ForkCensus {
+            child: 0,
+            parent: 0,
+            live: 0,
+            custody: 0,
+        };
+        census_table::<X86Mmu, _, _>(&LinuxForkPolicy, &words, &mappings, root, 0, 0, &mut census)
+            .unwrap();
+        let mut scratch = ForkScratch::new(request, mappings.len()).unwrap();
+        scratch.mappings = mappings;
+        copy_table::<X86Mmu, _, _>(
+            &LinuxForkPolicy,
+            &words,
+            request,
+            &mut scratch,
+            ForkTableCursor {
+                table: root,
+                level: 0,
+                base: 0,
+                child_offset: 0,
+            },
+        )
+        .unwrap();
+        let mask = carrick_mmu_core::x86::descriptor_txn::ADDRESS;
+        let offset = |word: u64| ((word & mask) - request.child_tables.base) as usize / 8;
+        let child_pdpt = offset(scratch.child[0]);
+        let child_pd = offset(scratch.child[child_pdpt]);
+        assert_eq!(scratch.child[child_pdpt + 2], 0, "unmapped 1 GiB word");
+        assert_eq!(scratch.child[child_pd + 64], 0, "unmapped 2 MiB word");
+        assert_eq!(scratch.child[child_pd + 1], mapped, "a mapped absent word");
+        assert!(scratch.edits.is_empty(), "the parent keeps every word");
+        assert_eq!(scratch.child_used, census.child);
+        assert_eq!(census.custody, 0);
+    }
+
     #[test]
     fn x86_fork_clones_private_upper_branch_and_keeps_supervisor_sharing() {
         use carrick_core::mm::fork::{ForkCensus, census_table};
