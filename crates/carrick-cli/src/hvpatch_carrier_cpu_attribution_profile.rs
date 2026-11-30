@@ -724,7 +724,9 @@ fn classify_lifecycle_frame(frame: &str) -> Option<LifecycleClass> {
         || frame.contains("apply_inventory_retirement")
         || frame.contains("apply_detached_address_space_retirement")
         || frame.contains("apply_retirement_with_receipt")
-        || (frame.contains("drop_in_place<") && frame.contains("Aarch64TaskOnlyEngineState<"))
+        || (frame.contains("Aarch64TaskOnlyEngineState<")
+            && (frame.contains("drop_in_place<")
+                || frame.contains(" as core::ops::drop::Drop>::drop")))
         || frame.contains("begin_persistent_exit_sibling_drain")
     {
         return Some(LifecycleClass::Teardown);
@@ -2061,6 +2063,12 @@ mod tests {
         assert_eq!(
             classify_lifecycle_frame(
                 "core::ptr::drop_in_place<carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm>>+0x24 (in carrick)"
+            ),
+            Some(LifecycleClass::Teardown)
+        );
+        assert_eq!(
+            classify_lifecycle_frame(
+                "<carrick_aarch64::task_only::Aarch64TaskOnlyEngineState<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm> as core::ops::drop::Drop>::drop+0x30 (in carrick)"
             ),
             Some(LifecycleClass::Teardown)
         );
