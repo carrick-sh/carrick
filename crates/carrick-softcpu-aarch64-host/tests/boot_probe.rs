@@ -2122,11 +2122,15 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
         entry.ring_ready(),
         "the root's lifecycle and MM portal must be what the ring expects: {entry:?}"
     );
-    // The mapped control slot names the task loaded on the slot.
-    assert_eq!(
-        entry.control_visible_tid.map(u64::from),
-        Some(entry.task_tid),
-        "{entry:?}"
+    // The mapped control slot names the task loaded on the slot as its own
+    // PID namespace sees it (`ThreadControlSlot::visible_tid` is the
+    // namespace identity, as on HVF and x86 CPL0): the soft root boots in a
+    // private PID namespace and is TID 1 there (#3339), while `task_tid` is
+    // its internal kernel key, a different domain (#3377).
+    assert_eq!(entry.control_visible_tid, Some(1), "{entry:?}");
+    assert_ne!(
+        entry.task_tid, 1,
+        "the internal task key is not the namespace tid: {entry:?}"
     );
     assert_eq!(run.exit_code, 0);
     assert_eq!(run.stdout, b"dynamic glibc hello\n");
