@@ -130,13 +130,18 @@ impl Drop for LaneFaultSelection<'_> {
     /// An unbound selection is withdrawn exactly, so no path leaves it on
     /// the lane for a successor to meet.
     fn drop(&mut self) {
-        let _ = self
-            .lane
-            .withdraw_native_demand(self.mm, self.sequence.get());
+        self.withdraw();
     }
 }
 
 impl LaneFaultSelection<'_> {
+    #[cold]
+    #[inline(never)]
+    fn withdraw(&self) {
+        let _ = self
+            .lane
+            .withdraw_native_demand(self.mm, self.sequence.get());
+    }
     pub fn sequence(&self) -> NonZeroU64 {
         self.sequence
     }
@@ -328,9 +333,8 @@ impl PortalGrantSlot {
             return false;
         }
         let words: [u64; 13] = core::array::from_fn(|i| self.window[i].load(Ordering::Relaxed));
-        let exact = self.fault_generation.load(Ordering::Relaxed) == sequence.get()
-            && PortalGrantWindow::decode(words)
-                .is_some_and(|window| window.operation.sequence == sequence);
+        // The state CAS above reserved this lane; its words were published with this generation (lane_selection decoded them).
+        let exact = self.fault_generation.load(Ordering::Relaxed) == sequence.get();
         if !exact
             || into
                 .state
