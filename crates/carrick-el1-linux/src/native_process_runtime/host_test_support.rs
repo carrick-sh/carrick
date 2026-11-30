@@ -654,6 +654,18 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             NonZeroU64::MIN,
         ))
     }
+    fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+        #[cfg(test)]
+        {
+            TEST_FAULT_SLOT
+                .with(core::cell::Cell::get)
+                .map(|(slot, _)| slot)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
     #[cfg(test)]
     fn cancel_copyout_fault(&self, address: UserVa, sequence: NonZeroU64) {
         if let Some((slot, mm)) = TEST_FAULT_SLOT.with(core::cell::Cell::get)

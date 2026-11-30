@@ -991,6 +991,12 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             NonZeroU64::new(sequence)?,
         ))
     }
+    fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+        let layout = carrick_el1::isa::x86_kernel_layout();
+        // SAFETY: boot retains the initialized per-CPU selection portal.
+        let slots = unsafe { &*(layout.portal.raw() as *const MmPortalSlots) };
+        slots.grant(usize::from(self.slot.raw()))
+    }
     fn cancel_copyout_fault(&self, address: UserVa, sequence: NonZeroU64) {
         let layout = carrick_el1::isa::x86_kernel_layout();
         // SAFETY: boot retains the initialized per-CPU selection portal.

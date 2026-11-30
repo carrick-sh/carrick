@@ -7,6 +7,7 @@ use carrick_mmu_core::aarch64::descriptor_txn::{
 
 use carrick_mmu_core::live_descriptor_words::GrantRefusalTrace;
 
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::PortalGrantWindow;
@@ -109,6 +110,48 @@ impl Drop for CowSelectionLease<'_> {
         // Exact and reserved: a slot that no longer holds this selection is
         // left as it is.
         let _ = self.slot.take_cow_fault_selection(self.window);
+    }
+}
+
+/// A fault selection still on the publishing CPU's lane slot, named by its
+/// exact sequence. The only way to put it in a service request is
+/// [`Self::bind_into`], which moves it into the request's own reply slot: a
+/// parked request therefore never leaves a selection on a CPU lane, where a
+/// successor thread on that CPU would meet an occupied slot and a claim on
+/// another CPU would read the wrong lane (#3393, #3326).
+#[must_use = "a lane selection must be bound into its request or withdrawn"]
+pub struct LaneFaultSelection<'a> {
+    lane: &'a PortalGrantSlot,
+    mm: u64,
+    sequence: NonZeroU64,
+}
+
+impl Drop for LaneFaultSelection<'_> {
+    /// An unbound selection is withdrawn exactly, so no path leaves it on
+    /// the lane for a successor to meet.
+    fn drop(&mut self) {
+        let _ = self
+            .lane
+            .withdraw_native_demand(self.mm, self.sequence.get());
+    }
+}
+
+impl LaneFaultSelection<'_> {
+    pub fn sequence(&self) -> NonZeroU64 {
+        self.sequence
+    }
+    /// Move the selection into `reply`, the request's own slot. `None` when
+    /// the lane no longer holds this exact selection or the reply slot is not
+    /// empty: a broken invariant, since the publishing lane exclusively owns
+    /// its slot until its thread leaves the CPU.
+    pub fn bind_into(self, reply: &PortalGrantSlot) -> Option<NonZeroU64> {
+        if !self.lane.transfer_native_selection(reply, self.sequence) {
+            // Drop withdraws whatever exact selection the lane still holds.
+            return None;
+        }
+        let sequence = self.sequence;
+        core::mem::forget(self);
+        Some(sequence)
     }
 }
 
@@ -252,6 +295,59 @@ impl PortalGrantSlot {
             .or_else(|| self.pending_prepared_fault_selection(mm, address))
             .or_else(|| self.pending_fault_selection(mm, address))?;
         (generation == window.operation.sequence.get()).then_some(window.operation.sequence)
+    }
+    /// The selection this lane holds for `mm` stamped `sequence`, of any
+    /// kind, as custody its request can take (see [`LaneFaultSelection`]).
+    pub fn lane_selection(&self, mm: u64, sequence: NonZeroU64) -> Option<LaneFaultSelection<'_>> {
+        let state = self.state.load(Ordering::Acquire);
+        let window = PortalGrantWindow::decode(core::array::from_fn(|i| {
+            self.window[i].load(Ordering::Relaxed)
+        }))?;
+        (matches!(state, 3 | 4 | Self::PREPARED_SELECTION_STATE)
+            && self.fault_generation.load(Ordering::Relaxed) == sequence.get()
+            && window.operation.sequence == sequence
+            && window.operation.mm.raw() == mm)
+            .then_some(LaneFaultSelection {
+                lane: self,
+                mm,
+                sequence,
+            })
+    }
+    /// Move this lane's exact selection stamped `sequence` into `into`, the
+    /// fault request's own reply slot, leaving the lane empty. Both slots are
+    /// reserved while the words move, so neither a host intake nor a
+    /// successor publication can observe half a selection.
+    fn transfer_native_selection(&self, into: &PortalGrantSlot, sequence: NonZeroU64) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        if !matches!(state, 3 | 4 | Self::PREPARED_SELECTION_STATE)
+            || self
+                .state
+                .compare_exchange(state, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        let words: [u64; 13] = core::array::from_fn(|i| self.window[i].load(Ordering::Relaxed));
+        let exact = self.fault_generation.load(Ordering::Relaxed) == sequence.get()
+            && PortalGrantWindow::decode(words)
+                .is_some_and(|window| window.operation.sequence == sequence);
+        if !exact
+            || into
+                .state
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            self.state.store(state, Ordering::Release);
+            return false;
+        }
+        for (word, value) in into.window.iter().zip(words) {
+            word.store(value, Ordering::Relaxed);
+        }
+        into.fault_generation
+            .store(sequence.get(), Ordering::Relaxed);
+        into.state.store(state, Ordering::Release);
+        self.state.store(0, Ordering::Release);
+        true
     }
     /// Read-only diagnostic view of this lane slot: its protocol state, the
     /// stamped request generation and, when it decodes, the stamped window.
