@@ -31,14 +31,13 @@
 //!   cell's publication, the park). With admission free, the request is
 //!   published and the thread parks off its CPU. With it held, the reply box
 //!   drops with the selection in it, and the operation yields.
-//! - **`Redispatch(t)`** (`take_handoff_receipt` re-dispatching the
-//!   retained IPC operation after the yield): the copy runs again from
-//!   `Select`. The operation waits on the member admission's release
-//!   (enrol, probe once), the protocol this PR moves production to.
-//!   Production today yields and requeues at the head of the run queue with
-//!   no enrolment, and `try_reserve`'s `Exhausted` has no release event:
-//!   modelled as a bare retry, the explorer finds the unbounded reselect
-//!   loop (sequence-bound) while the holder keeps admission.
+//! - **`Redispatch(t)`**: the retained IPC copy runs again from `Select`
+//!   after the member wait releases admission. Production requeues the
+//!   record at the head of the run queue on member-wait contention. This
+//!   wait belongs to that same record: its owner checkpoint consumes the
+//!   completed service before re-dispatching the copy. The model represents
+//!   the release as a prerequisite to re-dispatch. It abstracts over the
+//!   scheduler handoff and the separate `try_reserve` exhaustion path.
 //! - **`Abandon(t)`** from `Selected` or `Bound`: `exit_group` or exec
 //!   (`retire_adapter_failure`, `settle_closing_adapter_operation`), a close
 //!   during preparation (`PreparedService::Retired`), or the abort after
@@ -96,10 +95,11 @@
 //! - `ReleaseTwice` (a reply exit that lowers the count again, the host take
 //!   and the ring's drop both counting one selection): the count underflows
 //!   while a sibling's selection is still bound, and the gate opens over it.
-//! - `YieldWithoutEnrol` (production's `yield_service_checkpoint` today):
-//!   the yielded operation reruns while admission is still held, with no
-//!   enrolment, so each rerun mints a new sequence: the unbounded reselect
-//!   loop dies on `sequence-bound`. Production must enrol.
+//! - `YieldWithoutEnrol`: re-dispatch skips the release prerequisite, so
+//!   each rerun while admission is held mints a new sequence until the
+//!   explorer hits `sequence-bound`. For production's same-record service
+//!   wait, consuming the completed service at the owner checkpoint enforces
+//!   that prerequisite.
 //!
 //! The liveness verdict is bounded honestly. Every op consumes a one-shot
 //! budget or advances a phase, so the graph has no cycles. "Every thread
