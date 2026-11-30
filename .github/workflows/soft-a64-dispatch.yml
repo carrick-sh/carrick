@@ -14,7 +14,8 @@ name: Soft aarch64 on demand
 #   [-f filter=<test name>] [-f ignored=false] [-f mutants=<script>]. `mutants`
 #   names a mutant runner under scripts/mutants/ (for example
 #   scripts/mutants/3368-s1/native-mutants.sh) that runs after the tests on the
-#   same host; it must refuse a dirty tree and restore it on exit. The
+#   same host, even when the tests failed; it must refuse a dirty tree and
+#   restore it on exit. The
 #   workflow definition comes
 # from the dispatched branch (main); the code under test, including the
 # repository's local actions and scripts/ci, comes from `ref`.
@@ -114,7 +115,7 @@ jobs:
           fi
           exit "$status"
       - name: Mutant runner
-        if: ${{ inputs.mutants != '' }}
+        if: ${{ always() && inputs.mutants != '' }}
         env:
           MUTANTS: ${{ inputs.mutants }}
         run: |
