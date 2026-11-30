@@ -8,31 +8,27 @@
 
 //! Persistent executor backend abstractions and HVPatch hardware executor implementation.
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use parking_lot::Mutex;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use carrick_hal::ThreadedEngine;
 
 use carrick_fatal::carrick_fatal;
 
 #[path = "residency.rs"]
 pub mod residency;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::binding::HvpatchQuantumControl;
 use crate::trap::TrapError;
 use crate::vcpu_loop::executor::binding::{ExecutorSubmissionContext, PersistentTaskBinding};
 use crate::vcpu_loop::executor::settlement::{
     ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError, RunnableTask, SavedRunnable,
 };
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_aarch64::persistent::{Aarch64ExecutorFactory, Aarch64PersistentCarrier};
+use carrick_aarch64::task_only::Aarch64TaskOnlyEngineState;
+use carrick_aarch64::{Aarch64EngineCore, Aarch64TaskEngineState};
 use carrick_kernel::kernel::objects::MigratableTaskState;
 use carrick_kernel::kernel::objects::{
     ExecutionFailure, ExecutionGeneration, ExecutorId, ThreadExecutionLease, ThreadKey,
@@ -82,10 +78,10 @@ pub mod native_terminal_test_control {
         }
     }
 
-    pub(super) fn saved(
+    pub(super) fn saved<V: Aarch64PersistentCarrier>(
         thread: ThreadKey,
         binding: &crate::vcpu_loop::continuation::HvpatchTaskBinding,
-        engine: &mut carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Engine,
+        engine: &mut Aarch64EngineCore<V>,
     ) -> Result<(), TrapError> {
         let Some(probe) = ARMED.lock().clone() else {
             return Ok(());
@@ -164,17 +160,16 @@ pub mod terminal_save_test_control {
             ARMED.lock().take()
         }
 
-        pub(crate) fn prepare(
+        pub(crate) fn prepare<V: Aarch64PersistentCarrier>(
             &self,
-            lifecycle: &carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm,
-            vcpu: &mut carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vcpu,
+            lifecycle: &V,
+            vcpu: &mut V::Vcpu,
             binding: &crate::vcpu_loop::continuation::HvpatchTaskBinding,
         ) -> Result<(), TrapError> {
             let process_root = binding.stage1_ttbr0().ok_or_else(|| {
                 TrapError::Hypervisor("terminal save probe lacks process root".into())
             })?;
-            let maintenance_root =
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::carrier_maintenance_ttbr(lifecycle)?;
+            let maintenance_root = V::carrier_maintenance_ttbr(lifecycle)?;
             // EL1 may already have vacated them. Install the still-owned task
             // root so omitting either production cleanup write is observable.
             vcpu.set_sys_reg(SysReg::Ttbr0, process_root)?;
@@ -183,14 +178,14 @@ pub mod terminal_save_test_control {
             observation.process_root = process_root;
             observation.maintenance_root = maintenance_root;
             if self.fail_second_write {
-                carrick_vmm_hvf::hvf_aarch64_engine::fail_terminal_save_second_write_for_test(vcpu);
+                V::fail_terminal_save_second_write_for_test(vcpu)?;
             }
             Ok(())
         }
 
-        pub(crate) fn before_publication(
+        pub(crate) fn before_publication<V: Aarch64PersistentCarrier>(
             &self,
-            vcpu: &carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vcpu,
+            vcpu: &V::Vcpu,
             failed: bool,
             binding: &crate::vcpu_loop::continuation::HvpatchTaskBinding,
         ) {
@@ -202,7 +197,7 @@ pub mod terminal_save_test_control {
                 .map(|(a, b)| [a, b]);
             observation.cleanup_failed = failed;
             observation.backend_unpublished = binding
-                .inspect_backend::<HvpatchTaskEngineBindingState, _>(|_| Ok(()))
+                .inspect_backend::<HvpatchTaskEngineBindingState<V>, _>(|_| Ok(()))
                 .is_err();
         }
 
@@ -232,25 +227,26 @@ pub mod terminal_save_test_control {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvpatchPersistentExecutorFactory {
-    authority: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchPersistentExecutorFactoryAuthority,
-    lifecycle_mappings: Option<
-        Arc<
-            crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings<
-                carrick_vmm_hvf::metadata_grant::CarrierMetadataAccess,
-            >,
-        >,
-    >,
+type ExecutorLifecycleMappings<V> = crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings<
+    <<V as Aarch64PersistentCarrier>::ExecutorFactoryAuthority as Aarch64ExecutorFactory<V>>::MetadataAccess,
+>;
+
+pub(crate) struct HvpatchPersistentExecutorFactory<V: Aarch64PersistentCarrier> {
+    authority: V::ExecutorFactoryAuthority,
+    lifecycle_mappings: Option<Arc<ExecutorLifecycleMappings<V>>>,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl HvpatchPersistentExecutorFactory {
-    pub(crate) fn new(
-        authority: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchPersistentExecutorFactoryAuthority,
-    ) -> Self {
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    expect(
+        dead_code,
+        reason = "the soft carrier instantiates it in S3-P2 (#3368)"
+    )
+)]
+impl<V: Aarch64PersistentCarrier> HvpatchPersistentExecutorFactory<V> {
+    pub(crate) fn new(authority: V::ExecutorFactoryAuthority) -> Self {
         let lifecycle_mappings = authority.reservation_metadata_access().map(|access| {
-            Arc::new(crate::vcpu_loop::thread_lifecycle::carrier_lifecycle_mappings(access))
+            Arc::new(crate::vcpu_loop::thread_lifecycle::carrier_lifecycle_mappings::<V>(access))
         });
         Self {
             authority,
@@ -259,10 +255,9 @@ impl HvpatchPersistentExecutorFactory {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct HvpatchResidentTaskRecord {
+struct HvpatchResidentTaskRecord<V: Aarch64PersistentCarrier> {
     thread: ThreadKey,
-    binding: std::sync::Weak<crate::vcpu_loop::continuation::HvpatchTaskBinding>,
+    binding: std::sync::Weak<<HvpatchPersistentExecutor<V> as PersistentExecutor>::TaskBinding>,
     metadata: carrick_aarch64::Aarch64ResidentTaskMetadata,
     /// The stage-1 invalidation the task's last syscall owes to its return
     /// (`carrick_aarch64::resume_invalidation`): issued as it resumes when
@@ -270,39 +265,30 @@ struct HvpatchResidentTaskRecord {
     owed_invalidation: Option<carrick_aarch64::resume_invalidation::ResumeInvalidation>,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvpatchPersistentExecutor {
+pub(crate) struct HvpatchPersistentExecutor<V: Aarch64PersistentCarrier> {
     executor_id: ExecutorId,
-    lifecycle: Option<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm>,
-    vcpu: Option<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vcpu>,
-    current: Option<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Engine>,
+    lifecycle: Option<V>,
+    vcpu: Option<V::Vcpu>,
+    current: Option<Aarch64EngineCore<V>>,
     binding: Option<Arc<crate::vcpu_loop::continuation::HvpatchTaskBinding>>,
     cow_invalidation_observer: Option<crate::hvpatch::CowInvalidationObserver>,
-    loaded_task_only: Option<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState>,
+    loaded_task_only: Option<Aarch64TaskOnlyEngineState<V>>,
     receipt: ExecutorCpuReceipt,
-    raw_vcpu_id: u64,
-    owner_thread_port: u32,
+    vcpu_identity: V::VcpuIdentity,
+    owner_token: V::OwnerToken,
     residency_generation: ResidencyGeneration,
-    resident_task: Option<HvpatchResidentTaskRecord>,
+    resident_task: Option<HvpatchResidentTaskRecord<V>>,
     /// The guest CPU the executor is bound to, as last noted.
     bound_cpu: Option<u32>,
     // Released after the vCPU and every resident guest reference.
-    lifecycle_mappings: Option<
-        Arc<
-            crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings<
-                carrick_vmm_hvf::metadata_grant::CarrierMetadataAccess,
-            >,
-        >,
-    >,
+    lifecycle_mappings: Option<Arc<ExecutorLifecycleMappings<V>>>,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct HvpatchResidencyHandle {
     residency: Mutex<Option<TaskCpuResidency>>,
     condvar: parking_lot::Condvar,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl HvpatchResidencyHandle {
     pub(crate) fn new(residency: Option<TaskCpuResidency>) -> Self {
         Self {
@@ -398,34 +384,31 @@ impl HvpatchResidencyHandle {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) struct HvpatchTaskEngineBindingState {
-    payload: HvpatchTaskEngineBindingPayload,
+pub(crate) struct HvpatchTaskEngineBindingState<V: Aarch64PersistentCarrier> {
+    payload: HvpatchTaskEngineBindingPayload<V>,
     residency: Arc<HvpatchResidencyHandle>,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-enum HvpatchTaskEngineBindingPayload {
-    Resident(Box<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskEngineState>),
-    TaskOnly(Box<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState>),
+enum HvpatchTaskEngineBindingPayload<V: Aarch64PersistentCarrier> {
+    Resident(Box<Aarch64TaskEngineState<V>>),
+    TaskOnly(Box<Aarch64TaskOnlyEngineState<V>>),
     #[cfg(test)]
     Test,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl HvpatchTaskEngineBindingState {
+impl<V: Aarch64PersistentCarrier> HvpatchTaskEngineBindingState<V> {
     pub(crate) fn thread_birth_template(
         &mut self,
         cpu: &carrick_hal::threaded::GuestCpuState,
-    ) -> Result<Option<crate::vcpu_loop::thread_adoption::BackendBirthTemplate>, TrapError> {
+    ) -> Result<Option<crate::vcpu_loop::thread_adoption::BackendBirthTemplate<V>>, TrapError> {
         match &mut self.payload {
             HvpatchTaskEngineBindingPayload::Resident(state) => {
                 carrick_aarch64::task_only::resident_thread_birth_template(state, cpu).map(
                     |template| {
                         Some(
-                            crate::vcpu_loop::thread_adoption::BackendBirthTemplate::Hvf(Box::new(
-                                template,
-                            )),
+                            crate::vcpu_loop::thread_adoption::BackendBirthTemplate::Carrier(
+                                Box::new(template),
+                            ),
                         )
                     },
                 )
@@ -433,7 +416,7 @@ impl HvpatchTaskEngineBindingState {
             HvpatchTaskEngineBindingPayload::TaskOnly(state) => {
                 state.thread_birth_template().map(|template| {
                     Some(
-                        crate::vcpu_loop::thread_adoption::BackendBirthTemplate::Hvf(Box::new(
+                        crate::vcpu_loop::thread_adoption::BackendBirthTemplate::Carrier(Box::new(
                             template,
                         )),
                     )
@@ -460,18 +443,14 @@ impl HvpatchTaskEngineBindingState {
         }
     }
 
-    pub(crate) fn initial(
-        state: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskEngineState,
-    ) -> Self {
+    pub(crate) fn initial(state: Aarch64TaskEngineState<V>) -> Self {
         Self {
             payload: HvpatchTaskEngineBindingPayload::Resident(Box::new(state)),
             residency: Arc::new(HvpatchResidencyHandle::new(None)),
         }
     }
 
-    pub(crate) fn task_only(
-        state: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState,
-    ) -> Self {
+    pub(crate) fn task_only(state: Aarch64TaskOnlyEngineState<V>) -> Self {
         Self {
             payload: HvpatchTaskEngineBindingPayload::TaskOnly(Box::new(state)),
             residency: Arc::new(HvpatchResidencyHandle::new(None)),
@@ -502,7 +481,7 @@ impl HvpatchTaskEngineBindingState {
             HvpatchTaskEngineBindingPayload::Resident(state) => {
                 let (commit, root_receipt) = match root_ticket {
                     Some(ticket) => {
-                        let (commit, proof) = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_engine_with_root_proof(
+                        let (commit, proof) = V::retire_detached_task_engine_with_root_proof(
                             state,
                             ticket.base(),
                             ticket.size(),
@@ -514,17 +493,12 @@ impl HvpatchTaskEngineBindingState {
                         })?;
                         (commit, Some(receipt))
                     }
-                    None => (
-                        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_engine(state)?,
-                        None,
-                    ),
+                    None => (V::retire_detached_task_engine(state)?, None),
                 };
                 apply_commit(commit)?;
                 // The applied retirement may have emptied the population of a
                 // lease an earlier retirement declined; finalize it now.
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::settle_detached_task_engine_declined_remainders(
-                    state,
-                )?;
+                V::settle_detached_task_engine_declined_remainders(state)?;
                 Ok(root_receipt)
             }
             HvpatchTaskEngineBindingPayload::TaskOnly(state) => {
@@ -552,7 +526,7 @@ impl HvpatchTaskEngineBindingState {
                     );
                     return match root_ticket {
                         Some(ticket) => {
-                            let proof = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_shared_root_with_proof(
+                            let proof = V::retire_detached_task_only_shared_root_with_proof(
                                 state,
                                 ticket.base(),
                                 ticket.size(),
@@ -564,14 +538,14 @@ impl HvpatchTaskEngineBindingState {
                             })
                         }
                         None => {
-                            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_shared_rootless_capacity(state)?;
+                            V::retire_detached_task_only_shared_rootless_capacity(state)?;
                             Ok(None)
                         }
                     };
                 }
                 let (commit, root_receipt) = match root_ticket {
                     Some(ticket) => {
-                        let (commit, proof) = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_engine_with_root_proof(
+                        let (commit, proof) = V::retire_detached_task_only_engine_with_root_proof(
                             state,
                             ticket.base(),
                             ticket.size(),
@@ -583,18 +557,11 @@ impl HvpatchTaskEngineBindingState {
                         })?;
                         (commit, Some(receipt))
                     }
-                    None => (
-                        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_engine(
-                            state,
-                        )?,
-                        None,
-                    ),
+                    None => (V::retire_detached_task_only_engine(state)?, None),
                 };
                 state.prepare_inventory_retirement(commit)?;
                 state.apply_inventory_retirement(apply_with_receipt)?;
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::settle_detached_task_only_engine_declined_remainders(
-                    state,
-                )?;
+                V::settle_detached_task_only_engine_declined_remainders(state)?;
                 Ok(root_receipt)
             }
             #[cfg(test)]
@@ -611,11 +578,11 @@ impl HvpatchTaskEngineBindingState {
         match &mut self.payload {
             HvpatchTaskEngineBindingPayload::Resident(state) => match root_ticket {
                 Some(ticket) => {
-                    let proof = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_exec_predecessor_with_root_proof(
-                            state,
-                            ticket.base(),
-                            ticket.size(),
-                        )?;
+                    let proof = V::retire_detached_exec_predecessor_with_root_proof(
+                        state,
+                        ticket.base(),
+                        ticket.size(),
+                    )?;
                     ticket.redeem(proof).map(Some).map_err(|error| {
                         TrapError::Hypervisor(format!(
                             "authenticate resident exec predecessor root retirement: {error}"
@@ -623,17 +590,17 @@ impl HvpatchTaskEngineBindingState {
                     })
                 }
                 None => {
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_exec_predecessor(state)?;
+                    V::retire_detached_exec_predecessor(state)?;
                     Ok(None)
                 }
             },
             HvpatchTaskEngineBindingPayload::TaskOnly(state) => match root_ticket {
                 Some(ticket) => {
-                    let proof = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_exec_predecessor_with_root_proof(
-                            state,
-                            ticket.base(),
-                            ticket.size(),
-                        )?;
+                    let proof = V::retire_detached_task_only_exec_predecessor_with_root_proof(
+                        state,
+                        ticket.base(),
+                        ticket.size(),
+                    )?;
                     ticket.redeem(proof).map(Some).map_err(|error| {
                         TrapError::Hypervisor(format!(
                             "authenticate task-only exec predecessor root retirement: {error}"
@@ -641,7 +608,7 @@ impl HvpatchTaskEngineBindingState {
                     })
                 }
                 None => {
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_detached_task_only_exec_predecessor(state)?;
+                    V::retire_detached_task_only_exec_predecessor(state)?;
                     Ok(None)
                 }
             },
@@ -655,10 +622,10 @@ impl HvpatchTaskEngineBindingState {
     pub(crate) fn cancel_dormant(&mut self) -> Result<(), TrapError> {
         match &mut self.payload {
             HvpatchTaskEngineBindingPayload::Resident(state) => {
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::cancel_dormant_task_engine(state)
+                V::cancel_dormant_task_engine(state)
             }
             HvpatchTaskEngineBindingPayload::TaskOnly(state) => {
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::cancel_dormant_task_only_engine(state)
+                V::cancel_dormant_task_only_engine(state)
             }
             #[cfg(test)]
             HvpatchTaskEngineBindingPayload::Test => Ok(()),
@@ -673,26 +640,19 @@ impl HvpatchTaskEngineBindingState {
         }
     }
 
-    pub(crate) fn residency_handle(&self) -> Arc<HvpatchResidencyHandle> {
-        Arc::clone(&self.residency)
-    }
-
-    pub(crate) fn residency(&self) -> Option<TaskCpuResidency> {
-        self.residency.residency()
+    pub(crate) fn residency_handle(&self) -> &Arc<HvpatchResidencyHandle> {
+        &self.residency
     }
 
     pub(crate) fn set_residency(&self, residency: TaskCpuResidency) {
         self.residency.set_residency(residency);
     }
-
-    pub(crate) fn clear_terminal_residency(&self) {
-        self.residency.clear_terminal_residency();
-    }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl PersistentExecutorFactory for HvpatchPersistentExecutorFactory {
-    type Executor = HvpatchPersistentExecutor;
+impl<V: Aarch64PersistentCarrier> PersistentExecutorFactory
+    for HvpatchPersistentExecutorFactory<V>
+{
+    type Executor = HvpatchPersistentExecutor<V>;
     fn create(
         &self,
         registration: &carrick_kernel::kernel::ExecutorRegistration,
@@ -701,11 +661,9 @@ impl PersistentExecutorFactory for HvpatchPersistentExecutorFactory {
         let (lifecycle, vcpu) = self.authority.create_executor_parts()?;
         // Guest EL1 switches a vCPU between address spaces through the
         // carrier's maintenance root (EL1 increment 2).
-        carrick_kernel::kernel::publish_idle_root(
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::carrier_maintenance_ttbr(&lifecycle)?,
-        );
-        let raw_vcpu_id = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_vcpu_identity(&vcpu);
-        let owner_thread_port = current_owner_thread_port();
+        carrick_kernel::kernel::publish_idle_root(V::carrier_maintenance_ttbr(&lifecycle)?);
+        let vcpu_identity = V::persistent_vcpu_identity(&vcpu);
+        let owner_token = V::current_owner_token();
         Ok(HvpatchPersistentExecutor {
             executor_id: executor,
             lifecycle_mappings: self.lifecycle_mappings.clone(),
@@ -716,8 +674,8 @@ impl PersistentExecutorFactory for HvpatchPersistentExecutorFactory {
             cow_invalidation_observer: None,
             loaded_task_only: None,
             receipt: ExecutorCpuReceipt::default(),
-            raw_vcpu_id,
-            owner_thread_port,
+            vcpu_identity,
+            owner_token,
             residency_generation: ResidencyGeneration::INITIAL,
             resident_task: None,
             bound_cpu: None,
@@ -1138,13 +1096,29 @@ pub struct ExactHardwareKick {
     pub(crate) handle: Box<dyn carrick_hal::VcpuKickDyn>,
     pub(crate) raw_vcpu_id: u64,
     pub(crate) owner_thread_port: u32,
+    current_owner: fn() -> u32,
 }
 
 impl ExactHardwareKick {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn new(
         handle: Box<dyn carrick_hal::VcpuKickDyn>,
         raw_vcpu_id: u64,
         owner_thread_port: u32,
+    ) -> Result<Self, TrapError> {
+        Self::new_with_owner(
+            handle,
+            raw_vcpu_id,
+            owner_thread_port,
+            super::current_owner_thread_port,
+        )
+    }
+
+    fn new_with_owner(
+        handle: Box<dyn carrick_hal::VcpuKickDyn>,
+        raw_vcpu_id: u64,
+        owner_thread_port: u32,
+        current_owner: fn() -> u32,
     ) -> Result<Self, TrapError> {
         if owner_thread_port == 0 {
             return Err(TrapError::Hypervisor(
@@ -1155,18 +1129,12 @@ impl ExactHardwareKick {
             handle,
             raw_vcpu_id,
             owner_thread_port,
+            current_owner,
         })
     }
-}
 
-pub(crate) fn current_owner_thread_port() -> u32 {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        1
+    pub(crate) fn is_current_owner(&self) -> bool {
+        self.owner_thread_port == (self.current_owner)()
     }
 }
 
@@ -1239,8 +1207,7 @@ pub(crate) fn retire_failed_hvpatch_clone_authority(
         .map_err(|error| format!("retire exact HVPatch clone Kernel thread: {error}"))
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl PersistentExecutor for HvpatchPersistentExecutor {
+impl<V: Aarch64PersistentCarrier> PersistentExecutor for HvpatchPersistentExecutor<V> {
     type TaskBinding = crate::vcpu_loop::continuation::HvpatchTaskBinding;
 
     fn load(&mut self, task: &RunnableTask<'_, Self::TaskBinding>) -> Result<(), TrapError> {
@@ -1301,7 +1268,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
         native_terminal_test_control::loaded(task.thread_key(), cpu);
         task.binding()
-            .inspect_backend::<HvpatchTaskEngineBindingState, _>(|state| {
+            .inspect_backend::<HvpatchTaskEngineBindingState<V>, _>(|state| {
                 state.preflight_runtime_projection(cpu)
             })?;
         let mut asid_load = task.binding().begin_asid_load()?;
@@ -1311,7 +1278,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         })?;
         let state = task
             .binding()
-            .take_backend::<HvpatchTaskEngineBindingState>()?;
+            .take_backend::<HvpatchTaskEngineBindingState<V>>()?;
         let vcpu = self
             .vcpu
             .take()
@@ -1326,7 +1293,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                 let lifecycle = self.lifecycle.as_mut().ok_or_else(|| {
                     TrapError::Hypervisor("HVPatch executor lost idle lifecycle".into())
                 })?;
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::attach_task_engine(*state, lifecycle, vcpu)
+                V::attach_task_engine(*state, lifecycle, vcpu)
             }
             HvpatchTaskEngineBindingPayload::TaskOnly(state) => {
                 let lifecycle = self.lifecycle.take().ok_or_else(|| {
@@ -1349,7 +1316,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                 self.vcpu = Some(vcpu);
                 let _ = task
                     .binding()
-                    .put_backend(HvpatchTaskEngineBindingState::test_only());
+                    .put_backend(HvpatchTaskEngineBindingState::<V>::test_only());
                 return Err(TrapError::Hypervisor(
                     "test-only HVPatch backend cannot load on hardware".into(),
                 ));
@@ -1373,7 +1340,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         task.binding().service_pending_cow_invalidation(
             &cow_invalidation_observer,
             |generation| {
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::invalidate_loaded_asid(
+                V::invalidate_loaded_asid(
                     self.current.as_mut().ok_or_else(|| {
                         TrapError::Hypervisor(
                             "HVPatch pre-entry invalidation lost loaded engine".into(),
@@ -1423,9 +1390,16 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                     ))
                 })?;
             }
+            let engine = self
+                .current
+                .as_ref()
+                .ok_or_else(|| TrapError::Hypervisor("HVPatch load lost attached engine".into()))?;
             publish_zone_slot(
+                CarrierStoppedSlot {
+                    carrier: engine.vm(),
+                    vcpu: self.vcpu_identity,
+                },
                 slot,
-                self.raw_vcpu_id,
                 task.binding().identity().mm,
                 task.thread_key().serial,
                 self.bound_cpu,
@@ -1487,8 +1461,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         let exit = quantum.poll_quantum_with_engine(engine, &mut control);
         if let Some(slot) = carrick_hal::ThreadedEngine::mailbox_slot(engine)
             .and_then(carrick_el1_abi::SlotId::from_index)
-            && let Some(service) =
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::take_worker_native_service(engine.vm(), slot)?
+            && let Some(service) = V::take_worker_native_service(engine.vm(), slot)?
         {
             finish_native_service(service, submission.scheduler.kernel())?;
         }
@@ -1500,21 +1473,26 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
     }
 
     fn hardware_kick(&self) -> Result<ExactHardwareKick, TrapError> {
-        let (handle, raw_vcpu_id, owner_thread_port) = if let Some(engine) = self.current.as_ref() {
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_hardware_kick(engine)
+        let (handle, vcpu_identity, owner_token) = if let Some(engine) = self.current.as_ref() {
+            V::persistent_hardware_kick(engine)
         } else if let Some(vcpu) = self.vcpu.as_ref() {
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_vcpu_hardware_kick(vcpu)
+            V::persistent_vcpu_hardware_kick(vcpu)
         } else {
             return Err(TrapError::Hypervisor(
                 "HVPatch hardware kick requested without worker vCPU".into(),
             ));
         };
-        if raw_vcpu_id != self.raw_vcpu_id || owner_thread_port != self.owner_thread_port {
+        if vcpu_identity != self.vcpu_identity || owner_token != self.owner_token {
             return Err(TrapError::Hypervisor(
                 "HVPatch hardware kick identity drifted from worker owner".into(),
             ));
         }
-        ExactHardwareKick::new(Box::new(handle), raw_vcpu_id, owner_thread_port)
+        ExactHardwareKick::new_with_owner(
+            Box::new(handle),
+            V::hardware_kick_vcpu_id(vcpu_identity),
+            V::hardware_kick_owner_id(owner_token),
+            || V::hardware_kick_owner_id(V::current_owner_token()),
+        )
     }
 
     fn retarget_loaded_task(&mut self, binding: Arc<Self::TaskBinding>) -> Result<(), TrapError> {
@@ -1588,9 +1566,8 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         let engine = self.current.as_ref().ok_or_else(|| {
             TrapError::Hypervisor("HVPatch loaded identity audit has no live vCPU".into())
         })?;
-        let (_, raw_vcpu_id, owner_thread_port) =
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_hardware_kick(engine);
-        if raw_vcpu_id != self.raw_vcpu_id || owner_thread_port != self.owner_thread_port {
+        let (_, vcpu_identity, owner_token) = V::persistent_hardware_kick(engine);
+        if vcpu_identity != self.vcpu_identity || owner_token != self.owner_token {
             return Err(TrapError::Hypervisor(
                 "HVPatch loaded vCPU/Mach identity drifted before exec retarget".into(),
             ));
@@ -1711,7 +1688,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             ));
         };
         self.cow_invalidation_observer = None;
-        if let Some(slot) = <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::leased_mailbox_slot(&engine) {
+        if let Some(slot) = V::leased_mailbox_slot(&engine) {
             carrick_kernel::el1_delegation::clear_current_task(slot);
         }
         let (backend, vcpu) = if let Some(task_only) = self.loaded_task_only.take() {
@@ -1736,8 +1713,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                         self.executor_id
                     );
                 });
-            let (state, vcpu) =
-                <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::detach_task_engine(engine, lifecycle);
+            let (state, vcpu) = V::detach_task_engine(engine, lifecycle);
             (HvpatchTaskEngineBindingState::initial(state), vcpu)
         };
         match saved_residency {
@@ -1777,7 +1753,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                         .lifecycle
                         .as_ref()
                         .ok_or_else(|| TrapError::Hypervisor("test save lost lifecycle".into()))?;
-                    probe.prepare(lifecycle, worker_vcpu, &binding)?;
+                    probe.prepare::<V>(lifecycle, worker_vcpu, &binding)?;
                 }
                 let vacated = if terminal_save {
                     self.lifecycle
@@ -1786,10 +1762,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                             TrapError::Hypervisor("terminal save lost worker lifecycle".into())
                         })
                         .and_then(|lifecycle| {
-                            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_terminal_resident_vcpu_root(
-                                lifecycle,
-                                worker_vcpu,
-                            )
+                            V::retire_terminal_resident_vcpu_root(lifecycle, worker_vcpu)
                         })
                 } else {
                     Ok(())
@@ -1798,7 +1771,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                 // and worker ownership for executor-failure settlement.
                 #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
                 if let Some(probe) = &probe {
-                    probe.before_publication(worker_vcpu, vacated.is_err(), &binding);
+                    probe.before_publication::<V>(worker_vcpu, vacated.is_err(), &binding);
                 }
                 binding.put_backend(backend)?;
                 vacated
@@ -1808,8 +1781,10 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         if let Some(probe) = probe {
             probe.after_publication(
                 binding
-                    .inspect_backend::<HvpatchTaskEngineBindingState, _>(|backend| {
-                        let Some(TaskCpuResidency::Materialized(cpu)) = backend.residency() else {
+                    .inspect_backend::<HvpatchTaskEngineBindingState<V>, _>(|backend| {
+                        let Some(TaskCpuResidency::Materialized(cpu)) =
+                            backend.residency_handle().residency()
+                        else {
                             return Err(TrapError::Hypervisor(
                                 "terminal save lost materialized CPU".into(),
                             ));
@@ -1817,10 +1792,9 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                         backend.preflight_runtime_projection(&cpu)
                     })
                     .is_ok(),
-                self.vcpu.as_ref().is_some_and(|vcpu| {
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_vcpu_identity(vcpu)
-                        == self.raw_vcpu_id
-                }),
+                self.vcpu
+                    .as_ref()
+                    .is_some_and(|vcpu| V::persistent_vcpu_identity(vcpu) == self.vcpu_identity),
             );
         }
         if let Err(error) = publication {
@@ -1839,11 +1813,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         let vcpu = self.vcpu.as_mut().ok_or_else(|| {
             TrapError::Hypervisor("ASID invalidation lost idle worker vCPU".into())
         })?;
-        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::invalidate_worker_asid(
-            lifecycle,
-            vcpu,
-            generation.raw(),
-        )
+        V::invalidate_worker_asid(lifecycle, vcpu, generation.raw())
     }
     fn audit_boundary(&mut self) -> Result<(), TrapError> {
         if self.current.is_some()
@@ -1863,8 +1833,8 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                 self.executor_id
             );
         });
-        if <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::persistent_vcpu_identity(vcpu) != self.raw_vcpu_id
-            || current_owner_thread_port() != self.owner_thread_port
+        if V::persistent_vcpu_identity(vcpu) != self.vcpu_identity
+            || V::current_owner_token() != self.owner_token
         {
             return Err(TrapError::Hypervisor(
                 "HVPatch executor vCPU/Mach owner identity drifted".into(),
@@ -1905,8 +1875,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                             "HvpatchPersistentExecutor missing lifecycle state during engine detachment in detach_loaded_task".into(),
                         )
                     })?;
-                let (state, vcpu) =
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::detach_task_engine(engine, lifecycle);
+                let (state, vcpu) = V::detach_task_engine(engine, lifecycle);
                 (HvpatchTaskEngineBindingState::initial(state), vcpu)
             };
             if let Some(binding) = self.binding.take() {
@@ -1950,8 +1919,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                             self.executor_id
                         );
                     });
-                let (state, vcpu) =
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::detach_task_engine(engine, lifecycle);
+                let (state, vcpu) = V::detach_task_engine(engine, lifecycle);
                 (HvpatchTaskEngineBindingState::initial(state), vcpu)
             };
             if let Some(binding) = self.binding.take() {
@@ -1969,7 +1937,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             .lifecycle
             .as_mut()
             .ok_or_else(|| TrapError::Hypervisor("destroy missing worker lifecycle".into()))?;
-        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::destroy_worker_vcpu(lifecycle, &mut vcpu);
+        V::destroy_worker_vcpu(lifecycle, &mut vcpu);
         Ok(())
     }
 
@@ -1990,7 +1958,9 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
         };
         let frame = carrick_el1_abi::prepare_idle_entry(usize::from(slot.raw()))
             .ok_or_else(|| TrapError::Hypervisor("idle entry without the EL1 region".into()))?;
-        carrick_vmm_hvf::vcpu_kick::bind_zone_slot_vcpu(usize::from(slot.raw()), self.raw_vcpu_id);
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.bind_zone_slot_vcpu(usize::from(slot.raw()), self.vcpu_identity);
+        }
         // No address space is installed at entry, and that is checked, not
         // assumed (#1100): the idle entry re-roots the vCPU on the
         // maintenance root, so a word left naming a space would let the next
@@ -2013,16 +1983,13 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             .lifecycle
             .as_mut()
             .ok_or_else(|| TrapError::Hypervisor("HVPatch executor lost idle lifecycle".into()))?;
-        carrick_kernel::kernel::publish_idle_root(
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::carrier_maintenance_ttbr(lifecycle)?,
-        );
+        carrick_kernel::kernel::publish_idle_root(V::carrier_maintenance_ttbr(lifecycle)?);
         let vcpu = self
             .vcpu
             .as_mut()
             .ok_or_else(|| TrapError::Hypervisor("HVPatch executor lost worker vCPU".into()))?;
         zone.enter_guest(slot);
-        let exit =
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::run_worker_idle_entry(lifecycle, vcpu, frame);
+        let exit = V::run_worker_idle_entry(lifecycle, vcpu, frame);
         let passes = carrick_sched_core::OwedPasses::new();
         zone.leave_guest(slot, &carrick_kernel::el1_zone::HostLockWait, &passes);
         passes.deliver(carrick_kernel::el1_zone::resched_slot);
@@ -2052,9 +2019,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
                 far,
             );
         }
-        if let Some(service) =
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::take_worker_native_service(lifecycle, slot)?
-        {
+        if let Some(service) = V::take_worker_native_service(lifecycle, slot)? {
             exit?;
             return Ok(GuestIdleExit::Service(Box::new(service)));
         }
@@ -2068,9 +2033,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             // the root switch and space release EL1 no longer can.
             carrick_aarch64::Aarch64Exit::NativeRootExit { status, binding } => Ok(
                 GuestIdleExit::RootExit(IdleRootExit::settle(slot, status, binding, || {
-                    <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_idle_root_exit_vcpu_root(
-                        lifecycle, vcpu,
-                    )
+                    V::retire_idle_root_exit_vcpu_root(lifecycle, vcpu)
                 })?),
             ),
             other => {
@@ -2130,9 +2093,7 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
             let vcpu = self.vcpu.as_mut().ok_or_else(|| {
                 TrapError::Hypervisor("terminal resident root missing worker vCPU".into())
             })?;
-            <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::retire_terminal_resident_vcpu_root(
-                lifecycle, vcpu,
-            )?;
+            V::retire_terminal_resident_vcpu_root(lifecycle, vcpu)?;
             if let Some(binding) = resident.binding.upgrade() {
                 binding.clear_terminal_cpu_residency()?;
             }
@@ -2175,15 +2136,13 @@ impl PersistentExecutor for HvpatchPersistentExecutor {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl Drop for HvpatchPersistentExecutor {
+impl<V: Aarch64PersistentCarrier> Drop for HvpatchPersistentExecutor<V> {
     fn drop(&mut self) {
         self.clear_live_current_task();
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl HvpatchPersistentExecutor {
+impl<V: Aarch64PersistentCarrier> HvpatchPersistentExecutor<V> {
     /// Issue, on this idle executor's vCPU, the invalidation a resident task
     /// evicted before its syscall return still owes.
     fn issue_resident_invalidation(
@@ -2199,7 +2158,7 @@ impl HvpatchPersistentExecutor {
         let vcpu = self.vcpu.as_mut().ok_or_else(|| {
             TrapError::Hypervisor("owed invalidation lost idle worker vCPU".into())
         })?;
-        <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::invalidate_worker_asid(lifecycle, vcpu, owed.asid())?;
+        V::invalidate_worker_asid(lifecycle, vcpu, owed.asid())?;
         owed.complete_by_host();
         Ok(())
     }
@@ -2211,8 +2170,8 @@ impl HvpatchPersistentExecutor {
     /// resolve its thread's fds through this executor's file table.
     fn live_mailbox_slot(&self) -> Option<usize> {
         match (&self.current, &self.vcpu) {
-            (Some(engine), _) => <carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm as carrick_aarch64::persistent::Aarch64PersistentCarrier>::leased_mailbox_slot(engine),
-            (None, Some(vcpu)) => vcpu.leased_mailbox_slot(),
+            (Some(engine), _) => V::leased_mailbox_slot(engine),
+            (None, Some(vcpu)) => V::worker_mailbox_slot(vcpu),
             (None, None) => None,
         }
     }
@@ -2318,7 +2277,6 @@ fn fail_zone_slot(message: std::fmt::Arguments<'_>) -> ! {
 /// Load and exec attach through one entry-admission decision. Without a
 /// published transport, keep the residency host-routable rather than latching
 /// ring notifications onto an unusable slot.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn attach_loaded_affinity_route(
     index: usize,
     attach: impl FnOnce(carrick_sched_core::SlotId) -> bool,
@@ -2338,19 +2296,20 @@ fn attach_loaded_affinity_route(
     }
 }
 
-/// The HVF mechanics of a stopped-slot publication: the GIC reschedule
+/// The carrier mechanics of a stopped-slot publication: the reschedule
 /// target of the slot's vCPU, and this executor thread's driver handoff.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct HvfStoppedSlot {
-    vcpu: u64,
+struct CarrierStoppedSlot<'a, V: Aarch64PersistentCarrier> {
+    carrier: &'a V,
+    vcpu: V::VcpuIdentity,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_kernel::dispatch::carrier_loop::StoppedSlotBackend for HvfStoppedSlot {
+impl<V: Aarch64PersistentCarrier> carrick_kernel::dispatch::carrier_loop::StoppedSlotBackend
+    for CarrierStoppedSlot<'_, V>
+{
     type Error = TrapError;
 
     fn reschedule_target(&mut self) -> Result<u64, TrapError> {
-        carrick_vmm_hvf::gic::reschedule_target(self.vcpu)
+        self.carrier.reschedule_target(self.vcpu)
     }
 
     fn prepare_driver(
@@ -2365,10 +2324,9 @@ impl carrick_kernel::dispatch::carrier_loop::StoppedSlotBackend for HvfStoppedSl
 /// Bind the slot's vCPU for zone kicks, then publish the task just loaded on
 /// mailbox `slot` through the shared stopped-slot publication
 /// ([`carrick_kernel::dispatch::carrier_loop::publish_stopped_zone_slot`]).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn publish_zone_slot(
+fn publish_zone_slot<V: Aarch64PersistentCarrier>(
+    backend: CarrierStoppedSlot<'_, V>,
     slot: usize,
-    vcpu: u64,
     mm: carrick_kernel::kernel::MmId,
     serial: carrick_kernel::kernel::ThreadSerial,
     bound_cpu: Option<u32>,
@@ -2378,7 +2336,8 @@ fn publish_zone_slot(
     use carrick_kernel::dispatch::carrier_loop::{
         StoppedSlotLoad, StoppedSlotRefusal, publish_stopped_zone_slot,
     };
-    carrick_vmm_hvf::vcpu_kick::bind_zone_slot_vcpu(slot, vcpu);
+    let mut backend = backend;
+    backend.carrier.bind_zone_slot_vcpu(slot, backend.vcpu);
     let Some(lane) = carrick_el1_abi::SlotId::from_index(slot) else {
         return Ok(());
     };
@@ -2390,7 +2349,7 @@ fn publish_zone_slot(
         bound_cpu: bound_cpu.map(carrick_hal::GuestCpuId::new),
         affinity,
     };
-    match publish_stopped_zone_slot(load, &mut HvfStoppedSlot { vcpu }) {
+    match publish_stopped_zone_slot(load, &mut backend) {
         Ok(()) => Ok(()),
         Err(StoppedSlotRefusal::Backend(error)) => Err(error),
         Err(StoppedSlotRefusal::Held(held)) => fail_zone_slot(format_args!(

@@ -75,6 +75,9 @@ mod owner_wait;
 mod owner_wait_loom;
 #[cfg(all(test, feature = "loom"))]
 mod terminal_clear_loom;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type HvfPersistentCarrier = carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm;
+
 mod thread_adoption;
 mod thread_lifecycle;
 
@@ -1065,6 +1068,8 @@ pub(crate) struct ThreadRuntimeState<E: ThreadedEngine> {
     /// Empty only before its first reclaim snapshot and while blocked.
     pub(super) execution_lease: ExecutionLeaseCell,
     pub(super) pending_exec_replacement: Option<executor::PendingExecReplacement>,
+    /// Refreshes the process birth recipe from the concrete loaded engine after exec.
+    pub(super) rebind_thread_births: Option<thread_adoption::RebindThreadBirths<E>>,
     /// Authoritative Linux TGID for a task multiplexed by HVPatch. `None` on
     /// the one-host-process-per-task native/VMM lanes.
     pub(super) hvpatch_task_pid: Option<i32>,
@@ -1202,6 +1207,7 @@ where
             guest_execution: None,
             execution_lease: ExecutionLeaseCell::owned(),
             pending_exec_replacement: None,
+            rebind_thread_births: None,
             hvpatch_task_pid,
             linux_tid,
             fatal_image_generation,
@@ -3307,8 +3313,8 @@ pub(crate) mod tests {
         fn make_binding_state(
             &mut self,
             _backend: Self::Backend,
-        ) -> executor::HvpatchTaskEngineBindingState {
-            executor::HvpatchTaskEngineBindingState::test_only()
+        ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+            executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::test_only()
         }
     }
 
@@ -3485,8 +3491,8 @@ pub(crate) mod tests {
         fn make_binding_state(
             &mut self,
             _backend: Self::Backend,
-        ) -> executor::HvpatchTaskEngineBindingState {
-            executor::HvpatchTaskEngineBindingState::test_only()
+        ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+            executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::test_only()
         }
 
         fn guest_sp(&self, _memory: &Memory) -> Option<u64> {

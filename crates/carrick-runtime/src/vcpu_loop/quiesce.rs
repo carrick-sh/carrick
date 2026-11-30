@@ -1785,6 +1785,7 @@ where
             self.max_traps,
         );
         child_state.execution_lease = execution_lease;
+        child_state.rebind_thread_births = self.rebind_thread_births;
         child_state.service_kernel_context = Some(child_context.retain_exact());
         if !is_external_exec {
             let child_syscall = self

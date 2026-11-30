@@ -27,7 +27,9 @@ use carrick_hal::VcpuRegistry;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::terminal::CloneAdmissionChangeSubscription;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use super::{Kernel, ThreadRuntimeState, executor, stamp_ns_visible_guest_tid};
+use super::{
+    HvfPersistentCarrier, Kernel, ThreadRuntimeState, executor, stamp_ns_visible_guest_tid,
+};
 use super::{RuntimeError, SyscallDispatcher};
 use carrick_kernel::kernel::identity_page::stamp_identity_values;
 
@@ -119,7 +121,7 @@ pub(super) trait HvpatchCloneBackendOps<M: crate::vcpu_loop::threads::CloneTidMe
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
-    ) -> executor::HvpatchTaskEngineBindingState;
+    ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier>;
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -337,7 +339,7 @@ pub(crate) trait HvpatchProcessBackendOps<E: ThreadedEngine, M: CurrentMmMemory>
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
-    ) -> executor::HvpatchTaskEngineBindingState;
+    ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier>;
     fn guest_sp(&self, memory: &M) -> Option<u64>;
     fn fail_stop(&mut self, error: RuntimeError) -> RuntimeError;
 }
@@ -576,8 +578,8 @@ where
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
-    ) -> executor::HvpatchTaskEngineBindingState {
-        executor::HvpatchTaskEngineBindingState::task_only(backend)
+    ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+        executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::task_only(backend)
     }
 
     fn guest_sp(&self, memory: &E) -> Option<u64> {
@@ -663,8 +665,8 @@ impl<M: crate::vcpu_loop::threads::CloneTidMemory + 'static> HvpatchCloneBackend
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
-    ) -> executor::HvpatchTaskEngineBindingState {
-        executor::HvpatchTaskEngineBindingState::task_only(backend)
+    ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+        executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::task_only(backend)
     }
 }
 
@@ -1397,8 +1399,8 @@ pub(crate) mod tests {
             fn make_binding_state(
                 &mut self,
                 _backend: Self::Backend,
-            ) -> executor::HvpatchTaskEngineBindingState {
-                executor::HvpatchTaskEngineBindingState::test_only()
+            ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+                executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::test_only()
             }
         }
 
@@ -1848,8 +1850,8 @@ pub(crate) mod tests {
         fn make_binding_state(
             &mut self,
             _backend: Self::Backend,
-        ) -> executor::HvpatchTaskEngineBindingState {
-            executor::HvpatchTaskEngineBindingState::test_only()
+        ) -> executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier> {
+            executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::test_only()
         }
 
         fn guest_sp(&self, _memory: &Memory) -> Option<u64> {

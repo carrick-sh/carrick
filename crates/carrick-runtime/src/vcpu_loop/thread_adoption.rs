@@ -1,5 +1,9 @@
 //! Process-owned runtime state reserved before either lane publishes a thread.
 
+use carrick_aarch64::persistent::Aarch64PersistentCarrier;
+use carrick_aarch64::task_only::{
+    Aarch64TaskOnlyEngineState, Aarch64ThreadBirthTemplate, CarrierTaskIdentity,
+};
 use carrick_hal::threaded::GuestCpuState;
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -155,26 +159,54 @@ pub(super) enum ThreadAdoptionOrigin {
     AbiBorn,
 }
 
-pub(crate) enum BackendBirthTemplate {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    // Boxed: the HVF template is about 1.1 KiB and the test variant carries
-    // nothing, so an unboxed enum trips `clippy::large_enum_variant` on macOS.
-    Hvf(Box<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchThreadBirthTemplate>),
-    #[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+pub(crate) enum BackendBirthTemplate<V: Aarch64PersistentCarrier> {
+    // Boxed so returning a template does not move its register image on the stack.
+    Carrier(Box<Aarch64ThreadBirthTemplate<V>>),
+    #[cfg(test)]
     Test,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(super) type BackendTaskOnlyState =
-    carrick_vmm_hvf::hvf_aarch64_engine::HvpatchTaskOnlyEngineState;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub(super) type BackendTaskOnlyState = ();
+pub(super) type BackendTaskOnlyState<V> = Aarch64TaskOnlyEngineState<V>;
+
+type CarrierTasks<V> = fn(
+    &HvpatchRuntimeDirectory,
+    &Arc<carrick_kernel::kernel::Kernel>,
+) -> Arc<
+    <V as carrick_aarch64::task_only::Aarch64TaskOnlyCarrier>::CarrierTaskStateDirectory,
+>;
+
+type ReserveBackend<S> = dyn Fn(
+        &carrick_kernel::kernel::objects::Task,
+        &crate::hvpatch::ProcessContext,
+        &HvpatchRuntimeDirectory,
+        ThreadKey,
+        &ProcessThreadCpuTemplate,
+    ) -> Option<Option<(S, Arc<dyn carrick_hal::FrameCowOwnerInventory>)>>
+    + Send
+    + Sync;
+
+pub(super) type RebindThreadBirths<E> = fn(
+    &Kernel,
+    &ThreadRuntimeState<E>,
+    &KernelContext,
+    &E,
+    carrick_kernel::kernel::objects::MigratableTaskState,
+) -> Result<(), TrapError>;
+
+type ActivateBornThread = fn(
+    &KernelContext,
+    ThreadBirthAdoptionReservation,
+    &carrick_el1_abi::ThreadCtx,
+    &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), TrapError>;
 
 /// Shared process resources, not a running job, backend or executor lease.
-pub(super) struct ProcessThreadAdoptionFactory<E: ThreadedEngine> {
+pub(super) struct ProcessThreadAdoptionFactory<E: ThreadedEngine, S = ()> {
     owner: TaskKey,
     cpu_template: Option<ProcessThreadCpuTemplate>,
-    backend_template: Option<Arc<OwnedProcessBirthTemplate<BackendBirthTemplate>>>,
+    reserve_backend: Option<Arc<ReserveBackend<S>>>,
+    activate_born: ActivateBornThread,
+    rebind_thread_births: Option<RebindThreadBirths<E>>,
     kernel: Weak<KernelState>,
     task: Weak<carrick_kernel::kernel::objects::Task>,
     registry: Arc<ThreadRegistry>,
@@ -187,7 +219,7 @@ pub(super) struct ProcessThreadAdoptionFactory<E: ThreadedEngine> {
     engine: std::marker::PhantomData<fn() -> E>,
 }
 
-impl<E: ThreadedEngine> fmt::Debug for ProcessThreadAdoptionFactory<E> {
+impl<E: ThreadedEngine, S> fmt::Debug for ProcessThreadAdoptionFactory<E, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessThreadAdoptionFactory")
             .field("owner", &self.owner)
@@ -195,26 +227,26 @@ impl<E: ThreadedEngine> fmt::Debug for ProcessThreadAdoptionFactory<E> {
     }
 }
 
-struct ReservedThreadRuntime<E: ThreadedEngine> {
+struct ReservedThreadRuntime<E: ThreadedEngine, S> {
     kernel: Kernel,
     state: Vec<ThreadRuntimeState<E>>,
     injected_lease: Arc<InjectedExecutionLeaseSlot>,
     origin: ThreadAdoptionOrigin,
     cpu: Option<ProcessThreadCpuReservation>,
-    backend: Option<BackendTaskOnlyState>,
+    backend: Option<S>,
     cow: Option<(Arc<memory::KernelFrameCowAuthority>, std::num::NonZeroU64)>,
     submission: carrick_kernel::kernel::scheduler::ProcessBirthSubmission,
 }
 
-pub(super) struct AdoptedThreadRuntime<E: ThreadedEngine> {
+pub(super) struct AdoptedThreadRuntime<E: ThreadedEngine, S = ()> {
     pub(super) kernel: Kernel,
     pub(super) cpu: Option<carrick_kernel::kernel::objects::MigratableTaskState>,
-    pub(super) backend: Option<BackendTaskOnlyState>,
+    pub(super) backend: Option<S>,
     pub(super) cow: Option<(Arc<memory::KernelFrameCowAuthority>, std::num::NonZeroU64)>,
     pub(super) state: ThreadRuntimeState<E>,
     pub(super) injected_lease: Arc<InjectedExecutionLeaseSlot>,
     pub(super) submission: carrick_kernel::kernel::scheduler::ProcessBirthSubmission,
-    birth_admission: Option<super::CloneAdmissionPermit>,
+    pub(super) birth_admission: Option<super::CloneAdmissionPermit>,
 }
 
 #[derive(::core::fmt::Debug)]
@@ -241,7 +273,7 @@ impl From<ThreadRuntimeAdoptionError> for RuntimeError {
     }
 }
 
-impl<E: ThreadedEngine + 'static> ProcessThreadAdoptionFactory<E>
+impl<E: ThreadedEngine + 'static, S: Send + 'static> ProcessThreadAdoptionFactory<E, S>
 where
     E::SiblingSpec: 'static,
 {
@@ -274,21 +306,22 @@ where
         Ok(self)
     }
 
-    pub(super) fn with_backend_template(
-        mut self,
-        context: &KernelContext,
-        template: Option<BackendBirthTemplate>,
-    ) -> Self {
-        self.backend_template =
-            template.map(|template| Arc::new(OwnedProcessBirthTemplate::new(context, template)));
+    fn with_backend(mut self, reserve_backend: Arc<ReserveBackend<S>>) -> Self {
+        self.reserve_backend = Some(reserve_backend);
         self
     }
 
-    pub(super) fn capture(kernel: &Kernel, state: &ThreadRuntimeState<E>) -> Option<Self> {
+    fn capture_with_activation(
+        kernel: &Kernel,
+        state: &ThreadRuntimeState<E>,
+        activate_born: ActivateBornThread,
+    ) -> Option<Self> {
         Some(Self {
             owner: kernel.hvpatch_process.as_ref()?.task_key(),
             cpu_template: None,
-            backend_template: None,
+            reserve_backend: None,
+            activate_born,
+            rebind_thread_births: state.rebind_thread_births,
             kernel: Arc::downgrade(kernel),
             task: Arc::downgrade(&state.kernel_thread.as_ref()?.task()?),
             registry: state.registry.clone(),
@@ -303,32 +336,130 @@ where
     }
 }
 
-pub(super) fn engine_thread_birth_template<E: ThreadedEngine + 'static>(
-    engine: &E,
-    cpu: &GuestCpuState,
-) -> Result<Option<BackendBirthTemplate>, TrapError> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(engine) = (engine as &dyn std::any::Any)
-        .downcast_ref::<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Engine>()
-    {
-        return carrick_aarch64::task_only::loaded_engine_thread_birth_template(engine, cpu)
-            .map(|template| Some(BackendBirthTemplate::Hvf(Box::new(template))));
+impl<E: ThreadedEngine + 'static> ProcessThreadAdoptionFactory<E>
+where
+    E::SiblingSpec: 'static,
+{
+    pub(super) fn capture(kernel: &Kernel, state: &ThreadRuntimeState<E>) -> Option<Self> {
+        Self::capture_with_activation(kernel, state, unsupported_born_adoption::<E>)
     }
-    let _ = (engine, cpu);
-    #[cfg(test)]
-    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<super::tests::CrashCaptureTestEngine>()
-    {
-        return Ok(Some(BackendBirthTemplate::Test));
-    }
-    Ok(None)
 }
 
-pub(super) fn bind_executable_thread_births<E: ThreadedEngine + 'static>(
+pub(super) fn bind_executable_thread_births<E, V>(
     kernel: &Kernel,
     state: &ThreadRuntimeState<E>,
     context: &KernelContext,
     cpu: carrick_kernel::kernel::objects::MigratableTaskState,
-    backend_template: Option<BackendBirthTemplate>,
+    backend_template: Option<BackendBirthTemplate<V>>,
+    carrier_tasks: CarrierTasks<V>,
+    activate_born: ActivateBornThread,
+) -> Result<(), TrapError>
+where
+    E: ThreadedEngine + 'static,
+    E::SiblingSpec: 'static,
+    V: Aarch64PersistentCarrier,
+{
+    let template = match backend_template {
+        Some(BackendBirthTemplate::Carrier(template)) => Some(template),
+        #[cfg(test)]
+        Some(BackendBirthTemplate::Test) => {
+            return bind_test_thread_births(kernel, state, context, cpu);
+        }
+        None => None,
+    };
+    install_thread_births(kernel, state, context, cpu, activate_born, || {
+        template.map(|template| {
+            let template = OwnedProcessBirthTemplate::new(context, template);
+            let reserve: Arc<ReserveBackend<BackendTaskOnlyState<V>>> =
+                Arc::new(move |task, process, runtime, thread, cpu| {
+                    let backend = template.with_authority(
+                        task.key(),
+                        task.shared().mm().id(),
+                        process.kernel_graph(),
+                        |template| {
+                            let GuestCpuState::Aarch64V1(cpu) = &cpu.cpu.cpu else {
+                                return None;
+                            };
+                            let identity = CarrierTaskIdentity {
+                                task_serial: task.key().serial.raw(),
+                                thread_serial: thread.serial.raw(),
+                                execution_generation:
+                                    carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL
+                                        .raw(),
+                                linux_pid: process.pid(),
+                                linux_tid: thread.tid.raw(),
+                                asid: (cpu.ttbr0 >> 48) as u16,
+                            };
+                            template
+                                .reserve(identity, carrier_tasks(runtime, process.kernel_graph()))
+                                .ok()
+                        },
+                    )??;
+                    let inventory = backend.frame_cow_owner_inventory();
+                    Some(Some((backend, inventory)))
+                });
+            reserve
+        })
+    })
+}
+
+#[cfg(test)]
+pub(super) fn bind_test_thread_births<E: ThreadedEngine + 'static>(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<E>,
+    context: &KernelContext,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+) -> Result<(), TrapError>
+where
+    E::SiblingSpec: 'static,
+{
+    install_thread_births(
+        kernel,
+        state,
+        context,
+        cpu,
+        unsupported_born_adoption::<E>,
+        || {
+            let template = OwnedProcessBirthTemplate::new(context, ());
+            let reserve: Arc<ReserveBackend<()>> = Arc::new(move |task, process, _, _, _| {
+                template.with_authority(
+                    task.key(),
+                    task.shared().mm().id(),
+                    process.kernel_graph(),
+                    |_| None,
+                )
+            });
+            Some(reserve)
+        },
+    )
+}
+
+pub(super) fn bind_no_backend_thread_births<E: ThreadedEngine + 'static>(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<E>,
+    context: &KernelContext,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+) -> Result<(), TrapError>
+where
+    E::SiblingSpec: 'static,
+{
+    install_thread_births::<E, ()>(
+        kernel,
+        state,
+        context,
+        cpu,
+        unsupported_born_adoption::<E>,
+        || None,
+    )
+}
+
+fn install_thread_births<E: ThreadedEngine + 'static, S: Send + 'static>(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<E>,
+    context: &KernelContext,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+    activate_born: ActivateBornThread,
+    reserve_backend: impl FnOnce() -> Option<Arc<ReserveBackend<S>>>,
 ) -> Result<(), TrapError>
 where
     E::SiblingSpec: 'static,
@@ -341,12 +472,15 @@ where
     {
         return Ok(());
     }
-    let factory = ProcessThreadAdoptionFactory::capture(kernel, state)
-        .ok_or_else(|| {
-            TrapError::Hypervisor("thread adoption factory has no owner process".into())
-        })?
-        .with_cpu_template(context, cpu)?
-        .with_backend_template(context, backend_template);
+    let mut factory =
+        ProcessThreadAdoptionFactory::capture_with_activation(kernel, state, activate_born)
+            .ok_or_else(|| {
+                TrapError::Hypervisor("thread adoption factory has no owner process".into())
+            })?
+            .with_cpu_template(context, cpu)?;
+    if let Some(reserve_backend) = reserve_backend() {
+        factory = factory.with_backend(reserve_backend);
+    }
     context
         .task()
         .install_thread_adoption_factory(Arc::new(factory))
@@ -357,12 +491,13 @@ where
     Ok(())
 }
 
-impl<E: ThreadedEngine + 'static> ThreadBirthAdoptionFactory for ProcessThreadAdoptionFactory<E>
+impl<E: ThreadedEngine + 'static, S: Send + 'static> ThreadBirthAdoptionFactory
+    for ProcessThreadAdoptionFactory<E, S>
 where
     E::SiblingSpec: 'static,
 {
     fn executable_births(&self) -> bool {
-        self.backend_template.is_some() && self.cpu_template.is_some()
+        self.reserve_backend.is_some() && self.cpu_template.is_some()
     }
     fn adopt_first_host_entry(
         &self,
@@ -371,7 +506,7 @@ where
         frame: &carrick_el1_abi::ThreadCtx,
         before_publish: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        activate_born_thread::<E>(context, reservation, frame, before_publish)
+        (self.activate_born)(context, reservation, frame, before_publish)
             .map_err(|error| error.to_string())
     }
 
@@ -384,7 +519,7 @@ where
     }
 }
 
-impl<E: ThreadedEngine + 'static> ProcessThreadAdoptionFactory<E>
+impl<E: ThreadedEngine + 'static, S: Send + 'static> ProcessThreadAdoptionFactory<E, S>
 where
     E::SiblingSpec: 'static,
 {
@@ -413,74 +548,46 @@ where
             .as_ref()?
             .published_birth_scheduler(process.kernel_graph())?;
         let submission = scheduler.reserve_process_birth(&task, thread).ok()?;
-        let backend = match &self.backend_template {
-            Some(template) => template.with_authority(
-                task.key(),
-                task.shared().mm().id(),
-                process.kernel_graph(),
-                |template| match template {
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    BackendBirthTemplate::Hvf(template) => {
-                        let GuestCpuState::Aarch64V1(cpu) = &self.cpu_template.as_ref()?.cpu.cpu
-                        else {
-                            return None;
-                        };
-                        let identity = carrick_aarch64::task_only::CarrierTaskIdentity {
-                            task_serial: self.owner.serial.raw(),
-                            thread_serial: thread.serial.raw(),
-                            execution_generation:
-                                carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
-                            linux_pid: process.pid(),
-                            linux_tid: thread.tid.raw(),
-                            asid: (cpu.ttbr0 >> 48) as u16,
-                        };
-                        template
-                            .reserve(
-                                identity,
-                                kernel
-                                    .hvpatch_runtime
-                                    .as_ref()?
-                                    .carrier_tasks(process.kernel_graph()),
-                            )
-                            .ok()
-                            .map(Some)
-                    }
-                    #[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
-                    BackendBirthTemplate::Test => Some(None),
-                },
-            )??,
+        let backend = match &self.reserve_backend {
+            Some(reserve) => reserve(
+                &task,
+                process,
+                kernel.hvpatch_runtime.as_ref()?,
+                thread,
+                self.cpu_template.as_ref()?,
+            )?,
             None => None,
         };
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let cow = match &backend {
-            Some(backend) => {
+        let (backend, cow) = match backend {
+            Some((backend, owner_inventory)) => {
                 let GuestCpuState::Aarch64V1(cpu) = &self.cpu_template.as_ref()?.cpu.cpu else {
                     return None;
                 };
                 let mm = task.shared().mm().id();
-                Some((
-                    Arc::new(memory::KernelFrameCowAuthority {
-                        runtime: Arc::downgrade(&kernel),
-                        deferred_anonymous: kernel.dispatcher.deferred_anonymous_state(mm),
-                        kernel: process.kernel_graph().clone(),
-                        mm,
-                        owner_inventory: backend.frame_cow_owner_inventory(),
-                        tid: ThreadId::from_kernel_thread_identity(thread.tid.raw()),
-                        identity: carrick_hal::FrameCowIdentity {
-                            linux_pid: process.pid(),
-                            linux_tid: thread.tid.raw(),
-                            mm: mm.raw(),
-                            asid: (cpu.ttbr0 >> 48) as u16,
-                        },
-                        pt_quiesce: kernel.dispatcher.pt_quiesce(),
-                    }),
-                    memory::reserve_child_cow_authority_identity().ok()?,
-                ))
+                (
+                    Some(backend),
+                    Some((
+                        Arc::new(memory::KernelFrameCowAuthority {
+                            runtime: Arc::downgrade(&kernel),
+                            deferred_anonymous: kernel.dispatcher.deferred_anonymous_state(mm),
+                            kernel: process.kernel_graph().clone(),
+                            mm,
+                            owner_inventory,
+                            tid: ThreadId::from_kernel_thread_identity(thread.tid.raw()),
+                            identity: carrick_hal::FrameCowIdentity {
+                                linux_pid: process.pid(),
+                                linux_tid: thread.tid.raw(),
+                                mm: mm.raw(),
+                                asid: (cpu.ttbr0 >> 48) as u16,
+                            },
+                            pt_quiesce: kernel.dispatcher.pt_quiesce(),
+                        }),
+                        memory::reserve_child_cow_authority_identity().ok()?,
+                    )),
+                )
             }
-            None => None,
+            None => (None, None),
         };
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let cow = None;
         let mut state = Vec::new();
         state.try_reserve_exact(1).ok()?;
         let (execution_lease, injected_lease) = ExecutionLeaseCell::injected();
@@ -502,6 +609,7 @@ where
             self.max_traps,
         );
         reserved.execution_lease = execution_lease;
+        reserved.rebind_thread_births = self.rebind_thread_births;
         state.push(reserved);
         Some(ThreadBirthAdoptionReservation::new(
             self.owner,
@@ -546,6 +654,17 @@ pub(super) fn adopt_thread_runtime<E: ThreadedEngine + 'static>(
 where
     E::SiblingSpec: 'static,
 {
+    adopt_thread_runtime_with_backend(reservation, context, frame)
+}
+
+pub(super) fn adopt_thread_runtime_with_backend<E: ThreadedEngine + 'static, S: Send + 'static>(
+    reservation: ThreadBirthAdoptionReservation,
+    context: &KernelContext,
+    frame: Option<&carrick_el1_abi::ThreadCtx>,
+) -> Result<AdoptedThreadRuntime<E, S>, ThreadRuntimeAdoptionError>
+where
+    E::SiblingSpec: 'static,
+{
     if reservation.owner() != context.task().key() || reservation.thread() != context.thread().key()
     {
         return Err(TrapError::Hypervisor(
@@ -554,7 +673,7 @@ where
         .into());
     }
     let mut reserved = reservation
-        .consume::<ReservedThreadRuntime<E>>()
+        .consume::<ReservedThreadRuntime<E, S>>()
         .map_err(|_| {
             TrapError::Hypervisor("thread adoption capacity has another execution lane".into())
         })?;
@@ -647,7 +766,7 @@ pub(crate) fn publish_after_retirement<T>(
     publish()
 }
 
-fn activate_born_thread<E: ThreadedEngine + 'static>(
+fn unsupported_born_adoption<E: ThreadedEngine + 'static>(
     context: &KernelContext,
     reservation: ThreadBirthAdoptionReservation,
     frame: &carrick_el1_abi::ThreadCtx,
@@ -665,87 +784,19 @@ where
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let mut adopted = match adopt_thread_runtime::<E>(reservation, context, Some(frame)) {
+        let adopted = match adopt_thread_runtime::<E>(reservation, context, Some(frame)) {
             Ok(adopted) => adopted,
-            // The caller frees this exact stopped zone record. The kernel's
-            // terminal owner retires its row; no runtime registry/job may appear
-            // after that owner's member census has closed.
             Err(ThreadRuntimeAdoptionError::TerminalOwner) => {
                 return before_publish().map_err(TrapError::Hypervisor);
             }
             Err(ThreadRuntimeAdoptionError::Trap(error)) => return Err(error),
         };
-        let birth_admission = adopted.birth_admission.take();
-        let cpu = adopted
+        let _ = adopted
             .cpu
-            .take()
             .ok_or_else(|| TrapError::Hypervisor("born adoption lost CPU custody".into()))?;
-        let mut backend = adopted
-            .backend
-            .take()
-            .ok_or_else(|| TrapError::Hypervisor("born adoption lost backend custody".into()))?;
-        let (cow, authority_id) = adopted
-            .cow
-            .take()
-            .ok_or_else(|| TrapError::Hypervisor("born adoption lost COW custody".into()))?;
-        let runtime = adopted
-            .kernel
-            .hvpatch_runtime
-            .as_ref()
-            .ok_or_else(|| TrapError::Hypervisor("born adoption lost directory".into()))?
-            .clone();
-        let scheduler = runtime.continuation_services(context.kernel()).0;
-        let generation = scheduler
-            .publish_initial_task_state_gated(context.thread(), cpu.clone())
-            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-        let token = cow
-            .issue_reserved_hvpatch_child_token(context, authority_id)
-            .map_err(TrapError::Hypervisor)?;
-        lifecycle::bind_activate_child::<carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Engine, _>(
-            &mut lifecycle::ProductionHvpatchCloneBackendOps,
-            &mut backend,
-            token,
-            || Ok(()),
-        )
-        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-        let tid = ThreadId::from_kernel_thread_identity(context.thread().key().tid.raw());
-        adopted
-            .state
-            .registry
-            .register_child_with_tid(tid, context.thread().control_slot().clear_child_tid());
-        let threads = adopted.state.threads.clone();
-        let mut logical = binding::prepare_hvpatch_logical_job(binding::HvpatchLogicalJobInput {
-            kernel: adopted.kernel,
-            state: adopted.state,
-            task_backend: executor::HvpatchTaskEngineBindingState::task_only(backend),
-            context: context.retain_exact(),
-            cpu,
-            generation,
-            injected_lease: adopted.injected_lease,
-            bootstrap_process_child: None,
-            bootstrap_thread_child: false,
-        })?;
-        let dormant = runtime.persistent_bindings().prepare_submission(
-            &scheduler,
-            executor::TaskSubmissionShape::ProcessBirth(adopted.submission),
-            None,
-            context.thread().clone(),
-            generation,
-            logical.binding.clone(),
-        )?;
-        threads::enroll_persistent_process_member(&threads, &logical.terminal_settlement);
-        let gate = context
-            .thread()
-            .take_opened_start_gate(generation)
-            .ok_or_else(|| TrapError::Hypervisor("born adoption lost start proof".into()))?;
-        logical.install_start_gate(gate)?;
-        let proof = logical.activation_proof()?;
-        let result = publish_after_retirement(context.thread().key(), before_publish, || {
-            dormant.activate(&scheduler, context.thread().clone(), proof)
-        });
-        // Registration, member enrollment and submission are all inside admission.
-        drop(birth_admission);
-        result
+        Err(TrapError::Hypervisor(
+            "born adoption lost backend custody".into(),
+        ))
     }
 }
 
@@ -1108,14 +1159,7 @@ mod tests {
         Arc::make_mut(registers).asid_generation = process.asid_generation();
         let page = owner.thread().control_lease().lifecycle();
         assert!(page.serves_threads(), "the fixture serves ring threads");
-        bind_executable_thread_births(
-            &kernel,
-            &owner_state,
-            &owner,
-            cpu,
-            Some(BackendBirthTemplate::Test),
-        )
-        .unwrap();
+        bind_test_thread_births(&kernel, &owner_state, &owner, cpu).unwrap();
         let ledger = owner.kernel();
         let standing = || {
             ledger

@@ -1714,7 +1714,7 @@ fn pre_fork_exec_hardware_and_shutdown_guards_are_fail_closed() {
     let source = include_str!("../executor.rs");
     let backend_source = include_str!("backend.rs");
     let concrete_load = backend_source
-        .split("impl PersistentExecutor for HvpatchPersistentExecutor")
+        .split("PersistentExecutor for HvpatchPersistentExecutor<V>")
         .nth(1)
         .and_then(|tail| tail.split("fn run_until_boundary").next())
         .expect("concrete HVPatch task load");
@@ -8397,7 +8397,9 @@ fn run_production_exec_failure_pool_case(boundary: InjectedExecFailureBoundary, 
             asid_generation: process.asid_generation(),
         },
         quantum,
-        Box::new(crate::vcpu_loop::executor::HvpatchTaskEngineBindingState::test_only()),
+        Box::new(crate::vcpu_loop::executor::HvpatchTaskEngineBindingState::<
+            crate::vcpu_loop::HvfPersistentCarrier,
+        >::test_only()),
     ));
 
     let dormant = runtime
