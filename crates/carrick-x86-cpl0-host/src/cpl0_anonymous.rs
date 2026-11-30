@@ -2868,10 +2868,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok(())
     }
 
+    /// The file an owner-grant crossing's selection needs, read from the
+    /// stopped CPU's own lane: the crossing is synchronous, so the selecting
+    /// CPU is the stopped one. A native service never reads a lane; its
+    /// selection travels in the request's reply slot (#3398).
     pub(in crate::cpl0_boot) fn file_supply_request<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
-        native_service: bool,
     ) -> Result<Option<FileSupplyRequest>, TrapError> {
         let execution = self.physical_execution(lease)?;
         let index = lease.cpu.raw() as usize;
@@ -2882,20 +2885,22 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .grant_portal()?
             .grant(index)
             .ok_or_else(|| fail("file supply grant slot"))?;
-        let selected = if native_service {
-            slot.pending_fault_selection_for_mm(
-                carrick_el1_abi::ReservationMm::new(execution.context.mm.raw().get())
-                    .ok_or_else(|| fail("file supply native MM"))?,
-            )
-        } else {
-            slot.pending_fault_selection(
-                execution.context.mm.raw().get(),
-                lease.io.get_gpr(X86Reg::Rdi)?,
-            )
-        };
-        let Some((_, window)) = selected else {
+        let Some((_, window)) = slot.pending_fault_selection(
+            execution.context.mm.raw().get(),
+            lease.io.get_gpr(X86Reg::Rdi)?,
+        ) else {
             return Ok(None);
         };
+        self.file_supply_for_window(execution, window)
+    }
+
+    /// The file `window` is backed by, retained for a read with custody
+    /// released; `None` for an anonymous window.
+    pub(in crate::cpl0_boot) fn file_supply_for_window(
+        &mut self,
+        execution: GrantExecution,
+        window: PortalGrantWindow,
+    ) -> Result<Option<FileSupplyRequest>, TrapError> {
         let Some(identity) = window.host_backing else {
             return Ok(None);
         };
@@ -4365,7 +4370,6 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ProductionCpuLease<I, M> {
     pub(super) fn read_owner_file(
         &mut self,
         task: Option<carrick_guest_arch::TaskIdentity>,
-        native_service: bool,
     ) -> Result<Option<FileSupply>, TrapError> {
         let request = {
             let mut custody = self
@@ -4377,17 +4381,14 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ProductionCpuLease<I, M> {
                     .physical_slot()
                     .ok_or_else(|| fail("file supply CPU slot"))?;
                 self.cpu.with_stopped_io(task, |io| {
-                    custody.file_supply_request(&StoppedCpuLease { cpu, io }, native_service)
+                    custody.file_supply_request(&StoppedCpuLease { cpu, io })
                 })?
             } else {
                 self.cpu.with_idle_peer_io(|io| {
-                    custody.file_supply_request(
-                        &StoppedCpuLease {
-                            cpu: carrick_guest_arch::CpuId::new(1),
-                            io,
-                        },
-                        native_service,
-                    )
+                    custody.file_supply_request(&StoppedCpuLease {
+                        cpu: carrick_guest_arch::CpuId::new(1),
+                        io,
+                    })
                 })?
             }
         };
