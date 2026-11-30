@@ -1089,6 +1089,7 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
                 cause: carrick_guest_arch::FaultCause::Permission,
             }),
             None,
+            None,
         );
         let record = sibling.record;
         super::SERVICE_NOTICE_WAIT_HOOK.with(|hook| {
@@ -1428,6 +1429,7 @@ fn terminal_close_with_retained_adapter_service_entry_for<
                 cause: carrick_guest_arch::FaultCause::Permission,
             }),
             None,
+            None,
         );
         entry.drain_owned_preparation();
         assert!(entry.take_handoff_receipt().is_some());
@@ -1601,6 +1603,7 @@ fn terminal_close_with_retained_adapter_service_entry_for<
                 },
                 sequence: None,
                 identity: token_identity,
+                reply: None,
             }));
             member.drain_owned_preparation();
             assert!(member.take_handoff_receipt().is_some());
