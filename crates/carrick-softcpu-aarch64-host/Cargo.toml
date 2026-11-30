@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Witness hooks (`SoftKickHandle::untaken_sgis`,
+# `SoftAarch64Vcpu::set_block_bound`): the crate's own tests turn it on.
+test-support = []
+
 [dependencies]
 carrick-aarch64 = { path = "../carrick-aarch64" }
 carrick-abi = { path = "../carrick-abi" }
@@ -26,6 +31,7 @@ carrick-vfs = { path = "../carrick-vfs" }
 libc.workspace = true
 
 [dev-dependencies]
+carrick-softcpu-aarch64-host = { path = ".", features = ["test-support"] }
 carrick-personality-linux = { path = "../carrick-personality-linux" }
 carrick-test-support = { path = "../carrick-test-support" }
 goblin.workspace = true

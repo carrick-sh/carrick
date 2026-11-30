@@ -1114,6 +1114,7 @@ dependencies = [
  "carrick-mmu-core",
  "carrick-personality-linux",
  "carrick-softcpu-aarch64",
+ "carrick-softcpu-aarch64-host",
  "carrick-softmmu",
  "carrick-test-support",
  "carrick-vfs",

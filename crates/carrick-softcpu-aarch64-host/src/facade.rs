@@ -1607,6 +1607,7 @@ impl VcpuKick for SoftKickHandle {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl SoftKickHandle {
     /// The SGIs (one bit per INTID 0-15) other seats delivered to this seat
     /// that its redistributor has not taken yet: what a witness reads to
@@ -1697,6 +1698,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     /// Bound one `run` to `max_quanta_per_exit` quanta of `block_quantum`
     /// blocks each, so a witness can reach the bound in a few blocks.
     /// Production keeps the defaults.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_block_bound(&mut self, block_quantum: u64, max_quanta_per_exit: u64) {
         self.block_quantum = block_quantum;
