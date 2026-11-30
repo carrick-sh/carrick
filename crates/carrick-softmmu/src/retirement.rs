@@ -70,7 +70,7 @@ impl MemberSlot {
 /// The calling thread's identity: the address of a thread-local, unique
 /// among live threads. Without `std` there are no threads to tell apart.
 #[cfg(any(test, feature = "std"))]
-fn current_thread_token() -> usize {
+pub(crate) fn current_thread_token() -> usize {
     std::thread_local! {
         static TOKEN: u8 = const { 0 };
     }
@@ -78,7 +78,7 @@ fn current_thread_token() -> usize {
 }
 
 #[cfg(not(any(test, feature = "std")))]
-fn current_thread_token() -> usize {
+pub(crate) fn current_thread_token() -> usize {
     0
 }
 

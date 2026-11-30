@@ -2,10 +2,13 @@
 //! single-borrow ownership, FIFO run tickets and level-triggered hand-off
 //! requests without `RawLock` debt.
 
-use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::marker::PhantomData;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::vec::Vec;
+
+use crate::retirement::current_thread_token;
 
 /// A run seat the arbiter can ask to hand its borrow on at its next block boundary.
 pub trait HandoffSeat: Send + Sync {
@@ -21,6 +24,10 @@ pub trait HandoffSeat: Send + Sync {
 /// once ([`Self::borrow_when_released`], [`Self::borrow_for_run`]).
 pub struct SeatArbiter<T, S: HandoffSeat> {
     borrowed: AtomicBool,
+    /// The thread holding the borrow ([`current_thread_token`]), or 0: the
+    /// nesting check is this arbiter's, so a thread may hold two carriers'
+    /// borrows at once (#3392).
+    holder_thread: AtomicUsize,
     inner: UnsafeCell<T>,
     /// Every borrow's release, the holder and the run queue are published
     /// under this lock.
@@ -77,18 +84,31 @@ impl<S> SeatQueue<S> {
 unsafe impl<T: Send, S: HandoffSeat> Send for SeatArbiter<T, S> {}
 unsafe impl<T: Send, S: HandoffSeat> Sync for SeatArbiter<T, S> {}
 
-std::thread_local! {
-    /// Whether this thread holds a seat borrow: a second borrow on the
-    /// same thread could only wait for itself.
-    static HOLDS_SEAT_BORROW: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Exclusive borrow guard granting mutable access to the value inside [`SeatArbiter`].
 pub struct SeatBorrow<'a, T, S: HandoffSeat> {
     arbiter: &'a SeatArbiter<T, S>,
     /// A run's borrow: its release clears the recorded holder.
     run: bool,
+    /// Never `Send`: the borrow is released on the thread that took it, so
+    /// `holder_thread` names that thread for the borrow's whole life.
+    _thread: PhantomData<*const ()>,
 }
+
+/// `SeatBorrow` is not `Send`: this resolves only while no `Send` impl
+/// exists (two candidate impls of `NotSend<_>` would make it ambiguous).
+const _: fn() = || {
+    trait NotSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotSend<()> for T {}
+    impl<T: ?Sized + Send> NotSend<u8> for T {}
+    struct Seat;
+    impl HandoffSeat for Seat {
+        fn request_handoff(&self) {}
+        fn withdraw_handoff(&self) {}
+    }
+    <SeatBorrow<'static, (), Seat> as NotSend<_>>::check();
+};
 
 impl<T, S: HandoffSeat> Drop for SeatBorrow<'_, T, S> {
     /// Release the borrow, then wake every borrower enrolled on it. The
@@ -103,9 +123,9 @@ impl<T, S: HandoffSeat> Drop for SeatBorrow<'_, T, S> {
         if self.run {
             queue.holder = None;
         }
+        self.arbiter.holder_thread.store(0, Ordering::Relaxed);
         self.arbiter.borrowed.store(false, Ordering::Release);
         drop(queue);
-        HOLDS_SEAT_BORROW.with(|held| held.set(false));
         self.arbiter.released.notify_all();
     }
 }
@@ -132,6 +152,7 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
     pub fn new(inner: T) -> Self {
         Self {
             borrowed: AtomicBool::new(false),
+            holder_thread: AtomicUsize::new(0),
             inner: UnsafeCell::new(inner),
             release: Mutex::new(SeatQueue::default()),
             released: Condvar::new(),
@@ -171,16 +192,23 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
             .map(|_| {
-                HOLDS_SEAT_BORROW.with(|held| held.set(true));
-                SeatBorrow { arbiter: self, run }
+                self.holder_thread
+                    .store(current_thread_token(), Ordering::Relaxed);
+                SeatBorrow {
+                    arbiter: self,
+                    run,
+                    _thread: PhantomData,
+                }
             })
     }
 
-    /// A broken invariant, never contention: the thread already holds the
-    /// borrow, so waiting for its release would wait for itself.
-    fn assert_not_nested() {
+    /// A broken invariant, never contention: the thread already holds this
+    /// arbiter's borrow, so waiting for its release would wait for itself.
+    /// Only this thread stores its own token, so a peer's borrow never
+    /// reads as this thread's.
+    fn assert_not_nested(&self) {
         assert!(
-            !HOLDS_SEAT_BORROW.with(Cell::get),
+            self.holder_thread.load(Ordering::Relaxed) != current_thread_token(),
             "a nested seat borrow on one thread"
         );
     }
@@ -190,7 +218,7 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
     /// its next block boundary, enrol on its release, then probe once; each
     /// release wakes the borrower to probe again. Never an error.
     pub fn borrow_when_released(&self) -> SeatBorrow<'_, T, S> {
-        Self::assert_not_nested();
+        self.assert_not_nested();
         if let Some(guard) = self.probe(false) {
             return guard;
         }
@@ -216,7 +244,7 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
     /// hand-off request left over from its previous borrow, and asks itself
     /// for the hand-off if anyone is already enrolled.
     pub fn borrow_for_run(&self, seat: &Arc<S>) -> SeatBorrow<'_, T, S> {
-        Self::assert_not_nested();
+        self.assert_not_nested();
         let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
         let ticket = queue.next_ticket;
         queue.next_ticket += 1;
