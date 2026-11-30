@@ -356,6 +356,9 @@ fn child_exit_releases_control_custody_before_retire_mm_reclaims_stock() {
     }
 
     impl<'a> NativeProcessService<'a, ParkedContextWords> for StockReclaimingService<'a> {
+        fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+            None
+        }
         fn vacate_terminal_space(
             &mut self,
             source: carrick_el1_abi::BornInZoneSource<'a, ParkedContextWords>,
@@ -1363,6 +1366,9 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
     }
 
     impl<'a> NativeProcessService<'a, ParkedContextWords> for Cpl0TestService<'a> {
+        fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+            None
+        }
         fn vacate_terminal_space(
             &mut self,
             source: carrick_el1_abi::BornInZoneSource<'a, ParkedContextWords>,

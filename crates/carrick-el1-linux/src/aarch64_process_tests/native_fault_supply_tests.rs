@@ -2456,6 +2456,7 @@ fn composed_native_supply_with_prepared(
         residency,
     };
     let portal = fixture.region.portal_slots();
+    crate::aarch64_process::test_fault_lane::set(Some(portal));
     assert!(portal.bind_carrier(NonZeroU64::MIN));
     // The same immutable birth handle used by the hardware fault entry.
     let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
@@ -3540,6 +3541,34 @@ fn composed_native_supply_with_prepared(
         .unwrap(),
         NativeResume::Left(None)
     ));
+    // #3393: the parked request took its selection off this CPU's lane. A
+    // sibling of the same MM that runs here next and copy-on-write faults on
+    // another page must find the lane idle and select (go-hello's SIGSEGV:
+    // its publication met state 4 held by this MM's other page, the fault
+    // reached the host unselected and was answered SEGV_ACCERR).
+    assert!(
+        !portal.grant(0).unwrap().has_outstanding_for(identity.mm),
+        "a parked fault request must leave its CPU lane idle"
+    );
+    let mut sibling = selected;
+    sibling.fault_page += 4096;
+    sibling.range =
+        carrick_el1_abi::ReservationRange::new(sibling.fault_page, sibling.fault_page + 4096)
+            .unwrap();
+    sibling.operation.sequence = selected.operation.sequence.checked_add(1).unwrap();
+    assert!(
+        portal
+            .grant(0)
+            .unwrap()
+            .publish_cow_fault_selection(sibling.operation.sequence.get(), sibling),
+        "a sibling's copy-on-write selection on the same CPU must publish"
+    );
+    assert!(
+        portal
+            .grant(0)
+            .unwrap()
+            .withdraw_native_demand(identity.mm, sibling.operation.sequence.get())
+    );
     let selector = fixture.task.service_notice.take().unwrap().unwrap();
     let key = ObjectWaitKey::native_service(selector.record).unwrap();
     let mut ticket = {
@@ -3555,7 +3584,7 @@ fn composed_native_supply_with_prepared(
             .unwrap()
     };
     let captured = ticket
-        .take_fault_selection(portal.grant(0).unwrap())
+        .take_fault_selection(reply_selection_slot(ticket.reply_address()))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -3565,7 +3594,7 @@ fn composed_native_supply_with_prepared(
     assert!(!portal.grant(0).unwrap().has_outstanding_for(identity.mm));
     assert!(
         ticket
-            .take_fault_selection(portal.grant(0).unwrap())
+            .take_fault_selection(reply_selection_slot(ticket.reply_address()))
             .is_err(),
         "one selection transfer per ticket"
     );
@@ -3915,7 +3944,7 @@ fn composed_native_supply_with_prepared(
     };
     assert_eq!(
         ticket
-            .take_fault_selection(portal.grant(0).unwrap())
+            .take_fault_selection(reply_selection_slot(ticket.reply_address()))
             .unwrap(),
         Some(carrick_core_abi::service::ServiceFaultSupply::Backing(
             window
@@ -4447,6 +4476,7 @@ fn arm_two_live_threads_wait_for_sibling_first_touch_publication() {
         imported_thread_on_slot(fixture, sibling_slot, |identity| identity.affinity = 2);
     let mut service = fixture.process_service();
     let portal = fixture.region.portal_slots();
+    crate::aarch64_process::test_fault_lane::set(Some(portal));
     assert!(portal.bind_carrier(NonZeroU64::MIN));
 
     assert_eq!(fixture.page.live(), 2);
@@ -4995,6 +5025,7 @@ fn arm_host_born_fault_waiter_cancels_cleanly_on_exit_group_kill_and_sibling_exe
                 )
                 .unwrap();
             let portal = fixture.region.portal_slots();
+            crate::aarch64_process::test_fault_lane::set(Some(portal));
             assert!(portal.bind_carrier(NonZeroU64::MIN));
 
             let mm_key = fixture.task.mm.key.load(Ordering::Acquire);
@@ -6204,6 +6235,7 @@ fn declined_fault_owner_wait_parks_on_owner_and_reruns_with_retained_fault() {
         imported_thread_on_slot(fixture, sibling_slot, |identity| identity.affinity = 2);
     let mut service = fixture.process_service();
     let portal = fixture.region.portal_slots();
+    crate::aarch64_process::test_fault_lane::set(Some(portal));
     assert!(portal.bind_carrier(NonZeroU64::MIN));
     assert_eq!(fixture.page.live(), 2, "two live threads share the MM");
     assert!(fixture.zone.live(sibling).is_some());
@@ -6731,4 +6763,13 @@ fn a_plain_copy_that_needed_supply_fails_as_a_fault() {
         NativeProcessError::Unsupported.failure(),
         Ok(NativeFailure::Unsupported)
     );
+}
+
+/// The request's own reply slot, where the ring bound its fault selection
+/// before park (#3393): the slot a native-service intake takes it from.
+fn reply_selection_slot<'a>(
+    reply: Option<carrick_guest_arch::KernelVa>,
+) -> Option<&'a carrick_el1_abi::PortalGrantSlot> {
+    // SAFETY: the claimed ticket retains its ring reply box until ACK.
+    reply.map(|address| unsafe { &*(address.raw() as *const carrick_el1_abi::PortalGrantSlot) })
 }
