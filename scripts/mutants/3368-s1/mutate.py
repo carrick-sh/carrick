@@ -92,6 +92,17 @@ MUTANTS = {
             "            && control.take(RunControl::KICK)\n",
         )
     ],
+    # Fable P0-1: taking the borrow does not ask for the hand-off already
+    # owed to an enrolled borrower (the request stays edge-triggered).
+    "M10": [
+        (
+            FACADE,
+            "                if queue.handoff_owed() {\n"
+            "                    seat.control.request_handoff();\n"
+            "                }\n",
+            "",
+        )
+    ],
 }
 
 
