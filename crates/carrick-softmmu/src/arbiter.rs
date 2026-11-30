@@ -479,6 +479,88 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), ["a", "b"]);
     }
 
+    /// #3392 P1 (host tickets): a host waiter's turn is reserved. A run that
+    /// releases the borrow and at once asks for it again, as an in-run
+    /// hand-off does, queues behind the host borrower already waiting; it
+    /// never retakes the borrow first. Each round is deterministic with
+    /// tickets; without them the run wins the release race almost always,
+    /// and every one of 64 rounds must hold.
+    #[test]
+    fn a_run_that_hands_off_and_retakes_queues_behind_a_waiting_host() {
+        const ROUNDS: u64 = 64;
+        let arbiter = SeatArbiter::new(());
+        let seat = Arc::new(TestSeat::default());
+        let taken = AtomicU64::new(0);
+        let mut held = Some(arbiter.borrow_for_run(&seat));
+        let barged = std::thread::scope(|scope| {
+            let (arbiter_ref, taken_ref) = (&arbiter, &taken);
+            let host = scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    let guard = arbiter_ref.borrow_when_released();
+                    taken_ref.fetch_add(1, Ordering::AcqRel);
+                    drop(guard);
+                }
+            });
+            let mut barged = None;
+            for round in 0..ROUNDS {
+                if !poll_until(|| arbiter.contended() == round + 1) {
+                    drop(held.take());
+                    panic!("the host borrower never enrolled in round {round}");
+                }
+                drop(held.take());
+                held = Some(arbiter.borrow_for_run(&seat));
+                if taken.load(Ordering::Acquire) != round + 1 {
+                    barged = Some(round);
+                    break;
+                }
+            }
+            drop(held.take());
+            host.join().unwrap();
+            barged
+        });
+        assert_eq!(
+            barged, None,
+            "the re-entering run took the borrow ahead of the waiting host borrower"
+        );
+    }
+
+    /// #3392 P1 (host fast path): a host borrow that finds the borrow free
+    /// while a run is queued for it takes a ticket behind that run instead
+    /// of barging (the fast path probes only while nobody is queued).
+    #[test]
+    fn a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed() {
+        const ROUNDS: usize = 32;
+        let arbiter = SeatArbiter::new(());
+        let seat = Arc::new(TestSeat::default());
+        for round in 0..ROUNDS {
+            let order: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+            let mut held = Some(arbiter.try_borrow().expect("a free borrow"));
+            let tickets = arbiter.tickets_issued();
+            std::thread::scope(|scope| {
+                let (arbiter_ref, seat_ref, order_ref) = (&arbiter, &seat, &order);
+                let run = scope.spawn(move || {
+                    let guard = arbiter_ref.borrow_for_run(seat_ref);
+                    order_ref.lock().unwrap().push("run");
+                    drop(guard);
+                });
+                if !poll_until(|| arbiter.tickets_issued() == tickets + 1) {
+                    drop(held.take());
+                    panic!("the run never took its ticket in round {round}");
+                }
+                drop(held.take());
+                let guard = arbiter.borrow_when_released();
+                order.lock().unwrap().push("host");
+                drop(guard);
+                run.join().unwrap();
+            });
+            assert_eq!(
+                *order.lock().unwrap(),
+                ["run", "host"],
+                "round {round}: the host's fast path took the borrow the queued run was owed"
+            );
+        }
+    }
+
     /// #3392: the nesting check is per arbiter. A thread that holds one
     /// carrier's borrow may borrow another carrier's: only a second borrow
     /// of the same arbiter could wait for itself.
