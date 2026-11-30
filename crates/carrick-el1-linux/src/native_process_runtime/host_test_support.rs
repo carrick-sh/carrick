@@ -13275,6 +13275,43 @@ fn entropy_fault_completion(cancel_wait: bool) {
     let length = if cancel_wait { 8 } else { 16 };
     service.child_copy_error = Some(NativeProcessError::NeedsSupply);
     service.child_copy_error_at = Some(if cancel_wait { address.raw() } else { 0x11000 });
+    // The copy's preparation selects the refused page on this CPU's lane,
+    // as the production venues do; the request binds it from there (#3393).
+    struct ResetTestFaultSlot;
+    impl Drop for ResetTestFaultSlot {
+        fn drop(&mut self) {
+            set_test_fault_slot(None);
+        }
+    }
+    let mm = crate::common_entry::execution_binding(fixture.task)
+        .mm
+        .raw();
+    let page = if cancel_wait { 0x10000 } else { 0x11000 };
+    let lane: &'static carrick_el1_abi::PortalGrantSlot =
+        Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
+    assert!(
+        lane.publish_fault_selection(
+            3,
+            carrick_el1_abi::PortalGrantWindow::decode([
+                1,
+                mm,
+                2,
+                3,
+                4,
+                page,
+                page + 0x1000,
+                3,
+                page,
+                0,
+                0,
+                0,
+                0,
+            ])
+            .unwrap()
+        )
+    );
+    set_test_fault_slot(Some((lane, mm)));
+    let _reset_lane = ResetTestFaultSlot;
     take_signal_copies();
     FAULT_REPLY_CALLS.with(|calls| calls.set(0));
     {
