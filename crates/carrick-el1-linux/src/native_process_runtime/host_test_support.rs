@@ -11196,6 +11196,35 @@ fn host_contended_service_park(
         entry.resume_checkpoint(|_| Ok(None)).unwrap(),
         NativeResume::NoPending
     ));
+    // T1 (#3368 P1 5.2): this member's cell completes one request first, so
+    // the measured service is its second (sequence 2) and the link's
+    // sequence must be the request's own, never a constant.
+    {
+        // SAFETY: the real native owner retains this exact control allocation.
+        let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+        let birth = control
+            .service
+            .bound_birth(entry.key, entry.binding.thread_generation, record)
+            .unwrap();
+        let first = control
+            .service
+            .publish(
+                birth,
+                entry.binding.generation,
+                ServiceOperation::Crossing {
+                    ordinal: carrick_guest_arch::NativeOrdinal::new(115),
+                },
+                None,
+            )
+            .unwrap();
+        control
+            .service
+            .claim(first)
+            .unwrap()
+            .complete(true)
+            .unwrap_or_else(|_| panic!("the first request was cancelled"));
+        control.service.consume(first.identity).unwrap();
+    }
     if takeover_before_receipt {
         let (zone, slot) = (fixture.zone, fixture.slot);
         fixture

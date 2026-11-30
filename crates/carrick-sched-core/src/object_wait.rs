@@ -5609,6 +5609,113 @@ mod host_tests {
         assert!(!zone.record(record).service_parked());
     }
 
+    /// #3368 P1, the model's `RetireIgnoresServicePark`: a cancelled record
+    /// whose owner holds a woken metadata receipt and whose service is
+    /// parked by its link reaches the executor's terminal handback. The
+    /// owner's slot is settled only after its service ends, so the handback
+    /// keeps the owner's receipt and hands the record back, never retires it.
+    #[test]
+    fn a_cancelled_service_park_keeps_its_owners_metadata_receipt() {
+        let zone = fixture(true);
+        let record = allocate(&zone, 105);
+        let record_ref = zone.record_ref(record);
+        let metadata = ObjectWaitKey::metadata_request(17).unwrap();
+        let service = ObjectWaitKey::native_service(record_ref).unwrap();
+        for key in [metadata, service] {
+            zone.bind_object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        }
+        let notify_key = |key| {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        };
+        // The owner parks on its metadata request and is woken: its receipt
+        // stays installed until its own checkpoint consumes it.
+        {
+            let queue = zone
+                .object_wait(metadata, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park(
+                    queue.snapshot(),
+                    record,
+                    OperationToken::metadata_request(17).unwrap(),
+                )
+                .unwrap();
+        }
+        notify_key(metadata);
+        assert_eq!(
+            zone.switch_in_full(SLOT, &OwedPasses::new())
+                .unwrap()
+                .record,
+            record
+        );
+        let receipt = zone.record(record).object.operation.load(Ordering::Acquire);
+        assert_eq!(receipt, u64::MAX, "the owner's woken metadata receipt");
+        // Its service parks by its link alone over that receipt, is woken,
+        // and the record is cancelled while queued.
+        {
+            let queue = zone
+                .object_wait(service, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap();
+        }
+        notify_key(service);
+        let Claim::Queued { slot, .. } = zone.record(record).claim() else {
+            panic!("the woken service is queued");
+        };
+        assert_eq!(
+            zone.claim_for_host(
+                record_ref,
+                None,
+                Handback::Cancelled,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new()
+            ),
+            HostClaim::El1Held { slot }
+        );
+        assert_eq!(
+            zone.switch_in_full(slot, &OwedPasses::new())
+                .unwrap()
+                .record,
+            record
+        );
+        assert!(zone.record(record).service_parked());
+        assert_eq!(
+            zone.handback_current(slot, record),
+            CurrentHandback::HandedBack
+        );
+        assert_eq!(
+            zone.record(record).object.operation.load(Ordering::Acquire),
+            u64::MAX,
+            "a terminal handback under a service park must keep the owner's receipt"
+        );
+        assert!(zone.record(record).service_parked());
+    }
+
     /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:
     /// dropping a resumed service's obligation is a broken invariant in
     /// every build, not a debug check.

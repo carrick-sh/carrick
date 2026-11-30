@@ -47,6 +47,16 @@ mutant ExecutorWritesOwnerHandback $F "                } else if !rec.service_pa
 mutant CancelReaderMissesService $F "            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 continue;" "            if !rec.is_cancelled() || rec.has_adapter_operation() {
                 continue;"
+OW=crates/carrick-sched-core/src/object_wait.rs
+mutant RetireIgnoresServicePark $OW "        if self.service_parked() {
+            return;
+        }
+        let claim = self.claim();" "        let claim = self.claim();"
+mutant T1-ParkSequenceMin $OW "            record: self.zone.record_ref(record),
+            sequence,
+" "            record: self.zone.record_ref(record),
+            sequence: core::num::NonZeroU64::MIN,
+"
 git diff --stat >> $S
 cat $S
 if grep -q "SURVIVED\|^fmt [1-9]\|^clippy [1-9]\|^sched-core-lib [1-9]" $S; then echo "MUTANTS FAIL"; exit 1; fi
