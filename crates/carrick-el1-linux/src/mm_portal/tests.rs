@@ -5518,12 +5518,19 @@ fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
     }
     impl carrick_hal::return_settlement::SettlementDoorbellService for PeerDoorbell<'_> {
         type Error = ();
-        fn settle(
+        fn settle_own(
             &mut self,
             _: carrick_core_abi::ReservationMm,
-        ) -> Result<carrick_core_abi::SettlementDoorbellAnswer, ()> {
+        ) -> Result<carrick_core_abi::SettlementDoorbellReply, ()> {
             // What the carrier settles is not this witness's subject.
-            Ok(carrick_core_abi::SettlementDoorbellReply::Stale.into())
+            Ok(carrick_core_abi::SettlementDoorbellReply::Stale)
+        }
+        fn drain_table(
+            &mut self,
+            _: carrick_core_abi::ReservationMm,
+            _: carrick_hal::return_settlement::OwnSettled,
+        ) -> Result<carrick_core_abi::SettlementDoorbellAnswer, ()> {
+            unreachable!("a stale MM never drains the shared table")
         }
         fn release(
             &mut self,

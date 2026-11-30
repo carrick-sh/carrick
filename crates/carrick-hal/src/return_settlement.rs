@@ -55,9 +55,16 @@ use carrick_core_abi::{
 /// claim epilogue, including a failed service. Neither ISA has a second path.
 pub trait SettlementDoorbellService {
     type Error;
-    fn settle(
+    /// Settle the ringing MM's own owed returns.
+    fn settle_own(&mut self, mm: ReservationMm) -> Result<SettlementDoorbellReply, Self::Error>;
+    /// The ringing MM's own returns settled ([`OwnSettled`] proves it): make
+    /// room in the shared owed-return table for a call that journals a new
+    /// return, or name the other holder it waits on. Only this step answers
+    /// [`carrick_core_abi::SettlementDoorbellAnswer::Holder`].
+    fn drain_table(
         &mut self,
         mm: ReservationMm,
+        settled: OwnSettled,
     ) -> Result<carrick_core_abi::SettlementDoorbellAnswer, Self::Error>;
     fn release(
         &mut self,
@@ -65,6 +72,13 @@ pub trait SettlementDoorbellService {
         claim: carrick_core_abi::SettlementClaim,
     ) -> Result<(), Self::Error>;
 }
+
+/// Proof that a doorbell's MM settled its own owed returns: minted only by
+/// [`service_settlement_doorbell`] on a `Settled` reply, so a holder answer
+/// always follows the caller's own settlement (#3312). A caller that needs
+/// no journal slot (a fault, a user-memory transfer) may rerun on it at once.
+#[derive(Debug)]
+pub struct OwnSettled(());
 
 /// Serve a decoded doorbell and release its claim before propagating either
 /// service or epilogue failure. A mismatched owner has no settlement effect.
@@ -76,7 +90,10 @@ pub fn service_settlement_doorbell<V: SettlementDoorbellService>(
     own: bool,
 ) -> Result<carrick_core_abi::SettlementDoorbellAnswer, V::Error> {
     let settled = if own {
-        venue.settle(mm)
+        match venue.settle_own(mm) {
+            Ok(SettlementDoorbellReply::Settled) => venue.drain_table(mm, OwnSettled(())),
+            other => other.map(Into::into),
+        }
     } else {
         Ok(SettlementDoorbellReply::Stale.into())
     };
