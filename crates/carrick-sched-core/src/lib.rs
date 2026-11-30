@@ -1010,6 +1010,31 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         self.result.load(Ordering::Acquire)
     }
 
+    /// The syscall result a selection hands this record, for every
+    /// switch-in (`switch_in_full` and a steal): `None` resumes its saved
+    /// context unchanged.
+    fn switch_in_result(&self) -> Option<u64> {
+        match self.handback() {
+            // A pending native service resumes at its own continuation and
+            // owns its result; the owner's wake state waits for the owner.
+            _ if self.service_parked() => None,
+            Some(Handback::Resumed) => None,
+            Some(Handback::Signal | Handback::Timeout)
+                if self.is_native_owned()
+                    && matches!(
+                        self.object_operation_kind(),
+                        Some(
+                            object_wait::OperationKind::Adapter
+                                | object_wait::OperationKind::AnonymousEdit
+                        )
+                    ) =>
+            {
+                None
+            }
+            _ => Some(self.result()),
+        }
+    }
+
     pub fn handback(&self) -> Option<Handback> {
         if self.has_object_operation()
             && !self.service_parked()
@@ -5272,25 +5297,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.current.store(record.raw(), Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-        let result = match rec.handback() {
-            // A pending native service resumes at its own continuation and
-            // owns its result; the owner's wake state waits for the owner.
-            _ if rec.service_parked() => None,
-            Some(Handback::Resumed) => None,
-            Some(Handback::Signal | Handback::Timeout)
-                if rec.is_native_owned()
-                    && matches!(
-                        rec.object_operation_kind(),
-                        Some(
-                            object_wait::OperationKind::Adapter
-                                | object_wait::OperationKind::AnonymousEdit
-                        )
-                    ) =>
-            {
-                None
-            }
-            _ => Some(rec.result()),
-        };
+        let result = rec.switch_in_result();
         Some(SwitchedIn {
             record,
             result,
@@ -5532,10 +5539,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if !queued {
             return Requeue::Refused(observed);
         }
-        // A service park's yield keeps its owner's handback (the model's
-        // `YieldWritesOwnerHandback`).
-        rec.handback
-            .store(Handback::Resumed as u32, Ordering::Release);
+        // A yield resumes its own saved continuation, so a consumed wake's
+        // stale handback (`Woken` from an earlier wait) must not overwrite
+        // the saved syscall return: store `Resumed`. A service-parked
+        // record's handback is its owner's, not the yielding service's: a
+        // live `Signal` or `Timeout` must survive for the owner's rerun (the
+        // model's `YieldWritesOwnerHandback`), and the service's own resume
+        // reads no handback (`switch_in_full` hands it `None`).
+        if !rec.service_parked() {
+            rec.handback
+                .store(Handback::Resumed as u32, Ordering::Release);
+        }
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         let s = self.slot(slot);
         if s.current.load(Ordering::Acquire) == record.raw() {
@@ -6121,8 +6135,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 CurrentHandback::Retired
             };
         }
-        rec.handback
-            .store(Handback::Resumed as u32, Ordering::Release);
+        // A service-parked record's handback is its owner's (the model's
+        // `YieldWritesOwnerHandback`, as in `requeue_resumed`).
+        if !rec.service_parked() {
+            rec.handback
+                .store(Handback::Resumed as u32, Ordering::Release);
+        }
         self.counters
             .reconcile_resumed
             .fetch_add(1, Ordering::Relaxed);
@@ -6452,22 +6470,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             t.current.store(record.raw(), Ordering::Release);
             rec.last_slot.store(thief.plus_one(), Ordering::Relaxed);
             self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-            let result = match rec.handback() {
-                Some(Handback::Resumed) => None,
-                Some(Handback::Signal | Handback::Timeout)
-                    if rec.is_native_owned()
-                        && matches!(
-                            rec.object_operation_kind(),
-                            Some(
-                                object_wait::OperationKind::Adapter
-                                    | object_wait::OperationKind::AnonymousEdit
-                            )
-                        ) =>
-                {
-                    None
-                }
-                _ => Some(rec.result()),
-            };
+            let result = rec.switch_in_result();
             return Some(SwitchedIn {
                 record,
                 result,
