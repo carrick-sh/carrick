@@ -16,4 +16,5 @@ returns an empty view when image metadata is unavailable.
 The separate `[sigreturn]` row records executable guest code. Moving that code
 into the vDSO image is follow-up work. File identity for general dynamic
 mappings, CPL0 run-root image publication, signed HVF verification, and a
-native arm64 Docker differential are outside the current evidence.
+native arm64 Docker differential are outside the current evidence. The registered `procmaps` guest probe checks
+image metadata in a live parent and its child for the Docker differential.
