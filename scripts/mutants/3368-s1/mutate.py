@@ -6,6 +6,7 @@ instead of silently testing the unmutated code."""
 import pathlib
 import sys
 
+ARBITER = "crates/carrick-softmmu/src/arbiter.rs"
 FACADE = "crates/carrick-softcpu-aarch64-host/src/facade.rs"
 DISPATCH = "crates/carrick-softcpu-aarch64/src/dispatch.rs"
 
@@ -21,12 +22,12 @@ MUTANTS = {
     # A waiting run never asks the holder to hand the borrow on.
     "M2": [
         (
-            FACADE,
+            ARBITER,
             "                queue.holder = Some(Arc::clone(seat));\n"
             "                return guard;\n"
             "            }\n"
             "            if let Some(holder) = &queue.holder {\n"
-            "                holder.control.request_handoff();\n"
+            "                holder.request_handoff();\n"
             "            }\n",
             "                queue.holder = Some(Arc::clone(seat));\n"
             "                return guard;\n"
@@ -42,23 +43,20 @@ MUTANTS = {
     "M4": [
         (FACADE, "    cpu.named.mpidr = SystemValue(slot_mpidr(slot));\n", "    cpu.named.mpidr = SystemValue(slot_mpidr(0));\n"),
     ],
-    # A host borrower kicks the root seat, not the borrow's recorded holder.
+    # A host borrower asks nobody to hand the borrow on.
     "M5": [
         (
-            FACADE,
+            ARBITER,
             "            if let Some(guard) = self.probe(false) {\n"
             "                queue.host_waiters -= 1;\n"
             "                return guard;\n"
             "            }\n"
             "            if let Some(holder) = &queue.holder {\n"
-            "                holder.control.request_handoff();\n"
+            "                holder.request_handoff();\n"
             "            }\n",
             "            if let Some(guard) = self.probe(false) {\n"
             "                queue.host_waiters -= 1;\n"
             "                return guard;\n"
-            "            }\n"
-            "            if let Some(root) = self.seats.lock().unwrap_or_else(|p| p.into_inner()).first() {\n"
-            "                root.kick();\n"
             "            }\n",
         )
     ],
@@ -68,11 +66,13 @@ MUTANTS = {
             FACADE,
             "    fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {\n"
             "        self.stage2\n"
+            "            .arbiter\n"
             "            .borrow_when_released()\n"
             "            .write_gpa_bytes(gpa, bytes)\n",
             "    fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {\n"
             "        self.stage2\n"
-            "            .probe(false)\n"
+            "            .arbiter\n"
+            "            .try_borrow()\n"
             "            .ok_or_else(|| TrapError::Hypervisor(\"concurrent SoftStage2 access refused\".to_owned()))?\n"
             "            .write_gpa_bytes(gpa, bytes)\n",
         )
@@ -98,9 +98,9 @@ MUTANTS = {
     # owed to an enrolled borrower (the request stays edge-triggered).
     "M10": [
         (
-            FACADE,
+            ARBITER,
             "                if queue.handoff_owed() {\n"
-            "                    seat.control.request_handoff();\n"
+            "                    seat.request_handoff();\n"
             "                }\n",
             "",
         )
