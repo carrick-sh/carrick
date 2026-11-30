@@ -1388,6 +1388,19 @@ struct Stage2Queue {
     /// it to, and cannot retake it first.
     next_ticket: u64,
     serving: u64,
+    /// Host-side borrowers enrolled on the release.
+    host_waiters: u64,
+}
+
+impl Stage2Queue {
+    /// Whether anyone is enrolled for the borrow: a run behind the served
+    /// ticket, or a host borrower. The hand-off is owed while this holds
+    /// (the model's `handoff_due` is level-triggered on a waiting peer), so
+    /// it is asked of whoever takes the borrow, not only of the holder a
+    /// waiter met when it enrolled.
+    const fn handoff_owed(&self) -> bool {
+        self.next_ticket > self.serving || self.host_waiters > 0
+    }
 }
 
 // SAFETY: `ExclusiveStage2` grants mutable/shared access to `SoftStage2` only
@@ -1492,8 +1505,10 @@ impl ExclusiveStage2 {
         }
         self.contended.fetch_add(1, Ordering::Relaxed);
         let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
+        queue.host_waiters += 1;
         loop {
             if let Some(guard) = self.probe(false) {
+                queue.host_waiters -= 1;
                 return guard;
             }
             if let Some(holder) = &queue.holder {
@@ -1506,9 +1521,9 @@ impl ExclusiveStage2 {
     /// Borrow the stage 2 for `seat`'s run, in FIFO order among runs: take a
     /// ticket; until it is served and the borrow is free, ask the recorded
     /// holder to hand it on at its next block boundary, enrol on the
-    /// release, then probe once. The run records `seat` as the holder, and
-    /// first withdraws any hand-off request left over from its previous
-    /// borrow.
+    /// release, then probe once. The run records `seat` as the holder,
+    /// withdraws any hand-off request left over from its previous borrow,
+    /// and asks itself for the hand-off if anyone is already enrolled.
     fn borrow_for_run(&self, seat: &Arc<SoftRunSeat>) -> Stage2Guard<'_> {
         Self::assert_not_nested();
         let mut queue = self.release.lock().unwrap_or_else(|p| p.into_inner());
@@ -1519,7 +1534,14 @@ impl ExclusiveStage2 {
                 && let Some(guard) = self.probe(true)
             {
                 queue.serving += 1;
+                // A request left from this seat's previous borrow is stale;
+                // one owed to a borrower already enrolled is asked now, as
+                // that borrower may have enrolled while nobody held the
+                // borrow and so asked nobody.
                 seat.control.withdraw_handoff();
+                if queue.handoff_owed() {
+                    seat.control.request_handoff();
+                }
                 queue.holder = Some(Arc::clone(seat));
                 return guard;
             }

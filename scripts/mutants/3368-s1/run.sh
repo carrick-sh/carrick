@@ -64,8 +64,9 @@ W4B=a_soft_seat_past_slot_15_reads_the_shared_affinity_layout
 W5=a_host_borrow_kicks_the_seat_that_holds_the_run
 W6=a_host_stage2_write_kicks_the_running_seat_and_then_succeeds
 W7=an_sgi_to_the_sibling_wakes_only_the_sibling
+W8=two_spinning_seats_keep_handing_the_borrow_to_each_other
 
-for w in W1 W2 W3 W4 W4B W5 W6 W7; do
+for w in W1 W2 W3 W4 W4B W5 W6 W7 W8; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -73,8 +74,9 @@ run_mutant M1 "$W1" "left on another seat's kick before its WFI"
 run_mutant M2 "$W2" "the spinning seat kept the stage-2 borrow"
 run_mutant M3 "$W3" "vCPU 0's store-exclusive after the hand-off fails"
 run_mutant M4 "$W4" "left: 2147483648"
-run_mutant M5 "$W5" "the host borrow never got the stage 2"
+run_mutant M5 "$W5" "vCPU 0 left its park on a borrow vCPU 1 held"
 run_mutant M6 "$W6" "the write is not now, never refused"
 run_mutant M7 "$W7" "the SGI never woke vCPU 1"
 run_mutant M8 "$W4B" "left: (2147483663, 2147483664)"
 run_mutant M9 "$W2" "the spinning seat kept the stage-2 borrow"
+run_mutant M10 "$W8" "both spinning seats keep getting the borrow back"
