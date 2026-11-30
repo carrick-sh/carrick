@@ -2662,19 +2662,13 @@ where
             ));
         }
         if kernel.hvpatch_process.is_some() {
-            let bind_births = super::thread_adoption::engine_thread_birth_template(
+            let bind_births = bind_thread_births_after_exec(
+                kernel,
+                self.state,
+                committed_context,
                 engine,
-                &replacement_state.cpu,
-            )
-            .and_then(|backend_template| {
-                super::thread_adoption::bind_executable_thread_births(
-                    kernel,
-                    self.state,
-                    committed_context,
-                    replacement_state,
-                    backend_template,
-                )
-            });
+                replacement_state,
+            );
             if let Err(error) = bind_births {
                 return Err(Self::exec_failed_past_no_return(
                     kernel,
@@ -2700,6 +2694,27 @@ where
         }
         Ok(())
     }
+}
+
+fn bind_thread_births_after_exec<E: ThreadedEngine + 'static>(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<E>,
+    context: &carrick_kernel::kernel::KernelContext,
+    engine: &E,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+) -> Result<(), TrapError>
+where
+    E::SiblingSpec: 'static,
+{
+    if let Some(rebind) = state.rebind_thread_births {
+        return rebind(kernel, state, context, engine, cpu);
+    }
+    #[cfg(test)]
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<super::tests::CrashCaptureTestEngine>()
+    {
+        return super::thread_adoption::bind_test_thread_births(kernel, state, context, cpu);
+    }
+    super::thread_adoption::bind_no_backend_thread_births(kernel, state, context, cpu)
 }
 
 impl<E: ThreadedEngine + 'static> ImageReplacement<HvpatchExecVenue<'_, E>>
@@ -7899,12 +7914,11 @@ pub(crate) mod tests {
                 unreachable!()
             };
             Arc::make_mut(initial_cpu).asid_generation = process.asid_generation();
-            super::super::thread_adoption::bind_executable_thread_births(
+            super::super::thread_adoption::bind_test_thread_births(
                 &kernel,
                 &state,
                 &context,
                 initial_state,
-                Some(super::super::thread_adoption::BackendBirthTemplate::Test),
             )
             .expect("bind initial root executable thread births");
             assert_eq!(

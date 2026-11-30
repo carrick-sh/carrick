@@ -208,7 +208,7 @@ pub(crate) struct HvpatchRuntimeDirectory {
     persistent_pool: Mutex<
         Option<
             executor::ExecutorPool<
-                executor::HvpatchPersistentExecutorFactory,
+                executor::HvpatchPersistentExecutorFactory<super::HvfPersistentCarrier>,
                 executor::TaskBindingDirectory<crate::vcpu_loop::continuation::HvpatchTaskBinding>,
             >,
         >,
@@ -884,7 +884,9 @@ impl HvpatchRuntimeDirectory {
         let bound_workers = executor::configured_bound_executors(services.scheduler.cpu_count());
         let spare_executors = executor::configured_spare_executors(services.scheduler.cpu_count());
         let guest_capture = authority.guest_capture();
-        let factory = Arc::new(executor::HvpatchPersistentExecutorFactory::new(authority));
+        let factory = Arc::new(executor::HvpatchPersistentExecutorFactory::<
+            super::HvfPersistentCarrier,
+        >::new(authority));
         let started = self.start_services_transaction(services, || {
             executor::ExecutorPool::start(
                 executor::ExecutorPoolConfig {

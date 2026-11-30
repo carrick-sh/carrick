@@ -6746,10 +6746,156 @@ impl PreparedHvpatchLogicalJob {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn rebind_hvf_thread_births(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<carrick_aarch64::Aarch64EngineCore<HvfPersistentCarrier>>,
+    context: &carrick_kernel::kernel::KernelContext,
+    engine: &carrick_aarch64::Aarch64EngineCore<HvfPersistentCarrier>,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+) -> Result<(), TrapError> {
+    let template =
+        carrick_aarch64::task_only::loaded_engine_thread_birth_template(engine, &cpu.cpu)?;
+    bind_hvf_thread_births(
+        kernel,
+        state,
+        context,
+        cpu,
+        Some(super::thread_adoption::BackendBirthTemplate::Carrier(
+            Box::new(template),
+        )),
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn bind_hvf_thread_births<E: ThreadedEngine + 'static>(
+    kernel: &Kernel,
+    state: &ThreadRuntimeState<E>,
+    context: &carrick_kernel::kernel::KernelContext,
+    cpu: carrick_kernel::kernel::objects::MigratableTaskState,
+    template: Option<super::thread_adoption::BackendBirthTemplate<HvfPersistentCarrier>>,
+) -> Result<(), TrapError>
+where
+    E::SiblingSpec: 'static,
+{
+    super::thread_adoption::bind_executable_thread_births(
+        kernel,
+        state,
+        context,
+        cpu,
+        template,
+        HvpatchRuntimeDirectory::carrier_tasks,
+        activate_hvf_born_thread::<E>,
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn activate_hvf_born_thread<E: ThreadedEngine + 'static>(
+    context: &carrick_kernel::kernel::KernelContext,
+    reservation: carrick_kernel::kernel::thread_adoption::ThreadBirthAdoptionReservation,
+    frame: &carrick_el1_abi::ThreadCtx,
+    before_publish: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), TrapError>
+where
+    E::SiblingSpec: 'static,
+{
+    use super::thread_adoption::{
+        BackendTaskOnlyState, ThreadRuntimeAdoptionError, adopt_thread_runtime_with_backend,
+        publish_after_retirement,
+    };
+    let mut adopted = match adopt_thread_runtime_with_backend::<
+        E,
+        BackendTaskOnlyState<HvfPersistentCarrier>,
+    >(reservation, context, Some(frame))
+    {
+        Ok(adopted) => adopted,
+        // The caller frees this exact stopped zone record. The kernel's
+        // terminal owner retires its row; no runtime registry/job may appear
+        // after that owner's member census has closed.
+        Err(ThreadRuntimeAdoptionError::TerminalOwner) => {
+            return before_publish().map_err(TrapError::Hypervisor);
+        }
+        Err(ThreadRuntimeAdoptionError::Trap(error)) => return Err(error),
+    };
+    let birth_admission = adopted.birth_admission.take();
+    let cpu = adopted
+        .cpu
+        .take()
+        .ok_or_else(|| TrapError::Hypervisor("born adoption lost CPU custody".into()))?;
+    let mut backend = adopted
+        .backend
+        .take()
+        .ok_or_else(|| TrapError::Hypervisor("born adoption lost backend custody".into()))?;
+    let (cow, authority_id) = adopted
+        .cow
+        .take()
+        .ok_or_else(|| TrapError::Hypervisor("born adoption lost COW custody".into()))?;
+    let runtime = adopted
+        .kernel
+        .hvpatch_runtime
+        .as_ref()
+        .ok_or_else(|| TrapError::Hypervisor("born adoption lost directory".into()))?
+        .clone();
+    let scheduler = runtime.continuation_services(context.kernel()).0;
+    let generation = scheduler
+        .publish_initial_task_state_gated(context.thread(), cpu.clone())
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+    let token = cow
+        .issue_reserved_hvpatch_child_token(context, authority_id)
+        .map_err(TrapError::Hypervisor)?;
+    lifecycle::bind_activate_child::<carrick_aarch64::Aarch64EngineCore<HvfPersistentCarrier>, _>(
+        &mut lifecycle::ProductionHvpatchCloneBackendOps,
+        &mut backend,
+        token,
+        || Ok(()),
+    )
+    .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+    let tid = ThreadId::from_kernel_thread_identity(context.thread().key().tid.raw());
+    adopted
+        .state
+        .registry
+        .register_child_with_tid(tid, context.thread().control_slot().clear_child_tid());
+    let threads = adopted.state.threads.clone();
+    let mut logical = prepare_hvpatch_logical_job(HvpatchLogicalJobInput {
+        kernel: adopted.kernel,
+        state: adopted.state,
+        task_backend: executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::task_only(
+            backend,
+        ),
+        context: context.retain_exact(),
+        cpu,
+        generation,
+        injected_lease: adopted.injected_lease,
+        bootstrap_process_child: None,
+        bootstrap_thread_child: false,
+    })?;
+    let dormant = runtime.persistent_bindings().prepare_submission(
+        &scheduler,
+        executor::TaskSubmissionShape::ProcessBirth(adopted.submission),
+        None,
+        context.thread().clone(),
+        generation,
+        logical.binding.clone(),
+    )?;
+    threads::enroll_persistent_process_member(&threads, &logical.terminal_settlement);
+    let gate = context
+        .thread()
+        .take_opened_start_gate(generation)
+        .ok_or_else(|| TrapError::Hypervisor("born adoption lost start proof".into()))?;
+    logical.install_start_gate(gate)?;
+    let proof = logical.activation_proof()?;
+    let result = publish_after_retirement(context.thread().key(), before_publish, || {
+        dormant.activate(&scheduler, context.thread().clone(), proof)
+    });
+    // Registration, member enrollment and submission are all inside admission.
+    drop(birth_admission);
+    result
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct HvpatchLogicalJobInput<E: ThreadedEngine> {
     pub(crate) kernel: Kernel,
     pub(crate) state: ThreadRuntimeState<E>,
-    pub(crate) task_backend: executor::HvpatchTaskEngineBindingState,
+    pub(crate) task_backend: executor::HvpatchTaskEngineBindingState<HvfPersistentCarrier>,
     pub(crate) context: carrick_kernel::kernel::KernelContext,
     pub(crate) cpu: carrick_kernel::kernel::objects::MigratableTaskState,
     pub(crate) generation: carrick_kernel::kernel::objects::ExecutionGeneration,
@@ -6790,7 +6936,7 @@ where
             "prepared HVPatch logical job rejected Kernel/CPU/MM identity".to_owned(),
         ));
     }
-    super::thread_adoption::bind_executable_thread_births(
+    bind_hvf_thread_births(
         &kernel,
         &state,
         &context,
@@ -6845,10 +6991,10 @@ where
         Box::new(job),
         completion.clone(),
     ));
-    let binding = Arc::new(continuation::HvpatchTaskBinding::new_with_stage1_mm(
+    let binding = Arc::new(continuation::HvpatchTaskBinding::new_with_aarch64_backend(
         identity,
         quantum,
-        Box::new(task_backend),
+        task_backend,
         stage1_mm,
     )?);
     Ok(PreparedHvpatchLogicalJob {
@@ -7073,12 +7219,15 @@ where
             max_traps,
         );
         state.execution_lease = execution_lease;
+        state.rebind_thread_births = Some(rebind_hvf_thread_births);
         state.service_kernel_context = Some(context.retain_exact());
 
         let mut logical = match prepare_hvpatch_logical_job(HvpatchLogicalJobInput {
             kernel: Arc::clone(&kernel),
             state,
-            task_backend: executor::HvpatchTaskEngineBindingState::initial(task_backend),
+            task_backend: executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::initial(
+                task_backend,
+            ),
             context,
             cpu: exact_cpu,
             generation: prepared.generation,

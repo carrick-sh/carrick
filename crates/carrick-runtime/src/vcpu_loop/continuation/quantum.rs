@@ -227,9 +227,39 @@ impl TaskCpuSave {
     }
 }
 
+type Aarch64ResidencyProjection =
+    fn(&(dyn std::any::Any + Send)) -> Option<&Arc<super::super::executor::HvpatchResidencyHandle>>;
+
+type RootRetirement =
+    fn(
+        &HvpatchTaskBinding,
+        Option<crate::hvpatch::Stage1RootRetirementTicket>,
+    ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError>;
+
+struct Aarch64BindingOps {
+    residency: Aarch64ResidencyProjection,
+    retire_address_space: RootRetirement,
+    retire_exec_predecessor: RootRetirement,
+    retire_shared_mm_edge: fn(&HvpatchTaskBinding) -> Result<(), crate::trap::TrapError>,
+    cancel_dormant: fn(&HvpatchTaskBinding) -> Result<(), crate::trap::TrapError>,
+}
+
+impl Aarch64BindingOps {
+    fn for_carrier<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>() -> Self {
+        Self {
+            residency: HvpatchTaskBinding::project_aarch64_residency::<V>,
+            retire_address_space: HvpatchTaskBinding::retire_aarch64_address_space::<V>,
+            retire_exec_predecessor: HvpatchTaskBinding::retire_aarch64_exec_predecessor::<V>,
+            retire_shared_mm_edge: HvpatchTaskBinding::retire_aarch64_shared_mm_edge::<V>,
+            cancel_dormant: HvpatchTaskBinding::cancel_dormant_aarch64_backend::<V>,
+        }
+    }
+}
+
 pub(crate) struct HvpatchTaskBinding {
     identity: crate::vcpu_loop::executor::TaskLoadIdentity,
     backend: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    aarch64_backend: Option<Aarch64BindingOps>,
     /// Nonresident register authority selected by the job at suspension;
     /// consumed by the executor's save before it detaches the live engine.
     cpu_save: Mutex<Option<TaskCpuSave>>,
@@ -258,6 +288,7 @@ impl HvpatchTaskBinding {
             identity,
             quantum,
             backend: Mutex::new(Some(backend)),
+            aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
             stage1_mm: None,
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
@@ -279,10 +310,70 @@ impl HvpatchTaskBinding {
             identity,
             quantum,
             backend: Mutex::new(Some(backend)),
+            aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
             stage1_mm: Some(stage1_mm),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
         })
+    }
+
+    fn project_aarch64_residency<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+        backend: &(dyn std::any::Any + Send),
+    ) -> Option<&Arc<super::super::executor::HvpatchResidencyHandle>> {
+        backend
+            .downcast_ref::<super::super::executor::HvpatchTaskEngineBindingState<V>>()
+            .map(|state| state.residency_handle())
+    }
+
+    fn platform_aarch64_backend() -> Option<Aarch64BindingOps> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Some(Aarch64BindingOps::for_carrier::<
+                crate::vcpu_loop::HvfPersistentCarrier,
+            >())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            None
+        }
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        expect(
+            dead_code,
+            reason = "the soft carrier instantiates it in S3-P2 (#3368)"
+        )
+    )]
+    pub(crate) fn new_with_aarch64_backend<
+        V: carrick_aarch64::persistent::Aarch64PersistentCarrier,
+    >(
+        identity: crate::vcpu_loop::executor::TaskLoadIdentity,
+        quantum: Arc<HvpatchTaskQuantum>,
+        backend: crate::vcpu_loop::executor::HvpatchTaskEngineBindingState<V>,
+        stage1_mm: Arc<crate::hvpatch::Stage1MmLease>,
+    ) -> Result<Self, crate::trap::TrapError> {
+        let mut binding =
+            Self::new_with_stage1_mm(identity, quantum, Box::new(backend), stage1_mm)?;
+        binding.aarch64_backend = Some(Aarch64BindingOps::for_carrier::<V>());
+        Ok(binding)
+    }
+
+    pub(crate) fn inspect_aarch64_residency<R>(
+        &self,
+        inspect: impl FnOnce(&Arc<super::super::executor::HvpatchResidencyHandle>) -> R,
+    ) -> Result<Option<R>, crate::trap::TrapError> {
+        let Some(ops) = &self.aarch64_backend else {
+            return Ok(None);
+        };
+        let slot = self.backend.lock();
+        let backend = slot.as_deref().ok_or_else(|| {
+            crate::trap::TrapError::Hypervisor("task binding already loaded".into())
+        })?;
+        let residency = (ops.residency)(backend).ok_or_else(|| {
+            crate::trap::TrapError::Hypervisor("task binding backend type mismatch".into())
+        })?;
+        Ok(Some(inspect(residency)))
     }
 
     pub(crate) const fn identity(&self) -> crate::vcpu_loop::executor::TaskLoadIdentity {
@@ -338,6 +429,7 @@ impl HvpatchTaskBinding {
             identity,
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
+            aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
             stage1_mm: self.stage1_mm.clone(),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
@@ -358,6 +450,7 @@ impl HvpatchTaskBinding {
             identity,
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
+            aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
             stage1_mm: Some(stage1_mm),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
@@ -581,116 +674,136 @@ impl HvpatchTaskBinding {
 
     pub(crate) fn retire_detached_address_space(
         &self,
-        _root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+        root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
     ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let backend = self.backend.lock().take().ok_or_else(|| {
+        let Some(ops) = &self.aarch64_backend else {
+            return Err(crate::trap::TrapError::Hypervisor(
+                "detached HVPatch cleanup requires macOS/aarch64 HVF".to_owned(),
+            ));
+        };
+        (ops.retire_address_space)(self, root_ticket)
+    }
+
+    fn retire_aarch64_address_space<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+        &self,
+        root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+    ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError> {
+        let backend = self.backend.lock().take().ok_or_else(|| {
+            crate::trap::TrapError::Hypervisor(
+                "detached address-space cleanup has no saved backend".to_owned(),
+            )
+        })?;
+        let mut backend = backend
+            .downcast::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState<V>>()
+            .map_err(|_| {
                 crate::trap::TrapError::Hypervisor(
-                    "detached address-space cleanup has no saved backend".to_owned(),
+                    "detached address-space cleanup backend type mismatch".to_owned(),
                 )
             })?;
-            let mut backend = backend
-                .downcast::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState>()
-                .map_err(|_| {
-                    crate::trap::TrapError::Hypervisor(
-                        "detached address-space cleanup backend type mismatch".to_owned(),
-                    )
-                })?;
-            // Report a retirement failure BEFORE `backend` drops. Dropping it
-            // runs `HvpatchTaskMmAuthority::drop`, which finds the inventory
-            // still `Active` and aborts the carrier with the generic
-            // "published HVPatch inventory dropped before exact retirement" —
-            // masking the error that actually caused it. The abort is correct
-            // (a published inventory must never leak), but for months it was
-            // the only thing an operator saw.
-            let retired = backend.retire_detached_address_space_with(
-                _root_ticket,
-                |commit| {
-                    self.quantum
-                        .apply_detached_address_space_retirement_with_receipt(commit)
-                },
-                |commit| self.quantum.apply_detached_address_space_retirement(commit),
+        // Report a retirement failure BEFORE `backend` drops. Dropping it
+        // runs `HvpatchTaskMmAuthority::drop`, which finds the inventory
+        // still `Active` and aborts the carrier with the generic
+        // "published HVPatch inventory dropped before exact retirement" —
+        // masking the error that actually caused it. The abort is correct
+        // (a published inventory must never leak), but for months it was
+        // the only thing an operator saw.
+        let retired = backend.retire_detached_address_space_with(
+            root_ticket,
+            |commit| {
+                self.quantum
+                    .apply_detached_address_space_retirement_with_receipt(commit)
+            },
+            |commit| self.quantum.apply_detached_address_space_retirement(commit),
+        );
+        if let Err(error) = &retired {
+            eprintln!(
+                "carrick: FATAL: detached address-space retirement failed \
+                 (the MM-authority drop abort that follows is a CONSEQUENCE of \
+                 this, not the cause): {error}"
             );
-            if let Err(error) = &retired {
-                eprintln!(
-                    "carrick: FATAL: detached address-space retirement failed \
-                     (the MM-authority drop abort that follows is a CONSEQUENCE of \
-                     this, not the cause): {error}"
-                );
-            }
-            let root_receipt = retired?;
-            drop(backend);
-            Ok(root_receipt)
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        Err(crate::trap::TrapError::Hypervisor(
-            "detached HVPatch cleanup requires macOS/aarch64 HVF".to_owned(),
-        ))
+        let root_receipt = retired?;
+        drop(backend);
+        Ok(root_receipt)
     }
 
     pub(crate) fn cancel_dormant_backend(&self) -> Result<(), crate::trap::TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            if let Some(backend) = self.backend.lock().as_mut() {
-                if let Some(backend) = backend
-                    .downcast_mut::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState>(
-                ) {
-                    backend.cancel_dormant()?;
-                }
+        if let Some(ops) = &self.aarch64_backend {
+            (ops.cancel_dormant)(self)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_dormant_aarch64_backend<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+        &self,
+    ) -> Result<(), crate::trap::TrapError> {
+        if let Some(backend) = self.backend.lock().as_mut() {
+            if let Some(backend) = backend
+                .downcast_mut::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState<V>>()
+            {
+                backend.cancel_dormant()?;
             }
         }
         Ok(())
     }
 
     pub(crate) fn retire_detached_shared_mm_edge(&self) -> Result<(), crate::trap::TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let backend = self.backend.lock().take().ok_or_else(|| {
+        let Some(ops) = &self.aarch64_backend else {
+            return Err(crate::trap::TrapError::Hypervisor(
+                "detached HVPatch cleanup requires macOS/aarch64 HVF".to_owned(),
+            ));
+        };
+        (ops.retire_shared_mm_edge)(self)
+    }
+
+    fn retire_aarch64_shared_mm_edge<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+        &self,
+    ) -> Result<(), crate::trap::TrapError> {
+        let backend = self.backend.lock().take().ok_or_else(|| {
+            crate::trap::TrapError::Hypervisor(
+                "shared-MM edge cleanup has no saved backend".to_owned(),
+            )
+        })?;
+        backend
+            .downcast::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState<V>>()
+            .map_err(|_| {
                 crate::trap::TrapError::Hypervisor(
-                    "shared-MM edge cleanup has no saved backend".to_owned(),
+                    "shared-MM edge cleanup backend type mismatch".to_owned(),
                 )
             })?;
-            backend
-                .downcast::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState>()
-                .map_err(|_| {
-                    crate::trap::TrapError::Hypervisor(
-                        "shared-MM edge cleanup backend type mismatch".to_owned(),
-                    )
-                })?;
-            Ok(())
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        Err(crate::trap::TrapError::Hypervisor(
-            "detached HVPatch cleanup requires macOS/aarch64 HVF".to_owned(),
-        ))
+        Ok(())
     }
 
     pub(crate) fn retire_detached_exec_predecessor(
         &self,
-        _root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+        root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
     ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let mut slot = self.backend.lock();
-            let backend = slot.as_mut().ok_or_else(|| {
+        let Some(ops) = &self.aarch64_backend else {
+            return Err(crate::trap::TrapError::Hypervisor(
+                "detached HVPatch exec cleanup requires macOS/aarch64 HVF".to_owned(),
+            ));
+        };
+        (ops.retire_exec_predecessor)(self, root_ticket)
+    }
+
+    fn retire_aarch64_exec_predecessor<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+        &self,
+        root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+    ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError> {
+        let mut slot = self.backend.lock();
+        let backend = slot.as_mut().ok_or_else(|| {
+            crate::trap::TrapError::Hypervisor(
+                "detached exec cleanup has no saved successor backend".to_owned(),
+            )
+        })?;
+        let backend = backend
+            .downcast_mut::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState<V>>()
+            .ok_or_else(|| {
                 crate::trap::TrapError::Hypervisor(
-                    "detached exec cleanup has no saved successor backend".to_owned(),
+                    "detached exec cleanup backend type mismatch".to_owned(),
                 )
             })?;
-            let backend = backend
-                .downcast_mut::<crate::vcpu_loop::executor::HvpatchTaskEngineBindingState>()
-                .ok_or_else(|| {
-                    crate::trap::TrapError::Hypervisor(
-                        "detached exec cleanup backend type mismatch".to_owned(),
-                    )
-                })?;
-            backend.retire_detached_exec_predecessor(_root_ticket)
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        Err(crate::trap::TrapError::Hypervisor(
-            "detached HVPatch exec cleanup requires macOS/aarch64 HVF".to_owned(),
-        ))
+        backend.retire_detached_exec_predecessor(root_ticket)
     }
 
     pub(crate) fn take_backend<T: Send + 'static>(&self) -> Result<T, crate::trap::TrapError> {

@@ -149,40 +149,18 @@ impl PersistentTaskBinding for crate::vcpu_loop::continuation::HvpatchTaskBindin
     }
 
     fn cpu_residency(&self) -> Option<super::residency::TaskCpuResidency> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            self.inspect_backend::<super::backend::HvpatchTaskEngineBindingState, _>(|state| {
-                Ok(state.residency())
-            })
+        self.inspect_aarch64_residency(|handle| handle.residency())
             .ok()
             .flatten()
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        None
+            .flatten()
     }
 
     fn set_cpu_residency(&self, residency: super::residency::TaskCpuResidency) {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let _ =
-                self.inspect_backend::<super::backend::HvpatchTaskEngineBindingState, _>(|state| {
-                    state.set_residency(residency);
-                    Ok(())
-                });
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let _ = residency;
+        let _ = self.inspect_aarch64_residency(|handle| handle.set_residency(residency));
     }
 
     fn clear_terminal_cpu_residency(&self) -> Result<(), TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            self.inspect_backend::<super::backend::HvpatchTaskEngineBindingState, _>(|state| {
-                state.clear_terminal_residency();
-                Ok(())
-            })
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        self.inspect_aarch64_residency(|handle| handle.clear_terminal_residency())?;
         Ok(())
     }
 
@@ -190,17 +168,9 @@ impl PersistentTaskBinding for crate::vcpu_loop::continuation::HvpatchTaskBindin
         &self,
         thread: ThreadKey,
     ) -> Result<Option<carrick_hal::threaded::GuestCpuState>, TrapError> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let handle = self.inspect_backend::<super::backend::HvpatchTaskEngineBindingState, _>(
-                |state| Ok(state.residency_handle()),
-            )?;
-            handle.wait_for_materialized(thread)
-        }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            let _ = thread;
-            Ok(None)
+        match self.inspect_aarch64_residency(std::sync::Arc::clone)? {
+            Some(handle) => handle.wait_for_materialized(thread),
+            None => Ok(None),
         }
     }
 

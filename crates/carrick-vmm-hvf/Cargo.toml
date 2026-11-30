@@ -26,7 +26,7 @@ foreign-cow-test-support = []
 # Deterministic signed metadata request owner/participant interleaving.
 metadata-grant-test-support = []
 # Signed production-save fault injection; absent from product builds.
-terminal-save-test-support = []
+terminal-save-test-support = ["carrick-aarch64/test-support"]
 
 [dependencies]
 carrick-core = { path = "../carrick-core" }

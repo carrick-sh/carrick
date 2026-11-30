@@ -1200,12 +1200,6 @@ pub type HvpatchThreadBirthTemplate =
 static TASK_ONLY_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Fail the second terminal-root write on this vCPU only.
-#[cfg(feature = "terminal-save-test-support")]
-pub fn fail_terminal_save_second_write_for_test(vcpu: &mut HvfAarch64Vcpu) {
-    vcpu.terminal_save_fail_second_write = true;
-}
-
 impl HvpatchPersistentExecutorFactoryAuthority {
     pub fn install_native_exec_service(
         &self,
@@ -1285,10 +1279,6 @@ impl HvfAarch64Vmm {
 
     pub fn clear_live_vcpu(&self) {
         self.state.clear_live_vcpu();
-    }
-
-    pub fn audit_persistent_executor_idle(&self) -> Result<(), TrapError> {
-        self.state.audit_persistent_executor_idle()
     }
 }
 
@@ -2638,39 +2628,83 @@ unsafe impl carrick_aarch64::task_only::Aarch64TaskOnlyCarrier for HvfAarch64Vmm
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HvfOwnerToken(u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HvfVcpuIdentity(u64);
+
 impl carrick_aarch64::persistent::Aarch64PersistentCarrier for HvfAarch64Vmm {
     type ExecutorFactoryAuthority = HvpatchPersistentExecutorFactoryAuthority;
     type NativeService = crate::metadata_grant::NativeService;
     type MmRootRetirementProof = HvpatchMmRootRetirementProof;
 
-    fn bind_zone_slot_vcpu(slot: usize, vcpu: u64) {
-        crate::vcpu_kick::bind_zone_slot_vcpu(slot, vcpu)
+    type OwnerToken = HvfOwnerToken;
+    type VcpuIdentity = HvfVcpuIdentity;
+
+    // An HVF carrier starts a sibling vCPU for every born thread.
+    const THREAD_EXECUTORS: carrick_el1_abi::ThreadExecutors =
+        carrick_el1_abi::ThreadExecutors::Siblings;
+
+    fn audit_persistent_executor_idle(&self) -> Result<(), TrapError> {
+        self.state.audit_persistent_executor_idle()
     }
 
-    fn reschedule_target(vcpu: u64) -> Result<u64, TrapError> {
-        crate::gic::reschedule_target(vcpu)
+    fn current_owner_token() -> Self::OwnerToken {
+        HvfOwnerToken(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
     }
 
-    fn persistent_vcpu_identity(vcpu: &HvfAarch64Vcpu) -> u64 {
-        vcpu.executor_vcpu().inner.id()
+    fn hardware_kick_vcpu_id(vcpu: Self::VcpuIdentity) -> u64 {
+        vcpu.0
+    }
+
+    fn hardware_kick_owner_id(owner: Self::OwnerToken) -> u32 {
+        owner.0
+    }
+
+    fn worker_mailbox_slot(vcpu: &HvfAarch64Vcpu) -> Option<usize> {
+        vcpu.leased_mailbox_slot()
+    }
+
+    #[cfg(feature = "terminal-save-test-support")]
+    fn fail_terminal_save_second_write_for_test(
+        vcpu: &mut HvfAarch64Vcpu,
+    ) -> Result<(), TrapError> {
+        vcpu.terminal_save_fail_second_write = true;
+        Ok(())
+    }
+
+    fn bind_zone_slot_vcpu(&self, slot: usize, vcpu: Self::VcpuIdentity) {
+        crate::vcpu_kick::bind_zone_slot_vcpu(slot, vcpu.0)
+    }
+
+    fn reschedule_target(&self, vcpu: Self::VcpuIdentity) -> Result<u64, TrapError> {
+        crate::gic::reschedule_target(vcpu.0)
+    }
+
+    fn persistent_vcpu_identity(vcpu: &HvfAarch64Vcpu) -> Self::VcpuIdentity {
+        HvfVcpuIdentity(vcpu.executor_vcpu().inner.id())
     }
 
     fn persistent_hardware_kick(
         engine: &HvfAarch64Engine,
-    ) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
+    ) -> (Self::KickHandle, Self::VcpuIdentity, Self::OwnerToken) {
         Self::persistent_vcpu_hardware_kick(&engine.vcpu())
     }
 
     fn persistent_vcpu_hardware_kick(
         vcpu: &HvfAarch64Vcpu,
-    ) -> (crate::vcpu_kick::VcpuKickHandle, u64, u32) {
+    ) -> (Self::KickHandle, Self::VcpuIdentity, Self::OwnerToken) {
         let live = vcpu.executor_vcpu();
         let raw_vcpu_id = live.inner.id();
         let slot = live.mailbox.slot().raw() as usize;
         let handle =
             crate::vcpu_kick::VcpuKickHandle::with_mailbox_slot(live.inner.get_handle(), slot);
-        let owner_thread_port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
-        (handle, raw_vcpu_id, owner_thread_port)
+        (
+            handle,
+            HvfVcpuIdentity(raw_vcpu_id),
+            Self::current_owner_token(),
+        )
     }
 
     /// The mailbox slot `engine`'s vCPU leases right now; see
@@ -3262,7 +3296,7 @@ mod task_only_materializer_tests {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let source = include_str!("../../carrick-runtime/src/vcpu_loop/executor/backend.rs");
         let load = source
-            .split_once("impl PersistentExecutor for HvpatchPersistentExecutor")
+            .split_once("PersistentExecutor for HvpatchPersistentExecutor<V>")
             .expect("HVPatch executor implementation")
             .1
             .split_once("fn load(&mut self, task: &RunnableTask")

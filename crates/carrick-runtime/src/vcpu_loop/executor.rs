@@ -20,6 +20,18 @@ pub use settlement::*;
 pub mod backend;
 pub use backend::*;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn current_owner_thread_port() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        carrick_host::host_proc::current_thread_port()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        1
+    }
+}
+
 pub mod pool;
 pub use pool::*;
 

@@ -56,14 +56,10 @@ pub(super) type CarrierLifecycleMappings<A> =
         CarrierRetainedMetadata<A>,
     >;
 
-pub(super) fn carrier_lifecycle_mappings<A: Aarch64CarrierMetadata>(
-    access: A,
-) -> CarrierLifecycleMappings<A> {
-    // An HVF carrier starts a sibling vCPU for every born thread.
-    CarrierLifecycleMappings::new(
-        CarrierRetainedMetadata(access),
-        carrick_el1_abi::ThreadExecutors::Siblings,
-    )
+pub(super) fn carrier_lifecycle_mappings<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
+    access: <V::ExecutorFactoryAuthority as carrick_aarch64::persistent::Aarch64ExecutorFactory<V>>::MetadataAccess,
+) -> CarrierLifecycleMappings<<V::ExecutorFactoryAuthority as carrick_aarch64::persistent::Aarch64ExecutorFactory<V>>::MetadataAccess>{
+    CarrierLifecycleMappings::new(CarrierRetainedMetadata(access), V::THREAD_EXECUTORS)
 }
 
 /// The shared reservation provider over this carrier generation's metadata
