@@ -26,6 +26,7 @@
 
 static volatile int stop;
 static int with_sibling = 1;
+static int child_maps = 1;
 
 static int report_fd = -1;
 
@@ -60,6 +61,8 @@ static void *sibling(void *arg) {
 
 static int child_rounds(void) {
     pthread_t thread;
+    if (!child_maps)
+        _exit(0);
     if (with_sibling) {
         int rc = pthread_create(&thread, NULL, sibling, NULL);
         if (rc != 0)
@@ -103,6 +106,12 @@ int main(int argc, char **argv) {
      * single-threaded child. */
     if (argc > 1 && strcmp(argv[1], "nothread") == 0)
         with_sibling = 0;
+    /* `childnone`: the child exits at once, mapping nothing; its census is
+     * the baseline a `nothread` census is compared against. */
+    if (argc > 1 && strcmp(argv[1], "childnone") == 0) {
+        with_sibling = 0;
+        child_maps = 0;
+    }
     for (int child = 0; child < CHILDREN; child++) {
         int report[2];
         if (pipe(report) != 0)
