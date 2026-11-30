@@ -581,7 +581,10 @@ fn proc_maps_image_for_witness() -> SyscallDispatcher {
 }
 
 fn read_proc_maps_rows(dispatcher: &mut SyscallDispatcher) -> Vec<String> {
-    use crate::linux_abi::{LINUX_AT_FDCWD, SYS_CLOSE, SYS_OPENAT, SYS_READ};
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const SYS_READ: u64 = 63;
     const BUFFER: u64 = 0x10000;
     let mut memory = CountingMmapMemory::new(BUFFER, PAGE as usize);
     let path = b"/proc/self/maps\0";
