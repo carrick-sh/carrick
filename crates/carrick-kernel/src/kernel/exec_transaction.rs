@@ -56,7 +56,7 @@ use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
 use crate::dispatch::executable_authority::ExecSource;
 use crate::dispatch::{PreparedDispatchMmExec, SyscallDispatcher};
 use crate::kernel::{FileTable, KernelContext, MmId};
-use crate::memory::AddressSpace;
+use crate::memory::{AddressSpace, GuestImageRegionKind};
 use crate::run_result::RuntimeError;
 
 /// A phase's stop: `Ok(_)` is the process killed past the point of no
@@ -554,9 +554,8 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
     let mut files: Vec<_> = image.file_mappings().iter().collect();
     files.sort_by_key(|file| file.start);
     let mut maps = Vec::new();
-    for region in image.regions() {
-        let is_initial_stack =
-            region.start == stack_backing_start && region.end == crate::memory::LINUX_STACK_TOP;
+    for region in image.guest_regions() {
+        let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
         let row = |start: u64, end: u64, path: String| ProcMapsEntry {
             start,
             end,

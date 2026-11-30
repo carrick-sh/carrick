@@ -1155,6 +1155,8 @@ pub struct AddressSpace {
     arm_ring_first: carrick_guest_mem::ArmRingFirst,
     entry: u64,
     regions: Vec<MemoryRegion>,
+    #[serde(skip)]
+    guest_regions: Vec<GuestImageRegion>,
     initial_stack_pointer: Option<u64>,
     /// When set, the HVF trap engine should start the vCPU at this guest
     /// physical address (the EL0 entry trampoline) and use `entry` as the
@@ -1197,6 +1199,36 @@ pub struct AddressSpace {
     /// Runtime/anonymous executable regions never appear here.
     #[serde(skip)]
     file_mappings: Vec<AddressSpaceFileMapping>,
+}
+
+/// A guest-visible image range, independent of its carrier backing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestImageRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: SegmentPerms,
+    pub kind: GuestImageRegionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestImageRegionKind {
+    Load,
+    Heap,
+    Stack,
+    Vvar,
+    Vdso,
+    Sigreturn,
+}
+
+impl GuestImageRegion {
+    fn from_backing(region: &MemoryRegion, kind: GuestImageRegionKind) -> Self {
+        Self {
+            start: region.start,
+            end: region.end,
+            perms: region.perms,
+            kind,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1557,10 +1589,8 @@ impl AddressSpace {
         let ro_spans = crate::elf::ro_page_spans(&plan);
         let rw_spans = crate::elf::rw_page_spans(&plan);
         let file_mappings = file_mappings_from_load_plan(&plan, "");
-        let mut regions = regions_from_load_plan(file, &plan)?;
-        regions.extend(linux_runtime_regions()?);
-
-        let mut image = Self::from_regions(plan.entry, regions)?;
+        let regions = regions_from_load_plan(file, &plan)?;
+        let mut image = Self::from_regions(plan.entry, regions)?.with_linux_runtime_regions()?;
         image.linux_auxv = linux_auxv;
         image.ro_spans = ro_spans;
         image.rw_spans = rw_spans;
@@ -1621,12 +1651,11 @@ impl AddressSpace {
                     .map_err(|error| AddressSpaceError::Interpreter(Box::new(error)))?,
             );
         }
-        if include_runtime_regions {
-            regions.extend(linux_runtime_regions()?);
-        }
-
         let linux_auxv = linux_auxv_from_load_plan(plan, program.interpreter_base());
         let mut image = Self::from_regions(program.entry(), regions)?;
+        if include_runtime_regions {
+            image = image.with_linux_runtime_regions()?;
+        }
         image.linux_auxv = linux_auxv;
         image.ro_spans = ro_spans;
         image.rw_spans = rw_spans;
@@ -1668,10 +1697,20 @@ impl AddressSpace {
         Self::from_regions(entry, regions)
     }
 
-    pub fn from_regions(
+    pub fn from_regions(entry: u64, regions: Vec<MemoryRegion>) -> Result<Self, AddressSpaceError> {
+        let guest_regions = regions
+            .iter()
+            .map(|region| GuestImageRegion::from_backing(region, GuestImageRegionKind::Load))
+            .collect();
+        Self::from_region_collections(entry, regions, guest_regions)
+    }
+
+    fn from_region_collections(
         entry: u64,
         mut regions: Vec<MemoryRegion>,
+        mut guest_regions: Vec<GuestImageRegion>,
     ) -> Result<Self, AddressSpaceError> {
+        guest_regions.sort_by_key(|region| region.start);
         regions.sort_by_key(|region| region.start);
         for pair in regions.windows(2) {
             let left = &pair[0];
@@ -1689,6 +1728,7 @@ impl AddressSpace {
             arm_ring_first: Default::default(),
             entry,
             regions,
+            guest_regions,
             initial_stack_pointer: None,
             el0_trampoline_entry: None,
             el1_vectors_base: None,
@@ -1893,6 +1933,22 @@ impl AddressSpace {
         self.entry
     }
 
+    fn with_linux_runtime_regions(mut self) -> Result<Self, AddressSpaceError> {
+        let (sigreturn, heap, reservations) = linux_runtime_regions()?;
+        self.guest_regions.extend([
+            GuestImageRegion::from_backing(&sigreturn, GuestImageRegionKind::Sigreturn),
+            GuestImageRegion::from_backing(&heap, GuestImageRegionKind::Heap),
+        ]);
+        self.regions
+            .extend([sigreturn, heap].into_iter().chain(reservations));
+        // This builder runs before any stack, auxv, or runtime entry state is set.
+        Self::from_region_collections(self.entry, self.regions, self.guest_regions)
+    }
+
+    pub fn guest_regions(&self) -> &[GuestImageRegion] {
+        &self.guest_regions
+    }
+
     pub fn regions(&self) -> &[MemoryRegion] {
         &self.regions
     }
@@ -1938,9 +1994,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.el0_trampoline_entry = el0_trampoline_entry;
@@ -2036,9 +2097,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2215,9 +2281,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2264,9 +2335,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2324,9 +2400,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2373,8 +2454,13 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2422,8 +2508,13 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2477,8 +2568,13 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
         } = self;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2585,10 +2681,14 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
-        let mut image =
-            Self::from_regions(entry, regions.into_iter().chain([region, maint]).collect())?;
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region, maint]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2687,14 +2787,23 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
         } = self;
         for aux in &mut linux_auxv {
             if aux.a_type == crate::linux_abi::LINUX_AT_SYSINFO_EHDR {
                 aux.a_val = vdso_base;
             }
         }
-        let mut image =
-            Self::from_regions(entry, regions.into_iter().chain([vvar, vdso]).collect())?;
+        let mut guest_regions = guest_regions;
+        guest_regions.extend([
+            GuestImageRegion::from_backing(&vvar, GuestImageRegionKind::Vvar),
+            GuestImageRegion::from_backing(&vdso, GuestImageRegionKind::Vdso),
+        ]);
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([vvar, vdso]).collect(),
+            guest_regions,
+        )?;
         image.arm_ring_first = arm_ring_first;
         image.initial_stack_pointer = initial_stack_pointer;
         image.linux_auxv = linux_auxv;
@@ -2785,6 +2894,7 @@ impl AddressSpace {
             ro_spans,
             rw_spans,
             file_mappings,
+            guest_regions,
             ..
         } = self;
         let argv = argv
@@ -2803,7 +2913,16 @@ impl AddressSpace {
             stack_top,
             stack_size,
         )?;
-        let mut image = Self::from_regions(entry, regions.into_iter().chain([region]).collect())?;
+        let mut guest_regions = guest_regions;
+        guest_regions.push(GuestImageRegion::from_backing(
+            &region,
+            GuestImageRegionKind::Stack,
+        ));
+        let mut image = Self::from_region_collections(
+            entry,
+            regions.into_iter().chain([region]).collect(),
+            guest_regions,
+        )?;
         image.initial_stack_pointer = Some(stack_pointer);
         image.linux_auxv = linux_auxv;
         image.arm_ring_first = arm_ring_first;
@@ -6585,8 +6704,9 @@ pub fn el1_vectors_bytes_mailbox_clock(
     bytes
 }
 
-fn linux_runtime_regions() -> Result<Vec<MemoryRegion>, AddressSpaceError> {
-    Ok(::std::vec![
+fn linux_runtime_regions()
+-> Result<(MemoryRegion, MemoryRegion, [MemoryRegion; 3]), AddressSpaceError> {
+    Ok((
         MemoryRegion {
             start: LINUX_SIGRETURN_TRAMPOLINE_BASE,
             end: LINUX_SIGRETURN_TRAMPOLINE_BASE + LINUX_SIGRETURN_TRAMPOLINE_SIZE,
@@ -6607,43 +6727,45 @@ fn linux_runtime_regions() -> Result<Vec<MemoryRegion>, AddressSpaceError> {
                 execute: false,
             },
         )?,
-        zeroed_region(
-            LINUX_MMAP_BASE,
-            mmap_arena_size(),
-            SegmentPerms {
-                read: true,
-                write: true,
-                execute: true,
-            },
-        )?,
-        // Stable, boot-mapped aperture that guest MAP_SHARED mmaps sub-allocate
-        // from (see `shared_aperture::SharedAperture`). Backed by a host
-        // MAP_ANON|MAP_SHARED region so the range stays shared across fork(2)
-        // and never needs a post-vCPU hv_vm_map.
-        shared_zeroed_region(
-            LINUX_SHARED_FILE_BASE,
-            LINUX_SHARED_FILE_SIZE,
-            SegmentPerms {
-                read: true,
-                write: true,
-                execute: false,
-            },
-        )?,
-        // Private overlay aperture (NOT shared): backs MAP_FIXED|MAP_PRIVATE
-        // mappings that land on a shared-aperture VA. `shared:false` makes fork
-        // snapshot it per-process, so a child's stores to a repointed VA stay
-        // private. hv_vm_map'd once at boot like every region — the per-mapping
-        // repoint is a stage-1 edit only (no post-vCPU hv_vm_map).
-        zeroed_region(
-            LINUX_PRIVATE_OVERLAY_BASE,
-            LINUX_PRIVATE_OVERLAY_SIZE,
-            SegmentPerms {
-                read: true,
-                write: true,
-                execute: false,
-            },
-        )?,
-    ])
+        [
+            zeroed_region(
+                LINUX_MMAP_BASE,
+                mmap_arena_size(),
+                SegmentPerms {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            )?,
+            // Stable, boot-mapped aperture that guest MAP_SHARED mmaps sub-allocate
+            // from (see `shared_aperture::SharedAperture`). Backed by a host
+            // MAP_ANON|MAP_SHARED region so the range stays shared across fork(2)
+            // and never needs a post-vCPU hv_vm_map.
+            shared_zeroed_region(
+                LINUX_SHARED_FILE_BASE,
+                LINUX_SHARED_FILE_SIZE,
+                SegmentPerms {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )?,
+            // Private overlay aperture (NOT shared): backs MAP_FIXED|MAP_PRIVATE
+            // mappings that land on a shared-aperture VA. `shared:false` makes fork
+            // snapshot it per-process, so a child's stores to a repointed VA stay
+            // private. hv_vm_map'd once at boot like every region — the per-mapping
+            // repoint is a stage-1 edit only (no post-vCPU hv_vm_map).
+            zeroed_region(
+                LINUX_PRIVATE_OVERLAY_BASE,
+                LINUX_PRIVATE_OVERLAY_SIZE,
+                SegmentPerms {
+                    read: true,
+                    write: true,
+                    execute: false,
+                },
+            )?,
+        ],
+    ))
 }
 
 fn zeroed_region(
@@ -7684,11 +7806,8 @@ mod loader_tests {
 
     #[test]
     fn linux_runtime_regions_include_fixed_user_sigreturn_trampoline() {
-        let regions = linux_runtime_regions().unwrap();
-        let trampoline = regions
-            .iter()
-            .find(|region| region.start == LINUX_SIGRETURN_TRAMPOLINE_BASE)
-            .expect("sigreturn trampoline region");
+        let (trampoline, _, _) = linux_runtime_regions().unwrap();
+        assert_eq!(trampoline.start, LINUX_SIGRETURN_TRAMPOLINE_BASE);
 
         assert_eq!(
             trampoline.end,
@@ -8634,8 +8753,8 @@ mod stage1_tests {
 
     #[test]
     fn runtime_regions_include_shared_aperture() {
-        let regions = linux_runtime_regions().expect("runtime regions");
-        let shared = regions
+        let (_, _, reservations) = linux_runtime_regions().expect("runtime regions");
+        let shared = reservations
             .iter()
             .find(|r| r.start == LINUX_SHARED_FILE_BASE)
             .expect("shared aperture region present");
