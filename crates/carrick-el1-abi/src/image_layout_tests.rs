@@ -5,7 +5,7 @@ use super::*;
 fn enlarged_image_and_shared_arm_x86_regions_do_not_overlap() {
     // Exercise the full authorized image capacity, not today's ELF length.
     let required_image_bytes = EL1_IMAGE_SIZE.raw();
-    assert_eq!(required_image_bytes, 1536 * 1024);
+    assert_eq!(required_image_bytes, 2 * 1024 * 1024);
     assert!(EL1_IMAGE_OFFSET + required_image_bytes <= EL1_COUNTERS_OFFSET);
     let regions = [
         (EL1_IMAGE_OFFSET, required_image_bytes),

@@ -18,8 +18,10 @@ use alloc::vec::Vec;
 
 /// Loaded EL1 image capacity, shared by the linker, loader and aperture layout.
 /// Metadata follows this reservation in the ARM and shared CPL0 ABI region.
+/// One 2 MiB block: the image builders hold the linked image a ring image
+/// margin below it (`carrick-el1-image/image_budget.rs`, #3336).
 pub const EL1_IMAGE_SIZE: carrick_guest_arch::GuestLen =
-    carrick_guest_arch::GuestLen::new(1536 * 1024);
+    carrick_guest_arch::GuestLen::new(2 * 1024 * 1024);
 
 pub mod descriptor_txn;
 pub mod owner_fork;

@@ -8,7 +8,7 @@
 //! page tables: EL0 userspace code cannot read, write, or execute within it.
 //!
 //! Within this region:
-//! - Image: [`EL1_IMAGE_OFFSET`] plus the typed [`EL1_IMAGE_SIZE`] (1.5 MiB).
+//! - Image: [`EL1_IMAGE_OFFSET`] plus the typed [`EL1_IMAGE_SIZE`] (2 MiB).
 //! - Counters and control tables: [`EL1_COUNTERS_OFFSET`] (1 MiB).
 //! - Per-vCPU stacks: [`EL1_STACKS_OFFSET`] (8 MiB), 256 slots of
 //!   [`EL1_STACK_STRIDE`] (32 KiB): an unmapped [`EL1_STACK_GUARD_SIZE`]
@@ -2785,7 +2785,7 @@ pub const fn delegated_file_cache_va(handle: u32) -> u64 {
     EL1_CACHE_BASE + ((handle - 1) as u64) * DELEGATED_FILE_MAX_SIZE
 }
 
-/// Total size of the EL1 kernel image area (1.5 MiB).
+/// Total size of the EL1 kernel image area (2 MiB).
 pub use carrick_mmu_core::aarch64::EL1_IMAGE_SIZE;
 
 /// Total size of the EL1 kernel counters area (1 MiB).
