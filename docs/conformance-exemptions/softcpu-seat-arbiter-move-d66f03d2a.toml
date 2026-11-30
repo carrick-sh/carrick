@@ -1,0 +1,17 @@
+schema = "carrick.conformance-exemption.v1"
+base = "64a9e97fcdcae43d9c1a3b6295ded6e40363d7f9"
+head = "d66f03d2a3d751edfbc4679e18661e047f85d817"
+contracts = [
+  "arm.softcpu.handoff-residency",
+  "arm.softcpu.hvc2-kernel-dispatch",
+  "softcpu.code-residency",
+  "arm.softcpu.stage1-tlb",
+  "softmmu.x86.physical-retirement",
+  "softmmu.x86.tlb-walker",
+]
+paths = [
+  "crates/carrick-softcpu-aarch64-host/src/facade.rs",
+  "crates/carrick-softmmu/src/lib.rs",
+  "crates/carrick-softmmu/src/retirement.rs",
+]
+rationale = "The exact diff moves the soft seats' stage-2 borrow (the FIFO tickets, the host waiters, the level-triggered hand-off request and the seat registry) out of the AArch64 facade into carrick_softmmu::arbiter::SeatArbiter with its logic and order unchanged; the facade only delegates its existing call sites to it and implements HandoffSeat by forwarding to RunControl. carrick-softmmu's lib.rs only declares the std-gated module, and retirement.rs only widens current_thread_token to pub(crate) so the arbiter reuses it. No code-cache, stage-1 TLB, HVC #2 dispatch or physical-retirement path changes: the soft_seats witnesses W1-W8 and their eleven S1 mutants are unchanged and still killed, and the new softcpu.seat-arbiter contract binds the arbiter's own witnesses, including the per-arbiter nesting fix."
