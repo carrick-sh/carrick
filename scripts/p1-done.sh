@@ -33,6 +33,7 @@ step proofs-kat env P1_KAT_DIR="$D/kat" bash scripts/p1-proofs-kat.sh
 # The sched-core mutants, each killed by its named witness.
 step mutants env P1_MUTANT_DIR="$D/mutants" bash scripts/mutants/p1-sched-core.sh
 step mutants-el1 env P1_EL1_MUTANT_DIR="$D/mutants-el1" bash scripts/mutants/p1-el1.sh
+step mutants-rows env P1_ROWS_MUTANT_DIR="$D/mutants-rows" bash scripts/mutants/p1-rows.sh
 step check-kvm cargo check -p carrick-vmm-kvm --all-targets
 # CI's linux-doc: rustdoc with warnings denied (a private intra-doc link is red).
 step doc just doc
