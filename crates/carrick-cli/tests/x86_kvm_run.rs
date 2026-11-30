@@ -1613,6 +1613,49 @@ fn mounted_static_x86_fork_child_execs_after_the_node_pool_grew() {
     );
 }
 
+/// #3433: two members of one fork child race to exec the same image.
+#[test]
+fn mounted_static_x86_concurrent_thread_exec_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("concurrent-thread-exec");
+    let successor = dir.path().join("successor");
+    let fixture = "x86_concurrent_thread_exec.S";
+    compile_assembly(fixture, &elf);
+    compile_assembly_with_flags(fixture, &successor, &["-DSUCCESSOR"]);
+
+    let native = Command::new(&elf)
+        .arg(&successor)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native concurrent thread exec oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"exec successor\n", "native oracle");
+    assert!(native.stderr.is_empty(), "native oracle: {native:?}");
+
+    let (guest, _) = run_mounted_binary_in_archive(
+        &elf,
+        "concurrent-thread-exec",
+        false,
+        &image_archive_with_executable(Some(&successor)),
+    );
+    assert_eq!(
+        (
+            guest.status.code(),
+            guest.stdout.as_slice(),
+            guest.stderr.as_slice()
+        ),
+        (
+            native.status.code(),
+            native.stdout.as_slice(),
+            native.stderr.as_slice()
+        ),
+        "concurrent thread exec guest: {guest:?}",
+    );
+}
+
 /// #3204: four fork children of a small root exec a static image with
 /// 256 MiB of zero fill at once, for two rounds. Each exec successor's CPL0
 /// build kept one publication record per page in a doubling `Vec` (64 Ki
