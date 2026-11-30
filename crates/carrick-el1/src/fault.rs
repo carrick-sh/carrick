@@ -1471,9 +1471,15 @@ where
             ring(record)
         }) {
             SettlementProbe::Rerun => Ok(true),
+            // The carrier answers a holder only after this MM's own returns
+            // settled (`drain_owed_return_table` runs on `Settled`): the
+            // shared table is full of other MMs' slots, which only a call
+            // that journals a new return needs. A fault journals none, so
+            // its page is no longer owed and it reruns now.
+            SettlementProbe::Holder(_) => Ok(true),
             SettlementProbe::Park(cause) => Err(cause),
-            // A full shared table no holder could drain, or a gone MM.
-            SettlementProbe::Holder(_) | SettlementProbe::Stale => Ok(false),
+            // The MM is gone.
+            SettlementProbe::Stale => Ok(false),
         }
     });
     match settled {
