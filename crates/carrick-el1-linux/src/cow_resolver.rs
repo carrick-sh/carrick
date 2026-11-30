@@ -399,7 +399,8 @@ pub fn dispatch_fault(frame: &mut TrapFrame, counters: &Counters, exit: &mut Fau
             let supply = match handle {
                 Some(handle) => OwnerFaultSupply::new(portal).with_handle(handle),
                 None => OwnerFaultSupply::new(portal),
-            };
+            }
+            .with_settlement(&carrick_el1::isa::aarch64::cross_hvc_return_settlement);
             let action = dispatch_fault_with_descriptor_txns(
                 frame,
                 counters,
