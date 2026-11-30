@@ -133,6 +133,24 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
             Err(NativeProcessError::SupplySelected.into())
         })())
     }
+    /// The page lies in an owed return (#3312): ring this MM's settlement
+    /// doorbell, as the anonymous venue does for a call.
+    fn settle_owed_returns(&mut self) -> carrick_core::mm::transaction::OwedSettlement {
+        let zone = carrick_x86_carrier::native_execution::source(self.slot).zone;
+        let slot = self.slot;
+        carrick_el1::memory::settle_owed_for_transfer(
+            self.task,
+            carrick_core::wait::space_access(zone, slot, crate::native_process::release),
+            carrick_el1::memory::reservations::shared_x86_cpl0_guest(),
+            u32::from(slot.raw()),
+            |record| {
+                carrick_x86_carrier::entry::cross_return_settlement(
+                    carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
+                    record,
+                )
+            },
+        )
+    }
     fn copy(
         &mut self,
         fence: &carrick_core::mm::transfer::ValidatedChunk<'_, ParkedContextWords>,

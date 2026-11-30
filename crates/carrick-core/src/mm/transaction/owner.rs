@@ -117,6 +117,10 @@ pub enum TransferStep {
     /// A gate/editor wait or the existing lazy FrameGrantRequest path. No
     /// root lock, editor, or physical pin survives this return.
     Suspended,
+    /// The next page lies in an owed return (#3312). No root lock, editor or
+    /// pin survives this return: the venue settles the MM's owed returns
+    /// through its carrier, then selects again at the same offset.
+    SettleOwed,
     Complete,
 }
 
@@ -753,6 +757,13 @@ impl<
             let mut root = self.root_for(continuation.handle, slot)?;
             if root.fork_pending() && !root.fork_write_authorized(continuation.fork_sequence()) {
                 return Err(pending.map_or(MmError::Busy, MmError::Wait));
+            }
+            // The page lies in an owed return (#3312): its retired leaf still
+            // names a frame the carrier has not taken back, so no supply may
+            // publish there. The venue settles the MM's owed returns, then
+            // this continuation selects again at the same offset.
+            if root.owed_return_at(va) {
+                return Ok(TransferStep::SettleOwed);
             }
             let target = if root
                 .mapping(va)

@@ -1707,6 +1707,24 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         }
     }
 
+    /// The page lies in an owed return (#3312): ring this MM's settlement
+    /// doorbell, as the anonymous venue does for a call.
+    fn settle_owed_returns(&mut self) -> carrick_core::mm::transaction::OwedSettlement {
+        // The running carrier's fixed zone and shared roots: no venue field,
+        // so the user-write chain's EL1 frame stays within its budget.
+        // SAFETY: the carrier retains the zone at its fixed base for the run.
+        let zone = unsafe {
+            &*(carrick_el1_abi::EL1_ZONE_BASE as *const ZoneTables<Aarch64ParkedContext>)
+        };
+        carrick_el1::memory::settle_owed_for_transfer(
+            self.task,
+            carrick_el1::substrate::sched::object_wait::space_access(zone, self.slot),
+            carrick_el1::memory::reservations::shared_guest(),
+            u32::from(self.slot.raw()),
+            carrick_el1::isa::aarch64::cross_hvc_return_settlement,
+        )
+    }
+
     fn supply_backing(
         &mut self,
         window: carrick_el1_abi::PortalGrantWindow,
