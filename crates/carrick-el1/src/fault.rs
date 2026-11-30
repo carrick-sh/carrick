@@ -1173,7 +1173,7 @@ impl FaultVerdict {
     /// low byte (bits 0..=7); above it a COW decline reason plus one, or a
     /// descriptor refusal's wire code.
     ///
-    /// For [`Self::CowSupplyUnselected(Some(step))`], `step.code() + 1` is
+    /// For [`Self::CowSupplyUnselected`]`(Some(step))`, `step.code() + 1` is
     /// shifted left by 8, placing the step index plus one in bits 8..=15
     /// (`0` when `None`); for [`CowSupplyStep::Publish`], `state & 0xff` sits
     /// in bits 16..=23 and `held_page >> 12` from bit 24 upward.
