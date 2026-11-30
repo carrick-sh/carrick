@@ -3064,14 +3064,23 @@ mod forward_execution_tests {
             host_backing: Some(id),
             fork_sequence: None,
         };
+        // The ring bound the selection into the request's own reply slot
+        // before it released its CPU (#3398): the claiming CPU's lane stays
+        // empty, so a lane read finds nothing.
+        let reply_ptr = ram
+            .host_ptr(pod_gpa.raw(), size_of::<carrick_el1_abi::PortalGrantSlot>())
+            .unwrap();
+        // SAFETY: the pod page is retained RAM, aligned, zeroed above.
+        let reply_slot = unsafe { &*reply_ptr.cast::<carrick_el1_abi::PortalGrantSlot>() };
+        assert!(reply_slot.publish_fault_selection(fault_seq.get(), window));
         assert!(
-            fx.custody
+            !fx.custody
                 .0
                 .grant_portal()
                 .unwrap()
                 .grant(0)
                 .unwrap()
-                .publish_fault_selection(fault_seq.get(), window)
+                .has_outstanding_for(mm_key)
         );
         fx.custody
             .0
@@ -3080,8 +3089,9 @@ mod forward_execution_tests {
             .publish(ServiceSelector::from(req.identity))
             .unwrap();
 
-        // Read the file supply outside carrier custody and service the native notice
-        // via the exact production methods.
+        // Service the native notice via the exact production methods: the
+        // claim takes the selection from the reply and hands back its file
+        // to read outside carrier custody, then finishes from that selection.
         let mut io = TestIo {
             image: context_with_root(1, root).hardware_image(),
         };
@@ -3089,21 +3099,21 @@ mod forward_execution_tests {
             cpu: carrick_guest_arch::CpuId::new(0),
             io: &mut io,
         };
-        let supply = fx
-            .custody
-            .0
-            .file_supply_request(&lease, true)
-            .unwrap()
-            .map(|r| r.read().unwrap());
         let step = fx
             .custody
             .0
-            .service_native_notice(&lease, supply, dummy_entropy)
+            .service_native_notice(&lease, dummy_entropy)
+            .expect("a file-backed native fault reads its file from the reply's selection (#3398)");
+        let anonymous_owner::native_service::NativeNoticeStep::BackingFile { pending, request } =
+            step
+        else {
+            panic!("a file-backed native fault must read its file outside custody (#3398)");
+        };
+        let file = request.read().unwrap();
+        fx.custody
+            .0
+            .finish_native_backing_file(&lease, *pending, file)
             .expect("raced native fault publication must settle for rerun, not fail the carrier (#2975 P0 7)");
-        assert!(matches!(
-            step,
-            anonymous_owner::native_service::NativeNoticeStep::Settled
-        ));
         assert_eq!(
             control.service.consume(req.identity),
             Ok(ServiceResult::Supplied),
@@ -3427,15 +3437,9 @@ mod forward_execution_tests {
                 host_backing: Some(ok_id),
                 fork_sequence: None,
             };
-            assert!(
-                fx.custody
-                    .0
-                    .grant_portal()
-                    .unwrap()
-                    .grant(0)
-                    .unwrap()
-                    .publish_fault_selection(fault_seq.get(), window)
-            );
+            // A native fault's file comes from its selected window, never
+            // from a CPU lane (#3398): the same production step the native
+            // notice takes for the selection its reply slot carried.
             fx.custody
                 .0
                 .task(carrick_guest_arch::CpuId::new(0))
@@ -3449,10 +3453,11 @@ mod forward_execution_tests {
                 cpu: carrick_guest_arch::CpuId::new(0),
                 io: &mut io,
             };
+            let execution = fx.custody.0.physical_execution(&lease).unwrap();
             let req = fx
                 .custody
                 .0
-                .file_supply_request(&lease, true)
+                .file_supply_for_window(execution, window)
                 .unwrap()
                 .expect("fault notice must select FileSupplyRequest");
             req.read()
@@ -4692,8 +4697,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             self.service_root_fork_seed(None, |_| (false, None))?;
             return Ok(None);
         }
-        let file = if *port == OWNER_GRANT_PORT || *port == NATIVE_SERVICE_PORT {
-            self.read_owner_file(None, *port == NATIVE_SERVICE_PORT)?
+        let file = if *port == OWNER_GRANT_PORT {
+            self.read_owner_file(None)?
         } else {
             None
         };
@@ -4705,6 +4710,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut work_flags = None;
         let mut pending_file = None;
         let mut pending_exec = None;
+        let mut pending_backing = None;
         let mut exec_rebind = None;
         let mut take_work = false;
         let (exit, register_child, unregister_child) = self.cpu.with_idle_peer_io(|io| {
@@ -4776,12 +4782,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .map(|status| (Some(PhysicalProcessExit::Exited(status)), None, None))
                 }
                 NATIVE_SERVICE_PORT => {
-                    match custody.service_native_notice(&lease, file, native_entropy)? {
+                    match custody.service_native_notice(&lease, native_entropy)? {
                         anonymous_owner::native_service::NativeNoticeStep::HostFile(pending) => {
                             pending_file = Some(pending);
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Exec(pending) => {
                             pending_exec = Some(pending);
+                        }
+                        anonymous_owner::native_service::NativeNoticeStep::BackingFile {
+                            pending,
+                            request,
+                        } => {
+                            pending_backing = Some((pending, request));
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Settled => {}
                     }
@@ -4892,6 +4904,22 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     .checked_add(1)
                     .ok_or_else(|| fail("idle peer host-file counter exhausted"))?;
             }
+        }
+        if let Some((pending, request)) = pending_backing {
+            // The selected window's file is read with custody released.
+            let file = request.read()?;
+            let mut custody = self
+                ._custody
+                .lock()
+                .map_err(|_| fail("physical custody poisoned"))?;
+            self.cpu.with_idle_peer_io(|io| {
+                let lease = StoppedCpuLease {
+                    cpu: carrick_guest_arch::CpuId::new(1),
+                    io,
+                };
+                custody.finish_native_backing_file(&lease, *pending, file)?;
+                custody.probe_parked_execs(lease.cpu)
+            })?;
         }
         if let Some((served, doorbell)) = work_flags {
             on_work(served, doorbell);
@@ -5161,11 +5189,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let slot = self
             .physical_slot()
             .ok_or_else(|| fail("production CPU has no physical slot"))?;
-        let file = if matches!(
-            production_port(*port),
-            Some(ProductionPort::OwnerGrant | ProductionPort::NativeService)
-        ) {
-            self.read_owner_file(Some(task), *port == NATIVE_SERVICE_PORT)?
+        let file = if matches!(production_port(*port), Some(ProductionPort::OwnerGrant)) {
+            self.read_owner_file(Some(task))?
         } else {
             None
         };
@@ -5177,6 +5202,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut work_flags = None;
         let mut pending_file = None;
         let mut pending_exec = None;
+        let mut pending_backing = None;
         let mut exec_rebind = None;
         let mut root_exec = None;
         let mut take_work = false;
@@ -5241,12 +5267,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     custody.service_root_exit(&lease).map(|status| (Some(PhysicalProcessExit::Exited(status)), None, None))
                 }
                 Some(ProductionPort::NativeService) => {
-                    match custody.service_native_notice(&lease, file, native_entropy)? {
+                    match custody.service_native_notice(&lease, native_entropy)? {
                         anonymous_owner::native_service::NativeNoticeStep::HostFile(pending) => {
                             pending_file = Some(pending);
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Exec(pending) => {
                             pending_exec = Some(pending);
+                        }
+                        anonymous_owner::native_service::NativeNoticeStep::BackingFile {
+                            pending,
+                            request,
+                        } => {
+                            pending_backing = Some((pending, request));
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Settled => {}
                     }
@@ -5355,6 +5387,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             self.cpu.with_stopped_io(task, |io| {
                 let lease = StoppedCpuLease { cpu: slot, io };
                 custody.finish_native_host_file(&lease, *pending, served)?;
+                custody.probe_parked_execs(lease.cpu)
+            })?;
+        }
+        if let Some((pending, request)) = pending_backing {
+            // The selected window's file is read with custody released.
+            let file = request.read()?;
+            let mut custody = self
+                ._custody
+                .lock()
+                .map_err(|_| fail("physical custody poisoned"))?;
+            self.cpu.with_stopped_io(task, |io| {
+                let lease = StoppedCpuLease { cpu: slot, io };
+                custody.finish_native_backing_file(&lease, *pending, file)?;
                 custody.probe_parked_execs(lease.cpu)
             })?;
         }
