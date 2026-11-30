@@ -227,12 +227,10 @@ impl<'a, C: EntryContext> PortalWaitEnrollment<'a, C> {
         };
         Ok(Self::new(source, cause, snapshot))
     }
-    pub fn owner_request(&self, operation: OperationToken) -> ObjectParkRequest {
-        ObjectParkRequest {
+    pub fn service_request(&self) -> ServiceParkRequest {
+        ServiceParkRequest {
             key: self.source.key(self.cause),
             snapshot: Some(self.observed_snapshot().observed()),
-            owner_entry: Some(carrick_sched_core::object_wait::OwnerEntry::Exception),
-            operation,
             deadline: None,
         }
     }
@@ -401,25 +399,50 @@ impl ObjectParkRequest {
             deadline: None,
         }
     }
+    pub const fn observed(&self) -> Option<ObjectWaitSnapshot> {
+        self.snapshot
+    }
+    pub const fn owner_entry(&self) -> Option<carrick_sched_core::object_wait::OwnerEntry> {
+        self.owner_entry
+    }
+}
+
+/// Request parameters for a native service's link-only park (#3368 P1):
+/// the queue, the producer's observed revision, and the service's own
+/// deadline. It carries no operation: the service never parks under the
+/// record's operation slot.
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceParkRequest {
+    pub key: ObjectWaitKey,
+    snapshot: Option<ObjectWaitSnapshot>,
+    pub deadline: Option<u64>,
+}
+
+impl ServiceParkRequest {
+    /// The service probes its completion and cancellation from
+    /// `save_context` while this queue's guard is held.
+    pub const fn owner(key: ObjectWaitKey, _probe: OwnerProbeUnderQueueLock) -> Self {
+        Self {
+            key,
+            snapshot: None,
+            deadline: None,
+        }
+    }
     /// A member's park on its own host-readiness queue
     /// ([`crate::PortalWaitCause::HostReadiness`]). The carrier sampled the
     /// receipt's revision from this exact queue before the non-blocking probe
     /// that found its host object not ready, so a readiness notification
     /// published after that sample makes this park rerun at once. A receipt
-    /// of another cause or a record without an incarnation returns the
-    /// operation.
-    pub fn host_readiness_owner(
+    /// of another cause or a record without an incarnation is `None`.
+    pub fn host_readiness(
         record: carrick_sched_core::RecordRef,
         receipt: crate::PortalOwnerWait,
-        operation: OperationToken,
         deadline: Option<u64>,
-    ) -> Result<Self, OperationToken> {
+    ) -> Option<Self> {
         if receipt.cause() != crate::PortalWaitCause::HostReadiness {
-            return Err(operation);
+            return None;
         }
-        let Some(key) = ObjectWaitKey::native_host_ready(record) else {
-            return Err(operation);
-        };
+        let key = ObjectWaitKey::native_host_ready(record)?;
         // SAFETY: the record names this exact member queue, and the carrier
         // sampled the receipt's revision from it before its failed probe.
         let snapshot = unsafe {
@@ -428,11 +451,9 @@ impl ObjectParkRequest {
                 receipt.revision(),
             )
         };
-        Ok(Self {
+        Some(Self {
             key,
             snapshot: Some(snapshot.observed()),
-            owner_entry: Some(carrick_sched_core::object_wait::OwnerEntry::Exception),
-            operation,
             deadline,
         })
     }
@@ -442,15 +463,14 @@ impl ObjectParkRequest {
     /// that found a temporary pool or table shortage, and enrolled its release
     /// wakeup against the stock's pre-probe release epoch, so any return after
     /// that probe makes this park rerun at once.
-    pub fn reservation_pool_owner(
+    pub fn reservation_pool(
         expected: crate::El1MmHandle,
         receipt: crate::PortalOwnerWait,
-        operation: OperationToken,
-    ) -> Result<Self, OperationToken> {
+    ) -> Option<Self> {
         if receipt.handle() != expected
             || receipt.cause() != crate::PortalWaitCause::ReservationPool
         {
-            return Err(operation);
+            return None;
         }
         let key = ObjectWaitKey::reservation_pool(expected.carrier());
         // SAFETY: the handle names this exact carrier pool queue, and the
@@ -462,19 +482,14 @@ impl ObjectParkRequest {
                 receipt.revision(),
             )
         };
-        Ok(Self {
+        Some(Self {
             key,
             snapshot: Some(snapshot.observed()),
-            owner_entry: Some(carrick_sched_core::object_wait::OwnerEntry::Exception),
-            operation,
             deadline: None,
         })
     }
     pub const fn observed(&self) -> Option<ObjectWaitSnapshot> {
         self.snapshot
-    }
-    pub const fn owner_entry(&self) -> Option<carrick_sched_core::object_wait::OwnerEntry> {
-        self.owner_entry
     }
 }
 

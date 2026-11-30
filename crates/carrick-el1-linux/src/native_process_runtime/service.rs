@@ -5,7 +5,7 @@ use crate::process_owner::{GuestThreadState, GuestThreads};
 use carrick_core_abi::service::{
     ExecSuccessorManifest, ServiceError, ServiceOperation, ServiceRequest, ServiceResult,
 };
-use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken, ServiceParkCustody};
+use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken, ServiceLink};
 
 /// Publish one exact member's retained service capability before execution,
 /// or at the first service entry of an already authenticated host member.
@@ -521,10 +521,10 @@ pub(super) struct PendingService<'a> {
     /// The service supplies a retained signal delivery's frame memory.
     signal_frame: bool,
     adapter: bool,
-    /// Which operation this service parks under, decided once from the
-    /// record's slot when the row is published (#3247): the exact identity
-    /// its wakers, take and resume authenticate.
-    custody: ServiceParkCustody,
+    /// The service's link-only park (#3368 P1), set under the park's queue
+    /// guard before any waker can end it, and taken by its resume. The
+    /// record's operation slot stays its owner's throughout.
+    pub(super) link: Option<ServiceLink>,
     exec_successor: Option<Box<dyn ExecSuccessorSlot + 'a>>,
     retry_syscall_after_supply: bool,
     carrier_continuation: Option<CarrierContinuation>,
@@ -839,9 +839,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                     });
                     fatal || pending.claim.cancellation().is_some()
                 })
-                .map(|pending| (pending.request, pending.control.clone(), pending.custody))
+                .map(|pending| (pending.request, pending.control.clone()))
         };
-        let Some((request, control, custody)) = pending else {
+        let Some((request, control)) = pending else {
             // Scalar IPC has a retained adapter token, not a host-service cell.
             // Its queue owns cancellation and the existing deferred handback.
             // This is only a snapshot. The queue owner authenticates the
@@ -1004,24 +1004,18 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             .map_err(|_| NativeFailure::Stale)?;
             // Recheck after queue admission: a completed wait may already have
             // moved to its successor. Cancellation remains sticky in the cell.
-            if self
+            if let Some(link) = self
                 .graph
                 .lock()
                 .service_wait(&record)
-                .is_some_and(|pending| pending.request == request && pending.wait == Some(wait))
+                .filter(|pending| pending.request == request && pending.wait == Some(wait))
+                .map(|pending| pending.link)
             {
-                // The custody's identity, never the slot: between the lane's
-                // take and its park the slot is empty, and a member that has
-                // not enrolled yet has nothing to wake (cancellation is
-                // sticky in the cell).
+                // The service's own link, never the owner's slot: a member
+                // that has not linked yet has nothing to wake (cancellation
+                // is sticky in the cell).
                 let passes = carrick_sched_core::OwedPasses::new();
-                let owned = queue.wake_owner_operation(
-                    record,
-                    custody.identity(),
-                    slot,
-                    Handback::Resumed,
-                    &passes,
-                );
+                let owned = link.and_then(|link| queue.wake_service_link(link, slot, &passes));
                 drop(queue);
                 service.send_owed_passes(passes);
                 if let Some(owned) = owned {
@@ -1051,22 +1045,17 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 ) else {
                     return Ok(());
                 };
-                if self
+                if let Some(link) = self
                     .graph
                     .lock()
                     .service_wait(&record)
-                    .is_some_and(|pending| {
+                    .filter(|pending| {
                         pending.request == request && pending.notice_wait == Some(holder)
                     })
+                    .map(|pending| pending.link)
                 {
                     let passes = carrick_sched_core::OwedPasses::new();
-                    let owned = queue.wake_owner_operation(
-                        record,
-                        custody.identity(),
-                        slot,
-                        Handback::Resumed,
-                        &passes,
-                    );
+                    let owned = link.and_then(|link| queue.wake_service_link(link, slot, &passes));
                     drop(queue);
                     service.send_owed_passes(passes);
                     if let Some(owned) = owned {
@@ -1256,13 +1245,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// A service payload may be empty at the CarrierWork bridge even though
     /// the exact member still owns its separately installed IPC operation.
     fn retains_adapter_under(&self, graph: &Graph<'a, M, C>) -> bool {
+        // A service parks by its link, so an installed adapter operation is
+        // always its IPC owner's, with or without a service row.
+        let _ = graph;
         self.source
             .zone
             .record(self.record.id)
             .has_adapter_operation()
-            && graph
-                .service_wait(&self.record)
-                .is_none_or(|pending| pending.custody.is_adopted())
     }
 
     /// Only a retained IPC operation authorizes this refusal handback. The
@@ -2962,21 +2951,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .root_generation(),
             );
         }
-        // The running record's slot decides the park's custody; nothing else
-        // installs an operation on it while this lane holds it. A replay
-        // receipt or another request's token here is broken custody: the
-        // signal frame borrows replays before it publishes, and one row
-        // owns a member's service token.
-        let custody = ServiceParkCustody::decide(
-            self.source.zone.record(self.record.id),
-            self.record.id,
-            request.identity.sequence,
-        )
-        .map_err(|_| {
-            NativeProcessError::ServiceQuarantined(
-                NativeServiceQuarantine::AdapterOperationIdentity,
-            )
-        })?;
+        // The service parks by its link alone (#3368 P1): whatever the
+        // owner holds in the record's operation slot (an IPC adapter's
+        // operation, a woken edit's replay receipt, or nothing) stays there.
         self.runtime.graph.lock().insert_member_wait(
             self.record,
             MemberWait::Service(Box::new(PendingService {
@@ -2993,7 +2970,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 copyin,
                 signal_frame,
                 adapter,
-                custody,
+                link: None,
                 exec_successor,
                 retry_syscall_after_supply,
                 carrier_continuation,
@@ -3168,64 +3145,68 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
 
-    /// This member's pending service's custody, decided at publication.
-    fn service_custody(&self) -> Option<ServiceParkCustody> {
+    /// This member's pending service's link, while its park is pending.
+    fn service_link(&self) -> Option<ServiceLink> {
         self.runtime
             .graph
             .lock()
             .service_wait(&self.record)
-            .map(|pending| pending.custody)
+            .and_then(|pending| pending.link)
     }
 
-    /// Whether this member's pending service parks under the operation that
-    /// was already installed on its record when the row was published.
-    fn adopts_installed_operation(&self) -> bool {
-        self.service_custody()
-            .is_some_and(ServiceParkCustody::is_adopted)
+    /// Record (or clear) the pending service's link in its row.
+    fn record_service_link(&self, link: Option<ServiceLink>) {
+        if let Some(pending) = self.runtime.graph.lock().service_wait_mut(&self.record) {
+            pending.link = link;
+        }
     }
 
-    /// The park's token, from the one take-or-mint owner: the adopted
-    /// operation, or this request's own token. Anything else installed is
-    /// broken custody, never a second token.
-    #[inline(never)]
-    fn take_preparation_operation(
-        &self,
-        _request: &ServiceRequest,
-    ) -> Result<OperationToken, NativeProcessError> {
-        let custody = self.service_custody().ok_or(NativeProcessError::Stale)?;
-        carrick_core::wait::take_service_park_operation(
+    /// The model's `Repark`: a woken or held service that parks again under
+    /// its same row first ends its pending link, and that link's obligation
+    /// is discharged into the row it keeps. Nothing pending: no change.
+    fn repark_pending_service(&self) -> Result<(), NativeProcessError> {
+        let Some(link) = self.service_link() else {
+            return Ok(());
+        };
+        let obligation = carrick_core::wait::consume_service_record(
             self.source.zone,
             self.source.slot,
             self.source.zone.record(self.record.id).identity(),
-            custody,
+            link,
         )
-        .map_err(|refusal| match refusal {
-            carrick_core::wait::ServiceCustodyRefusal::Binding => NativeProcessError::Stale,
-            carrick_core::wait::ServiceCustodyRefusal::Custody(_) => {
-                NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::AdapterOperationTake,
-                )
-            }
-        })
+        .map_err(|_| NativeProcessError::Stale)?;
+        self.record_service_link(None);
+        obligation
+            .discharge(|record, sequence| {
+                self.runtime
+                    .graph
+                    .lock()
+                    .service_wait(&record)
+                    .is_some_and(|pending| pending.request.identity.sequence == sequence)
+            })
+            .map(|_| ())
+            .map_err(|_| NativeProcessError::Stale)
     }
-    #[inline(never)]
-    fn restore_preparation_operation(
+
+    /// A park that a host request or a ready completion closed: keep the
+    /// service pending without a queue link, so this record still reaches
+    /// its native resume through the owner checkpoint.
+    fn hold_service(
         &self,
-        operation: OperationToken,
+        request: &ServiceRequest,
+        queue: ObjectWaitKey,
     ) -> Result<(), NativeProcessError> {
-        if self.adopts_installed_operation() {
-            carrick_core::wait::restore_object_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                operation,
-            )
-            .map_err(|_| {
-                NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::AdapterOperationRestore,
-                )
-            })?;
-        }
+        let link = carrick_core::wait::hold_service_record(
+            self.source.zone,
+            self.source.slot,
+            self.source.zone.record(self.record.id).identity(),
+            request.identity.sequence,
+            queue,
+        )
+        .map_err(|_| {
+            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::RetainOperation)
+        })?;
+        self.record_service_link(Some(link));
         Ok(())
     }
 
@@ -3248,8 +3229,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 NativeServiceQuarantine::HostCompletionQueue,
             ));
         }
-        let adopted = self.adopts_installed_operation();
-        let token = self.take_preparation_operation(request)?;
+        self.repark_pending_service()?;
         let entry = match request.operation {
             _ if self
                 .runtime
@@ -3272,17 +3252,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let mut completed_pending = None;
         let mut failure = None;
         let mut deferred = false;
-        let parked = carrick_core::wait::park_object_record(
+        let parked = carrick_core::wait::park_service_link_record(
             zone,
             self.source.slot,
-            carrick_core::wait::ObjectParkRequest::owner(
+            carrick_core::wait::ServiceParkRequest::owner(
                 key,
-                token,
-                entry,
                 // SAFETY: the save_context closure below probes completion,
                 // cancellation and service ownership under this same queue.
                 unsafe { carrick_core::wait::OwnerProbeUnderQueueLock::for_save_context_probe() },
             ),
+            request.identity.sequence,
+            entry,
             &|_| {},
             || {
                 let (interruptible, exec) =
@@ -3354,22 +3334,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 Ok((self.record.id, false))
             },
+            || true,
+            link_service_row(self.runtime, self.record),
         );
         let parked = match parked {
             Ok(parked) => Some(parked),
-            Err((error, operation)) => {
+            Err(error) => {
                 // A host request closed park admission for this running
                 // record (#1467). That is contention, not a broken invariant:
-                // retain the exact service operation on the record and leave
-                // through the owner checkpoint, so the slot's exit honours the
+                // keep the service pending on the record and leave through
+                // the owner checkpoint, so the slot's exit honours the
                 // request and the next owner entry reparks.
                 let host_contended = error == ObjectWaitError::Occupied
                     && failure.is_none()
                     && completion.is_none()
                     && !deferred
                     && self.host_requested_current();
-                if adopted || host_contended || deferred {
-                    self.retain_record_operation(operation)?;
+                if host_contended || deferred {
+                    self.hold_service(request, key)?;
                 }
                 if host_contended {
                     return Ok(self.yield_service_checkpoint_as(entry)?);
@@ -3405,20 +3387,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(NativeResume::Left(None))
     }
 
-    /// Keep a refused park's exact service operation on the running record,
-    /// where `resume_service` authenticates it at the next owner entry.
-    fn retain_record_operation(&self, operation: OperationToken) -> Result<(), NativeProcessError> {
-        carrick_core::wait::restore_object_operation(
-            self.source.zone,
-            self.source.slot,
-            self.source.zone.record(self.record.id).identity(),
-            operation,
-        )
-        .map_err(|_| {
-            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::RetainOperation)
-        })
-    }
-
     /// Whether a host requester holds this lane's exact running record: its
     /// OnCpuRequested claim on this slot refuses every new park.
     fn host_requested_current(&self) -> bool {
@@ -3450,12 +3418,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
         entry: OwnerEntry,
     ) -> Result<NativeResume, NativeFailure> {
-        if self
-            .source
-            .zone
-            .record(self.record.id)
-            .has_object_operation()
-        {
+        if self.source.zone.record(self.record.id).holds_custody() {
             return self.yield_service_checkpoint_as(entry);
         }
         // SAFETY: this admitted lane still owns this exact OnCpu record.
@@ -3524,19 +3487,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .lock()
             .service_wait(&self.record)?
             .request;
-        // An adopted operation must still be installed and unlinked; a
-        // minted token is consumed and must be this request's (#3247).
-        let custody = self.service_custody()?;
-        if carrick_core::wait::resume_service_park_operation(
+        // The service's resume (#3368 P1): its link must name this exact,
+        // unlinked record. Consuming it ends `SERVICE_PARK` and mints the
+        // row's one obligation; the owner's slot is not read.
+        let Some(link) = self.service_link() else {
+            return Some(Err(NativeProcessError::Stale));
+        };
+        let obligation = match carrick_core::wait::consume_service_record(
             self.source.zone,
             self.source.slot,
             self.source.zone.record(self.record.id).identity(),
-            custody,
-        )
-        .is_err()
-        {
-            return Some(Err(NativeProcessError::Stale));
-        }
+            link,
+        ) {
+            Ok(obligation) => obligation,
+            Err(_) => return Some(Err(NativeProcessError::Stale)),
+        };
+        self.record_service_link(None);
         let (wait, notice_wait, checkpoints_owner, adapter) =
             self.runtime.graph.lock().service_wait(&self.record).map_or(
                 (None, None, false, false),
@@ -3571,22 +3537,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         } else {
             self.park_service(&request, false)
         };
-        // A finished service hands an adopted operation back to its owner
-        // with the interruption its wait ended with (Codex P0-2 on #3256);
-        // one that parked again keeps its row and its custody.
-        if result.is_ok()
-            && !self.runtime.graph.lock().has_member_wait(&self.record)
-            && carrick_core::wait::return_adopted_service_operation(
-                self.source.zone,
-                self.source.slot,
-                self.source.zone.record(self.record.id).identity(),
-                custody,
-            )
-            .is_err()
-        {
-            return Some(Err(NativeProcessError::Stale));
+        // Discharge the resumed row's obligation once, on every branch: the
+        // finish removed this request's row under this lane, a follow-on
+        // request replaced it, or the service parked (or held) again under
+        // the same row. A row left unparked with its request is a broken
+        // invariant. The owner's slot and wake state were never touched.
+        let discharged = obligation.discharge(|record, sequence| {
+            self.runtime
+                .graph
+                .lock()
+                .service_wait(&record)
+                .is_none_or(|pending| {
+                    pending.request.identity.sequence != sequence || pending.link.is_some()
+                })
+        });
+        match (result, discharged) {
+            (Err(error), _) => Some(Err(error)),
+            (Ok(_), Err(_)) => Some(Err(NativeProcessError::Stale)),
+            (Ok(result), Ok(_)) => Some(Ok(result)),
         }
-        Some(result)
     }
 
     /// Park a request whose selector was just published into `service_notice`.
@@ -3640,47 +3609,35 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .map_err(|_| NativeProcessError::Stale)?,
             ),
         };
-        let operation = self.take_preparation_operation(request)?;
+        self.repark_pending_service()?;
         let park = match &enrollment {
-            Some(enrollment) => enrollment.owner_request(operation),
+            Some(enrollment) => enrollment.service_request(),
             None => match wait.cause() {
                 carrick_core_abi::PortalWaitCause::HostReadiness => {
-                    match carrick_core_abi::wait::ObjectParkRequest::host_readiness_owner(
+                    carrick_core_abi::wait::ServiceParkRequest::host_readiness(
                         self.record,
                         wait,
-                        operation,
                         None,
-                    ) {
-                        Ok(park) => park,
-                        Err(operation) => {
-                            self.restore_preparation_operation(operation)?;
-                            return Err(NativeProcessError::Stale);
-                        }
-                    }
+                    )
+                    .ok_or(NativeProcessError::Stale)?
                 }
                 carrick_core_abi::PortalWaitCause::ReservationPool => {
-                    match carrick_core_abi::wait::ObjectParkRequest::reservation_pool_owner(
+                    carrick_core_abi::wait::ServiceParkRequest::reservation_pool(
                         request.identity.birth.mm,
                         wait,
-                        operation,
-                    ) {
-                        Ok(park) => park,
-                        Err(operation) => {
-                            self.restore_preparation_operation(operation)?;
-                            return Err(NativeProcessError::Stale);
-                        }
-                    }
+                    )
+                    .ok_or(NativeProcessError::Stale)?
                 }
-                _ => {
-                    self.restore_preparation_operation(operation)?;
-                    return Err(NativeProcessError::Stale);
-                }
+                _ => return Err(NativeProcessError::Stale),
             },
         };
-        let parked = carrick_core::wait::park_object_record(
+        let park_key = park.key;
+        let parked = carrick_core::wait::park_service_link_record(
             zone,
             self.source.slot,
             park,
+            request.identity.sequence,
+            OwnerEntry::Exception,
             &|owned| {
                 crate::sched::object_wait::deliver_completion(zone, self.source.slot, owned);
             },
@@ -3731,6 +3688,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 Ok((self.record.id, false))
             },
+            || true,
+            link_service_row(self.runtime, self.record),
         );
         match parked {
             Ok(mut parked) => {
@@ -3738,22 +3697,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.handoff = parked.take_receipt();
                 Ok(NativeResume::Left(None))
             }
-            Err((ObjectWaitError::Changed, operation)) => {
-                self.restore_preparation_operation(operation)?;
-                self.finish_owner_wait(request)
-            }
-            Err((ObjectWaitError::Occupied, operation)) if self.host_requested_current() => {
-                // Host contention, as in `park_service` (#1467): the retained
+            Err(ObjectWaitError::Changed) => self.finish_owner_wait(request),
+            Err(ObjectWaitError::Occupied) if self.host_requested_current() => {
+                // Host contention, as in `park_service` (#1467): the pending
                 // owner wait resumes at this record's next owner entry.
-                self.retain_record_operation(operation)?;
+                self.hold_service(request, park_key)?;
                 Ok(self.yield_service_checkpoint()?)
             }
-            Err((_, operation)) => {
-                self.restore_preparation_operation(operation)?;
-                Err(NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::OwnerWaitParkRefused,
-                ))
-            }
+            Err(_) => Err(NativeProcessError::ServiceQuarantined(
+                NativeServiceQuarantine::OwnerWaitParkRefused,
+            )),
         }
     }
     fn finish_owner_wait(
@@ -3934,26 +3887,27 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ),
             );
         }
-        let token = self.take_preparation_operation(request)?;
+        self.repark_pending_service()?;
         let entry = self.service_owner_entry(request);
         let mut save_context_ran = false;
         let mut cancelled = false;
         let mut published = None;
         let mut holder_changed = false;
         let mut failure = None;
-        let parked = carrick_core::wait::park_object_record(
+        let on_linked = link_service_row(self.runtime, self.record);
+        let parked = carrick_core::wait::park_service_link_record(
             zone,
             self.source.slot,
-            carrick_core::wait::ObjectParkRequest::owner(
+            carrick_core::wait::ServiceParkRequest::owner(
                 holder_key,
-                token,
-                entry,
                 // SAFETY: `save_context` probes `service_notice` and sticky
                 // cancellation under `holder_key`'s queue lock, which the
                 // carrier holds to complete `holder` and `notify_object` after
                 // draining `service_notice`.
                 unsafe { carrick_core::wait::OwnerProbeUnderQueueLock::for_save_context_probe() },
             ),
+            request.identity.sequence,
+            entry,
             &|_| {},
             || {
                 save_context_ran = true;
@@ -3988,6 +3942,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     }
                 }
             },
+            || true,
+            on_linked,
         );
         match parked {
             Ok(mut parked) => {
@@ -3999,16 +3955,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.current.linux.mark_pending_host_work();
                 Ok(NoticeParkOutcome::Resumed(NativeResume::Left(None)))
             }
-            Err((error, operation)) => {
+            Err(error) => {
                 if let Some(reason) = failure {
-                    self.restore_preparation_operation(operation)?;
                     return self.abort_unpublished_service(
                         *request,
                         NativeProcessError::ServiceQuarantined(reason),
                     );
                 }
                 if cancelled {
-                    self.restore_preparation_operation(operation)?;
                     return self
                         .cancel_unpublished_service(request)
                         .map(NoticeParkOutcome::Resumed);
@@ -4017,10 +3971,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     if let Some(pending) = self.runtime.graph.lock().service_wait_mut(&self.record)
                     {
                         pending.notice_wait = None;
-                    }
-                    if let Err(error) = self.restore_preparation_operation(operation) {
-                        notice.abort_on_error();
-                        return Err(error);
                     }
                     #[cfg(test)]
                     super::host_test_support::run_service_published_hook(
@@ -4033,12 +3983,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     && !holder_changed
                     && self.host_requested_current();
                 if holder_changed || holder_retired || host_contended {
-                    self.retain_record_operation(operation)?;
+                    self.hold_service(request, holder_key)?;
                     return Ok(NoticeParkOutcome::Resumed(
                         self.yield_service_checkpoint_as(entry)?,
                     ));
                 }
-                self.restore_preparation_operation(operation)?;
                 Err(NativeProcessError::ServiceQuarantined(
                     NativeServiceQuarantine::NoticeParkRefused(error),
                 ))
@@ -5698,6 +5647,20 @@ mod exception_tests {
             ),
         ] {
             assert_eq!(native_exception_signal(kind), expected);
+        }
+    }
+}
+
+/// The park's `on_linked`: store the service's link in its row under the
+/// park's queue guard (queue, then graph: the order every service park's
+/// `save_context` already takes).
+fn link_service_row<'r, 'a, M: Clone, C: ProcessContext>(
+    runtime: &'r NativeProcessRuntime<'a, M, C>,
+    record: RecordRef,
+) -> impl FnOnce(ServiceLink) + 'r {
+    move |link| {
+        if let Some(pending) = runtime.graph.lock().service_wait_mut(&record) {
+            pending.link = Some(link);
         }
     }
 }

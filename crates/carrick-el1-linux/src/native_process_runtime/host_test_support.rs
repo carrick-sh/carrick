@@ -4160,9 +4160,15 @@ mod anonymous_wait_cancellation_tests {
         };
 
         // SAFETY: the production scheduler selected this exact sibling record.
-        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        let mut saved = unsafe { fixture.runtime.record_binding(sibling.record) }
             .unwrap()
             .words;
+        if matches!(kind, EditService::HostFileCall) {
+            // The handler's own syscall frame: the host-file call enters at
+            // a syscall, so its owner resumes after it.
+            let rip = saved.user_rip();
+            saved.replace_saved_pc(rip, carrick_sched_core::SavedSyscallPc::AfterSyscall);
+        }
         {
             let mut entry = fixture
                 .runtime
@@ -4213,11 +4219,39 @@ mod anonymous_wait_cancellation_tests {
                 "the {kind:?} service must not quarantine the parked edit: {shown}"
             );
             assert!(entry.take_run_failure().is_none());
-            assert!(entry.take_handoff_receipt().is_some());
         }
+        // The service parked by its link alone on the member's own service
+        // queue (this host-loaded lane has no handoff receipt to take).
+        let parked = fixture.zone.record(sibling.record.id);
+        assert!(matches!(
+            parked.claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        assert!(parked.service_parked());
+        let link = fixture
+            .runtime
+            .graph
+            .lock()
+            .service_wait(&sibling.record)
+            .and_then(|pending| pending.link)
+            .expect("the parked service's row holds its link");
         assert_eq!(
-            fixture.zone.record(sibling.record.id).object_wait_census(),
-            Some(edit_op),
+            (link.record(), link.queue()),
+            (
+                sibling.record,
+                ObjectWaitKey::native_service(sibling.record).unwrap()
+            ),
+        );
+        // Linked on the service's queue, the record's census names that
+        // queue; the edit's operation and its generation stay installed.
+        let census = parked.object_wait_census().unwrap();
+        assert_eq!(
+            (census.operation, census.operation_generation, census.queue),
+            (
+                edit_op.operation,
+                edit_op.operation_generation,
+                link.queue().index()
+            ),
             "the parked service must leave the anonymous edit's operation installed"
         );
 
@@ -4244,6 +4278,21 @@ mod anonymous_wait_cancellation_tests {
                 )
             }
             .unwrap();
+            if let ServiceOperation::HostFile { payload, .. } = ticket.request().operation {
+                // The carrier's lseek reply: offset 0, no output.
+                // SAFETY: the ticket retains the request box; no ring
+                // execution can mutate it.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        payload.ring_storage().raw() as *mut u8,
+                        payload.length().raw() as usize,
+                    )
+                };
+                carrick_core_abi::host_file::HostFileRequestView::parse(bytes)
+                    .unwrap()
+                    .reply(0, &[])
+                    .unwrap();
+            }
             assert!(ticket.complete(true).is_ok());
             queue
                 .notify_object(
@@ -4261,9 +4310,13 @@ mod anonymous_wait_cancellation_tests {
             sibling.record.id
         );
         // SAFETY: the production scheduler selected this exact sibling record.
-        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        let mut saved = unsafe { fixture.runtime.record_binding(sibling.record) }
             .unwrap()
             .words;
+        if matches!(kind, EditService::HostFileCall) {
+            let rip = saved.user_rip();
+            saved.replace_saved_pc(rip, carrick_sched_core::SavedSyscallPc::AfterSyscall);
+        }
         {
             let mut entry = fixture
                 .runtime
