@@ -29,6 +29,22 @@ static int with_sibling = 1;
 static int child_maps = 1;
 
 static int report_fd = -1;
+static int dump_maps;
+
+/* `maps`: copy /proc/self/maps to `fd` (diagnosis of #3408's placement). */
+static void copy_maps(int fd, const char *who) {
+    char buf[4096];
+    int len = snprintf(buf, sizeof buf, "--- %s /proc/self/maps\n", who);
+    if (len > 0)
+        (void)!write(fd, buf, (size_t)len);
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps)
+        return;
+    size_t got;
+    while ((got = fread(buf, 1, sizeof buf, maps)) > 0)
+        (void)!write(fd, buf, got);
+    fclose(maps);
+}
 
 /* Name the failing stage and its errno, then exit with `code`. The line goes
  * to stderr with a raw write(2), and through a pipe to the parent, which
@@ -44,6 +60,8 @@ static int fail(int code, const char *stage, int error) {
         if (report_fd >= 0)
             (void)!write(report_fd, line, (size_t)len);
     }
+    if (dump_maps)
+        copy_maps(2, "child");
     return code;
 }
 static volatile unsigned long spins;
@@ -108,6 +126,11 @@ int main(int argc, char **argv) {
         with_sibling = 0;
     /* `childnone`: the child exits at once, mapping nothing; its census is
      * the baseline a `nothread` census is compared against. */
+    if (argc > 1 && strcmp(argv[1], "maps") == 0) {
+        with_sibling = 0;
+        dump_maps = 1;
+        copy_maps(2, "parent");
+    }
     if (argc > 1 && strcmp(argv[1], "childnone") == 0) {
         with_sibling = 0;
         child_maps = 0;
