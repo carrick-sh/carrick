@@ -5610,16 +5610,18 @@ mod host_tests {
     }
 
     /// #3368 P1, the model's `RetireIgnoresServicePark`: a cancelled record
-    /// whose owner holds a woken metadata receipt and whose service is
+    /// whose owner holds a woken receipt and whose service is
     /// parked by its link reaches the executor's terminal handback. The
     /// owner's slot is settled only after its service ends, so the handback
     /// keeps the owner's receipt and hands the record back, never retires it.
-    #[test]
-    fn a_cancelled_service_park_keeps_its_owners_metadata_receipt() {
+    fn cancelled_service_park_keeps_the_owners_receipt(
+        tid: u64,
+        metadata: ObjectWaitKey,
+        token: OperationToken,
+    ) {
         let zone = fixture(true);
-        let record = allocate(&zone, 105);
+        let record = allocate(&zone, tid);
         let record_ref = zone.record_ref(record);
-        let metadata = ObjectWaitKey::metadata_request(17).unwrap();
         let service = ObjectWaitKey::native_service(record_ref).unwrap();
         for key in [metadata, service] {
             zone.bind_object_wait(key, &SpinForever, &|owned| {
@@ -5644,13 +5646,7 @@ mod host_tests {
                     let _ = owned.into_parts();
                 })
                 .unwrap();
-            queue
-                .park(
-                    queue.snapshot(),
-                    record,
-                    OperationToken::metadata_request(17).unwrap(),
-                )
-                .unwrap();
+            queue.park(queue.snapshot(), record, token).unwrap();
         }
         notify_key(metadata);
         assert_eq!(
@@ -5660,7 +5656,7 @@ mod host_tests {
             record
         );
         let receipt = zone.record(record).object.operation.load(Ordering::Acquire);
-        assert_eq!(receipt, u64::MAX, "the owner's woken metadata receipt");
+        assert_ne!(receipt, 0, "the owner's woken receipt is installed");
         // Its service parks by its link alone over that receipt, is woken,
         // and the record is cancelled while queued.
         {
@@ -5710,10 +5706,31 @@ mod host_tests {
         );
         assert_eq!(
             zone.record(record).object.operation.load(Ordering::Acquire),
-            u64::MAX,
+            receipt,
             "a terminal handback under a service park must keep the owner's receipt"
         );
         assert!(zone.record(record).service_parked());
+    }
+
+    /// The metadata arm (`retire_terminal_metadata_operation`).
+    #[test]
+    fn a_cancelled_service_park_keeps_its_owners_metadata_receipt() {
+        cancelled_service_park_keeps_the_owners_receipt(
+            105,
+            ObjectWaitKey::metadata_request(17).unwrap(),
+            OperationToken::metadata_request(17).unwrap(),
+        );
+    }
+
+    /// The anonymous-edit arm (`retire_cancelled_anonymous_operation`).
+    #[test]
+    fn a_cancelled_service_park_keeps_its_owners_anonymous_edit() {
+        let key = ObjectWaitKey::address_space(0, 17).unwrap();
+        cancelled_service_park_keeps_the_owners_receipt(
+            106,
+            key,
+            OperationToken::anonymous_edit(key).unwrap(),
+        );
     }
 
     /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:
