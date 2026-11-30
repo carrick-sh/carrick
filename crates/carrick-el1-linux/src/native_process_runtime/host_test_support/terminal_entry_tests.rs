@@ -2603,14 +2603,19 @@ fn closing_before_fault_service_publication_withdraws_selection_for<
     let fixture = native_exec_fixture_for::<C, B>(make_words);
     let sibling = add_signal_sibling(&fixture, None, false);
     assert_eq!(fixture.page.live(), 2);
+    // The lane's selection names the faulting member's own MM: the request
+    // binds it from the lane before publication (#3393).
+    let mm = crate::common_entry::execution_binding(sibling.task)
+        .mm
+        .raw();
 
     let slot = Box::leak(Box::new(carrick_el1_abi::PortalGrantSlot::new()));
     let window = carrick_el1_abi::PortalGrantWindow::decode([
-        1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0,
+        1, mm, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0,
     ])
     .unwrap();
     let next_window = carrick_el1_abi::PortalGrantWindow::decode([
-        1, 77, 2, 4, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
+        1, mm, 2, 4, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
     ])
     .unwrap();
     assert!(slot.publish_fault_selection(3, window));
@@ -2618,7 +2623,7 @@ fn closing_before_fault_service_publication_withdraws_selection_for<
         !slot.publish_fault_selection(4, next_window),
         "occupied grant slot must reject a new selection until withdrawn or taken"
     );
-    set_test_fault_slot(Some((slot, 77)));
+    set_test_fault_slot(Some((slot, mm)));
     let _reset_slot = ResetTestFaultSlot;
 
     let mut sibling_service = fixture.service();
