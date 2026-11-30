@@ -6852,6 +6852,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         operation: carrick_sched_core::object_wait::OperationToken,
         service: carrick_core_abi::service::ServiceOperation,
         sequence: Option<NonZeroU64>,
+        reply: Option<Box<carrick_el1_abi::PortalGrantSlot>>,
     ) {
         let identity = operation.identity();
         carrick_core::wait::restore_object_operation(
@@ -6870,6 +6871,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             service,
             sequence,
             identity,
+            reply,
         }));
     }
     fn prepare_owner_output(
@@ -10925,6 +10927,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         operation: carrick_sched_core::object_wait::OperationToken,
     ) -> carrick_core::mm::transaction::CopyoutPreparation {
         use carrick_core::mm::transaction::CopyoutPreparation;
+        // Reserve the selected fault's reply before the copy can select
+        // (#3398 P0-3): once a selection exists nothing on its way to the
+        // request allocates, so kernel-heap exhaustion never needs a release
+        // event a contended rerun could wait on. Exhaustion here is the
+        // copy's own, answered as its preparation's is below.
+        let Ok(reply) = FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve() else {
+            return CopyoutPreparation::Unrouted(operation);
+        };
         match self.prepare_owner_output(request) {
             Ok(()) => return CopyoutPreparation::Ready(operation),
             Err(NativeProcessError::OwnerWait(wait)) => {
@@ -10946,6 +10956,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
             operation,
             carrick_core_abi::service::ServiceOperation::Fault(fault),
             Some(sequence),
+            Some(reply.zeroed()),
         );
         CopyoutPreparation::Suspended
     }
@@ -10960,6 +10971,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
                 entry: OwnerEntry::Syscall,
                 demand: carrick_core_abi::service::CarrierDemand::Work,
             },
+            None,
             None,
         );
         carrick_core::mm::transaction::OwnedOperationYield::Suspended
@@ -11194,17 +11206,31 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         let Some(preparation) = self.adapter_ready.take() else {
             return;
         };
+        let preparation = *preparation;
         match self.begin_adapter_service(
             preparation.service,
             preparation.sequence,
             preparation.identity,
+            preparation.reply,
         ) {
             Ok(NativeResume::Left(None)) => {}
+            Err(NativeProcessError::Busy)
+                if !self.runtime.graph.lock().has_member_wait(&self.record) =>
+            {
+                // An adapter's admission is Busy only on this record's own
+                // retained member wait: contention without it has no release.
+                crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+            }
             Err(NativeProcessError::Busy | NativeProcessError::Exhausted) => {
-                // Admission has not consumed the installed operation. Keep
-                // preparation owed and release this executor; the selected
-                // record retries through its existing adapter checkpoint.
-                self.adapter_ready = Some(preparation);
+                // Admission withdrew the selection and has not consumed the
+                // installed operation; its sequence retires with this
+                // preparation (#3398 P0-3: never `RetryOldSequence`, never
+                // `RerunWithNoSelection`). The Busy is this record's own
+                // retained member wait, and its release is this record's own
+                // owner checkpoint: the resume consumes that wait
+                // (`resume_owned_checkpoint`) before the retried syscall
+                // re-dispatches the retained IPC operation, whose copy then
+                // selects again on the CPU it resumes on.
                 self.yield_service_checkpoint().unwrap_or_else(|_| {
                     crate::dispatch::invalid_completion(
                         crate::dispatch::NativeInvariant::EntryBinding,
