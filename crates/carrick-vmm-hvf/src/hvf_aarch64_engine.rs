@@ -1229,13 +1229,6 @@ impl HvpatchPersistentExecutorFactoryAuthority {
         Arc::new(self.spec.guest_cow_settlement())
     }
 
-    /// Retain the exact carrier region and generation for reservation metadata.
-    pub fn reservation_metadata_access(
-        &self,
-    ) -> Option<crate::metadata_grant::CarrierMetadataAccess> {
-        self.spec.reservation_metadata_access()
-    }
-
     /// Publisher for first-root activation. Factory extraction is the point at
     /// which the fixed mappings acquire their carrier-wide Arc owner; callers
     /// register this while the prepared task start gate is still closed.
@@ -1248,8 +1241,19 @@ impl HvpatchPersistentExecutorFactoryAuthority {
     pub fn guest_capture(&self) -> Arc<crate::guest_capture::GuestCapture> {
         self.spec.guest_capture()
     }
+}
 
-    pub fn create_executor_parts(&self) -> Result<(HvfAarch64Vmm, HvfAarch64Vcpu), TrapError> {
+impl carrick_aarch64::persistent::Aarch64ExecutorFactory<HvfAarch64Vmm>
+    for HvpatchPersistentExecutorFactoryAuthority
+{
+    type MetadataAccess = crate::metadata_grant::CarrierMetadataAccess;
+
+    /// Retain the exact carrier region and generation for reservation metadata.
+    fn reservation_metadata_access(&self) -> Option<crate::metadata_grant::CarrierMetadataAccess> {
+        self.spec.reservation_metadata_access()
+    }
+
+    fn create_executor_parts(&self) -> Result<(HvfAarch64Vmm, HvfAarch64Vcpu), TrapError> {
         let (state, vcpu, mailbox) = HvfVmState::from_persistent_executor_spec(&self.spec)?;
         let custody = state.carrier_vm_custody();
         Ok((

@@ -3,6 +3,7 @@
 use super::*;
 use carrick_aarch64::user_transfer::{RetainedCopy, TransferBytes, TransferCustody, TransferPin};
 use carrick_el1_abi::{PortalRetainedData, PortalSelectedData, PortalTransferIntent};
+use carrick_hal::retained_metadata::RetainedMetadataMapper as _;
 use core::num::NonZeroU64;
 use std::sync::Arc;
 

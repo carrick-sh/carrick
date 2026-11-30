@@ -1,28 +1,21 @@
-//! HVF's carrier metadata access for the shared carrier lifecycle publisher
+//! A carrier's metadata access for the shared carrier lifecycle publisher
 //! ([`carrick_kernel::dispatch::carrier_lifecycle`]) and the shared
 //! reservation provider ([`CarrierReservations`]).
 
 use std::sync::Arc;
 
+use carrick_aarch64::persistent::Aarch64CarrierMetadata;
 use carrick_el1_abi::{MetadataExtent, MetadataExtentResolver, MetadataResolutionError};
-use carrick_hal::retained_metadata::{
-    RetainedMetadataBacking, RetainedMetadataExtent, RetainedMetadataMapper,
-};
+use carrick_hal::retained_metadata::{RetainedMetadataBacking, RetainedMetadataMapper};
 use carrick_kernel::dispatch::mem::el1_reservations::{
     CarrierReservationAccess, CarrierReservations,
 };
-use carrick_vmm_hvf::metadata_grant::{
-    CarrierMetadataAccess, HostMetadataExtentPin, RetainedMetadataMapping,
-};
 
 /// The exact carrier generation's metadata aperture.
-pub(super) struct HvfRetainedMetadata(CarrierMetadataAccess);
+pub(super) struct CarrierRetainedMetadata<A: Aarch64CarrierMetadata>(A);
 
-/// One stage-2 mapping retained in that carrier's custody.
-pub(super) struct HvfRetainedExtent(RetainedMetadataMapping);
-
-impl RetainedMetadataMapper for HvfRetainedMetadata {
-    type Extent = HvfRetainedExtent;
+impl<A: Aarch64CarrierMetadata> RetainedMetadataMapper for CarrierRetainedMetadata<A> {
+    type Extent = <A as RetainedMetadataMapper>::Extent;
 
     fn region(&self) -> Result<core::ptr::NonNull<u8>, MetadataResolutionError> {
         self.0.region()
@@ -31,66 +24,52 @@ impl RetainedMetadataMapper for HvfRetainedMetadata {
     fn map_retained(
         &self,
         backing: Arc<dyn RetainedMetadataBacking>,
-    ) -> Result<HvfRetainedExtent, MetadataResolutionError> {
-        self.0.map_retained(backing).map(HvfRetainedExtent)
+    ) -> Result<Self::Extent, MetadataResolutionError> {
+        self.0.map_retained(backing)
     }
 }
 
-impl MetadataExtentResolver for HvfRetainedMetadata {
-    type Pin = HostMetadataExtentPin;
+impl<A: Aarch64CarrierMetadata> MetadataExtentResolver for CarrierRetainedMetadata<A> {
+    type Pin = <A as MetadataExtentResolver>::Pin;
 
-    fn pin(
-        &self,
-        extent: MetadataExtent,
-    ) -> Result<HostMetadataExtentPin, MetadataResolutionError> {
+    fn pin(&self, extent: MetadataExtent) -> Result<Self::Pin, MetadataResolutionError> {
         self.0.pin(extent)
     }
 }
 
-impl CarrierReservationAccess for HvfRetainedMetadata {
+impl<A: Aarch64CarrierMetadata> CarrierReservationAccess for CarrierRetainedMetadata<A> {
     fn carrier_identity(&self) -> core::num::NonZeroU64 {
-        self.0.carrier_identity()
+        A::carrier_identity(&self.0)
     }
 
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
-        Some(self.0.guest_cow_settlement())
+        Some(A::guest_cow_settlement(&self.0))
     }
 
-    /// HVF's transfer custody serves owner file grants.
     fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-        carrick_guest_mem::PrivateFileVenue::OwnerGrant
+        A::private_file_venue(&self.0)
     }
 }
 
-impl RetainedMetadataExtent for HvfRetainedExtent {
-    type Pin = HostMetadataExtentPin;
+pub(super) type CarrierLifecycleMappings<A> =
+    carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings<
+        CarrierRetainedMetadata<A>,
+    >;
 
-    fn pin(&self) -> Result<HostMetadataExtentPin, MetadataResolutionError> {
-        self.0.pin()
-    }
-
-    fn try_retire(self) -> Result<(), Self> {
-        self.0.try_retire().map_err(Self)
-    }
-}
-
-pub(super) type CarrierLifecycleMappings =
-    carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings<HvfRetainedMetadata>;
-
-pub(super) fn carrier_lifecycle_mappings(
-    access: CarrierMetadataAccess,
-) -> CarrierLifecycleMappings {
+pub(super) fn carrier_lifecycle_mappings<A: Aarch64CarrierMetadata>(
+    access: A,
+) -> CarrierLifecycleMappings<A> {
     // An HVF carrier starts a sibling vCPU for every born thread.
     CarrierLifecycleMappings::new(
-        HvfRetainedMetadata(access),
+        CarrierRetainedMetadata(access),
         carrick_el1_abi::ThreadExecutors::Siblings,
     )
 }
 
 /// The shared reservation provider over this carrier generation's metadata
 /// access.
-pub(super) fn carrier_reservations(
-    access: CarrierMetadataAccess,
-) -> CarrierReservations<HvfRetainedMetadata> {
-    CarrierReservations::new(HvfRetainedMetadata(access))
+pub(super) fn carrier_reservations<A: Aarch64CarrierMetadata>(
+    access: A,
+) -> CarrierReservations<CarrierRetainedMetadata<A>> {
+    CarrierReservations::new(CarrierRetainedMetadata(access))
 }

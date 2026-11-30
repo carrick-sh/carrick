@@ -1818,9 +1818,9 @@ fn next_runnable<F: PersistentExecutor>(
             drop(idle_wait);
             match waited.map_err(NextError::from_idle_error)? {
                 GuestIdleExit::Idle(_settled) => return Ok(None),
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 GuestIdleExit::Service(service) => {
-                    backend::finish_native_service(*service, scheduler.kernel())
+                    service
+                        .finish(scheduler.kernel())
                         .map_err(|error| NextError::Fatal(error.to_string()))?;
                     return Ok(None);
                 }
@@ -1852,9 +1852,9 @@ fn next_runnable<F: PersistentExecutor>(
     drop(idle_wait);
     match waited.map_err(NextError::from_idle_error)? {
         GuestIdleExit::Idle(_settled) => Ok(None),
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         GuestIdleExit::Service(service) => {
-            backend::finish_native_service(*service, scheduler.kernel())
+            service
+                .finish(scheduler.kernel())
                 .map_err(|error| NextError::Fatal(error.to_string()))?;
             Ok(None)
         }

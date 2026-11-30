@@ -28,6 +28,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
 use carrick_aarch64::persistent::Aarch64PersistentCarrier as _;
 use carrick_guest_mem::GuestMemory;
 use carrick_hal::{SyscallTrap, ThreadedEngine};

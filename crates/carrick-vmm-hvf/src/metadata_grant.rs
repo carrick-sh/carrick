@@ -421,6 +421,8 @@ pub struct MetadataGrantStats {
 }
 
 pub use carrick_hal::retained_metadata::RetainedMetadataBacking;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_hal::retained_metadata::RetainedMetadataMapper as _;
 
 #[derive(::core::fmt::Debug)]
 enum MetadataBacking {
@@ -527,16 +529,6 @@ pub struct CarrierMetadataAccess {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl CarrierMetadataAccess {
-    pub fn carrier_identity(&self) -> core::num::NonZeroU64 {
-        self.carrier.custody.transfer_carrier
-    }
-
-    pub fn guest_cow_settlement(&self) -> Arc<dyn carrick_el1_abi::CowGrantSettlement> {
-        Arc::new(crate::trap::CarrierGuestCowSettlement::new(Arc::clone(
-            &self.carrier,
-        )))
-    }
-
     pub(crate) fn new(carrier: Arc<crate::trap::PersistentCarrierMappings>) -> Option<Self> {
         let generation = carrier.custody.live_generation()?;
         let access = Self {
@@ -556,27 +548,6 @@ impl CarrierMetadataAccess {
         Some(access)
     }
 
-    /// Map the existing ABI storage into the carrier's EL1-only metadata
-    /// aperture. Stage-1 already covers this aperture; stage-2 publication and
-    /// its inventory entry commit together before the extent is returned.
-    pub fn map_retained(
-        &self,
-        backing: Arc<dyn RetainedMetadataBacking>,
-    ) -> Result<RetainedMetadataMapping, MetadataResolutionError> {
-        let extent = metadata_aperture(&self.carrier.custody)
-            .lock()
-            .install_retained_using(
-                &self.carrier.custody,
-                self.generation,
-                backing,
-                map_metadata_backing,
-            )?;
-        Ok(RetainedMetadataMapping {
-            access: self.clone(),
-            extent,
-        })
-    }
-
     pub fn install_completion_wake(
         &self,
         wake: Arc<dyn carrick_el1_abi::MetadataCompletionWake>,
@@ -594,9 +565,53 @@ impl CarrierMetadataAccess {
         *self.carrier.custody.native_wait_channel_wake.lock() = Some(wake);
         Ok(())
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_aarch64::persistent::Aarch64CarrierMetadata for CarrierMetadataAccess {
+    fn carrier_identity(&self) -> core::num::NonZeroU64 {
+        self.carrier.custody.transfer_carrier
+    }
+
+    fn guest_cow_settlement(&self) -> Arc<dyn carrick_el1_abi::CowGrantSettlement> {
+        Arc::new(crate::trap::CarrierGuestCowSettlement::new(Arc::clone(
+            &self.carrier,
+        )))
+    }
+
+    /// HVF's transfer custody serves owner file grants.
+    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
+        carrick_guest_mem::PrivateFileVenue::OwnerGrant
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_hal::retained_metadata::RetainedMetadataMapper for CarrierMetadataAccess {
+    type Extent = RetainedMetadataMapping;
+
+    /// Map the existing ABI storage into the carrier's EL1-only metadata
+    /// aperture. Stage-1 already covers this aperture; stage-2 publication and
+    /// its inventory entry commit together before the extent is returned.
+    fn map_retained(
+        &self,
+        backing: Arc<dyn RetainedMetadataBacking>,
+    ) -> Result<RetainedMetadataMapping, MetadataResolutionError> {
+        let extent = metadata_aperture(&self.carrier.custody)
+            .lock()
+            .install_retained_using(
+                &self.carrier.custody,
+                self.generation,
+                backing,
+                map_metadata_backing,
+            )?;
+        Ok(RetainedMetadataMapping {
+            access: self.clone(),
+            extent,
+        })
+    }
 
     /// The returned address is borrowed from this retained carrier mapping.
-    pub fn region(&self) -> Result<core::ptr::NonNull<u8>, MetadataResolutionError> {
+    fn region(&self) -> Result<core::ptr::NonNull<u8>, MetadataResolutionError> {
         if self.carrier.custody.live_generation() != Some(self.generation) {
             return Err(MetadataResolutionError::StaleOwner);
         }
@@ -619,14 +634,16 @@ pub struct RetainedMetadataMapping {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl RetainedMetadataMapping {
-    pub fn pin(&self) -> Result<HostMetadataExtentPin, MetadataResolutionError> {
+impl carrick_hal::retained_metadata::RetainedMetadataExtent for RetainedMetadataMapping {
+    type Pin = HostMetadataExtentPin;
+
+    fn pin(&self) -> Result<HostMetadataExtentPin, MetadataResolutionError> {
         self.access.pin(self.extent)
     }
 
     /// Pins exclude retirement; failed unmaps keep the mapping and its backing
     /// available for another retirement attempt.
-    pub fn try_retire(self) -> Result<(), Self> {
+    fn try_retire(self) -> Result<(), Self> {
         let status =
             if request_has_live_vm(&self.access.carrier.custody, Some(self.access.generation)) {
                 metadata_aperture(&self.access.carrier.custody)
