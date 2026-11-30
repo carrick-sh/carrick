@@ -263,6 +263,10 @@ pub enum ProductionRow {
     Structural,
     /// Unobservable from production; the ruling names its invariant and probe.
     Equivalent,
+    /// Production does not yet keep this invariant: the mutant's behaviour
+    /// is live, filed as the named issue. Retired only by that issue's fix
+    /// (which turns the row into a site) or by a ruling.
+    Gap(u32),
     /// Not yet decided: the coverage test fails while any row is here.
     Unsited,
 }
@@ -281,23 +285,35 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
         ProductionRow::Model("owner-untouched"),
     ),
     ("DischargeAuthenticatesOwner", ProductionRow::Blind),
-    ("ExecDischargesAfterHandoff", ProductionRow::Unsited),
+    // The row is removed (`remove_service_wait`) before any close handoff
+    // (`park_exec_closing`, `retire_lost_exec_race`), and the obligation's
+    // one discharge only checks that row under the graph lock: no discharge
+    // follows a handoff to reorder.
+    ("ExecDischargesAfterHandoff", ProductionRow::Structural),
     ("ExecSkipsSettle", ProductionRow::Model("successor-clean")),
     (
         "PreparedSurvivesExit",
         ProductionRow::Model("terminal-release"),
     ),
+    // As `ExecDischargesAfterHandoff`, for a cancelled exec.
     (
         "CancelledExecDischargesAfterHandoff",
-        ProductionRow::Unsited,
+        ProductionRow::Structural,
     ),
     ("CancelledExecNeverDischarges", ProductionRow::Structural),
-    ("LoserStaleAtCheckpoint", ProductionRow::Unsited),
-    ("OwnerCancelSpins", ProductionRow::Unsited),
+    // A losing concurrent exec's `resume_checkpoint` meets the winner's
+    // pending exit in `resume_exec_closing` and ends in `NativeStale`.
+    ("LoserStaleAtCheckpoint", ProductionRow::Gap(3433)),
+    // The closing adapter cancel waits on the endpoint's backing lock with
+    // the short-section `Finish` spin (`ipc.rs`); the model's not-now park
+    // is stricter. A liveness property no stop observes.
+    ("OwnerCancelSpins", ProductionRow::BlindLiveness),
     ("FollowOnBeforeDischarge", ProductionRow::Structural),
     ("ReparkWithoutRow", ProductionRow::Model("one-discharge")),
     ("ErrorDropsObligation", ProductionRow::Blind),
-    ("AbortBypassesObligation", ProductionRow::Unsited),
+    // `abort_unpublished_service`'s row removal (R8b's site), killed by
+    // `native_service_duplicate_custody_is_an_invariant_at_bridge_settlement`.
+    ("AbortBypassesObligation", ProductionRow::Blind),
     ("ClosedGateKeepsReceipt", ProductionRow::Structural),
     ("ReparkKeepsLink", ProductionRow::Model("link-owner")),
     ("ErrorLeavesRow", ProductionRow::Model("terminal-release")),
@@ -313,7 +329,11 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
         "FlagClearKeepsParkGeneration",
         ProductionRow::Model("owner-untouched"),
     ),
-    ("ExpireSetsOwnerExpired", ProductionRow::Unsited),
+    // No production service park carries a deadline (every
+    // `ServiceParkRequest` constructor passes `None`, and the link park arms
+    // no timer), so a service park never expires: `expiry_flag`'s service
+    // arm is unreachable today. The model's `Timed` service is ahead of it.
+    ("ExpireSetsOwnerExpired", ProductionRow::Equivalent),
     ("RetireIgnoresServicePark", ProductionRow::Blind),
     (
         "CancelPairsOwnerTokenWithLink",
