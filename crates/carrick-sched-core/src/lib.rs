@@ -3571,6 +3571,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             cursor = rec.next.load(Ordering::Relaxed);
             if !(rec.host_wanted() || rec.is_cancelled() && rec.has_adapter_operation())
                 || (rec.is_cancelled() && !rec.has_adapter_operation())
+                // A woken native service resumes in the ring first; its
+                // owner's checkpoint honours the request.
+                || rec.service_parked()
             {
                 continue;
             }
@@ -7181,6 +7184,21 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     if seq.is_some_and(|wanted| wanted != current) {
                         return HostClaim::Stale;
                     }
+                    // A native service's link-only park: the host request
+                    // waits for its owner's checkpoint after the service
+                    // resumes, and no host value lands in the owner's wake
+                    // state (the model's `HostClaim`). Only the group's
+                    // `Cancelled` transfers it (`HostCancel`).
+                    if rec.service_parked() && kind != Handback::Cancelled {
+                        rec.host_wanted.publish(r.incarnation, kind);
+                        if rec.claim() != claim {
+                            continue;
+                        }
+                        self.counters
+                            .el1_held_refusals
+                            .fetch_add(1, Ordering::Relaxed);
+                        return HostClaim::Deferred;
+                    }
                     if let Some(transfer) = self.begin_host_transfer(r, claim) {
                         if rec.object.retained_wait() {
                             // Its wait already ended: as for a queued thread,
@@ -7208,6 +7226,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                     // on an executor that may be serving a long host exit.
                     if seq.is_some_and(|wanted| wanted != current) {
                         return HostClaim::Stale;
+                    }
+                    // A woken native service still owns its record until its
+                    // resume (`SERVICE_PARK`): the ring runs it, and the
+                    // request waits for the owner's checkpoint, as for a
+                    // running thread. Nothing is taken off the queue.
+                    if rec.service_parked() {
+                        rec.host_wanted.publish(r.incarnation, kind);
+                        if rec.claim() != claim {
+                            continue;
+                        }
+                        self.counters
+                            .el1_held_refusals
+                            .fetch_add(1, Ordering::Relaxed);
+                        return HostClaim::El1Held { slot };
                     }
                     let Some(guard) = self.slot_lock(slot, &SpinForever, passes) else {
                         return HostClaim::Stale;

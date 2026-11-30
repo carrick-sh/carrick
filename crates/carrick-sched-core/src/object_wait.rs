@@ -5532,6 +5532,90 @@ mod host_tests {
         ));
     }
 
+    /// #3368 P1, the re-check's condition 2: a host request (a `Signal`)
+    /// on a woken, queued, service-parked record is the model's `HostClaim`.
+    /// The host takes nothing, no host value lands in the owner's wake
+    /// state, and the request waits in `host_wanted` for the owner's
+    /// checkpoint after the service resumes. The parked arm does the same.
+    #[test]
+    fn host_signal_on_a_woken_service_park_waits_for_its_owner() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        let owner = owner_wake_state(rec);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let link = {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .unwrap()
+        };
+        zone.clear_current(SLOT);
+        let claim = |kind| {
+            zone.claim_for_host(
+                record_ref,
+                None,
+                kind,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            )
+        };
+        // Parked: deferred to the owner, still parked and linked.
+        assert_eq!(claim(Handback::Signal), HostClaim::Deferred);
+        assert!(matches!(rec.claim(), Claim::Parked { .. }));
+        assert_eq!(rec.object_wait_census().unwrap().queue, key.index());
+        assert_eq!(owner_wake_state(rec), owner);
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        // Queued and woken: held by the ring, not taken.
+        let Claim::Queued { slot, .. } = rec.claim() else {
+            panic!("the woken service is queued: {:?}", rec.claim());
+        };
+        assert_eq!(claim(Handback::Signal), HostClaim::El1Held { slot });
+        assert!(matches!(rec.claim(), Claim::Queued { .. }));
+        assert_eq!(
+            owner_wake_state(rec),
+            owner,
+            "no host value in the owner's state"
+        );
+        assert!(rec.host_wanted());
+        let mut taken = 0;
+        assert_eq!(
+            zone.take_host_wanted(slot, &mut |_| taken += 1, &OwedPasses::new()),
+            0,
+            "the executor leaves a woken service to the ring"
+        );
+        assert_eq!(taken, 0);
+        let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+        assert_eq!(switched.record, record);
+        let obligation = rec.consume_service_park(link).unwrap();
+        assert_eq!(owner_wake_state(rec), owner);
+        assert!(
+            rec.host_wanted(),
+            "the owner's checkpoint still sees the request"
+        );
+        obligation.discharge(|_, _| true).unwrap();
+    }
+
     /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:
     /// dropping a resumed service's obligation is a broken invariant in
     /// every build, not a debug check.
