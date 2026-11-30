@@ -1170,8 +1170,13 @@ pub enum FaultVerdict {
 
 impl FaultVerdict {
     /// A stable nonzero word for the diagnostic record: the branch in the
-    /// low byte; above it a COW decline reason plus one, or a descriptor
-    /// refusal's wire code.
+    /// low byte (bits 0..=7); above it a COW decline reason plus one, or a
+    /// descriptor refusal's wire code.
+    ///
+    /// For [`Self::CowSupplyUnselected(Some(step))`], `step.code() + 1` is
+    /// shifted left by 8, placing the step index plus one in bits 8..=15
+    /// (`0` when `None`); for [`CowSupplyStep::Publish`], `state & 0xff` sits
+    /// in bits 16..=23 and `held_page >> 12` from bit 24 upward.
     #[must_use]
     pub const fn code(self) -> u64 {
         match self {
@@ -1238,7 +1243,9 @@ impl CowSupplyStep {
             Self::Sequence => 5,
             Self::Window => 6,
             Self::Slot => 7,
-            Self::Publish { .. } => 8,
+            Self::Publish { state, held_page } => {
+                8 | ((state & 0xff) << 8) | ((held_page >> 12) << 16)
+            }
         }
     }
 }
@@ -4507,5 +4514,22 @@ mod tests {
                 "applied CowRepoint must advance retirement_epoch"
             );
         }
+    }
+
+    #[test]
+    fn cow_supply_publish_code_packs_state_and_page() {
+        assert_eq!(
+            FaultVerdict::CowSupplyUnselected(Some(CowSupplyStep::Roots)).code(),
+            0x0b | (1 << 8)
+        );
+        assert_eq!(
+            FaultVerdict::CowSupplyUnselected(Some(CowSupplyStep::Publish {
+                state: 4,
+                held_page: 0x7f00_1234_5000,
+            }))
+            .code(),
+            0x0b | ((8 | (4 << 8) | ((0x7f00_1234_5000u64 >> 12) << 16)) + 1) << 8
+        );
+        assert_eq!(FaultVerdict::CowSupplyUnselected(None).code(), 0x0b);
     }
 }
