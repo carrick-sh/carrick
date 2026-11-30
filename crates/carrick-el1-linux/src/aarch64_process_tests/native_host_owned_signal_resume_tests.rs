@@ -917,10 +917,15 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     }
     crate::native_process_runtime::host_test_support::on_service_doorbell(None);
     let mut service = fixture.process_service();
+    // #3368 P1: the yield is the pending service's, so its requeue leaves the
+    // owner's handback as the consumed wake left it (`Woken`, #3401). The
+    // service-parked switch-in hands no result, so the stale wake can't
+    // overwrite the completed -EINTR (asserted after `run_ready`).
+    assert!(fixture.zone.record(owner_record).service_parked());
     assert_eq!(
         fixture.zone.record(owner_record).handback(),
-        Some(carrick_sched_core::Handback::Resumed),
-        "yield_service_checkpoint_as must replace stale Handback::Woken with Handback::Resumed"
+        Some(carrick_sched_core::Handback::Woken),
+        "yield_service_checkpoint_as must not write a service-parked owner's handback"
     );
     assert_eq!(
         fixture.zone.runnable_head(fixture.slot),

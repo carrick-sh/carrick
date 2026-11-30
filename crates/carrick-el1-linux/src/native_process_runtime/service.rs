@@ -3472,12 +3472,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             *record.ctx_mut() = *self.words;
             record.publish_owner_continuation(entry);
         }
-        // Requeue at the head with `Handback::Resumed` rather than through
-        // `release_current` (`unswitch`): a thread yielding here has already
-        // published its updated `*record.ctx_mut()` and `OwnerContinuation`, so
-        // a prior wake handback (`Handback::Woken` from an earlier wait) must
-        // not overwrite its saved syscall return on resume, while head
-        // placement ensures an inline-completed continuation runs before peers.
+        // Requeue at the head rather than through `release_current`
+        // (`unswitch`): a thread yielding here has already published its
+        // updated `*record.ctx_mut()` and `OwnerContinuation`, so a prior wake
+        // handback (`Handback::Woken` from an earlier wait) must not overwrite
+        // its saved syscall return on resume, while head placement ensures an
+        // inline-completed continuation runs before peers. The requeue stores
+        // `Handback::Resumed` only for an owner yield: a service-parked
+        // record keeps its owner's live `Signal` or `Timeout`, and its
+        // switch-in hands the service no result.
         let was_free =
             self.source.zone.record(self.record.id).claim() == carrick_sched_core::Claim::Free;
         let requeue = {
