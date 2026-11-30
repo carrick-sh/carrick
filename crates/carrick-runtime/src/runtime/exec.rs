@@ -915,20 +915,25 @@ pub(crate) fn load_execve_image<'a>(
             // Redirect x86_64 binaries through Rosetta 2 (binfmt_misc-style), so a
             // later guest exec remains translated rather than being parsed as arm64.
             let mut needs_at_base = false;
-            let (raw_bytes, argv) = match maybe_redirect_to_rosetta(&path, &raw_bytes, &argv) {
-                None => (raw_bytes, argv),
-                Some(Ok(redirect)) => {
-                    needs_at_base = redirect.target_is_dynamic;
-                    binfmt_argv = Some(redirect.argv.clone());
-                    (redirect.interpreter_bytes, redirect.argv)
-                }
-                Some(Err(errno)) => return Err(errno),
-            };
+            let (raw_bytes, argv, image_path) =
+                match maybe_redirect_to_rosetta(&path, &raw_bytes, &argv) {
+                    None => (raw_bytes, argv, path.as_str()),
+                    Some(Ok(redirect)) => {
+                        needs_at_base = redirect.target_is_dynamic;
+                        binfmt_argv = Some(redirect.argv.clone());
+                        (
+                            redirect.interpreter_bytes,
+                            redirect.argv,
+                            carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER,
+                        )
+                    }
+                    Some(Err(errno)) => return Err(errno),
+                };
             let raw = AddressSpace::load_elf_bytes_with_reader(&raw_bytes, &|interpreter| {
                 acquire_source(interpreter).ok()?.read_all().ok()
             })
             .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-            .with_main_file_path(path.clone());
+            .with_main_file_path(image_path);
             (
                 finalize_hvf_exec_base(
                     loader,

@@ -74,18 +74,6 @@ pub(in crate::dispatch) fn successor_plan(
             (entry, label)
         })
         .collect();
-    // Writable spans first: a page a writable segment shares is writable.
-    let spans: Vec<(u64, u64, bool, bool)> = image
-        .rw_spans()
-        .iter()
-        .map(|span| (span.start, span.start + span.len, true, span.exec))
-        .chain(
-            image
-                .ro_spans()
-                .iter()
-                .map(|span| (span.start, span.start + span.len, false, span.exec)),
-        )
-        .collect();
     let mut rows = Vec::new();
     let mut lazy_regions = Vec::new();
     for region in image.regions() {
@@ -142,9 +130,10 @@ pub(in crate::dispatch) fn successor_plan(
         let mut page = region.start;
         while page < region.end {
             let next = page + PAGE;
-            let Some(&(_, _, write, execute)) = spans
+            let Some(guest) = image
+                .guest_regions()
                 .iter()
-                .find(|(start, end, _, _)| *start <= page && next <= *end)
+                .find(|guest| guest.start <= page && next <= guest.end)
             else {
                 page = next;
                 continue;
@@ -154,7 +143,8 @@ pub(in crate::dispatch) fn successor_plan(
                 .position(|(entry, _)| entry.start <= page && next <= entry.end);
             let row = SuccessorRow {
                 range: ReservationRange::new(page, next).ok_or(LINUX_ENOMEM)?,
-                protection: protection(true, write, execute).ok_or(LINUX_ENOMEM)?,
+                protection: protection(guest.perms.read, guest.perms.write, guest.perms.execute)
+                    .ok_or(LINUX_ENOMEM)?,
                 // `IMAGE`: the root's own image outside heap and arena.
                 flags: if source.is_some() {
                     ReservationNodeFlags::PRIVATE.union(ReservationNodeFlags::FILE)
