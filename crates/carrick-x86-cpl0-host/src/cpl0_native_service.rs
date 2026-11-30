@@ -337,18 +337,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 carrier_work_supplied(demand)
             }
             ServiceOperation::Fault(_) => {
-                let slot = self
-                    .grant_portal()?
-                    .grant(lease.cpu.raw() as usize)
-                    .ok_or_else(|| fail("native fault selection slot"))?;
-                let selected = ticket
-                    .take_fault_selection(slot)
-                    .map_err(|_| fail("native fault selection identity"))?;
-                match (selected, ticket.reply_address()) {
-                    (
-                        Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)),
-                        Some(address),
-                    ) => {
+                // The selection travels in the request's own reply slot, bound
+                // there before the ring released its CPU: the claiming CPU's
+                // lane is never read (#3393, #3326).
+                let reply = match ticket.reply_address() {
+                    Some(address) => {
                         let pointer = self.native_service_pointer(
                             execution.context,
                             address,
@@ -357,7 +350,20 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         )?;
                         // SAFETY: the ticket retains this authenticated isolated reply
                         // until ACK, then the ring's pending owner retains it to settlement.
-                        let reply = unsafe { &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>() };
+                        Some((address, unsafe {
+                            &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>()
+                        }))
+                    }
+                    None => None,
+                };
+                let selected = ticket
+                    .take_fault_selection(reply.map(|(_, slot)| slot))
+                    .map_err(|_| fail("native fault selection identity"))?;
+                match (selected, reply) {
+                    (
+                        Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)),
+                        Some((address, reply)),
+                    ) => {
                         if self.native_backing_pending.contains_key(&address) {
                             return Err(fail("native fault reply already retained"));
                         }

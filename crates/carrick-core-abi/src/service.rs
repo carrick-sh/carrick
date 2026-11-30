@@ -1604,7 +1604,7 @@ impl ServiceCell {
             || (reply.is_some()
                 && !matches!(
                     operation,
-                    ServiceOperation::Fault(fault) if fault.cause.awaits_supply() && fault_sequence.is_some()
+                    ServiceOperation::Fault(_) if fault_sequence.is_some()
                 )
                 && !matches!(operation, ServiceOperation::Exec { .. }))
             || reply.is_some_and(|address| address.raw() == 0)
@@ -2197,17 +2197,24 @@ impl<P: Deref<Target = ServiceCell>> ServiceTicket<P> {
     pub fn request(&self) -> ServiceRequest {
         self.request
     }
-    /// Claim at most one lane selection before the transport releases that
-    /// execution lane. The ticket cannot later consume a successor's window.
+    /// Claim at most one fault selection, from the request's own reply slot
+    /// (`reply`), where the ring bound it before releasing its CPU
+    /// ([`crate::LaneFaultSelection::bind_into`]). No CPU lane is read: the
+    /// claiming CPU need not be the one that selected (#3393, #3326). A
+    /// request with no selection has no reply and selects nothing.
     pub fn take_fault_selection(
         &mut self,
-        slot: &crate::PortalGrantSlot,
+        reply: Option<&crate::PortalGrantSlot>,
     ) -> Result<Option<ServiceFaultSupply>, ServiceError> {
         if self.selection_taken {
             return Err(ServiceError::Stale);
         }
         self.selection_taken = true;
-        slot.take_native_fault_selection(self)
+        match (self.request.fault_sequence, reply) {
+            (None, _) => Ok(None),
+            (Some(_), Some(reply)) => reply.take_native_fault_selection(self),
+            (Some(_), None) => Err(ServiceError::Stale),
+        }
     }
     pub fn complete_backing_fault(self) -> Result<(), (ServiceError, Self)> {
         if !matches!(self.request().operation, ServiceOperation::Fault(fault) if fault.cause.awaits_supply())
@@ -3448,15 +3455,16 @@ mod tests {
                 .publish(b, SnapshotGeneration::INITIAL, fault(), None)
                 .unwrap();
             let mut ticket = cell.claim(request).unwrap();
-            let taken = ticket.take_fault_selection(slot);
+            let taken = ticket.take_fault_selection(Some(slot));
             assert!(ticket.complete(false).is_ok());
             taken == Ok(None)
         };
-        // The defect: a refused crossing that leaves the selection published
-        // makes the next request's intake Stale, the executor's death.
+        // An unselected request reads no slot at all (#3393): even a slot
+        // still holding another request's selection cannot make its intake
+        // Stale. Before, it did, and the executor died.
         let leaked = crate::PortalGrantSlot::new();
         assert!(leaked.publish_cow_fault_selection(1, cow));
-        assert!(!next_request_is_served(&leaked));
+        assert!(next_request_is_served(&leaked));
 
         let slot = crate::PortalGrantSlot::new();
         // A refused crossing (ARM: HVF denied, e.g. no guest COW state).
@@ -3570,7 +3578,7 @@ mod tests {
         b_window.operation.sequence = NonZeroU64::new(2).unwrap();
         assert!(slot.publish_cow_fault_selection(1, a_window));
         assert_eq!(
-            a_ticket.take_fault_selection(&slot),
+            a_ticket.take_fault_selection(Some(&slot)),
             Ok(Some(ServiceFaultSupply::Cow(a_window)))
         );
         assert!(!slot.has_outstanding_for(a.mm.mm().raw()));
@@ -3578,7 +3586,7 @@ mod tests {
         assert_eq!(first.consume(a_request.identity), Err(ServiceError::Busy));
         assert!(slot.publish_fault_selection(2, b_window));
         assert_eq!(
-            a_ticket.take_fault_selection(&slot),
+            a_ticket.take_fault_selection(Some(&slot)),
             Err(ServiceError::Stale)
         );
         assert_eq!(
@@ -3586,7 +3594,7 @@ mod tests {
             Some((2, b_window))
         );
         assert_eq!(
-            b_ticket.take_fault_selection(&slot),
+            b_ticket.take_fault_selection(Some(&slot)),
             Ok(Some(ServiceFaultSupply::Backing(b_window)))
         );
         assert!(b_ticket.complete(false).is_ok());
@@ -3623,14 +3631,17 @@ mod tests {
             .unwrap();
         let mut ticket = cell.claim(request).unwrap();
         assert_eq!(
-            ticket.take_fault_selection(&slot),
+            ticket.take_fault_selection(Some(&slot)),
             Ok(Some(ServiceFaultSupply::Prepared(window)))
         );
         assert!(!slot.has_outstanding_for(owner.mm.mm().raw()));
         let mut successor = window;
         successor.operation.sequence = NonZeroU64::new(2).unwrap();
         assert!(slot.publish_prepared_fault_selection(2, successor));
-        assert_eq!(ticket.take_fault_selection(&slot), Err(ServiceError::Stale));
+        assert_eq!(
+            ticket.take_fault_selection(Some(&slot)),
+            Err(ServiceError::Stale)
+        );
         assert_eq!(
             slot.pending_prepared_fault_selection(owner.mm.mm().raw(), window.fault_page),
             Some((2, successor))
@@ -3657,7 +3668,10 @@ mod tests {
         let mut ticket = cell.claim(request).unwrap();
         let window = supply_window(birth(1, 2));
         assert!(slot.publish_cow_fault_selection(1, window));
-        assert_eq!(ticket.take_fault_selection(&slot), Err(ServiceError::Stale));
+        assert_eq!(
+            ticket.take_fault_selection(Some(&slot)),
+            Err(ServiceError::Stale)
+        );
         assert_eq!(
             slot.pending_cow_fault_selection(owner.mm.mm().raw(), window.fault_page),
             Some((1, window))
@@ -3693,7 +3707,7 @@ mod tests {
         successor.operation.sequence = NonZeroU64::new(2).unwrap();
         assert!(slot.publish_cow_fault_selection(2, successor));
         assert_eq!(
-            old_ticket.take_fault_selection(&slot),
+            old_ticket.take_fault_selection(Some(&slot)),
             Err(ServiceError::Stale)
         );
         assert_eq!(
@@ -3701,7 +3715,7 @@ mod tests {
             Some((2, successor))
         );
         assert_eq!(
-            next_ticket.take_fault_selection(&slot),
+            next_ticket.take_fault_selection(Some(&slot)),
             Ok(Some(ServiceFaultSupply::Cow(successor)))
         );
         assert!(next_ticket.complete(false).is_ok());
