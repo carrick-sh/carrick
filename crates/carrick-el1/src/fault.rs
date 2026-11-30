@@ -1208,11 +1208,18 @@ impl FaultVerdict {
     }
 }
 
+/// The ISA's crossing that asks the carrier to settle this MM's owed
+/// returns (#1369 slice 3): ARM's `HVC`, x86's CPL0 doorbell.
+pub type ReturnSettlementRing<'a> = &'a dyn Fn(&mut carrick_el1_abi::ReturnSettlementDoorbell);
+
 pub struct OwnerFaultSupply<'a> {
     handle: Option<carrick_el1_abi::El1MmHandle>,
     pub slots: &'a carrick_el1_abi::MmPortalSlots,
     outcome: core::cell::Cell<OwnerFaultSupplyOutcome>,
     verdict: core::cell::Cell<FaultVerdict>,
+    /// How a fault on an owed page settles it (#3312). `None`: this venue
+    /// has no doorbell, and such a fault is unavailable.
+    settlement: Option<ReturnSettlementRing<'a>>,
 }
 impl<'a> OwnerFaultSupply<'a> {
     pub fn new(slots: &'a carrick_el1_abi::MmPortalSlots) -> Self {
@@ -1221,10 +1228,16 @@ impl<'a> OwnerFaultSupply<'a> {
             slots,
             outcome: core::cell::Cell::new(OwnerFaultSupplyOutcome::Unavailable),
             verdict: core::cell::Cell::new(FaultVerdict::Undecided),
+            settlement: None,
         }
     }
     pub fn with_handle(mut self, handle: carrick_el1_abi::El1MmHandle) -> Self {
         self.handle = Some(handle);
+        self
+    }
+    /// The doorbell a fault on an owed page rings before it reruns (#3312).
+    pub fn with_settlement(mut self, ring: ReturnSettlementRing<'a>) -> Self {
+        self.settlement = Some(ring);
         self
     }
     pub fn outcome(&self) -> OwnerFaultSupplyOutcome {
@@ -1422,6 +1435,58 @@ pub fn dispatch_fault_with_regions<C: CowResolver>(
 
 /// Release one observed refusal. A racing consumer may have released it
 /// first; either way it no longer occupies the mailbox for this fault.
+/// Settle the owed returns a fault met on its page (#3312), then rerun it.
+/// `Served`: the MM settled, so the unchanged access reruns and supplies a
+/// fresh page where the retired one was. `Forward` with an owner `Wait`: the
+/// settlement is not now; the fault parks on its release and reruns. Any
+/// other answer leaves the fault unavailable, with its verdict.
+fn settle_owed_fault<G, Context>(
+    supply: FaultSupply<'_>,
+    owner: &OwnerFaultSupply<'_>,
+    spaces: SpaceAccess<'_, Context>,
+    roots: Option<
+        &carrick_core::mm::reservation::SharedReservations<
+            carrick_personality_linux::mm::LinuxReservationPolicy,
+            G,
+        >,
+    >,
+    current_task: Option<&CurrentTask>,
+    slot: u64,
+) -> Action
+where
+    G: carrick_core::mm::reservation::ReservationGeometry,
+    Context: Copy + Send + Sync + zerocopy::FromZeros,
+{
+    use crate::memory::SettlementProbe;
+    let unavailable = || {
+        owner.outcome.set(OwnerFaultSupplyOutcome::Unavailable);
+        Action::Forward
+    };
+    let (Some(ring), Some(roots), Some(task)) = (owner.settlement, roots, current_task) else {
+        return unavailable();
+    };
+    let mm_key = task.mm.key.load(Ordering::Acquire);
+    let settled = supply.contend(spaces, mm_key, || {
+        match crate::memory::drive_return_settlement(task, spaces, roots, slot as u32, |record| {
+            ring(record)
+        }) {
+            SettlementProbe::Rerun => Ok(true),
+            SettlementProbe::Park(cause) => Err(cause),
+            // A full shared table no holder could drain, or a gone MM.
+            SettlementProbe::Holder(_) | SettlementProbe::Stale => Ok(false),
+        }
+    });
+    match settled {
+        Some(true) => {
+            supply.note(FaultVerdict::Undecided);
+            Action::Served
+        }
+        // Parked: the contention recorded the owner wait.
+        None if matches!(owner.outcome(), OwnerFaultSupplyOutcome::Wait(_)) => Action::Forward,
+        _ => unavailable(),
+    }
+}
+
 fn release_refusal(source: &FrameGrantMailbox, mm_key: u64, request_generation: u64) {
     if source.claim_response(mm_key, request_generation).is_some() {
         assert!(source.finish_response(mm_key, request_generation));
@@ -1988,6 +2053,21 @@ fn dispatch_classified_fault<
         })();
         if retry {
             return Action::Served;
+        }
+        // The page is owed back (#3312). The selection dropped the editor and
+        // the root; settle the MM's owed returns through the carrier, then
+        // rerun the access as a plain first touch. A settlement the MM's own
+        // release must finish first parks the fault on it, observed before
+        // the doorbell rang, exactly as a parked anonymous call does.
+        if owner.outcome() == OwnerFaultSupplyOutcome::Settle {
+            return settle_owed_fault(
+                supply,
+                owner,
+                spaces,
+                prepared.as_ref().and_then(|path| path.roots),
+                current_task,
+                slot,
+            );
         }
         match selected {
             Ok(()) => {

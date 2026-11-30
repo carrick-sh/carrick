@@ -1232,10 +1232,17 @@ fn supply_user_fault(
     let roots = carrick_el1::memory::reservations::shared_x86_cpl0_guest();
     let spaces = carrick_core::wait::space_access(zone, slot, native_process::release);
     let handle = native_process::admitted_fault_mm_handle(zone, slot, task, reservation_mm);
+    let settle = |record: &mut carrick_el1_abi::ReturnSettlementDoorbell| {
+        carrick_x86_carrier::entry::cross_return_settlement(
+            carrick_guest_arch::CpuId::new(binding.cpu_slot),
+            record,
+        )
+    };
     let supply = match handle {
         Some(handle) => carrick_el1::fault::OwnerFaultSupply::new(portal).with_handle(handle),
         None => carrick_el1::fault::OwnerFaultSupply::new(portal),
-    };
+    }
+    .with_settlement(&settle);
     let Some(prepared_mm) = core::num::NonZeroU64::new(mm_key) else {
         return UserFaultSupply::Unresolved(9);
     };
@@ -1276,8 +1283,10 @@ fn supply_user_fault(
         },
         OwnerFaultSupplyOutcome::Wait(wait) => UserFaultSupply::TypedRelease(wait),
         // Reason 9 in the low byte; the shared policy's deciding branch
-        // above it, so the host's refusal line names it (#2668).
-        OwnerFaultSupplyOutcome::Unavailable => {
+        // above it, so the host's refusal line names it (#2668). The shared
+        // fault path answers an owed page itself (served, parked or
+        // unavailable), so `Settle` never reaches here (#3312).
+        OwnerFaultSupplyOutcome::Unavailable | OwnerFaultSupplyOutcome::Settle => {
             UserFaultSupply::Unresolved(9 | (supply.verdict().code() << 8))
         }
         // The replacement grant this member asks for is supplied to the MM's
@@ -1318,7 +1327,8 @@ fn supply_user_fault(
                     carrick_el1::fault::OwnerFaultSupply::new(portal).with_handle(handle)
                 }
                 None => carrick_el1::fault::OwnerFaultSupply::new(portal),
-            };
+            }
+            .with_settlement(&settle);
             let mut cow = carrick_el1_linux::cow_resolver::X86CowResolver {
                 words: &words,
                 pool: cow_pool,
