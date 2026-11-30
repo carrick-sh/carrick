@@ -1960,12 +1960,24 @@ impl<
             return Err(Refusal::Limit);
         }
         let window = page - page % max_len;
-        let end = window
+        let mut end = window
             .checked_add(max_len)
             .ok_or(Refusal::Invalid)?
             .min(mapping.range.end());
-        let range = ReservationRange::new(window.max(mapping.range.start()), end)
-            .ok_or(Refusal::Invalid)?;
+        let mut start = window.max(mapping.range.start());
+        // An owed return's retired leaves still name frames the carrier has
+        // not taken back: a window never covers one (#3312). The page itself
+        // inside one is the caller's to settle first (`owed_return_at`).
+        for owed in self.deferred() {
+            if owed.range.end() <= page {
+                start = start.max(owed.range.end());
+            } else if owed.range.start() > page {
+                end = end.min(owed.range.start());
+            } else {
+                return Err(Refusal::Busy);
+            }
+        }
+        let range = ReservationRange::new(start, end).ok_or(Refusal::Invalid)?;
         Ok(ReservationFaultPlan {
             mm: self.mm,
             mapping_incarnation,
@@ -3243,6 +3255,12 @@ impl<
                     epoch: OwedSlotEpoch::new(slot.epoch.load(Ordering::Relaxed)),
                 })
             })
+    }
+    /// Whether `page` lies in one of this root's owed returns (#3312): its
+    /// retired leaves still name frames the carrier has not taken back, so
+    /// a supply there must wait for the settlement, never publish over them.
+    pub fn owed_return_at(&self, page: u64) -> bool {
+        self.deferred().any(|owed| owed.range.contains(page))
     }
     /// Whether this root owes any return: a `Busy` proposal with no pending
     /// edit or fork is then an owed overlap, which only settlement clears.
