@@ -57,6 +57,12 @@ pub struct ExecutorAllocationCounts {
 /// ```compile_fail,E0423
 /// let _ = carrick_aarch64::task_only::TaskOnlySeal::<()>(core::marker::PhantomData);
 /// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::task_only::TaskOnlySeal;
+/// fn wants_b(_: TaskOnlySeal<u8>) {}
+/// fn has_a(seal: TaskOnlySeal<u16>) { wants_b(seal) }
+/// ```
 pub struct TaskOnlySeal<V>(std::marker::PhantomData<fn() -> V>);
 
 fn seal<V>() -> TaskOnlySeal<V> {

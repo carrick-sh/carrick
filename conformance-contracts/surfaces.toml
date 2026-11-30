@@ -26,6 +26,8 @@ surfaces = [
   { path = "crates/carrick-aarch64/src/mailbox.rs", contract = "arm.softcpu.hvc2-kernel-dispatch" },
   { path = "crates/carrick-aarch64/src/mailbox.rs", contract = "hvpatch.syscall.portal" },
   { path = "crates/carrick-aarch64/src/owed_kick.rs", contract = "kernel.vcpu.kick-el0-boundary" },
+  { path = "crates/carrick-aarch64/src/persistent.rs", contract = "kernel.el1.stage1-publication" },
+  { path = "crates/carrick-aarch64/src/persistent.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-aarch64/src/persistent.rs", contract = "kernel.vcpu.vm-lifetime" },
   { path = "crates/carrick-aarch64/src/stage1_authority.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-aarch64/src/stage1_authority.rs", contract = "kernel.mm.metadata-refusal" },

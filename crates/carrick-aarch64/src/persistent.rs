@@ -20,6 +20,12 @@ use crate::task_only::{Aarch64TaskOnlyCarrier, Aarch64TaskOnlyEngineState};
 use crate::vmm::Aarch64Exit;
 
 /// A carrier that runs tasks on a fixed pool of persistent executors.
+///
+/// The trait is safe to implement. Nothing here is a memory-safety
+/// contract: what the runtime relies on after a retirement is carried by
+/// values only the carrier can mint, the inventory commit
+/// (`carrick_hal::FrameInventoryCommit`) and `Self::MmRootRetirementProof`,
+/// not by the call having returned `Ok`.
 pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
     /// The authority a carrier hands its executor factory: it creates each
     /// worker's VM half and vCPU.
@@ -101,9 +107,13 @@ pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
 
     // ── Retiring a detached task (resident state) ───────────────────────────
 
+    /// Retire a detached resident task's process mappings and return the
+    /// frame inventory commit for the kernel to apply.
     fn retire_detached_task_engine(
         state: &mut Aarch64TaskEngineState<Self>,
     ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError>;
+    /// Retire a detached resident task's process mappings and return the
+    /// frame inventory commit plus proof that the specified stage-1 root slot was retired.
     fn retire_detached_task_engine_with_root_proof(
         state: &mut Aarch64TaskEngineState<Self>,
         expected_root_base: u64,
@@ -115,31 +125,48 @@ pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
         ),
         TrapError,
     >;
+    /// Retire the detached resident task's specified stage-1 root backing.
+    /// Return proof that the slot was retired and preserve the shared frame inventory.
     fn retire_detached_task_shared_root_with_proof(
         state: &mut Aarch64TaskEngineState<Self>,
         expected_root_base: u64,
         expected_root_size: u64,
     ) -> Result<Self::MmRootRetirementProof, TrapError>;
+    /// Settle the detached resident task's declined lease remainders after the
+    /// kernel applies its retirement commit. Success settles eligible owners and
+    /// leaves referenced leases to their remaining holders.
     fn settle_detached_task_engine_declined_remainders(
         state: &mut Aarch64TaskEngineState<Self>,
     ) -> Result<(), TrapError>;
+    /// Consume the detached resident successor's pending exec cleanup. On success,
+    /// eligible predecessor mappings were processed for retirement and any shared
+    /// projection was dropped without unmapping the shared backing.
     fn retire_detached_exec_predecessor(
         state: &mut Aarch64TaskEngineState<Self>,
     ) -> Result<(), TrapError>;
+    /// Process the exec predecessor's pending stage-2 retirement through the
+    /// detached resident successor. Return proof that the specified stage-1
+    /// root slot was retired.
     fn retire_detached_exec_predecessor_with_root_proof(
         state: &mut Aarch64TaskEngineState<Self>,
         expected_root_base: u64,
         expected_root_size: u64,
     ) -> Result<Self::MmRootRetirementProof, TrapError>;
+    /// Cancel a dormant resident task. On success, any dormant MM authority
+    /// held by its registration has been retired.
     fn cancel_dormant_task_engine(
         state: &mut Aarch64TaskEngineState<Self>,
     ) -> Result<(), TrapError>;
 
     // ── Retiring a detached task (task-only state) ──────────────────────────
 
+    /// Retire the detached task-only engine's parked process mappings and
+    /// return the frame inventory commit for the kernel to apply.
     fn retire_detached_task_only_engine(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError>;
+    /// Retire the detached task-only engine's parked process mappings and return the
+    /// frame inventory commit plus proof that the specified stage-1 root slot was retired.
     fn retire_detached_task_only_engine_with_root_proof(
         state: &Aarch64TaskOnlyEngineState<Self>,
         expected_root_base: u64,
@@ -151,25 +178,40 @@ pub trait Aarch64PersistentCarrier: Aarch64TaskOnlyCarrier {
         ),
         TrapError,
     >;
+    /// Retire the parked task's specified stage-1 root backing.
+    /// Return proof that the slot was retired and preserve the shared frame inventory.
     fn retire_detached_task_only_shared_root_with_proof(
         state: &Aarch64TaskOnlyEngineState<Self>,
         expected_root_base: u64,
         expected_root_size: u64,
     ) -> Result<Self::MmRootRetirementProof, TrapError>;
+    /// Retire the parked task's table capacity when it has no reusable root slot.
+    /// On success, the capacity is retired and the shared frame inventory is preserved.
     fn retire_detached_task_only_shared_rootless_capacity(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<(), TrapError>;
+    /// Settle the parked task's declined lease remainders after the kernel applies
+    /// its retirement commit. Success settles eligible owners and leaves referenced
+    /// leases to their remaining holders.
     fn settle_detached_task_only_engine_declined_remainders(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<(), TrapError>;
+    /// Consume the parked successor's pending exec cleanup. On success, eligible
+    /// predecessor mappings were processed for retirement and any shared
+    /// projection was dropped without unmapping the shared backing.
     fn retire_detached_task_only_exec_predecessor(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<(), TrapError>;
+    /// Process the exec predecessor's pending stage-2 retirement through the
+    /// parked successor. Return proof that the specified stage-1 root slot
+    /// was retired.
     fn retire_detached_task_only_exec_predecessor_with_root_proof(
         state: &Aarch64TaskOnlyEngineState<Self>,
         expected_root_base: u64,
         expected_root_size: u64,
     ) -> Result<Self::MmRootRetirementProof, TrapError>;
+    /// Cancel a dormant task-only engine. On success, any dormant MM authority
+    /// held by a parked task's registration has been retired.
     fn cancel_dormant_task_only_engine(
         state: &Aarch64TaskOnlyEngineState<Self>,
     ) -> Result<(), TrapError>;
