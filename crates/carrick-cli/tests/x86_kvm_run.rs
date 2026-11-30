@@ -3130,6 +3130,37 @@ fn mounted_static_x86_affinity_matches_native() {
     assert_eq!(guest.status.code(), Some(0));
 }
 
+/// #3312: two live processes. A native child with a running sibling thread
+/// discards touched pages, touches half of them again inside the owed
+/// return, settles it with an edit and exits with the sibling running; the
+/// parent waits. Linux keeps the new bytes and zeroes the rest.
+#[test]
+fn mounted_static_x86_native_child_owed_retouch_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("owed-retouch");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native_child_owed_retouch.c");
+    x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native x86 owed-retouch oracle");
+    assert_eq!(native.stdout, b"owed retouch ok\n");
+    assert_eq!(native.status.code(), Some(0));
+    let guest = run_mounted_binary(&elf, "owed-retouch", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), Some(0));
+}
+
 #[test]
 fn mounted_static_x86_descriptor_stdio_matches_native() {
     if skip_without_kvm() {
