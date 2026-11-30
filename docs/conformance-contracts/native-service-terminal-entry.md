@@ -122,7 +122,7 @@ the retained `PendingService` belongs to `self.control`
 consumes that service through `resume_service` and hands `NoPending` to the
 existing lifecycle checkpoint. The checkpoint settles any installed IPC
 operation and its endpoint `OfdPin` through the shared
-`settle_closing_adapter_operation` helper before consuming the terminal
+`settle_closing_slot` helper before consuming the terminal
 `OwnerContinuation` and retiring the member. The same helper backs closed-gate
 adapter cancellation and rejects an impossible adapter token on
 `ClosingMemberWait::Signal` as `NativeServiceQuarantine::SignalWaitAdapter`

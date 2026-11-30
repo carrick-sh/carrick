@@ -3670,6 +3670,12 @@ fn native_service_fatal_reason(
             Quarantine::IpcProgressOverflow => Fatal::NativeServiceQuarantinedIpcProgressOverflow,
             Quarantine::ClosingStatusMissing => Fatal::NativeServiceQuarantinedClosingStatusMissing,
             Quarantine::ClosingHostCustody => Fatal::NativeServiceQuarantinedClosingHostCustody,
+            Quarantine::ExecAdoptServiceParked => {
+                Fatal::NativeServiceQuarantinedExecAdoptServiceParked
+            }
+            Quarantine::TerminalServiceParked => {
+                Fatal::NativeServiceQuarantinedTerminalServiceParked
+            }
             Quarantine::ClosingLifecycleOutcome => {
                 Fatal::NativeServiceQuarantinedClosingLifecycleOutcome
             }
@@ -8166,6 +8172,14 @@ mod tests {
             (
                 Quarantine::NoticeParkRefused(ParkError::Exhausted),
                 Fatal::NativeServiceQuarantinedNoticeParkExhausted,
+            ),
+            (
+                Quarantine::ExecAdoptServiceParked,
+                Fatal::NativeServiceQuarantinedExecAdoptServiceParked,
+            ),
+            (
+                Quarantine::TerminalServiceParked,
+                Fatal::NativeServiceQuarantinedTerminalServiceParked,
             ),
             (
                 Quarantine::ParkResultMissing,
