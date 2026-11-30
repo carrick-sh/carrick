@@ -47,12 +47,14 @@ MUTANTS = {
         (
             FACADE,
             "            if let Some(guard) = self.probe(false) {\n"
+            "                queue.host_waiters -= 1;\n"
             "                return guard;\n"
             "            }\n"
             "            if let Some(holder) = &queue.holder {\n"
             "                holder.control.request_handoff();\n"
             "            }\n",
             "            if let Some(guard) = self.probe(false) {\n"
+            "                queue.host_waiters -= 1;\n"
             "                return guard;\n"
             "            }\n"
             "            if let Some(root) = self.seats.lock().unwrap_or_else(|p| p.into_inner()).first() {\n"
