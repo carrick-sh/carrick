@@ -1707,6 +1707,18 @@ where
             match report.stop {
                 Stop::Budget => quanta += 1,
                 Stop::Kicked => return Ok(Aarch64Exit::Kicked),
+                // A hand-off is not a kick (#3392): the borrow goes to the
+                // borrower first in line and this run queues behind it,
+                // inside this `run`, so the engine never sees an exit and
+                // the guest never a kick IRQ. Its SGIs were delivered above,
+                // under the borrow. Giving the borrow up is a context
+                // switch, which may clear the local monitor (D1.7.2), and
+                // is not a quantum.
+                Stop::Handoff => {
+                    self.monitor.clear();
+                    drop(stage2);
+                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+                }
                 // The WFI retired. It completes when the GIC asserts this
                 // PE's IRQ input, masked or not; until then the thread parks
                 // outside the stage-2 borrow for the timer or a kick.

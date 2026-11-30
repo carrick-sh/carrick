@@ -51,7 +51,7 @@ impl RunControl {
     }
 
     /// Ask the run to give up what it holds at its next block boundary once
-    /// it has run a block in this call, stopping as [`Stop::Kicked`]. A run
+    /// it has run a block in this call, stopping as [`Stop::Handoff`]. A run
     /// that waits for what this run holds asks; the "has run a block" rule
     /// is what keeps two runs that ask each other from both stopping before
     /// either runs (a livelock with no progress).
@@ -192,6 +192,10 @@ pub trait SpawnExecutor: ExecuteBlock + Sized {
 pub enum Stop<E> {
     /// A host request interrupted execution at a guest block boundary.
     Kicked,
+    /// A run waiting for what this run holds asked it to hand it on, at a
+    /// guest block boundary. Not a kick: the guest is owed nothing, so the
+    /// owner gives up what it holds and runs on (#3392).
+    Handoff,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
     /// The first word of a block could not be fetched.
@@ -268,6 +272,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
         )?;
         match self.stop {
             Stop::Kicked => write!(f, "stops at a host kick"),
+            Stop::Handoff => write!(f, "stops to hand off at a block boundary"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
             Stop::Event {
@@ -652,10 +657,13 @@ fn run_inner<X: ExecuteBlock>(
         if blocks >= budget {
             break Stop::Budget;
         }
-        if let Some(control) = control
-            && (control.take(RunControl::KICK) || (blocks > 0 && control.take(RunControl::HANDOFF)))
-        {
-            break Stop::Kicked;
+        if let Some(control) = control {
+            if control.take(RunControl::KICK) {
+                break Stop::Kicked;
+            }
+            if blocks > 0 && control.take(RunControl::HANDOFF) {
+                break Stop::Handoff;
+            }
         }
         // D1.13.4: an unmasked IRQ is taken at the next instruction
         // boundary, from the provider's line or the GIC CPU interface.

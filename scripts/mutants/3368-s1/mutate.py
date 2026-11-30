@@ -38,6 +38,16 @@ MUTANTS = {
     "M3": [
         (FACADE, "        self.monitor.clear();\n        exit\n", "        exit\n"),
         (FACADE, "                    drop(stage2);\n                    self.monitor.clear();\n", "                    drop(stage2);\n"),
+        (FACADE, "                Stop::Handoff => {\n                    self.monitor.clear();\n", "                Stop::Handoff => {\n"),
+    ],
+    # #3392: the hand-off inside `run` keeps the exclusive monitor (the
+    # give-up W3's hand-off now takes, since it no longer returns).
+    "M3B": [
+        (FACADE, "                Stop::Handoff => {\n                    self.monitor.clear();\n", "                Stop::Handoff => {\n"),
+    ],
+    # #3392: a hand-off ends the run as a kick again.
+    "M15": [
+        (FACADE, "                Stop::Handoff => {\n", "                Stop::Handoff => return Ok(Aarch64Exit::Kicked),\n                #[allow(unreachable_patterns)]\n                Stop::Handoff => {\n"),
     ],
     # boot_cpu ignores its slot.
     "M4": [
@@ -90,8 +100,10 @@ MUTANTS = {
     "M9": [
         (
             DISPATCH,
-            "            && (control.take(RunControl::KICK) || (blocks > 0 && control.take(RunControl::HANDOFF)))\n",
-            "            && control.take(RunControl::KICK)\n",
+            "            if blocks > 0 && control.take(RunControl::HANDOFF) {\n"
+            "                break Stop::Handoff;\n"
+            "            }\n",
+            "",
         )
     ],
     # Fable P0-1: taking the borrow does not ask for the hand-off already
