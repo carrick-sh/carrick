@@ -187,6 +187,146 @@ where
     ))
 }
 
+/// Park a native service by its link alone (#3368 P1) on `request`'s queue:
+/// the service's own wait, never the record's operation slot. `save_context`
+/// probes completion and cancellation under the queue guard, as for an owner
+/// park. `on_linked` runs under that guard after the park is published and
+/// before any waker can end it, so the service's row holds its link before
+/// its resume can look for it. A refused park leaves the record as it was.
+#[allow(clippy::too_many_arguments)] // One link-park transaction.
+pub fn park_service_link_record<'a, S, R, L, C: carrick_core_abi::EntryContext>(
+    zone: &'a ZoneTables<C>,
+    slot: SlotId,
+    request: ServiceParkRequest,
+    sequence: core::num::NonZeroU64,
+    entry: carrick_sched_core::object_wait::OwnerEntry,
+    completion: &dyn Fn(OwnedObjectWakeEffects<'_, C>),
+    save_context: S,
+    still_blocked: R,
+    on_linked: L,
+) -> Result<ObjectParked<'a, C>, ObjectWaitError>
+where
+    S: FnOnce() -> Result<(RecordId, bool), ObjectWaitError>,
+    R: FnOnce() -> bool,
+    L: FnOnce(carrick_sched_core::object_wait::ServiceLink),
+{
+    if request.deadline.is_some() && !may_time_park(zone, slot) {
+        return Err(ObjectWaitError::Occupied);
+    }
+    let guard = if zone.completion_enabled(request.key) {
+        zone.object_wait_with_completion(request.key, &ShortLockSpin, completion)
+    } else {
+        zone.object_wait(request.key, &ShortLockSpin, completion)
+    }?;
+    let snapshot = match request.observed() {
+        Some(snapshot) => snapshot,
+        // SAFETY: save_context probes the service's state while this queue
+        // guard is held; no release can pass between this observation and
+        // that probe. Only `ServiceParkRequest::owner` leaves it unset.
+        None => unsafe {
+            carrick_sched_core::object_wait::ObjectStateSnapshot::taken_under_object_lock(
+                guard.snapshot(),
+            )
+        }
+        .observed(),
+    };
+    let (record, fresh) = match save_context() {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(guard);
+            return Err(err);
+        }
+    };
+    let identity = zone.record(record).identity();
+    let binding = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(identity.tid),
+        generation: carrick_core_abi::SnapshotGeneration::from_raw(identity.generation),
+        mm: carrick_core_abi::EntryMmKey::from_raw(identity.mm),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(identity.serial),
+    };
+    let start = crate::entry::prepare_handoff(
+        binding,
+        carrick_core_abi::BornInZoneSource { zone, slot },
+        record,
+    );
+    let parked = guard.park_service_rechecked(
+        snapshot,
+        record,
+        sequence,
+        request.deadline.unwrap_or_default(),
+        entry,
+        still_blocked,
+    );
+    let link = match parked {
+        Ok(link) => link,
+        Err(error) => {
+            drop(guard);
+            if fresh {
+                zone.discard_unpublished(slot, record);
+            }
+            return Err(error);
+        }
+    };
+    on_linked(link);
+    drop(guard);
+    zone.clear_current(slot);
+    zone.counters.el1_parks.fetch_add(1, Ordering::Relaxed);
+    Ok(ObjectParked::new(
+        zone,
+        slot,
+        start.map(crate::entry::HandoffStart::published),
+    ))
+}
+
+/// Keep a running service pending without a queue link when its park was
+/// closed by a host request or a ready completion: it leaves through the
+/// owner checkpoint and must still reach its native resume.
+pub fn hold_service_record<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    sequence: core::num::NonZeroU64,
+    queue: ObjectWaitKey,
+) -> Result<carrick_sched_core::object_wait::ServiceLink, ObjectWaitError> {
+    let record = lane_record_id(zone, slot, expected)?;
+    // SAFETY: the lane's exact record/MM custody was checked above.
+    unsafe {
+        zone.record(record)
+            .hold_service_unlinked(zone.record_ref(record), sequence, queue)
+    }
+}
+
+/// The service's resume under the lane's exact record: end its link flag and
+/// mint the row's one obligation. The owner's slot is not read.
+pub fn consume_service_record<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+    link: carrick_sched_core::object_wait::ServiceLink,
+) -> Result<carrick_sched_core::object_wait::ServiceObligation, ObjectWaitError> {
+    let record = lane_record_id(zone, slot, expected)?;
+    if record != link.record().id {
+        return Err(ObjectWaitError::Stale);
+    }
+    zone.record(record).consume_service_park(link)
+}
+
+fn lane_record_id<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    expected: ThreadIdentity,
+) -> Result<RecordId, ObjectWaitError> {
+    let record = zone
+        .slot(slot)
+        .current()
+        .or_else(|| zone.slot(slot).host_record())
+        .ok_or(ObjectWaitError::Stale)?;
+    if !owns_operation_record(zone, slot, record, expected) {
+        return Err(ObjectWaitError::Stale);
+    }
+    Ok(record)
+}
+
 /// Consume the scheduler-owned token after a resumed anonymous edit commits.
 ///
 /// A caught signal unlinks the wait but deliberately leaves its operation on

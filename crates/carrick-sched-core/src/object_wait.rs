@@ -1232,6 +1232,9 @@ struct EnrollmentRollback<'g, 'z, C: Copy + Send + Sync + zerocopy::FromZeros = 
     installed_operation: bool,
     /// The park is a service link: roll back its `SERVICE_PARK`.
     service_link: bool,
+    /// A service link's owner-continuation bits before it published its
+    /// own, restored by its rollback.
+    service_continuation: u32,
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_, '_, C> {
     fn drop(&mut self) {
@@ -1241,6 +1244,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for EnrollmentRollback<'_
             if self.installed_operation {
                 rec.object.operation.store(0, Ordering::Release);
             } else if self.service_link {
+                let before = self.service_continuation;
+                rec.object
+                    .expired
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        Some((old & !(OWNER_CONTINUATION | OWNER_EXCEPTION_ENTRY)) | before)
+                    })
+                    .ok();
                 rec.end_link_flag(SERVICE_PARK);
             } else {
                 rec.end_retained_wait();
@@ -1666,6 +1676,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             armed: true,
             installed_operation: false,
             service_link: false,
+            service_continuation: 0,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err(ObjectWaitError::Changed);
@@ -1691,6 +1702,11 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     /// ([`ZoneRecord::end_link_flag`]). `deadline` (0: untimed) arms this
     /// park's own timer ticket.
     ///
+    /// The queue is the service's wait: its member's native-service queue,
+    /// an owner wait's queue, or a notice holder's queue. Its wakers end the
+    /// park by this link ([`Self::wake_service_link`], or a readiness
+    /// notification), never by an operation identity.
+    ///
     /// The record must be `Free` or `OnCpu` on its slot, unlinked, with no
     /// `SERVICE_PARK` already set (one link). A false recheck, a moved epoch
     /// or a host request that won `OnCpu` leaves it exactly as it was.
@@ -1700,11 +1716,9 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         record: RecordId,
         sequence: core::num::NonZeroU64,
         deadline: u64,
+        entry: OwnerEntry,
         still_blocked: impl FnOnce() -> bool,
     ) -> Result<ServiceLink, ObjectWaitError> {
-        if ObjectWaitKey::native_service(self.zone.record_ref(record)) != Some(self.key) {
-            return Err(ObjectWaitError::Stale);
-        }
         if deadline != 0 && self.queue().completion_mode.load(Ordering::Acquire) != 0 {
             return Err(ObjectWaitError::Occupied);
         }
@@ -1726,7 +1740,22 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         rec.object
             .generation
             .store(self.key.generation, Ordering::Relaxed);
-        rec.object.expired.fetch_or(SERVICE_PARK, Ordering::Relaxed);
+        // The service's own owner continuation: the running lane's bits,
+        // never the owner's completion flags (`OBJECT_EXPIRED` and the
+        // owner's host continuation stay as they are).
+        let continuation = OWNER_CONTINUATION
+            | match entry {
+                OwnerEntry::Syscall => 0,
+                OwnerEntry::Exception => OWNER_EXCEPTION_ENTRY,
+            };
+        let before = rec
+            .object
+            .expired
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some((old & !OWNER_EXCEPTION_ENTRY) | SERVICE_PARK | continuation)
+            })
+            .unwrap_or_else(|old| old)
+            & (OWNER_CONTINUATION | OWNER_EXCEPTION_ENTRY);
         let tail = self.queue().tail.load(Ordering::Relaxed);
         rec.object.prev.store(tail, Ordering::Relaxed);
         rec.object.next.store(NIL, Ordering::Relaxed);
@@ -1747,6 +1776,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             armed: true,
             installed_operation: false,
             service_link: true,
+            service_continuation: before,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err(ObjectWaitError::Changed);
@@ -1763,7 +1793,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         Ok(ServiceLink {
             record: self.zone.record_ref(record),
             sequence,
-            queue_generation: self.key.generation,
+            queue: self.key,
         })
     }
     #[allow(clippy::too_many_arguments)] // One enrollment transaction for both execution destinations.
@@ -1823,6 +1853,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             armed: true,
             installed_operation: true,
             service_link: false,
+            service_continuation: 0,
         };
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err((ObjectWaitError::Changed, operation));
@@ -1948,6 +1979,52 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             waker: Waker::El1 { slot: waker },
             effects,
             handed,
+        })
+    }
+
+    /// End exactly one service park on this queue by its link (the model's
+    /// `Complete`, `Cancel` and `Interrupt`): the record must still be
+    /// linked here, at this queue's generation, under `SERVICE_PARK`. The
+    /// owner's slot and wake state are never read or written; the service's
+    /// own cell carries why it woke. A park that already ended returns
+    /// `None`, and `passes` collects what the claim owes idle scans, as for
+    /// [`Self::wake_owner_operation`].
+    pub fn wake_service_link(
+        &self,
+        link: ServiceLink,
+        waker: SlotId,
+        passes: &OwedPasses,
+    ) -> Option<OwnedObjectWakeEffects<'a, C>> {
+        if link.queue != self.key {
+            return None;
+        }
+        let rec = self.zone.live(link.record)?;
+        if rec.object.queue.load(Ordering::Acquire) != self.key.index
+            || rec.object.generation.load(Ordering::Relaxed) != self.key.generation
+            || !rec.service_parked()
+        {
+            return None;
+        }
+        let from @ Claim::Parked { .. } = rec.claim() else {
+            return None;
+        };
+        let mut effects = WakeEffects::default();
+        if !self.zone.claim_for_el1_owing(
+            (link.record.id, from, 0),
+            waker,
+            &mut effects,
+            || self.unlink(link.record.id),
+            false,
+            passes,
+        ) {
+            return None;
+        }
+        Some(OwnedObjectWakeEffects {
+            zone: self.zone,
+            key: self.key,
+            waker: Waker::El1 { slot: waker },
+            effects,
+            handed: 0,
         })
     }
 
@@ -2193,6 +2270,42 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
             .fetch_and(!SERVICE_EXPIRED, Ordering::AcqRel);
         self.end_link_flag(SERVICE_PARK);
         Ok(ServiceObligation { link })
+    }
+
+    /// Keep a running service's park pending without a queue link (the
+    /// model's `Take` followed at once by its wake): a park that a host
+    /// request or a ready completion closed leaves through the owner
+    /// checkpoint, and this record must still reach its native resume, which
+    /// consumes the returned link. The owner's slot and wake state are not
+    /// touched.
+    ///
+    /// # Safety
+    /// The caller's execution lane owns this exact running record.
+    pub unsafe fn hold_service_unlinked(
+        &self,
+        record: RecordRef,
+        sequence: core::num::NonZeroU64,
+        queue: ObjectWaitKey,
+    ) -> Result<ServiceLink, ObjectWaitError> {
+        if self.incarnation() != record.incarnation {
+            return Err(ObjectWaitError::Stale);
+        }
+        if self.object.queue.load(Ordering::Acquire) != 0
+            || self.object.expired.load(Ordering::Acquire) & (SERVICE_PARK | RETAINED_WAIT) != 0
+        {
+            return Err(ObjectWaitError::Occupied);
+        }
+        self.object
+            .generation
+            .store(queue.generation, Ordering::Relaxed);
+        self.object
+            .expired
+            .fetch_or(SERVICE_PARK, Ordering::Release);
+        Ok(ServiceLink {
+            record,
+            sequence,
+            queue,
+        })
     }
 
     pub fn object_operation_kind(&self) -> Option<OperationKind> {
@@ -2442,7 +2555,7 @@ pub enum ServiceCustodyError {
 pub struct ServiceLink {
     record: RecordRef,
     sequence: core::num::NonZeroU64,
-    queue_generation: u64,
+    queue: ObjectWaitKey,
 }
 
 impl ServiceLink {
@@ -2452,8 +2565,14 @@ impl ServiceLink {
     pub const fn sequence(&self) -> core::num::NonZeroU64 {
         self.sequence
     }
+    /// The queue the service parked on: its member's own native-service
+    /// queue, an owner wait's MM resource, host-readiness or pool queue, or
+    /// a notice holder's queue.
+    pub const fn queue(&self) -> ObjectWaitKey {
+        self.queue
+    }
     pub const fn queue_generation(&self) -> u64 {
-        self.queue_generation
+        self.queue.generation
     }
 }
 
@@ -5454,7 +5573,14 @@ mod host_tests {
                 })
                 .unwrap();
             queue
-                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
                 .unwrap()
         };
         zone.clear_current(SLOT);
@@ -5486,8 +5612,14 @@ mod host_tests {
                 })
                 .unwrap();
             assert!(matches!(
-                queue
-                    .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true),
+                queue.park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true
+                ),
                 Err(ObjectWaitError::Occupied)
             ));
         }
@@ -5561,7 +5693,14 @@ mod host_tests {
                 })
                 .unwrap();
             queue
-                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
                 .unwrap()
         };
         zone.clear_current(SLOT);
@@ -5644,7 +5783,14 @@ mod host_tests {
                 })
                 .unwrap();
             queue
-                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
                 .unwrap()
         };
         assert!(!zone.record(record).has_object_operation());
@@ -5709,7 +5855,14 @@ mod host_tests {
                 })
                 .unwrap();
             queue
-                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
                 .unwrap()
         };
         {
@@ -5744,7 +5897,14 @@ mod host_tests {
                 })
                 .unwrap();
             queue
-                .park_service_rechecked(queue.snapshot(), record, SERVICE_SEQUENCE, 0, || true)
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
                 .unwrap()
         };
         {
