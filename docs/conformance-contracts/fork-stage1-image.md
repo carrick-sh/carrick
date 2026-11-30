@@ -177,3 +177,17 @@ creates 16k children this way, and allocating a fresh image per fork produced
   `clock_gettime` never reaches the vDSO) and spends 5.5 microseconds per
   syscall against Docker's 0.69. No per-operation budget is violated there,
   so a contract for that class must budget the syscall round trip itself.
+
+A native fork child inherits no absent, unowned terminal that no parent
+mapping covers (#3408). On AArch64 the root's sparse mmap arena keeps
+PROT_NONE identity placeholders, invalid untagged L1/L2 blocks that only the
+root's host process replaces; inherited, they made the child's backing probe
+read a foreign block, and its first anonymous `mmap` there left the ring as
+ENOSYS. The child now gets no terminal outside every parent mapping (the
+pristine span a ring-owned exec image already has); an absent terminal
+inside a parent mapping is inherited unchanged.
+`owner_fork_child_inherits_no_unmapped_absent_terminal` (AArch64, the
+production owner fork entry) and
+`x86_fork_child_inherits_no_unmapped_absent_terminal` (x86, the shared copy)
+were red on main; `scripts/mutants/3408-fork-absent-terminal.sh` names the
+mutants they kill.
