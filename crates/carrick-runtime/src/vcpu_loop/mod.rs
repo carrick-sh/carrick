@@ -76,7 +76,6 @@ mod owner_wait_loom;
 #[cfg(all(test, feature = "loom"))]
 mod terminal_clear_loom;
 mod thread_adoption;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod thread_lifecycle;
 
 const SIGNAL_WAIT_SLICE: Duration = Duration::from_millis(50);

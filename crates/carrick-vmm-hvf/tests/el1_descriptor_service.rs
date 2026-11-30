@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use carrick_aarch64::descriptor_drain::{EngineDrainVenue, apply_guest_descriptor_txns_now};
+use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
 use carrick_guest_mem::GuestMemory;
 use carrick_hal::{GuestVmBackend, SyscallTrap, ThreadedEngine};
 use carrick_mem::{elf::SegmentPerms, memory::AddressSpace};

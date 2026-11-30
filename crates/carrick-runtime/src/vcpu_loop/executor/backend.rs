@@ -31,6 +31,8 @@ use crate::vcpu_loop::executor::settlement::{
     ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError, RunnableTask, SavedRunnable,
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use carrick_kernel::kernel::objects::MigratableTaskState;
 use carrick_kernel::kernel::objects::{
     ExecutionFailure, ExecutionGeneration, ExecutorId, ThreadExecutionLease, ThreadKey,
@@ -233,7 +235,13 @@ pub mod terminal_save_test_control {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct HvpatchPersistentExecutorFactory {
     authority: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchPersistentExecutorFactoryAuthority,
-    lifecycle_mappings: Option<Arc<crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings>>,
+    lifecycle_mappings: Option<
+        Arc<
+            crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings<
+                carrick_vmm_hvf::metadata_grant::CarrierMetadataAccess,
+            >,
+        >,
+    >,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -279,7 +287,13 @@ pub(crate) struct HvpatchPersistentExecutor {
     /// The guest CPU the executor is bound to, as last noted.
     bound_cpu: Option<u32>,
     // Released after the vCPU and every resident guest reference.
-    lifecycle_mappings: Option<Arc<crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings>>,
+    lifecycle_mappings: Option<
+        Arc<
+            crate::vcpu_loop::thread_lifecycle::CarrierLifecycleMappings<
+                carrick_vmm_hvf::metadata_grant::CarrierMetadataAccess,
+            >,
+        >,
+    >,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -835,8 +849,7 @@ pub(crate) enum GuestIdleExit {
     /// holds no switched record, so the executor may park or load on it.
     Idle(SettledIdleSlot),
     /// A parked native continuation; physical backing custody survives the lane.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    Service(Box<carrick_vmm_hvf::metadata_grant::NativeService>),
+    Service(Box<dyn PendingNativeService>),
     /// The in-ring process owner crossed its authenticated root exit on this
     /// vCPU while no host task was loaded. The process terminal is owed to a
     /// host member of the exiting process; this executor holds none.
@@ -1062,9 +1075,19 @@ mod settled_idle_tests {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(super) fn finish_native_service(
-    service: carrick_vmm_hvf::metadata_grant::NativeService,
+/// A parked native continuation, finished by the scheduler's kernel.
+pub(crate) trait PendingNativeService: core::fmt::Debug {
+    fn finish(self: Box<Self>, kernel: &carrick_kernel::kernel::Kernel) -> Result<(), TrapError>;
+}
+
+impl<S: carrick_aarch64::persistent::Aarch64NativeService> PendingNativeService for S {
+    fn finish(self: Box<Self>, kernel: &carrick_kernel::kernel::Kernel) -> Result<(), TrapError> {
+        finish_native_service(*self, kernel)
+    }
+}
+
+pub(super) fn finish_native_service<S: carrick_aarch64::persistent::Aarch64NativeService>(
+    service: S,
     kernel: &carrick_kernel::kernel::Kernel,
 ) -> Result<(), TrapError> {
     let effects = if matches!(

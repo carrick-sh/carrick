@@ -11,6 +11,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
 use carrick_fatal::carrick_fatal;
 use parking_lot::Mutex;
 

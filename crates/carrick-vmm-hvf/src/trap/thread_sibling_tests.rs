@@ -1,6 +1,7 @@
 #![cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 
 use super::*;
+use carrick_hal::retained_metadata::RetainedMetadataMapper as _;
 
 // NOTE: the thread-sibling register SEEDING tests (child_resumes_at_post_
 // syscall_pc_with_x0_zero / child_uses_clone_stack_and_tls /

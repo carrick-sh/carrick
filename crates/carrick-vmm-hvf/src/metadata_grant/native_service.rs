@@ -1,5 +1,6 @@
 //! Backing custody for a ring-owned request; no host task or process adoption.
 use super::*;
+use carrick_aarch64::persistent::Aarch64NativeService as _;
 use carrick_core_abi::service::{
     ServiceCell, ServiceError, ServiceFailureCode, ServiceRequest, ServiceSelector, ServiceTicket,
 };
@@ -147,10 +148,6 @@ impl NativeService {
         );
     }
 
-    pub fn request(&self) -> ServiceRequest {
-        self.ticket.request()
-    }
-
     /// An unsupported service is refused to its ring owner, which alone
     /// chooses errno or signal. There is no host syscall dispatch fallback.
     pub fn refuse(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
@@ -178,136 +175,9 @@ impl NativeService {
         self.complete(false)
     }
 
-    /// The carrier delivered the completed instruction's owed work and
-    /// answers the request's own demand with `reply`. The syscall's result
-    /// remains exclusively in the ring continuation; a reply that does not
-    /// answer this request's demand is refused as stale.
-    pub fn acknowledge_work(
-        self,
-        reply: carrick_core_abi::service::CarrierWorkReply,
-    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        let carrick_core_abi::service::ServiceOperation::CarrierWork { demand, .. } =
-            self.request().operation
-        else {
-            return Err(stale());
-        };
-        let supplied = reply.supplied_for(demand).ok_or_else(stale)?;
-        self.complete(supplied)
-    }
-
-    pub fn slot(&self) -> carrick_sched_core::SlotId {
-        self.slot
-    }
-
     /// The single contiguous ring-owned input for a typed exec request.
     pub fn exec_payload(&self) -> Option<&[u8]> {
         self.exec_payload.as_ref().map(RetainedExecPayload::bytes)
-    }
-
-    /// Serve authenticated, retained entropy staging and publish its reply
-    /// before acknowledging the same ticket. The adapter owns RNG semantics.
-    pub fn serve_entropy(
-        mut self,
-        serve: impl FnOnce(&mut [u8]) -> bool,
-    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        if !matches!(
-            self.request().operation,
-            carrick_core_abi::service::ServiceOperation::Entropy { .. }
-        ) {
-            return Err(stale());
-        }
-        let record = self.exec_payload.as_mut().ok_or_else(stale)?;
-        if !serve(record.bytes_mut()) {
-            return Err(stale());
-        }
-        self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()))
-    }
-
-    /// Serve the ring-staged host-file record through the retained file
-    /// capability the request names. The reply is written before the ticket
-    /// completes; a refusal leaves no reply and answers counted ENOSYS.
-    pub fn serve_host_file(mut self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        let request = self.request();
-        let carrick_core_abi::service::ServiceOperation::HostFile { capability, .. } =
-            request.operation
-        else {
-            return self.refuse();
-        };
-        let Ok(service) = self.custody.native_exec_services.resolve(capability) else {
-            return self.refuse_host_file();
-        };
-        let Some(record) = self.exec_payload.as_mut() else {
-            return Err(stale());
-        };
-        let operation =
-            match carrick_core_abi::host_file::HostFileRequestView::parse(record.bytes_mut()) {
-                Ok(view) => view.header().op,
-                Err(_) => return self.refuse_host_file(),
-            };
-        let executable = if operation == carrick_core_abi::host_file::HostFileOp::Readlinkat {
-            self.with_native_sources(|sources| sources.executable())
-                .flatten()
-        } else {
-            None
-        };
-        if operation == carrick_core_abi::host_file::HostFileOp::MapPrivate {
-            // The shared source owner handles retirements and writes ENOMEM at
-            // the bound before either ISA invokes the host file service.
-            let mut record = self.exec_payload.take().ok_or_else(stale)?;
-            let admitted = self
-                .with_native_sources(|sources| sources.prepare_private_mapping(record.bytes_mut()))
-                .ok_or_else(stale)?;
-            self.exec_payload = Some(record);
-            match admitted {
-                Err(_) => return self.refuse_host_file(),
-                Ok(false) => {
-                    return self
-                        .finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()));
-                }
-                Ok(true) => {}
-            }
-        }
-        let Some(record) = self.exec_payload.as_mut() else {
-            return Err(stale());
-        };
-        let served = service.serve_host_file(request, record.bytes_mut(), executable);
-        match served {
-            Ok(reply @ carrick_hal::fork_stock::NativeHostFileReply::HostReadyWait { .. }) => {
-                // No reply was written: the member waits on its own
-                // host-readiness queue and publishes the call's record again (#231).
-                let wait = reply
-                    .owner_wait(request.identity.birth.mm)
-                    .ok_or_else(stale)?;
-                self.finish_exec_ticket(|ticket| ticket.complete_wait(wait).map_err(|_| stale()))
-            }
-            Ok(carrick_hal::fork_stock::NativeHostFileReply::Replied(None)) => {
-                self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()))
-            }
-            Ok(carrick_hal::fork_stock::NativeHostFileReply::Replied(Some(source))) => {
-                // The reply names this source: it must be the caller's exact
-                // MM's before the ring can map it, or nothing is supplied.
-                let identity = source.identity();
-                if self
-                    .with_native_sources(|sources| sources.inherit(source))
-                    .is_none()
-                {
-                    return Err(stale());
-                }
-                let custody = Arc::clone(&self.custody);
-                let owner = request.identity.birth.mm;
-                let finished =
-                    self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()));
-                if finished.is_err() {
-                    // No ring owner received the reply: nothing will retire
-                    // this source, so it is released here.
-                    with_native_sources_of(&custody, owner, |sources| {
-                        sources.release(identity.handle(), identity.generation())
-                    });
-                }
-                finished
-            }
-            Err(carrick_hal::fork_stock::NativeHostFileRefused) => self.refuse_host_file(),
-        }
     }
 
     /// Run `f` over the requesting native child's exact MM's byte sources,
@@ -341,80 +211,6 @@ impl NativeService {
             ordinal,
         );
         self.finish_exec_ticket(|ticket| ticket.complete(false).map_err(|_| stale()))
-    }
-
-    /// Resolve and run the retained exec service selected by the authenticated
-    /// request. The carrier's exec owner reserves the request's receipt at
-    /// claim, before any preparation. Preparation performs all fallible file
-    /// and loader work before publishing `Supplied`; the result remains
-    /// carrier-owned by that receipt and the exact birth/MM/execution/sequence.
-    pub fn prepare_exec(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        let request = self.request();
-        let (capability, payload) = match request.operation {
-            carrick_core_abi::service::ServiceOperation::Exec {
-                capability,
-                payload: _,
-            } => (capability, self.exec_payload().ok_or_else(|| stale())?),
-            _ => return self.refuse(),
-        };
-        let (successor_mm, root_generation, manifest) = match self.reply.as_ref() {
-            Some(NativeServiceReply::Exec(manifest)) => {
-                // SAFETY: intake pinned the complete aligned ring-owned reply;
-                // request completion has not yet released that allocation.
-                let (successor_mm, root_generation) = unsafe { manifest.as_ref() }
-                    .proposal(request.identity)
-                    .ok_or_else(|| stale())?;
-                (successor_mm, root_generation, *manifest)
-            }
-            _ => return Err(stale()),
-        };
-        let receipt =
-            match self
-                .custody
-                .claim_native_exec(request.identity, successor_mm, root_generation)
-            {
-                Ok(receipt) => receipt,
-                Err(_) => {
-                    return self.finish_exec_failure(
-                        ServiceFailureCode::new(11).unwrap_or(ServiceFailureCode::MINIMUM),
-                    );
-                }
-            };
-        let refuse = |this: Self, failure: ServiceFailureCode| {
-            // Refused before the seal: the row retires and nothing past it
-            // was owed.
-            this.custody
-                .retire_native_exec(receipt, carrick_hal::exec_owner::ExecRetireReason::Refused);
-            this.finish_exec_failure(failure)
-        };
-        let service = match self.custody.native_exec_services.resolve(capability) {
-            Ok(service) => service,
-            Err(unrouted) => return refuse(self, unrouted),
-        };
-        match service.prepare(request, payload, successor_mm) {
-            Ok(prepared) => {
-                let prepared = match crate::trap::prepare_native_exec_successor(
-                    Arc::clone(&self.custody),
-                    prepared.into_parts(),
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(_) => {
-                        return refuse(
-                            self,
-                            ServiceFailureCode::new(12).unwrap_or(ServiceFailureCode::MINIMUM),
-                        );
-                    }
-                };
-                self.publish_exec_prepared(
-                    receipt,
-                    successor_mm,
-                    root_generation,
-                    manifest,
-                    prepared,
-                )
-            }
-            Err(failure) => refuse(self, failure),
-        }
     }
 
     fn publish_exec_prepared(
@@ -534,228 +330,6 @@ impl NativeService {
             .notify_object(self.slot, &mut effects)
             .map_err(|_| stale())?;
         Ok(effects)
-    }
-
-    /// Supply exact-MM physical COW stock; the ring owns fault policy and retry.
-    pub fn supply(
-        self,
-        deliver: for<'z> fn(
-            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-            carrick_sched_core::Waker,
-            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-                'z,
-                carrick_el1_abi::Aarch64ParkedContext,
-            >,
-        ),
-    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_sched_core::spaces::notification::{
-            SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
-        };
-        if let Some(selection) = self.cow {
-            use carrick_core_abi::service::ServiceFaultSupply;
-            use carrick_observability::probes::HvpatchNativeFaultPhase;
-            let (phase, window) = match selection {
-                ServiceFaultSupply::Cow(window) => (HvpatchNativeFaultPhase::Cow, window),
-                ServiceFaultSupply::Backing(window) => (HvpatchNativeFaultPhase::Backing, window),
-                ServiceFaultSupply::Prepared(window) => (HvpatchNativeFaultPhase::Backing, window),
-            };
-            carrick_observability::probes::hvpatch_native_fault_supply(
-                self.request().identity.birth.mm.mm().raw(),
-                self.request().identity.sequence.get(),
-                phase,
-                window.fault_page,
-                window.range.len(),
-            );
-        } else if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
-            self.request().operation
-        {
-            carrick_observability::probes::hvpatch_native_fault_supply(
-                self.request().identity.birth.mm.mm().raw(),
-                self.request().identity.sequence.get(),
-                carrick_observability::probes::HvpatchNativeFaultPhase::Unselected,
-                fault.address.raw() & !4095,
-                0,
-            );
-        }
-        let window = match self.cow {
-            Some(carrick_core_abi::service::ServiceFaultSupply::Cow(window)) => window,
-            Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)) => {
-                return self.supply_backing(window);
-            }
-            Some(carrick_core_abi::service::ServiceFaultSupply::Prepared(window)) => {
-                return self.supply_prepared(window);
-            }
-            None => return self.refuse(),
-        };
-        let custody = Arc::clone(&self.custody);
-        let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
-        let (_, zone) = stopped_records(
-            region,
-            carrick_guest_arch::CpuId::new(u32::from(self.slot.raw())),
-        )
-        .ok_or_else(|| stale())?;
-        let handle = self.request().identity.birth.mm;
-        let entry = zone
-            .space_entry(core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?)
-            .ok_or_else(|| stale())?;
-        let source = entry
-            .notifications(handle.incarnation())
-            .map_err(|_| stale())?;
-        use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
-        use carrick_sched_core::refusal::{
-            Attempt, ContentionSource, Refusal, ReleaseCause, Settled,
-        };
-        let access = SpaceAccess::notified(SpaceReleaseVenue {
-            zone,
-            waker: carrick_sched_core::Waker::Host,
-            deliver: SpaceWakeDelivery::Function(deliver),
-        });
-        let index = zone.spaces.find(handle.mm().raw()).ok_or_else(|| stale())?;
-        let exclusion =
-            match source.contend(
-                || match access.try_exclude_editor(index, handle.mm().raw()) {
-                    Ok(exclusion) => Ok(exclusion),
-                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => Err(
-                        Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::Editor)),
-                    ),
-                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Stale) => {
-                        Err(Attempt::<()>::Settled(Settled::Invariant(
-                            carrick_sched_core::refusal::InvariantKind {
-                                domain: "native_service_exclusion",
-                                code: 1,
-                            },
-                        )))
-                    }
-                },
-            ) {
-                Ok(exclusion) => exclusion,
-                Err(Refusal::Contended(ticket)) => {
-                    // SAFETY: stopped_records borrowed this zone from the retained
-                    // custody that authenticated this service's exact carrier.
-                    let authority =
-                        unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
-                    let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
-                    return self.complete_wait(wait);
-                }
-                Err(Refusal::Invariant(_)) => return Err(stale()),
-                Err(Refusal::Guest(())) => return self.refuse(),
-            };
-        // Every exclusion settles the MM's COW completions, then its owed
-        // returns (#1369 slice 3, #1482 P0-3); a skipped or contended
-        // settlement leaves them owed.
-        super::settle_native_exclusion(&custody, exclusion.proof())?;
-        let pool = carrick_el1_abi::cow_grant_pool_host().ok_or_else(|| stale())?;
-        let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.is_quarantined(handle.mm())
-        {
-            return self.refuse();
-        }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
-        let inventory = stock.inventory().ok_or_else(|| stale())?;
-        settle_native_cow_grants(&custody, &mut stock, handle, root, pool, exclusion.proof())?;
-        // A first write into an armed block needs one grant carrying its split
-        // tables (#2276); a page write refills table-less grants.
-        let split_tables = native_cow_fault_split(&custody, root, window.fault_page).unwrap_or(0);
-        let refill = if pool
-            .ready(handle.mm().raw())
-            .any(|grant| grant.serves(split_tables))
-        {
-            0
-        } else if split_tables == 0 {
-            carrick_hal::physical_grants::NativePhysicalGrants::<
-                crate::fork_stock::NativeFrameBacking,
-            >::REFILL_GRANTS
-        } else {
-            1
-        };
-        let owner = carrick_hal::GuestFrameOwner {
-            native_mm: carrick_guest_arch::MmGeneration::new(
-                core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
-            ),
-            root_generation: carrick_guest_arch::ContextGeneration::new(handle.incarnation()),
-        };
-        {
-            for _ in 0..refill {
-                let (_, ipa, generation) = crate::trap::allocate_grant_compound(
-                    &custody,
-                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
-                )?;
-                let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
-                    carrier: Arc::downgrade(&custody),
-                    ipa,
-                    generation,
-                    length: carrick_el1_abi::COW_GRANT_SIZE,
-                    retained_owner: Default::default(),
-                });
-                custody
-                    .native_frame_backings
-                    .lock()
-                    .insert((ipa, generation), Arc::downgrade(&retained));
-                let tables = if split_tables == 0 {
-                    carrick_el1_abi::CowSplitTables::NONE
-                } else {
-                    stock
-                        .owner
-                        .reserve_native_cow_split_tables(
-                            &mut crate::fork_stock::fork_table_accounting(&custody),
-                            handle,
-                            root,
-                            ipa,
-                            split_tables,
-                        )
-                        .map_err(|_| stale())?
-                };
-                let physical = stock
-                    .owner
-                    .child_physical_mut(handle.mm(), root)
-                    .ok_or_else(|| stale())?;
-                let grants = physical.supplied.get_or_insert_with(|| {
-                    carrick_hal::physical_grants::NativePhysicalGrants::new(owner)
-                });
-                if grants.owner() != owner || grants.failed() || physical.rollback.failed() {
-                    return Err(stale());
-                }
-                let published =
-                    carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
-                        Arc::clone(&physical.rollback),
-                        Arc::clone(&inventory),
-                        [carrick_guest_arch::FrameGpa::new(ipa)],
-                        0,
-                        carrick_el1_abi::COW_GRANT_SIZE,
-                        owner,
-                        carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
-                    )
-                    .and_then(|staged| {
-                        grants.publish_cow(
-                            staged.with_backing(retained),
-                            pool,
-                            exclusion.proof(),
-                            tables,
-                        )
-                    });
-                if let Err(error) = published {
-                    if !tables.is_empty() {
-                        stock
-                            .owner
-                            .cancel_native_cow_split_tables(
-                                &mut crate::fork_stock::fork_table_accounting(&custody),
-                                handle,
-                                ipa,
-                            )
-                            .map_err(|_| stale())?;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        let supplied = pool
-            .ready(window.operation.mm.raw())
-            .any(|grant| grant.serves(split_tables));
-        drop(stock);
-        drop(exclusion);
-        drop(source);
-        self.complete(supplied)
     }
 
     fn supply_prepared(
@@ -1386,6 +960,435 @@ impl NativeService {
             );
         }
         Ok(effects)
+    }
+}
+
+impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
+    fn request(&self) -> ServiceRequest {
+        self.ticket.request()
+    }
+
+    /// The carrier delivered the completed instruction's owed work and
+    /// answers the request's own demand with `reply`. The syscall's result
+    /// remains exclusively in the ring continuation; a reply that does not
+    /// answer this request's demand is refused as stale.
+    fn acknowledge_work(
+        self,
+        reply: carrick_core_abi::service::CarrierWorkReply,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let carrick_core_abi::service::ServiceOperation::CarrierWork { demand, .. } =
+            self.request().operation
+        else {
+            return Err(stale());
+        };
+        let supplied = reply.supplied_for(demand).ok_or_else(stale)?;
+        self.complete(supplied)
+    }
+
+    fn slot(&self) -> carrick_sched_core::SlotId {
+        self.slot
+    }
+
+    /// Serve authenticated, retained entropy staging and publish its reply
+    /// before acknowledging the same ticket. The adapter owns RNG semantics.
+    fn serve_entropy(
+        mut self,
+        serve: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        if !matches!(
+            self.request().operation,
+            carrick_core_abi::service::ServiceOperation::Entropy { .. }
+        ) {
+            return Err(stale());
+        }
+        let record = self.exec_payload.as_mut().ok_or_else(stale)?;
+        if !serve(record.bytes_mut()) {
+            return Err(stale());
+        }
+        self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()))
+    }
+
+    /// Serve the ring-staged host-file record through the retained file
+    /// capability the request names. The reply is written before the ticket
+    /// completes; a refusal leaves no reply and answers counted ENOSYS.
+    fn serve_host_file(mut self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let request = self.request();
+        let carrick_core_abi::service::ServiceOperation::HostFile { capability, .. } =
+            request.operation
+        else {
+            return self.refuse();
+        };
+        let Ok(service) = self.custody.native_exec_services.resolve(capability) else {
+            return self.refuse_host_file();
+        };
+        let Some(record) = self.exec_payload.as_mut() else {
+            return Err(stale());
+        };
+        let operation =
+            match carrick_core_abi::host_file::HostFileRequestView::parse(record.bytes_mut()) {
+                Ok(view) => view.header().op,
+                Err(_) => return self.refuse_host_file(),
+            };
+        let executable = if operation == carrick_core_abi::host_file::HostFileOp::Readlinkat {
+            self.with_native_sources(|sources| sources.executable())
+                .flatten()
+        } else {
+            None
+        };
+        if operation == carrick_core_abi::host_file::HostFileOp::MapPrivate {
+            // The shared source owner handles retirements and writes ENOMEM at
+            // the bound before either ISA invokes the host file service.
+            let mut record = self.exec_payload.take().ok_or_else(stale)?;
+            let admitted = self
+                .with_native_sources(|sources| sources.prepare_private_mapping(record.bytes_mut()))
+                .ok_or_else(stale)?;
+            self.exec_payload = Some(record);
+            match admitted {
+                Err(_) => return self.refuse_host_file(),
+                Ok(false) => {
+                    return self
+                        .finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()));
+                }
+                Ok(true) => {}
+            }
+        }
+        let Some(record) = self.exec_payload.as_mut() else {
+            return Err(stale());
+        };
+        let served = service.serve_host_file(request, record.bytes_mut(), executable);
+        match served {
+            Ok(reply @ carrick_hal::fork_stock::NativeHostFileReply::HostReadyWait { .. }) => {
+                // No reply was written: the member waits on its own
+                // host-readiness queue and publishes the call's record again (#231).
+                let wait = reply
+                    .owner_wait(request.identity.birth.mm)
+                    .ok_or_else(stale)?;
+                self.finish_exec_ticket(|ticket| ticket.complete_wait(wait).map_err(|_| stale()))
+            }
+            Ok(carrick_hal::fork_stock::NativeHostFileReply::Replied(None)) => {
+                self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()))
+            }
+            Ok(carrick_hal::fork_stock::NativeHostFileReply::Replied(Some(source))) => {
+                // The reply names this source: it must be the caller's exact
+                // MM's before the ring can map it, or nothing is supplied.
+                let identity = source.identity();
+                if self
+                    .with_native_sources(|sources| sources.inherit(source))
+                    .is_none()
+                {
+                    return Err(stale());
+                }
+                let custody = Arc::clone(&self.custody);
+                let owner = request.identity.birth.mm;
+                let finished =
+                    self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()));
+                if finished.is_err() {
+                    // No ring owner received the reply: nothing will retire
+                    // this source, so it is released here.
+                    with_native_sources_of(&custody, owner, |sources| {
+                        sources.release(identity.handle(), identity.generation())
+                    });
+                }
+                finished
+            }
+            Err(carrick_hal::fork_stock::NativeHostFileRefused) => self.refuse_host_file(),
+        }
+    }
+
+    /// Resolve and run the retained exec service selected by the authenticated
+    /// request. The carrier's exec owner reserves the request's receipt at
+    /// claim, before any preparation. Preparation performs all fallible file
+    /// and loader work before publishing `Supplied`; the result remains
+    /// carrier-owned by that receipt and the exact birth/MM/execution/sequence.
+    fn prepare_exec(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let request = self.request();
+        let (capability, payload) = match request.operation {
+            carrick_core_abi::service::ServiceOperation::Exec {
+                capability,
+                payload: _,
+            } => (capability, self.exec_payload().ok_or_else(|| stale())?),
+            _ => return self.refuse(),
+        };
+        let (successor_mm, root_generation, manifest) = match self.reply.as_ref() {
+            Some(NativeServiceReply::Exec(manifest)) => {
+                // SAFETY: intake pinned the complete aligned ring-owned reply;
+                // request completion has not yet released that allocation.
+                let (successor_mm, root_generation) = unsafe { manifest.as_ref() }
+                    .proposal(request.identity)
+                    .ok_or_else(|| stale())?;
+                (successor_mm, root_generation, *manifest)
+            }
+            _ => return Err(stale()),
+        };
+        let receipt =
+            match self
+                .custody
+                .claim_native_exec(request.identity, successor_mm, root_generation)
+            {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    return self.finish_exec_failure(
+                        ServiceFailureCode::new(11).unwrap_or(ServiceFailureCode::MINIMUM),
+                    );
+                }
+            };
+        let refuse = |this: Self, failure: ServiceFailureCode| {
+            // Refused before the seal: the row retires and nothing past it
+            // was owed.
+            this.custody
+                .retire_native_exec(receipt, carrick_hal::exec_owner::ExecRetireReason::Refused);
+            this.finish_exec_failure(failure)
+        };
+        let service = match self.custody.native_exec_services.resolve(capability) {
+            Ok(service) => service,
+            Err(unrouted) => return refuse(self, unrouted),
+        };
+        match service.prepare(request, payload, successor_mm) {
+            Ok(prepared) => {
+                let prepared = match crate::trap::prepare_native_exec_successor(
+                    Arc::clone(&self.custody),
+                    prepared.into_parts(),
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        return refuse(
+                            self,
+                            ServiceFailureCode::new(12).unwrap_or(ServiceFailureCode::MINIMUM),
+                        );
+                    }
+                };
+                self.publish_exec_prepared(
+                    receipt,
+                    successor_mm,
+                    root_generation,
+                    manifest,
+                    prepared,
+                )
+            }
+            Err(failure) => refuse(self, failure),
+        }
+    }
+
+    /// Supply exact-MM physical COW stock; the ring owns fault policy and retry.
+    fn supply(
+        self,
+        deliver: for<'z> fn(
+            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            carrick_sched_core::Waker,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        use carrick_sched_core::spaces::notification::{
+            SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+        };
+        if let Some(selection) = self.cow {
+            use carrick_core_abi::service::ServiceFaultSupply;
+            use carrick_observability::probes::HvpatchNativeFaultPhase;
+            let (phase, window) = match selection {
+                ServiceFaultSupply::Cow(window) => (HvpatchNativeFaultPhase::Cow, window),
+                ServiceFaultSupply::Backing(window) => (HvpatchNativeFaultPhase::Backing, window),
+                ServiceFaultSupply::Prepared(window) => (HvpatchNativeFaultPhase::Backing, window),
+            };
+            carrick_observability::probes::hvpatch_native_fault_supply(
+                self.request().identity.birth.mm.mm().raw(),
+                self.request().identity.sequence.get(),
+                phase,
+                window.fault_page,
+                window.range.len(),
+            );
+        } else if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
+            self.request().operation
+        {
+            carrick_observability::probes::hvpatch_native_fault_supply(
+                self.request().identity.birth.mm.mm().raw(),
+                self.request().identity.sequence.get(),
+                carrick_observability::probes::HvpatchNativeFaultPhase::Unselected,
+                fault.address.raw() & !4095,
+                0,
+            );
+        }
+        let window = match self.cow {
+            Some(carrick_core_abi::service::ServiceFaultSupply::Cow(window)) => window,
+            Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)) => {
+                return self.supply_backing(window);
+            }
+            Some(carrick_core_abi::service::ServiceFaultSupply::Prepared(window)) => {
+                return self.supply_prepared(window);
+            }
+            None => return self.refuse(),
+        };
+        let custody = Arc::clone(&self.custody);
+        let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
+        let (_, zone) = stopped_records(
+            region,
+            carrick_guest_arch::CpuId::new(u32::from(self.slot.raw())),
+        )
+        .ok_or_else(|| stale())?;
+        let handle = self.request().identity.birth.mm;
+        let entry = zone
+            .space_entry(core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?)
+            .ok_or_else(|| stale())?;
+        let source = entry
+            .notifications(handle.incarnation())
+            .map_err(|_| stale())?;
+        use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
+        use carrick_sched_core::refusal::{
+            Attempt, ContentionSource, Refusal, ReleaseCause, Settled,
+        };
+        let access = SpaceAccess::notified(SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Function(deliver),
+        });
+        let index = zone.spaces.find(handle.mm().raw()).ok_or_else(|| stale())?;
+        let exclusion =
+            match source.contend(
+                || match access.try_exclude_editor(index, handle.mm().raw()) {
+                    Ok(exclusion) => Ok(exclusion),
+                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => Err(
+                        Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::Editor)),
+                    ),
+                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Stale) => {
+                        Err(Attempt::<()>::Settled(Settled::Invariant(
+                            carrick_sched_core::refusal::InvariantKind {
+                                domain: "native_service_exclusion",
+                                code: 1,
+                            },
+                        )))
+                    }
+                },
+            ) {
+                Ok(exclusion) => exclusion,
+                Err(Refusal::Contended(ticket)) => {
+                    // SAFETY: stopped_records borrowed this zone from the retained
+                    // custody that authenticated this service's exact carrier.
+                    let authority =
+                        unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
+                    let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
+                    return self.complete_wait(wait);
+                }
+                Err(Refusal::Invariant(_)) => return Err(stale()),
+                Err(Refusal::Guest(())) => return self.refuse(),
+            };
+        // Every exclusion settles the MM's COW completions, then its owed
+        // returns (#1369 slice 3, #1482 P0-3); a skipped or contended
+        // settlement leaves them owed.
+        super::settle_native_exclusion(&custody, exclusion.proof())?;
+        let pool = carrick_el1_abi::cow_grant_pool_host().ok_or_else(|| stale())?;
+        let mut stock = custody.fork_stock.lock();
+        if stock.owner.child_owner(handle.mm()) != Some(handle)
+            || stock.owner.is_quarantined(handle.mm())
+        {
+            return self.refuse();
+        }
+        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
+        let inventory = stock.inventory().ok_or_else(|| stale())?;
+        settle_native_cow_grants(&custody, &mut stock, handle, root, pool, exclusion.proof())?;
+        // A first write into an armed block needs one grant carrying its split
+        // tables (#2276); a page write refills table-less grants.
+        let split_tables = native_cow_fault_split(&custody, root, window.fault_page).unwrap_or(0);
+        let refill = if pool
+            .ready(handle.mm().raw())
+            .any(|grant| grant.serves(split_tables))
+        {
+            0
+        } else if split_tables == 0 {
+            carrick_hal::physical_grants::NativePhysicalGrants::<
+                crate::fork_stock::NativeFrameBacking,
+            >::REFILL_GRANTS
+        } else {
+            1
+        };
+        let owner = carrick_hal::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(handle.incarnation()),
+        };
+        {
+            for _ in 0..refill {
+                let (_, ipa, generation) = crate::trap::allocate_grant_compound(
+                    &custody,
+                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
+                )?;
+                let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
+                    carrier: Arc::downgrade(&custody),
+                    ipa,
+                    generation,
+                    length: carrick_el1_abi::COW_GRANT_SIZE,
+                    retained_owner: Default::default(),
+                });
+                custody
+                    .native_frame_backings
+                    .lock()
+                    .insert((ipa, generation), Arc::downgrade(&retained));
+                let tables = if split_tables == 0 {
+                    carrick_el1_abi::CowSplitTables::NONE
+                } else {
+                    stock
+                        .owner
+                        .reserve_native_cow_split_tables(
+                            &mut crate::fork_stock::fork_table_accounting(&custody),
+                            handle,
+                            root,
+                            ipa,
+                            split_tables,
+                        )
+                        .map_err(|_| stale())?
+                };
+                let physical = stock
+                    .owner
+                    .child_physical_mut(handle.mm(), root)
+                    .ok_or_else(|| stale())?;
+                let grants = physical.supplied.get_or_insert_with(|| {
+                    carrick_hal::physical_grants::NativePhysicalGrants::new(owner)
+                });
+                if grants.owner() != owner || grants.failed() || physical.rollback.failed() {
+                    return Err(stale());
+                }
+                let published =
+                    carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
+                        Arc::clone(&physical.rollback),
+                        Arc::clone(&inventory),
+                        [carrick_guest_arch::FrameGpa::new(ipa)],
+                        0,
+                        carrick_el1_abi::COW_GRANT_SIZE,
+                        owner,
+                        carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
+                    )
+                    .and_then(|staged| {
+                        grants.publish_cow(
+                            staged.with_backing(retained),
+                            pool,
+                            exclusion.proof(),
+                            tables,
+                        )
+                    });
+                if let Err(error) = published {
+                    if !tables.is_empty() {
+                        stock
+                            .owner
+                            .cancel_native_cow_split_tables(
+                                &mut crate::fork_stock::fork_table_accounting(&custody),
+                                handle,
+                                ipa,
+                            )
+                            .map_err(|_| stale())?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let supplied = pool
+            .ready(window.operation.mm.raw())
+            .any(|grant| grant.serves(split_tables));
+        drop(stock);
+        drop(exclusion);
+        drop(source);
+        self.complete(supplied)
     }
 }
 #[track_caller]
