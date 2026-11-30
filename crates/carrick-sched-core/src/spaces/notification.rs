@@ -452,16 +452,14 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
             unlocked,
             publications: [const { None }; SpaceWaitCause::RESOURCE.len()],
         };
+        // `Selection` holds no resource: its edge is published by
+        // `publish_selection_edge`, never by a resource's release.
+        debug_assert!(!causes.contains(&SpaceWaitCause::Selection));
         let tickets = SpaceWaitCause::RESOURCE
             .map(|cause| causes.contains(&cause).then(|| self.reserve(cause)));
         release.publications =
             release_notifications(tickets, || release.unlock(), venue.waker, &completion);
         drop(release);
-        // `Selection` holds no resource; a caller that names it gets its edge
-        // after the unlock, out of this frame.
-        if causes.contains(&SpaceWaitCause::Selection) {
-            self.publish_selection_edge(venue);
-        }
     }
 
     pub fn observe(&self, cause: SpaceWaitCause) -> ObjectWaitSnapshot {
@@ -1473,7 +1471,9 @@ mod tests {
     fn actual_resource_refusal_during_final_release_cannot_park_after_it() {
         use crate::object_wait::OperationToken;
         use std::sync::{Arc, Mutex};
-        for cause in SpaceWaitCause::ALL {
+        // `Selection` names no resource; its edge has its own publisher
+        // (`release_bound_selection`, `publish_selection_edge`).
+        for cause in SpaceWaitCause::RESOURCE {
             let zone: Arc<ZoneTables> = Arc::from(zone());
             let entry = admitted(&zone);
             let lease = entry.notifications(NonZeroU64::new(1).unwrap()).unwrap();
