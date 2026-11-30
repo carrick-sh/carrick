@@ -13,7 +13,8 @@ witness=fault_supply_never_covers_an_owed_return
 status=0
 run() {
     cargo test -q -p carrick-core --lib -- --exact "mm::reservation::root::tests::$witness" > /tmp/3312-mutant.log 2>&1 &&
-        cargo test -q -p carrick-el1 --lib -- owed_page_fault_settles_before_supply owed_terminal_refusals_are_broken_invariants >> /tmp/3312-mutant.log 2>&1
+        cargo test -q -p carrick-el1 --lib -- owed_page_fault_settles_before_supply owed_terminal_refusals_are_broken_invariants >> /tmp/3312-mutant.log 2>&1 &&
+        cargo test -q -p carrick-hal --lib -- holder_answer_follows_only_the_callers_own_settlement >> /tmp/3312-mutant.log 2>&1
 }
 mutant() {
     local name=$1 file=$2 from=$3 to=$4
@@ -59,6 +60,10 @@ mutant FE3 "$entry" "            SettlementProbe::Rerun => Ok(true)," "         
 mutant FE4 "$entry" "            SettlementProbe::Holder(_) => Ok(true)," "            SettlementProbe::Holder(_) => Ok(false),"
 # FE5: a gone MM reruns forever instead of being unavailable.
 mutant FE5 "$entry" "            SettlementProbe::Stale => Ok(false)," "            SettlementProbe::Stale => Ok(true),"
+hal=crates/carrick-hal/src/return_settlement.rs
+# HD1: the table drain (the only holder answer) runs whatever the caller's
+# own settlement answered.
+mutant HD1 "$hal" "            other => other.map(Into::into)," "            other => other.and_then(|_| venue.drain_table(mm, OwnSettled(()))),"
 mem=crates/carrick-el1/src/memory.rs
 # SW1: a live terminal is reported as an unreadable word.
 mutant SW1 "$mem" "            Self::LiveTerminal { .. } => BrokenReason::OwedReturnLiveTerminal," "            Self::LiveTerminal { .. } => BrokenReason::OwedReturnUnreadable,"

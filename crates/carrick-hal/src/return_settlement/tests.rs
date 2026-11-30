@@ -858,3 +858,78 @@ fn a_cow_proof_for_another_mm_settles_no_return() {
     assert!(backend.retirements.is_empty() && journal.log.borrow().is_empty());
     assert_eq!(journal.owed(), EXTENTS.to_vec());
 }
+
+/// #3312: a doorbell answers a holder wait only after the ringing MM's own
+/// returns settled. A fault or a user-memory transfer reruns on that answer
+/// without enrolling: it journals no return, so the shared table's other
+/// holders cannot refuse its rerun, and its own page is no longer owed.
+#[test]
+fn holder_answer_follows_only_the_callers_own_settlement() {
+    use carrick_core_abi::{HolderRefusal, SettlementClaim, SettlementDoorbellAnswer};
+    struct Venue {
+        own: SettlementDoorbellReply,
+        settles: u32,
+        drains: u32,
+        releases: u32,
+    }
+    let holder = HolderWait::new(
+        ReservationMm::new(MM + 1).unwrap(),
+        HolderRefusal::Reservations,
+        7,
+    );
+    impl SettlementDoorbellService for Venue {
+        type Error = ();
+        fn settle_own(&mut self, _: ReservationMm) -> Result<SettlementDoorbellReply, ()> {
+            self.settles += 1;
+            Ok(self.own)
+        }
+        fn drain_table(
+            &mut self,
+            _: ReservationMm,
+            _: OwnSettled,
+        ) -> Result<SettlementDoorbellAnswer, ()> {
+            self.drains += 1;
+            Ok(SettlementDoorbellAnswer::Holder(HolderWait::new(
+                ReservationMm::new(MM + 1).unwrap(),
+                HolderRefusal::Reservations,
+                7,
+            )))
+        }
+        fn release(&mut self, _: ReservationMm, _: SettlementClaim) -> Result<(), ()> {
+            self.releases += 1;
+            Ok(())
+        }
+    }
+    let mm = ReservationMm::new(MM).unwrap();
+    let claim = SettlementClaim::claim(0, 0, 0).unwrap();
+    for own in [
+        SettlementDoorbellReply::Settled,
+        SettlementDoorbellReply::Editor,
+        SettlementDoorbellReply::Reservations,
+        SettlementDoorbellReply::ForkLoanPending,
+        SettlementDoorbellReply::Stale,
+    ] {
+        let mut venue = Venue {
+            own,
+            settles: 0,
+            drains: 0,
+            releases: 0,
+        };
+        let answer = service_settlement_doorbell(&mut venue, mm, claim, true);
+        let settled = own == SettlementDoorbellReply::Settled;
+        assert_eq!(
+            answer,
+            Ok(if settled {
+                SettlementDoorbellAnswer::Holder(holder)
+            } else {
+                SettlementDoorbellAnswer::Own(own)
+            }),
+            "{own:?}"
+        );
+        assert_eq!(
+            (venue.settles, venue.drains, venue.releases),
+            (1, u32::from(settled), 1),
+            "{own:?}"
+        );
+    }
+}
