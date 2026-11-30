@@ -1316,6 +1316,15 @@ impl CowSupplyStep {
             }
             Self::Roots => broken(Broken::FaultSupplyNoRoots),
             Self::RootNoWaitSource => broken(Broken::FaultSupplyNoWaitSource),
+            // The on-CPU task uses its own installed MM's admitted root and
+            // notification incarnation. Final-MM teardown closes the space
+            // and waits for its installed CPUs to leave before retiring the
+            // root. Exec installs a successor MM before draining the old one,
+            // and fork rollback retires only an unpublished child. Root reuse
+            // requires retirement first. The fault also holds the space editor
+            // through selection, which excludes retirement of a bound root
+            // even if the gate closes. A Stale here violates that binding and
+            // ends the run with fatal reason 202 (FaultSupplyBroken).
             Self::RootRefused => broken(Broken::FaultSupplyRootRefused),
             Self::Carrier => broken(Broken::FaultSupplyNoCarrier),
             Self::Sequence => broken(Broken::FaultSupplySequenceExhausted),
