@@ -2670,8 +2670,6 @@ fn synthetic_proc_maps(ctx: &OpenContext<'_>) -> String {
 }
 
 fn render_proc_maps_from_regions(regions: &[GuestVma], brk_current: u64) -> String {
-    use std::fmt::Write as _;
-
     let mut sorted: Vec<_> = regions.iter().collect();
     sorted.sort_by_key(|region| region.start);
     let mut out = String::new();
@@ -2700,10 +2698,9 @@ fn render_proc_maps_from_regions(regions: &[GuestVma], brk_current: u64) -> Stri
             end = end.min(brk_current);
         }
         let end = end.div_ceil(PAGE) * PAGE;
-        writeln!(
-            out,
-            "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} {major:02x}:{minor:02x} {inode}                          {label}",
-        ).expect("writing to String");
+        out.push_str(&format!(
+            "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} {major:02x}:{minor:02x} {inode}                          {label}\n",
+        ));
     }
     out
 }
