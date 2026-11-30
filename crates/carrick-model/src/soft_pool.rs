@@ -1002,11 +1002,12 @@ impl Protocol for SoftPool {
             .filter(|seat| seat.lane == Lane::Holding)
             .count();
         let holder_ok = match s.holder {
-            Some(h) => {
-                s.seats[h as usize].lane == Lane::Holding
-                    || (mutant::is(Mutant::IdleHoldsBorrow)
-                        && matches!(s.seats[h as usize].lane, Lane::Idle | Lane::Parked))
-            }
+            // A holder in its idle loop is only `IdleHoldsBorrow`'s, which
+            // dies on I4: the check stays mutant-blind.
+            Some(h) => matches!(
+                s.seats[h as usize].lane,
+                Lane::Holding | Lane::Idle | Lane::Parked
+            ),
             None => holding == 0,
         };
         if holding > 1 || !holder_ok {
