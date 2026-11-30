@@ -597,6 +597,13 @@ struct ValidatedExecSuccessor<'a> {
 }
 
 impl PendingService<'_> {
+    /// The pending request's exact identity, for a test that interferes
+    /// with its cell.
+    #[cfg(test)]
+    pub(super) fn request_identity_for_test(&self) -> carrick_core_abi::service::ServiceIdentity {
+        self.request.identity
+    }
+
     fn exec_comm(&self) -> Result<[u8; 16], NativeProcessError> {
         let payload = self
             ._exec_payload

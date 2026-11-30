@@ -8464,6 +8464,43 @@ fn native_exec_successor_reaps_its_fork_child() {
 #[cfg(test)]
 #[test]
 fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
+    portal_wait_cancellation(false, false);
+}
+
+/// #3368 P1-3, the model's `CancelPairsOwnerTokenWithLink` (row R28): the
+/// owner holds a woken anonymous edit's replay token on its address space's
+/// `Editor` queue, and a `CarrierWork` service then waits on that same queue
+/// through the production portal owner wait. The record's census pairs the
+/// owner's token with the service's link (same queue, same incarnation), so
+/// `cancel_service` must ask the link's owner: under `SERVICE_PARK` the link
+/// is the service's. Before the P1-3 pairing a signal host-claimed the
+/// service's park as the owner's edit park (a `Signal`, then a terminal
+/// `Cancelled`, stored over the owner's handback). The service must be
+/// cancelled as a service, and the owner's token must stay installed on its
+/// own generation.
+#[cfg(test)]
+#[test]
+fn portal_wait_cancellation_leaves_the_owners_anonymous_edit() {
+    portal_wait_cancellation(true, false);
+}
+
+/// #3368 P1, the model's `ErrorDropsObligation` (row R15): the resumed
+/// service's follow-on fails (here its owner-wait finish meets a cell whose
+/// result another party already took: a broken invariant the lane
+/// quarantines). The
+/// resume minted the row's obligation before the follow-on ran, so the error
+/// must still discharge it once and leave through the run failure it names.
+/// Dropping the obligation on the error branch is the obligation's own
+/// fatal ("undischarged native service obligation") in every build, which
+/// replaces the follow-on's exact failure.
+#[cfg(test)]
+#[test]
+fn portal_wait_failed_follow_on_discharges_its_obligation() {
+    portal_wait_cancellation(false, true);
+}
+
+#[cfg(test)]
+fn portal_wait_cancellation(owner_edit: bool, broken_finish: bool) {
     use carrick_guest_arch::ProcessContext;
     let fixture = native_exec_fixture();
     let mut service = fixture.service();
@@ -8494,6 +8531,22 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
     let enrollment =
         carrick_core_abi::wait::PortalWaitEnrollment::for_owner(fixture.zone, handle, wait)
             .unwrap();
+    let owner_token = || {
+        carrick_sched_core::object_wait::OperationToken::anonymous_edit(enrollment.key())
+            .expect("the Editor queue is an anonymous-edit cause")
+    };
+    if owner_edit {
+        // The owner's woken anonymous edit: its replay token stays installed
+        // until the replayed call completes (W-anon's state).
+        // SAFETY: the fixture's driver owns the root's unlinked running record.
+        unsafe {
+            fixture
+                .zone
+                .record(fixture.record.id)
+                .restore_object_operation(owner_token())
+        }
+        .unwrap();
+    }
     let birth = BornInZoneSource {
         zone: fixture.zone,
         slot: fixture.slot,
@@ -8529,10 +8582,30 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
         fixture.zone.record(fixture.record.id).claim(),
         carrick_sched_core::Claim::Parked { .. }
     ));
+    if owner_edit {
+        // The precondition is real: the census pairs the owner's token with
+        // the service's link.
+        assert!(fixture.zone.record(fixture.record.id).service_parked());
+        assert!(
+            fixture
+                .zone
+                .record(fixture.record.id)
+                .object_wait_census()
+                .is_some_and(|census| census.is_anonymous_edit()),
+            "the service's link must pair with the owner's anonymous edit token"
+        );
+    }
     fixture
         .runtime
         .cancel_service(fixture.record, fixture.slot, &mut service)
         .unwrap();
+    assert!(
+        matches!(
+            fixture.zone.record(fixture.record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ) && fixture.zone.record(fixture.record.id).handback().is_none(),
+        "cancel_service took the service's link as the owner's anonymous edit park"
+    );
     assert_eq!(
         fixture
             .zone
@@ -8569,7 +8642,11 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
     // The wake ended the service's park by its link: the owner's handback
     // is not written (the model's WakeWritesOwnerHandback), and the woken
     // service waits for its native resume.
-    assert_eq!(fixture.zone.record(fixture.record.id).handback(), None);
+    assert_eq!(
+        fixture.zone.record(fixture.record.id).handback(),
+        None,
+        "the service's cancellation wrote the owner's handback"
+    );
     assert!(fixture.zone.record(fixture.record.id).service_parked());
     let selected = fixture
         .zone
@@ -8580,6 +8657,20 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
         selected.result, None,
         "the retained service owns its result"
     );
+    if broken_finish {
+        // Another party takes the committed result out of the cell.
+        let request = fixture
+            .runtime
+            .graph
+            .lock()
+            .service_wait(&fixture.record)
+            .unwrap()
+            .request_identity_for_test();
+        let identity = fixture.zone.record(fixture.record.id).identity();
+        // SAFETY: the real native owner retains this exact control allocation.
+        let control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+        control.service.finish_owner_wait(request).unwrap();
+    }
     // SAFETY: the selected native record is exclusively held by this fixture's driver.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
@@ -8595,10 +8686,37 @@ fn portal_wait_terminal_cancellation_resumes_exact_native_service_waiter() {
             &mut service,
         )
         .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    if broken_finish {
+        let failure = resumed.as_ref().err().map(|cause| cause.reason);
+        assert_eq!(
+            failure,
+            Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined),
+            "a resumed service's failed follow-on must leave through its own run failure"
+        );
+        return;
+    }
     assert!(
-        matches!(entry.resume_checkpoint(|_| Ok(None)).unwrap(), NativeResume::Returned(result) if result.raw() == 0x41),
+        matches!(resumed.unwrap(), NativeResume::Returned(result) if result.raw() == 0x41),
         "cancellation resumes the service and preserves its committed result"
     );
+    drop(entry);
+    if owner_edit {
+        // The service ended without touching the owner's slot: the edit's
+        // token is installed on its own generation, for its owner's replay.
+        let census = fixture
+            .zone
+            .record(fixture.record.id)
+            .object_wait_census()
+            .expect("the owner's anonymous edit token stays installed");
+        let token = owner_token();
+        assert_eq!(
+            (census.operation, census.operation_generation),
+            (token.index(), token.generation()),
+            "the owner's anonymous edit token must survive the service's cancellation"
+        );
+        assert!(!fixture.zone.record(fixture.record.id).service_parked());
+    }
 }
 
 #[cfg(test)]
