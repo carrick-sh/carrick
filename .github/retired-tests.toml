@@ -500,16 +500,16 @@ pr = 3404
 test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_runtime_projection_retains_one_exact_mm_binding"
 reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
 replaced_by = "carrick_aarch64::task_only::tests::task_only_runtime_projection_retains_one_exact_mm_binding"
-pr = 0
+pr = 3427
 
 [[retired]]
 test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_runtime_projection_slot_republishes_exec_replacement_exactly_once"
 reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
 replaced_by = "carrick_aarch64::task_only::tests::task_only_runtime_projection_slot_republishes_exec_replacement_exactly_once"
-pr = 0
+pr = 3427
 
 [[retired]]
 test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_projection_preflight_rejects_root_or_numeric_asid_drift"
 reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
 replaced_by = "carrick_aarch64::task_only::tests::task_only_projection_preflight_rejects_root_or_numeric_asid_drift"
-pr = 0
+pr = 3427
