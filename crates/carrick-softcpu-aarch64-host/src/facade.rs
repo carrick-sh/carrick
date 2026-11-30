@@ -34,7 +34,7 @@ use carrick_el1_abi::{
     MetadataExtent, MetadataExtentResolver, MetadataResolutionError, PinnedMetadataExtent,
     is_el1_stack_guard,
 };
-use carrick_guest_arch::FrameGpa;
+use carrick_guest_arch::{FrameGpa, Mpidr};
 use carrick_guest_mem::protections::MemoryProtections;
 use carrick_guest_mem::{
     Gpa, HostVa, LegacyProtectionRead, MemoryError, SharedFutexLocation, UserMemoryAuthority,
@@ -92,7 +92,6 @@ const DEFAULT_MAX_QUANTA_PER_EXIT: u64 = 400;
 /// The virtual counter counts nanoseconds since the vCPU's boot, so a
 /// counter value is directly a host duration from it.
 const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
-const MPIDR_AFF0_RES1: u64 = 0x8000_0000;
 const _: () = assert!(
     carrick_softcpu_aarch64::gic::VIRTUAL_TIMER_INTID == carrick_el1_abi::GIC_VTIMER_INTID,
     "the soft CPU's timer PPI is the one Carrick's EL1 acknowledges"
@@ -2412,9 +2411,13 @@ fn default_handoff_cache<C: CodeFootprint>() -> Option<DispatchCache<C>> {
     .then(|| DispatchCache::new(ResidencyBudget::for_owner(AARCH64_RESIDENCY)))
 }
 
-/// The `MPIDR_EL1` affinity of the vCPU seated in `slot`.
+/// The `MPIDR_EL1` affinity of the vCPU seated in `slot`: the one layout
+/// HVF's vCPUs use too, so an `ICC_SGI1R_EL1` target list reaches every
+/// slot the same way on both carriers.
 fn slot_mpidr(slot: u64) -> u64 {
-    MPIDR_AFF0_RES1 | slot
+    // `add_vcpu` seats at most `SOFT_VCPU_MEMBERS` slots, far below `u16::MAX`.
+    let slot = u16::try_from(slot).unwrap_or(u16::MAX);
+    Mpidr::for_index(slot).raw()
 }
 
 /// Build one soft vCPU's initial architectural state and GIC CPU interface
