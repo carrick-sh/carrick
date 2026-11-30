@@ -113,6 +113,26 @@ MUTANTS = {
             "                    seat.raise_sgi(intid);\n                    self.seat.raise_sgi(intid);\n",
         )
     ],
+    # #3392: a borrow does not record its thread, so the nesting check
+    # never fires and a re-borrow of the held arbiter waits for itself.
+    "M12": [
+        (
+            ARBITER,
+            "                self.holder_thread\n"
+            "                    .store(current_thread_token(), Ordering::Relaxed);\n",
+            "",
+        )
+    ],
+    # #3392: a release keeps its thread recorded, so the thread's next
+    # borrow of the same arbiter is refused as nesting.
+    "M13": [
+        (ARBITER, "        self.arbiter.holder_thread.store(0, Ordering::Relaxed);\n", ""),
+    ],
+    # #3392: the borrow guard becomes `Send`, so the recorded thread can
+    # drift from the thread that releases it.
+    "M14": [
+        (ARBITER, "    _thread: PhantomData<*const ()>,\n", "    _thread: PhantomData<()>,\n"),
+    ],
 }
 
 
