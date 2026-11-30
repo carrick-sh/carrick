@@ -5634,27 +5634,52 @@ fn native_exec_drains_a_sibling_parked_in_an_owned_read() {
 #[cfg(test)]
 #[test]
 fn arm_concurrent_native_exec_loser_is_killed_without_a_run_failure() {
-    concurrent_native_exec_loser_is_killed_without_a_run_failure_for::<
+    concurrent_native_exec_checkpoint_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words);
+    >(arm_words, ExecCheckpointScenario::Loser);
 }
 
 #[cfg(test)]
 #[test]
 fn concurrent_native_exec_loser_is_killed_without_a_run_failure() {
-    concurrent_native_exec_loser_is_killed_without_a_run_failure_for::<
+    concurrent_native_exec_checkpoint_for::<
         ParkedContextWords,
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
-    >(words);
+    >(words, ExecCheckpointScenario::Loser);
 }
 
 #[cfg(test)]
-fn concurrent_native_exec_loser_is_killed_without_a_run_failure_for<
+#[test]
+fn arm_concurrent_native_exec_with_mismatched_control_fails_run() {
+    concurrent_native_exec_checkpoint_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, ExecCheckpointScenario::MismatchedControl);
+}
+
+#[cfg(test)]
+#[test]
+fn x86_concurrent_native_exec_with_mismatched_control_fails_run() {
+    concurrent_native_exec_checkpoint_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words, ExecCheckpointScenario::MismatchedControl);
+}
+
+#[cfg(test)]
+enum ExecCheckpointScenario {
+    Loser,
+    MismatchedControl,
+}
+
+#[cfg(test)]
+fn concurrent_native_exec_checkpoint_for<
     C: ProcessContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
+    scenario: ExecCheckpointScenario,
 ) {
     let fixture = native_exec_fixture_for::<C, B>(make_words);
     let sibling = add_service_sibling(&fixture, None);
@@ -5784,7 +5809,27 @@ fn concurrent_native_exec_loser_is_killed_without_a_run_failure_for<
                 &mut sibling_service,
             )
             .unwrap();
-        let resumed = loser.resume_checkpoint(|_| panic!("loser reached user return"));
+        if matches!(scenario, ExecCheckpointScenario::MismatchedControl) {
+            {
+                let mut graph = fixture.runtime.graph.lock();
+                let pending = graph.pending.exit_mut(&loser.key).unwrap();
+                let PendingCloseOperation::Exec(exec) = &mut pending.operation else {
+                    panic!("winner did not publish its exec close");
+                };
+                // Name the selected record while keeping the winner's control.
+                exec.request.identity.birth.record = sibling.record;
+            }
+            let resumed = loser.resume_checkpoint(|_| Ok(None));
+            assert!(
+                matches!(resumed, Err(cause)
+                    if cause.reason == carrick_core_abi::NativeRunFailureReason::NativeStale),
+                "mismatched exec caller control must fail the run with NativeStale"
+            );
+            assert!(fixture.zone.live(sibling.record).is_some());
+            assert!(take_exec_cancellations().is_empty());
+            return;
+        }
+        let resumed = loser.resume_checkpoint(|_| Ok(None));
         if let Err(cause) = resumed {
             panic!("losing exec checkpoint must retire quietly: {cause:?}");
         }
