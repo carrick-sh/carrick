@@ -1143,6 +1143,13 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     /// Withdraw an unpublished CPU fault selection when admission aborts or
     /// closes before publishing its service request.
     fn cancel_copyout_fault(&self, _address: UserVa, _sequence: NonZeroU64) {}
+    /// This CPU's fault-selection lane: the portal slot the shared fault
+    /// policy publishes a selection to while the faulting thread still runs
+    /// here. ISA mechanics only (where the per-CPU portal lives). The shared
+    /// runtime moves a selection off it into the request's own reply slot
+    /// before park (#3393), so no service ever reads a CPU lane. Required:
+    /// a venue without a lane says `None` and can send no selected fault.
+    fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot>;
     /// Copy a completed syscall's output to the caller's user memory on the
     /// selected record's live address space, with EL0 permissions. The
     /// staging step already made the range writable (fault supply first), so
@@ -20241,6 +20248,9 @@ mod tests {
     }
 
     impl<'a> NativeProcessService<'a, ParkedContextWords> for FaultyPhysical<'a> {
+        fn fault_lane(&self) -> Option<&carrick_el1_abi::PortalGrantSlot> {
+            None
+        }
         fn vacate_terminal_space(
             &mut self,
             source: BornInZoneSource<'a, ParkedContextWords>,

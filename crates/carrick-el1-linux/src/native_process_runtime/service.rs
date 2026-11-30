@@ -2842,10 +2842,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     ))
                 }
             });
+        // A selected fault's request carries its own slot: its selection
+        // (#3393) and, for a backing supply, the reply.
         let mut reply = match operation {
-            ServiceOperation::Fault(fault)
-                if fault.cause.awaits_supply() && fault_sequence.is_some() =>
-            {
+            ServiceOperation::Fault(_) if fault_sequence.is_some() => {
                 Some(PendingServiceReply::Fault(
                     FallibleBox::<carrick_el1_abi::PortalGrantSlot>::try_reserve()?.zeroed(),
                 ))
@@ -2855,6 +2855,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             )),
             _ => None,
         };
+        // The selection leaves this CPU's lane with its request (#3393).
+        if let (Some(sequence), Some(PendingServiceReply::Fault(slot))) = (fault_sequence, &reply) {
+            let mm = self
+                .current
+                .mm
+                .key
+                .load(core::sync::atomic::Ordering::Acquire);
+            self.service
+                .fault_lane()
+                .and_then(|lane| lane.lane_selection(mm, sequence))
+                .and_then(|selection| selection.bind_into(slot))
+                .ok_or(NativeProcessError::Stale)?;
+        }
         self.service_phase = NativeServicePhase::Park;
         let owner_queue = owner_wait
             .map(|_| {
