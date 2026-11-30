@@ -5633,9 +5633,31 @@ fn native_exec_drains_a_sibling_parked_in_an_owned_read() {
 
 #[cfg(test)]
 #[test]
+fn arm_concurrent_native_exec_loser_is_killed_without_a_run_failure() {
+    concurrent_native_exec_loser_is_killed_without_a_run_failure_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
+#[cfg(test)]
+#[test]
 fn concurrent_native_exec_loser_is_killed_without_a_run_failure() {
-    let fixture = native_exec_fixture();
-    let sibling = add_exec_sibling(&fixture, false);
+    concurrent_native_exec_loser_is_killed_without_a_run_failure_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+fn concurrent_native_exec_loser_is_killed_without_a_run_failure_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_service_sibling(&fixture, None);
     assert!(take_exec_cancellations().is_empty());
 
     let root_source = BornInZoneSource {
@@ -5651,7 +5673,7 @@ fn concurrent_native_exec_loser_is_killed_without_a_run_failure() {
                 root_source,
                 fixture.task,
                 fixture.address,
-                &words(fixture.address),
+                &make_words(fixture.address),
                 &mut root_service,
             )
             .unwrap();
@@ -5681,7 +5703,7 @@ fn concurrent_native_exec_loser_is_killed_without_a_run_failure() {
                 sibling_source,
                 sibling.task,
                 fixture.address,
-                &words(fixture.address),
+                &make_words(fixture.address),
                 &mut sibling_service,
             )
             .unwrap();
@@ -5762,16 +5784,17 @@ fn concurrent_native_exec_loser_is_killed_without_a_run_failure() {
                 &mut sibling_service,
             )
             .unwrap();
-        assert!(matches!(
-            loser.resume_service(),
-            Some(Ok(NativeResume::NoPending))
-        ));
-        assert!(matches!(
-            loser.resume_pending_lifecycle(),
-            Some(LifecycleOutcome::Transferred { .. })
-        ));
+        let resumed = loser.resume_checkpoint(|_| panic!("loser reached user return"));
+        if let Err(cause) = resumed {
+            panic!("losing exec checkpoint must retire quietly: {cause:?}");
+        }
+        assert!(matches!(resumed, Ok(NativeResume::Left(None))));
         assert!(loser.take_run_failure().is_none());
     }
+    assert!(
+        fixture.zone.live(sibling.record).is_none(),
+        "losing exec record still registered"
+    );
     assert_eq!(take_exec_cancellations(), vec![172]);
 
     let resume_slot = [fixture.slot, sibling.slot]
