@@ -6,6 +6,10 @@ mod cpl0_inputs;
 #[path = "cpl0_budget.rs"]
 mod cpl0_budget;
 
+// The ring images' one size rule, shared with the EL1 image builder.
+#[path = "../carrick-el1-image/image_budget.rs"]
+mod image_budget;
+
 #[path = "cpl0_build.rs"]
 mod cpl0_build;
 

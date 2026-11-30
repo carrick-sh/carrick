@@ -10,6 +10,7 @@ use std::process::Command;
 
 use super::cpl0_budget::ImageBudget;
 use super::cpl0_inputs;
+use super::image_budget;
 
 /// What one build script needs from the shared recipe.
 pub struct Cpl0Consumer {
@@ -75,6 +76,10 @@ pub fn build_images(
     );
     println!(
         "cargo:rerun-if-changed={}cpl0_budget.rs",
+        consumer.shared_dir
+    );
+    println!(
+        "cargo:rerun-if-changed={}../carrick-el1-image/image_budget.rs",
         consumer.shared_dir
     );
     let target_dir = out.join("cpl0-target");
@@ -169,16 +174,24 @@ fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path::Path) -> 
     command
 }
 
-/// Print `image`'s loaded bytes against its supervisor extent, as the EL1
-/// image does (`EL1 image budget: ...`), so growth is visible before the
-/// link assert fails. The link assert stays the enforcement.
+/// Hold `image`'s loaded bytes to its supervisor extent less the ring image
+/// margin, the EL1 image's own rule (`image_budget.rs`, #3336), and print
+/// them as the EL1 image does (`EL1 image budget: ...`). The link assert
+/// stays the enforcement of the extent itself.
 fn report_budget(image: &str, elf: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let budget = ImageBudget::of(elf).ok_or_else(|| format!("{image}: not a CPL0 ELF64 image"))?;
-    println!(
-        "cargo:warning=CPL0 image budget ({image}): {} bytes loaded / {} bytes; {} bytes headroom",
+    let fit = image_budget::fit(
         budget.loaded,
         budget.extent,
-        budget.extent.saturating_sub(budget.loaded),
+        image_budget::RING_IMAGE_MARGIN,
+    )
+    .map_err(|error| format!("CPL0 image budget ({image}): {error}"))?;
+    println!(
+        "cargo:warning=CPL0 image budget ({image}): {} bytes loaded / {} bytes; {} bytes headroom (margin {})",
+        fit.loaded,
+        fit.capacity,
+        fit.headroom,
+        image_budget::RING_IMAGE_MARGIN,
     );
     Ok(())
 }

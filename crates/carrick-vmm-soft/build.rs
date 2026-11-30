@@ -8,6 +8,9 @@ mod cpl0_inputs;
 #[path = "../carrick-vmm-kvm/cpl0_budget.rs"]
 mod cpl0_budget;
 
+#[path = "../carrick-el1-image/image_budget.rs"]
+mod image_budget;
+
 #[path = "../carrick-vmm-kvm/cpl0_build.rs"]
 mod cpl0_build;
 
