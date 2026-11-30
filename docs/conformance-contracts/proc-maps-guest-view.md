@@ -18,3 +18,5 @@ into the vDSO image is follow-up work. File identity for general dynamic
 mappings, CPL0 run-root image publication, signed HVF verification, and a
 native arm64 Docker differential are outside the current evidence. The registered `procmaps` guest probe checks
 image metadata in a live parent and its child for the Docker differential.
+
+No work metric is bound for this fixture, so the contract claims no structural budget.
