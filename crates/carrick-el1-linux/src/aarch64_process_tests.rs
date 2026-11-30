@@ -12922,29 +12922,68 @@ fn arm_irq_service_before_a_parked_anonymous_edit_keeps_the_edit() {
         let mut irq = frame;
         irq.esr = 0;
         fixture.task.linux.mark_pending_host_work();
-        let operation = crate::dispatch::native_service_operation(
+        // The production exit chain (`arm_native_service_exit`): the
+        // decision classifies the IRQ, the entry admits the saved frame, and
+        // `begin_native_service` begins and settles the service.
+        let counters: &'static carrick_el1_abi::Counters =
+            Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+        let begin = match crate::dispatch::native_service_decision(
             &mut irq,
-            &fixture.task.linux,
+            &fixture.task,
             carrick_el1_abi::Action::Forward,
             crate::cow_resolver::FaultExit::default(),
-        )
-        .expect("an IRQ with host work pending is the exception's CarrierWork");
+            counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| None,
+        ) {
+            crate::dispatch::NativeServiceDecision::Begin(begin) => begin,
+            crate::dispatch::NativeServiceDecision::Decline => panic!("the IRQ was declined"),
+            crate::dispatch::NativeServiceDecision::Reply(result) => {
+                panic!("the IRQ was answered in ring: {result}")
+            }
+            crate::dispatch::NativeServiceDecision::Action(_) => {
+                panic!("the IRQ finished in ring")
+            }
+        };
         assert!(matches!(
-            operation,
-            carrick_core_abi::service::ServiceOperation::CarrierWork {
+            begin.operation,
+            Some(carrick_core_abi::service::ServiceOperation::CarrierWork {
                 entry: carrick_sched_core::object_wait::OwnerEntry::Exception,
                 ..
-            }
+            })
         ));
+        // Admission: the saved IRQ frame enters this root's registered
+        // owner. (`arm_native_service_entry` does the same through the
+        // image's global registry, which this fixture does not use.)
         let mut irq_context = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
-        let mut irq_cpu = crate::sched::FakeCpu::default();
-        crate::sched::ThreadCpu::save(&mut irq_cpu, &irq, &mut irq_context);
-        let mut entry = runtime
-            .enter(source, &fixture.task, irq_context, &mut service)
-            .unwrap();
-        let result = entry.begin_service(operation, None);
-        let phase = entry.native_service_phase();
-        let settled = entry.settle_service_exit(result);
+        crate::sched::ThreadCpu::save(
+            &mut crate::sched::FakeCpu::default(),
+            &irq,
+            &mut irq_context,
+        );
+        let (settled, phase) = {
+            let mut entry = runtime
+                .enter_registered(
+                    owner_registry,
+                    source,
+                    &fixture.task,
+                    fixture.address,
+                    &irq_context,
+                    &mut service,
+                )
+                .unwrap();
+            let settled = crate::dispatch::begin_native_service(
+                &mut entry,
+                irq.x[8],
+                begin,
+                None,
+                counters,
+                counters,
+                || None,
+            );
+            assert!(entry.take_run_failure().is_none());
+            settled
+        };
         let completion = crate::dispatch::native_service_completion(settled, phase);
         let shown = match &completion {
             Ok(_) => "Ok(<resume other than Left(None)>)".to_string(),
@@ -12957,8 +12996,6 @@ fn arm_irq_service_before_a_parked_anonymous_edit_keeps_the_edit() {
             ),
             "the IRQ's CarrierWork service must not quarantine the parked edit: {shown}"
         );
-        assert!(entry.take_run_failure().is_none());
-        drop(entry);
         // The service parked (`Left(None)`). The carrier completes its work
         // and wakes the member, and the member resumes the service.
         let service_key =
