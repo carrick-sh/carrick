@@ -10192,6 +10192,8 @@ enum AdapterRefusal {
     /// The production copy path selects a fault on its CPU's lane, then its
     /// admission meets this record's own retained wait (#3398 P0-3).
     SelectedDrain,
+    /// A selected copy's preparation is abandoned on terminal adapter failure.
+    SelectedFailure,
     /// A readiness set's host record, staged while its set's operation is
     /// retained, meets contention before publication (#1051).
     HostFileBusy,
@@ -10297,7 +10299,11 @@ fn retained_ipc_supply_for<
     let mut service = fixture.service();
     service.native_ipc = Some(shared.region());
     // The CPU lane the copy's fault policy selects on, and the page window.
-    let selected_lane = matches!(refusal, AdapterRefusal::SelectedDrain).then(|| {
+    let selected_lane = matches!(
+        refusal,
+        AdapterRefusal::SelectedDrain | AdapterRefusal::SelectedFailure
+    )
+    .then(|| {
         struct ResetTestFaultSlot;
         impl Drop for ResetTestFaultSlot {
             fn drop(&mut self) {
@@ -10313,9 +10319,14 @@ fn retained_ipc_supply_for<
             ])
             .unwrap()
         };
-        assert!(lane.publish_fault_selection(3, window(3)));
         set_test_fault_slot(Some((lane, mm)));
-        service.prepare_copy_error = Some(NativeProcessError::SupplySelected);
+        service.prepare_copy_error = Some(if matches!(refusal, AdapterRefusal::SelectedFailure) {
+            // The physical test venue publishes the selection itself.
+            NativeProcessError::NeedsSupply
+        } else {
+            assert!(lane.publish_fault_selection(3, window(3)));
+            NativeProcessError::SupplySelected
+        });
         (lane, mm, window, ResetTestFaultSlot)
     });
     let copy_request = carrick_core::mm::transaction::CopyoutRequest {
@@ -10362,6 +10373,22 @@ fn retained_ipc_supply_for<
             fixture.task.service_notice.take().unwrap().is_none(),
             "IPC frames must unwind before physical enrollment"
         );
+        if let (AdapterRefusal::SelectedFailure, Some((lane, mm, ..))) = (refusal, &selected_lane) {
+            assert!(lane.has_outstanding_for(*mm));
+            let preparation = entry.adapter_ready.as_ref().unwrap();
+            assert_eq!(preparation.identity, identity);
+            assert!(preparation.sequence.is_some());
+            assert!(matches!(
+                entry.settle_service_exit(Err(NativeProcessError::Fault)).unwrap(),
+                NativeResume::Returned(result) if result == SyscallResult::from_errno(carrick_syscall_abi::LINUX_EFAULT)
+            ));
+            assert!(entry.adapter_ready.is_none());
+            assert!(
+                !lane.has_outstanding_for(*mm),
+                "terminal adapter failure left its fault selection on the CPU lane"
+            );
+            return;
+        }
         let work = ServiceOperation::CarrierWork {
             entry: OwnerEntry::Syscall,
             demand: carrick_core_abi::service::CarrierDemand::Work,
@@ -11144,6 +11171,27 @@ fn arm_ipc_copy_selection_contention_withdraws_and_reselects() {
 #[test]
 fn x86_ipc_copy_selection_contention_withdraws_and_reselects() {
     retained_ipc_supply(true, false, false, AdapterRefusal::SelectedDrain);
+}
+
+#[cfg(test)]
+#[test]
+fn arm_ipc_copy_selection_abandon_withdraws() {
+    retained_ipc_supply_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_words,
+        false,
+        false,
+        false,
+        AdapterRefusal::SelectedFailure,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn x86_ipc_copy_selection_abandon_withdraws() {
+    retained_ipc_supply(false, false, false, AdapterRefusal::SelectedFailure);
 }
 
 #[cfg(test)]
