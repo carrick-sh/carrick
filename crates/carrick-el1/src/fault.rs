@@ -1860,7 +1860,9 @@ fn dispatch_classified_fault<
                             .slots
                             .grant(slot as usize)
                             .ok_or(CowSupplyStep::Slot)?;
-                        if grant.publish_cow_fault_selection(operation.sequence.get(), window) {
+                        if _editor.publish_selection(|| {
+                            grant.publish_cow_fault_selection(operation.sequence.get(), window)
+                        }) {
                             Ok(())
                         } else {
                             let (state, _, held) = grant.selection_snapshot();
@@ -2146,8 +2148,13 @@ fn dispatch_classified_fault<
                         .slots
                         .grant(slot as usize)
                         .ok_or(at(Step::InheritedSlot))?;
-                    return slot
-                        .publish_prepared_fault_selection(window.operation.sequence.get(), page)
+                    return editor
+                        .publish_selection(|| {
+                            slot.publish_prepared_fault_selection(
+                                window.operation.sequence.get(),
+                                page,
+                            )
+                        })
                         .then_some(())
                         .ok_or(at(Step::InheritedPublish));
                 }
@@ -2167,7 +2174,10 @@ fn dispatch_classified_fault<
                 }
             };
             let slot = owner.slots.grant(slot as usize).ok_or(at(Step::Slot))?;
-            slot.publish_fault_selection(window.operation.sequence.get(), window)
+            editor
+                .publish_selection(|| {
+                    slot.publish_fault_selection(window.operation.sequence.get(), window)
+                })
                 .then_some(())
                 .ok_or(at(Step::Publish))
         })();

@@ -55,14 +55,13 @@
 //!   reply, on host CPU `cpu`): it takes the exact selection once
 //!   (`selection_taken`). Anything else is `Stale`, a broken invariant.
 //! - **`Fork`** (the parent publication's selection gate,
-//!   `SpaceEntry::bound_selections` read beside the lanes): a fork of the MM
-//!   starts only when no selection of the MM is live, on a lane or in a
-//!   reply. The gate reads the lanes and the MM's bound-selection count,
-//!   which `Bind` raises and every reply exit (`Claim`, the reply's drop on
-//!   `Publish`'s yield, `Abandon`, `Cancel`) lowers exactly once. A gate that
-//!   finds one is not now: the fork enrols on the MM's selection release at
-//!   the epoch it read, probes once, and reruns. The release is published
-//!   when the count falls to zero and when a lane selection is withdrawn.
+//!   `SpaceEntry::bound_selections`): a fork of the MM starts only when no
+//!   selection of the MM is live, on a lane or in a reply. The model tests
+//!   the union of the lanes and reply count. In production, `Select` counts
+//!   the lane selection under the editor, `Bind` transfers that count, and
+//!   each exact lane or reply exit lowers it once and publishes a release.
+//!   The fork gate reads this count under the same editor and enrols on the
+//!   MM's selection release at the observed revision before it re-probes.
 //!
 //! Known bad constructions, each a seeded mutant that must die:
 //!

@@ -115,7 +115,17 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
                 .slots
                 .grant(usize::from(self.slot.raw()))
                 .ok_or(NativeProcessError::Stale)?;
-            if !slot.publish_fault_selection(window.operation.sequence.get(), window) {
+            let zone = carrick_x86_carrier::native_execution::source(self.slot).zone;
+            let access = Venue::space_access(zone, self.slot);
+            let mm = window.operation.mm.raw();
+            let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
+            let owner = NonZeroU64::MIN.saturating_add(u64::from(self.slot.raw()));
+            let editor = access
+                .try_begin_edit(index, mm, owner)
+                .ok_or(VenueRefusal::EditorHeld)?;
+            if !editor.publish_selection(|| {
+                slot.publish_fault_selection(window.operation.sequence.get(), window)
+            }) {
                 return Err(NativeProcessError::Busy.into());
             }
             // The shared service owner retains its reply across MM waits and

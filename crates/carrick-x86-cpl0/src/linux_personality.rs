@@ -1299,7 +1299,14 @@ fn supply_user_fault(
                 carrick_guest_arch::CpuId::new(binding.cpu_slot),
                 fault.address,
             );
-            match lease.settle() {
+            let settlement = lease.settle();
+            if matches!(
+                settlement,
+                carrick_el1_abi::CowSettlement::Taken | carrick_el1_abi::CowSettlement::Withdrawn
+            ) {
+                release_fault_selection(zone, slot, prepared_mm);
+            }
+            match settlement {
                 carrick_el1_abi::CowSettlement::Taken => {}
                 // The carrier met this MM's editor held on the other CPU and
                 // supplied nothing. Settling withdrew the selection; park on
@@ -1374,8 +1381,43 @@ fn supply_user_fault(
             let Some(grant_slot) = portal.grant(binding.cpu_slot as usize) else {
                 return UserFaultSupply::Unresolved(9);
             };
-            serve_selected_window(binding, task, fault, grant_slot, residency, &words)
+            let Some((sequence, _)) =
+                grant_slot.pending_fault_selection(mm_key, fault.address.raw())
+            else {
+                return UserFaultSupply::Unresolved(9);
+            };
+            let outcome =
+                serve_selected_window(binding, task, fault, grant_slot, residency, &words);
+            // The synchronous crossing consumes the selection or leaves the
+            // exact demand here for this lane to withdraw before it leaves.
+            if grant_slot
+                .pending_fault_selection(mm_key, fault.address.raw())
+                .is_some()
+                && !grant_slot.withdraw_native_demand(mm_key, sequence)
+            {
+                return UserFaultSupply::Unresolved(9);
+            }
+            release_fault_selection(zone, slot, prepared_mm);
+            outcome
         }
+    }
+}
+
+fn release_fault_selection(
+    zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
+    slot: carrick_sched_core::SlotId,
+    mm: core::num::NonZeroU64,
+) {
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    let venue = SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::El1 { slot },
+        deliver: SpaceWakeDelivery::Function(native_process::release),
+    };
+    if zone.release_bound_selection(mm, venue).is_err() {
+        carrick_el1_linux::dispatch::invalid_completion(
+            carrick_el1_linux::dispatch::NativeInvariant::EntryBinding,
+        );
     }
 }
 
@@ -1549,7 +1591,8 @@ fn serve_selected_window(
                 );
             }
             PublicationNextAction::RerunWith(fallback) => {
-                // One strictly smaller selection: the fault page alone.
+                // One strictly smaller selection under the same counted
+                // synchronous operation: the fault page alone.
                 let mut page = window;
                 page.range = fallback.range();
                 page.host_backing = match window.host_backing {

@@ -74,7 +74,12 @@ std::thread_local! {
 /// it, and that lane must name the same MM; otherwise this thread gets a
 /// lane of its own. No selected fault exists without one (#3393).
 #[cfg(test)]
-fn select_on_test_lane(mm: u64, address: UserVa) -> NativeProcessError {
+fn select_on_test_lane<C: ProcessContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    mm: u64,
+    address: UserVa,
+) -> NativeProcessError {
     let (lane, lane_mm) = TEST_FAULT_SLOT
         .with(core::cell::Cell::get)
         .unwrap_or_else(|| {
@@ -108,11 +113,28 @@ fn select_on_test_lane(mm: u64, address: UserVa) -> NativeProcessError {
         0,
     ])
     .expect("a page selection window is valid");
-    if lane.publish_fault_selection(sequence, window) {
+    if publish_test_fault_selection(zone, slot, lane, window) {
         NativeProcessError::SupplySelected
     } else {
         NativeProcessError::Busy
     }
+}
+
+#[cfg(test)]
+fn publish_test_fault_selection<C: ProcessContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    lane: &carrick_el1_abi::PortalGrantSlot,
+    window: carrick_el1_abi::PortalGrantWindow,
+) -> bool {
+    let mm = window.operation.mm.raw();
+    let access = crate::sched::object_wait::space_access(zone, slot);
+    let index = access.find(mm).expect("a faulting member has a live MM");
+    let owner = NonZeroU64::MIN.saturating_add(u64::from(slot.raw()));
+    access
+        .try_begin_edit(index, mm, owner)
+        .expect("the fixture MM editor is available")
+        .publish_selection(|| lane.publish_fault_selection(window.operation.sequence.get(), window))
 }
 
 /// The commit effects each exec settlement carried, in order (#2305).
@@ -713,15 +735,6 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         }
     }
     #[cfg(test)]
-    fn cancel_copyout_fault(&self, address: UserVa, sequence: NonZeroU64) {
-        if let Some((slot, mm)) = TEST_FAULT_SLOT.with(core::cell::Cell::get)
-            && let Some((generation, window)) = slot.pending_fault_selection(mm, address.raw())
-            && generation == sequence.get()
-        {
-            let _ = slot.cancel_fault_selection(window, generation);
-        }
-    }
-    #[cfg(test)]
     fn apply_fault_reply(
         &mut self,
         slot: &carrick_el1_abi::PortalGrantSlot,
@@ -773,7 +786,12 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             return Err(if error == NativeProcessError::NeedsSupply {
                 #[cfg(test)]
                 {
-                    select_on_test_lane(mm.mm.raw().get(), request.address)
+                    select_on_test_lane(
+                        self.zone,
+                        self.waker_slot,
+                        mm.mm.raw().get(),
+                        request.address,
+                    )
                 }
                 #[cfg(not(test))]
                 {
@@ -10324,7 +10342,12 @@ fn retained_ipc_supply_for<
             // The physical test venue publishes the selection itself.
             NativeProcessError::NeedsSupply
         } else {
-            assert!(lane.publish_fault_selection(3, window(3)));
+            assert!(publish_test_fault_selection(
+                fixture.zone,
+                fixture.slot,
+                lane,
+                window(3)
+            ));
             NativeProcessError::SupplySelected
         });
         (lane, mm, window, ResetTestFaultSlot)
@@ -10579,7 +10602,12 @@ fn retained_ipc_supply_for<
             if let Some((lane, _, window, _)) = &selected_lane {
                 // The re-dispatched operation's copy selects again, on the CPU
                 // it resumed on, with a fresh sequence.
-                assert!(lane.publish_fault_selection(5, window(5)));
+                assert!(publish_test_fault_selection(
+                    fixture.zone,
+                    fixture.slot,
+                    lane,
+                    window(5)
+                ));
                 assert!(matches!(
                     entry.prepare_owned_copyout(copy_request, retained),
                     carrick_core::mm::transaction::CopyoutPreparation::Suspended
