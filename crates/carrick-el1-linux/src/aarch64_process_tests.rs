@@ -14820,7 +14820,7 @@ fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_wake_handba
         carrick_sched_core::Handback::Timeout,
         carrick_sched_core::Handback::Woken,
     ] {
-        let (fixture, source, _sibling, target) = make_queued_handback_and_target_pair(kind);
+        let (fixture, source, sibling, target) = make_queued_handback_and_target_pair(kind);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = activate_target(source, &fixture.task, &target);
         }));
@@ -14834,6 +14834,11 @@ fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_wake_handba
         assert!(
             msg.contains("pending wake handback"),
             "unexpected panic message for {kind:?}: {msg:?}"
+        );
+        assert_eq!(
+            fixture.zone.record(sibling.record.id).handback(),
+            Some(kind),
+            "activate_target must panic before requeue_preempted overwrites {kind:?}"
         );
     }
 }

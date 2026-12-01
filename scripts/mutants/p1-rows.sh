@@ -290,6 +290,14 @@ mutant P15c-RestoreIgnoresServicePark $CW '    if rec.service_parked() {
 
 mutant Y1-YieldWritesOwnerHandback $LIB '        if !keep_owner_handback {' '        if true {' 'the service'"'"'s yield overwrote the interrupted poll'"'"'s handback' $WY1
 
+WY1B="aarch64_process_tests::native_ipc_wake_tests::serial_host_irq_preemption_before_an_interrupted_pipe_read_keeps_its_eintr"
+mutant Y1b-IrqPreemptWritesOwnerHandback $LIB '        let keep_owner_handback = rec.service_parked()
+            || (rec.has_object_operation()
+                && matches!(
+                    Handback::from_raw(rec.handback.load(Ordering::Acquire)),
+                    Some(Handback::Signal | Handback::Timeout)
+                ));' '        let keep_owner_handback = rec.service_parked();' 'ordinary IRQ preemption overwrote the interrupted read'"'"'s Signal handback' $WY1B
+
 mutant Y2-StealHandsOwnerResult $LIB '            _ if self.service_parked() => None,
 ' '' 'the retained service owns its result' $WY2
 
