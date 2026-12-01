@@ -1,0 +1,22 @@
+schema = "carrick.conformance-exemption.v1"
+base = "9cde76526752648a83ece505727e31ab0bdc46e2"
+head = "9fd666e8b1e8737119b164fac9ff6e3fd7cd7578"
+contracts = [
+  "kernel.el1.metadata-allocation",
+  "kernel.el1.stage1-publication",
+  "kernel.el1.thread-lifecycle",
+  "kernel.fork.stage1-image",
+  "kernel.memory.owner-wait",
+  "kernel.scheduler.runnable-progress",
+  "kernel.vcpu.vm-lifetime",
+  "process.exec.native-exe-link",
+  "process.native.arm-admission",
+  "process.native.terminal-child",
+]
+paths = [
+  "crates/carrick-aarch64/src/persistent.rs",
+  "crates/carrick-runtime/src/vcpu_loop/continuation/quantum.rs",
+  "crates/carrick-runtime/src/vcpu_loop/thread_lifecycle.rs",
+  "crates/carrick-vmm-hvf/src/metadata_grant.rs",
+]
+rationale = "#3439 is host-side carrier plumbing ahead of S3 soft-carrier hookup (#3368) and alters no guest-visible Linux behavior or work units. HVF remains the sole live Aarch64PersistentCarrier on main: CarrierMetadataAccess::guest_cow_settlement continues returning Some(CarrierGuestCowSettlement), and HvpatchTaskBinding::replacement_with_stage1_mm preserves the already-selected Aarch64BindingOps instead of reselecting the platform default. Both invariants are covered by unit witnesses in thread_lifecycle.rs and quantum.rs."
