@@ -288,9 +288,7 @@ mutant P15c-RestoreIgnoresServicePark $CW '    if rec.service_parked() {
     }
 ' '' 'a restore under a service park wrote the owner' $WP15
 
-mutant Y1-YieldWritesOwnerHandback $LIB '        // reads no handback (`switch_in_full` hands it `None`).
-        if !rec.service_parked() {' '        // reads no handback (`switch_in_full` hands it `None`).
-        if true {' 'the service'"'"'s yield overwrote the interrupted poll'"'"'s handback' $WY1
+mutant Y1-YieldWritesOwnerHandback $LIB '        if !keep_owner_handback {' '        if true {' 'the service'"'"'s yield overwrote the interrupted poll'"'"'s handback' $WY1
 
 mutant Y2-StealHandsOwnerResult $LIB '            _ if self.service_parked() => None,
 ' '' 'the retained service owns its result' $WY2

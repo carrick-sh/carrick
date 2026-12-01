@@ -6956,7 +6956,68 @@ mod host_tests {
             assert_eq!(zone.record(record).handback(), Some(kind));
         }
 
-        // Control: a plain `Woken` handback without an installed object
+        // Control 1: `Woken` WITH an installed object operation still resets
+        // to `Handback::Resumed` (only `Signal` and `Timeout` are preserved).
+        {
+            let zone = fixture(true);
+            let woken_op = allocate(&zone, 503);
+            assert!(zone.mark_native_owned(woken_op));
+            let woken_ref = zone.record_ref(woken_op);
+            assert!(
+                zone.requeue_preempted(SLOT, woken_op, &OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(woken_op));
+            let key = ObjectWaitKey::native_service(woken_ref).unwrap();
+            zone.bind_object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+            let op = OperationToken::new(u64::from(woken_op.raw()), 43).unwrap();
+            {
+                let queue = zone
+                    .object_wait(key, &SpinForever, &|owned| {
+                        let _ = owned.into_parts();
+                    })
+                    .unwrap();
+                assert!(
+                    queue
+                        .park_rechecked(queue.snapshot(), woken_op, op, || true)
+                        .is_ok()
+                );
+            }
+            assert_eq!(
+                zone.claim_for_host(
+                    woken_ref,
+                    None,
+                    Handback::Woken,
+                    &SpinForever,
+                    &|owned| {
+                        let _ = owned.into_parts();
+                    },
+                    &OwedPasses::new(),
+                ),
+                HostClaim::Claimed
+            );
+            assert!(
+                zone.place_native_handback(woken_ref, &OwedPasses::new())
+                    .is_some()
+            );
+            assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(woken_op));
+            assert!(zone.record(woken_op).has_object_operation());
+            assert_eq!(zone.record(woken_op).handback(), Some(Handback::Woken));
+            assert!(
+                zone.requeue_preempted(SLOT, woken_op, &OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(
+                zone.record(woken_op).handback(),
+                Some(Handback::Resumed),
+                "requeue_preempted must still clear Woken to Resumed even with an object op installed"
+            );
+        }
+
+        // Control 2: a plain `Woken` handback without an installed object
         // operation still resets to `Handback::Resumed` on `requeue_preempted`.
         let zone = fixture(true);
         let plain = allocate(&zone, 502);
