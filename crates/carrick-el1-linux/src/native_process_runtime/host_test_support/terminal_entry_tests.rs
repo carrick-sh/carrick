@@ -2618,7 +2618,12 @@ fn closing_before_fault_service_publication_withdraws_selection_for<
         1, mm, 2, 4, 4, 0x6000, 0x7000, 3, 0x6000, 0, 0, 0, 0,
     ])
     .unwrap();
-    assert!(slot.publish_fault_selection(3, window));
+    assert!(publish_test_fault_selection(
+        fixture.zone,
+        sibling.slot,
+        slot,
+        window
+    ));
     assert!(
         !slot.publish_fault_selection(4, next_window),
         "occupied grant slot must reject a new selection until withdrawn or taken"
@@ -2785,6 +2790,13 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
         "occupied grant slot must reject a new selection until withdrawn or taken"
     );
 
+    let space = fixture.zone.spaces.find(mm).unwrap();
+    assert_eq!(
+        fixture.zone.spaces.bound_selections(space),
+        1,
+        "the live lane selection is counted before admission"
+    );
+
     let member_key = member.key;
     let action = carrick_signal_core::policy::Action {
         disposition: carrick_signal_core::policy::Disposition::Handler(
@@ -2823,7 +2835,6 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
     );
     // #3422: the selection in the parked request's reply is counted on the
     // MM's space entry, which holds a fork of the MM back.
-    let space = fixture.zone.spaces.find(mm).unwrap();
     assert_eq!(
         fixture.zone.spaces.bound_selections(space),
         1,

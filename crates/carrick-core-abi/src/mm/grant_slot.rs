@@ -122,8 +122,9 @@ impl Drop for CowSelectionLease<'_> {
 #[must_use = "a lane selection must be bound into its request or withdrawn"]
 pub struct LaneFaultSelection<'a> {
     lane: &'a PortalGrantSlot,
-    mm: u64,
+    mm: NonZeroU64,
     sequence: NonZeroU64,
+    release: &'a dyn Fn(NonZeroU64),
 }
 
 impl Drop for LaneFaultSelection<'_> {
@@ -138,7 +139,12 @@ impl LaneFaultSelection<'_> {
     #[cold]
     #[inline(never)]
     fn withdraw(&self) {
-        let _ = self.lane.withdraw_lane_selection(self.mm, self.sequence);
+        if self
+            .lane
+            .withdraw_lane_selection(self.mm.get(), self.sequence)
+        {
+            (self.release)(self.mm);
+        }
     }
     pub fn sequence(&self) -> NonZeroU64 {
         self.sequence
@@ -301,7 +307,12 @@ impl PortalGrantSlot {
     }
     /// The selection this lane holds for `mm` stamped `sequence`, of any
     /// kind, as custody its request can take (see [`LaneFaultSelection`]).
-    pub fn lane_selection(&self, mm: u64, sequence: NonZeroU64) -> Option<LaneFaultSelection<'_>> {
+    pub fn lane_selection<'a>(
+        &'a self,
+        mm: NonZeroU64,
+        sequence: NonZeroU64,
+        release: &'a dyn Fn(NonZeroU64),
+    ) -> Option<LaneFaultSelection<'a>> {
         let state = self.state.load(Ordering::Acquire);
         let window = PortalGrantWindow::decode(core::array::from_fn(|i| {
             self.window[i].load(Ordering::Relaxed)
@@ -309,12 +320,13 @@ impl PortalGrantSlot {
         (matches!(state, 3 | 4 | Self::PREPARED_SELECTION_STATE)
             && self.fault_generation.load(Ordering::Relaxed) == sequence.get()
             && window.operation.sequence == sequence
-            && window.operation.mm.raw() == mm)
-            .then_some(LaneFaultSelection {
-                lane: self,
-                mm,
-                sequence,
-            })
+            && window.operation.mm.raw() == mm.get())
+        .then_some(LaneFaultSelection {
+            lane: self,
+            mm,
+            sequence,
+            release,
+        })
     }
     /// Withdraw this lane's exact selection for `mm` stamped `sequence`, of
     /// any kind it publishes (backing, COW or prepared), leaving the slot
@@ -333,7 +345,9 @@ impl PortalGrantSlot {
             && PortalGrantWindow::decode(core::array::from_fn(|i| {
                 self.window[i].load(Ordering::Relaxed)
             }))
-            .is_some_and(|window| window.operation.mm.raw() == mm);
+            .is_some_and(|window| {
+                window.operation.mm.raw() == mm && window.operation.sequence == sequence
+            });
         self.state
             .store(if exact { 0 } else { state }, Ordering::Release);
         exact
@@ -579,23 +593,12 @@ impl PortalGrantSlot {
             _ => None,
         }
     }
-    /// Withdraw exactly the demand stamped `request_generation` for `mm`, of
-    /// either kind, that this lane published and will not submit (admission
-    /// refused it, or the operation ended). A selection of another request
-    /// is left as it is. A COW demand left published would make every later
-    /// publication on this CPU meet an occupied slot (#2976).
+    /// Withdraw this MM's exact lane selection, including prepared backing.
+    /// Returns true only for the caller responsible for releasing its count.
+    #[must_use]
     pub fn withdraw_native_demand(&self, mm: u64, request_generation: u64) -> bool {
-        match self.pending_native_demand(mm) {
-            Some((generation, window, NativeDemand::Backing))
-                if generation == request_generation =>
-            {
-                self.cancel_fault_selection(window, generation)
-            }
-            Some((generation, window, NativeDemand::Cow)) if generation == request_generation => {
-                self.take_cow_fault_selection(window)
-            }
-            _ => false,
-        }
+        NonZeroU64::new(request_generation)
+            .is_some_and(|sequence| self.withdraw_lane_selection(mm, sequence))
     }
 
     pub fn pending_fault_selection(
@@ -892,8 +895,7 @@ mod layout_manifest {
     }
 
     /// #3398 review P2: an unbound lane selection is withdrawn on drop in
-    /// every selection state the lane publishes, prepared (state 5)
-    /// included; `withdraw_native_demand` reads states 3 and 4 only.
+    /// every selection state the lane publishes and releases its count.
     #[test]
     fn a_dropped_lane_selection_withdraws_every_kind() {
         let window =
@@ -908,10 +910,16 @@ mod layout_manifest {
             let slot = PortalGrantSlot::new();
             assert!(publish(&slot, 3, window));
             let state = slot.selection_snapshot().0;
+            let mm = NonZeroU64::new(77).unwrap();
+            let releases = core::cell::Cell::new(0);
             drop(
-                slot.lane_selection(77, sequence)
-                    .expect("the lane's own selection"),
+                slot.lane_selection(mm, sequence, &|released| {
+                    assert_eq!(released, mm);
+                    releases.set(releases.get() + 1);
+                })
+                .expect("the lane's own selection"),
             );
+            assert_eq!(releases.get(), 1);
             assert_eq!(
                 slot.selection_snapshot().0,
                 0,

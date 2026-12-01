@@ -1140,9 +1140,6 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
     ) -> Option<(carrick_guest_arch::FaultInfo, NonZeroU64)> {
         None
     }
-    /// Withdraw an unpublished CPU fault selection when admission aborts or
-    /// closes before publishing its service request.
-    fn cancel_copyout_fault(&self, _address: UserVa, _sequence: NonZeroU64) {}
     /// This CPU's fault-selection lane: the portal slot the shared fault
     /// policy publishes a selection to while the faulting thread still runs
     /// here. ISA mechanics only (where the per-CPU portal lives). The shared

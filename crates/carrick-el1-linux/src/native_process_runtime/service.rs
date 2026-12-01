@@ -1567,8 +1567,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     fn cancel_unpublished_fault(&self, operation: ServiceOperation, sequence: Option<NonZeroU64>) {
-        if let (ServiceOperation::Fault(fault), Some(sequence)) = (operation, sequence) {
-            self.service.cancel_copyout_fault(fault.address, sequence);
+        if let (ServiceOperation::Fault(_), Some(sequence)) = (operation, sequence) {
+            self.cancel_copyout_fault(sequence);
+        }
+    }
+
+    fn cancel_copyout_fault(&self, sequence: NonZeroU64) {
+        let mm = self
+            .current
+            .mm
+            .key
+            .load(core::sync::atomic::Ordering::Acquire);
+        if let Some(mm) = NonZeroU64::new(mm)
+            && self
+                .service
+                .fault_lane()
+                .is_some_and(|lane| lane.withdraw_native_demand(mm.get(), sequence.get()))
+        {
+            self.source.zone.release_selection(mm);
         }
     }
 
@@ -1587,8 +1603,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let mut graph = self.runtime.graph.lock();
             let Ok(task) = graph.owner.task_mut(self.key) else {
                 drop(graph);
-                if let SignalCopyDeferral::Supply { fault, sequence } = deferral {
-                    self.service.cancel_copyout_fault(fault.address, sequence);
+                if let SignalCopyDeferral::Supply { sequence, .. } = deferral {
+                    self.cancel_copyout_fault(sequence);
                 }
                 return Err(NativeProcessError::Stale);
             };
@@ -1607,8 +1623,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .flatten();
             let Some(expected_host) = expected_host else {
                 drop(graph);
-                if let SignalCopyDeferral::Supply { fault, sequence } = deferral {
-                    self.service.cancel_copyout_fault(fault.address, sequence);
+                if let SignalCopyDeferral::Supply { sequence, .. } = deferral {
+                    self.cancel_copyout_fault(sequence);
                 }
                 return Err(NativeProcessError::Stale);
             };
@@ -2980,20 +2996,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .key
                 .load(core::sync::atomic::Ordering::Acquire);
             let counted = core::num::NonZeroU64::new(mm).ok_or(NativeProcessError::Stale)?;
-            // Counted before the selection reaches the reply, so a fork gate
-            // that reads the count never misses it (#3422).
-            if !self.source.zone.spaces.bind_selection(mm) {
-                return Err(NativeProcessError::Stale);
-            }
+            // The lane's count moves with the selection. If binding fails,
+            // the lane guard releases it only if it withdraws the selection.
+            let release = |mm| reply.release.release_selection(mm);
             if self
                 .service
                 .fault_lane()
-                .and_then(|lane| lane.lane_selection(mm, sequence))
+                .and_then(|lane| lane.lane_selection(counted, sequence, &release))
                 .and_then(|selection| selection.bind_into(&reply.slot))
                 .is_none()
             {
-                // Nothing reached the reply: give the count back at once.
-                reply.release.release_selection(counted);
                 return Err(NativeProcessError::Stale);
             }
             reply.bound = Some((counted, sequence));

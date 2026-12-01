@@ -18,9 +18,8 @@ pub enum SpaceWaitCause {
     PendingEdit,
     Gate,
     Metadata,
-    /// A fault selection of the MM left its reply (the host took it, or the
-    /// ring dropped or withdrew it): a fork the MM's bound selections held
-    /// back re-probes (#3422).
+    /// A fault selection of the MM left its lane or reply. A fork waiting
+    /// on the MM's live selections re-probes (#3422).
     Selection,
 }
 impl SpaceWaitCause {
@@ -34,7 +33,7 @@ impl SpaceWaitCause {
         Self::Selection,
     ];
     /// The causes a held MM resource's release publishes: every cause but
-    /// `Selection`, which only a bound selection's exit publishes
+    /// `Selection`, which a live selection's exit publishes
     /// ([`ZoneTables::release_bound_selection`]) and a retirement's terminal
     /// edge. Kept apart so a resource release's frame does not grow.
     pub const RESOURCE: [Self; 6] = [
@@ -489,10 +488,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         })
     }
 
-    /// A bound fault selection of `mm` left its reply: the host took it, or
-    /// the ring withdrew or dropped it (#3422). Uncount it, then publish the
-    /// MM's `Selection` release, so a fork its count held back re-probes
-    /// once. The count falls before the revision moves: a fork that sampled
+    /// Uncount the selection that left `mm`'s lane or reply, then publish
+    /// the MM's `Selection` release so a waiting fork re-probes once. The count falls before the revision moves: a fork that sampled
     /// the revision and then read a nonzero count is woken by this publish.
     /// `Err` on an uncounted selection, a broken invariant.
     pub fn release_bound_selection(
