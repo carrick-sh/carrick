@@ -83,8 +83,12 @@ U7=arbiter::tests::a_host_fast_path_never_takes_a_borrow_a_queued_run_is_owed
 W10=a_cross_seat_sgi_reaches_its_target_before_the_writers_next_block
 W11=a_cross_seat_sgi_keeps_the_writers_exclusive_monitor
 W12=a_guest_sending_sgis_without_end_still_meets_its_block_bound
+W13=a_host_borrow_waits_at_most_quantum_plus_cap_blocks
+W14=a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off
+W15=a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park
+W16=soft_handoff_forced_probe_and_dtrace_script_are_wired
 
-for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 W10 W11 W12 D1 U1 U2 U3 U4 U5 U6 U7; do
+for w in W1 W2 W3 W3R W3P W4 W4B W5 W6 W7 W8 W9 W10 W11 W12 W13 W14 W15 W16 D1 U1 U2 U3 U4 U5 U6 U7; do
     run_baseline "baseline-$w" "${!w}"
 done
 
@@ -119,5 +123,9 @@ run_mutant M27 "$W10" "vCPU 0's next block ran only after its SGI reached vCPU 1
 run_mutant M28 "$W11" "store-exclusive succeeded across its SGI stop"
 run_mutant M29 "$W12" "the SGI loop outran its run's block bound"
 run_mutant M30 "$W12" "the run met its bound after exactly 16 blocks"
+run_mutant M31 "$W14" "every hand-off must grant a fresh"
+run_mutant M32 "$W15" "waking from WFI must grant a fresh"
+run_mutant M33 "$W14" "hand-offs must not end run() via budget"
+run_mutant M34 "$W16" "facade.rs must emit carrick_kernel::probes::soft_handoff_forced"
 # M23 and M24 die only on boot_probe's native-chain witnesses, which need
 # the aarch64 Linux host JIT: run them there with native-mutants.sh.
