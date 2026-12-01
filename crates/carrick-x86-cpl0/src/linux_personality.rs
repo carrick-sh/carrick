@@ -1383,19 +1383,19 @@ fn supply_user_fault(
             };
             crate::consume_selected_fault_supply(
                 grant_slot,
-                zone,
-                slot,
-                prepared_mm,
+                crate::SelectedFaultRelease {
+                    zone,
+                    slot,
+                    mm: prepared_mm,
+                    deliver: native_process::release,
+                },
                 fault.address.raw(),
-                native_process::release,
                 || serve_selected_window(binding, task, fault, grant_slot, residency, &words),
                 || UserFaultSupply::Unresolved(9),
             )
         }
     }
 }
-
-
 
 /// A served fault's settlement of its MM's copy-on-write completions.
 ///

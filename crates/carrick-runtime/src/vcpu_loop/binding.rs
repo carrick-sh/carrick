@@ -10575,7 +10575,10 @@ mod tests {
                 .kernel_graph()
                 .reserve_fork(
                     &root,
-                    carrick_kernel::kernel::ClonePlan::from_flags(carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::PIDFD).unwrap(),
+                    carrick_kernel::kernel::ClonePlan::from_flags(
+                        carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::PIDFD,
+                    )
+                    .unwrap(),
                     "owner-fork-wait-rollback-test".into(),
                     None,
                 )

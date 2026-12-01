@@ -9693,7 +9693,8 @@ mod transfer_service_tests {
         fn prepare_owner_fork_builder(
             &self,
             _request: &mut ProcessForkRequest,
-        ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError> {
+        ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+        {
             struct TestForkRetention {
                 settled: Arc<std::sync::Mutex<Vec<bool>>>,
             }
@@ -9727,7 +9728,8 @@ mod transfer_service_tests {
                 }
                 fn child_resolver(
                     &self,
-                ) -> Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync> {
+                ) -> Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>
+                {
                     Arc::new(UnmappedResolver)
                 }
                 fn settle(self: Box<Self>, committed: bool) -> Result<(), TrapError> {
@@ -9862,7 +9864,10 @@ mod transfer_service_tests {
             child_ttbr0: 0x3000_0000,
             root_slot_base: 0,
             root_slot_size: 0,
-            plan: carrick_hal::ForkProjectionPlan::OwnerCopied { parent_mm: 88, child_mm: 99 },
+            plan: carrick_hal::ForkProjectionPlan::OwnerCopied {
+                parent_mm: 88,
+                child_mm: 99,
+            },
             child_tid: ThreadId::from_guest_supplied_tid(2),
             forking_tid: ThreadId::from_guest_supplied_tid(1),
             table_arena_source: None,
