@@ -2355,18 +2355,30 @@ pub const fn production_boundary(action: Action) -> ProductionBoundary {
     }
 }
 
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub(crate) struct SelectedFaultRelease<'a> {
+    pub(crate) zone: &'a carrick_el1::memory::reservations::X86Cpl0Zone,
+    pub(crate) slot: carrick_sched_core::SlotId,
+    pub(crate) mm: core::num::NonZeroU64,
+    pub(crate) deliver: for<'z> fn(
+        &'z carrick_el1::memory::reservations::X86Cpl0Zone,
+        carrick_sched_core::Waker,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_sched_core::ParkedContextWords,
+        >,
+    ),
+}
 
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub(crate) fn consume_selected_fault_supply<O>(
     grant_slot: &carrick_el1_abi::PortalGrantSlot,
-    zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
-    slot: carrick_sched_core::SlotId,
-    prepared_mm: core::num::NonZeroU64,
+    release: SelectedFaultRelease<'_>,
     fault_va: u64,
-    deliver: for<'z> fn(&'z carrick_el1::memory::reservations::X86Cpl0Zone, carrick_sched_core::Waker, carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>),
     serve: impl FnOnce() -> O,
     unresolved: impl FnOnce() -> O,
 ) -> O {
-    let mm_key = prepared_mm.get();
+    let mm_key = release.mm.get();
     let Some((sequence, _)) = grant_slot
         .pending_fault_selection(mm_key, fault_va)
         .or_else(|| grant_slot.pending_prepared_fault_selection(mm_key, fault_va))
@@ -2386,15 +2398,23 @@ pub(crate) fn consume_selected_fault_supply<O>(
     {
         return unresolved();
     }
-    release_fault_selection(zone, slot, prepared_mm, deliver);
+    release_fault_selection(release.zone, release.slot, release.mm, release.deliver);
     outcome
 }
 
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub(crate) fn release_fault_selection(
     zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
     slot: carrick_sched_core::SlotId,
     mm: core::num::NonZeroU64,
-    deliver: for<'z> fn(&'z carrick_el1::memory::reservations::X86Cpl0Zone, carrick_sched_core::Waker, carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>),
+    deliver: for<'z> fn(
+        &'z carrick_el1::memory::reservations::X86Cpl0Zone,
+        carrick_sched_core::Waker,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_sched_core::ParkedContextWords,
+        >,
+    ),
 ) {
     use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
     let venue = SpaceReleaseVenue {
@@ -2421,7 +2441,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn inherited_prepared_fault_selection_clears_lane_and_bound_count() {
         extern crate alloc;
@@ -2430,7 +2449,15 @@ mod tests {
             PortalGrantSlot, PortalGrantWindow, PortalOperation, ReservationMm, ReservationRange,
         };
 
-        fn noop_wake<'z>(_z: &'z X86Cpl0Zone, _w: carrick_sched_core::Waker, _e: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>) {}
+        fn noop_wake<'z>(
+            _z: &'z X86Cpl0Zone,
+            _w: carrick_sched_core::Waker,
+            _e: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_sched_core::ParkedContextWords,
+            >,
+        ) {
+        }
 
         let layout = alloc::alloc::Layout::new::<X86Cpl0Zone>();
         // SAFETY: `X86Cpl0Zone` is zero-initializable for tests.
@@ -2440,7 +2467,10 @@ mod tests {
             alloc::boxed::Box::from_raw(ptr)
         };
         let mm = core::num::NonZeroU64::new(0x1234).unwrap();
-        let mm_index = zone.spaces.publish_closed(mm.get(), 0x1000, 0).expect("publish space");
+        let mm_index = zone
+            .spaces
+            .publish_closed(mm.get(), 0x1000, 0)
+            .expect("publish space");
         zone.spaces.open(mm_index);
         let slot_id = carrick_sched_core::SlotId::new(0);
         let editor = zone
@@ -2466,7 +2496,9 @@ mod tests {
         };
         let grant_slot = PortalGrantSlot::new();
         assert!(
-            editor.publish_selection(|| grant_slot.publish_prepared_fault_selection(sequence.get(), window)),
+            editor.publish_selection(
+                || grant_slot.publish_prepared_fault_selection(sequence.get(), window)
+            ),
             "publish inherited prepared fault selection"
         );
         drop(editor);
@@ -2474,15 +2506,20 @@ mod tests {
 
         let outcome = crate::consume_selected_fault_supply(
             &grant_slot,
-            &zone,
-            slot_id,
-            mm,
+            crate::SelectedFaultRelease {
+                zone: &zone,
+                slot: slot_id,
+                mm,
+                deliver: noop_wake,
+            },
             fault_va,
-            noop_wake,
             || 1_u32,
             || 9_u32,
         );
-        assert_eq!(outcome, 1, "expected serve outcome, got unresolved {outcome}");
+        assert_eq!(
+            outcome, 1,
+            "expected serve outcome, got unresolved {outcome}"
+        );
         assert!(
             grant_slot
                 .pending_prepared_fault_selection(mm.get(), fault_va)

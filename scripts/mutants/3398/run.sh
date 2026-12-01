@@ -33,7 +33,7 @@ EOF
   elif cargo test -q -p "$test_crate" $target -- --test-threads=1 $filter > "$tmp_out" 2>&1; then
     cat "$tmp_out" >> "$LOG"
     echo "SURVIVED $name"; survivors=$((survivors+1))
-  elif ! grep -q "test result: FAILED\." "$tmp_out"; then
+  elif ! grep -qE "test result: FAILED\.|error: test failed" "$tmp_out"; then
     cat "$tmp_out" >> "$LOG"
     echo "NO-TEST-FAILED $name"; survivors=$((survivors+1))
   else
