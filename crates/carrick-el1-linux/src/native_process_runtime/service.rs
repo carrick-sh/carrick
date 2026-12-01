@@ -1147,12 +1147,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             };
             if let Some(link) = link {
                 #[cfg(test)]
-                super::host_test_support::model_stop(
-                    carrick_model::service_park_view::ParkStop::Cancelled,
-                    self,
-                    record,
-                    Some(request.identity.sequence.get()),
-                );
+                if link.is_some_and(|l| queue.has_parked_service_link(l)) {
+                    super::host_test_support::model_stop(
+                        carrick_model::service_park_view::ParkStop::Cancelled,
+                        self,
+                        record,
+                        Some(request.identity.sequence.get()),
+                    );
+                }
                 // The service's own link, never the owner's slot: a member
                 // that has not linked yet has nothing to wake (cancellation
                 // is sticky in the cell).
@@ -1198,12 +1200,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 };
                 if let Some(link) = link {
                     #[cfg(test)]
-                    super::host_test_support::model_stop(
-                        carrick_model::service_park_view::ParkStop::Cancelled,
-                        self,
-                        record,
-                        Some(request.identity.sequence.get()),
-                    );
+                    if link.is_some_and(|l| queue.has_parked_service_link(l)) {
+                        super::host_test_support::model_stop(
+                            carrick_model::service_park_view::ParkStop::Cancelled,
+                            self,
+                            record,
+                            Some(request.identity.sequence.get()),
+                        );
+                    }
                     let passes = carrick_sched_core::OwedPasses::new();
                     let owned = link.and_then(|link| queue.wake_service_link(link, slot, &passes));
                     drop(queue);
@@ -1217,12 +1221,22 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 }
             } else {
                 #[cfg(test)]
-                super::host_test_support::model_stop(
-                    carrick_model::service_park_view::ParkStop::Cancelled,
-                    self,
-                    record,
-                    Some(request.identity.sequence.get()),
-                );
+                {
+                    let parked_link = self
+                        .graph
+                        .lock()
+                        .service_wait(&record)
+                        .filter(|pending| pending.request == request)
+                        .and_then(|pending| pending.link);
+                    if parked_link.is_some_and(|l| guard.has_parked_service_link(l)) {
+                        super::host_test_support::model_stop(
+                            carrick_model::service_park_view::ParkStop::Cancelled,
+                            self,
+                            record,
+                            Some(request.identity.sequence.get()),
+                        );
+                    }
+                }
                 guard
                     .notify_object(slot, &mut effects)
                     .map_err(|_| NativeFailure::Quarantined)?;
@@ -5352,6 +5366,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             })?;
         pending.request = next;
         pending.wait = Some(wait);
+        #[cfg(test)]
+        super::host_test_support::transfer_model_baseline(
+            self.runtime,
+            self.record,
+            request.identity.sequence.get(),
+            next.identity.sequence.get(),
+        );
         self.runtime
             .graph
             .lock()

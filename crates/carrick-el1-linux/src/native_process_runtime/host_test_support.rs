@@ -243,6 +243,22 @@ fn park_view<M: Clone, C: ProcessContext>(
 /// Run the model's check at `stop` for `record` without acquiring extra
 /// object-wait locks or delivering completions.
 #[cfg(test)]
+pub(super) fn transfer_model_baseline<M: Clone, C: ProcessContext>(
+    runtime: &NativeProcessRuntime<'_, M, C>,
+    record: RecordRef,
+    from_sequence: u64,
+    to_sequence: u64,
+) {
+    let runtime_id = std::ptr::from_ref(runtime) as usize;
+    let rec_id = record.id.raw();
+    let inc = record.incarnation;
+    let mut map = PARK_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = map.get(&(runtime_id, rec_id, inc, from_sequence)).copied() {
+        map.insert((runtime_id, rec_id, inc, to_sequence), found);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn model_stop<M: Clone, C: ProcessContext>(
     stop: carrick_model::service_park_view::ParkStop,
     runtime: &NativeProcessRuntime<'_, M, C>,
