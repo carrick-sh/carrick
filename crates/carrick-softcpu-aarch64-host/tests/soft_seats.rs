@@ -545,6 +545,7 @@ struct Seen {
     probed: Mutex<Option<u32>>,
     /// Optional block start PC to count executions of (`counted`) and its
     /// first contiguous streak before switching away (`first_streak`).
+    total_blocks: std::sync::atomic::AtomicU64,
     count_pc: std::sync::atomic::AtomicU64,
     counted: std::sync::atomic::AtomicU64,
     cur_streak: std::sync::atomic::AtomicU64,
@@ -600,6 +601,7 @@ impl ExecuteBlock for WatchExecutor {
         if switched {
             self.seen.switches.fetch_add(1, Ordering::AcqRel);
         }
+        self.seen.total_blocks.fetch_add(1, Ordering::AcqRel);
         let watched_pc = self.seen.count_pc.load(Ordering::Acquire);
         if watched_pc != 0 {
             if start == watched_pc {
@@ -1979,11 +1981,11 @@ fn a_host_borrow_waits_at_most_quantum_plus_cap_blocks() {
         let (tx, rx) = mpsc::channel();
         let seen_writer = Arc::clone(&seen);
         let writer = scope.spawn(move || {
-            let before = seen_writer.counted.load(Ordering::Acquire);
+            let before = seen_writer.total_blocks.load(Ordering::Acquire);
             let res = backend
                 .write_gpa(FLAG_WORD, &0u64.to_le_bytes())
                 .map_err(|e| format!("{e:?}"));
-            let after = seen_writer.counted.load(Ordering::Acquire);
+            let after = seen_writer.total_blocks.load(Ordering::Acquire);
             let _ = tx.send((res, before, after));
         });
         let (written, before, after) = rx.recv_timeout(DETECTOR).expect("host write finished");
@@ -2056,9 +2058,11 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
     );
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
     let streaks = seen.streaks.lock().unwrap().clone();
+    let h0 = engine.vcpu().handoff_census().handoffs;
     assert!(
-        streaks.len() >= 5,
-        "expected at least 5 completed streaks by vCPU 0, got {streaks:?}"
+        streaks.len() >= 5 && h0 <= streaks.len() as u64 + 1,
+        "every hand-off must grant a fresh {quantum}-block tenure: {h0} hand-offs across {} streaks ({streaks:?})",
+        streaks.len()
     );
     // Ignore streaks[0] (pre-first-handoff uncontended run) and verify every
     // subsequent post-handoff reacquisition runs at least a full `Q` blocks.
@@ -2115,21 +2119,24 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         let vcpu1 = &mut vcpu1;
         let second = scope.spawn(move || run_seat(vcpu1, stop1));
         let guard = seen.pcs.lock().unwrap();
-        let _ = seen
+        let (guard, wait_res) = seen
             .cv
             .wait_timeout_while(guard, DETECTOR, |_| {
                 !seen.first_streak_done.load(Ordering::Acquire)
             })
             .unwrap();
+        let timed_out = wait_res.timed_out();
+        drop(guard);
         stop.store(true, Ordering::Release);
         kick0.kick();
         kick1.kick();
-        (first.join().unwrap(), second.join().unwrap())
+        let runs = (first.join().unwrap(), second.join().unwrap());
+        assert!(
+            !timed_out,
+            "timed out waiting for vCPU 0's first post-WFI streak to hand off"
+        );
+        runs
     });
-    assert!(
-        seen.first_streak_done.load(Ordering::Acquire),
-        "timed out waiting for vCPU 0's first post-WFI streak to hand off"
-    );
     assert!(matches!(runs0.last, Ok(Aarch64Exit::Kicked)));
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
     assert!(
@@ -2149,26 +2156,46 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
 /// is well-formed and counts `carrick*:::soft-handoff-forced`.
 #[test]
 fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
+    let strip_comments = |src: &str| -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            rest = &rest[start + 2..];
+            if let Some(end) = rest.find("*/") {
+                rest = &rest[end + 2..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        out.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let facade = std::fs::read_to_string(manifest_dir.join("src/facade.rs")).expect("facade.rs");
-    let facade_code: String = facade
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
+    let facade_norm: String = strip_comments(&facade)
+        .split_whitespace()
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
+        .join(" ");
     assert!(
-        facade_code.contains("carrick_kernel::probes::soft_handoff_forced("),
-        "facade.rs must emit carrick_kernel::probes::soft_handoff_forced on forced hand-off"
+        facade_norm
+            .contains("self.handoffs.forced += 1; carrick_kernel::probes::soft_handoff_forced("),
+        "facade.rs must emit carrick_kernel::probes::soft_handoff_forced immediately on forced hand-off"
     );
     let script =
         std::fs::read_to_string(manifest_dir.join("../../scripts/dtrace/soft-handoff-forced.d"))
             .expect("soft-handoff-forced.d");
+    let script_code = strip_comments(&script);
     assert!(
-        script.contains("carrick*:::soft-handoff-forced"),
-        "soft-handoff-forced.d must count carrick*:::soft-handoff-forced"
+        script_code.contains("carrick*:::soft-handoff-forced"),
+        "soft-handoff-forced.d must have an active carrick*:::soft-handoff-forced probe clause"
     );
     for line in script.lines() {
         let trimmed = line.trim();
