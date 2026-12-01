@@ -1398,6 +1398,7 @@ dependencies = [
  "carrick-hal",
  "carrick-host",
  "carrick-mem",
+ "carrick-mmu-core",
  "carrick-personality-linux",
  "carrick-sched-core",
  "libc",

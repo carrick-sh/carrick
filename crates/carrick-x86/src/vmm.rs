@@ -383,6 +383,17 @@ pub trait X86Vmm: Sized + GuestVmBackend {
         None
     }
 
+    /// Read the live guest stage-1 terminal leaf for `va` through
+    /// [`carrick_mmu_core::x86::descriptor_txn::StableLeaf::read`] (#3369).
+    ///
+    /// Returns `Some(LeafRead::InFlight)` for a CPL0-staged relink leaf,
+    /// `Some(LeafRead::Settled(leaf))` for a settled terminal leaf, or `None`
+    /// when no live guest table walk is available or an intermediate table is
+    /// absent. The default returns `None`.
+    fn stable_leaf(&self, _va: u64) -> Option<carrick_guest_arch::LeafRead<SettledX86Leaf>> {
+        None
+    }
+
     /// Resolve one already-segmented syscall-buffer fragment to host memory.
     /// `va` is the guest virtual address and `gpa` is the live page-table
     /// translation selected by the engine. Most backends key their host slots by
@@ -854,4 +865,126 @@ pub trait X86Vcpu {
     /// Enable the HALT exit capability (`KVM_CAP`/`vm_set_capability`); a no-op
     /// where halt already exits.
     fn enable_halt_exit(&mut self) -> Result<(), TrapError>;
+}
+
+/// One settled x86-64 stage-1 terminal leaf read from live guest page tables
+/// through [`carrick_mmu_core::x86::descriptor_txn::StableLeaf::read`] (#3369).
+///
+/// Only [`read_live_stable_leaf`] constructs this type, so holding a
+/// `SettledX86Leaf` proves the terminal descriptor passed `StableLeaf::read`
+/// and carries its mapping span (4 KiB, 2 MiB, or 1 GiB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettledX86Leaf {
+    word: carrick_mmu_core::x86::descriptor_txn::LeafWord,
+    span_bytes: u64,
+}
+
+impl SettledX86Leaf {
+    /// The settled terminal descriptor word.
+    pub const fn word(self) -> carrick_mmu_core::x86::descriptor_txn::LeafWord {
+        self.word
+    }
+
+    /// The leaf's mapping span in bytes (4 KiB, 2 MiB, or 1 GiB).
+    pub const fn span_bytes(self) -> u64 {
+        self.span_bytes
+    }
+
+    /// Physical output GPA for `va` when the settled leaf is present.
+    pub const fn present_output(self, va: GuestVa) -> Option<Gpa> {
+        let raw = self.word.raw();
+        if raw & carrick_mmu_core::x86::descriptor_txn::PRESENT == 0 {
+            return None;
+        }
+        let offset_mask = self.span_bytes.saturating_sub(1);
+        let addr_mask = carrick_mmu_core::x86::descriptor_txn::ADDRESS & !offset_mask;
+        Some(Gpa::new((raw & addr_mask) | (va.raw() & offset_mask)))
+    }
+}
+
+struct ReadOnlyLiveWords<F>(F);
+
+impl<F: Fn(u64) -> Option<u64>> carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords
+    for ReadOnlyLiveWords<F>
+{
+    fn load(
+        &self,
+        pa: u64,
+    ) -> Result<u64, carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal> {
+        (self.0)(pa).ok_or(carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal::MissingTable)
+    }
+
+    fn compare_exchange(
+        &self,
+        _pa: u64,
+        _current: u64,
+        _new: u64,
+    ) -> Result<bool, carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal> {
+        Err(carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal::PermissionDenied)
+    }
+
+    fn store_unlinked(
+        &self,
+        _pa: u64,
+        _value: u64,
+    ) -> Result<(), carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal> {
+        Err(carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal::PermissionDenied)
+    }
+
+    fn publish_barrier(&self) {}
+
+    fn invalidate_range(&self, _va: u64, _len: u64) {}
+}
+
+/// Read one live 64-bit x86 page-table descriptor from a mapped guest-RAM
+/// host pointer using an acquire atomic load when 8-byte aligned.
+///
+/// # Safety
+/// `host` must point to 8 readable bytes of live guest RAM that remain valid
+/// for the duration of this call.
+pub unsafe fn load_live_descriptor_word(host: *const u8) -> u64 {
+    if (host as usize) & (core::mem::align_of::<u64>() - 1) == 0 {
+        // SAFETY: caller guarantees 8 valid readable bytes and alignment was checked.
+        unsafe {
+            std::sync::atomic::AtomicU64::from_ptr(host as *mut u64)
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    } else {
+        // SAFETY: caller guarantees 8 valid readable bytes.
+        unsafe { core::ptr::read_unaligned(host as *const u64) }
+    }
+}
+
+/// Walk the live guest x86-64 page tables rooted at `root` for `va` and
+/// classify the terminal leaf through
+/// [`carrick_mmu_core::x86::descriptor_txn::StableLeaf::read`].
+///
+/// Returns:
+/// - `Some(LeafRead::InFlight)` when the terminal leaf is a CPL0-staged relink leaf;
+/// - `Some(LeafRead::Settled(leaf))` when a settled terminal leaf is reached;
+/// - `None` when `root` is unaligned, `va` is non-canonical, or any intermediate
+///   table is absent/unmapped.
+pub fn read_live_stable_leaf<F>(
+    root: Gpa,
+    va: GuestVa,
+    load_word: F,
+) -> Option<carrick_guest_arch::LeafRead<SettledX86Leaf>>
+where
+    F: Fn(u64) -> Option<u64>,
+{
+    let root =
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(root.raw()))?;
+    let user_va = carrick_guest_arch::UserVa::new(va.raw());
+    let words = ReadOnlyLiveWords(load_word);
+    let (entry, span_bytes) =
+        carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(&words, root, user_va)
+            .ok()?;
+    Some(
+        match carrick_mmu_core::x86::descriptor_txn::StableLeaf::read(entry) {
+            carrick_guest_arch::LeafRead::InFlight => carrick_guest_arch::LeafRead::InFlight,
+            carrick_guest_arch::LeafRead::Settled(word) => {
+                carrick_guest_arch::LeafRead::Settled(SettledX86Leaf { word, span_bytes })
+            }
+        },
+    )
 }
