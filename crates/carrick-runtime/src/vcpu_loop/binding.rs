@@ -1018,11 +1018,11 @@ where
                 // the init's displaced continuation as on a refused exec.
                 self.finish_control_quantum(engine, control, deferred_resume_blocked)
             }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             (quiesce::PreparedInProcessFork::Complete(Some(value)), frame) => {
                 if frame.is_some() {
                     self.state.complete_returned(engine, &self.kernel, value)?;
                 }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if frame.is_none() {
                     return self.finish_control_quantum(engine, control, deferred_resume_blocked);
                 }
@@ -10571,13 +10571,45 @@ mod tests {
             let mut control =
                 executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
             control.binding = Some(&binding);
+            let reservation = process
+                .kernel_graph()
+                .reserve_fork(
+                    &root,
+                    carrick_kernel::kernel::ClonePlan::from_flags(carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::PIDFD).unwrap(),
+                    "owner-fork-wait-rollback-test".into(),
+                    None,
+                )
+                .unwrap();
+            let mut prepared_fork = reservation
+                .prepare_shared_mm(carrick_hal::ThreadId::from_guest_supplied_tid(42))
+                .unwrap();
+            let child_key = prepared_fork.child_key();
+            let installed_pidfd = kernel
+                .dispatcher
+                .install_reserved_hvpatch_child_pidfd(&root, &mut prepared_fork)
+                .unwrap();
+            assert_eq!(root.resources().files().slot_count(), 1);
+            let prepared = quiesce::rollback_and_settle_fork_prepare_error(
+                &kernel,
+                &root,
+                Some(installed_pidfd),
+                child_key,
+                RuntimeError::Trap(carrick_hal::TrapError::OwnerForkWait(wait)),
+            )
+            .unwrap();
+            assert_eq!(
+                root.resources().files().slot_count(),
+                0,
+                "OwnerForkWait must roll back reserved pidfd"
+            );
+            drop(prepared_fork);
             let parked = job
                 .complete_persistent_process_fork(
                     &mut engine,
                     &mut control,
                     Some(frame),
                     None,
-                    quiesce::PreparedInProcessFork::ParkOnOwner(wait),
+                    prepared,
                 )
                 .unwrap();
             let executor::ExecutorExit::BlockedContinuation {
@@ -10652,6 +10684,24 @@ mod tests {
             assert!(
                 engine.completed_syscalls.is_empty(),
                 "retry must never return EAGAIN"
+            );
+            let completed = job
+                .complete_persistent_process_fork(
+                    &mut engine,
+                    &mut control,
+                    Some(frame),
+                    None,
+                    quiesce::PreparedInProcessFork::Complete(Some(42)),
+                )
+                .unwrap();
+            assert!(
+                matches!(completed, executor::ExecutorExit::Syscall),
+                "retried owner fork must complete syscall: {completed:?}"
+            );
+            assert_eq!(
+                engine.completed_syscalls.last().copied(),
+                Some(42),
+                "retried owner fork must publish child pid"
             );
             resumed
                 .restore_lease(control.submission.take_execution_lease().unwrap())

@@ -9360,6 +9360,7 @@ mod transfer_service_tests {
         ttbr0: u64,
         fail_restore: bool,
         owner_wait: Option<(carrick_el1_abi::PortalWaitCause, u64)>,
+        owner_fork_wait: Option<carrick_el1_abi::PortalOwnerWait>,
     }
     impl Aarch64Vcpu for Cpu {
         fn mailbox_slot(&self) -> Option<usize> {
@@ -9426,6 +9427,35 @@ mod transfer_service_tests {
         fn run(&mut self) -> Result<Aarch64Exit, TrapError> {
             self.runs += 1;
             let pc = self.get_reg(Reg::Pc)?;
+            if let Some(wait) = self.owner_fork_wait {
+                let frame_va = self.get_reg(Reg::X(0))?;
+                let offset = frame_va
+                    .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
+                    .expect("service frame belongs to the installed EL1 region");
+                let region_ptr = carrick_el1_abi::get_el1_region_host_ptr();
+                let frame_ptr = (region_ptr + offset as usize) as *mut carrick_el1_abi::TrapFrame;
+                let mut frame = unsafe { frame_ptr.read_volatile() };
+                if frame.esr == carrick_el1_abi::MM_PORTAL_BIND_ESR {
+                    frame.x[0] = 0;
+                    frame.x[3] = wait.handle().incarnation().get();
+                    frame.x[4] = 1;
+                    frame.x[5] = 1;
+                    unsafe { frame_ptr.write_volatile(frame) };
+                    return Ok(Aarch64Exit::MaintenanceDone);
+                }
+                if frame.esr == carrick_el1_abi::MM_PORTAL_FORK_ESR {
+                    let slots = unsafe {
+                        &*((region_ptr + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                            as *const carrick_el1_abi::MmPortalSlots)
+                    };
+                    let slot = slots.fork(0).expect("fork slot 0");
+                    let service = slot.claim().expect("pending fork service");
+                    assert!(service.complete_wait(wait));
+                    frame.x[0] = 11;
+                    unsafe { frame_ptr.write_volatile(frame) };
+                    return Ok(Aarch64Exit::MaintenanceDone);
+                }
+            }
             if let Some((cause, revision)) = self.owner_wait {
                 let frame_va = self.get_reg(Reg::X(0))?;
                 let offset = frame_va
@@ -9476,6 +9506,7 @@ mod transfer_service_tests {
         /// Every backing read `(va, ipa)`; each reads `len` bytes of
         /// `CORE_BACKING_BYTE`.
         translated_reads: std::sync::Mutex<Vec<(u64, u64)>>,
+        fork_settled: Arc<std::sync::Mutex<Vec<bool>>>,
     }
     const CORE_BACKING_BYTE: u8 = 0x5a;
 
@@ -9659,6 +9690,55 @@ mod transfer_service_tests {
         fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
             panic!("unused backend method")
         }
+        fn prepare_owner_fork_builder(
+            &self,
+            _request: &mut ProcessForkRequest,
+        ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError> {
+            struct TestForkRetention {
+                settled: Arc<std::sync::Mutex<Vec<bool>>>,
+            }
+            impl crate::fork::ForkCustody for TestForkRetention {
+                type Retention = Box<dyn Send>;
+                fn retain(
+                    &self,
+                    _request: carrick_el1_abi::PortalForkRequest,
+                    _selected: carrick_el1_abi::PortalForkCustody,
+                ) -> Result<Option<Self::Retention>, TrapError> {
+                    unreachable!("no pins retained when fork waits")
+                }
+            }
+            impl crate::fork::PhysicalForkBuilder<()> for TestForkRetention {
+                fn child_tables(&self) -> carrick_el1_abi::PortalForkTableArena {
+                    carrick_el1_abi::PortalForkTableArena::new(0x1000_0000, 0x20_0000).unwrap()
+                }
+                fn kernel_control_ipa(&self) -> u64 {
+                    0x2000_0000
+                }
+                fn carrier(&self) -> core::num::NonZeroU64 {
+                    core::num::NonZeroU64::MIN
+                }
+                fn consume_owner_fork_completion(
+                    &mut self,
+                    _request: &ProcessForkRequest,
+                    _completion: carrick_el1_abi::PortalForkCompletion,
+                    _selected: &[carrick_el1_abi::PortalForkCustody],
+                ) -> Result<(), TrapError> {
+                    unreachable!("no completion consumed when fork waits")
+                }
+                fn child_resolver(
+                    &self,
+                ) -> Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync> {
+                    Arc::new(UnmappedResolver)
+                }
+                fn settle(self: Box<Self>, committed: bool) -> Result<(), TrapError> {
+                    self.settled.lock().unwrap().push(committed);
+                    Ok(())
+                }
+            }
+            Ok(Box::new(TestForkRetention {
+                settled: Arc::clone(&self.fork_settled),
+            }))
+        }
     }
     /// #3232 site 1: core capture holds the crashing MM's exclusion, and a
     /// relink holds that exact-MM editor from its `Relink` to its
@@ -9726,6 +9806,7 @@ mod transfer_service_tests {
                 ttbr0: 0x7000_0080_0000_0000,
                 fail_restore: false,
                 owner_wait: None,
+                owner_fork_wait: None,
             },
             Stage1Authority::new(),
             UserMemoryAuthority::from_legacy(Arc::new(MemoryProtections::default())),
@@ -9733,6 +9814,72 @@ mod transfer_service_tests {
             0,
             0,
         )
+    }
+
+    // Installs the shared ABI region pointer; must run on the serial host lane.
+    #[test]
+    fn serial_host_owner_fork_wait_settles_physical_retention_false() {
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let region_ptr = region.as_mut_ptr() as usize;
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
+        carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
+
+        let (authority, _publisher) = crate::stage1_authority::tests::boot_root_fixture(
+            0x9b_4000_0000,
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+        );
+        let mut engine = engine_fixture();
+        engine.page_tables = authority;
+        let handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                core::num::NonZeroU64::MIN,
+                carrick_el1_abi::ReservationMm::new(88).unwrap(),
+                core::num::NonZeroU64::new(3).unwrap(),
+            )
+        };
+        // SAFETY: VM-free fixture; `handle` was constructed for MM 88 above.
+        let wait = unsafe {
+            carrick_el1_abi::PortalOwnerWait::from_owner(
+                handle,
+                carrick_el1_abi::PortalWaitCause::Selection,
+                19,
+            )
+        };
+        engine.vcpu.borrow_mut().owner_fork_wait = Some(wait);
+
+        let request = ProcessForkRequest {
+            entry: carrick_hal::GuestEntryRegs {
+                return_value: 0,
+                stack: None,
+                tls: None,
+            },
+            child_ttbr0: 0x3000_0000,
+            root_slot_base: 0,
+            root_slot_size: 0,
+            plan: carrick_hal::ForkProjectionPlan::OwnerCopied { parent_mm: 88, child_mm: 99 },
+            child_tid: ThreadId::from_guest_supplied_tid(2),
+            forking_tid: ThreadId::from_guest_supplied_tid(1),
+            table_arena_source: None,
+        };
+        let err = match engine.build_owner_process_spec(request) {
+            Ok(_) => panic!("owner fork wait must abort spec build"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, TrapError::OwnerForkWait(got) if got == wait),
+            "expected OwnerForkWait({wait:?}), got {err:?}"
+        );
+        assert_eq!(
+            engine.vm.fork_settled.lock().unwrap().as_slice(),
+            &[false],
+            "OwnerForkWait must settle physical retention with committed=false"
+        );
     }
 
     // Installs the shared ABI region pointer; must run on the serial host lane.
@@ -10054,6 +10201,7 @@ mod transfer_service_tests {
                 ttbr0: 0x7000_0080_0000_0000,
                 fail_restore: true,
                 owner_wait: None,
+                owner_fork_wait: None,
             };
             let result = run_el1_service_effect_on(&mut cpu, 0x1000, 0x3000, true, &mut || false);
             assert!(result.is_err());
@@ -10084,6 +10232,7 @@ mod transfer_service_tests {
             ttbr0: original,
             fail_restore: false,
             owner_wait: None,
+            owner_fork_wait: None,
         };
         let root = carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
             carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
@@ -10112,6 +10261,7 @@ mod transfer_service_tests {
                 ttbr0: 0x7000_0080_0000_0000,
                 fail_restore: false,
                 owner_wait: None,
+                owner_fork_wait: None,
             };
             let mut regs: Vec<_> = (0..31).map(Reg::X).collect();
             regs.extend([Reg::Pc, Reg::Pstate, Reg::ElrEl1, Reg::SpsrEl1, Reg::SpEl1]);

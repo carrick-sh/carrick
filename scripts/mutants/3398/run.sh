@@ -26,11 +26,21 @@ if s.count(old) != 1:
 open(path, 'w').write(s.replace(old, new))
 EOF
   echo "=== $name" >> "$LOG"
-  if cargo test -q -p "$test_crate" $target -- --test-threads=1 $filter >> "$LOG" 2>&1; then
+  local tmp_out
+  tmp_out=$(mktemp)
+  if ! cargo test --no-run -q -p "$test_crate" $target >> "$LOG" 2>&1; then
+    echo "COMPILE-FAILED $name"; survivors=$((survivors+1))
+  elif cargo test -q -p "$test_crate" $target -- --test-threads=1 $filter > "$tmp_out" 2>&1; then
+    cat "$tmp_out" >> "$LOG"
     echo "SURVIVED $name"; survivors=$((survivors+1))
+  elif ! grep -q "test result: FAILED\." "$tmp_out"; then
+    cat "$tmp_out" >> "$LOG"
+    echo "NO-TEST-FAILED $name"; survivors=$((survivors+1))
   else
+    cat "$tmp_out" >> "$LOG"
     echo "KILLED $name"
   fi
+  rm -f "$tmp_out"
   git checkout -- "$file"
 }
 
@@ -176,6 +186,26 @@ mutate_target OwnerForkWaitAsErrno crates/carrick-runtime/src/vcpu_loop/binding.
                     crate::linux_abi::LINUX_EAGAIN.guest_retval(),
                 )?;
                 Ok(executor::ExecutorExit::Syscall)
+            }'
+
+# P0-A: CPL0 ignores inherited-prepared fault selections (state 5), stranding lane + count.
+mutate PreparedSelectionStrandedInCpl0 crates/carrick-x86-cpl0/src/lib.rs carrick-x86-cpl0 \
+"inherited_prepared_fault_selection_clears_lane_and_bound_count" \
+'    let Some((sequence, _)) = grant_slot
+        .pending_fault_selection(mm_key, fault_va)
+        .or_else(|| grant_slot.pending_prepared_fault_selection(mm_key, fault_va))' \
+'    let Some((sequence, _)) = grant_slot
+        .pending_fault_selection(mm_key, fault_va)'
+
+# P0-B: OwnerForkWait skips physical.settle(false) in Aarch64EngineCore.
+mutate OwnerForkWaitSkipsPhysicalSettle crates/carrick-aarch64/src/engine.rs carrick-aarch64 \
+"serial_host_owner_fork_wait_settles_physical_retention_false" \
+'            Err(error @ TrapError::OwnerForkWait(_)) => {
+                physical.settle(false)?;
+                return Err(error);
+            }' \
+'            Err(error @ TrapError::OwnerForkWait(_)) => {
+                return Err(error);
             }'
 
 echo "survivors: $survivors (log $LOG)"
