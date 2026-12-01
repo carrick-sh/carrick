@@ -649,17 +649,28 @@ pub(super) fn serve_fork_slot(
     run: impl FnOnce(
         &mut carrick_el1_abi::TrapFrame,
         &carrick_el1_abi::PortalForkService<'_>,
-    ) -> Result<(), MmError>,
+    ) -> Result<PortalForkCompletion, MmError>,
 ) {
+    frame.x[1] = 0; // Slot claim.
     let Some(service) = slot.claim() else {
         frame.x[0] = 16;
         return;
     };
-    match run(frame, &service) {
+    match run(frame, &service).and_then(|completion| {
+        frame.x[1] = 8; // Detached receipt publication.
+        service.publish_detached(completion).ok_or(MmError::Stale)
+    }) {
         Ok(()) => {
             frame.x[0] = 0;
         }
+        Err(MmError::Wait(wait)) if service.complete_wait(wait) => frame.x[0] = 0,
         Err(error) => {
+            // A wait for a foreign parent is a stale owner receipt.
+            let error = if matches!(error, MmError::Wait(_)) {
+                MmError::Stale
+            } else {
+                error
+            };
             let errno = error.errno();
             service.complete(errno);
             frame.x[0] = u64::from(errno);
@@ -696,24 +707,14 @@ pub(super) fn publish_fork_service<P: PinnedMetadataExtent, B: OwnerForkMmu>(
     portal.publish_fork(plan, words, frame.slot as u32)
 }
 
-#[cfg(any(test, target_os = "none"))]
-pub(super) fn detach_fork_service(
-    frame: &mut carrick_el1_abi::TrapFrame,
-    service: &carrick_el1_abi::PortalForkService<'_>,
-    completion: PortalForkCompletion,
-) -> Result<(), MmError> {
-    frame.x[1] = 8; // Detached receipt publication.
-    service.publish_detached(completion).ok_or(MmError::Stale)
-}
-
 #[cfg(target_os = "none")]
 pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
     #[cfg(target_arch = "aarch64")]
     use carrick_mmu_core::aarch64::descriptor_txn::{CallerInvalidatesAsid, PrimaryTableWords};
-    frame.x[1] = 0; // Slot claim.
     let slots =
         unsafe { &*(carrick_el1_abi::EL1_MM_PORTAL_BASE as *const carrick_el1_abi::MmPortalSlots) };
     let Some(slot) = slots.fork(frame.slot as usize) else {
+        frame.x[1] = 0; // Slot claim.
         frame.x[0] = 22;
         return;
     };
@@ -803,7 +804,7 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
         }
         let completion = child.completion();
         *pending.lock() = Some(child);
-        detach_fork_service(frame, service, completion)
+        Ok(completion)
     });
 }
 
