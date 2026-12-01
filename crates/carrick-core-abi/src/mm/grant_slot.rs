@@ -759,6 +759,16 @@ impl PortalGrantSlot {
         self.state.store(0, Ordering::Release);
         true
     }
+    #[doc(hidden)]
+    pub fn enter_writing_for_test(&self) -> bool {
+        self.state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    #[doc(hidden)]
+    pub fn abort_writing_for_test(&self) {
+        self.state.store(0, Ordering::Release);
+    }
     pub fn has_outstanding_for(&self, mm_key: u64) -> bool {
         let state = self.state.load(Ordering::Acquire);
         state != 0

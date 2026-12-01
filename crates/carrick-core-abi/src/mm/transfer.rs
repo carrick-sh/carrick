@@ -78,6 +78,8 @@ pub enum PortalWaitCause {
     /// A bound fault selection of the MM left its reply (#3422): a fork the
     /// MM's bound selections held back re-probes.
     Selection = 8,
+    /// An outstanding user-memory transfer or fault-grant slot of the MM.
+    Transfer = 9,
 }
 impl PortalWaitCause {
     pub const fn encode(self) -> u64 {
@@ -93,6 +95,7 @@ impl PortalWaitCause {
             6 => Some(Self::ReservationPool),
             7 => Some(Self::HostReadiness),
             8 => Some(Self::Selection),
+            9 => Some(Self::Transfer),
             _ => None,
         }
     }

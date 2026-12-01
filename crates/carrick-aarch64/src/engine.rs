@@ -5715,6 +5715,7 @@ impl<V: Aarch64Vmm> ThreadedEngine for Aarch64EngineCore<V> {
         let Some(slot) = slots.grant(slot_index) else {
             return Ok(None);
         };
+        let _notify_transfer = crate::user_transfer::NotifyTransferOnDrop::for_slots(slots);
         let Some(window) = slot.fault_selection(mm_key, request_generation) else {
             return Ok(None);
         };
@@ -9948,6 +9949,124 @@ mod transfer_service_tests {
         assert_eq!(wait.revision(), 19);
         assert!(!retained.load(Ordering::Acquire));
         assert!(!slots.grant(0).unwrap().has_outstanding_for(mm.raw()));
+    }
+
+    #[test]
+    fn serial_host_cancelled_file_fault_wakes_transfer_parked_fork() {
+        use carrick_sched_core::object_wait::{OperationToken, OwnedObjectWakeEffects};
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
+        use carrick_sched_core::{BoundedSpin, Claim, ThreadIdentity};
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let region_ptr = region.as_mut_ptr() as usize;
+        let slots = unsafe {
+            &*((region_ptr + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                as *const carrick_el1_abi::MmPortalSlots)
+        };
+        let zone = unsafe {
+            &*((region_ptr + carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                as *const carrick_el1_abi::ZoneTables)
+        };
+        let previous = carrick_el1_abi::get_el1_region_host_ptr();
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        let _restore = Restore(previous);
+        carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
+
+        let nz = |value| NonZeroU64::new(value).unwrap();
+        let mm = carrick_el1_abi::ReservationMm::new(2).unwrap();
+        let carrier = nz(17);
+        assert!(slots.bind_carrier(carrier));
+        zone.spaces
+            .publish_closed(mm.raw(), 0x30000, 0x30000)
+            .unwrap();
+        let index = zone.spaces.find(mm.raw()).unwrap();
+        zone.spaces.open(index);
+        let entry = zone.space_entry(nz(mm.raw())).unwrap();
+        entry
+            .admit_notifications(nz(3), &BoundedSpin(0), &|owned| {
+                let _ = owned.defer_handbacks();
+            })
+            .unwrap();
+        let handle =
+            unsafe { carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, nz(3)) };
+        let observed = unsafe {
+            carrick_el1_abi::PortalOwnerWait::from_owner(
+                handle,
+                carrick_el1_abi::PortalWaitCause::Transfer,
+                entry
+                    .notifications(nz(3))
+                    .unwrap()
+                    .observe(SpaceWaitCause::Transfer)
+                    .revision(),
+            )
+        };
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier,
+                mm,
+                incarnation: nz(3),
+                sequence: nz(4),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(5).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(0x6000, 0x7000).unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ,
+            fault_page: 0x6000,
+            host_backing: Some(carrick_el1_abi::HostBackingIdentity::new(nz(6), nz(7), 0)),
+            fork_sequence: None,
+        };
+        assert!(slots.grant(0).unwrap().publish_fault_selection(9, window));
+        assert!(slots.has_outstanding_transfer(mm));
+
+        let record = zone
+            .alloc_record(ThreadIdentity {
+                tid: 101,
+                serial: 1001,
+                mm: mm.raw(),
+                file_table: 1,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .unwrap();
+        let record_ref = zone.record_ref(record);
+        let complete =
+            |owned: OwnedObjectWakeEffects<'_, carrick_el1_abi::Aarch64ParkedContext>| {
+                let _ = owned.defer_handbacks();
+            };
+        carrick_el1_abi::PortalWaitEnrollment::for_owner(zone, handle, observed)
+            .unwrap()
+            .park_host(record, OperationToken::new(701, 11).unwrap(), &complete)
+            .unwrap();
+        assert!(matches!(zone.record(record).claim(), Claim::Parked { .. }));
+
+        let mut engine = engine_fixture();
+        engine.mm_generation = mm.raw();
+        engine.vm.file_fault_grant = true;
+        engine.vm.retained_file_fault_grant =
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        engine.vcpu.get_mut().owner_wait = Some((carrick_el1_abi::PortalWaitCause::Editor, 19));
+        let outcome = engine.service_owner_file_fault(mm.raw(), 9).unwrap();
+        assert!(matches!(
+            outcome,
+            Some(carrick_hal::OwnerFileFaultOutcome::PendingOwner(_))
+        ));
+        assert!(!slots.has_outstanding_transfer(mm));
+
+        let mut delivered = None;
+        zone.take_completion_handbacks(&BoundedSpin(0), &mut |woken| {
+            assert!(delivered.replace(woken).is_none());
+        });
+        assert_eq!(delivered, Some(record_ref));
+        // SAFETY: test owns the record and received its handback.
+        let _ = unsafe { zone.record(record).take_object_operation() };
+        zone.free_record(record);
     }
     #[test]
     fn relocated_bootstrap_edits_use_retained_physical_table_custody() {

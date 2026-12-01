@@ -21,9 +21,11 @@ pub enum SpaceWaitCause {
     /// A fault selection of the MM left its lane or reply. A fork waiting
     /// on the MM's live selections re-probes (#3422).
     Selection,
+    /// An outstanding transfer or fault-grant slot of the MM settled (#3438).
+    Transfer,
 }
 impl SpaceWaitCause {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::PreparedOverlap,
         Self::Editor,
         Self::Reservations,
@@ -31,6 +33,7 @@ impl SpaceWaitCause {
         Self::Gate,
         Self::Metadata,
         Self::Selection,
+        Self::Transfer,
     ];
     /// The causes a held MM resource's release publishes: every cause but
     /// `Selection`, which a live selection's exit publishes
@@ -416,6 +419,12 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
         unsafe { self.release_resource(venue, word, unlocked, &SpaceWaitCause::RESOURCE) };
         // The fork gate's cause holds no resource: its terminal edge alone.
         self.publish_selection_edge(venue);
+        self.publish_transfer_edge(venue);
+    }
+    #[cold]
+    #[inline(never)]
+    fn publish_transfer_edge(&self, venue: SpaceReleaseVenue<'_, C>) {
+        venue.publish(self.reserve(SpaceWaitCause::Transfer));
     }
     /// Publish this source's `Selection` edge. Out of line: the root guard's
     /// drop inlines its release, and this ticket must not grow that frame.
@@ -502,6 +511,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             && let Ok(lease) = entry.live_notifications()
         {
             lease.publish_selection_edge(venue);
+            venue.publish(lease.reserve(SpaceWaitCause::Transfer));
         }
         Ok(())
     }
@@ -509,6 +519,35 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// Publish a carrier-wide `SpaceWaitCause::Metadata` wake to every
     /// currently live address space so waiters parked on metadata capacity or
     /// residency growth re-probe once new capacity arrives.
+    /// Publish `SpaceWaitCause::Transfer` to `mm`'s live notifications, or
+    /// every live address space when a slot settled before decoding `mm`.
+    pub fn notify_transfer_waiters(&self, mm: Option<NonZeroU64>, venue: SpaceReleaseVenue<'_, C>) {
+        if let Some(mm) = mm {
+            if let Some(entry) = self.space_entry(mm)
+                && let Ok(lease) = entry.live_notifications()
+            {
+                venue.publish(lease.reserve(SpaceWaitCause::Transfer));
+            }
+            return;
+        }
+        for raw in 0..super::ADDRESS_SPACES {
+            let Some(index) = SpaceIndex::from_index(raw) else {
+                continue;
+            };
+            let Some(mm) = NonZeroU64::new(self.spaces.key(index)) else {
+                continue;
+            };
+            let entry = SpaceEntryHandle {
+                zone: self,
+                index,
+                mm,
+            };
+            if let Ok(lease) = entry.live_notifications() {
+                venue.publish(lease.reserve(SpaceWaitCause::Transfer));
+            }
+        }
+    }
+
     pub fn notify_metadata_waiters(&self, venue: SpaceReleaseVenue<'_, C>) {
         for raw in 0..super::ADDRESS_SPACES {
             let Some(index) = SpaceIndex::from_index(raw) else {
@@ -1066,6 +1105,56 @@ mod tests {
         });
         drop(lease);
         entry.retire_entry(access(&zone).venue().unwrap());
+        for record in records {
+            assert!(matches!(
+                zone.record(record).claim(),
+                crate::Claim::Host { .. }
+            ));
+            assert!(unsafe { zone.record(record).take_object_operation() }.is_some());
+        }
+    }
+
+    #[test]
+    fn root_then_entry_retirement_returns_every_enrolled_cause() {
+        let zone = zone();
+        let entry = admitted(&zone);
+        let lease = entry.notifications(NonZeroU64::new(1).unwrap()).unwrap();
+        let complete = |effects: OwnedObjectWakeEffects<'_>| {
+            let _ = effects.deliver_handbacks(&mut |_| {});
+        };
+        let records = SpaceWaitCause::ALL.map(|cause| {
+            let record = zone
+                .alloc_record(crate::ThreadIdentity {
+                    tid: 90 + cause as u64,
+                    serial: 1,
+                    mm: 77,
+                    file_table: 1,
+                    generation: 1,
+                    affinity_source: crate::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            lease
+                .reserve(cause)
+                .park_host_rechecked(
+                    lease.observe(cause),
+                    record,
+                    crate::object_wait::OperationToken::new(90 + cause as u64, 1).unwrap(),
+                    &complete,
+                    || true,
+                )
+                .unwrap();
+            record
+        });
+        let venue = access(&zone).venue().unwrap();
+        zone.spaces.close(entry.index());
+        let held = core::sync::atomic::AtomicU64::new(1);
+        // SAFETY: models the reservations guard's ordered root release before entry retirement.
+        unsafe { lease.release_retiring_resource(venue, &held, ResourceUnlocked::Plain) };
+        drop(lease);
+        entry.retire_entry(venue);
         for record in records {
             assert!(matches!(
                 zone.record(record).claim(),

@@ -67,6 +67,7 @@ pub fn supply<V: Aarch64Vmm, C: TransferCustody + ?Sized>(
     let slot = slots
         .grant(service.slot()?)
         .ok_or_else(|| TrapError::Hypervisor("owner grant slot absent".into()))?;
+    let _notify_transfer = NotifyTransferOnDrop::for_slots(slots);
     if !slot.submit_with_trace(
         window,
         grant.transaction(),
@@ -88,6 +89,50 @@ pub fn supply<V: Aarch64Vmm, C: TransferCustody + ?Sized>(
     );
     drop(service);
     finish_supply(grant, slot, window, target, result)
+}
+
+pub(crate) struct NotifyTransferOnDrop<'a>(Option<&'a carrick_el1_abi::ZoneTables>);
+impl<'a> NotifyTransferOnDrop<'a> {
+    pub(crate) fn for_slots(slots: &MmPortalSlots) -> Self {
+        let region = carrick_el1_abi::get_el1_region_host_ptr();
+        let zone = (region != 0
+            && slots as *const MmPortalSlots as usize
+                == region + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+            .then(|| unsafe {
+                &*((region + carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                    as *const carrick_el1_abi::ZoneTables)
+            });
+        Self(zone)
+    }
+    pub(crate) fn for_slot_ptr(slot: *const carrick_el1_abi::PortalTransferSlot) -> Self {
+        let region = carrick_el1_abi::get_el1_region_host_ptr();
+        let portal_base = region + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize;
+        let portal_end = portal_base + core::mem::size_of::<MmPortalSlots>();
+        let ptr = slot as usize;
+        let zone = (region != 0 && ptr >= portal_base && ptr < portal_end).then(|| unsafe {
+            &*((region + carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                as *const carrick_el1_abi::ZoneTables)
+        });
+        Self(zone)
+    }
+}
+impl Drop for NotifyTransferOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(zone) = self.0 {
+            zone.notify_transfer_waiters(
+                None,
+                carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                    zone,
+                    waker: carrick_sched_core::Waker::Host,
+                    deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                        &|_, _, owned| {
+                            let _ = owned.defer_handbacks();
+                        },
+                    ),
+                },
+            );
+        }
+    }
 }
 
 fn finish_supply(
@@ -693,6 +738,7 @@ impl OwnedUserTransfer {
         let slot = slots
             .slot(service.slot()?)
             .ok_or_else(|| error("invalid caller slot"))?;
+        let _notify_transfer = NotifyTransferOnDrop::for_slots(slots);
         let Some(mut ticket) = slot.submit(request) else {
             return Ok(TransferProgress::Suspended);
         };

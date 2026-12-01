@@ -179,6 +179,12 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
 }
 
 pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeForkMmu> {
+    fn observe_fork_wait(
+        &self,
+        request: PortalForkRequest,
+        cause: carrick_core_abi::PortalWaitCause,
+        worker: u32,
+    ) -> Result<Option<carrick_core_abi::PortalOwnerWait>, MmError>;
     fn census_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
@@ -214,31 +220,37 @@ impl<
     /// First census the reachable graph with fixed recursion and a bounded
     /// temporary owner reservation observation. Allocate undo/table storage
     /// only after releasing editors and metadata, proportional to actual work.
+    fn observe_fork_wait(
+        &self,
+        request: PortalForkRequest,
+        cause: carrick_core_abi::PortalWaitCause,
+        worker: u32,
+    ) -> Result<Option<carrick_core_abi::PortalOwnerWait>, MmError> {
+        let handle = self.admitted_handle(request.operation.mm, worker)?;
+        if handle.incarnation() != request.operation.incarnation {
+            return Err(MmError::Stale);
+        }
+        self.observe_wait(handle, cause)
+    }
     fn census_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
         words: &W,
         worker: u32,
     ) -> Result<ForkScratch, MmError> {
-        let capacity = self.fork_mapping_count(request.operation.mm, worker)?;
+        let handle = self.admitted_handle(request.operation.mm, worker)?;
+        if handle.incarnation() != request.operation.incarnation {
+            return Err(MmError::Stale);
+        }
+        let capacity = self.fork_mapping_count_for(handle, worker)?;
         let mut mappings = Vec::new();
         mappings
             .try_reserve_exact(capacity)
             .map_err(|_| MmError::NoMemory)?;
-        let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
-        let index = self
-            .spaces
-            .find(request.operation.mm.raw())
-            .ok_or(MmError::Stale)?;
-        let editor = self
-            .space_access(worker)?
-            .try_begin_edit(index, request.operation.mm.raw(), owner)
-            .ok_or(MmError::Busy)?;
-        let grant = self
-            .spaces
-            .grant(index, request.operation.mm.raw())
-            .ok_or(MmError::Busy)?;
-        let mut root = self.root(request.operation.mm, worker)?;
+        let pending = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
+        let editor = self.editor_for(handle, worker)?;
+        let grant = editor.grant();
+        let mut root = self.root_for(handle, worker)?;
         if root.incarnation().raw() != request.operation.incarnation.get() {
             return Err(MmError::Stale);
         }
@@ -248,7 +260,7 @@ impl<
             return Err(MmError::ParentChanged);
         }
         if !root.fork_ready() {
-            return Err(MmError::Busy);
+            return Err(pending.map_or(MmError::Busy, MmError::Wait));
         }
         let mut full = false;
         root.observe_mappings(&mut |mapping| {
@@ -307,19 +319,14 @@ impl<
         if !request.valid() || request.operation.carrier != self.carrier {
             return Err(MmError::Invalid);
         }
+        let handle = self.admitted_handle(request.operation.mm, worker)?;
+        if handle.incarnation() != request.operation.incarnation {
+            return Err(MmError::Stale);
+        }
+        let pending = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
         let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
-        let index = self
-            .spaces
-            .find(request.operation.mm.raw())
-            .ok_or(MmError::Stale)?;
-        let editor = self
-            .space_access(worker)?
-            .try_begin_edit(index, request.operation.mm.raw(), owner)
-            .ok_or(MmError::Busy)?;
-        let grant = self
-            .spaces
-            .grant(index, request.operation.mm.raw())
-            .ok_or(MmError::Busy)?;
+        let editor = self.editor_for(handle, worker)?;
+        let grant = editor.grant();
         let child_index = self
             .spaces
             .find(request.child_mm.raw())
@@ -331,7 +338,7 @@ impl<
         if child_editor.grant().ttbr0 & B::ADDRESS_MASK != request.child_tables.base {
             return Err(MmError::Stale);
         }
-        let mut root = self.root(request.operation.mm, worker)?;
+        let mut root = self.root_for(handle, worker)?;
         if root.incarnation().raw() != request.operation.incarnation.get() {
             return Err(MmError::Stale);
         }
@@ -344,7 +351,7 @@ impl<
             return Err(MmError::ParentChanged);
         }
         if !root.fork_ready() {
-            return Err(MmError::Busy);
+            return Err(pending.map_or(MmError::Busy, MmError::Wait));
         }
         // A completed guest COW of the parent that the carrier has not yet
         // settled leaves a replacement leaf the carrier still has to
@@ -435,10 +442,7 @@ impl<
             return Err(MmError::Stale);
         }
         let selection = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::Selection)?;
-        let editor = self
-            .space_access(worker)?
-            .try_begin_edit(index, request.operation.mm.raw(), owner)
-            .ok_or(MmError::Busy)?;
+        let editor = self.editor_for(handle, worker)?;
         if self.spaces.bound_selections(index) != 0 {
             return Err(selection.map_or(MmError::Busy, MmError::Wait));
         }
@@ -453,7 +457,7 @@ impl<
         if child_editor.grant().ttbr0 & B::ADDRESS_MASK != request.child_tables.base {
             return Err(MmError::Stale);
         }
-        let root = self.root(request.operation.mm, worker)?;
+        let root = self.root_for(handle, worker)?;
         let child = self.child_root(request.child_mm, worker)?;
         let child_incarnation = NonZeroU64::new(child.incarnation().raw()).ok_or(MmError::Stale)?;
         let child_handle = unsafe {
@@ -679,6 +683,7 @@ pub(super) fn serve_fork_slot(
 }
 
 #[cfg(any(test, target_os = "none"))]
+#[inline(never)]
 pub(super) fn publish_fork_service<P: PinnedMetadataExtent, B: OwnerForkMmu>(
     frame: &mut carrick_el1_abi::TrapFrame,
     service: &carrick_el1_abi::PortalForkService<'_>,
@@ -700,11 +705,57 @@ pub(super) fn publish_fork_service<P: PinnedMetadataExtent, B: OwnerForkMmu>(
     frame.x[1] = 6; // Exact physical custody.
     for (index, custody) in plan.custody().iter().copied().enumerate() {
         if !service.retain(index as u64, custody, &mut cross) {
-            return Err(MmError::Busy);
+            return Err(MmError::Stale);
         }
     }
     frame.x[1] = 7; // Parent and closed child publication.
     portal.publish_fork(plan, words, frame.slot as u32)
+}
+
+#[cfg(any(test, target_os = "none"))]
+#[inline(never)]
+pub(super) fn check_fork_admission<P: PinnedMetadataExtent, B: OwnerForkMmu>(
+    frame: &mut carrick_el1_abi::TrapFrame,
+    slots: &carrick_el1_abi::MmPortalSlots,
+    portal: &impl NativeForkPortal<P, B>,
+    zone: &carrick_el1_abi::ZoneTables,
+    request: PortalForkRequest,
+    pending_slot_occupied: impl FnOnce() -> Option<bool>,
+) -> Result<carrick_sched_core::spaces::SpaceGrant, MmError> {
+    frame.x[1] = 1; // Exact operation and outstanding work.
+    if slots.carrier() != Some(request.operation.carrier) {
+        return Err(MmError::Stale);
+    }
+    let transfer = portal.observe_fork_wait(
+        request,
+        carrick_core_abi::PortalWaitCause::Transfer,
+        frame.slot as u32,
+    )?;
+    if slots.has_outstanding_transfer(request.operation.mm) {
+        return Err(transfer.map_or(MmError::Busy, MmError::Wait));
+    }
+    let pending_wait = portal.observe_fork_wait(
+        request,
+        carrick_core_abi::PortalWaitCause::PendingEdit,
+        frame.slot as u32,
+    )?;
+    let pending_occupied = pending_slot_occupied().ok_or(MmError::Invalid)?;
+    if pending_occupied {
+        return Err(pending_wait.map_or(MmError::Busy, MmError::Wait));
+    }
+    frame.x[1] = 2; // Parent space and grant.
+    let gate = portal.observe_fork_wait(
+        request,
+        carrick_core_abi::PortalWaitCause::Gate,
+        frame.slot as u32,
+    )?;
+    let index = zone
+        .spaces
+        .find(request.operation.mm.raw())
+        .ok_or(MmError::Stale)?;
+    zone.spaces
+        .grant(index, request.operation.mm.raw())
+        .ok_or_else(|| gate.map_or(MmError::Busy, MmError::Wait))
 }
 
 #[cfg(target_os = "none")]
@@ -720,19 +771,6 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
     };
     serve_fork_slot(frame, slot, |frame, service| {
         let request = service.request();
-        frame.x[1] = 1; // Exact operation and outstanding work.
-        if slots.carrier() != Some(request.operation.carrier) {
-            return Err(MmError::Stale);
-        }
-        if slots.has_outstanding_transfer(request.operation.mm) {
-            return Err(MmError::Busy);
-        }
-        let pending = pending_forks()
-            .get(frame.slot as usize)
-            .ok_or(MmError::Invalid)?;
-        if pending.lock().is_some() {
-            return Err(MmError::Busy);
-        }
         let zone =
             unsafe { &*(carrick_el1_abi::EL1_ZONE_BASE as *const carrick_el1_abi::ZoneTables) };
         let portal = MmPortal::<super::production::GuestMetadataPin> {
@@ -743,15 +781,12 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
             nodes: None,
             zone: Some(zone),
         };
-        frame.x[1] = 2; // Parent space and grant.
-        let index = zone
-            .spaces
-            .find(request.operation.mm.raw())
-            .ok_or(MmError::Stale)?;
-        let grant = zone
-            .spaces
-            .grant(index, request.operation.mm.raw())
-            .ok_or(MmError::Busy)?;
+        let pending = pending_forks()
+            .get(frame.slot as usize)
+            .ok_or(MmError::Invalid)?;
+        let grant = check_fork_admission(frame, slots, &portal, zone, request, || {
+            Some(pending.lock().is_some())
+        })?;
         frame.x[1] = 3; // Physical table pool and live word access.
         frame.x[3] = grant.ttbr0; // Failure-only host diagnostic.
         #[cfg(target_arch = "aarch64")]

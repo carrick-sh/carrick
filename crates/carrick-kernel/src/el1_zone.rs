@@ -487,6 +487,32 @@ impl carrick_el1_abi::MetadataCompletionWake for MetadataCompletionWake {
     }
 }
 
+pub fn notify_transfer_waiters(
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    mm: Option<core::num::NonZeroU64>,
+) {
+    fn deliver_space_wake(
+        zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+        _: carrick_sched_core::Waker,
+        effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ) {
+        carrick_sched_core::LockWait::complete_object_wake(&HostLockWait, zone, effects);
+    }
+    zone.notify_transfer_waiters(
+        mm,
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(
+                deliver_space_wake,
+            ),
+        },
+    );
+}
+
 pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
     zone: &carrick_sched_core::ZoneTables<C>,
     owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>,

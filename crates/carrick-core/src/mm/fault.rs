@@ -343,6 +343,9 @@ impl<
                 access,
             }) {
                 slot.cancel_fault_selection(window, generation);
+                if let Some(venue) = self.spaces.venue() {
+                    venue.zone.notify_transfer_waiters(None, venue);
+                }
             }
             Some(true)
         };
