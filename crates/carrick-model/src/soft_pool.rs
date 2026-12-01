@@ -133,6 +133,8 @@ pub(super) enum Mutant {
     AdoptBusyDropsResched,
     NoYield,
     BorrowSkipsFifo,
+    TakeReschedNoKick,
+    StealPicksCancelled,
 }
 crate::mutants!(Mutant {
     ReschedBeforeEnqueue,
@@ -152,6 +154,8 @@ crate::mutants!(Mutant {
     AdoptBusyDropsResched,
     NoYield,
     BorrowSkipsFifo,
+    TakeReschedNoKick,
+    StealPicksCancelled,
 });
 
 use crate::Mutant as _;
@@ -527,7 +531,9 @@ impl SoftPool {
     ///   stealing it once the victim stops in host custody.
     fn pickable_from(s: &World, thief: usize, victim: usize, task_id: u8) -> bool {
         let task = &s.tasks[task_id as usize];
-        if task.cancelled || task.state == TaskState::Cancelled {
+        if (task.cancelled || task.state == TaskState::Cancelled)
+            && !mutant::is(Mutant::StealPicksCancelled)
+        {
             return false;
         }
         if thief == victim {
@@ -565,6 +571,30 @@ impl SoftPool {
 
     fn work_visible_for(&self, s: &World, who: usize) -> bool {
         self.find_pickable(s, who).is_some()
+    }
+
+    /// Pickable work whose presence guarantees a peer wake if `who` is parked.
+    /// Excludes non-`Born` `executor_bound` tasks left on a peer's `Adopting`
+    /// slot: `leave_guest` does not unconditionally kick parked peers, and the
+    /// victim itself returns to run them (while an awake peer may still steal).
+    fn guaranteed_work_for(&self, s: &World, who: usize) -> bool {
+        for off in 0..self.seats {
+            let slot = (who + off) % self.seats;
+            for entry in &s.queues[slot] {
+                let Some(task) = *entry else {
+                    break;
+                };
+                if !Self::pickable_from(s, who, slot, task) {
+                    continue;
+                }
+                let rec = &s.tasks[task as usize];
+                if slot != who && rec.executor_bound && rec.state != TaskState::Born {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn push(s: &mut World, slot: usize, task: u8) {
@@ -762,19 +792,11 @@ impl SoftPool {
                         continue;
                     }
                     match s.tasks[other].state {
-                        TaskState::Born | TaskState::Queued
-                            if !mutant::is(Mutant::ExitGroupSkipsQueued) =>
-                        {
-                            s.tasks[other].state = TaskState::Cancelled;
-                            for queue in &mut s.queues {
-                                if let Some(at) = queue.iter().position(|e| *e == Some(other as u8))
-                                {
-                                    for i in at..TASKS - 1 {
-                                        queue[i] = queue[i + 1];
-                                    }
-                                    queue[TASKS - 1] = None;
-                                }
-                            }
+                        TaskState::Born | TaskState::Queued => {
+                            // Mark cancelled in place while `Terminal::Decided` so
+                            // `steal_from`/`pickable_from` encounters and skips the
+                            // cancelled queued record before `Reap` drains queues.
+                            s.tasks[other].cancelled = true;
                         }
                         TaskState::Blocked => s.tasks[other].state = TaskState::Cancelled,
                         TaskState::Held => s.tasks[other].cancelled = true,
@@ -953,6 +975,11 @@ impl SoftPool {
                 }
                 let (slot, idx, _) = self.find_pickable(s, who).expect("a pickable task");
                 let task = Self::remove_at(s, slot, idx);
+                if s.tasks[task as usize].cancelled
+                    || s.tasks[task as usize].state == TaskState::Cancelled
+                {
+                    return Err(Violation::SpaceOutlivesTerminal);
+                }
                 if slot != who && s.tasks[task as usize].executor_bound {
                     // Production `steal_from` queues a rescued `needs_executor`
                     // record onto the thief's queue and returns `None`; the
@@ -974,19 +1001,17 @@ impl SoftPool {
                 }
                 let (slot, idx, _) = self.find_pickable(s, who).expect("a pickable birth");
                 let task = Self::remove_at(s, slot, idx);
+                if s.tasks[task as usize].cancelled
+                    || s.tasks[task as usize].state == TaskState::Cancelled
+                {
+                    return Err(Violation::SpaceOutlivesTerminal);
+                }
                 s.tasks[task as usize].state = TaskState::Held;
                 s.seats[who].task = Some(task);
                 // The FirstEntry exit to the host gives the borrow up.
                 Self::release(s, who, ledger)?;
                 s.seats[who].lane = Lane::Adopting;
                 Self::publish(s, SPACE, ledger)?;
-                // Leaving guest custody makes any remaining unhomed
-                // executor-bound work on `who` stealable by idle peers.
-                if s.queues[who].iter().flatten().any(|&t| {
-                    s.tasks[t as usize].executor_bound && s.tasks[t as usize].homed.is_none()
-                }) {
-                    self.resched(s, who, ledger)?;
-                }
                 Class::Done
             }
             Act::Adopt(who) => {
@@ -1014,20 +1039,30 @@ impl SoftPool {
                     // `who`), queues the birth there, and owes `owe_resched`
                     // only when `dest` is `Running` (`Holding`/`NeedBorrow`) or
                     // `IdleWfi` (`Parked`), matching `carrick-sched-core`.
+                    let prev_last = s.tasks[task as usize].last_slot as usize;
                     let in_guest =
                         |slot: usize| !matches!(s.seats[slot].lane, Lane::Adopting | Lane::Left);
+                    let queue_len = |slot: usize| s.queues[slot].iter().flatten().count();
                     let dest = if let Some(home) = s.tasks[task as usize].homed {
                         home as usize
-                    } else if let Some(idle) = (0..self.seats)
-                        .find(|&other| other != who && in_guest(other) && s.seats[other].idle)
+                    } else if prev_last < self.seats && in_guest(prev_last) {
+                        prev_last
+                    } else if let Some(idle) =
+                        (0..self.seats).find(|&slot| in_guest(slot) && s.seats[slot].idle)
                     {
                         idle
-                    } else if let Some(running) =
-                        (0..self.seats).find(|&other| other != who && in_guest(other))
+                    } else if let Some(running) = (0..self.seats)
+                        .filter(|&slot| in_guest(slot))
+                        .min_by_key(|&slot| queue_len(slot))
                     {
                         running
+                    } else if let Some(driven) = (0..self.seats)
+                        .filter(|&slot| s.seats[slot].lane != Lane::Left)
+                        .min_by_key(|&slot| queue_len(slot))
+                    {
+                        driven
                     } else {
-                        who
+                        prev_last
                     };
                     s.tasks[task as usize].last_slot = dest as u8;
                     self.enqueue(s, who, task, TaskState::Born, false, ledger)?;
@@ -1037,6 +1072,11 @@ impl SoftPool {
                     );
                     if resched && !mutant::is(Mutant::AdoptBusyDropsResched) {
                         s.seats[dest].resched_owed = true;
+                        if s.seats[dest].lane == Lane::Parked {
+                            // `deliver_placement` kicks the sleeping WFI vCPU so
+                            // it wakes to consume `take_resched(dest)`.
+                            Self::publish(s, KICK[dest], ledger)?;
+                        }
                     }
                 }
                 Self::want_borrow(s, who);
@@ -1044,7 +1084,9 @@ impl SoftPool {
             }
             Act::TakeResched(who) => {
                 s.seats[who].resched_owed = false;
-                Self::kick(s, who, ledger)?;
+                if !mutant::is(Mutant::TakeReschedNoKick) {
+                    Self::kick(s, who, ledger)?;
+                }
                 Class::Done
             }
             Act::IdleEnter(who) => {
@@ -1123,6 +1165,24 @@ impl SoftPool {
                 };
                 if s.seats[..self.seats].iter().any(installed) {
                     return Ok(Class::NotNow(SPACE.at(ledger.epoch(SPACE))));
+                }
+                if !mutant::is(Mutant::ExitGroupSkipsQueued) {
+                    for other in 0..TASKS {
+                        if s.tasks[other].cancelled
+                            && matches!(s.tasks[other].state, TaskState::Born | TaskState::Queued)
+                        {
+                            s.tasks[other].state = TaskState::Cancelled;
+                            for queue in &mut s.queues {
+                                if let Some(at) = queue.iter().position(|e| *e == Some(other as u8))
+                                {
+                                    for i in at..TASKS - 1 {
+                                        queue[i] = queue[i + 1];
+                                    }
+                                    queue[TASKS - 1] = None;
+                                }
+                            }
+                        }
+                    }
                 }
                 s.terminal = Terminal::Reaped;
                 Class::Done
@@ -1250,7 +1310,9 @@ impl Protocol for SoftPool {
             && s.terminal == Terminal::Live
             && !resched_in_flight
             && (0..self.seats).any(|who| {
-                seats[who].lane == Lane::Parked && !seats[who].kick && self.work_visible_for(s, who)
+                seats[who].lane == Lane::Parked
+                    && !seats[who].kick
+                    && self.guaranteed_work_for(s, who)
             })
         {
             return Err(Violation::IdleSeatBesideWork);
@@ -1354,6 +1416,24 @@ impl Protocol for SoftPool {
         if seats.iter().any(|seat| seat.resched_owed) {
             coverage.note("a busy adoption owed a reschedule for EL1 to take");
         }
+        if seats
+            .iter()
+            .any(|seat| seat.lane == Lane::Parked && seat.resched_owed)
+        {
+            coverage.note("a sleeping peer woke to consume its owed reschedule");
+        }
+        if s.terminal == Terminal::Decided
+            && seats
+                .iter()
+                .any(|seat| seat.lane == Lane::Holding && seat.task.is_none())
+            && s.queues
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|&t| s.tasks[t as usize].cancelled)
+        {
+            coverage.note("steal_from skipped a cancelled queued record");
+        }
         if self.name == "homed"
             && s.tasks[0].pc >= 2
             && seats[1].lane == Lane::Parked
@@ -1432,6 +1512,8 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
         "two threads exited on two seats",
         "a busy adoption requeued its birth",
         "a busy adoption owed a reschedule for EL1 to take",
+        "a sleeping peer woke to consume its owed reschedule",
+        "steal_from skipped a cancelled queued record",
         "a homed record stayed on its home slot while a peer idled",
         "an executor-bound record stayed with an in-guest victim",
         "an executor-bound record was stolen once its victim stopped",
@@ -1443,7 +1525,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 8] = [23_803, 648, 676, 2_021, 125, 164_135, 5_913, 48_016];
+const STATES: [usize; 8] = [24_720, 648, 676, 2_021, 125, 178_111, 5_913, 44_191];
 
 #[test]
 fn each_soft_pool_mutant_dies_on_its_invariant() {
@@ -1533,6 +1615,16 @@ fn each_soft_pool_mutant_dies_on_its_invariant() {
             Mutant::BorrowSkipsFifo.name(),
             InvariantId::Protocol("executor-fifo"),
         ),
+        (
+            Mutant::TakeReschedNoKick,
+            Mutant::TakeReschedNoKick.name(),
+            InvariantId::Protocol("idle-seat-beside-work"),
+        ),
+        (
+            Mutant::StealPicksCancelled,
+            Mutant::StealPicksCancelled.name(),
+            InvariantId::Protocol("space-outlives-terminal"),
+        ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
     let found = mutants_killed(&cases, |which| {
@@ -1546,7 +1638,9 @@ fn each_soft_pool_mutant_dies_on_its_invariant() {
             | Mutant::ScanOwnQueueOnly
             | Mutant::NoYield
             | Mutant::BorrowSkipsFifo => &SPIN,
-            Mutant::AdoptAfterTerminal | Mutant::ExitGroupSkipsQueued => &GROUP,
+            Mutant::AdoptAfterTerminal
+            | Mutant::ExitGroupSkipsQueued
+            | Mutant::StealPicksCancelled => &GROUP,
             _ => &JOIN,
         };
         mutant::with(which, || explore(instance, Bound::depth(DEPTH)))
