@@ -4083,23 +4083,15 @@ where
                     coordinator: None,
                     external_exec: None,
                 };
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                let prepared = self.state.prepare_in_process_fork(
-                    &self.kernel,
-                    &context,
-                    engine,
-                    control,
-                    &mut ProductionHvpatchProcessBackendOps,
-                    attempt,
-                )?;
-                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                let prepared = {
-                    let mut ops = lifecycle::tests::FakeBackendOps::default();
-                    if let Some(test_engine) = (engine as &mut dyn std::any::Any)
-                        .downcast_mut::<crate::vcpu_loop::tests::CrashCaptureTestEngine>(
-                    ) {
-                        ops.owner_fork_wait = test_engine.owner_fork_wait_once.take();
-                    }
+                #[cfg(test)]
+                let prepared = if let Some(test_engine) =
+                    (engine as &mut dyn std::any::Any)
+                        .downcast_mut::<crate::vcpu_loop::tests::CrashCaptureTestEngine>()
+                {
+                    let mut ops = lifecycle::tests::FakeBackendOps {
+                        owner_fork_wait: test_engine.owner_fork_wait_once.take(),
+                        ..Default::default()
+                    };
                     self.state.prepare_in_process_fork(
                         &self.kernel,
                         &context,
@@ -4108,7 +4100,32 @@ where
                         &mut ops,
                         attempt,
                     )?
+                } else {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        self.state.prepare_in_process_fork(
+                            &self.kernel,
+                            &context,
+                            engine,
+                            control,
+                            &mut ProductionHvpatchProcessBackendOps,
+                            attempt,
+                        )?
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    unreachable!(
+                        "only CrashCaptureTestEngine supports in-process fork in non-macOS tests"
+                    )
                 };
+                #[cfg(not(test))]
+                let prepared = self.state.prepare_in_process_fork(
+                    &self.kernel,
+                    &context,
+                    engine,
+                    control,
+                    &mut ProductionHvpatchProcessBackendOps,
+                    attempt,
+                )?;
                 return self.complete_persistent_process_fork(
                     engine,
                     control,
