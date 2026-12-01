@@ -243,3 +243,50 @@ fn transport_published_non_svc_request_fails_closed() {
         "a request taken from the mailbox with non-SVC ESR must fail with a typed error, not Ok: {result:?}"
     );
 }
+
+#[test]
+fn decode_hvc_syscall_exit_uses_canonical_hvc_classifier() {
+    use applevisor::prelude::*;
+
+    let mut page = [0u8; 4096];
+    let mut binding = unsafe {
+        MailboxBinding::for_test(
+            carrick_aarch64::mailbox::MailboxSlot::new(0x1000, page.as_mut_ptr(), 0),
+            HvfSyscallTransport::Mailbox,
+        )
+    };
+    struct DummyMockVcpu;
+    impl VcpuTrapContext for DummyMockVcpu {
+        fn get_sys_reg(&self, _reg: SysReg) -> std::result::Result<u64, HypervisorError> {
+            Ok(0)
+        }
+        fn get_reg(&self, _reg: Reg) -> std::result::Result<u64, HypervisorError> {
+            Ok(0)
+        }
+    }
+    let mock = DummyMockVcpu;
+
+    for imm in [1u64, carrick_hal::AARCH64_HVC_SERVICE_IMM] {
+        let mut overhead = SyscallTransportOverhead::default();
+        let outcome = decode_hvc_syscall_exit(
+            (AARCH64_HVC_EXCEPTION_CLASS << 26) | imm,
+            &mock,
+            &mut binding,
+            &mut overhead,
+        )
+        .expect("maintenance/service HVC decodes as Maintenance");
+        assert!(matches!(outcome, HvcExitOutcome::Maintenance));
+    }
+
+    for rejected in [
+        (AARCH64_HVC_EXCEPTION_CLASS << 26) | carrick_hal::AARCH64_HVC_KICK_IMM,
+        (AARCH64_HVC_EXCEPTION_CLASS << 26) | 9,
+        AARCH64_SVC_EXCEPTION_CLASS << 26,
+    ] {
+        let mut overhead = SyscallTransportOverhead::default();
+        assert!(
+            decode_hvc_syscall_exit(rejected, &mock, &mut binding, &mut overhead).is_err(),
+            "non-syscall syndrome {rejected:#x} must be refused"
+        );
+    }
+}

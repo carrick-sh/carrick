@@ -8286,7 +8286,8 @@ impl HvfInner {
             crate::gic::note_vtimer_probe_exit(vcpu.id(), || {
                 exit.reason == ExitReason::CANCELED
                     || (exit.reason == ExitReason::EXCEPTION
-                        && is_aarch64_hvc_kick(exit.exception.syndrome))
+                        && carrick_aarch64::mailbox::classify_hvc_syndrome(exit.exception.syndrome)
+                            == Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick))
                     || mailbox.leased_slot().is_some_and(|slot| {
                         carrick_el1_abi::peek_served_with_work(usize::from(slot.raw()))
                     })
@@ -8452,122 +8453,127 @@ impl HvfInner {
             // still hold the ORIGINAL EL1 fault (the `hvc` left them untouched), so
             // report them verbatim. This is a carrick bug, not a guest fault — do
             // not deliver it to the guest as a signal; terminate loudly.
-            if is_aarch64_hvc_fault(exception.syndrome) {
-                let esr_el1 = vcpu.get_sys_reg(SysReg::ESR_EL1).unwrap_or(0);
-                let elr_el1 = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
-                let far_el1 = vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
-                let spsr_el1 = vcpu.get_sys_reg(SysReg::SPSR_EL1).unwrap_or(0);
-                let x0 = vcpu.get_reg(Reg::X0).unwrap_or(0);
-                // A report from the current-EL synchronous vector whose
-                // original fault hit an EL1 stack guard (#369) is a ring stack
-                // overflow on a named CPU, not generic EL1 corruption. The
-                // vector restored SP before the `hvc`, so SP_EL1 is the
-                // faulting SP. Checked before the x0 sentinels: the vector
-                // restored the faulting context's x0, so its value is guest
-                // state here, never a deliberate sentinel.
-                if carrick_mem::memory::el1_cur_el_sync_handler_range().contains(&pc)
-                    && let Some(overflow) = carrick_el1_abi::El1StackOverflow::classify(
-                        esr_el1,
-                        far_el1,
-                        vcpu.get_sys_reg(SysReg::SP_EL1).unwrap_or(0),
-                        elr_el1,
-                        mailbox
-                            .leased_slot()
-                            .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw()))),
-                    )
-                {
-                    // Name the chain that used the stack up (#3093): the
-                    // stopped CPU's frame records, read through the host
-                    // mapping of the EL1 region that holds its stack.
-                    let region = read_el1_region_host_ptr();
-                    let read = |va: u64| -> Option<u64> {
-                        let offset = va.checked_sub(carrick_el1_abi::EL1_REGION_BASE)?;
-                        if region == 0 || offset.checked_add(8)? > carrick_el1_abi::EL1_REGION_SIZE
-                        {
-                            return None;
-                        }
-                        // SAFETY: the live carrier maps its whole EL1 region at
-                        // `region`; this CPU is stopped, so its stack is not
-                        // being written, and the read is bounded above.
-                        Some(unsafe {
-                            core::ptr::read_volatile((region + offset as usize) as *const u64)
-                        })
-                    };
-                    let backtrace = carrick_el1_abi::El1StackBacktrace::walk(
-                        overflow.stack,
-                        vcpu.get_reg(Reg::LR).unwrap_or(0),
-                        vcpu.get_reg(Reg::X29).unwrap_or(0),
-                        read,
-                    );
-                    return Err(TrapError::El1StackOverflow(Box::new(
-                        overflow.with_backtrace(backtrace),
-                    )));
-                }
-                if x0 == carrick_core_abi::NATIVE_RUN_FAILURE_SENTINEL {
-                    // Only EL1's supervisor-owned stack record may name a failure;
-                    // the active slot supplies identity, never guest-supplied words.
-                    if cpsr & 0xf != 0x5
-                        || !(carrick_mem::memory::LINUX_EL1_KERNEL_BASE
-                            ..carrick_mem::memory::LINUX_EL1_KERNEL_BASE
-                                + carrick_mem::memory::LINUX_EL1_IMAGE_SIZE.raw())
-                            .contains(&pc)
+            match carrick_aarch64::mailbox::classify_hvc_syndrome(exception.syndrome) {
+                Some(carrick_aarch64::mailbox::HvcImmediateKind::CurrentElFault) => {
+                    let esr_el1 = vcpu.get_sys_reg(SysReg::ESR_EL1).unwrap_or(0);
+                    let elr_el1 = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
+                    let far_el1 = vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
+                    let spsr_el1 = vcpu.get_sys_reg(SysReg::SPSR_EL1).unwrap_or(0);
+                    let x0 = vcpu.get_reg(Reg::X0).unwrap_or(0);
+                    // A report from the current-EL synchronous vector whose
+                    // original fault hit an EL1 stack guard (#369) is a ring stack
+                    // overflow on a named CPU, not generic EL1 corruption. The
+                    // vector restored SP before the `hvc`, so SP_EL1 is the
+                    // faulting SP. Checked before the x0 sentinels: the vector
+                    // restored the faulting context's x0, so its value is guest
+                    // state here, never a deliberate sentinel.
+                    if carrick_mem::memory::el1_cur_el_sync_handler_range().contains(&pc)
+                        && let Some(overflow) = carrick_el1_abi::El1StackOverflow::classify(
+                            esr_el1,
+                            far_el1,
+                            vcpu.get_sys_reg(SysReg::SP_EL1).unwrap_or(0),
+                            elr_el1,
+                            mailbox
+                                .leased_slot()
+                                .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw()))),
+                        )
                     {
-                        return Err(TrapError::Hypervisor(
-                            "native run failure crossing outside EL1 image".into(),
-                        ));
+                        // Name the chain that used the stack up (#3093): the
+                        // stopped CPU's frame records, read through the host
+                        // mapping of the EL1 region that holds its stack.
+                        let region = read_el1_region_host_ptr();
+                        let read = |va: u64| -> Option<u64> {
+                            let offset = va.checked_sub(carrick_el1_abi::EL1_REGION_BASE)?;
+                            if region == 0
+                                || offset.checked_add(8)? > carrick_el1_abi::EL1_REGION_SIZE
+                            {
+                                return None;
+                            }
+                            // SAFETY: the live carrier maps its whole EL1 region at
+                            // `region`; this CPU is stopped, so its stack is not
+                            // being written, and the read is bounded above.
+                            Some(unsafe {
+                                core::ptr::read_volatile((region + offset as usize) as *const u64)
+                            })
+                        };
+                        let backtrace = carrick_el1_abi::El1StackBacktrace::walk(
+                            overflow.stack,
+                            vcpu.get_reg(Reg::LR).unwrap_or(0),
+                            vcpu.get_reg(Reg::X29).unwrap_or(0),
+                            read,
+                        );
+                        return Err(TrapError::El1StackOverflow(Box::new(
+                            overflow.with_backtrace(backtrace),
+                        )));
                     }
-                    let cpu = mailbox
-                        .leased_slot()
-                        .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw())))
+                    if x0 == carrick_core_abi::NATIVE_RUN_FAILURE_SENTINEL {
+                        // Only EL1's supervisor-owned stack record may name a failure;
+                        // the active slot supplies identity, never guest-supplied words.
+                        if cpsr & 0xf != 0x5
+                            || !(carrick_mem::memory::LINUX_EL1_KERNEL_BASE
+                                ..carrick_mem::memory::LINUX_EL1_KERNEL_BASE
+                                    + carrick_mem::memory::LINUX_EL1_IMAGE_SIZE.raw())
+                                .contains(&pc)
+                        {
+                            return Err(TrapError::Hypervisor(
+                                "native run failure crossing outside EL1 image".into(),
+                            ));
+                        }
+                        let cpu = mailbox
+                            .leased_slot()
+                            .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw())))
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "native run failure crossing has no leased CPU".into(),
+                                )
+                            })?;
+                        let address = carrick_guest_arch::KernelVa::new(
+                            vcpu.get_reg(Reg::X1).map_err(hvf_error)?,
+                        );
+                        let region = crate::metadata_grant::retained_abi_region(custody)
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "native run failure has no retained ABI region".into(),
+                                )
+                            })?;
+                        let pointer = crate::metadata_grant::abi_stack_ptr::<
+                            carrick_core_abi::NativeRunFailure,
+                        >(region, cpu, address)
                         .ok_or_else(|| {
                             TrapError::Hypervisor(
-                                "native run failure crossing has no leased CPU".into(),
+                                "native run failure outside stopped CPU stack".into(),
                             )
                         })?;
-                    let address = carrick_guest_arch::KernelVa::new(
-                        vcpu.get_reg(Reg::X1).map_err(hvf_error)?,
-                    );
-                    let region =
-                        crate::metadata_grant::retained_abi_region(custody).ok_or_else(|| {
-                            TrapError::Hypervisor(
-                                "native run failure has no retained ABI region".into(),
-                            )
-                        })?;
-                    let pointer = crate::metadata_grant::abi_stack_ptr::<
-                        carrick_core_abi::NativeRunFailure,
-                    >(region, cpu, address)
-                    .ok_or_else(|| {
-                        TrapError::Hypervisor("native run failure outside stopped CPU stack".into())
-                    })?;
-                    let ttbr = vcpu.get_sys_reg(SysReg::TTBR0_EL1).map_err(hvf_error)?;
-                    let execution = crate::metadata_grant::stopped_execution(region, cpu, ttbr)
-                        .ok_or_else(|| {
-                            TrapError::Hypervisor("native run failure has no live execution".into())
-                        })?;
-                    // SAFETY: complete aligned wire record retained by the stopped CPU.
-                    let record = unsafe { &*pointer };
-                    let (cause, crossings) = custody
-                        .fork_stock
-                        .lock()
-                        .service_run_failure(execution, record)
-                        .map_err(|_| {
-                            TrapError::Hypervisor(
-                                "native run failure has stale execution binding".into(),
-                            )
-                        })?;
-                    // Runtime propagates this named error through carrier cleanup;
-                    // the CLI's existing run-failure convention is exit 125.
-                    return Err(TrapError::NativeRunFailure {
-                        reason: cause.reason.as_str(),
-                        site: cause.site,
-                        crossings,
-                    });
-                }
-                if x0 == carrick_el1_abi::PANIC_SENTINEL {
-                    let source_line = vcpu.get_reg(Reg::X1).unwrap_or(0);
-                    let registers =
-                        carrick_el1_abi::is_entry_binding_fatal(x0, source_line).then(|| {
-                            carrick_el1_abi::ArmEntryFatalRegisters {
+                        let ttbr = vcpu.get_sys_reg(SysReg::TTBR0_EL1).map_err(hvf_error)?;
+                        let execution = crate::metadata_grant::stopped_execution(region, cpu, ttbr)
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "native run failure has no live execution".into(),
+                                )
+                            })?;
+                        // SAFETY: complete aligned wire record retained by the stopped CPU.
+                        let record = unsafe { &*pointer };
+                        let (cause, crossings) = custody
+                            .fork_stock
+                            .lock()
+                            .service_run_failure(execution, record)
+                            .map_err(|_| {
+                                TrapError::Hypervisor(
+                                    "native run failure has stale execution binding".into(),
+                                )
+                            })?;
+                        // Runtime propagates this named error through carrier cleanup;
+                        // the CLI's existing run-failure convention is exit 125.
+                        return Err(TrapError::NativeRunFailure {
+                            reason: cause.reason.as_str(),
+                            site: cause.site,
+                            crossings,
+                        });
+                    }
+                    if x0 == carrick_el1_abi::PANIC_SENTINEL {
+                        let source_line = vcpu.get_reg(Reg::X1).unwrap_or(0);
+                        let registers = carrick_el1_abi::is_entry_binding_fatal(x0, source_line)
+                            .then(|| carrick_el1_abi::ArmEntryFatalRegisters {
                                 reason: vcpu.get_reg(Reg::X2).ok(),
                                 source_location: vcpu.get_reg(Reg::X3).ok(),
                                 pc: Some(pc),
@@ -8579,210 +8585,225 @@ impl HvfInner {
                                 far_el1: vcpu.get_sys_reg(SysReg::FAR_EL1).ok(),
                                 elr_el1: vcpu.get_sys_reg(SysReg::ELR_EL1).ok(),
                                 spsr_el1: vcpu.get_sys_reg(SysReg::SPSR_EL1).ok(),
-                            }
+                            });
+                        let diagnostic = registers.and_then(|registers| {
+                            mailbox.leased_slot().and_then(|slot| {
+                                crate::metadata_grant::entry_binding_fatal_diagnostic(
+                                    custody,
+                                    carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
+                                    registers,
+                                )
+                            })
                         });
-                    let diagnostic = registers.and_then(|registers| {
-                        mailbox.leased_slot().and_then(|slot| {
-                            crate::metadata_grant::entry_binding_fatal_diagnostic(
-                                custody,
-                                carrick_guest_arch::CpuId::new(u32::from(slot.raw())),
-                                registers,
-                            )
-                        })
-                    });
-                    let report = match (registers.as_ref(), diagnostic.as_ref()) {
-                        (_, Some(diagnostic)) => {
-                            carrick_el1_abi::ArmEl1FatalReport::Entry(diagnostic)
-                        }
-                        (Some(registers), None) => {
-                            carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(registers)
-                        }
-                        (None, None) => carrick_el1_abi::ArmEl1FatalReport::Panic {
-                            sentinel: x0,
-                            elr_el1,
-                            source_line,
-                            source_column: vcpu.get_reg(Reg::X2).unwrap_or(0),
-                            publication_detail: vcpu.get_reg(Reg::X3).unwrap_or(0),
-                        },
-                    };
-                    carrick_fatal!("el1", "{report}");
-                }
-                if is_stage1_cow_write_fault(esr_el1) {
-                    vcpu.set_reg(Reg::PC, elr_el1).map_err(hvf_error)?;
-                    vcpu.set_reg(Reg::CPSR, spsr_el1).map_err(hvf_error)?;
-                    return Ok(Aarch64Exit::Stage1CowFault {
-                        syndrome: esr_el1,
-                        far: far_el1,
-                    });
-                }
-                let ec = (esr_el1 >> 26) & 0x3f;
-                let mailbox_diagnostics = mailbox.diagnostics();
-                eprintln!(
-                    "FAIL-LOUD pid={pid}: guest executed at EL1 and faulted \
+                        let report = match (registers.as_ref(), diagnostic.as_ref()) {
+                            (_, Some(diagnostic)) => {
+                                carrick_el1_abi::ArmEl1FatalReport::Entry(diagnostic)
+                            }
+                            (Some(registers), None) => {
+                                carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(registers)
+                            }
+                            (None, None) => carrick_el1_abi::ArmEl1FatalReport::Panic {
+                                sentinel: x0,
+                                elr_el1,
+                                source_line,
+                                source_column: vcpu.get_reg(Reg::X2).unwrap_or(0),
+                                publication_detail: vcpu.get_reg(Reg::X3).unwrap_or(0),
+                            },
+                        };
+                        carrick_fatal!("el1", "{report}");
+                    }
+                    if is_stage1_cow_write_fault(esr_el1) {
+                        vcpu.set_reg(Reg::PC, elr_el1).map_err(hvf_error)?;
+                        vcpu.set_reg(Reg::CPSR, spsr_el1).map_err(hvf_error)?;
+                        return Ok(Aarch64Exit::Stage1CowFault {
+                            syndrome: esr_el1,
+                            far: far_el1,
+                        });
+                    }
+                    let ec = (esr_el1 >> 26) & 0x3f;
+                    let mailbox_diagnostics = mailbox.diagnostics();
+                    eprintln!(
+                        "FAIL-LOUD pid={pid}: guest executed at EL1 and faulted \
                      (current-EL sync vector) — carrick state corruption (a guest \
                      resume left PSTATE at EL1, commonly a signal handler entered \
                      with SPSR_EL1=EL1h). Was a silent 100% CPU spin before the \
                      hvc #3 vector trap. esr_el1={esr_el1:#x} ec={ec:#x} \
                      elr_el1={elr_el1:#x} far_el1={far_el1:#x} spsr_el1={spsr_el1:#x} \
                      mailbox={mailbox_diagnostics:?}",
-                    pid = unsafe { libc::getpid() },
-                );
-                return Err(TrapError::GuestAtEl1 {
-                    esr_el1,
-                    elr_el1,
-                    far_el1,
-                    spsr_el1,
-                });
-            }
-            // The EL1 vector's idle exit (EL1 plan 1c): the vCPU's thread is
-            // parked in its zone record and nothing is on the vCPU. It
-            // surfaces as a halt (no syscall pending); the executor settles
-            // the parked thread before anything could resume the vCPU, and a
-            // resume past the `hvc` fails loud.
-            if carrick_hal::is_aarch64_hvc_idle(exception.syndrome) {
-                // Metadata waiters park a record and leave the guest before
-                // service; no allocator or scheduler lock crosses this exit.
-                crate::metadata_grant::service_pending_metadata_request(custody, vm_generation)?;
-                return Ok(Aarch64Exit::Halt);
-            }
-            if is_aarch64_hvc_kick(exception.syndrome) {
-                // EL1 has unwound the syscall/allocator stack and explicitly
-                // requested the normal host-work boundary. Service at most one
-                // carrier-wide metadata request before the thread can resume.
-                crate::metadata_grant::service_pending_metadata_request(custody, vm_generation)?;
-                crate::gic::clear_kick(vcpu)?;
-                *kick_armed = false;
-                let elr = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
-                let spsr = vcpu.get_sys_reg(SysReg::SPSR_EL1).unwrap_or(0);
-                vcpu.set_reg(Reg::PC, elr).map_err(hvf_error)?;
-                vcpu.set_reg(Reg::CPSR, spsr).map_err(hvf_error)?;
-                crate::probes::vcpu_irq_kick(elr);
-                return Ok(Aarch64Exit::Kicked);
-            }
-            if carrick_hal::is_aarch64_hvc_metadata_grant(exception.syndrome) {
-                let cpu = mailbox
-                    .leased_slot()
-                    .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw())))
-                    .unwrap_or(carrick_guest_arch::CpuId::new(u32::MAX));
-                let outcome = crate::metadata_grant::handle_metadata_grant_trap(
-                    vcpu,
-                    cpu,
-                    custody,
-                    vm_generation,
-                )?;
-                if let crate::metadata_grant::MetadataTrapOutcome::RootExit { status, binding } =
-                    outcome
-                {
-                    return Ok(Aarch64Exit::NativeRootExit { status, binding });
+                        pid = unsafe { libc::getpid() },
+                    );
+                    return Err(TrapError::GuestAtEl1 {
+                        esr_el1,
+                        elr_el1,
+                        far_el1,
+                        spsr_el1,
+                    });
                 }
-                continue;
-            }
-            // Maintenance and host-service completions are control exits, not
-            // syscalls. They still reach the HVC decoder below during executor
-            // load and host-driven EL1 service calls.
-            if !is_aarch64_syscall_exception(exception.syndrome)
-                && !is_aarch64_hvc_maintenance(exception.syndrome)
-                && !is_aarch64_hvc_service(exception.syndrome)
-            {
-                return Err(TrapError::UnexpectedException {
-                    syndrome: exception.syndrome,
-                    virtual_address: exception.virtual_address,
-                    physical_address: exception.physical_address,
-                });
-            }
-            // EC=0x16 (HVC) only means our EL1 vector trampoline fired — it catches
-            // ALL lower-EL synchronous exceptions, not just SVCs. Look at ESR_EL1
-            // to see what actually trapped to EL1; if it's not an SVC, either
-            // emulate it (sys64 MRS read → re-run) or surface it as an EL0Fault.
-            if is_aarch64_hvc_exception(exception.syndrome) {
-                let mut overhead = SyscallTransportOverhead::default();
-                match decode_hvc_syscall_exit(exception.syndrome, vcpu, mailbox, &mut overhead)? {
-                    HvcExitOutcome::Syscall(exit) => {
-                        // A served EL1 operation may have published bounded
-                        // metadata work before selecting this ordinary host
-                        // syscall boundary. The allocator stack and lock are
-                        // gone; complete at most the single-flight request.
-                        crate::metadata_grant::service_pending_metadata_request(
-                            custody,
-                            vm_generation,
-                        )?;
-                        crate::probes::hvf_syscall_transport(
-                            mailbox.transport().raw(),
-                            0,
-                            overhead.register_reads,
-                            overhead.sysreg_reads,
-                            0,
-                        );
-                        return Ok(exit);
+                // The EL1 vector's idle exit (EL1 plan 1c): the vCPU's thread is
+                // parked in its zone record and nothing is on the vCPU. It
+                // surfaces as a halt (no syscall pending); the executor settles
+                // the parked thread before anything could resume the vCPU, and a
+                // resume past the `hvc` fails loud.
+                Some(carrick_aarch64::mailbox::HvcImmediateKind::Idle) => {
+                    // Metadata waiters park a record and leave the guest before
+                    // service; no allocator or scheduler lock crosses this exit.
+                    crate::metadata_grant::service_pending_metadata_request(
+                        custody,
+                        vm_generation,
+                    )?;
+                    return Ok(Aarch64Exit::Halt);
+                }
+                Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick) => {
+                    // EL1 has unwound the syscall/allocator stack and explicitly
+                    // requested the normal host-work boundary. Service at most one
+                    // carrier-wide metadata request before the thread can resume.
+                    crate::metadata_grant::service_pending_metadata_request(
+                        custody,
+                        vm_generation,
+                    )?;
+                    crate::gic::clear_kick(vcpu)?;
+                    *kick_armed = false;
+                    let elr = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
+                    let spsr = vcpu.get_sys_reg(SysReg::SPSR_EL1).unwrap_or(0);
+                    vcpu.set_reg(Reg::PC, elr).map_err(hvf_error)?;
+                    vcpu.set_reg(Reg::CPSR, spsr).map_err(hvf_error)?;
+                    crate::probes::vcpu_irq_kick(elr);
+                    return Ok(Aarch64Exit::Kicked);
+                }
+                Some(carrick_aarch64::mailbox::HvcImmediateKind::MetadataGrant) => {
+                    let cpu = mailbox
+                        .leased_slot()
+                        .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw())))
+                        .unwrap_or(carrick_guest_arch::CpuId::new(u32::MAX));
+                    let outcome = crate::metadata_grant::handle_metadata_grant_trap(
+                        vcpu,
+                        cpu,
+                        custody,
+                        vm_generation,
+                    )?;
+                    if let crate::metadata_grant::MetadataTrapOutcome::RootExit {
+                        status,
+                        binding,
+                    } = outcome
+                    {
+                        return Ok(Aarch64Exit::NativeRootExit { status, binding });
                     }
-                    HvcExitOutcome::Maintenance => {
-                        // A portal service call (e.g. serve_grant_hw growing
-                        // residency segments) may have published a metadata
-                        // allocation request before returning OwnerWait(Metadata).
-                        crate::metadata_grant::service_pending_metadata_request(
-                            custody,
-                            vm_generation,
-                        )?;
-                        return Ok(Aarch64Exit::MaintenanceDone);
-                    }
-                    HvcExitOutcome::NotSvc { esr } => {
-                        VCPU_HVC_NOT_SVC_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        crate::probes::vcpu_hvc_not_svc(esr);
-                        let reason = carrick_el1_abi::HvcNotSvcReason::from_esr(esr);
-                        VCPU_HVC_NOT_SVC_BY_EC[usize::from(reason.ec)]
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(fsc) = reason.fault_status {
-                            VCPU_HVC_NOT_SVC_FAULT_STATUS[usize::from(fsc)]
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                // EC=0x16 (HVC) with #1 (maintenance), #2 (syscall/fault), or
+                // #7 (host-driven EL1 service return) enters the HVC decoder.
+                Some(
+                    carrick_aarch64::mailbox::HvcImmediateKind::SyscallOrFault
+                    | carrick_aarch64::mailbox::HvcImmediateKind::Maintenance
+                    | carrick_aarch64::mailbox::HvcImmediateKind::ServiceReturn,
+                ) => {
+                    let mut overhead = SyscallTransportOverhead::default();
+                    match decode_hvc_syscall_exit(exception.syndrome, vcpu, mailbox, &mut overhead)?
+                    {
+                        HvcExitOutcome::Syscall(exit) => {
+                            // A served EL1 operation may have published bounded
+                            // metadata work before selecting this ordinary host
+                            // syscall boundary. The allocator stack and lock are
+                            // gone; complete at most the single-flight request.
+                            crate::metadata_grant::service_pending_metadata_request(
+                                custody,
+                                vm_generation,
+                            )?;
+                            crate::probes::hvf_syscall_transport(
+                                mailbox.transport().raw(),
+                                0,
+                                overhead.register_reads,
+                                overhead.sysreg_reads,
+                                0,
+                            );
+                            return Ok(exit);
                         }
-                        if reason.ec == 0x18 {
-                            let reg = carrick_el1_abi::sys64_sysreg_kind(esr);
-                            VCPU_HVC_NOT_SVC_SYSREG[reg as usize]
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        HvcExitOutcome::Maintenance => {
+                            // A portal service call (e.g. serve_grant_hw growing
+                            // residency segments) may have published a metadata
+                            // allocation request before returning OwnerWait(Metadata).
+                            crate::metadata_grant::service_pending_metadata_request(
+                                custody,
+                                vm_generation,
+                            )?;
+                            return Ok(Aarch64Exit::MaintenanceDone);
                         }
-                        if HvfVmState::emulate_el0_sys64_read_inner(vcpu, esr)? {
-                            VCPU_HVC_NOT_SVC_EMULATED_SYS64
+                        HvcExitOutcome::NotSvc { esr } => {
+                            VCPU_HVC_NOT_SVC_TOTAL
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            // Serviced (ELR_EL1 advanced, target GPR written) — re-run.
-                            continue;
+                            crate::probes::vcpu_hvc_not_svc(esr);
+                            let reason = carrick_el1_abi::HvcNotSvcReason::from_esr(esr);
+                            VCPU_HVC_NOT_SVC_BY_EC[usize::from(reason.ec)]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(fsc) = reason.fault_status {
+                                VCPU_HVC_NOT_SVC_FAULT_STATUS[usize::from(fsc)]
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if reason.ec == 0x18 {
+                                let reg = carrick_el1_abi::sys64_sysreg_kind(esr);
+                                VCPU_HVC_NOT_SVC_SYSREG[reg as usize]
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if HvfVmState::emulate_el0_sys64_read_inner(vcpu, esr)? {
+                                VCPU_HVC_NOT_SVC_EMULATED_SYS64
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                // Serviced (ELR_EL1 advanced, target GPR written) — re-run.
+                                continue;
+                            }
+                            let elr = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
+                            let far = vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
+                            let x16 = vcpu.get_reg(Reg::X16).unwrap_or(0);
+                            let x17 = vcpu.get_reg(Reg::X17).unwrap_or(0);
+                            let x29 = vcpu.get_reg(Reg::X29).unwrap_or(0);
+                            let x30 = vcpu.get_reg(Reg::LR).unwrap_or(0);
+                            let sp = vcpu.get_sys_reg(SysReg::SP_EL0).unwrap_or(0);
+                            crate::probes::vcpu_fault(esr, elr, far, x30, sp, unsafe {
+                                libc::getpid()
+                            });
+                            // HVC-trampoline path: the guest EL1 vector latched
+                            // ELR_EL1/FAR_EL1, so they are authoritative.
+                            return Ok(Aarch64Exit::EL0Fault {
+                                syndrome: esr,
+                                elr,
+                                far,
+                                x16,
+                                x17,
+                                x29,
+                                x30,
+                                sp,
+                                from_el0_direct: false,
+                            });
                         }
-                        let elr = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
-                        let far = vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
-                        let x16 = vcpu.get_reg(Reg::X16).unwrap_or(0);
-                        let x17 = vcpu.get_reg(Reg::X17).unwrap_or(0);
-                        let x29 = vcpu.get_reg(Reg::X29).unwrap_or(0);
-                        let x30 = vcpu.get_reg(Reg::LR).unwrap_or(0);
-                        let sp = vcpu.get_sys_reg(SysReg::SP_EL0).unwrap_or(0);
-                        crate::probes::vcpu_fault(esr, elr, far, x30, sp, unsafe {
-                            libc::getpid()
-                        });
-                        // HVC-trampoline path: the guest EL1 vector latched
-                        // ELR_EL1/FAR_EL1, so they are authoritative.
-                        return Ok(Aarch64Exit::EL0Fault {
-                            syndrome: esr,
-                            elr,
-                            far,
-                            x16,
-                            x17,
-                            x29,
-                            x30,
-                            sp,
-                            from_el0_direct: false,
-                        });
                     }
                 }
+                Some(carrick_aarch64::mailbox::HvcImmediateKind::Unknown(_)) => {
+                    return Err(TrapError::UnexpectedException {
+                        syndrome: exception.syndrome,
+                        virtual_address: exception.virtual_address,
+                        physical_address: exception.physical_address,
+                    });
+                }
+                None => {
+                    if !is_aarch64_svc_exception(exception.syndrome) {
+                        return Err(TrapError::UnexpectedException {
+                            syndrome: exception.syndrome,
+                            virtual_address: exception.virtual_address,
+                            physical_address: exception.physical_address,
+                        });
+                    }
+                    // Direct SVC exit (no EL1 HVC vehicle) compatibility path.
+                    let mut overhead = SyscallTransportOverhead::default();
+                    let exit = decode_direct_svc_exit(exception.syndrome, vcpu, &mut overhead)?;
+                    crate::probes::hvf_syscall_transport(
+                        mailbox.transport().raw(),
+                        0,
+                        overhead.register_reads,
+                        overhead.sysreg_reads,
+                        0,
+                    );
+                    return Ok(exit);
+                }
             }
-            // Direct SVC exit (no EL1 HVC vehicle) compatibility path.
-            let mut overhead = SyscallTransportOverhead::default();
-            let exit = decode_direct_svc_exit(exception.syndrome, vcpu, &mut overhead)?;
-            crate::probes::hvf_syscall_transport(
-                mailbox.transport().raw(),
-                0,
-                overhead.register_reads,
-                overhead.sysreg_reads,
-                0,
-            );
-            return Ok(exit);
         }
     }
 }
@@ -8916,13 +8937,24 @@ pub(crate) fn decode_hvc_syscall_exit<V: VcpuTrapContext>(
 ) -> Result<HvcExitOutcome, TrapError> {
     use applevisor::prelude::*;
 
-    if !is_aarch64_hvc_exception(syndrome) {
-        return Err(TrapError::Hypervisor(format!(
-            "decode_hvc_syscall_exit called with non-HVC syndrome {syndrome:#x}"
-        )));
-    }
-    if is_aarch64_hvc_maintenance(syndrome) || is_aarch64_hvc_service(syndrome) {
-        return Ok(HvcExitOutcome::Maintenance);
+    match carrick_aarch64::mailbox::classify_hvc_syndrome(syndrome) {
+        None => {
+            return Err(TrapError::Hypervisor(format!(
+                "decode_hvc_syscall_exit called with non-HVC syndrome {syndrome:#x}"
+            )));
+        }
+        Some(
+            carrick_aarch64::mailbox::HvcImmediateKind::Maintenance
+            | carrick_aarch64::mailbox::HvcImmediateKind::ServiceReturn,
+        ) => {
+            return Ok(HvcExitOutcome::Maintenance);
+        }
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::SyscallOrFault) => {}
+        Some(other) => {
+            return Err(TrapError::Hypervisor(format!(
+                "decode_hvc_syscall_exit called with non-syscall HVC {other:?} (syndrome {syndrome:#x})"
+            )));
+        }
     }
     // Fast path: for mailbox transport, if the guest published an SVC request into the
     // shared mailbox before issuing HVC2, the frame is already validated in shared memory
@@ -9260,7 +9292,10 @@ mod el1_resume_tests {
     #[test]
     fn test_hvc_kick_syndrome_ordering() {
         let kick_syndrome = (0x16 << 26) | carrick_hal::AARCH64_HVC_KICK_IMM;
-        assert!(carrick_hal::is_aarch64_hvc_kick(kick_syndrome));
+        assert_eq!(
+            carrick_aarch64::mailbox::classify_hvc_syndrome(kick_syndrome),
+            Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick)
+        );
         assert!(!carrick_hal::is_aarch64_syscall_exception(kick_syndrome));
     }
 
