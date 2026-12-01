@@ -8453,8 +8453,8 @@ impl HvfInner {
             // still hold the ORIGINAL EL1 fault (the `hvc` left them untouched), so
             // report them verbatim. This is a carrick bug, not a guest fault — do
             // not deliver it to the guest as a signal; terminate loudly.
-            match carrick_aarch64::mailbox::classify_hvc_syndrome(exception.syndrome) {
-                Some(carrick_aarch64::mailbox::HvcImmediateKind::CurrentElFault) => {
+            match classify_hvf_exception_route(exception.syndrome) {
+                HvfTrapRoute::CurrentElFault => {
                     let esr_el1 = vcpu.get_sys_reg(SysReg::ESR_EL1).unwrap_or(0);
                     let elr_el1 = vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
                     let far_el1 = vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
@@ -8644,7 +8644,7 @@ impl HvfInner {
                 // surfaces as a halt (no syscall pending); the executor settles
                 // the parked thread before anything could resume the vCPU, and a
                 // resume past the `hvc` fails loud.
-                Some(carrick_aarch64::mailbox::HvcImmediateKind::Idle) => {
+                HvfTrapRoute::Idle => {
                     // Metadata waiters park a record and leave the guest before
                     // service; no allocator or scheduler lock crosses this exit.
                     crate::metadata_grant::service_pending_metadata_request(
@@ -8653,7 +8653,7 @@ impl HvfInner {
                     )?;
                     return Ok(Aarch64Exit::Halt);
                 }
-                Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick) => {
+                HvfTrapRoute::Kick => {
                     // EL1 has unwound the syscall/allocator stack and explicitly
                     // requested the normal host-work boundary. Service at most one
                     // carrier-wide metadata request before the thread can resume.
@@ -8670,7 +8670,7 @@ impl HvfInner {
                     crate::probes::vcpu_irq_kick(elr);
                     return Ok(Aarch64Exit::Kicked);
                 }
-                Some(carrick_aarch64::mailbox::HvcImmediateKind::MetadataGrant) => {
+                HvfTrapRoute::MetadataGrant => {
                     let cpu = mailbox
                         .leased_slot()
                         .map(|slot| carrick_guest_arch::CpuId::new(u32::from(slot.raw())))
@@ -8692,11 +8692,7 @@ impl HvfInner {
                 }
                 // EC=0x16 (HVC) with #1 (maintenance), #2 (syscall/fault), or
                 // #7 (host-driven EL1 service return) enters the HVC decoder.
-                Some(
-                    carrick_aarch64::mailbox::HvcImmediateKind::SyscallOrFault
-                    | carrick_aarch64::mailbox::HvcImmediateKind::Maintenance
-                    | carrick_aarch64::mailbox::HvcImmediateKind::ServiceReturn,
-                ) => {
+                HvfTrapRoute::HvcDecoder => {
                     let mut overhead = SyscallTransportOverhead::default();
                     match decode_hvc_syscall_exit(exception.syndrome, vcpu, mailbox, &mut overhead)?
                     {
@@ -8776,21 +8772,14 @@ impl HvfInner {
                         }
                     }
                 }
-                Some(carrick_aarch64::mailbox::HvcImmediateKind::Unknown(_)) => {
+                HvfTrapRoute::UnexpectedException => {
                     return Err(TrapError::UnexpectedException {
                         syndrome: exception.syndrome,
                         virtual_address: exception.virtual_address,
                         physical_address: exception.physical_address,
                     });
                 }
-                None => {
-                    if !is_aarch64_svc_exception(exception.syndrome) {
-                        return Err(TrapError::UnexpectedException {
-                            syndrome: exception.syndrome,
-                            virtual_address: exception.virtual_address,
-                            physical_address: exception.physical_address,
-                        });
-                    }
+                HvfTrapRoute::DirectSvc => {
                     // Direct SVC exit (no EL1 HVC vehicle) compatibility path.
                     let mut overhead = SyscallTransportOverhead::default();
                     let exit = decode_direct_svc_exit(exception.syndrome, vcpu, &mut overhead)?;
@@ -8926,6 +8915,44 @@ fn finish_syscall_exit(request: MailboxRequest) -> carrick_aarch64::Aarch64Exit 
         frame,
         resume_pc,
         current_guest_sp: Some(request.sp),
+    }
+}
+
+/// Dispatch route selected by `run_to_exit_inner` for an AArch64 exception
+/// syndrome, derived solely from [`carrick_aarch64::mailbox::classify_hvc_syndrome`]
+/// and [`is_aarch64_svc_exception`] (#2682).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HvfTrapRoute {
+    CurrentElFault,
+    Idle,
+    Kick,
+    MetadataGrant,
+    HvcDecoder,
+    DirectSvc,
+    UnexpectedException,
+}
+
+#[must_use]
+pub(crate) fn classify_hvf_exception_route(syndrome: u64) -> HvfTrapRoute {
+    match carrick_aarch64::mailbox::classify_hvc_syndrome(syndrome) {
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::CurrentElFault) => {
+            HvfTrapRoute::CurrentElFault
+        }
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::Idle) => HvfTrapRoute::Idle,
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick) => HvfTrapRoute::Kick,
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::MetadataGrant) => {
+            HvfTrapRoute::MetadataGrant
+        }
+        Some(
+            carrick_aarch64::mailbox::HvcImmediateKind::SyscallOrFault
+            | carrick_aarch64::mailbox::HvcImmediateKind::Maintenance
+            | carrick_aarch64::mailbox::HvcImmediateKind::ServiceReturn,
+        ) => HvfTrapRoute::HvcDecoder,
+        Some(carrick_aarch64::mailbox::HvcImmediateKind::Unknown(_)) => {
+            HvfTrapRoute::UnexpectedException
+        }
+        None if is_aarch64_svc_exception(syndrome) => HvfTrapRoute::DirectSvc,
+        None => HvfTrapRoute::UnexpectedException,
     }
 }
 

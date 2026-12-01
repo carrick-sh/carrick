@@ -108,16 +108,18 @@ fn classifies_aarch64_svc_exception_syndrome() {
 
 #[test]
 fn classifies_aarch64_hvc_exception_syndrome_as_syscall() {
-    let hvc_syndrome = AARCH64_HVC_EXCEPTION_CLASS << 26;
+    let hvc_syndrome = (AARCH64_HVC_EXCEPTION_CLASS << 26) | 2;
+    let hvc_unknown_syndrome = (AARCH64_HVC_EXCEPTION_CLASS << 26) | 9;
     let svc_syndrome = AARCH64_SVC_EXCEPTION_CLASS << 26;
     let brk_syndrome = 0x3c_u64 << 26;
 
     assert!(is_aarch64_hvc_exception(hvc_syndrome));
     assert!(!is_aarch64_hvc_exception(svc_syndrome));
-    // The trap engine treats SVC (from EL0) and HVC (from our EL1 vector
-    // re-trap) as the same syscall-shaped trap.
+    // The trap engine treats SVC (from EL0) and HVC #2 (from our EL1 vector
+    // re-trap) as the same syscall-shaped trap, while rejecting unknown HVC immediates.
     assert!(is_aarch64_syscall_exception(svc_syndrome));
     assert!(is_aarch64_syscall_exception(hvc_syndrome));
+    assert!(!is_aarch64_syscall_exception(hvc_unknown_syndrome));
     assert!(!is_aarch64_syscall_exception(brk_syndrome));
 }
 

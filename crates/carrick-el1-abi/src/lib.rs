@@ -2821,6 +2821,58 @@ pub enum HostExitClass {
     Service,
 }
 
+/// Architectural `HVC #imm` carrier exit classification shared across all
+/// AArch64 backends (HVF, soft CPU), HAL predicates, and exit telemetry (#2682).
+///
+/// This is the single canonical HVC immediate classifier in the workspace.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+pub enum HvcImmediateKind {
+    /// `hvc #1`: stage-1 TLBI maintenance trampoline finished.
+    Maintenance,
+    /// `hvc #2`: EL1 syscall forward or non-SVC lower-EL synchronous fault.
+    SyscallOrFault,
+    /// `hvc #3`: unexpected current-EL synchronous exception trap.
+    CurrentElFault,
+    /// `hvc #4`: lower-EL IRQ kick boundary trap.
+    Kick,
+    /// `hvc #5`: in-guest scheduler idle exit.
+    Idle,
+    /// `hvc #6`: EL1 dynamic metadata extent grant/return hypercall.
+    MetadataGrant,
+    /// `hvc #7`: host-driven EL1 service return or effect yield.
+    ServiceReturn,
+    /// Any unallocated `HVC` immediate.
+    Unknown(u16),
+}
+
+pub const AARCH64_HVC_MAINTENANCE_IMM_U16: u16 = 1;
+pub const AARCH64_HVC_SYSCALL_IMM_U16: u16 = 2;
+pub const AARCH64_HVC_FAULT_IMM_U16: u16 = 3;
+pub const AARCH64_HVC_KICK_IMM_U16: u16 = 4;
+pub const AARCH64_HVC_IDLE_IMM_U16: u16 = 5;
+pub const AARCH64_HVC_METADATA_GRANT_IMM_U16: u16 = 6;
+pub const AARCH64_HVC_SERVICE_IMM_U16: u16 = 7;
+
+#[must_use]
+pub const fn classify_hvc_immediate(immediate: u16) -> HvcImmediateKind {
+    match immediate {
+        AARCH64_HVC_MAINTENANCE_IMM_U16 => HvcImmediateKind::Maintenance,
+        AARCH64_HVC_SYSCALL_IMM_U16 => HvcImmediateKind::SyscallOrFault,
+        AARCH64_HVC_FAULT_IMM_U16 => HvcImmediateKind::CurrentElFault,
+        AARCH64_HVC_KICK_IMM_U16 => HvcImmediateKind::Kick,
+        AARCH64_HVC_IDLE_IMM_U16 => HvcImmediateKind::Idle,
+        AARCH64_HVC_METADATA_GRANT_IMM_U16 => HvcImmediateKind::MetadataGrant,
+        AARCH64_HVC_SERVICE_IMM_U16 => HvcImmediateKind::ServiceReturn,
+        other => HvcImmediateKind::Unknown(other),
+    }
+}
+
 impl HostExitClass {
     pub const COUNT: usize = 9;
 
@@ -2878,13 +2930,17 @@ impl HostExitClass {
         if !exception {
             return Self::Other;
         }
-        match ((syndrome >> 26) & 0x3f, syndrome & 0xffff) {
-            (0x16, 5) => Self::Idle,
-            (0x16, 4) => Self::Kick,
-            (0x16, 2) | (0x15, _) => Self::Syscall,
-            (0x16, 6) => Self::Metadata,
-            (0x16, 1) => Self::Maintenance,
-            (0x16, 7) => Self::Service,
+        match (syndrome >> 26) & 0x3f {
+            0x15 => Self::Syscall,
+            0x16 => match classify_hvc_immediate((syndrome & 0xffff) as u16) {
+                HvcImmediateKind::Maintenance => Self::Maintenance,
+                HvcImmediateKind::SyscallOrFault => Self::Syscall,
+                HvcImmediateKind::CurrentElFault | HvcImmediateKind::Unknown(_) => Self::Fault,
+                HvcImmediateKind::Kick => Self::Kick,
+                HvcImmediateKind::Idle => Self::Idle,
+                HvcImmediateKind::MetadataGrant => Self::Metadata,
+                HvcImmediateKind::ServiceReturn => Self::Service,
+            },
             _ => Self::Fault,
         }
     }

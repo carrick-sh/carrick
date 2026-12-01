@@ -419,58 +419,7 @@ pub struct ClockKickRestart {
     pub registers: Vec<(u32, u64)>,
 }
 
-/// Architectural `HVC #imm` carrier exit classification shared across AArch64
-/// backends (`carrick_hal::aarch64` syndrome immediates).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HvcImmediateKind {
-    /// `hvc #1`: stage-1 TLBI maintenance trampoline finished.
-    Maintenance,
-    /// `hvc #2`: EL1 syscall forward or non-SVC lower-EL synchronous fault.
-    SyscallOrFault,
-    /// `hvc #3`: unexpected current-EL synchronous exception trap.
-    CurrentElFault,
-    /// `hvc #4`: lower-EL IRQ kick boundary trap.
-    Kick,
-    /// `hvc #5`: in-guest scheduler idle exit.
-    Idle,
-    /// `hvc #6`: EL1 dynamic metadata extent grant/return hypercall.
-    MetadataGrant,
-    /// `hvc #7`: host-driven EL1 service return or effect yield.
-    ServiceReturn,
-    /// Any unallocated `HVC` immediate.
-    Unknown(u16),
-}
-
-const AARCH64_HVC_MAINTENANCE_IMM_U16: u16 = 1;
-const AARCH64_HVC_SYSCALL_IMM_U16: u16 = 2;
-const AARCH64_HVC_FAULT_IMM_U16: u16 = carrick_hal::aarch64::AARCH64_HVC_FAULT_IMM as u16;
-const AARCH64_HVC_KICK_IMM_U16: u16 = carrick_hal::aarch64::AARCH64_HVC_KICK_IMM as u16;
-const AARCH64_HVC_IDLE_IMM_U16: u16 = carrick_hal::aarch64::AARCH64_HVC_IDLE_IMM as u16;
-const AARCH64_HVC_METADATA_GRANT_IMM_U16: u16 =
-    carrick_hal::aarch64::AARCH64_HVC_METADATA_GRANT_IMM as u16;
-const AARCH64_HVC_SERVICE_IMM_U16: u16 = carrick_hal::aarch64::AARCH64_HVC_SERVICE_IMM as u16;
-
-#[must_use]
-pub const fn classify_hvc_immediate(immediate: u16) -> HvcImmediateKind {
-    match immediate {
-        AARCH64_HVC_MAINTENANCE_IMM_U16 => HvcImmediateKind::Maintenance,
-        AARCH64_HVC_SYSCALL_IMM_U16 => HvcImmediateKind::SyscallOrFault,
-        AARCH64_HVC_FAULT_IMM_U16 => HvcImmediateKind::CurrentElFault,
-        AARCH64_HVC_KICK_IMM_U16 => HvcImmediateKind::Kick,
-        AARCH64_HVC_IDLE_IMM_U16 => HvcImmediateKind::Idle,
-        AARCH64_HVC_METADATA_GRANT_IMM_U16 => HvcImmediateKind::MetadataGrant,
-        AARCH64_HVC_SERVICE_IMM_U16 => HvcImmediateKind::ServiceReturn,
-        other => HvcImmediateKind::Unknown(other),
-    }
-}
-
-/// Classify an AArch64 `ESR_EL2` syndrome when it represents an `HVC #imm`
-/// (`EC = 0x16`), returning `None` for any non-HVC exception class.
-#[must_use]
-pub fn classify_hvc_syndrome(syndrome: u64) -> Option<HvcImmediateKind> {
-    carrick_hal::is_aarch64_hvc_exception(syndrome)
-        .then(|| classify_hvc_immediate((syndrome & 0xffff) as u16))
-}
+pub use carrick_hal::aarch64::{HvcImmediateKind, classify_hvc_immediate, classify_hvc_syndrome};
 
 /// Portable single-slot `Aarch64SyscallMailbox` host wire protocol owner.
 ///
