@@ -646,6 +646,6 @@ mod flag_tests {
             shared.protection_ceiling(ReservationProtection::READ),
             ReservationProtection::READ_EXECUTE
         );
-        assert_eq!(ReservationNodeFlags::from_bits(1 << 13), None);
+        assert_eq!(ReservationNodeFlags::from_bits(1 << 17), None);
     }
 }
