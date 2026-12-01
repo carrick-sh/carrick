@@ -81,6 +81,66 @@ fn leaf(words: &impl LiveDescriptorWords, root: u64, va: u64) -> u64 {
     }
     unreachable!()
 }
+
+struct FixtureReturnJournal<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
+    table: &'a carrick_el1::memory::reservations::SharedReservations,
+    access: carrick_sched_core::spaces::notification::SpaceAccess<'a, C>,
+    index: usize,
+    mm: ReservationMm,
+    slot: u32,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros>
+    carrick_hal::return_settlement::ReturnJournalAccess for FixtureReturnJournal<'_, C>
+{
+    type Error = carrick_el1_abi::Refusal;
+
+    fn with_journal<R>(
+        &self,
+        step: impl FnOnce(&mut dyn carrick_el1_abi::ReturnJournal) -> Result<R, Self::Error>,
+    ) -> Result<R, Self::Error> {
+        step(
+            &mut self
+                .table
+                .lock_in(self.access, self.index, self.mm, self.slot)?,
+        )
+    }
+}
+
+struct FixtureOwedReturns<'a> {
+    words: &'a dyn LiveDescriptorWords,
+    root: RootGpa,
+}
+
+impl carrick_el1_abi::OwedReturnRetirement for FixtureOwedReturns<'_> {
+    type Prepared = Vec<carrick_el1::memory::RetiredTerminal>;
+    type Error = carrick_el1::memory::OwedTerminalRefusal;
+
+    fn prepare(
+        &mut self,
+        request: &carrick_el1_abi::ReturnSettlementRequest,
+    ) -> Result<Self::Prepared, Self::Error> {
+        let mut terminals = Vec::new();
+        for owed in request.iter() {
+            carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::ArmAnonymousDecode>(
+                &|pa| self.words.load(pa).ok(),
+                self.root.address().raw(),
+                owed.range.start(),
+                owed.range.len(),
+                &mut |terminal| terminals.push(terminal),
+            )?;
+        }
+        Ok(terminals)
+    }
+
+    fn apply(&mut self, terminals: Self::Prepared) {
+        assert!(carrick_el1::memory::clear_retired_terminals(
+            &|pa, old, new| self.words.compare_exchange(pa, old, new).ok(),
+            &terminals,
+        ));
+    }
+}
+
 struct FixtureMapping<'a> {
     words: &'a dyn LiveDescriptorWords,
     residency: &'a carrick_el1_abi::FrameGrantResidencyTable,
@@ -3870,29 +3930,140 @@ fn composed_native_supply_with_prepared(
     }
     let fresh = frame.x[0];
     assert!(fresh == map_base, "native mmap: {fresh:#x}");
+    let assert_foreign_mm_cannot_settle_cow = || {
+        let parent_mm = fixture.leader.mm;
+        assert_ne!(parent_mm, identity.mm);
+        let exclusion = access
+            .try_exclude_editor(access.find(parent_mm).unwrap(), parent_mm)
+            .unwrap();
+        let mut stock = crossing.physical.as_ref().unwrap().lock().unwrap();
+        let physical_grants = stock
+            .owner
+            .child_physical_mut(handle.mm(), child_physical_root)
+            .unwrap()
+            .supplied
+            .as_mut()
+            .unwrap();
+        assert!(physical_grants.settle(pool, exclusion.proof()).is_err());
+        assert!(
+            pool.has_completions_for(identity.mm),
+            "failed authentication retains USED"
+        );
+    };
     frame.esr = 0x92000046;
     frame.far = fresh + 7;
     frame.elr = 0x401300;
-    let backing_supply = OwnerFaultSupply::new(portal).with_handle(handle);
-    assert_eq!(
+    let dispatch_backing = |frame: &mut carrick_el1_abi::TrapFrame,
+                            supply: &OwnerFaultSupply<'_>,
+                            resolver: &mut FaultResolver<'_>| {
         carrick_el1::fault::dispatch_fault_with_prepared(
-            &mut frame,
+            frame,
             &counters,
             core::slice::from_ref(&fixture.task),
             access,
             crate::cow_resolver::native_fault_supply(
                 true,
                 carrick_el1::fault::GrantMailboxes::own(&mailbox),
-                &backing_supply,
+                supply,
             ),
             Some(carrick_el1::fault::PreparedFaultPath {
                 residency,
                 resolver: &mut SelectionWords(words),
                 roots: Some(fixture.region.table()),
-                file_slots: Some(portal)
+                file_slots: Some(portal),
             }),
-            &mut resolver,
-        ),
+            resolver,
+        )
+    };
+    if replace_cow {
+        use carrick_el1_abi::{
+            ReturnSettlementDoorbell, SettlementBound, SettlementDoorbellReply, SettlementOutcome,
+        };
+        use carrick_hal::return_settlement::{SettlementLock, settle_owed_returns};
+        use carrick_mmu_core::aarch64::{El1PrivateLeafState, el1_private_leaf_state};
+
+        assert_foreign_mm_cannot_settle_cow();
+        let table = fixture.region.table();
+        let mm = handle.mm();
+        let index = access.find(mm.raw()).unwrap();
+        assert!(
+            table
+                .lock_in(access, index.index(), mm, u32::from(fixture.slot.raw()))
+                .unwrap()
+                .owed_return_at(fresh)
+        );
+        assert_eq!(
+            el1_private_leaf_state(leaf(words, child_root, fresh)),
+            El1PrivateLeafState::Retired
+        );
+
+        // Model the carrier side of ARM's synchronous settlement crossing.
+        // COW must settle before clearing the retired terminals it can name.
+        let rings = Cell::new(0);
+        let settlement_lock = SettlementLock::new();
+        let ring = |record: &mut ReturnSettlementDoorbell| {
+            rings.set(rings.get() + 1);
+            let (caller, claim) = record.decode().unwrap();
+            assert_eq!(caller, mm);
+            let exclusion = access.try_exclude_editor(index, mm.raw()).unwrap();
+            let excluded = exclusion.proof();
+            crossing
+                .physical
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .settle_cow(excluded, child_physical_root);
+            let SettlementOutcome::Settled(receipt) = settle_owed_returns(
+                excluded,
+                &settlement_lock.lock(excluded),
+                SettlementBound::Chunk,
+                &FixtureReturnJournal {
+                    table,
+                    access,
+                    index: index.index(),
+                    mm,
+                    slot: u32::from(fixture.slot.raw()),
+                },
+                &mut FixtureOwedReturns {
+                    words,
+                    root: child_physical_root,
+                },
+            )
+            .unwrap() else {
+                panic!("the child's retired range must settle");
+            };
+            assert_eq!(receipt.freed, 1);
+            assert!(!receipt.owed_remains);
+            drop(exclusion);
+            assert!(table.release_return_settlement(claim));
+            record.answer(SettlementDoorbellReply::Settled);
+        };
+        let settling = OwnerFaultSupply::new(portal)
+            .with_handle(handle)
+            .with_settlement(&ring);
+        assert_eq!(
+            dispatch_backing(&mut frame, &settling, &mut resolver),
+            carrick_el1_abi::Action::Served
+        );
+        assert_eq!(rings.get(), 1);
+        assert!(!portal.grant(0).unwrap().has_outstanding_for(identity.mm));
+        assert!(
+            !table
+                .lock_in(access, index.index(), mm, u32::from(fixture.slot.raw()))
+                .unwrap()
+                .owed_return_at(fresh)
+        );
+        assert_eq!(leaf(words, child_root, fresh), 0);
+        assert!(!pool.has_completions_for(identity.mm));
+        assert_eq!(
+            crossing.physical.as_ref().unwrap().lock().unwrap().settled,
+            1
+        );
+    }
+    let backing_supply = OwnerFaultSupply::new(portal).with_handle(handle);
+    assert_eq!(
+        dispatch_backing(&mut frame, &backing_supply, &mut resolver),
         carrick_el1_abi::Action::Forward
     );
     assert_eq!(backing_supply.outcome(), OwnerFaultSupplyOutcome::Selected);
@@ -4383,30 +4554,11 @@ fn composed_native_supply_with_prepared(
         );
     }
     assert_eq!(page.claimed_count(), 0);
-    // Another live MM cannot settle this child's physical receipts.
-    let parent_mm = fixture.leader.mm;
-    assert_ne!(parent_mm, identity.mm);
-    let exclusion = access
-        .try_exclude_editor(access.find(parent_mm).unwrap(), parent_mm)
-        .unwrap();
-    let mut stock = crossing.physical.as_ref().unwrap().lock().unwrap();
-    let physical_grants = stock
-        .owner
-        .child_physical_mut(handle.mm(), child_physical_root)
-        .unwrap()
-        .supplied
-        .as_mut()
-        .unwrap();
-    assert!(physical_grants.settle(pool, exclusion.proof()).is_err());
-    assert!(
-        pool.has_completions_for(identity.mm),
-        "failed authentication retains USED"
-    );
-    drop(stock);
-    drop(exclusion);
-    // Leave USED for the actual terminal adapter: it must authenticate the
-    // retained publication even after MAP_FIXED, then return stock without
-    // any later fork loan.
+    if !replace_cow {
+        // Leave USED for the terminal adapter on paths that did not ring.
+        assert_foreign_mm_cannot_settle_cow();
+    }
+    // The terminal adapter returns stock without any later fork loan.
     let context =
         unsafe { observed_entry_address(source, &fixture.task, child_root, child) }.unwrap();
     *crossing.child.lock().unwrap() = Some((
@@ -4437,7 +4589,7 @@ fn composed_native_supply_with_prepared(
     assert_eq!(pool.ready(identity.mm).count(), 0);
     assert!(!pool.has_completions_for(identity.mm));
     let stock = crossing.physical.as_ref().unwrap().lock().unwrap();
-    assert_eq!(stock.settled, 1, "terminal USED settlement is once-only");
+    assert_eq!(stock.settled, 1, "USED settlement is once-only");
     assert_eq!(memory.pages.borrow()[&IPA][13], 17);
     assert_eq!(
         leaf(words, 0x10000, VA) & AARCH64_ROOT_ADDRESS_MASK,

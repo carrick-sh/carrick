@@ -47,6 +47,11 @@ without a backend page-table verdict. The two-live-process witness
 `native_child_fixed_over_cow_preserves_parent_bytes_and_retires` replaces a
 COW-shared page at a sub-16K offset, checks both processes' bytes and returns
 stock through terminal retirement; a foreign MM cannot settle the receipt.
+The first touch of the replacement rings once while the old range is owed.
+Under the child's editor exclusion, the carrier settles the USED receipt,
+clears the retired terminal and acknowledges the return. The fault publishes
+no grant on that entry. The unchanged access selects fresh backing on re-entry,
+and child exit leaves the USED settlement count at one.
 Final-MM root retirement consumes its deferred-return journal together with
 its tree, under retained whole-MM physical custody. Host and native exits
 use that same neutral operation; ordinary retirement still refuses owed
