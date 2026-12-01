@@ -609,17 +609,47 @@ impl PortalGrantSlot {
         self.pending_fault_selection_for_mm(super::ReservationMm::new(mm_key)?)
             .filter(|(_, window)| window.fault_page == fault_va & !4095)
     }
+    fn claim_pending_fault_selection(
+        &self,
+        window: PortalGrantWindow,
+        request_generation: u64,
+    ) -> Option<u64> {
+        let state = loop {
+            let state = self.state.load(Ordering::Acquire);
+            if !matches!(state, 3 | Self::PREPARED_SELECTION_STATE) {
+                return None;
+            }
+            if self
+                .state
+                .compare_exchange(state, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break state;
+            }
+        };
+        let matches = self.fault_generation.load(Ordering::Relaxed) == request_generation
+            && PortalGrantWindow::decode(core::array::from_fn(|i| {
+                self.window[i].load(Ordering::Relaxed)
+            })) == Some(window);
+        if !matches {
+            self.state.store(state, Ordering::Release);
+            return None;
+        }
+        Some(state)
+    }
     pub fn cancel_fault_selection(
         &self,
         window: PortalGrantWindow,
         request_generation: u64,
     ) -> bool {
-        if self.fault_selection(window.operation.mm.raw(), request_generation) != Some(window) {
+        if self
+            .claim_pending_fault_selection(window, request_generation)
+            .is_none()
+        {
             return false;
         }
-        self.state
-            .compare_exchange(3, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.state.store(0, Ordering::Release);
+        true
     }
     /// Complete a pending fault selection with a reservation-pool wait (a
     /// temporary carrier table shortage, #3017), keeping the slot's window
@@ -638,18 +668,9 @@ impl PortalGrantSlot {
             || handle.mm() != window.operation.mm
             || handle.incarnation() != window.operation.incarnation
             || self
-                .state
-                .compare_exchange(3, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+                .claim_pending_fault_selection(window, request_generation)
+                .is_none()
         {
-            return false;
-        }
-        let matches = self.fault_generation.load(Ordering::Relaxed) == request_generation
-            && PortalGrantWindow::decode(core::array::from_fn(|i| {
-                self.window[i].load(Ordering::Relaxed)
-            })) == Some(window);
-        if !matches {
-            self.state.store(3, Ordering::Release);
             return false;
         }
         self.fault_generation
@@ -700,18 +721,9 @@ impl PortalGrantSlot {
         request_generation: u64,
     ) -> bool {
         if self
-            .state
-            .compare_exchange(3, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+            .claim_pending_fault_selection(window, request_generation)
+            .is_none()
         {
-            return false;
-        }
-        let matches = self.fault_generation.load(Ordering::Relaxed) == request_generation
-            && PortalGrantWindow::decode(core::array::from_fn(|i| {
-                self.window[i].load(Ordering::Relaxed)
-            })) == Some(window);
-        if !matches {
-            self.state.store(3, Ordering::Release);
             return false;
         }
         self.state
@@ -768,7 +780,7 @@ impl PortalGrantSlot {
     ) -> bool {
         if !window.valid() || txn.id.mm_key.get() != window.operation.mm.raw() || {
             let state = self.state.load(Ordering::Acquire);
-            let selected = state == 3
+            let selected = matches!(state, 3 | Self::PREPARED_SELECTION_STATE)
                 && PortalGrantWindow::decode(core::array::from_fn(|i| {
                     self.window[i].load(Ordering::Relaxed)
                 })) == Some(window);

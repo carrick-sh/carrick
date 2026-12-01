@@ -1137,6 +1137,8 @@ pub(crate) mod tests {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
                 X86Reg::Rsp => Ok(self.image.rsp),
+                X86Reg::Rax => Ok(self.image.gprs[X86Reg::Rax as usize]),
+                X86Reg::Rdi => Ok(self.image.gprs[X86Reg::Rdi as usize]),
                 _ => Err(boundary_error("unused test GPR")),
             }
         }

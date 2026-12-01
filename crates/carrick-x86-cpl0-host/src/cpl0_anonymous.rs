@@ -2885,10 +2885,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .grant_portal()?
             .grant(index)
             .ok_or_else(|| fail("file supply grant slot"))?;
-        let Some((_, window)) = slot.pending_fault_selection(
-            execution.context.mm.raw().get(),
-            lease.io.get_gpr(X86Reg::Rdi)?,
-        ) else {
+        let far = lease.io.get_gpr(X86Reg::Rdi)?;
+        let Some((_, window)) = slot
+            .pending_fault_selection(execution.context.mm.raw().get(), far)
+            .or_else(|| {
+                slot.pending_prepared_fault_selection(execution.context.mm.raw().get(), far)
+            })
+        else {
             return Ok(None);
         };
         self.file_supply_for_window(execution, window)
@@ -3027,11 +3030,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         {
             return self.supply_cow_grant(index, execution, window);
         }
-        let Some((generation, window)) = self
+        let grant_slot = self
             .grant_portal()?
             .grant(index)
-            .ok_or_else(|| fail("owner grant slot"))?
+            .ok_or_else(|| fail("owner grant slot"))?;
+        let Some((generation, window)) = grant_slot
             .pending_fault_selection(mm.get(), far)
+            .or_else(|| grant_slot.pending_prepared_fault_selection(mm.get(), far))
         else {
             // No selection is published: the member asks for its MM's
             // copy-on-write completions to be settled.
