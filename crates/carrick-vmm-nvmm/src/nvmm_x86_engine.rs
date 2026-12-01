@@ -824,7 +824,7 @@ impl X86Vmm for NvmmVmm {
     }
 
     fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
-        if gpa.raw() != va.raw() {
+        if carrick_x86::vmm::syscall_buffer_uses_translated_gpa(va, gpa) {
             let regions = read_regions(&self.regions);
             return resolve_region_gpa(&regions, gpa.raw(), len);
         }

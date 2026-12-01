@@ -1011,3 +1011,12 @@ where
         },
     )
 }
+
+/// Whether a compact-GPA backend's `syscall_buffer_host_ptr` must resolve
+/// `gpa` directly in guest-physical memory rather than looking up `va` in a
+/// VA-keyed window table: true whenever stage-1 translation selected a moved
+/// or repointed physical frame (`gpa != va`), including after `ExposeRelink`
+/// outside the shared aperture (#3369).
+pub const fn syscall_buffer_uses_translated_gpa(va: GuestVa, gpa: Gpa) -> bool {
+    gpa.raw() != va.raw()
+}

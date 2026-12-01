@@ -1591,7 +1591,7 @@ impl X86Vmm for BhyveVmm {
     }
 
     fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
-        if gpa.raw() != va.raw()
+        if carrick_x86::vmm::syscall_buffer_uses_translated_gpa(va, gpa)
             || carrick_mem::memory::needs_stage1_translation(va.raw(), len as u64)
         {
             return self
