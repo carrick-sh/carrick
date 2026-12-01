@@ -815,6 +815,7 @@ fn entryless_host_loaded_member_leaves_through_host(mode: EntrylessReturn) {
             page,
             control,
             &mut service,
+            carrick_el1_abi::ProcessEntrySite::SyscallReturn,
             |process| {
                 crate::arm_signal::deliver_on_user_return_at(
                     &fixture.task,

@@ -3314,3 +3314,158 @@ fn arm_ignored_signal_unblocked_by_a_served_call_is_discarded_at_its_return() {
          took no checkpoint"
     );
 }
+
+/// Seam witness for #3270: ARM's EL1 dispatch and return-gate entries record
+/// into `Counters::process_entries` by [`carrick_el1_abi::ProcessEntrySite`].
+/// A ring-served syscall that owes no return work increments `Dispatch` once
+/// and leaves `SyscallReturn` and `IrqReturn` at 0; a return checkpoint with
+/// owed signal work increments `SyscallReturn` on an SVC frame (`esr != 0`)
+/// and `IrqReturn` on an IRQ frame (`esr == 0`).
+#[test]
+fn arm_process_entry_census_records_dispatch_syscall_return_and_irq_return() {
+    use carrick_el1_abi::ProcessEntrySite;
+    const GETPPID: u64 = 173;
+    const RT_SIGPROCMASK: u64 = 135;
+    const SIGUSR1: u64 = 10;
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    let mut env = new_live_position_fixture();
+    env.service.counters = Some(counters);
+    let stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    cpu.regs.sp_el0 = stack.va_at(stack.len()).raw();
+    let count =
+        |site: ProcessEntrySite| counters.process_entries[site as usize].load(Ordering::Relaxed);
+
+    // 1) Clean ring-served getppid + return gate: 1 Dispatch, 0 SyscallReturn, 0 IrqReturn.
+    let _ = arm_served_syscall_and_return(&mut env, &mut cpu, GETPPID, [0, 0, 0, 0]);
+    assert_eq!(count(ProcessEntrySite::Dispatch), 1);
+    assert_eq!(count(ProcessEntrySite::SyscallReturn), 0);
+    assert_eq!(count(ProcessEntrySite::IrqReturn), 0);
+
+    // 2) Second clean ring-served call (rt_sigprocmask query): Dispatch == 2, returns stay 0.
+    let old_mask = carrick_test_support::GuestUserBuffer::from_value(0u64);
+    assert_eq!(
+        arm_served_syscall_and_return(
+            &mut env,
+            &mut cpu,
+            RT_SIGPROCMASK,
+            [SIG_BLOCK, 0, old_mask.arg(), 8]
+        ),
+        0
+    );
+    assert_eq!(count(ProcessEntrySite::Dispatch), 2);
+    assert_eq!(count(ProcessEntrySite::SyscallReturn), 0);
+    assert_eq!(count(ProcessEntrySite::IrqReturn), 0);
+
+    // 3) Install SIG_IGN for SIGUSR1, block it, queue it, then unblock it:
+    //    the unblock call's SVC return checkpoint owes signal discard work -> SyscallReturn == 1.
+    let usr1 = Signal::from_number(SIGUSR1 as i32).unwrap();
+    let usr1_bit = 1u64 << (SIGUSR1 - 1);
+    let mask = carrick_test_support::GuestUserBuffer::from_value(usr1_bit);
+    assert_eq!(
+        arm_served_syscall_and_return(
+            &mut env,
+            &mut cpu,
+            RT_SIGPROCMASK,
+            [SIG_BLOCK, mask.arg(), 0, 8]
+        ),
+        0
+    );
+    {
+        let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
+        with_admitted_process(
+            env.source,
+            &env.fixture.task,
+            Aarch64EntryContext::saved(&words),
+            env.ttbr0,
+            env.fixture.page,
+            env.fixture.control,
+            &mut env.service,
+            |entry| {
+                entry
+                    .rt_sigaction(
+                        usr1,
+                        Some(Action {
+                            disposition: Disposition::Ignore,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                entry
+                    .tgkill(
+                        SignalThreadSelector::from_abi(41),
+                        SignalThreadSelector::from_abi(41),
+                        SignalRequest::from_abi(SIGUSR1).unwrap(),
+                        SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(count(ProcessEntrySite::SyscallReturn), 0);
+    assert_eq!(
+        arm_served_syscall_and_return(
+            &mut env,
+            &mut cpu,
+            RT_SIGPROCMASK,
+            [SIG_UNBLOCK, mask.arg(), 0, 8]
+        ),
+        0
+    );
+    assert_eq!(count(ProcessEntrySite::SyscallReturn), 1);
+    assert_eq!(count(ProcessEntrySite::IrqReturn), 0);
+
+    // 4) Queue SIGUSR1 while unblocked and run the EL0 return gate on an IRQ frame (esr == 0):
+    //    IrqReturn increments to 1 while SyscallReturn stays 1.
+    {
+        let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
+        with_admitted_process(
+            env.source,
+            &env.fixture.task,
+            Aarch64EntryContext::saved(&words),
+            env.ttbr0,
+            env.fixture.page,
+            env.fixture.control,
+            &mut env.service,
+            |entry| {
+                entry
+                    .tgkill(
+                        SignalThreadSelector::from_abi(41),
+                        SignalThreadSelector::from_abi(41),
+                        SignalRequest::from_abi(SIGUSR1).unwrap(),
+                        SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    }
+    let mut irq_frame = carrick_el1_abi::TrapFrame {
+        esr: 0,
+        elr: 0x40_0004,
+        slot: u64::from(env.fixture.slot.raw()),
+        ..Default::default()
+    };
+    let irq_action = crate::dispatch::arm_signal_user_return_with_cpu(
+        &mut irq_frame,
+        &env.fixture.task,
+        env.fixture.page,
+        env.fixture.control,
+        env.fixture.zone,
+        &mut cpu,
+        env.ttbr0,
+        true,
+        &mut env.service,
+    );
+    assert_eq!(irq_action, carrick_el1_abi::Action::Served);
+    assert_eq!(count(ProcessEntrySite::SyscallReturn), 1);
+    assert_eq!(count(ProcessEntrySite::IrqReturn), 1);
+}

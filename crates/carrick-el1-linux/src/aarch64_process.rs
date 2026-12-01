@@ -755,7 +755,7 @@ impl Drop for AdmissionHome {
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
+pub(super) fn with_admitted_process_at<X: ForkStockCrossing, R>(
     source: BornInZoneSource<'static, Aarch64ParkedContext>,
     task: &'static CurrentTask,
     entry: carrick_sched_core::Aarch64EntryContext<'_>,
@@ -763,6 +763,7 @@ pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
     page: &'static ThreadLifecyclePage,
     control: &'static ThreadControlSlot,
     service: &mut Aarch64NativeProcessService<'static, X>,
+    site: carrick_el1_abi::ProcessEntrySite,
     dispatch: impl FnOnce(&mut AdmittedProcessEntry<'_, X>) -> R,
 ) -> Result<R, NativeProcessError> {
     // One admission body serves every dispatch: only this shim is generic
@@ -778,6 +779,7 @@ pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
         page,
         control,
         service,
+        site,
         &mut |process| {
             if let Some(dispatch) = dispatch.take() {
                 result = Some(dispatch(process));
@@ -786,6 +788,32 @@ pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
     )?;
     // The body runs the callback exactly once before it returns `Ok`.
     result.ok_or(NativeProcessError::Invalid)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn with_admitted_process<X: ForkStockCrossing, R>(
+    source: BornInZoneSource<'static, Aarch64ParkedContext>,
+    task: &'static CurrentTask,
+    entry: carrick_sched_core::Aarch64EntryContext<'_>,
+    ttbr0: u64,
+    page: &'static ThreadLifecyclePage,
+    control: &'static ThreadControlSlot,
+    service: &mut Aarch64NativeProcessService<'static, X>,
+    dispatch: impl FnOnce(&mut AdmittedProcessEntry<'_, X>) -> R,
+) -> Result<R, NativeProcessError> {
+    with_admitted_process_at(
+        source,
+        task,
+        entry,
+        ttbr0,
+        page,
+        control,
+        service,
+        carrick_el1_abi::ProcessEntrySite::Dispatch,
+        dispatch,
+    )
 }
 
 /// The native process entry a [`with_admitted_process`] callback receives.
@@ -817,6 +845,7 @@ fn with_process_entry<X: ForkStockCrossing>(
     page: &'static ThreadLifecyclePage,
     control: &'static ThreadControlSlot,
     service: &mut Aarch64NativeProcessService<'static, X>,
+    site: carrick_el1_abi::ProcessEntrySite,
     dispatch: &mut dyn FnMut(&mut AdmittedProcessEntry<'_, X>),
 ) -> Result<(), NativeProcessError> {
     let record = process_record_for_call(source, task, entry, ttbr0, control)?;
@@ -837,6 +866,9 @@ fn with_process_entry<X: ForkStockCrossing>(
             ));
             #[cfg(target_os = "none")]
             drain_native_signal_ingress(registry(), source, service);
+            if let Some(counters) = service.counters {
+                counters.record_process_entry(site);
+            }
             runtime.enter_registered(registry(), source, task, address, &words, service)?
         };
         dispatch(&mut process);
@@ -893,7 +925,7 @@ where
         >,
     ) -> Option<carrick_personality_linux::dispatch::CompletionRoute>,
 {
-    let delivered = with_admitted_process(
+    let delivered = with_admitted_process_at(
         source,
         task,
         entry,
@@ -901,6 +933,7 @@ where
         page,
         control,
         service,
+        carrick_el1_abi::ProcessEntrySite::SyscallReturn,
         |process| {
             let (signal, code, address) = match (control.synchronous_fault(), declined) {
                 (Some((signal, code, address, _)), _) => (signal, code, address),
@@ -1605,6 +1638,8 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
     residency: Option<&'a carrick_el1_abi::FrameGrantResidencyTable>,
     /// Who writes this carrier's signal frames, as its MM portal publishes.
     signal_frames: carrick_el1_abi::SignalFrameCustody,
+    /// Guest kernel counters for per-site process-entry census (#3270).
+    pub(crate) counters: Option<&'a carrick_el1_abi::Counters>,
 }
 
 /// ARM mechanics for the shared exact-MM native user-write continuation.
@@ -1760,6 +1795,10 @@ impl<'a> Aarch64NativeProcessService<'a, HvcForkStockCrossing> {
             words: None,
             residency: None,
             signal_frames: slots.signal_frame_custody(),
+            // SAFETY: fixed initialized EL1 ABI counters region.
+            counters: Some(unsafe {
+                &*(carrick_el1_abi::EL1_COUNTERS_BASE as *const carrick_el1_abi::Counters)
+            }),
         })
     }
 }
@@ -1932,7 +1971,15 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
             words: None,
             residency: None,
             signal_frames: carrick_el1_abi::SignalFrameCustody::Carrier,
+            counters: None,
         }
+    }
+
+    /// Bind a host-test [`carrick_el1_abi::Counters`] block to observe per-site
+    /// process-entry census counts (#3270).
+    pub fn with_counters(mut self, counters: &'a carrick_el1_abi::Counters) -> Self {
+        self.counters = Some(counters);
+        self
     }
 
     /// The carrier's published signal-frame custody (`new` reads it from
