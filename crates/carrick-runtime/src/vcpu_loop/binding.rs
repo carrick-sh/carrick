@@ -10437,6 +10437,232 @@ mod tests {
     }
 
     #[test]
+    fn serial_host_owner_fork_wait_parks_until_selection_release_and_redispatches() {
+        use carrick_el1_linux::mm_portal::{
+            MmPortal,
+            test_support::{ROOT, Region, admit_notified, nodes},
+        };
+        use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+
+        let dispatcher = SyscallDispatcher::new();
+        let (_runtime, scheduler, kernel, root, process, generation) =
+            test_carrier_graph_with_dispatcher!(72_843, dispatcher);
+        let registration = scheduler
+            .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+            .unwrap();
+        let region = Box::leak(Box::new(Region::new()));
+        let zone = region.zone();
+        let mm = admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
+        let carrier = NonZeroU64::MIN;
+        assert!(region.portal_slots().bind_carrier(carrier));
+        let view = nodes(region);
+        let portal = MmPortal::new(carrier, region.table(), &zone.spaces, &view)
+            .with_zone(zone)
+            .unwrap();
+        let handle = portal.admitted_handle(mm, 0).unwrap();
+        assert!(zone.spaces.bind_selection(mm.raw()));
+        let wait = portal
+            .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Selection)
+            .unwrap()
+            .unwrap();
+
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
+        carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
+        carrick_kernel::el1_zone::with_test_zone(zone, || {
+            let frame = carrick_hal::RawSyscall {
+                current_guest_sp: None,
+                number: carrick_abi::CanonicalNr(435),
+                native_number: carrick_abi::NativeNr(435),
+                guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                args: [0x410000, 88, 0, 0, 0, 0],
+            };
+            let tid = root.thread().registry_id();
+            let kicker: Arc<dyn VcpuRegistry> = Arc::new(carrick_hal::GenericVcpuRegistry::new());
+            let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                Arc::new(ThreadRegistry::new(tid)),
+                Arc::new(FutexTable::new()),
+                Arc::new(NoopPlatformFutex),
+                Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                kernel.process_fork_barrier.clone(),
+                kernel.crash_capture.clone(),
+                Some(root.thread().clone()),
+                Some(process.pid()),
+                root.thread().key().tid,
+                kernel.fatal_signal.current_generation(),
+                tid,
+                VcpuThreadRegistry::default(),
+                kicker.clone(),
+                carrick_hal::InGuestFlag::for_guest_thread(),
+                1_000,
+            );
+            state.guest_execution = Some(
+                kernel
+                    .dispatcher
+                    .enter_mm_executor_for_thread(
+                        Some(root.thread().clone()),
+                        kicker,
+                        tid,
+                        test_execution_slot(),
+                    )
+                    .unwrap(),
+            );
+            state.zone_mm = Some(mm.raw());
+            let task = executor::tests::task_state(&root, 843);
+            let binding = executor::tests::hvpatch_test_binding(&root, &task, 843);
+            let mut snapshot = task.cpu;
+            let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
+                unreachable!()
+            };
+            let cpu = Arc::make_mut(cpu);
+            cpu.asid_generation = process.asid_generation();
+            cpu.syscall_continuation = Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                sequence: 1,
+                state: 1,
+                trap_kind: 1,
+                response_action: 0,
+                flags: 0,
+                native_nr: 435,
+                args: frame.args,
+                x8: 435,
+                resume_pc: 0x4004,
+                spsr: 0,
+                fp: 0,
+                lr: 0,
+                sp: 0x430000,
+                esr: 0x15 << 26,
+                return_value: 0,
+                resume_x16: 0,
+                resume_x17: 0,
+            });
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let mut engine = CrashCaptureTestEngine {
+                exec_support: true,
+                read_tracker: Some(reads.clone()),
+                snapshot_cpu: Some(snapshot),
+                ..Default::default()
+            };
+            engine.guest_memory.insert(frame.args[0], vec![0; 88]);
+            let first = state
+                .service_threaded_syscall(&kernel, &mut engine, frame, None)
+                .unwrap();
+            assert!(matches!(first, DispatchOutcome::Fork { flags: 0, .. }));
+            let initial_reads = reads.lock().clone();
+            assert!(!initial_reads.is_empty());
+
+            let mut job =
+                suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+            let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+            assert_eq!(running.generation(), generation);
+            let mut submission = executor::ExecutorSubmissionContext {
+                registration: Some(&registration),
+                scheduler: &scheduler,
+                publish_test_descendant: &|_, _| unreachable!(),
+                current: None,
+                authority: executor::ExecutionLeaseAuthoritySlot::from(Some(running.take_lease())),
+                exec_replacement: None,
+            };
+            let need_resched = std::sync::atomic::AtomicBool::new(false);
+            let mut control =
+                executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+            control.binding = Some(&binding);
+            let parked = job
+                .complete_persistent_process_fork(
+                    &mut engine,
+                    &mut control,
+                    Some(frame),
+                    None,
+                    quiesce::PreparedInProcessFork::OwnerWait(wait),
+                )
+                .unwrap();
+            let executor::ExecutorExit::BlockedContinuation {
+                continuation,
+                vfork_activation: None,
+            } = parked
+            else {
+                panic!("owner fork must yield a continuation: {parked:?}");
+            };
+            let record = continuation.zone_wait().unwrap().record;
+            assert!(
+                job.state.guest_execution.is_none(),
+                "fork releases its executor participation"
+            );
+            assert!(
+                engine.completed_syscalls.is_empty(),
+                "fork still owes a return"
+            );
+            let wait_service = carrick_kernel::kernel::continuation::CarrierWaitService::new(
+                Arc::clone(&scheduler),
+            );
+            let mut enrollment = wait_service.prepare_registration(&continuation);
+            wait_service.enroll(&mut enrollment).unwrap();
+            running
+                .restore_lease(control.submission.take_execution_lease().unwrap())
+                .unwrap();
+            scheduler
+                .settle_blocked_continuation(running, *continuation, enrollment)
+                .unwrap();
+            assert!(scheduler.try_take(&registration).unwrap().is_none());
+            assert_eq!(*reads.lock(), initial_reads);
+
+            let wake_scheduler = Arc::clone(&scheduler);
+            carrick_kernel::el1_zone::with_test_handback_publisher(
+                Arc::new(move |event| {
+                    if let carrick_kernel::el1_zone::HandbackEvent::Ready(record) = event {
+                        wake_scheduler.publish_zone_handback(record);
+                    }
+                }),
+                || {
+                    zone.release_bound_selection(
+                        NonZeroU64::new(mm.raw()).unwrap(),
+                        SpaceReleaseVenue {
+                            zone,
+                            waker: carrick_sched_core::Waker::Host,
+                            deliver: SpaceWakeDelivery::Captured(&|_, _, owned| {
+                                let _ = owned.defer_handbacks();
+                            }),
+                        },
+                    )
+                    .unwrap();
+                    carrick_kernel::el1_zone::hand_back_completions();
+                },
+            );
+            let mut resumed = scheduler
+                .try_take(&registration)
+                .unwrap()
+                .expect("selection release must wake fork");
+            control.submission.authority =
+                executor::ExecutionLeaseAuthoritySlot::from(Some(resumed.take_lease()));
+            // The test engine has no hypervisor fork backend. Its real loop
+            // redispatches clone3 and stops at the unsupported Fork outcome.
+            let exit = job
+                .poll_with_engine_typed(&mut engine, &mut control)
+                .unwrap();
+            assert!(
+                matches!(exit, executor::ExecutorExit::InvalidState),
+                "{exit:?}"
+            );
+            assert_eq!(*reads.lock(), initial_reads.repeat(2));
+            assert!(zone.live(record).is_none());
+            assert!(
+                engine.completed_syscalls.is_empty(),
+                "retry must never return EAGAIN"
+            );
+            resumed
+                .restore_lease(control.submission.take_execution_lease().unwrap())
+                .unwrap();
+            scheduler.settle_exited(resumed).unwrap();
+            scheduler.unregister_executor(&registration).unwrap();
+            scheduler.close();
+        });
+    }
+
+    #[test]
     fn serial_host_futex_deadline_survives_zone_word_recheck_owner_park() {
         futex_zone_owner_wait(false);
     }
