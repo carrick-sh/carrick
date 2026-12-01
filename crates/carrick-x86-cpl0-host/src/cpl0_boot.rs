@@ -1848,6 +1848,170 @@ mod forward_execution_tests {
     }
 
     #[test]
+    fn prepared_fault_selection_serves_and_cancels_through_host_crossing() {
+        let mut fixture = ForwardVenueFixture::with_pod();
+        fixture.custody.0.bind_grant_portal().unwrap();
+        let cpu_id = carrick_guest_arch::CpuId::new(0);
+        let mm = INITIAL_MM_KEY;
+        let ram = Arc::clone(&fixture.custody.0.ram);
+        let zone = super::anonymous_owner::retained_cow_zone(&ram).unwrap();
+        let mm_index = zone.spaces.publish_closed(mm, 0x2000, 0).unwrap();
+        zone.space_entry(NonZeroU64::new(mm).unwrap())
+            .unwrap()
+            .admit_notifications(
+                NonZeroU64::MIN,
+                &carrick_sched_core::BoundedSpin(0),
+                &|owned| {
+                    let _ = owned.deliver_handbacks(&mut |_| {});
+                },
+            )
+            .unwrap();
+        let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+            carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                zone,
+                waker: carrick_sched_core::Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                    &|_, _, owned| {
+                        let _ = owned.deliver_handbacks(&mut |_| {});
+                    },
+                ),
+            },
+        );
+        access.open(mm_index);
+        let portal_ptr =
+            fixture.custody.0.grant_portal().unwrap() as *const carrick_el1_abi::MmPortalSlots;
+        let portal = unsafe { &*portal_ptr };
+        let carrier = fixture.custody.0._vm.identity().nonzero();
+
+        let root = RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap();
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                carrier,
+                carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                NonZeroU64::MIN,
+            )
+        };
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .install(
+                (3..12)
+                    .map(|page| RootGpa::page_aligned(FrameGpa::new(page * 4096)).unwrap())
+                    .collect(),
+                carrick_hal::fork_stock::TableReserve::EMPTY,
+                Vec::new(),
+            )
+            .unwrap();
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .register_root(owner, root)
+            .unwrap();
+        let fault_va = 0x4000_u64;
+        let sequence = NonZeroU64::new(13).unwrap();
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier,
+                mm: carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                incarnation: NonZeroU64::MIN,
+                sequence,
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + 4096).unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let grant_slot = portal.grant(0).unwrap();
+        let editor = access
+            .try_begin_edit(mm_index, mm, NonZeroU64::MIN)
+            .unwrap();
+        assert!(
+            editor.publish_selection(
+                || grant_slot.publish_prepared_fault_selection(sequence.get(), window)
+            ),
+            "publish state-5 prepared selection"
+        );
+        drop(editor);
+        assert_eq!(zone.spaces.bound_selections(mm_index), 1);
+
+        let mut image = context_with_root(1, RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap())
+            .hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
+        image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
+        image.cr3 = 0x2000;
+        let mut lease_io = TestIo { image };
+        let lease = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut lease_io,
+        };
+
+        // 1. First host crossing: state-5 selection must prepare backing, not settle COW.
+        fixture
+            .custody
+            .0
+            .service_anonymous_grant(&lease, None)
+            .expect("host crossing prepares state-5 selection");
+        assert!(
+            fixture.custody.0.anonymous_pending[0].is_some(),
+            "state-5 selection must prepare an anonymous backing grant"
+        );
+        assert_eq!(
+            grant_slot.window(),
+            Some(window),
+            "descriptor slot must be submitted for CPL0"
+        );
+
+        // 2. Second host crossing settles the unapplied state-5 grant cleanly.
+        fixture
+            .custody
+            .0
+            .service_anonymous_grant(&lease, None)
+            .expect("second host crossing settles state-5 grant");
+        assert!(fixture.custody.0.anonymous_pending[0].is_none());
+        assert!(grant_slot.window().is_none());
+        assert!(
+            zone.release_bound_selection(
+                NonZeroU64::new(mm).unwrap(),
+                carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                    zone,
+                    waker: carrick_sched_core::Waker::Host,
+                    deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                        &|_, _, _| {},
+                    ),
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(zone.spaces.bound_selections(mm_index), 0);
+
+        // 3. Editor contention cancels state-5 selection cleanly via cancel_fault_selection.
+        let seq2 = NonZeroU64::new(14).unwrap();
+        let mut window2 = window;
+        window2.operation.sequence = seq2;
+        let editor = access
+            .try_begin_edit(mm_index, mm, NonZeroU64::MIN)
+            .unwrap();
+        assert!(editor.publish_selection(|| {
+            grant_slot.publish_prepared_fault_selection(seq2.get(), window2)
+        }));
+        // Hold editor while host crossing runs: host must cancel state-5 without error.
+        fixture
+            .custody
+            .0
+            .service_anonymous_grant(&lease, None)
+            .expect("contended state-5 selection must cancel cleanly");
+        assert!(
+            grant_slot.window().is_none(),
+            "cancelled state-5 selection must clear lane slot"
+        );
+        drop(editor);
+    }
+
+    #[test]
     fn forward_venue_names_another_child_entry_key_a_member() {
         let mut fx = ForwardVenueFixture::new();
         let root_exec = fx
