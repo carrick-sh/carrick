@@ -882,7 +882,7 @@ where
         engine: &mut E,
         control: &mut executor::HvpatchQuantumControl<'_, '_>,
         deferred_resume_blocked: Option<DeferredResumeBlocked>,
-    ) -> Result<executor::ExecutorExit, RuntimeError> {
+    ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
             RuntimeError::Configuration(
                 "carrier logical exec lost exact root Kernel context".to_owned(),
@@ -915,14 +915,16 @@ where
             if quantum.blocked_reason.is_some() {
                 return Err(RuntimeError::Configuration(
                     "carrier logical exec lost its deferred blocked continuation".to_owned(),
-                ));
+                )
+                .into());
             }
             return Ok(executor::ExecutorExit::Syscall);
         };
         if quantum.blocked_reason != deferred.original_blocked_reason {
             return Err(RuntimeError::Configuration(
                 "carrier logical exec changed the deferred blocked reason".to_owned(),
-            ));
+            )
+            .into());
         }
         let continuation_ready = control
             .execution_lease_mut()
@@ -949,7 +951,7 @@ where
         control: &mut executor::HvpatchQuantumControl<'_, '_>,
         work: carrick_kernel::kernel::control::ExecWork,
         deferred_resume_blocked: Option<DeferredResumeBlocked>,
-    ) -> Result<executor::ExecutorExit, RuntimeError> {
+    ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let context = self
             .state
             .service_kernel_context
@@ -990,7 +992,7 @@ where
         )
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     pub(super) fn complete_persistent_process_fork(
         &mut self,
         engine: &mut E,
@@ -998,9 +1000,26 @@ where
         frame: Option<carrick_hal::RawSyscall>,
         deferred_resume_blocked: Option<DeferredResumeBlocked>,
         prepared: quiesce::PreparedInProcessFork,
-    ) -> Result<executor::ExecutorExit, RuntimeError> {
-        match prepared {
-            quiesce::PreparedInProcessFork::Complete(Some(value)) => {
+    ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = deferred_resume_blocked;
+        match (prepared, frame) {
+            (quiesce::PreparedInProcessFork::OwnerWait(wait), Some(frame)) => self
+                .owner_memory_park(
+                    engine,
+                    control,
+                    frame,
+                    wait,
+                    OwnedSyscallResume::CopyoutRedispatch,
+                ),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (quiesce::PreparedInProcessFork::OwnerWait(_), None) => {
+                // External exec has no fork syscall to redispatch. Restore
+                // the init's displaced continuation as on a refused exec.
+                self.finish_control_quantum(engine, control, deferred_resume_blocked)
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (quiesce::PreparedInProcessFork::Complete(Some(value)), frame) => {
                 if frame.is_some() {
                     self.state.complete_returned(engine, &self.kernel, value)?;
                 }
@@ -1009,11 +1028,13 @@ where
                 }
                 Ok(executor::ExecutorExit::Syscall)
             }
-            quiesce::PreparedInProcessFork::Complete(None) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (quiesce::PreparedInProcessFork::Complete(None), _) => {
                 if deferred_resume_blocked.is_some() {
                     return Err(RuntimeError::Configuration(
                         "external logical exec retired the blocked init process".to_owned(),
-                    ));
+                    )
+                    .into());
                 }
                 let context = self
                     .state
@@ -1034,7 +1055,8 @@ where
                     context,
                 ))
             }
-            quiesce::PreparedInProcessFork::SuspendVfork(suspension) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (quiesce::PreparedInProcessFork::SuspendVfork(suspension), frame) => {
                 let frame = frame.ok_or_else(|| {
                     RuntimeError::Configuration(
                         "external logical exec unexpectedly requested vfork suspension".to_owned(),
@@ -1058,12 +1080,16 @@ where
                 };
                 Ok(self.suspend(HvpatchLoopSuspension::VforkParent, exit))
             }
-            quiesce::PreparedInProcessFork::Retry {
-                request,
-                coordinator,
-                external_exec,
-                _subscription,
-            } => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (
+                quiesce::PreparedInProcessFork::Retry {
+                    request,
+                    coordinator,
+                    external_exec,
+                    _subscription,
+                },
+                frame,
+            ) => {
                 self.phase = HvpatchProductionPhase::RetryProcessFork {
                     frame,
                     request,
@@ -1079,6 +1105,8 @@ where
                     ),
                 ))
             }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            _ => unreachable!("only the guest owner-wait handback is portable"),
         }
     }
 
@@ -4062,13 +4090,13 @@ where
                         external_exec: None,
                     },
                 )?;
-                return Ok(self.complete_persistent_process_fork(
+                return self.complete_persistent_process_fork(
                     engine,
                     control,
                     Some(frame),
                     None,
                     prepared,
-                )?);
+                );
             }
             DispatchOutcome::CloneThread {
                 stack,
@@ -4863,21 +4891,17 @@ where
                     DeferredResumeBlocked::capture(&self.phase, quantum.blocked_reason)
             {
                 if let Some(work) = self.kernel.try_take_control_exec() {
-                    return Ok(self.begin_control_exec_fork(
+                    return self.begin_control_exec_fork(
                         engine,
                         control,
                         work,
                         Some(deferred_resume_blocked),
-                    )?);
+                    );
                 }
                 // Admission may have been cancelled before the owner claimed it.
                 // Consume only the control edge and put the untouched continuation
                 // back; never turn this into guest readiness.
-                return Ok(self.finish_control_quantum(
-                    engine,
-                    control,
-                    Some(deferred_resume_blocked),
-                )?);
+                return self.finish_control_quantum(engine, control, Some(deferred_resume_blocked));
             }
 
             self.refresh_zone_key(control);
@@ -5036,13 +5060,13 @@ where
                             external_exec,
                         },
                     )?;
-                    return Ok(self.complete_persistent_process_fork(
+                    return self.complete_persistent_process_fork(
                         engine,
                         control,
                         frame,
                         deferred_resume_blocked,
                         prepared,
-                    )?);
+                    );
                 }
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 HvpatchProductionPhase::RetryCloneThread {
@@ -5267,9 +5291,9 @@ where
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if self.control_quantum()?.is_some() {
                 if let Some(work) = self.kernel.try_take_control_exec() {
-                    return Ok(self.begin_control_exec_fork(engine, control, work, None)?);
+                    return self.begin_control_exec_fork(engine, control, work, None);
                 }
-                return Ok(self.finish_control_quantum(engine, control, None)?);
+                return self.finish_control_quantum(engine, control, None);
             }
 
             if let Some(exit) = self.suspend_for_process_quiesce(engine, control)? {

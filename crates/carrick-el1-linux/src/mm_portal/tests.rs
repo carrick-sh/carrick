@@ -2801,25 +2801,24 @@ fn owner_fork_portal_preserves_bound_selection_wait_then_publishes() {
         .observe_wait(handle, PortalWaitCause::Selection)
         .unwrap()
         .unwrap();
-    let mut ticket = slot.submit(request).unwrap();
-    let mut retained = 0;
-    run(TrapFrame::default(), &mut || {
-        let (actual, index, selected) = slot.request_custody().unwrap();
-        assert_eq!(actual, request);
-        assert!(ParentFrames.retain(actual, selected).unwrap().is_some());
-        retained += 1;
-        slot.ack_custody(actual.operation, index, true)
-    })
-    .unwrap();
-    assert_eq!(retained, 1, "the wait settles after the physical exchange");
+    let mut custody_exchanges = 0;
+    let result = carrick_aarch64::fork::prepare(request, slot, &ParentFrames, |frame, effect| {
+        run(frame, &mut || {
+            custody_exchanges += 1;
+            effect()
+        })
+    });
+    let wait = match result {
+        Err(carrick_hal::TrapError::OwnerForkWait(wait)) => wait,
+        Ok(Err(errno)) => panic!("a held selection returned errno {errno}; expected an owner wait"),
+        Ok(Ok(_)) => panic!("a fork published while a parent selection was still bound"),
+        Err(error) => panic!("a held selection returned {error}; expected an owner wait"),
+    };
     assert_eq!(
-        ticket.take_completion(),
-        None,
-        "a held selection must not return an errno"
+        custody_exchanges, 1,
+        "the wait settles after the physical exchange"
     );
-    let wait = ticket.take_owner_wait().expect("typed Selection wait");
     assert_eq!(wait, observed);
-    assert_eq!(ticket.take_owner_wait(), None);
     assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), original);
     assert!(
         !region
