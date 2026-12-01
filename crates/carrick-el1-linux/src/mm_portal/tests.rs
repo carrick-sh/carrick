@@ -2374,13 +2374,30 @@ fn fork_request(
     child: &Tables,
     supply: &Tables,
 ) -> carrick_el1_abi::PortalForkRequest {
+    let view = nodes(region);
+    let parent_root = region
+        .table()
+        .lock_el1_resolved_with_context(
+            spaces.find(parent.raw()).unwrap().index(),
+            parent,
+            &view,
+            0,
+        )
+        .unwrap();
+    fork_request_with_root(region, spaces, parent, parent_root, child_mm, child, supply)
+}
+
+fn fork_request_with_root(
+    region: &Region,
+    spaces: &AddressSpaces,
+    parent: ReservationMm,
+    mut parent_root: carrick_el1::memory::reservations::Reservations<'_>,
+    child_mm: u64,
+    child: &Tables,
+    supply: &Tables,
+) -> carrick_el1_abi::PortalForkRequest {
     let index = spaces
         .publish_closed(child_mm, child.base, child.base)
-        .unwrap();
-    let view = nodes(region);
-    let mut parent_root = region
-        .table()
-        .lock_el1_resolved(spaces.find(parent.raw()).unwrap().index(), parent, &view, 0)
         .unwrap();
     let operation = carrick_el1_abi::PortalOperation {
         carrier: NonZeroU64::new(1).unwrap(),
@@ -2700,6 +2717,74 @@ fn owner_fork_waits_for_a_bound_fault_selection_then_publishes() {
         parent_tables.words[1536].load(Ordering::Acquire)
     ));
     unpublished.abort(&portal, &words, 0).unwrap();
+}
+
+#[test]
+fn owner_fork_portal_preserves_bound_selection_wait_then_publishes() {
+    use carrick_aarch64::fork::ForkCustody;
+    use carrick_el1_abi::{PortalForkCustody, PortalForkRequest, TrapFrame};
+
+    struct ParentFrames;
+    impl ForkCustody for ParentFrames {
+        type Retention = ();
+
+        fn retain(
+            &self,
+            _: PortalForkRequest,
+            selected: PortalForkCustody,
+        ) -> Result<Option<()>, carrick_hal::TrapError> {
+            assert!(matches!(
+                selected,
+                PortalForkCustody::Frame { ipa: IPA, .. }
+            ));
+            Ok(Some(()))
+        }
+    }
+
+    let region = Region::new();
+    let zone = region.zone();
+    let spaces = &zone.spaces;
+    let parent = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), spaces, &view)
+        .with_zone(zone)
+        .unwrap();
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request_with_root(
+        &region,
+        spaces,
+        parent,
+        portal.root(parent, 0).unwrap(),
+        78,
+        &child,
+        &supply,
+    );
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let slot = region.portal_slots().fork(0).unwrap();
+    let mut unpublished = None;
+    let mut run = |mut frame: TrapFrame, effect: &mut dyn FnMut() -> bool| {
+        fork::serve_fork_slot(&mut frame, slot, |frame, service| {
+            let child = fork::publish_fork_service(frame, service, &portal, &words, || {
+                assert!(effect());
+            })?;
+            let completion = child.completion();
+            unpublished = Some(child);
+            fork::detach_fork_service(frame, service, completion)
+        });
+        Ok(frame)
+    };
+
+    assert!(spaces.bind_selection(parent.raw()));
+    match carrick_aarch64::fork::prepare(request, slot, &ParentFrames, &mut run).unwrap() {
+        Err(errno) => panic!("owner fork returned errno {errno} while parent selection was held"),
+        Ok(_) => unreachable!("owner fork published while parent selection was held"),
+    }
 }
 
 /// #3408: the root's sparse mmap arena is reserved as tagged placeholders,
