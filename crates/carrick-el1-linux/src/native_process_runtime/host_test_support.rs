@@ -274,7 +274,7 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
                     .graph
                     .lock()
                     .service_wait(&record)
-                    .is_none_or(|pending| pending.request.identity.sequence.get() != seq)
+                    .is_none_or(|pending| pending.request_sequence() != seq)
             {
                 map.remove(&(runtime_id, rec_id, inc, seq));
             }
