@@ -15,7 +15,6 @@
 
 BEGIN
 {
-    @total = count();
     started = 1;
 }
 
@@ -33,12 +32,8 @@ tick-30s
 
 END
 {
-    printf("=== soft-handoff-forced (mpidr, deferred -> count) ===
-");
-    printa("  mpidr=0x%x deferred=%u count=%@u
-", @by_seat);
-    printf("=== total forced hand-offs ===
-");
-    printa("  %@u
-", @forced);
+    printf("=== soft-handoff-forced (mpidr, deferred -> count) ===\n");
+    printa("  mpidr=0x%x deferred=%u count=%@u\n", @by_seat);
+    printf("=== total forced hand-offs ===\n");
+    printa("  %@u\n", @forced);
 }
