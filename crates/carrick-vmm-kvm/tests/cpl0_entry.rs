@@ -191,8 +191,8 @@ fn production_cpl0_boot_requires_smep_and_smap_on_both_cpus() {
 fn cpl0_supervisor_stub_is_rx_while_tables_and_idt_are_rw_nx() {
     let layout = carrick_x86::BringupLayout {
         trampoline_base: carrick_el1_abi::X86_CPL0_SUPERVISOR_IMAGE_GPA,
-        gdt_base: 0x50_0000,
-        pml4_base: 0x60_0000,
+        gdt_base: 0x70_0000,
+        pml4_base: 0x80_0000,
     };
     for carrier in [
         Cpl0Carrier::boot(physical_inventory(), &image(), [&[], &[]]).expect("fixture KVM boot"),
@@ -1982,7 +1982,7 @@ fn shared_kernel_mmu_reports_live_cr3_root() {
         let observed = carrier
             .observe(task)
             .expect("MMU root read and observation");
-        assert_eq!(observed.result as u64, 0x60_0000);
+        assert_eq!(observed.result as u64, 0x80_0000);
         assert_eq!(observed.semantic_host_exits, 0);
     }
 }
@@ -2017,13 +2017,13 @@ fn shared_kernel_drain_receipt_requires_the_live_root() {
         bytes.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
         bytes
     };
-    let good = program(0x60_0000);
+    let good = program(0x80_0000);
     let stale = program(0x70_0000);
     let mut carrier =
         Cpl0Carrier::boot(physical_inventory(), &image(), [&good, &stale]).expect("KVM image");
     assert_eq!(
         carrier.observe(0).expect("live root receipt").result as u64,
-        0x60_0000
+        0x80_0000
     );
     assert_eq!(carrier.observe(1).expect("stale root refused").result, -1);
 }
@@ -2542,7 +2542,7 @@ fn x1_boot_shared_substrate() {
     zone.enter_guest(slot);
 
     let mm = 11u64;
-    let root = RootGpa::page_aligned(FrameGpa::new(0x60_0000)).unwrap();
+    let root = RootGpa::page_aligned(FrameGpa::new(0x80_0000)).unwrap();
     let space = zone
         .spaces
         .publish_closed(mm, root.address().raw(), 0)
@@ -2999,7 +2999,7 @@ fn stopped_cpl3_cpu_drops_a_retired_translation_before_its_next_load() {
     carrier.fixture_write_backing_byte(0x4_0000, 0).unwrap();
     assert_eq!(carrier.observe(0).expect("retire old page").result, 1);
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000, "retirement must name the shared root");
+    assert_eq!(root, 0x80_0000, "retirement must name the shared root");
     assert_eq!(carrier.fixture_shootdown_owner(0).unwrap(), (1, 1));
     assert_ne!(generation, 0, "retirement must publish a generation");
     assert!(ack[1] < generation, "stopped CPU must still owe its drain");
@@ -3062,7 +3062,7 @@ fn stopped_reader_owing_a_retirement() -> (Cpl0Carrier, u64, u64) {
     carrier.fixture_write_backing_byte(0x4_0000, 0).unwrap();
     assert_eq!(carrier.observe(0).expect("retire old page").result, 1);
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000, "retirement must name the shared root");
+    assert_eq!(root, 0x80_0000, "retirement must name the shared root");
     assert_ne!(generation, 0, "retirement must publish a generation");
     assert!(ack[1] < generation, "stopped CPU must still owe its drain");
     assert!(carrier.fixture_shootdown_served(0, 1).unwrap() < generation);
@@ -3231,7 +3231,7 @@ fn two_running_vcpus_drop_stale_translation_on_shootdown() {
         .expect("concurrent shootdown and user fault");
     assert_eq!(result, 1, "editor completed retirement");
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000, "retirement must name the shared root");
+    assert_eq!(root, 0x80_0000, "retirement must name the shared root");
     assert_ne!(generation, 0, "retirement must publish a generation");
     if ack[1] >= generation {
         assert_eq!(carrier.fixture_shootdown_served(0, 1).unwrap(), generation);
@@ -3405,7 +3405,7 @@ fn two_running_vcpus_fault_before_shootdown_ipi_acknowledges_in_guest() {
         .expect("concurrent shootdown and user fault with held IPI");
     assert_eq!(result, 1, "editor completed retirement");
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000, "retirement must name the shared root");
+    assert_eq!(root, 0x80_0000, "retirement must name the shared root");
     assert_ne!(generation, 0, "retirement must publish a generation");
     assert!(
         ack[1] >= generation,
@@ -3467,7 +3467,7 @@ fn two_running_vcpus_stopped_with_debt_settles_on_reentry() {
         .expect("concurrent shootdown with publication held until reader faults");
     assert_eq!(result, 1, "editor completed retirement");
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000, "retirement must name the shared root");
+    assert_eq!(root, 0x80_0000, "retirement must name the shared root");
     assert_ne!(generation, 0, "retirement must publish a generation");
     assert_eq!(
         ack[1],
@@ -3549,7 +3549,7 @@ fn stopped_cpl0_cpu_drops_stale_translation_before_cpl0_access() {
 
     assert_eq!(carrier.observe(0).expect("retire old page").result, 1);
     let [(root, generation, ack), _] = carrier.fixture_shootdown_state();
-    assert_eq!(root, 0x60_0000);
+    assert_eq!(root, 0x80_0000);
     assert_ne!(generation, 0);
     assert!(
         ack[1] < generation,

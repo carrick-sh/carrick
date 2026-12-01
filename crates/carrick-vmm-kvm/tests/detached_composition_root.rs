@@ -65,7 +65,7 @@ fn detached_example_composition_root_packages_and_boots_under_kvm() {
         .expect("KVM boot of image packaged from detached composition root");
 
     // Verify that supervisor layout access is initialized and valid:
-    let pml4 = 0x60_0000;
+    let pml4 = 0x80_0000;
     assert!(
         carrier
             .bootstrap_supervisor_access(pml4, carrick_mmu_core::x86::descriptor_txn::Access::Write)

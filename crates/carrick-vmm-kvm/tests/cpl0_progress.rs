@@ -99,7 +99,7 @@ fn progress_with_image(image: &Path, boundary: KickBoundary) {
         assert_eq!(
             observed.roots[turn],
             if turn % 2 == 0 {
-                0x60_0000
+                0x80_0000
             } else {
                 SECOND_ROOT
             },
