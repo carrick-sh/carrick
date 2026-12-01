@@ -246,15 +246,7 @@ fn transport_published_non_svc_request_fails_closed() {
 
 #[test]
 fn decode_hvc_syscall_exit_uses_canonical_hvc_classifier() {
-    use applevisor::prelude::*;
-
-    let mut page = [0u8; 4096];
-    let mut binding = unsafe {
-        MailboxBinding::for_test(
-            carrick_aarch64::mailbox::MailboxSlot::new(0x1000, page.as_mut_ptr(), 0),
-            HvfSyscallTransport::Mailbox,
-        )
-    };
+    let (mut binding, _backing) = test_binding();
     struct DummyMockVcpu;
     impl VcpuTrapContext for DummyMockVcpu {
         fn get_sys_reg(&self, _reg: SysReg) -> std::result::Result<u64, HypervisorError> {
@@ -278,15 +270,23 @@ fn decode_hvc_syscall_exit_uses_canonical_hvc_classifier() {
         assert!(matches!(outcome, HvcExitOutcome::Maintenance));
     }
 
-    for rejected in [
-        (AARCH64_HVC_EXCEPTION_CLASS << 26) | carrick_hal::AARCH64_HVC_KICK_IMM,
-        (AARCH64_HVC_EXCEPTION_CLASS << 26) | 9,
-        AARCH64_SVC_EXCEPTION_CLASS << 26,
+    for (rejected, expected_fragment) in [
+        (
+            (AARCH64_HVC_EXCEPTION_CLASS << 26) | carrick_hal::AARCH64_HVC_KICK_IMM,
+            "non-syscall HVC Kick",
+        ),
+        (
+            (AARCH64_HVC_EXCEPTION_CLASS << 26) | 9,
+            "non-syscall HVC Unknown(9)",
+        ),
+        (AARCH64_SVC_EXCEPTION_CLASS << 26, "non-HVC syndrome"),
     ] {
         let mut overhead = SyscallTransportOverhead::default();
+        let err = decode_hvc_syscall_exit(rejected, &mock, &mut binding, &mut overhead)
+            .expect_err("non-syscall syndrome must be refused");
         assert!(
-            decode_hvc_syscall_exit(rejected, &mock, &mut binding, &mut overhead).is_err(),
-            "non-syscall syndrome {rejected:#x} must be refused"
+            matches!(err, TrapError::Hypervisor(ref msg) if msg.contains(expected_fragment)),
+            "expected TrapError::Hypervisor containing {expected_fragment:?}, got {err:?}"
         );
     }
 }
