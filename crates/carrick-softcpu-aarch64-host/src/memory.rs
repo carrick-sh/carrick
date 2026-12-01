@@ -212,7 +212,12 @@ mod tests {
                 },
             )
             .expect("RO");
-        assert!(memory.write(addr, &nop).is_err());
+        let mutated = [0xaa, 0xbb, 0xcc, 0xdd];
+        assert!(memory.write(addr, &mutated).is_err());
+        memory
+            .read(addr, &mut readback)
+            .expect("read back unchanged bytes after denied write");
+        assert_eq!(readback, nop);
         let abort = memory.stage2().last_abort().expect("write abort");
         assert_eq!(abort.access, Stage2AbortAccess::Write);
         assert_eq!(abort.reason, Stage2AbortReason::PermissionDenied);
@@ -348,8 +353,14 @@ mod tests",
             if count > 0 {
                 extent_table_owners.push((rel.clone(), count));
             }
-            if rel != "facade.rs" {
-                let without_id = code.replace("ExtentTableId", "");
+            let without_id = code.replace("ExtentTableId", "");
+            if rel == "facade.rs" {
+                assert_eq!(
+                    without_id.matches("ExtentTable").count(),
+                    4,
+                    "facade.rs must reference ExtentTable only in its import, SoftStage2 field, single ExtentTable::new(), and install error text"
+                );
+            } else {
                 assert!(
                     !without_id.contains("ExtentTable"),
                     "{rel} must not reference or alias ExtentTable; SoftStage2 in facade.rs is the sole owner"
