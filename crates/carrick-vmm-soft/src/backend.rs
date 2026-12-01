@@ -10,7 +10,7 @@
 //! an armed kick.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use carrick_guest_arch::{CpuId, RootGpa};
@@ -36,6 +36,39 @@ pub struct SoftKick(Arc<SoftKickState>);
 struct SoftKickState {
     pending: AtomicBool,
     node: Mutex<Weak<ApicNode>>,
+    last_node: Mutex<Option<Arc<ApicNode>>>,
+    node_cv: Condvar,
+}
+
+impl SoftKick {
+    /// Number of unmasked APIC timer interrupts latched on the armed vCPU.
+    pub fn timer_deliveries(&self) -> u64 {
+        self.0
+            .last_node
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|node| node.timer_deliveries()))
+            .unwrap_or(0)
+    }
+
+    /// Waits until the vCPU is parked in its idle event wait.
+    pub fn wait_until_parked(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(guard) = self.0.node.lock() else {
+            return false;
+        };
+        let (guard, _) = self
+            .0
+            .node_cv
+            .wait_timeout_while(guard, timeout, |weak| weak.upgrade().is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(node) = guard.upgrade() else {
+            return false;
+        };
+        drop(guard);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        node.wait_until_parked(remaining)
+    }
 }
 
 impl carrick_hal::VcpuKick for SoftKick {
@@ -284,12 +317,16 @@ impl CarrierCpuBackend for SoftCpuBackend {
     }
 
     fn arm_run_kick(&mut self, kick: &Self::KickHandle) -> Result<(), TrapError> {
+        let apic_node = self.runner.machine().apic_node();
         *kick
             .0
             .node
             .lock()
-            .map_err(|_| fail("soft kick node lock"))? =
-            Arc::downgrade(&self.runner.machine().apic_node());
+            .map_err(|_| fail("soft kick node lock"))? = Arc::downgrade(&apic_node);
+        if let Ok(mut last) = kick.0.last_node.lock() {
+            *last = Some(apic_node);
+        }
+        kick.0.node_cv.notify_all();
         self.kick = Some(kick.clone());
         Ok(())
     }

@@ -133,6 +133,12 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
         self.wait_for_armed_timer = false;
     }
 
+    /// Attach a [`TscClock`] while keeping `HLT` parked until an armed timer or kick.
+    pub fn set_clock_with_timer_wait(&mut self, clock: Arc<dyn TscClock>) {
+        self.cpu.set_clock(clock);
+        self.wait_for_armed_timer = true;
+    }
+
     /// Start a host-monotonic TSC with a floor of `ticks_per_block` per executed block.
     /// An interruptible HLT uses the host deadline of any timer that can wake this vCPU.
     pub fn set_block_tsc_clock(&mut self, ticks_per_block: NonZeroU64) {
@@ -307,7 +313,13 @@ fn deliver_external_interrupt<M: SoftMmuMemory>(
 ) -> Option<SoftMachineExit> {
     let rip = ctx.rip;
     match deliver_idt_vector(ctx, mem, vector, rip, rip, None, false, true, false) {
-        Ok(()) => None,
+        Ok(()) => {
+            let lvt_timer = ctx.lapic().lvt_timer();
+            if (lvt_timer & crate::apic::LAPIC_LVT_MASKED) == 0 && vector == lvt_timer as u8 {
+                ctx.lapic().node().record_timer_delivery();
+            }
+            None
+        }
         Err(fault) => deliver_exception_with_escalation(ctx, mem, fault),
     }
 }

@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use carrick_hal::{OsError, TrapError};
 use carrick_softcpu_x86::{
-    ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration, RootGpa,
-    SoftMmuMemory,
+    ApicCluster, ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration,
+    RootGpa, SoftMmuMemory,
 };
 use carrick_softmmu::{HostWriteError, MAX_PLACEMENT_SEGMENTS, PAGE_SIZE_4K, PlacementSegment};
 use carrick_x86_cpl0_host::carrier_memory::{BackingExtent, CarrierMemoryIo, CarrierMemoryRegion};
@@ -33,6 +33,7 @@ const BOOT_GENERATION: OwnerGeneration = OwnerGeneration::FIRST;
 #[derive(Clone, Default)]
 pub struct SoftVm {
     slots: Arc<Mutex<SlotTable>>,
+    cluster: Arc<ApicCluster>,
 }
 
 #[derive(Default)]
@@ -60,6 +61,11 @@ impl RetainedSlot {
 impl SoftVm {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Shared APIC cluster for MSI / IPI delivery across soft vCPUs.
+    pub fn cluster(&self) -> Arc<ApicCluster> {
+        Arc::clone(&self.cluster)
     }
 
     fn slots(&self) -> MutexGuard<'_, SlotTable> {
@@ -139,12 +145,14 @@ impl CarrierMemoryIo for SoftVm {
         Ok(())
     }
 
-    fn signal_msi(&self, _address_lo: u32, _data: u32) -> Result<(), OsError> {
-        // M1 is single-vCPU (#2397): no peer exists to receive an MSI, and
-        // the ApicCluster route is a later slice. Refuse rather than drop.
-        Err(OsError::new(
-            "soft carrier has no MSI route (single-vCPU M1)",
-        ))
+    fn signal_msi(&self, address_lo: u32, data: u32) -> Result<(), OsError> {
+        let dest_apic_id = ((address_lo >> 12) & 0xff) as u8;
+        let vector = (data & 0xff) as u8;
+        if self.cluster.send_ipi_physical(dest_apic_id, vector) {
+            Ok(())
+        } else {
+            Err(OsError::new("soft MSI target APIC missing or refused"))
+        }
     }
 
     fn host_wrote_ram(&self, start: FrameGpa, len: usize) {
