@@ -43,7 +43,7 @@ impl<A: Aarch64CarrierMetadata> CarrierReservationAccess for CarrierRetainedMeta
     }
 
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
-        Some(A::guest_cow_settlement(&self.0))
+        A::guest_cow_settlement(&self.0)
     }
 
     fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
@@ -68,4 +68,104 @@ pub(super) fn carrier_reservations<A: Aarch64CarrierMetadata>(
     access: A,
 ) -> CarrierReservations<CarrierRetainedMetadata<A>> {
     CarrierReservations::new(CarrierRetainedMetadata(access))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopCowSettlement;
+
+    impl carrick_el1_abi::CowGrantSettlement for NoopCowSettlement {
+        fn settle(&self, _excluded: &carrick_el1_abi::ExcludedEditor<'_>) {}
+
+        fn release(&self, _excluded: &carrick_el1_abi::ExcludedEditor<'_>) {}
+    }
+
+    enum NeverPin {}
+
+    // SAFETY: NeverPin is uninhabited.
+    unsafe impl carrick_el1_abi::PinnedMetadataExtent for NeverPin {
+        fn extent(&self) -> MetadataExtent {
+            match *self {}
+        }
+
+        fn host_base(&self) -> core::ptr::NonNull<u8> {
+            match *self {}
+        }
+    }
+
+    enum NeverExtent {}
+
+    impl carrick_hal::retained_metadata::RetainedMetadataExtent for NeverExtent {
+        type Pin = NeverPin;
+
+        fn pin(&self) -> Result<Self::Pin, MetadataResolutionError> {
+            match *self {}
+        }
+
+        fn try_retire(self) -> Result<(), Self> {
+            match self {}
+        }
+    }
+
+    struct StubCarrierMetadata {
+        settlement: Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
+    }
+
+    impl RetainedMetadataMapper for StubCarrierMetadata {
+        type Extent = NeverExtent;
+
+        fn region(&self) -> Result<core::ptr::NonNull<u8>, MetadataResolutionError> {
+            Err(MetadataResolutionError::StaleOwner)
+        }
+
+        fn map_retained(
+            &self,
+            _backing: Arc<dyn RetainedMetadataBacking>,
+        ) -> Result<Self::Extent, MetadataResolutionError> {
+            Err(MetadataResolutionError::StaleOwner)
+        }
+    }
+
+    impl MetadataExtentResolver for StubCarrierMetadata {
+        type Pin = NeverPin;
+
+        fn pin(&self, _extent: MetadataExtent) -> Result<Self::Pin, MetadataResolutionError> {
+            Err(MetadataResolutionError::StaleOwner)
+        }
+    }
+
+    impl Aarch64CarrierMetadata for StubCarrierMetadata {
+        fn carrier_identity(&self) -> core::num::NonZeroU64 {
+            core::num::NonZeroU64::new(1).expect("non-zero carrier id")
+        }
+
+        fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
+            self.settlement.clone()
+        }
+
+        fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
+            carrick_guest_mem::PrivateFileVenue::OwnerGrant
+        }
+    }
+
+    #[test]
+    fn carrier_retained_metadata_preserves_optional_guest_cow_settlement() {
+        let without = CarrierRetainedMetadata(StubCarrierMetadata { settlement: None });
+        assert!(
+            without.guest_cow_settlement().is_none(),
+            "a carrier without host COW settlement must stay None through CarrierRetainedMetadata"
+        );
+        let _reservations = carrier_reservations(StubCarrierMetadata { settlement: None });
+
+        let settler: Arc<dyn carrick_el1_abi::CowGrantSettlement> = Arc::new(NoopCowSettlement);
+        let with = CarrierRetainedMetadata(StubCarrierMetadata {
+            settlement: Some(Arc::clone(&settler)),
+        });
+        let retained = with
+            .guest_cow_settlement()
+            .expect("a carrier with host COW settlement must preserve Some");
+        assert!(Arc::ptr_eq(&retained, &settler));
+    }
 }
