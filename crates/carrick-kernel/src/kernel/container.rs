@@ -1337,7 +1337,7 @@ impl Container {
         self
     }
 
-    pub fn net_ns(&self) -> &Arc<NetNs> {
+    pub(crate) fn net_ns(&self) -> &Arc<NetNs> {
         &self.net_ns
     }
 

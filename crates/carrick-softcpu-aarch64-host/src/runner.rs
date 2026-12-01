@@ -1291,7 +1291,7 @@ where
         let root_namespaces = SoftRootNamespaces {
             net: root_ctx.task().net_ns().id(),
             uts: root_ctx.task().uts_ns().id(),
-            pid: dispatcher.container().pid_region().map(|r| r.ns_id()),
+            pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
         };
         drop(root_ctx);
         #[cfg(not(target_os = "macos"))]
@@ -1401,12 +1401,15 @@ where
     if get_el1_region_host_ptr() != 0 {
         register_handback_publisher(wake_slot.publisher());
     }
-    let container = dispatcher.container();
+    let root_ctx = dispatcher
+        .capture_one_task_context()
+        .map_err(|e| format!("capture root task context: {e}"))?;
     let root_namespaces = SoftRootNamespaces {
-        net: container.net_ns().id(),
-        uts: container.uts_ns().id(),
-        pid: container.pid_region().map(|r| r.ns_id()),
+        net: root_ctx.task().net_ns().id(),
+        uts: root_ctx.task().uts_ns().id(),
+        pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
     };
+    drop(root_ctx);
     let summary =
         drive_single_process_syscalls(&mut engine, dispatcher, &wake_slot, None, max_syscalls)?;
     Ok(SoftProcessRun {
