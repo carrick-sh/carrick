@@ -256,8 +256,20 @@ impl PortalForkTicket<'_> {
         {
             return None;
         }
-        let cause = PortalWaitCause::decode(self.slot.completion[0].load(Ordering::Relaxed))?;
-        let revision = self.slot.completion[1].load(Ordering::Relaxed);
+        let operation = self.request.operation;
+        // SAFETY: the servicing owner validated this wait against the exact
+        // parent operation before publishing its cause and observed revision.
+        let wait = unsafe {
+            decode_owner_wait_receipt(
+                El1MmHandle::from_admitted_owner(
+                    operation.carrier,
+                    operation.mm,
+                    operation.incarnation,
+                ),
+                self.slot.completion[0].load(Ordering::Relaxed),
+                self.slot.completion[1].load(Ordering::Relaxed),
+            )
+        }?;
         self.slot
             .state
             .compare_exchange(
@@ -267,20 +279,6 @@ impl PortalForkTicket<'_> {
                 Ordering::Relaxed,
             )
             .ok()?;
-        let operation = self.request.operation;
-        // SAFETY: the servicing owner validated this wait against the exact
-        // parent operation before publishing its cause and observed revision.
-        let wait = unsafe {
-            PortalOwnerWait::from_owner(
-                El1MmHandle::from_admitted_owner(
-                    operation.carrier,
-                    operation.mm,
-                    operation.incarnation,
-                ),
-                cause,
-                revision,
-            )
-        };
         self.settled = true;
         self.slot.state.store(IDLE, Ordering::Release);
         Some(wait)
@@ -384,6 +382,21 @@ impl PortalForkService<'_> {
         self.slot.state.store(COMPLETED, Ordering::Release);
         true
     }
+}
+
+/// Decode the cause and observed revision of an authenticated owner receipt.
+/// The caller supplies the handle established by its portal exchange.
+///
+/// # Safety
+/// The caller must authenticate the receipt against `handle`. Its words must
+/// come from that owner's exact cause source, sampled before the failed probe.
+pub unsafe fn decode_owner_wait_receipt(
+    handle: El1MmHandle,
+    cause: u64,
+    revision: u64,
+) -> Option<PortalOwnerWait> {
+    let cause = PortalWaitCause::decode(cause)?;
+    Some(unsafe { PortalOwnerWait::from_owner(handle, cause, revision) })
 }
 
 #[cfg(test)]

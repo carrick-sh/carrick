@@ -242,14 +242,14 @@ fn stage_with_loan<V: Aarch64Vmm, C: TransferCustody + ?Sized>(
         root_generation: nz(frame.x[9]),
         offset: offset as u64,
     };
-    let retry = carrick_el1_abi::PortalWaitCause::decode(frame.x[16])
-        .filter(|cause| *cause == carrick_el1_abi::PortalWaitCause::Reservations)
-        .map(|cause| {
-            // SAFETY: this exact authenticated selection returned its pre-probe revision.
-            unsafe {
-                carrick_el1_abi::PortalOwnerWait::from_owner(target.handle, cause, frame.x[17])
-            }
-        });
+    let retry = if frame.x[16] == carrick_el1_abi::PortalWaitCause::Reservations.encode() {
+        // SAFETY: this exact authenticated selection returned its pre-probe revision.
+        unsafe {
+            carrick_el1_abi::decode_owner_wait_receipt(target.handle, frame.x[16], frame.x[17])
+        }
+    } else {
+        None
+    };
     let pin = retain_selected(custody.retain(selected, len, intent), retry)?;
     if let Some(wait) = pin.pending() {
         return Err(MemoryPrepareError::Physical(wait));
