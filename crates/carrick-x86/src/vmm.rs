@@ -873,6 +873,8 @@ pub trait X86Vcpu {
 /// Only [`read_live_stable_leaf`] constructs this type, so holding a
 /// `SettledX86Leaf` proves the terminal descriptor passed `StableLeaf::read`
 /// and carries its mapping span (4 KiB, 2 MiB, or 1 GiB).
+pub use carrick_guest_arch::LeafRead;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettledX86Leaf {
     word: carrick_mmu_core::x86::descriptor_txn::LeafWord,
