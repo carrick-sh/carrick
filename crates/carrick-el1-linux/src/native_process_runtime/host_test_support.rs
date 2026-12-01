@@ -204,7 +204,7 @@ pub(super) fn run_service_published_hook(runtime: usize) {
 // product crate's dependency (#2822).
 #[cfg(test)]
 static PARK_FOUND: std::sync::Mutex<
-    std::collections::BTreeMap<(usize, u32, u64), carrick_model::service_park_view::Found>,
+    std::collections::BTreeMap<(usize, u32, u64, u64), carrick_model::service_park_view::Found>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
@@ -247,26 +247,36 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
     stop: carrick_model::service_park_view::ParkStop,
     runtime: &NativeProcessRuntime<'_, M, C>,
     record: RecordRef,
+    sequence: Option<u64>,
 ) {
     use carrick_model::service_park_view::{ParkStop, check_view};
     let view = park_view(runtime, record);
-    let key = (
-        std::ptr::from_ref(runtime) as usize,
-        record.id.raw(),
-        record.incarnation,
-    );
+    let runtime_id = std::ptr::from_ref(runtime) as usize;
+    let rec_id = record.id.raw();
+    let inc = record.incarnation;
     let mut map = PARK_FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if stop == ParkStop::Began {
-        map.insert(key, view.found());
-    }
-    // Keep the owner's baseline across host-thread hops and reparks; drop it
-    // only when the record settles, retires, or discharges with no row left.
-    let found = if matches!(stop, ParkStop::Settled | ParkStop::Retired { .. })
-        || (stop == ParkStop::Discharged && view.row.is_none())
+    if stop == ParkStop::Began
+        && let Some(seq) = sequence
     {
-        map.remove(&key)
-    } else {
-        map.get(&key).copied()
+        map.insert((runtime_id, rec_id, inc, seq), view.found());
+    }
+    // Key the owner's baseline to the exact request sequence so a repark
+    // keeps it and an old request's `Discharged` cannot erase a new request's
+    // baseline.
+    let found = match stop {
+        ParkStop::Settled | ParkStop::Retired { .. } => {
+            map.retain(|k, _| !(k.0 == runtime_id && k.1 == rec_id && k.2 == inc));
+            None
+        }
+        ParkStop::Discharged => {
+            if let Some(seq) = sequence
+                && !view.row.is_some_and(|row| row.link)
+            {
+                map.remove(&(runtime_id, rec_id, inc, seq));
+            }
+            None
+        }
+        _ => sequence.and_then(|seq| map.get(&(runtime_id, rec_id, inc, seq)).copied()),
     };
     drop(map);
     // The known-answer switch (`scripts/mutants/p1-model.sh`, `P1_MODEL_KAT=1`):
@@ -279,26 +289,6 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
             stop.point().0,
             violation.why
         );
-    }
-}
-
-/// `cancel_service`'s stop, on every return: run when the cancel ends.
-#[cfg(test)]
-pub(super) struct CancelStop<'r, 'a, M: Clone, C: ProcessContext>(
-    pub(super) &'r NativeProcessRuntime<'a, M, C>,
-    pub(super) RecordRef,
-);
-
-#[cfg(test)]
-impl<M: Clone, C: ProcessContext> Drop for CancelStop<'_, '_, M, C> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            model_stop(
-                carrick_model::service_park_view::ParkStop::Cancelled,
-                self.0,
-                self.1,
-            );
-        }
     }
 }
 
