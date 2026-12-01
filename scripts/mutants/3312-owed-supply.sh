@@ -29,8 +29,12 @@ EOF
     if run; then
         echo "$name SURVIVED"
         status=1
+    elif grep -qE '^test result: FAILED\.' /tmp/3312-mutant.log &&
+        grep -qF 'panicked at ' /tmp/3312-mutant.log; then
+        echo "$name killed by $(grep -m1 -oE 'panicked at [^ ]+' /tmp/3312-mutant.log)"
     else
-        echo "$name killed by $(grep -m1 -oE 'panicked at [^ ]+' /tmp/3312-mutant.log || echo 'a compile error')"
+        echo "$name did not fail a witness (/tmp/3312-mutant.log)"
+        status=1
     fi
     mv "$file.orig" "$file"
 }

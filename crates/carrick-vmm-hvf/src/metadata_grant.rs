@@ -2487,31 +2487,69 @@ fn service_native_exec_settle(
 
 /// Physical process crossings use HVC #6. Metadata allocation uses its mailbox.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+trait MetadataGrantVcpuIo {
+    fn read_arg(&mut self, index: u8, context: &str) -> Result<u64, TrapError>;
+    fn read_ttbr0(&mut self, context: &str) -> Result<u64, TrapError>;
+    fn write_reply(&mut self, result: [u64; 4]) -> Result<(), TrapError>;
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl MetadataGrantVcpuIo for applevisor::vcpu::Vcpu {
+    fn read_arg(&mut self, index: u8, context: &str) -> Result<u64, TrapError> {
+        use applevisor::vcpu::Reg;
+        let reg = match index {
+            0 => Reg::X0,
+            1 => Reg::X1,
+            2 => Reg::X2,
+            3 => Reg::X3,
+            4 => Reg::X4,
+            _ => return Err(TrapError::Hypervisor(format!("invalid arg reg {index}"))),
+        };
+        self.get_reg(reg)
+            .map_err(|e| TrapError::Hypervisor(format!("{context}: {e}")))
+    }
+    fn read_ttbr0(&mut self, context: &str) -> Result<u64, TrapError> {
+        self.get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
+            .map_err(|e| TrapError::Hypervisor(format!("{context}: {e}")))
+    }
+    fn write_reply(&mut self, result: [u64; 4]) -> Result<(), TrapError> {
+        use applevisor::vcpu::Reg;
+        self.set_reg(Reg::X0, result[0])
+            .map_err(|e| TrapError::Hypervisor(format!("set X0: {e}")))?;
+        self.set_reg(Reg::X1, result[1])
+            .map_err(|e| TrapError::Hypervisor(format!("set X1: {e}")))?;
+        self.set_reg(Reg::X2, result[2])
+            .map_err(|e| TrapError::Hypervisor(format!("set X2: {e}")))?;
+        self.set_reg(Reg::X3, result[3])
+            .map_err(|e| TrapError::Hypervisor(format!("set X3: {e}")))
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn handle_metadata_grant_trap(
     vcpu: &mut applevisor::vcpu::Vcpu,
     cpu: carrick_guest_arch::CpuId,
     custody: &Arc<crate::trap::CarrierVmCustody>,
     generation: Option<crate::trap::CarrierVmGeneration>,
 ) -> Result<MetadataTrapOutcome, TrapError> {
-    use applevisor::vcpu::Reg;
-    let op = vcpu
-        .get_reg(Reg::X0)
-        .map_err(|e| TrapError::Hypervisor(format!("failed to read X0 for metadata grant: {e}")))?;
+    handle_metadata_grant_trap_with_io(vcpu, cpu, custody, generation)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn handle_metadata_grant_trap_with_io(
+    vcpu: &mut impl MetadataGrantVcpuIo,
+    cpu: carrick_guest_arch::CpuId,
+    custody: &Arc<crate::trap::CarrierVmCustody>,
+    generation: Option<crate::trap::CarrierVmGeneration>,
+) -> Result<MetadataTrapOutcome, TrapError> {
+    let op = vcpu.read_arg(0, "failed to read X0 for metadata grant")?;
     note_inline_metadata_trap(op);
-    let arg1 = vcpu
-        .get_reg(Reg::X1)
-        .map_err(|e| TrapError::Hypervisor(format!("failed to read X1 for metadata grant: {e}")))?;
-    let arg2 = vcpu
-        .get_reg(Reg::X2)
-        .map_err(|e| TrapError::Hypervisor(format!("failed to read X2 for metadata grant: {e}")))?;
-    let arg3 = vcpu
-        .get_reg(Reg::X3)
-        .map_err(|e| TrapError::Hypervisor(format!("failed to read X3 for metadata grant: {e}")))?;
+    let arg1 = vcpu.read_arg(1, "failed to read X1 for metadata grant")?;
+    let arg2 = vcpu.read_arg(2, "failed to read X2 for metadata grant")?;
+    let arg3 = vcpu.read_arg(3, "failed to read X3 for metadata grant")?;
     let region = retained_abi_region(custody);
     let execution = if op == GRANT_OP_ROOT_EXIT {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|error| TrapError::Hypervisor(format!("read terminal root: {error}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read terminal root")?;
         region.and_then(|region| {
             stopped_execution(region, cpu, ttbr0).zip(root_stack_record(
                 region,
@@ -2550,9 +2588,7 @@ pub(crate) fn handle_metadata_grant_trap(
         }
     } else if op == GRANT_OP_FORK_STOCK {
         if let Some(region) = region {
-            let ttbr0 = vcpu
-                .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-                .map_err(|error| TrapError::Hypervisor(format!("read fork root: {error}")))?;
+            let ttbr0 = vcpu.read_ttbr0("read fork root")?;
             service_native_fork_stock(
                 custody,
                 generation,
@@ -2566,9 +2602,7 @@ pub(crate) fn handle_metadata_grant_trap(
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
     } else if op == carrick_el1_abi::GRANT_OP_EXEC_ADOPT {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read exec predecessor root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read exec predecessor root")?;
         if let Some(region) = region {
             service_native_exec_adopt(
                 custody,
@@ -2583,12 +2617,8 @@ pub(crate) fn handle_metadata_grant_trap(
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
     } else if op == carrick_el1_abi::GRANT_OP_EXEC_SETTLE {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read exec successor root: {e}")))?;
-        let effects = vcpu.get_reg(Reg::X4).map_err(|e| {
-            TrapError::Hypervisor(format!("failed to read X4 for exec settlement: {e}"))
-        })?;
+        let ttbr0 = vcpu.read_ttbr0("read exec successor root")?;
+        let effects = vcpu.read_arg(4, "failed to read X4 for exec settlement")?;
         if let Some(region) = region {
             service_native_exec_settle(
                 custody, generation, region, cpu, arg1, arg2, arg3, effects, ttbr0,
@@ -2597,9 +2627,7 @@ pub(crate) fn handle_metadata_grant_trap(
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
     } else if op == carrick_el1_abi::GRANT_OP_EXEC_CANCEL {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read exec cancellation root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read exec cancellation root")?;
         if let Some(region) = region {
             service_native_exec_cancel(
                 custody,
@@ -2614,9 +2642,7 @@ pub(crate) fn handle_metadata_grant_trap(
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
     } else if op == carrick_el1_abi::GRANT_OP_ROOT_FORK_SEED {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read root fork seed root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read root fork seed root")?;
         if let Some(region) = region {
             service_root_fork_seed(
                 custody,
@@ -2631,9 +2657,7 @@ pub(crate) fn handle_metadata_grant_trap(
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
     } else if op == carrick_el1_abi::GRANT_OP_RETURN_SETTLE {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read return settlement root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read return settlement root")?;
         return_settlement::service_return_settlement(
             custody,
             generation,
@@ -2642,9 +2666,7 @@ pub(crate) fn handle_metadata_grant_trap(
             ttbr0,
         )?
     } else if op == carrick_el1_abi::GRANT_OP_COW_SUPPLY {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read COW supply root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read COW supply root")?;
         service_native_cow_supply(custody, region, cpu, ttbr0, arg1, arg2)?
     } else if op == carrick_el1_abi::GRANT_OP_DIAGNOSTIC {
         service_native_diagnostic(
@@ -2652,8 +2674,7 @@ pub(crate) fn handle_metadata_grant_trap(
             generation,
             cpu,
             carrick_guest_arch::KernelVa::new(arg1),
-            vcpu.get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-                .map_err(|e| TrapError::Hypervisor(format!("read diagnostic root: {e}")))?,
+            vcpu.read_ttbr0("read diagnostic root")?,
         )
     } else if matches!(
         op,
@@ -2661,21 +2682,12 @@ pub(crate) fn handle_metadata_grant_trap(
             | carrick_el1_abi::GRANT_OP_WAIT_CHANNEL_WAKE
             | carrick_el1_abi::GRANT_OP_CHILD_RECLAIM
     ) {
-        let ttbr0 = vcpu
-            .get_sys_reg(applevisor::vcpu::SysReg::TTBR0_EL1)
-            .map_err(|e| TrapError::Hypervisor(format!("read terminal child root: {e}")))?;
+        let ttbr0 = vcpu.read_ttbr0("read terminal child root")?;
         service_terminal_operation(custody, generation, cpu, op, [arg1, arg2, arg3], ttbr0)?
     } else {
         service_metadata_operation(custody, generation, cpu, execution, op, arg1, arg2, arg3)?
     };
-    vcpu.set_reg(Reg::X0, result[0])
-        .map_err(|e| TrapError::Hypervisor(format!("set X0: {e}")))?;
-    vcpu.set_reg(Reg::X1, result[1])
-        .map_err(|e| TrapError::Hypervisor(format!("set X1: {e}")))?;
-    vcpu.set_reg(Reg::X2, result[2])
-        .map_err(|e| TrapError::Hypervisor(format!("set X2: {e}")))?;
-    vcpu.set_reg(Reg::X3, result[3])
-        .map_err(|e| TrapError::Hypervisor(format!("set X3: {e}")))?;
+    vcpu.write_reply(result)?;
     classify_metadata_trap(op, result, root_binding)
 }
 
@@ -4109,5 +4121,189 @@ mod birth_source_tests {
             Err(BirthSourceError::StaleOwner)
         );
         assert_eq!(second.allocate(second.identity()).unwrap().get(), 1);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn return_settlement_broken_invariant_is_fatal_without_guest_reply() {
+        use carrick_el1::memory::reservations::{Decision, Layout, Placement, SharedReservations};
+        use carrick_el1_abi::{
+            ReservationBackingReceipt, ReservationCompletion, ReservationMm, ReservationProtection,
+            ReservationRange,
+        };
+        use core::num::NonZeroU64;
+
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        struct MockGrantIo {
+            args: [u64; 5],
+            ttbr0: u64,
+            replies: Vec<[u64; 4]>,
+        }
+        impl MetadataGrantVcpuIo for MockGrantIo {
+            fn read_arg(&mut self, index: u8, _: &str) -> Result<u64, TrapError> {
+                Ok(self.args[usize::from(index)])
+            }
+            fn read_ttbr0(&mut self, _: &str) -> Result<u64, TrapError> {
+                Ok(self.ttbr0)
+            }
+            fn write_reply(&mut self, result: [u64; 4]) -> Result<(), TrapError> {
+                self.replies.push(result);
+                Ok(())
+            }
+        }
+
+        let _serialize = crate::trap::foreign_mm_tests::global_state_test_lock();
+        let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
+        let custody = Arc::new(crate::trap::CarrierVmCustody::new());
+        let generation = custody.begin_create().unwrap();
+        custody.commit_create(generation).unwrap();
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let ptr = region.as_mut_ptr();
+        carrick_el1_abi::record_el1_region_host_ptr(ptr as usize);
+        let _restore = RestoreRegion(previous_region);
+        // SAFETY: aligned zero-valid ABI records in owned TestEl1Region storage.
+        let zone = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        // SAFETY: aligned zero-valid SharedReservations in owned TestEl1Region storage.
+        let returns = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+                .cast::<SharedReservations>()
+        };
+        let cpu = carrick_guest_arch::CpuId::new(3);
+        let slot = carrick_guest_arch::SlotId::new(3);
+        let mm_raw = 5u64;
+        let mm = ReservationMm::new(mm_raw).unwrap();
+        let space = zone
+            .spaces
+            .publish_closed(mm_raw, 0x90000, 0x90000)
+            .unwrap();
+        zone.spaces.open(space);
+        zone.drive(slot, mm_raw, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(
+            slot,
+            mm_raw,
+            Some(3),
+            1,
+            &carrick_sched_core::OwedPasses::new(),
+        );
+        zone.enter_guest(slot);
+        zone.install_space(slot, mm_raw).unwrap();
+        // SAFETY: fixed initialized CurrentTask belongs to the fixture.
+        let task = unsafe {
+            &*ptr
+                .add(
+                    carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                        + 3 * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+                )
+                .cast::<carrick_el1_abi::CurrentTask>()
+        };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(41),
+            carrick_el1_abi::SnapshotGeneration::from_raw(11),
+            1,
+        );
+        task.mm.key.store(mm_raw, Ordering::Release);
+        task.mm.thread_generation.store(101, Ordering::Release);
+        task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+            NonZeroU64::new(77).unwrap(),
+        ));
+        let root_gpa = crate::fork_stock::tests::register_test_child(&custody, cpu, mm);
+        let index = zone.spaces.find(mm_raw).unwrap().index();
+        returns
+            .publish(
+                index,
+                mm,
+                Layout {
+                    heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
+                    arena: ReservationRange::new(0x4000_0000, 0x8000_0000).unwrap(),
+                    brk: 0x1000,
+                    address_limit: u64::MAX,
+                    data_limit: u64::MAX,
+                    external_address_bytes: 0,
+                    external_data_bytes: 0,
+                },
+            )
+            .unwrap();
+        let claim = {
+            let mut model = returns.lock(index, mm).unwrap();
+            model.finish_import().unwrap();
+            let Ok(Decision::Work(map_req)) = model.mmap(
+                Placement::Fixed(0x4000_0000),
+                0x10000,
+                ReservationProtection::from_bits(3).unwrap(),
+            ) else {
+                panic!("initial mapping must produce a transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor commit.
+            let map_done = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    map_req,
+                    ReservationBackingReceipt {
+                        receipt: map_req.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(map_done).unwrap();
+            let Ok(Decision::Work(discard_req)) =
+                model.discard_range(ReservationRange::new(0x4000_0000, 0x4000_4000).unwrap())
+            else {
+                panic!("discard must produce a transaction");
+            };
+            let rslot = model.reserve_return(discard_req.range).unwrap();
+            // SAFETY: VM-free test models completed descriptor retirement.
+            let discard_done = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    discard_req,
+                    ReservationBackingReceipt {
+                        receipt: discard_req.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model
+                .complete_deferring_return(discard_done, rslot)
+                .unwrap();
+            model
+                .claim_return_settlement(u32::from(slot.raw()))
+                .unwrap()
+        };
+        let mut io = MockGrantIo {
+            args: [
+                carrick_el1_abi::GRANT_OP_RETURN_SETTLE,
+                mm.raw(),
+                claim.word(),
+                u64::from(claim.slot()),
+                0,
+            ],
+            ttbr0: (4 << 48) | root_gpa.address().raw(),
+            replies: Vec::new(),
+        };
+        let err = handle_metadata_grant_trap_with_io(&mut io, cpu, &custody, Some(generation))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TrapError::ServiceBroken {
+                reason: carrick_core_abi::service::refusal::BrokenReason::OwedReturnUnreadable,
+                ..
+            }
+        ));
+        assert!(
+            io.replies.is_empty(),
+            "fatal service error must write no guest reply"
+        );
     }
 }
