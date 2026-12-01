@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #2645 slice A: behaviour-preserving move of the HVF BIND/open helpers,
 # stopped zone-slot publication and retained lifecycle publication into
 # carrick-kernel dispatch/{carrier_loop,carrier_lifecycle}.rs behind

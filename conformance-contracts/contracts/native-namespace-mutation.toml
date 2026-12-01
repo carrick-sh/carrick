@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The host fixture edits stage exec replies
 # and check terminal retirement. Namespace mutation fixtures retain their
 # bindings.
