@@ -650,6 +650,13 @@ pub(super) struct PendingService<'a> {
     pub(super) control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
 }
 
+#[cfg(test)]
+impl PendingService<'_> {
+    pub(super) fn request_sequence(&self) -> u64 {
+        self.request.identity.sequence.get()
+    }
+}
+
 impl PendingService<'_> {
     /// A caught signal interrupts a guest wait, not an internal obligation
     /// that must finish before its committed context can return to user code.
