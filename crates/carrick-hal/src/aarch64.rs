@@ -30,45 +30,39 @@ pub fn is_aarch64_hvc_exception(syndrome: u64) -> bool {
     aarch64_exception_class(syndrome) == AARCH64_HVC_EXCEPTION_CLASS
 }
 
-/// True for the EL1 stage-1 maintenance trampoline's `hvc #1` completion
-/// marker. The HVC immediate is the low 16 bits of the syndrome ISS. Distinct
-/// from the `hvc #2` syscall forward so the maintenance run loop and the
-/// syscall trap path never confuse the two.
+pub use carrick_el1_abi::{HvcImmediateKind, classify_hvc_immediate};
+
+/// Classify an AArch64 `ESR_EL2` syndrome when it represents an `HVC #imm`
+/// (`EC = 0x16`), returning `None` for any non-HVC exception class (#2682).
+#[must_use]
+pub fn classify_hvc_syndrome(syndrome: u64) -> Option<HvcImmediateKind> {
+    is_aarch64_hvc_exception(syndrome).then(|| classify_hvc_immediate((syndrome & 0xffff) as u16))
+}
+
+/// True for the EL1 stage-1 maintenance trampoline's `hvc #1` completion marker.
 pub fn is_aarch64_hvc_maintenance(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == 1
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::Maintenance)
 }
 
 /// HVC immediate reserved for the EL1 vector's "unexpected current-EL
-/// synchronous exception" trap (`hvc #3`). carrick's guest only ever runs at
-/// EL0; a *synchronous* exception taken while the CPU is at EL1 (inside the EL1
-/// vector / syscall-shim trampoline) is therefore always a carrick state
-/// corruption — e.g. a signal handler entered with SPSR_EL1=EL1h, whose PXN
-/// instruction fetch aborts. The current-EL synchronous vector slots issue this
-/// `hvc #3` so the host SEES the fault and fails LOUD, instead of the old bare
-/// `eret` that silently re-entered the faulting instruction at 100% CPU forever.
-pub const AARCH64_HVC_FAULT_IMM: u64 = 3;
+/// synchronous exception" trap (`hvc #3`).
+pub const AARCH64_HVC_FAULT_IMM: u64 = carrick_el1_abi::AARCH64_HVC_FAULT_IMM_U16 as u64;
 
 /// True for the EL1 vector's `hvc #3` unexpected-current-EL-exception trap.
-/// Distinct immediate from `hvc #1` (maintenance) and `hvc #2` (syscall) so the
-/// host never confuses a fail-loud EL1 fault with a real syscall forward.
 pub fn is_aarch64_hvc_fault(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == AARCH64_HVC_FAULT_IMM
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::CurrentElFault)
 }
 
 /// HVC immediate reserved for the EL1 vector's lower-EL IRQ kick boundary trap (`hvc #4`).
-pub const AARCH64_HVC_KICK_IMM: u64 = 4;
+pub const AARCH64_HVC_KICK_IMM: u64 = carrick_el1_abi::AARCH64_HVC_KICK_IMM_U16 as u64;
 
 /// True for the EL1 vector's `hvc #4` kick boundary trap.
 pub fn is_aarch64_hvc_kick(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == AARCH64_HVC_KICK_IMM
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::Kick)
 }
 
 /// The DAIF bits of every EL0 PSTATE Carrick shows the guest: all four
-/// masked (`0x3c0`), as Carrick has always run guest EL0. Under the in-kernel
-/// GIC (EL1 plan 1c) EL0 runs with `I` clear so the virtual timer and SGIs
-/// reach Carrick's EL1 kernel; the guest never sees that bit, because every
-/// historical diagnostic PSTATE (such as a core file's `pstate`)
-/// passes through [`el0_visible_pstate`].
+/// masked (`0x3c0`), as Carrick has always run guest EL0.
 pub const AARCH64_EL0_VISIBLE_DAIF: u64 = 0x3c0;
 
 /// The guest-visible form of an interrupted EL0 PSTATE: its NZCV and other
@@ -77,47 +71,38 @@ pub const fn el0_visible_pstate(pstate: u64) -> u64 {
     pstate | AARCH64_EL0_VISIBLE_DAIF
 }
 
-/// HVC immediate of the EL1 vector's idle exit (`hvc #5`, EL1 plan 1c): the
-/// vCPU's thread parked in the in-guest scheduler, nothing else was runnable,
-/// and host work arrived while the vCPU idled. No thread is on the vCPU; the
-/// parked thread's context is in its zone record.
-pub const AARCH64_HVC_IDLE_IMM: u64 = 5;
+/// HVC immediate of the EL1 vector's idle exit (`hvc #5`, EL1 plan 1c).
+pub const AARCH64_HVC_IDLE_IMM: u64 = carrick_el1_abi::AARCH64_HVC_IDLE_IMM_U16 as u64;
 
 /// True for the EL1 vector's `hvc #5` idle exit.
 pub fn is_aarch64_hvc_idle(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == AARCH64_HVC_IDLE_IMM
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::Idle)
 }
 
 /// HVC immediate of the EL1 metadata extent grant / return hypercall (`hvc #6`).
-pub const AARCH64_HVC_METADATA_GRANT_IMM: u64 = 6;
+pub const AARCH64_HVC_METADATA_GRANT_IMM: u64 =
+    carrick_el1_abi::AARCH64_HVC_METADATA_GRANT_IMM_U16 as u64;
 
 /// True for the EL1 metadata extent grant / return hypercall (`hvc #6`).
 pub fn is_aarch64_hvc_metadata_grant(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == AARCH64_HVC_METADATA_GRANT_IMM
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::MetadataGrant)
 }
 
-/// HVC immediate of host-driven EL1 service returns and effect yields (`hvc #7`),
-/// distinct from `hvc #1` so exit attribution counts real TLB maintenance
-/// separately from owner-service completions.
-pub const AARCH64_HVC_SERVICE_IMM: u64 = 7;
+/// HVC immediate of host-driven EL1 service returns and effect yields (`hvc #7`).
+pub const AARCH64_HVC_SERVICE_IMM: u64 = carrick_el1_abi::AARCH64_HVC_SERVICE_IMM_U16 as u64;
 
 /// True for a host-driven EL1 service return or effect yield (`hvc #7`).
 pub fn is_aarch64_hvc_service(syndrome: u64) -> bool {
-    is_aarch64_hvc_exception(syndrome) && (syndrome & 0xffff) == AARCH64_HVC_SERVICE_IMM
+    classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::ServiceReturn)
 }
 
 /// True for syscall-shaped traps a host can dispatch identically: EL0 `svc #0`
-/// (`EC = 0x15`) and an EL1 vector's `hvc #2` re-trap (`EC = 0x16`). Both
-/// deliver the syscall ABI registers unchanged.
+/// (`EC = 0x15`) and an EL1 vector's `hvc #2` re-trap (`EC = 0x16`). Unknown
+/// HVC immediates (e.g. `hvc #0`, `hvc #9`) return `false`, matching
+/// [`classify_hvc_immediate`].
 pub fn is_aarch64_syscall_exception(syndrome: u64) -> bool {
     is_aarch64_svc_exception(syndrome)
-        || (is_aarch64_hvc_exception(syndrome)
-            && !is_aarch64_hvc_maintenance(syndrome)
-            && !is_aarch64_hvc_fault(syndrome)
-            && !is_aarch64_hvc_kick(syndrome)
-            && !is_aarch64_hvc_idle(syndrome)
-            && !is_aarch64_hvc_metadata_grant(syndrome)
-            && !is_aarch64_hvc_service(syndrome))
+        || classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::SyscallOrFault)
 }
 
 /// Whether a captured vCPU PC is genuine guest userspace (EL0) or inside
@@ -235,6 +220,8 @@ mod tests {
         assert!(!is_aarch64_hvc_maintenance(esr(0x16, 3)));
         // A data abort (EC=0x24) is neither.
         assert!(!is_aarch64_syscall_exception(esr(0x24, 0)));
+        assert!(!is_aarch64_syscall_exception(esr(0x16, 0)));
+        assert!(!is_aarch64_syscall_exception(esr(0x16, 9)));
     }
 
     #[test]

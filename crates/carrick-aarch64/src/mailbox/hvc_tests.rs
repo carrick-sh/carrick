@@ -49,3 +49,28 @@ fn classify_hvc_syndrome_matches_canonical_immediates_and_exit_class() {
     assert_eq!(classify_hvc_syndrome(svc_with_imm4), None);
     assert_eq!(classify_hvc_syndrome(data_abort_with_imm2), None);
 }
+
+#[test]
+fn hvf_trap_dispatch_has_no_independent_hvc_immediate_classifier() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hvf_trap = manifest_dir.join("../carrick-vmm-hvf/src/trap.rs");
+    let source = std::fs::read_to_string(&hvf_trap).expect("read carrick-vmm-hvf/src/trap.rs");
+    for forbidden in [
+        "is_aarch64_hvc_fault(",
+        "is_aarch64_hvc_idle(",
+        "is_aarch64_hvc_kick(",
+        "is_aarch64_hvc_maintenance(",
+        "is_aarch64_hvc_metadata_grant(",
+        "is_aarch64_hvc_service(",
+        "is_aarch64_hvc_exception(",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "carrick-vmm-hvf/src/trap.rs must not call {forbidden} directly; route through classify_hvc_syndrome"
+        );
+    }
+    assert!(
+        source.contains("classify_hvc_syndrome("),
+        "carrick-vmm-hvf/src/trap.rs must route HVC classification through classify_hvc_syndrome"
+    );
+}

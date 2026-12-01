@@ -290,3 +290,46 @@ fn decode_hvc_syscall_exit_uses_canonical_hvc_classifier() {
         );
     }
 }
+
+#[test]
+fn hvf_run_loop_exception_route_uses_canonical_hvc_classifier() {
+    let hvc = |imm: u64| (AARCH64_HVC_EXCEPTION_CLASS << 26) | imm;
+    assert_eq!(
+        classify_hvf_exception_route(hvc(1)),
+        HvfTrapRoute::HvcDecoder
+    );
+    assert_eq!(
+        classify_hvf_exception_route(hvc(2)),
+        HvfTrapRoute::HvcDecoder
+    );
+    assert_eq!(
+        classify_hvf_exception_route(hvc(3)),
+        HvfTrapRoute::CurrentElFault
+    );
+    assert_eq!(classify_hvf_exception_route(hvc(4)), HvfTrapRoute::Kick);
+    assert_eq!(classify_hvf_exception_route(hvc(5)), HvfTrapRoute::Idle);
+    assert_eq!(
+        classify_hvf_exception_route(hvc(6)),
+        HvfTrapRoute::MetadataGrant
+    );
+    assert_eq!(
+        classify_hvf_exception_route(hvc(7)),
+        HvfTrapRoute::HvcDecoder
+    );
+    assert_eq!(
+        classify_hvf_exception_route(hvc(0)),
+        HvfTrapRoute::UnexpectedException
+    );
+    assert_eq!(
+        classify_hvf_exception_route(hvc(9)),
+        HvfTrapRoute::UnexpectedException
+    );
+    assert_eq!(
+        classify_hvf_exception_route(AARCH64_SVC_EXCEPTION_CLASS << 26),
+        HvfTrapRoute::DirectSvc
+    );
+    assert_eq!(
+        classify_hvf_exception_route(0x24 << 26),
+        HvfTrapRoute::UnexpectedException
+    );
+}
