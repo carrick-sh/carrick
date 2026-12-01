@@ -317,7 +317,59 @@ impl CapabilitySet {
 /// keeps ids unique, so a shared counter is correct here.
 pub fn alloc_ns_id() -> NsId {
     static NEXT_NS_ID: AtomicU32 = AtomicU32::new(FIRST_DYNAMIC_NS);
-    NEXT_NS_ID.fetch_add(1, Ordering::Relaxed)
+    let id = NEXT_NS_ID.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(test, feature = "test-support"))]
+    SCOPED_NS_ID_ALLOCS.with(|slot| {
+        if let Some(ids) = slot.borrow_mut().as_mut() {
+            ids.push(id);
+        }
+    });
+    id
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SCOPED_NS_ID_ALLOCS: std::cell::RefCell<Option<Vec<NsId>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-scoped recorder for dynamic namespace IDs allocated by
+/// [`alloc_ns_id`] within one launch (avoids process-global delta races).
+#[cfg(any(test, feature = "test-support"))]
+pub struct NsIdAllocScope {
+    previous: Option<Vec<NsId>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl NsIdAllocScope {
+    pub fn enter() -> Self {
+        let previous = SCOPED_NS_ID_ALLOCS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        Self { previous }
+    }
+
+    pub fn finish(self) -> Vec<NsId> {
+        let ids = SCOPED_NS_ID_ALLOCS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let current = slot.take().unwrap_or_default();
+            if let Some(mut prev) = self.previous.clone() {
+                prev.extend_from_slice(&current);
+                *slot = Some(prev);
+            }
+            current
+        });
+        std::mem::forget(self);
+        ids
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for NsIdAllocScope {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        SCOPED_NS_ID_ALLOCS.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
 }
 
 #[cfg(test)]

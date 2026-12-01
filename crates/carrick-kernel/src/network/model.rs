@@ -725,16 +725,40 @@ pub struct HostWireInterface {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn host_wire_probe_counter() -> &'static std::sync::atomic::AtomicU64 {
-    static HOST_WIRE_PROBE_COUNT: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    &HOST_WIRE_PROBE_COUNT
+thread_local! {
+    static SCOPED_HOST_WIRE_PROBES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Number of `HostWireSnapshot::probe()` calls executed in this process.
+/// Thread-scoped counter for `HostWireSnapshot::probe()` calls within one
+/// launch (avoids process-global delta races).
 #[cfg(any(test, feature = "test-support"))]
-pub fn host_wire_probe_count() -> u64 {
-    host_wire_probe_counter().load(std::sync::atomic::Ordering::Relaxed)
+pub struct HostWireProbeScope {
+    previous: Option<u64>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl HostWireProbeScope {
+    pub fn enter() -> Self {
+        let previous = SCOPED_HOST_WIRE_PROBES.with(|slot| slot.replace(Some(0)));
+        Self { previous }
+    }
+
+    pub fn finish(self) -> u64 {
+        let count = SCOPED_HOST_WIRE_PROBES.with(|slot| slot.replace(self.previous));
+        if let (Some(prev), Some(delta)) = (self.previous, count) {
+            SCOPED_HOST_WIRE_PROBES.with(|slot| slot.set(Some(prev + delta)));
+        }
+        std::mem::forget(self);
+        count.unwrap_or(0)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for HostWireProbeScope {
+    fn drop(&mut self) {
+        SCOPED_HOST_WIRE_PROBES.with(|slot| slot.set(self.previous));
+    }
 }
 
 impl HostWireSnapshot {
@@ -745,7 +769,11 @@ impl HostWireSnapshot {
     /// the namespace.
     pub(crate) fn probe() -> Self {
         #[cfg(any(test, feature = "test-support"))]
-        host_wire_probe_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SCOPED_HOST_WIRE_PROBES.with(|slot| {
+            if let Some(count) = slot.get() {
+                slot.set(Some(count + 1));
+            }
+        });
         let mut snapshot = Self::default();
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: getifaddrs allocates a list we free via freeifaddrs below.
