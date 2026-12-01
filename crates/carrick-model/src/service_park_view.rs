@@ -301,9 +301,11 @@ pub const PRODUCTION_ROWS: &[(&str, ProductionRow)] = &[
         ProductionRow::Structural,
     ),
     ("CancelledExecNeverDischarges", ProductionRow::Structural),
-    // A losing concurrent exec's `resume_checkpoint` meets the winner's
-    // pending exit in `resume_exec_closing` and ends in `NativeStale`.
-    ("LoserStaleAtCheckpoint", ProductionRow::Gap(3433)),
+    // A losing concurrent exec's `resume_checkpoint` hits
+    // `ExecClosingOwner::OtherMember => return None` in `resume_exec_closing`
+    // (#3436); mutating that arm to `NativeProcessError::Stale` is killed
+    // directly by the concurrent-exec loser witness before any model stop runs.
+    ("LoserStaleAtCheckpoint", ProductionRow::Blind),
     // The closing adapter cancel waits on the endpoint's backing lock with
     // the short-section `Finish` spin (`ipc.rs`); the model's not-now park
     // is stricter. A liveness property no stop observes.
