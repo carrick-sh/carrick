@@ -3767,7 +3767,13 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
             },
         )
         .expect("protect RO");
-    assert!(memory.write(VirtualAddress(base), &[0u8; 4]).is_err());
+    let sentinel = [0x11, 0x22, 0x33, 0x44];
+    assert!(memory.write(VirtualAddress(base), &sentinel).is_err());
+    let mut readback = [0xffu8; 4];
+    memory
+        .read(VirtualAddress(base), &mut readback)
+        .expect("read back unchanged bytes");
+    assert_eq!(readback, [0u8; 4]);
     assert!(memory.fetch(VirtualAddress(base), &mut [0u8; 4]).is_err());
     assert_eq!(memory.code_generation(f0), None);
 }

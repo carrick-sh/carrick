@@ -3090,3 +3090,30 @@ fn run_dynamic_glibc(
     );
     result
 }
+
+#[test]
+fn pages_forwards_code_cache_domain_and_nx_fetch_to_soft_memory() {
+    let mut pages = Pages::default();
+    assert_eq!(
+        pages.code_cache_domain(),
+        pages.memory.stage2().code_cache_domain()
+    );
+    assert!(pages.code_cache_domain().is_some());
+    let base = 0x0040_0000u64;
+    pages.map_zero(base);
+    pages
+        .memory
+        .stage2_mut()
+        .protect_stage2(
+            base,
+            PAGE,
+            carrick_hal::MemPerms {
+                read: true,
+                write: true,
+                exec: false,
+            },
+        )
+        .expect("protect NX");
+    let mut buf = [0u8; 4];
+    assert!(pages.fetch(VirtualAddress(base), &mut buf).is_err());
+}
