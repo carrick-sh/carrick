@@ -255,7 +255,7 @@ impl SyscallDispatcher {
             io: fs::RuntimeIo::new(),
             mm_binding: DispatchMmBinding::new(mm_authority),
             proc: Mutex::new(proc::ProcState::new()),
-            fs: fs::FsState::new_with_host_resolver_and_net_ns(snapshot, sys_net_ns),
+            fs: fs::FsState::new_with_host_resolver(snapshot, sys_net_ns),
             seccomp: crate::seccomp::SeccompState::default(),
             // Unconfined until a frontend applies a policy or installs observers.
             observers: None,

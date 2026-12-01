@@ -863,14 +863,7 @@ impl FsState {
             .expect("rootfs cannot be reconfigured after guest fork")
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_with_host_resolver(
-        snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
-    ) -> Self {
-        Self::new_with_host_resolver_and_net_ns(snapshot, None)
-    }
-
-    pub(crate) fn new_with_host_resolver_and_net_ns(
         snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
         net_ns: Option<std::sync::Arc<crate::kernel::NetNs>>,
     ) -> Self {
@@ -1144,7 +1137,7 @@ mod sparse_identity_tests {
         let path = directory.path().join("sparse");
         let owner = HostFdRef::new(std::fs::File::create(&path).unwrap().into_raw_fd());
         let alias = owner.clone();
-        let fs = FsState::new_with_host_resolver(None);
+        let fs = FsState::new_with_host_resolver(None, None);
         fs.reset_host_sparse_extents_for_inode(owner.inode_identity().unwrap(), 16384);
         fs.record_host_sparse_write(&owner, 4096, 64);
         std::fs::remove_file(&path).unwrap();
@@ -1668,7 +1661,7 @@ mod stdio_sink_tests {
 
     #[test]
     fn try_rootfs_vfs_mut_fails_when_shared() {
-        let mut fs = FsState::new_with_host_resolver(None);
+        let mut fs = FsState::new_with_host_resolver(None, None);
         assert!(fs.try_rootfs_vfs_mut().is_ok());
         let _shared = std::sync::Arc::clone(&fs.rootfs_vfs);
         assert!(matches!(

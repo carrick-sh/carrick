@@ -2612,7 +2612,7 @@ pub mod host_fd_recall_test_support {
         );
         file.common().retain_fd_ref();
         let open = OpenFile::new(file, 0);
-        let fs = FsState::new_with_host_resolver(None);
+        let fs = FsState::new_with_host_resolver(None, None);
         enter_zone_at_open(
             &open,
             FileTableId::from_raw_u64(1).unwrap(),
@@ -2769,7 +2769,7 @@ mod tests {
         }
 
         fn delegate_default(open: &OpenFile, fd: i32) -> Result<u32, NotEligible> {
-            let fs = FsState::new_with_host_resolver(None);
+            let fs = FsState::new_with_host_resolver(None, None);
             enter_zone_at_open(
                 open,
                 table(),
@@ -2830,7 +2830,7 @@ mod tests {
             else {
                 panic!("the fixture must use the real host VFS backend");
             };
-            let mut fs = FsState::new_with_host_resolver(None);
+            let mut fs = FsState::new_with_host_resolver(None, None);
             fs.rootfs_vfs = Arc::new(root);
             let desc = OpenDescription::HostFile {
                 base: OpenDescriptionBase::new(LINUX_O_RDWR),
