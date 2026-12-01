@@ -1214,25 +1214,42 @@ fn soft_root_ring_syscall_enters_the_process_once() {
 
     for rounds in SCALE_POINTS {
         // Loop `rounds` times:
-        //   getppid()
-        //   rt_sigprocmask(SIG_SETMASK=2, NULL, DATA_VA + 0x10, 8)
+        //   getppid() -> must return 0 (root init ppid; negative errno fails)
+        //   rt_sigprocmask(SIG_SETMASK=2, NULL, DATA_VA + 0x10, 8) -> must return 0
+        // Exit 0 iff every round succeeded, 1 if getppid failed, 2 if rt_sigprocmask failed.
         let mut code = Vec::new();
         code.push(movz(19, rounds, 0)); // x19 = loop counter
         code.extend(mov32(20, DATA_VA + 0x10)); // x20 = old_mask buffer
         let loop_head = code.len();
         code.push(movz(8, NR_GETPPID, 0));
         code.push(A64_SVC_0);
+        let br_fail_getppid = code.len();
+        code.push(A64_NOP); // patched to cbnz x0, fail_getppid
         code.push(movz(0, 2, 0)); // SIG_SETMASK
         code.push(movz(1, 0, 0)); // set = NULL
         code.push(mov(2, 20)); // oldset = DATA_VA + 0x10
         code.push(movz(3, 8, 0)); // sigsetsize = 8
         code.push(movz(8, NR_RT_SIGPROCMASK, 0));
         code.push(A64_SVC_0);
+        let br_fail_sigprocmask = code.len();
+        code.push(A64_NOP); // patched to cbnz x0, fail_sigprocmask
         code.push(sub_imm(19, 19, 1));
         let rel = (loop_head as i32) - (code.len() as i32);
         code.push(cbnz(19, rel));
         code.push(movz(0, 0, 0));
         exit_with_x0(&mut code);
+
+        let fail_getppid = code.len();
+        code.push(movz(0, 1, 0));
+        exit_with_x0(&mut code);
+
+        let fail_sigprocmask = code.len();
+        code.push(movz(0, 2, 0));
+        exit_with_x0(&mut code);
+
+        code[br_fail_getppid] = cbnz(0, (fail_getppid as i32) - (br_fail_getppid as i32));
+        code[br_fail_sigprocmask] =
+            cbnz(0, (fail_sigprocmask as i32) - (br_fail_sigprocmask as i32));
 
         let (run, _) = run(&build_elf(&code, &[]), "/ring-syscall-cost", None);
         let entries = sample_el1_process_entries(&run.engine);
