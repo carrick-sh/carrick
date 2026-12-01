@@ -284,8 +284,9 @@ impl ExecSource {
     pub fn file_identity(&self) -> carrick_vfs::InodeIdentity {
         let inode = match self.object_id {
             ExecutableObjectId::Host { inode, .. } => inode,
-            ExecutableObjectId::Memory(id) => id,
-            ExecutableObjectId::Description(id) => id.raw(),
+            ExecutableObjectId::Memory(_) | ExecutableObjectId::Description(_) => {
+                crate::dispatch::inode_for_path(std::path::Path::new(&self.resolved_path))
+            }
         };
         carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, inode)
     }
@@ -889,6 +890,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir(&path).expect("create authority fixture directory");
         path
+    }
+
+    #[test]
+    fn shared_exec_source_file_identity_matches_synthetic_stat_inode() {
+        let source = ExecSource::shared(
+            Arc::from(b"ELF".as_slice()),
+            99,
+            "/usr/bin/synth".to_owned(),
+            0o755,
+            carrick_abi::NsUid::ROOT,
+            carrick_abi::NsGid::ROOT,
+        );
+        assert_eq!(
+            source.file_identity(),
+            carrick_vfs::InodeIdentity::new(
+                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                crate::dispatch::inode_for_path(std::path::Path::new("/usr/bin/synth")),
+            )
+        );
     }
 
     #[test]

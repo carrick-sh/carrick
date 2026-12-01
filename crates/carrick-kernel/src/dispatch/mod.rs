@@ -2004,6 +2004,21 @@ impl SyscallDispatcher {
         })
     }
 
+    /// Read an executable (such as a boot `PT_INTERP`) and return the `(device, inode)`
+    /// identity of the exact `ExecSource` that supplied its bytes.
+    pub fn read_exec_file_with_identity(
+        &self,
+        path: &str,
+    ) -> Option<(Vec<u8>, carrick_vfs::InodeIdentity)> {
+        let source = self.exec_filesystem().acquire_at(path).ok().or_else(|| {
+            let resolved = self.exec_symlink_resolved(path)?;
+            self.exec_filesystem().acquire_at(&resolved).ok()
+        })?;
+        let identity = source.file_identity();
+        let bytes = source.read_all().ok()?;
+        Some((bytes, identity))
+    }
+
     /// Follow `path`'s trailing symlink chain through the LAYERED view, for the
     /// exec readers below.
     ///

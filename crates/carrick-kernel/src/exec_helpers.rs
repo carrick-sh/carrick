@@ -184,12 +184,21 @@ pub(crate) fn build_run_image_for(
     dispatcher: &SyscallDispatcher,
     options: RunImageBuildOptions,
 ) -> Result<crate::memory::AddressSpace, crate::memory::AddressSpaceError> {
+    let interp_identities: std::cell::RefCell<Vec<(String, carrick_vfs::InodeIdentity)>> =
+        std::cell::RefCell::new(Vec::new());
     let mut image = crate::memory::AddressSpace::load_elf_bytes_with_reader_for(
         bytes,
-        &|p| dispatcher.read_exec_file(p),
+        &|p| {
+            let (interp_bytes, id) = dispatcher.read_exec_file_with_identity(p)?;
+            interp_identities.borrow_mut().push((p.to_owned(), id));
+            Some(interp_bytes)
+        },
         options.machine,
     )?
     .with_vdso_auxv(options.vdso_enabled);
+    for (interp_path, id) in interp_identities.into_inner() {
+        image = image.with_file_identity(&interp_path, id.dev, id.ino);
+    }
     if let Some(base) = options.at_base {
         image = image.with_auxv_base(base);
     }

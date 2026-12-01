@@ -190,7 +190,7 @@ const NODE_OWNED: u64 = 1 << 63;
 const NODE_CUSTODY_BITS: u64 = 3 << 62;
 /// Bootstrap metadata only. Exhaustion is a capacity request, never Linux
 /// ENOMEM. Existing reservations can still be observed and retired.
-const VERSION: u64 = 11;
+const VERSION: u64 = 12;
 /// Nodes each root keeps for its host venue: enough for the net growth of
 /// any one host syscall's mirror (at most two straddler splits per edit
 /// boundary pair, demotion and placeholder included).
@@ -567,6 +567,11 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
             core::mem::size_of::<Root>() as u64,
             core::mem::size_of::<State>() as u64,
             core::mem::size_of::<Node>() as u64,
+            core::mem::size_of::<NodeData>() as u64,
+            core::mem::offset_of!(NodeData, height) as u64,
+            core::mem::offset_of!(NodeData, prot) as u64,
+            core::mem::offset_of!(NodeData, flags) as u64,
+            core::mem::offset_of!(NodeData, host_backing) as u64,
             core::mem::size_of::<NodePayload>() as u64,
             core::mem::offset_of!(State, prepared_head) as u64,
             core::mem::offset_of!(SharedReservations<Policy, Geometry>, prepared_sequence) as u64,

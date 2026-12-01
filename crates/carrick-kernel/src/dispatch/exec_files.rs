@@ -477,7 +477,7 @@ impl SyscallDispatcher {
 }
 
 impl ExecFilesystem {
-    fn acquire_at(&self, path: &str) -> std::io::Result<ExecSource> {
+    pub(super) fn acquire_at(&self, path: &str) -> std::io::Result<ExecSource> {
         use carrick_vfs::fs_backend::OverlayEntryKind;
 
         match self.rootfs.overlay.lookup_kind(path) {

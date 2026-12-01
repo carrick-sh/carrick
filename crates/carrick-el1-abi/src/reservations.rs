@@ -13,4 +13,4 @@ pub const EL1_RESERVATIONS_END: u64 = crate::EL1_COUNTERS_OFFSET + 0x8_0000;
 /// Protocol revision of the request/flag vocabulary below. Folded into
 /// [`crate::EL1_ABI_LAYOUT_HASH`]: an image that decodes `Move`, node flags or
 /// the request's `source` differently must not attach to this host.
-pub const RESERVATION_PROTOCOL_VERSION: u64 = 3;
+pub const RESERVATION_PROTOCOL_VERSION: u64 = 4;
