@@ -123,7 +123,7 @@ vm_free = [
   "carrick-runtime::runtime::tests::split_view_preserves_native_fault_entry_result",
   "carrick-runtime::vcpu_loop::binding::tests::classified_fault_default_loses_to_sibling_exit_group_and_settles",
   "carrick-runtime::vcpu_loop::signal::tests::{native_signal_owner_root_maperr_and_bus_checkpoint_then_default_terminates,native_signal_owner_without_fault_venue_terminates_and_clears_payload}",
-  "carrick-runtime::vcpu_loop::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
+  "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
   "carrick-runtime::vcpu_loop::zone::ipc_tests::native_ipc_epipe_admits_sigpipe_before_returning_errno_32",
   "carrick-sched-core::tests::{interrupt_parked_futex_wakes_single_entry_user_return_with_eintr,interrupt_parked_futex_preserves_a_resumed_waiters_new_timer}; carrick-el1-image compiled frame gate and carrick-xtask::el1_image_sysroot::image_build::frame_budget::tests (parser, combined chain rejection, oversized personality frame)",
   "carrick-signal-linux::fork_reset::tests::*",

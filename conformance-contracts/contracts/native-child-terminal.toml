@@ -98,7 +98,7 @@ vm_free = [
   "carrick-el1-linux::native_process_signals::tests::child_policy_reads_default_explicit_ignore_no_child_wait_and_blocked_caught",
   "carrick-kernel::kernel::continuation::ipc::tests::el1_ipc_sigpipe_after_partial_write_completes_exactly_once",
   "carrick-personality-linux::abi::thread::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control",
-  "carrick-runtime::vcpu_loop::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
+  "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
   "carrick-runtime::vcpu_loop::zone::ipc_tests::native_ipc_epipe_admits_sigpipe_before_returning_errno_32",
   "carrick-sched-core::tests::unplaceable_parent_host_handback_consumes_one_park",
   "carrick-el1-abi::refusal_census_tests::refusal_snapshot_preserves_caller_populations_without_changing_service_counts",

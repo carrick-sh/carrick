@@ -109,6 +109,7 @@ impl carrick_signal_linux::HostSignalGlue for SoftSignalGlue {
     }
 
     fn poke() {
+        #[cfg(not(target_os = "macos"))]
         carrick_hal::signal_pump::poke();
     }
 
@@ -1166,11 +1167,28 @@ where
         // under this PID, and its control slot's TID must agree with it.
         let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
             .ok_or_else(|| "soft root task has no namespace identity".to_owned())?;
+        let root_generation = if let Some(existing) =
+            root_ctx.thread().execution_state().generation()
+        {
+            SnapshotGeneration::from_raw(existing.raw())
+        } else {
+            let generation = root_ctx
+                .thread()
+                .publish_initial_task_state(carrick_kernel::kernel::objects::MigratableTaskState {
+                    cpu: engine
+                        .snapshot_task_state_from_live_executor()
+                        .map_err(|e| format!("snapshot soft root CPU state: {e}"))?,
+                    mm: root_ctx.shared().mm().id(),
+                    asid_generation: 1,
+                })
+                .map_err(|e| format!("publish soft root initial execution state: {e}"))?;
+            SnapshotGeneration::from_raw(generation.raw())
+        };
         if let Some(one) = NonZeroU64::new(1) {
             publish_current_task(
                 0,
                 El1TaskId::from_linux_tid(tid),
-                SnapshotGeneration::INITIAL,
+                root_generation,
                 file_table_id,
                 visible_pid,
                 false,
@@ -1254,11 +1272,13 @@ where
             Ok(())
         };
         drop(root_ctx);
-        let pump_kick = engine.kick_handle();
-        let _pump_wake =
+        #[cfg(not(target_os = "macos"))]
+        let _pump_wake = {
+            let pump_kick = engine.kick_handle();
             carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(move || {
                 carrick_hal::VcpuKick::kick(&pump_kick);
-            }));
+            }))
+        };
         let run = zone.and_then(|()| setup(&mut engine)).and_then(|()| {
             drive_single_process_syscalls(
                 &mut engine,
@@ -1832,6 +1852,7 @@ mod tests {
         carrick_signal_linux::clear_thread_pending();
         let _guard = SoftSignalGuard;
 
+        #[cfg(not(target_os = "macos"))]
         let _binding = carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(|| {}));
         SoftSignalGlue::install_kick_handler();
         SoftSignalGlue::poke();
