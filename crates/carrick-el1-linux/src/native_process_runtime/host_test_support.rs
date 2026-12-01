@@ -203,11 +203,9 @@ pub(super) fn run_service_published_hook(runtime: usize) {
 // against it. `cfg(test)` only: carrick-model is a dev-dependency, never a
 // product crate's dependency (#2822).
 #[cfg(test)]
-std::thread_local! {
-    static PARK_FOUND: std::cell::RefCell<
-        std::collections::BTreeMap<(u32, u64), carrick_model::service_park_view::Found>,
-    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-}
+static PARK_FOUND: std::sync::Mutex<
+    std::collections::BTreeMap<(usize, u32, u64), carrick_model::service_park_view::Found>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
 fn park_view<M: Clone, C: ProcessContext>(
@@ -242,11 +240,8 @@ fn park_view<M: Clone, C: ProcessContext>(
     }
 }
 
-/// Run the model's check at `stop` for `record`. At
-/// [`ParkStop::Cancelled`](carrick_model::service_park_view::ParkStop) the
-/// canceller holds the record's service queue while it reads, as every
-/// waker of that record does; every other stop runs on the lane that owns
-/// the record.
+/// Run the model's check at `stop` for `record` without acquiring extra
+/// object-wait locks or delivering completions.
 #[cfg(test)]
 pub(super) fn model_stop<M: Clone, C: ProcessContext>(
     stop: carrick_model::service_park_view::ParkStop,
@@ -254,37 +249,26 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
     record: RecordRef,
 ) {
     use carrick_model::service_park_view::{ParkStop, check_view};
-    let queue = (stop == ParkStop::Cancelled)
-        .then(|| carrick_sched_core::object_wait::ObjectWaitKey::native_service(record))
-        .flatten()
-        .and_then(|key| {
-            runtime
-                .zone
-                .object_wait(key, &carrick_sched_core::ShortLockSpin, &|owned| {
-                    crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
-                })
-                .ok()
-        });
     let view = park_view(runtime, record);
-    drop(queue);
-    let key = (record.id.raw(), record.incarnation);
+    let key = (
+        std::ptr::from_ref(runtime) as usize,
+        record.id.raw(),
+        record.incarnation,
+    );
+    let mut map = PARK_FOUND.lock().unwrap_or_else(|e| e.into_inner());
     if stop == ParkStop::Began {
-        PARK_FOUND.with(|found| found.borrow_mut().insert(key, view.found()));
+        map.insert(key, view.found());
     }
-    // The owner's state is compared while this service is live: once its
-    // row is discharged (or the record settles or retires) the next service
-    // captures its own.
-    let found = PARK_FOUND.with(|found| {
-        let mut found = found.borrow_mut();
-        if matches!(
-            stop,
-            ParkStop::Discharged | ParkStop::Settled | ParkStop::Retired { .. }
-        ) {
-            found.remove(&key)
-        } else {
-            found.get(&key).copied()
-        }
-    });
+    // Keep the owner's baseline across host-thread hops and reparks; drop it
+    // only when the record settles, retires, or discharges with no row left.
+    let found = if matches!(stop, ParkStop::Settled | ParkStop::Retired { .. })
+        || (stop == ParkStop::Discharged && view.row.is_none())
+    {
+        map.remove(&key)
+    } else {
+        map.get(&key).copied()
+    };
+    drop(map);
     // The known-answer switch (`scripts/mutants/p1-model.sh`, `P1_MODEL_KAT=1`):
     // drop the owner's baseline so the owner-untouched rows must go unseen.
     let found = found.filter(|_| std::env::var_os("CARRICK_P2_KAT_IGNORE_OWNER").is_none());
