@@ -571,7 +571,7 @@ pub const fn initial_table_grant_count(data_pages: usize) -> Option<usize> {
 
 /// Fixed physical base of the initial GDT (0x50_0000), immediately following the
 /// 1 MiB fixture process lane tables (0x30_0000..0x40_0000) and data (0x40_0000..0x50_0000).
-pub const GDT_BASE: u64 = 0x50_0000;
+pub const GDT_BASE: u64 = 0x70_0000;
 /// Fixed physical base of the shared PML4 page-table pool and initial boot root (0x60_0000).
 /// Fixed by contract across the hardware carrier, carrick-x86 bringup, and CPL0 supervisor:
 /// - Initial boot CR3 is 0x60_0000.
@@ -579,7 +579,7 @@ pub const GDT_BASE: u64 = 0x50_0000;
 ///   followed by fault structures (IDT, stubs, TSS, stack, records) spanning 0x7c_0000..0x81_0000.
 /// - Compile-time assertion `LAYOUT.gdt_base < LAYOUT.pml4_base` strictly prevents any future
 ///   image extent expansion from silently overlapping this fixed root pool.
-pub const PML4_BASE: u64 = 0x60_0000;
+pub const PML4_BASE: u64 = 0x80_0000;
 
 pub const LAYOUT: BringupLayout = BringupLayout {
     trampoline_base: IMAGE_GPA,
@@ -589,7 +589,7 @@ pub const LAYOUT: BringupLayout = BringupLayout {
 const _: () = {
     assert!(IMAGE_GPA.is_multiple_of(4096));
     assert!(IMAGE_SIZE.is_multiple_of(4096));
-    assert!(IMAGE_GPA + IMAGE_SIZE <= 0x30_0000);
+    assert!(IMAGE_GPA + IMAGE_SIZE <= 0x50_0000);
     assert!(IMAGE_GPA + IMAGE_SIZE <= LAYOUT.gdt_base);
     assert!(LAYOUT.gdt_base.is_multiple_of(4096));
     assert!(LAYOUT.gdt_base < LAYOUT.pml4_base);
@@ -8173,7 +8173,7 @@ mod cpl0_layout_tests {
     fn cpl0_supervisor_image_extent_ordering_alignment_and_nonoverlap() {
         assert_eq!(IMAGE_GPA, carrick_el1_abi::X86_CPL0_SUPERVISOR_IMAGE_GPA);
         assert_eq!(IMAGE_SIZE, carrick_el1_abi::X86_CPL0_SUPERVISOR_IMAGE_SIZE);
-        assert_eq!(IMAGE_SIZE, 0x20_0000); // 2 MiB
+        assert_eq!(IMAGE_SIZE, 0x40_0000); // 4 MiB
 
         // Page alignment for image and layout structures
         assert!(IMAGE_GPA.is_multiple_of(4096));
@@ -8961,7 +8961,7 @@ pub mod fixture_maps {
     use carrick_x86::cpl0_scheduler::*;
     use carrick_x86::interrupts::*;
 
-    pub const FIRST_ROOT: u64 = 0x60_0000;
+    pub const FIRST_ROOT: u64 = 0x80_0000;
     pub const PROGRESS_ZONE_GPA: u64 = (carrick_x86_cpl0_host::cpl0_boot::ALLOCATOR_GPA
         + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE)
         .next_multiple_of(0x20_0000);

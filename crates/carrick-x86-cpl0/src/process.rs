@@ -184,7 +184,9 @@ pub(super) fn admit_initial(
     use carrick_sched_core::ZoneTables;
     if binding.scheduler_witness.load(Ordering::Acquire) != crate::lifecycle::LIFECYCLE_LANE
         || process_mode()
-        || root != 0x30_0000
+        || root
+            != (carrick_el1_abi::X86_CPL0_SUPERVISOR_IMAGE_GPA
+                + carrick_el1_abi::X86_CPL0_SUPERVISOR_IMAGE_SIZE)
     {
         return false;
     }

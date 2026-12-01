@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn native_restore_rejects_invalid_iret_user_state() {
-        let root = RootGpa::page_aligned(FrameGpa::new(0x60_0000)).unwrap();
+        let root = RootGpa::page_aligned(FrameGpa::new(0x80_0000)).unwrap();
         let address = AddressContext {
             root,
             mm: MmGeneration::new(NonZeroU64::new(1).unwrap()),

@@ -66,7 +66,7 @@ fn fixture_edit_range(
         EditIntent, EditOwner, FrameGpa, GuestLen, KernelVa, MmuEditArch, RootGpa, TableWindow,
         UserRange, UserVa,
     };
-    let root = RootGpa::page_aligned(FrameGpa::new(0x60_0000))
+    let root = RootGpa::page_aligned(FrameGpa::new(0x80_0000))
         .ok_or(carrick_el1::isa::ArchError::Unbound)?;
     let mm_key = carrick_el1::isa::x86::context::current_cpu_binding()
         .and_then(|binding| {
@@ -173,7 +173,7 @@ impl carrick_el1::isa::x86::initial_mm::InitialFrameSource for InitialFrames {
     ) -> bool {
         let dest = grant.frame.raw();
         let from = source.raw();
-        if !((0xd0_0000..0xd1_0000).contains(&dest) || (0x40_0000..0x41_0000).contains(&dest))
+        if !((0xd0_0000..0xd1_0000).contains(&dest) || (0x60_0000..0x61_0000).contains(&dest))
             || !(0x10_000..0x11_000).contains(&from)
             || from + u64::from(len) > 0x11_000
             || u64::from(offset) + u64::from(len) > 4096
@@ -203,7 +203,7 @@ impl carrick_el1::isa::x86::initial_mm::InitialFrameSource for InitialFrames {
         bytes: &[u8],
     ) -> bool {
         let pa = grant.frame.raw();
-        if !((0xd0_0000..0xd1_0000).contains(&pa) || (0x40_0000..0x41_0000).contains(&pa))
+        if !((0xd0_0000..0xd1_0000).contains(&pa) || (0x60_0000..0x61_0000).contains(&pa))
             || usize::from(offset)
                 .checked_add(bytes.len())
                 .is_none_or(|end| end > 4096)
@@ -364,7 +364,7 @@ impl PersonalityAbi<carrick_el1::isa::x86::Kernel> for FixturePersonality {
         }
         if rax == 231
             && carrick_el1::isa::x86::hardware_live_root()
-                .is_ok_and(|root| matches!(root.address().raw(), 0xd3_0000 | 0x30_0000))
+                .is_ok_and(|root| matches!(root.address().raw(), 0xd3_0000 | 0x50_0000))
         {
             return Ok(FixtureCall::ObserveExitGroup);
         }
@@ -477,13 +477,13 @@ impl Personality for FixturePersonality {
                 let Ok(source_root) = carrick_el1::isa::x86::hardware_live_root() else {
                     fatal_error(frame);
                 };
-                if source_root.address().raw() != 0x60_0000 {
+                if source_root.address().raw() != 0x80_0000 {
                     fatal_error(frame);
                 }
                 let mut frames = if frame.rdx == 1 {
                     InitialFrames {
-                        next_table: 0x30_0000,
-                        next_data: 0x40_0000,
+                        next_table: 0x50_0000,
+                        next_data: 0x60_0000,
                     }
                 } else {
                     InitialFrames {
@@ -777,7 +777,7 @@ impl Personality for FixturePersonality {
                 let mut resolver =
                     unsafe { carrick_el1::fault::X86PreparedResolver::under_editor(one, &words) };
                 let published =
-                    resolver.commit_prepared(0x60_0000, 0x3_2000, 0x9_0000, LeafAccess::Read);
+                    resolver.commit_prepared(0x80_0000, 0x3_2000, 0x9_0000, LeafAccess::Read);
                 match published {
                     Ok(GuestPreparedCommit::Committed) => {}
                     Err(carrick_mmu_core::aarch64::GuestPreparedCommitError::RollbackFailed) => {
@@ -789,7 +789,7 @@ impl Personality for FixturePersonality {
                     }
                 }
                 let retry =
-                    resolver.commit_prepared(0x60_0000, 0x3_2000, 0x9_0000, LeafAccess::Read);
+                    resolver.commit_prepared(0x80_0000, 0x3_2000, 0x9_0000, LeafAccess::Read);
                 frame.rax = match retry {
                     Ok(GuestPreparedCommit::AlreadyResident) => 1,
                     Err(carrick_mmu_core::aarch64::GuestPreparedCommitError::RollbackFailed) => {
@@ -1408,7 +1408,7 @@ fn shared_large_cow_fault(counters: &Counters, task: &CurrentTask) -> bool {
         return false;
     }
     let words = fixture_initial_words();
-    let root = 0x60_0000;
+    let root = 0x80_0000;
     let directory = |va: u64| -> Option<u64> {
         let mut table = root;
         for shift in [39, 30] {
