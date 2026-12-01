@@ -1,5 +1,8 @@
 //! Fork names production roots and physically retained table capacity only.
-use crate::{El1MmHandle, PortalOperation, ReservationGeneration, ReservationMm};
+use crate::{
+    El1MmHandle, PortalOperation, PortalOwnerWait, PortalWaitCause, ReservationGeneration,
+    ReservationMm,
+};
 
 pub const MM_PORTAL_FORK_ESR: u64 = 0x4352_4d4d_464b_0004;
 pub const MM_PORTAL_FORK_FINISH_ESR: u64 = 0x4352_4d4d_4646_0004;
@@ -19,6 +22,7 @@ const PUBLISHED: u64 = 6;
 const FINISH: u64 = 7;
 const COMPLETED: u64 = 8;
 const READING: u64 = 9;
+pub(super) const FORK_WAIT_COMPLETED: u64 = 10;
 const REQUEST_WORDS: usize = 11;
 trait ForkRequestWire: Sized {
     fn encode(self) -> [u64; REQUEST_WORDS];
@@ -244,6 +248,42 @@ pub struct PortalForkTicket<'a> {
     settled: bool,
 }
 impl PortalForkTicket<'_> {
+    /// Consume the owner's wait receipt for this exact fork request.
+    pub fn take_owner_wait(&mut self) -> Option<PortalOwnerWait> {
+        if self.settled
+            || self.slot.state.load(Ordering::Acquire) != FORK_WAIT_COMPLETED
+            || self.slot.load_request()? != self.request
+        {
+            return None;
+        }
+        let operation = self.request.operation;
+        // SAFETY: the servicing owner validated this wait against the exact
+        // parent operation before publishing its cause and observed revision.
+        let wait = unsafe {
+            decode_owner_wait_receipt(
+                El1MmHandle::from_admitted_owner(
+                    operation.carrier,
+                    operation.mm,
+                    operation.incarnation,
+                ),
+                self.slot.completion[0].load(Ordering::Relaxed),
+                self.slot.completion[1].load(Ordering::Relaxed),
+            )
+        }?;
+        self.slot
+            .state
+            .compare_exchange(
+                FORK_WAIT_COMPLETED,
+                READING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        self.settled = true;
+        self.slot.state.store(IDLE, Ordering::Release);
+        Some(wait)
+    }
+
     pub fn take_completion(&mut self) -> Option<Result<PortalForkCompletion, u32>> {
         if self.settled
             || self.slot.state.load(Ordering::Acquire) != COMPLETED
@@ -314,6 +354,26 @@ impl PortalForkService<'_> {
         self.slot.state.store(PUBLISHED, Ordering::Release);
         Some(())
     }
+    /// A wait is a pre-publication outcome. Its handle is the request's
+    /// exact parent, so only cause and revision need space in the receipt.
+    pub fn complete_wait(&self, wait: PortalOwnerWait) -> bool {
+        let handle = wait.handle();
+        let operation = self.request.operation;
+        if self.slot.state.load(Ordering::Acquire) != SERVICING
+            || handle.carrier() != operation.carrier
+            || handle.mm() != operation.mm
+            || handle.incarnation() != operation.incarnation
+        {
+            return false;
+        }
+        self.slot.completion[0].store(wait.cause().encode(), Ordering::Relaxed);
+        self.slot.completion[1].store(wait.revision(), Ordering::Relaxed);
+        self.slot
+            .state
+            .store(FORK_WAIT_COMPLETED, Ordering::Release);
+        true
+    }
+
     pub fn complete(self, errno: u32) -> bool {
         if errno > 4095 {
             return false;
@@ -322,6 +382,21 @@ impl PortalForkService<'_> {
         self.slot.state.store(COMPLETED, Ordering::Release);
         true
     }
+}
+
+/// Decode the cause and observed revision of an authenticated owner receipt.
+/// The caller supplies the handle established by its portal exchange.
+///
+/// # Safety
+/// The caller must authenticate the receipt against `handle`. Its words must
+/// come from that owner's exact cause source, sampled before the failed probe.
+pub unsafe fn decode_owner_wait_receipt(
+    handle: El1MmHandle,
+    cause: u64,
+    revision: u64,
+) -> Option<PortalOwnerWait> {
+    let cause = PortalWaitCause::decode(cause)?;
+    Some(unsafe { PortalOwnerWait::from_owner(handle, cause, revision) })
 }
 
 #[cfg(test)]

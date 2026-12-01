@@ -2374,13 +2374,30 @@ fn fork_request(
     child: &Tables,
     supply: &Tables,
 ) -> carrick_el1_abi::PortalForkRequest {
+    let view = nodes(region);
+    let parent_root = region
+        .table()
+        .lock_el1_resolved_with_context(
+            spaces.find(parent.raw()).unwrap().index(),
+            parent,
+            &view,
+            0,
+        )
+        .unwrap();
+    fork_request_with_root(region, spaces, parent, parent_root, child_mm, child, supply)
+}
+
+fn fork_request_with_root(
+    region: &Region,
+    spaces: &AddressSpaces,
+    parent: ReservationMm,
+    mut parent_root: carrick_el1::memory::reservations::Reservations<'_>,
+    child_mm: u64,
+    child: &Tables,
+    supply: &Tables,
+) -> carrick_el1_abi::PortalForkRequest {
     let index = spaces
         .publish_closed(child_mm, child.base, child.base)
-        .unwrap();
-    let view = nodes(region);
-    let mut parent_root = region
-        .table()
-        .lock_el1_resolved(spaces.find(parent.raw()).unwrap().index(), parent, &view, 0)
         .unwrap();
     let operation = carrick_el1_abi::PortalOperation {
         carrier: NonZeroU64::new(1).unwrap(),
@@ -2700,6 +2717,180 @@ fn owner_fork_waits_for_a_bound_fault_selection_then_publishes() {
         parent_tables.words[1536].load(Ordering::Acquire)
     ));
     unpublished.abort(&portal, &words, 0).unwrap();
+}
+
+#[test]
+fn owner_fork_portal_preserves_bound_selection_wait_then_publishes() {
+    use carrick_aarch64::fork::ForkCustody;
+    use carrick_el1_abi::{
+        Aarch64ParkedContext, MmPortalSlots, PortalForkCustody, PortalForkRequest, PortalWaitCause,
+        PortalWaitEnrollment, TrapFrame,
+    };
+    use carrick_sched_core::object_wait::{OperationToken, OwnedObjectWakeEffects};
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    use carrick_sched_core::{BoundedSpin, Claim, ThreadIdentity, Waker};
+
+    struct ParentFrames;
+    impl ForkCustody for ParentFrames {
+        type Retention = ();
+
+        fn retain(
+            &self,
+            _: PortalForkRequest,
+            selected: PortalForkCustody,
+        ) -> Result<Option<()>, carrick_hal::TrapError> {
+            assert!(matches!(
+                selected,
+                PortalForkCustody::Frame { ipa: IPA, .. }
+            ));
+            Ok(Some(()))
+        }
+    }
+
+    let region = Region::new();
+    let zone = region.zone();
+    let spaces = &zone.spaces;
+    let parent = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), spaces, &view)
+        .with_zone(zone)
+        .unwrap();
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request_with_root(
+        &region,
+        spaces,
+        parent,
+        portal.root(parent, 0).unwrap(),
+        78,
+        &child,
+        &supply,
+    );
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let storage = carrick_test_support::TestEl1Region::zeroed();
+    // SAFETY: the slot is at its aligned offset within the retained zeroed ABI region.
+    let slots = unsafe {
+        &*storage
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    let slot = slots.fork(0).unwrap();
+    let mut unpublished = None;
+    let mut run = |mut frame: TrapFrame, effect: &mut dyn FnMut() -> bool| {
+        fork::serve_fork_slot(&mut frame, slot, |frame, service| {
+            let child = fork::publish_fork_service(frame, service, &portal, &words, || {
+                assert!(effect());
+            })?;
+            let completion = child.completion();
+            unpublished = Some(child);
+            Ok(completion)
+        });
+        Ok(frame)
+    };
+
+    let original = parent_tables.words[1536].load(Ordering::Acquire);
+    assert!(spaces.bind_selection(parent.raw()));
+    let handle = portal.admitted_handle(parent, 0).unwrap();
+    let observed = portal
+        .observe_wait(handle, PortalWaitCause::Selection)
+        .unwrap()
+        .unwrap();
+    let mut custody_exchanges = 0;
+    let result = carrick_aarch64::fork::prepare(request, slot, &ParentFrames, |frame, effect| {
+        run(frame, &mut || {
+            custody_exchanges += 1;
+            effect()
+        })
+    });
+    let wait = match result {
+        Err(carrick_hal::TrapError::OwnerForkWait(wait)) => wait,
+        Ok(Err(errno)) => panic!("a held selection returned errno {errno}; expected an owner wait"),
+        Ok(Ok(_)) => panic!("a fork published while a parent selection was still bound"),
+        Err(error) => panic!("a held selection returned {error}; expected an owner wait"),
+    };
+    assert_eq!(custody_exchanges, 1, "the wait settles after the physical exchange");
+    assert_eq!(wait, observed);
+    assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), original);
+    assert!(
+        !region
+            .table()
+            .admitted(spaces.find(78).unwrap().index(), request.child_mm)
+    );
+
+    let record = zone
+        .alloc_record(ThreadIdentity {
+            tid: 101,
+            serial: 1001,
+            mm: parent.raw(),
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 0,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    let record_ref = zone.record_ref(record);
+    let operation = OperationToken::new(701, 11).unwrap();
+    let operation_identity = operation.identity();
+    let mut delivered = None;
+    let complete = |owned: OwnedObjectWakeEffects<'_, Aarch64ParkedContext>| {
+        let _ = owned.defer_handbacks();
+    };
+    PortalWaitEnrollment::for_owner(zone, handle, wait)
+        .unwrap()
+        .park_host(record, operation, &complete)
+        .unwrap();
+    assert!(matches!(zone.record(record).claim(), Claim::Parked { .. }));
+
+    zone.release_bound_selection(
+        NonZeroU64::new(parent.raw()).unwrap(),
+        SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&|_, _, owned| complete(owned)),
+        },
+    )
+    .unwrap();
+    zone.take_completion_handbacks(&BoundedSpin(0), &mut |record| {
+        assert!(delivered.replace(record).is_none());
+    });
+    assert_eq!(delivered, Some(record_ref));
+    // SAFETY: this test owns the record and has received its host handback.
+    assert_eq!(
+        unsafe { zone.record(record).take_object_operation() }
+            .unwrap()
+            .identity(),
+        operation_identity
+    );
+    zone.free_record(record);
+
+    let released = portal
+        .observe_wait(handle, PortalWaitCause::Selection)
+        .unwrap()
+        .unwrap();
+    assert!(released.revision() > observed.revision());
+    let pending = carrick_aarch64::fork::prepare(request, slot, &ParentFrames, run)
+        .unwrap()
+        .unwrap();
+    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
+        parent_tables.words[1536].load(Ordering::Acquire)
+    ));
+    let receipt = pending
+        .finish(true, |frame, _| {
+            assert_eq!(slot.finish_request(), Some((request, true)));
+            let completion = unpublished.take().unwrap().commit(&portal, 0).unwrap();
+            assert!(slot.complete_finish_receipt(completion));
+            Ok(frame)
+        })
+        .unwrap();
+    assert_eq!(receipt.completion().child.mm(), request.child_mm);
 }
 
 /// #3408: the root's sparse mmap arena is reserved as tagged placeholders,

@@ -9206,9 +9206,14 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             .ok_or_else(|| TrapError::Hypervisor("owner Fork slot is invalid".into()))?;
         let pending = match crate::fork::prepare(fork, slot, physical.as_ref(), |frame, effect| {
             self.run_owner_fork_service(frame, effect)
-        })? {
-            Ok(pending) => pending,
-            Err(errno) => {
+        }) {
+            Ok(Ok(pending)) => pending,
+            Err(error @ TrapError::OwnerForkWait(_)) => {
+                physical.settle(false)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+            Ok(Err(errno)) => {
                 physical.settle(false)?;
                 return Err(TrapError::OwnerForkRefused {
                     errno: carrick_abi::LinuxErrno::new(i32::try_from(errno).map_err(|_| {

@@ -217,6 +217,9 @@ pub fn prepare<'a, C: ForkCustody + ?Sized>(
             }),
         }));
     }
+    if let Some(wait) = ticket.take_owner_wait() {
+        let _ = wait; return failure.map_or(Ok(Err(carrick_abi::LINUX_EAGAIN.get() as u32)), Err);
+    }
     let completion = ticket.take_completion().unwrap_or_else(|| {
         carrick_fatal::carrick_fatal!("aarch64::fork_cow", "owner Fork returned without prepared child or refusal; physical custody cannot be released");
     });
