@@ -60,9 +60,7 @@ use super::{
     TaskBindingDirectory, TaskBindingResolver, TaskLoadIdentity,
 };
 
-use super::super::signal_ingress_producer::{
-    HostIngressTarget, HostSignalIngressProducer, RingOwnerControl,
-};
+use super::super::signal_ingress_producer::{HostIngressTarget, HostSignalIngressProducer};
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
@@ -1272,7 +1270,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .physical
             .loaded_ring_owner_control(task)?
             .and_then(|owner| {
-                HostIngressTarget::for_ring_owner(&context, RingOwnerControl::retained(owner))
+                HostIngressTarget::for_ring_owner(
+                    &context,
+                    super::super::signal_ingress_producer::retained_ring_owner_control(owner),
+                )
             });
         let host_signal = Arc::clone(
             &self

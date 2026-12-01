@@ -25,6 +25,7 @@ carrick-host-jit = { path = "../carrick-host-jit" }
 carrick-kernel = { path = "../carrick-kernel" }
 carrick-mem = { path = "../carrick-mem" }
 carrick-mmu-core = { path = "../carrick-mmu-core" }
+carrick-signal-linux = { path = "../carrick-signal-linux" }
 carrick-softcpu-aarch64 = { path = "../carrick-softcpu-aarch64" }
 carrick-softmmu = { path = "../carrick-softmmu", features = ["std"] }
 carrick-vfs = { path = "../carrick-vfs" }
