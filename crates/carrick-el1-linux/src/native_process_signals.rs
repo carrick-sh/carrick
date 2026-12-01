@@ -588,7 +588,16 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
     ) -> bool {
-        self.default_terminating_deliverable(tid, blocked).is_some()
+        self.has_default_terminating_deliverable_with_init(tid, blocked, false)
+    }
+    pub fn has_default_terminating_deliverable_with_init(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        self.default_terminating_deliverable_with_init(tid, blocked, is_namespace_init)
+            .is_some()
     }
     /// Preserve the fatal signal selected at service cancellation even when
     /// another member consumes the pending entry before its ACK arrives.
@@ -596,6 +605,14 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         &self,
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
+    ) -> Option<Signal> {
+        self.default_terminating_deliverable_with_init(tid, blocked, false)
+    }
+    pub fn default_terminating_deliverable_with_init(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
     ) -> Option<Signal> {
         let resources = self.resources.lock();
         let present = resources
@@ -608,7 +625,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let Some(signal) = Signal::from_number(number) else {
                 break;
             };
-            if resources.actions.action(signal).disposition == Disposition::Default
+            let init_protected = is_namespace_init
+                && !resources.forced_faults.contains(&(tid, signal))
+                && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
+            if !init_protected
+                && resources.actions.action(signal).disposition == Disposition::Default
                 && matches!(
                     carrick_signal_core::policy::default_delivery(signal),
                     carrick_signal_core::policy::Delivery::Terminate { .. }
