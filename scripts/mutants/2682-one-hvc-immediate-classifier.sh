@@ -4,7 +4,8 @@
 #   H2: classify_hvc_syndrome (carrick-hal) omits the is_aarch64_hvc_exception check.
 #   H3: is_aarch64_syscall_exception (carrick-hal) accepts Unknown HVC immediates.
 #   H4: HostExitClass::from_hvf (carrick-el1-abi) diverges from classify_hvc_immediate on Kick.
-#   H5: carrick-vmm-hvf/src/trap.rs reverts vtimer kick check to is_aarch64_hvc_kick(.
+#   H5: carrick-vmm-hvf/src/trap.rs decodes vtimer kick via raw EC/ISS in run_to_exit_inner.
+#   H6: carrick-vmm-hvf/src/trap.rs decodes HVC kick via raw EC/ISS before classify_hvf_exception_route.
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel) || exit 2
 base_sha=$(git -C "$repo" rev-parse HEAD) || exit 2
@@ -41,8 +42,9 @@ mutate() {
         || classify_hvc_syndrome(syndrome) == Some(HvcImmediateKind::SyscallOrFault)'         '    is_aarch64_svc_exception(syndrome)
         || matches!(classify_hvc_syndrome(syndrome), Some(HvcImmediateKind::SyscallOrFault | HvcImmediateKind::Unknown(_)))' "$hal" ;;
     H4) replace '                HvcImmediateKind::Kick => Self::Kick,'         '                HvcImmediateKind::Kick => Self::Fault,' "$abi" ;;
-    H5) replace '                        && carrick_aarch64::mailbox::classify_hvc_syndrome(exit.exception.syndrome)
-                            == Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick))'         '                        && is_aarch64_hvc_kick(exit.exception.syndrome))' "$hvf" ;;
+    H5) replace '                    || class == carrick_el1_abi::HostExitClass::Kick'         '                    || (exit.reason == ExitReason::EXCEPTION && ((exit.exception.syndrome >> 26) == 0x16 && (exit.exception.syndrome & 0xffff) == 4))' "$hvf" ;;
+    H6) replace '            match classify_hvf_exception_route(exception.syndrome) {'         '            if (exception.syndrome >> 26) == 0x16 && (exception.syndrome & 0xffff) == 4 { return Ok(TrapOutcome::Kick); }
+            match classify_hvf_exception_route(exception.syndrome) {' "$hvf" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$repo" diff --quiet -- "$abi" "$hal" "$hvf"; then
@@ -52,7 +54,7 @@ mutate() {
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(H1 H2 H3 H4 H5); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(H1 H2 H3 H4 H5 H6); fi
 for m in "${mutants[@]}"; do
     if ! restore; then
         echo "error: restore before $m failed" >&2
@@ -64,7 +66,7 @@ for m in "${mutants[@]}"; do
     case $m in
     H1 | H2 | H4) (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib -- classify_hvc_syndrome_matches_canonical_immediates_and_exit_class hvc_immediates_classify_canonically) > "$log" 2>&1 ;;
     H3) (cd "$repo" && cargo test --locked -p carrick-hal --lib aarch64::tests) > "$log" 2>&1 ;;
-    H5) (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib hvf_trap_dispatch_has_no_independent_hvc_immediate_classifier) > "$log" 2>&1 ;;
+    H5 | H6) (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib hvf_trap_dispatch_has_no_independent_hvc_immediate_classifier) > "$log" 2>&1 ;;
     esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then

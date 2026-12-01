@@ -55,6 +55,27 @@ fn hvf_trap_dispatch_has_no_independent_hvc_immediate_classifier() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let hvf_trap = manifest_dir.join("../carrick-vmm-hvf/src/trap.rs");
     let source = std::fs::read_to_string(&hvf_trap).expect("read carrick-vmm-hvf/src/trap.rs");
+
+    // Inspect the production HVF run-loop and trap-dispatch section (from
+    // `fn run_to_exit_inner` through the end of production code before
+    // `mod frame_inventory_backend_tests`), with line comments stripped so
+    // raw EC/ISS decoding cannot sneak past.
+    let start = source
+        .find("fn run_to_exit_inner")
+        .expect("find run_to_exit_inner in carrick-vmm-hvf/src/trap.rs");
+    let end = source[start..]
+        .find("mod frame_inventory_backend_tests")
+        .map(|off| start + off)
+        .expect("find test module boundary in carrick-vmm-hvf/src/trap.rs");
+    let dispatch_code: String = source[start..end]
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+
     for forbidden in [
         "is_aarch64_hvc_fault(",
         "is_aarch64_hvc_idle(",
@@ -63,14 +84,27 @@ fn hvf_trap_dispatch_has_no_independent_hvc_immediate_classifier() {
         "is_aarch64_hvc_metadata_grant(",
         "is_aarch64_hvc_service(",
         "is_aarch64_hvc_exception(",
+        "AARCH64_HVC_",
+        "0x16",
+        "0X16",
+        "0xffff",
+        "0xFFFF",
+        "syndrome >> 26",
+        "aarch64_exception_class(",
     ] {
         assert!(
-            !source.contains(forbidden),
-            "carrick-vmm-hvf/src/trap.rs must not call {forbidden} directly; route through classify_hvc_syndrome"
+            !dispatch_code.contains(forbidden),
+            "carrick-vmm-hvf/src/trap.rs dispatch must not decode HVC EC/ISS independently ({forbidden}); route through classify_hvc_syndrome / HostExitClass::from_hvf"
         );
     }
-    assert!(
-        source.contains("classify_hvc_syndrome("),
-        "carrick-vmm-hvf/src/trap.rs must route HVC classification through classify_hvc_syndrome"
-    );
+    for required in [
+        "HostExitClass::from_hvf(",
+        "classify_hvf_exception_route(exception.syndrome)",
+        "classify_hvc_syndrome(",
+    ] {
+        assert!(
+            dispatch_code.contains(required),
+            "carrick-vmm-hvf/src/trap.rs dispatch must route through {required}"
+        );
+    }
 }

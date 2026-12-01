@@ -8285,9 +8285,7 @@ impl HvfInner {
             crate::probes::vcpu_run_exit(vcpu.id(), class.ordinal(), exit.exception.syndrome);
             crate::gic::note_vtimer_probe_exit(vcpu.id(), || {
                 exit.reason == ExitReason::CANCELED
-                    || (exit.reason == ExitReason::EXCEPTION
-                        && carrick_aarch64::mailbox::classify_hvc_syndrome(exit.exception.syndrome)
-                            == Some(carrick_aarch64::mailbox::HvcImmediateKind::Kick))
+                    || class == carrick_el1_abi::HostExitClass::Kick
                     || mailbox.leased_slot().is_some_and(|slot| {
                         carrick_el1_abi::peek_served_with_work(usize::from(slot.raw()))
                     })
