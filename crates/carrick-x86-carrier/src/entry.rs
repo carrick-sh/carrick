@@ -616,10 +616,11 @@ impl InitialWords {
     > {
         use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
         let in_grants = pa >= self.start && pa.checked_add(8).is_some_and(|end| end <= self.end);
+        let boot_pml4 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;
         let source_root = if self.start == 0xd0_0000 {
-            (0x60_0000..0x7c_0000).contains(&pa)
+            (boot_pml4..boot_pml4 + 0x1c_0000).contains(&pa)
         } else {
-            self.start >= 0x40_00000 && (0x60_0000..0x60_1000).contains(&pa)
+            self.start >= 0x40_00000 && (boot_pml4..boot_pml4 + 0x1000).contains(&pa)
         };
         let in_extent = self.extent.is_some_and(|license| {
             let word = carrick_guest_arch::FrameGpa::new(pa);

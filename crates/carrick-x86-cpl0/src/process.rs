@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 const PARENT_MM: u64 = 77;
 const CHILD_MM: u64 = 78;
-const CHILD_ROOT: u64 = 0x31_0000;
+const CHILD_ROOT: u64 = crate::fixture_personality::FIXTURE_TABLE_START + 0x1_0000;
 const CHILD_TABLE_BYTES: u64 = 0x4_0000;
 const PARENT_TABLE_BASE: u64 = CHILD_ROOT + CHILD_TABLE_BYTES;
 const PARENT_TABLE_BYTES: u64 = 0x1_0000;
@@ -351,25 +351,37 @@ pub(crate) fn publish_child_stack(
         return false;
     }
     let child_backing = carrick_mmu_core::x86::descriptor_txn::BackingIdentity {
-        frame_id: NonZeroU64::new(0x41_4000).unwrap_or(NonZeroU64::MIN),
-        mapping_id: NonZeroU64::new(0x41_4000).unwrap_or(NonZeroU64::MIN),
+        frame_id: NonZeroU64::new(crate::fixture_personality::FIXTURE_TABLE_START + 0x11_4000)
+            .unwrap_or(NonZeroU64::MIN),
+        mapping_id: NonZeroU64::new(crate::fixture_personality::FIXTURE_TABLE_START + 0x11_4000)
+            .unwrap_or(NonZeroU64::MIN),
         owner_generation: NonZeroU64::MIN,
         inventory_revision: NonZeroU64::MIN,
     };
     if SHARED_COW_POOL
-        .publish(CHILD_MM, 0x41_4000, child_backing)
+        .publish(
+            CHILD_MM,
+            crate::fixture_personality::FIXTURE_TABLE_START + 0x11_4000,
+            child_backing,
+        )
         .is_none()
     {
         return false;
     }
     let parent_backing = carrick_mmu_core::x86::descriptor_txn::BackingIdentity {
-        frame_id: NonZeroU64::new(0x41_8000).unwrap_or(NonZeroU64::MIN),
-        mapping_id: NonZeroU64::new(0x41_8000).unwrap_or(NonZeroU64::MIN),
+        frame_id: NonZeroU64::new(crate::fixture_personality::FIXTURE_TABLE_START + 0x11_8000)
+            .unwrap_or(NonZeroU64::MIN),
+        mapping_id: NonZeroU64::new(crate::fixture_personality::FIXTURE_TABLE_START + 0x11_8000)
+            .unwrap_or(NonZeroU64::MIN),
         owner_generation: NonZeroU64::MIN,
         inventory_revision: NonZeroU64::MIN,
     };
     SHARED_COW_POOL
-        .publish(PARENT_MM, 0x41_8000, parent_backing)
+        .publish(
+            PARENT_MM,
+            crate::fixture_personality::FIXTURE_TABLE_START + 0x11_8000,
+            parent_backing,
+        )
         .is_some()
 }
 

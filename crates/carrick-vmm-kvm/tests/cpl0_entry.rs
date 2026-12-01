@@ -161,7 +161,7 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
         assert_eq!(carrier.physical_slot_count(), 6);
         assert_eq!(
             carrier.retained_bytes(),
-            0xc0_0000
+            carrick_core_abi::X86_CPL0_METADATA_GPA as usize
                 + metadata_bytes
                 + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize
                 + carrick_vmm_kvm::cpl0_boot::FORK_LIFECYCLE_RESERVE_LEN as usize
