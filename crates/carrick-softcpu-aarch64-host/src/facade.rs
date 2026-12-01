@@ -2172,6 +2172,23 @@ impl<X: ExecuteBlock + Send> SoftAarch64Vcpu<X>
 where
     X::Error: core::fmt::Debug,
 {
+    /// Route a stopped EL0 vCPU through the EL1 native signal checkpoint.
+    pub fn enter_native_signal_checkpoint_el0(&mut self) -> Result<(), TrapError> {
+        let mailbox = self
+            .mailbox
+            .as_mut()
+            .ok_or_else(|| TrapError::Hypervisor("soft vCPU has no syscall mailbox".to_owned()))?;
+        mailbox
+            .publish_native_el0_signal_checkpoint()
+            .map_err(|e| {
+                TrapError::Hypervisor(format!("aarch64 syscall mailbox protocol error: {e:?}"))
+            })?;
+        carrick_aarch64::vmm::enter_native_signal_checkpoint_el0(
+            self,
+            carrick_guest_mem::GuestVa::new(carrick_mem::memory::LINUX_SYSCALL_MAILBOX_BASE),
+        )
+    }
+
     /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
     /// the exclusive monitor after it returns.
     fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {

@@ -1616,6 +1616,27 @@ pub fn enter_native_owner_cancel_el0<C: Aarch64Vcpu>(
     enter_native_fatal_frame(vcpu, mailbox, pc, pstate)
 }
 
+/// Enter the native signal checkpoint from an exact EL0 frame.
+pub fn enter_native_signal_checkpoint_el0<C: Aarch64Vcpu>(
+    vcpu: &mut C,
+    mailbox: carrick_guest_mem::GuestVa,
+) -> Result<(), TrapError> {
+    let pc = vcpu.get_reg(Reg::Pc)?;
+    let pstate = vcpu.get_reg(Reg::Pstate)?;
+    if pstate & 0xf != 0 {
+        return Err(TrapError::Hypervisor(
+            "native signal checkpoint requires an EL0 frame".into(),
+        ));
+    }
+    enter_native_hook_frame(
+        vcpu,
+        mailbox,
+        pc,
+        pstate,
+        carrick_mem::memory::el0_signal_hook_entry(),
+    )
+}
+
 /// A fault may stop directly at EL0 or after the fault HVC restored every
 /// user GPR and placed the user return frame in ELR_EL1/SPSR_EL1. Select that
 /// frame before entering fatal custody; the HVC PC is never a user resume PC.
@@ -1647,13 +1668,29 @@ fn enter_native_fatal_frame<C: Aarch64Vcpu>(
     pc: u64,
     pstate: u64,
 ) -> Result<(), TrapError> {
+    enter_native_hook_frame(
+        vcpu,
+        mailbox,
+        pc,
+        pstate,
+        carrick_mem::memory::native_owner_cancel_entry(),
+    )
+}
+
+fn enter_native_hook_frame<C: Aarch64Vcpu>(
+    vcpu: &mut C,
+    mailbox: carrick_guest_mem::GuestVa,
+    pc: u64,
+    pstate: u64,
+    entry_pc: u64,
+) -> Result<(), TrapError> {
     const EL1H_DAIF_MASKED: u64 = 0x3c5;
     for (reg, value) in [
         (Reg::ElrEl1, pc),
         (Reg::SpsrEl1, pstate),
         (Reg::SpEl1, mailbox.raw()),
         (Reg::Pstate, EL1H_DAIF_MASKED),
-        (Reg::Pc, carrick_mem::memory::native_owner_cancel_entry()),
+        (Reg::Pc, entry_pc),
     ] {
         vcpu.set_reg(reg, value)?;
     }

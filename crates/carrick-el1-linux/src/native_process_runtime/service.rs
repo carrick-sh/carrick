@@ -1568,6 +1568,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// operation the delivery held while its frame copy was parked. A record
     /// that cannot take it back is broken custody (`Stale`).
     #[inline(never)]
+    pub(crate) fn last_selected_forced_fault(&self) -> bool {
+        self.last_forced_fault
+    }
+
     pub(crate) fn is_namespace_init(&self) -> bool {
         let graph = self.runtime.graph.lock();
         graph

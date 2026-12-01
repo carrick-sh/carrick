@@ -5165,6 +5165,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             handoff: None,
             root_exit: None,
             run_failure: None,
+            last_forced_fault: false,
             #[cfg(test)]
             publication_wait_probe: None,
             #[cfg(test)]
@@ -5225,6 +5226,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             handoff: None,
             root_exit: None,
             run_failure: None,
+            last_forced_fault: false,
             #[cfg(test)]
             publication_wait_probe: None,
             #[cfg(test)]
@@ -5613,6 +5615,7 @@ pub struct NativeProcessEntry<
     handoff: Option<EntryHandoffReceipt<C>>,
     root_exit: Option<LinuxWaitStatus>,
     run_failure: Option<carrick_core_abi::NativeRunFailureCause>,
+    last_forced_fault: bool,
     #[cfg(test)]
     pub(crate) publication_wait_probe: Option<&'r (dyn Fn(u32) + Sync)>,
     #[cfg(test)]
@@ -13502,6 +13505,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Option<carrick_personality_linux::abi::signal::LinuxSiginfo>,
         carrick_signal_core::policy::Action,
     )> {
+        self.last_forced_fault = false;
         let graph = self.runtime.graph.lock();
         // An exiting member is never chosen for delivery; a process-directed
         // signal stays pending for a live sibling.
@@ -13509,10 +13513,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return None;
         }
         let row = graph.owner.task(self.key).ok()?;
-        row.native()
+        let (signal, info, action, forced) = row
+            .native()
             .resources()
             .signals()
-            .take_deliverable(self.record, blocked)
+            .take_deliverable_with_forced(self.record, blocked)?;
+        self.last_forced_fault = forced;
+        Some((signal, info, action))
     }
 }
 

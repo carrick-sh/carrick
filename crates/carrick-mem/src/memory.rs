@@ -5039,6 +5039,11 @@ pub const fn native_owner_cancel_entry() -> u64 {
     LINUX_EL1_VECTORS_BASE + NATIVE_OWNER_CANCEL_ENTRY_OFFSET as u64
 }
 
+/// Entry to the EL0 signal checkpoint hook (`SignalCheck`).
+pub const fn el0_signal_hook_entry() -> u64 {
+    LINUX_EL1_VECTORS_BASE + EL0_SIGNAL_HOOK_OFFSET as u64
+}
+
 /// The EL0 fault hook: the lower-EL sync slot branches here for every
 /// non-SVC exception (EC 0x20 instruction and EC 0x24 data aborts, and the
 /// BRK, step, undefined, alignment and FP classes, #1502), saving all

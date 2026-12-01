@@ -833,6 +833,16 @@ pub fn dispatch_irq(frame: &mut TrapFrame, counters: &Counters) -> Action {
         let current_tasks =
             unsafe { &*(EL1_CURRENT_TASKS_BASE as *const [CurrentTask; EL1_STACK_SLOTS as usize]) };
         let zone = unsafe { &*(EL1_ZONE_BASE as *const ZoneTables) };
+        #[cfg(target_arch = "aarch64")]
+        if frame.elr == 0
+            && !carrick_el1::isa::signal_ingress_guest().is_empty()
+            && let (Some(task), Some(slot)) = (
+                current_tasks.get(frame.slot as usize),
+                SlotId::from_index(frame.slot as usize),
+            )
+        {
+            super::aarch64_process::drain_idle_signal_ingress(zone, slot, task);
+        }
         dispatch_irq_with_regions(
             frame,
             counters,

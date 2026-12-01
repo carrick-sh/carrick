@@ -1264,6 +1264,23 @@ impl MailboxSlot {
         Ok(())
     }
 
+    pub fn publish_native_el0_signal_checkpoint(&mut self) -> Result<(), MailboxProtocolError> {
+        if self.export_task_continuation()?.is_some() {
+            return Err(MailboxProtocolError::UnexpectedState {
+                expected: MailboxState::Idle,
+                actual: self.state().load(core::sync::atomic::Ordering::Acquire),
+            });
+        }
+        // SAFETY: stopped host owns this idle slot; `return_value` is untouched.
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*self.host.as_ptr()).response_action),
+                MailboxResponseAction::NativeSignalCheckpointNoRestart.raw(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn publish_registers_prepared(&mut self) -> Result<(), MailboxProtocolError> {
         self.require_request_ready()?;
         // SAFETY: host owns `RequestReady` and leaves `return_value` untouched.

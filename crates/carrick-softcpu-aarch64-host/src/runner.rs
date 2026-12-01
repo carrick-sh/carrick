@@ -1472,6 +1472,15 @@ where
             }
             Ok(None) => {
                 syscall_turns += 1;
+                publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
+                if pre_ctx.thread().control_slot().native_signal_owner()
+                    && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
+                {
+                    engine
+                        .vcpu_mut()
+                        .enter_native_signal_checkpoint_el0()
+                        .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
+                }
                 continue;
             }
             Err(
