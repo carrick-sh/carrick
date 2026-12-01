@@ -75,6 +75,11 @@ impl RunControl {
         self.0.load(Ordering::Acquire) & (Self::KICK | Self::IRQ) != 0
     }
 
+    /// Whether a hand-off request is outstanding, without taking it.
+    pub fn handoff_requested(&self) -> bool {
+        self.pending(Self::HANDOFF)
+    }
+
     fn take(&self, mask: u8) -> bool {
         self.pending(mask) && self.0.fetch_and(!mask, Ordering::AcqRel) & mask != 0
     }

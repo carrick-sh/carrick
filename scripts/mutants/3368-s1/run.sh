@@ -13,7 +13,7 @@ LOG_DIR="${LOG_DIR:-${TMPDIR:-/tmp}/3368-s1-mutants}"
 mkdir -p "$LOG_DIR"
 
 restore() {
-    git checkout HEAD -- crates/
+    git checkout HEAD -- crates/ scripts/dtrace/soft-handoff-forced.d
 }
 trap restore EXIT
 
@@ -127,5 +127,7 @@ run_mutant M31 "$W14" "every hand-off must grant a fresh"
 run_mutant M32 "$W15" "waking from WFI must grant a fresh"
 run_mutant M33 "$W14" "hand-offs must not end run() via budget"
 run_mutant M34 "$W16" "facade.rs must emit carrick_kernel::probes::soft_handoff_forced"
+run_mutant M35 "$W14" "post-handoff epoch 2 ran"
+run_mutant M36 "$W16" "soft-handoff-forced.d must count carrick*:::soft-handoff-forced"
 # M23 and M24 die only on boot_probe's native-chain witnesses, which need
 # the aarch64 Linux host JIT: run them there with native-mutants.sh.

@@ -334,11 +334,34 @@ MUTANTS = {
     "M34": [
         (
             FACADE,
-            "                        carrick_kernel::probes::soft_handoff_forced(\n"
-            "                            self.seat.mpidr,\n"
-            "                            u64::from(self.tenure.deferred()),\n"
-            "                        );\n",
+            "                        carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred);\n",
             "",
+        )
+    ],
+    # #3409: skip tenure.acquire() ONLY on seat 0's second hand-off.
+    "M35": [
+        (
+            FACADE,
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n"
+            "                    self.tenure.acquire();\n"
+            "                }\n"
+            "                // The WFI retired.",
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n"
+            "                    if !(self.seat.mpidr & 0xff == 0 && self.handoffs.handoffs == 2) {\n"
+            "                        self.tenure.acquire();\n"
+            "                    }\n"
+            "                }\n"
+            "                // The WFI retired.",
+        )
+    ],
+    # #3409: DTrace script aggregates sum(0) instead of count().
+    "M36": [
+        (
+            "scripts/dtrace/soft-handoff-forced.d",
+            "    @by_seat[arg0, arg1] = count();\n"
+            "    @forced = count();\n",
+            "    @by_seat[arg0, arg1] = sum(0);\n"
+            "    @forced = sum(0);\n",
         )
     ],
 }
