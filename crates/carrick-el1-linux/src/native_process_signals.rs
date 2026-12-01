@@ -668,13 +668,14 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
     ) -> Option<(Signal, Option<T>, Action)> {
-        self.take_deliverable_with_forced(tid, blocked)
+        self.take_deliverable_with_forced(tid, blocked, false)
             .map(|(signal, info, action, _forced)| (signal, info, action))
     }
     pub fn take_deliverable_with_forced(
         &self,
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
+        is_namespace_init: bool,
     ) -> Option<(Signal, Option<T>, Action, bool)> {
         loop {
             let mut resources = self.resources.lock();
@@ -713,8 +714,13 @@ impl<'a, T> NativeProcessSignals<'a, T> {
             let action = resources.actions.action(signal);
             if action.disposition == Disposition::Ignore
                 || (action.disposition == Disposition::Default
-                    && carrick_signal_core::policy::default_delivery(signal)
-                        == carrick_signal_core::policy::Delivery::Ignore)
+                    && (carrick_signal_core::policy::default_delivery(signal)
+                        == carrick_signal_core::policy::Delivery::Ignore
+                        || (!forced
+                            && is_namespace_init
+                            && carrick_signal_core::policy::is_init_protected_default_signal(
+                                signal.number(),
+                            ))))
             {
                 continue;
             }

@@ -1293,8 +1293,9 @@ fn soft_root_ring_syscall_enters_the_process_once() {
         );
     }
 /// Host `SIGTERM` delivered through `kill(getpid(), SIGTERM)` interrupts a
-/// guest spinning in EL0, enters EL1 via `GIC_KICK_INTID`, runs the guest's
-/// `SIGTERM` handler (printing `T` to stdout), and lets the guest exit 0 (#3323, #3297).
+/// guest spinning in EL0, enters EL1 via `enter_native_signal_checkpoint_el0`,
+/// runs the guest's `SIGTERM` handler (printing `T` to stdout), and lets the
+/// guest exit 0 (#3323, #3297).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
@@ -1350,20 +1351,47 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     code.push(movz(8, NR_RT_SIGRETURN, 0));
     code.push(A64_SVC_0);
 
+    struct JoinGuard {
+        abort: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for JoinGuard {
+        fn drop(&mut self) {
+            self.abort.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action), (T_BYTE_OFFSET, b"T")]);
     let el1 = production_el1();
     let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-spin");
     config.el1_elf_override = Some(&el1);
+    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort_in_setup = Arc::clone(&abort);
+    let mut guard = JoinGuard {
+        abort,
+        handle: None,
+    };
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
-    let run = run_single_process_with_executor_and_setup(
+    let run_res = run_single_process_with_executor_and_setup(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
-        move |_engine| {
-            let counters = carrick_el1_abi::counters_host().ok_or("the carrier has no counters")?;
+        move |engine| {
+            let retained = engine
+                .vcpu()
+                .retain_el1_counters()
+                .ok_or("the carrier has no retained EL1 counters")?;
             *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
                 let deadline = Instant::now() + PARK_DEADLINE;
-                while counters.served[usize::from(NR_GETPID)].load(Ordering::Acquire) == 0 {
+                while retained.counters().served[usize::from(NR_GETPID)].load(Ordering::Acquire)
+                    == 0
+                {
+                    if abort_in_setup.load(Ordering::Acquire) {
+                        return;
+                    }
                     assert!(
                         Instant::now() < deadline,
                         "guest never completed rt_sigaction + getpid"
@@ -1377,11 +1405,10 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
             }));
             Ok(())
         },
-    )
-    .expect("spinning root must exit after host SIGTERM handler");
-    if let Some(thread) = host_thread.lock().unwrap().take() {
-        thread.join().expect("host sender thread joined");
-    }
+    );
+    guard.handle = host_thread.lock().unwrap().take();
+    drop(guard);
+    let run = run_res.expect("spinning root must exit after host SIGTERM handler");
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
     assert_eq!(run.terminating_fault, None);
@@ -1392,13 +1419,55 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
 
 /// PID 1 with `SIG_DFL` ignores host `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT`,
 /// proven by `SharedSignalIngressQueue::drain_generation` advancing for each while
-/// the guest remains parked in `FUTEX_WAIT` until `ETIMEDOUT` (#3323, #3297, #3321).
+/// the guest remains parked in untimed `FUTEX_WAIT`, before a caught `SIGUSR2` wakes
+/// the parked futex, runs its handler, and exits 0 (#3323, #3297, #3321).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     let _carrier_lock = lock_soft_carrier_test();
+    const SIGUSR2: u16 = 12;
+    const FUTEX_WORD_OFFSET: u64 = 0x100;
+    const HANDLER_WORD: usize = 0x800 / 4;
+    const RESTORER_WORD: usize = 0xc00 / 4;
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGUSR2, &action, NULL, 8); leave HUP/INT/QUIT/TERM at SIG_DFL.
+    code.push(movz(0, SIGUSR2, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    // futex(DATA_VA + FUTEX_WORD_OFFSET, FUTEX_WAIT_PRIVATE, 0, NULL, 0, 0)
+    code.extend(mov32(0, DATA_VA + FUTEX_WORD_OFFSET));
+    code.push(movz(1, FUTEX_WAIT_PRIVATE, 0));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 0, 0));
+    code.push(movz(4, 0, 0));
+    code.push(movz(5, 0, 0));
+    code.push(movz(8, NR_FUTEX, 0));
+    code.push(A64_SVC_0);
+    // After SIGUSR2 wakes the futex and runs the handler, exit(caught - SIGUSR2).
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(ldr(21, 9, 0));
+    code.push(sub_imm(0, 21, u32::from(SIGUSR2)));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(0, 9, 0));
+    code.push(A64_RET);
+    code.resize(RESTORER_WORD, A64_NOP);
+    code.push(movz(8, NR_RT_SIGRETURN, 0));
+    code.push(A64_SVC_0);
+
+    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action)]);
     let (run, _elapsed) = run(
-        &timed_wait_elf(Duration::from_millis(500)),
+        &elf,
         "/pid1-sig-dfl",
         Some(Box::new(|| {
             let queue = carrick_el1_abi::signal_ingress_host()
@@ -1418,6 +1487,10 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
+            // SAFETY: SIGUSR2 wakes the untimed parked futex and exits 0 via its handler.
+            unsafe {
+                assert_eq!(libc::kill(libc::getpid(), libc::SIGUSR2), 0);
+            }
         })),
     );
     carrick_signal_linux::clear_proc_pending();
@@ -1425,7 +1498,7 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert_eq!(
-        run.exit_code, LINUX_ETIMEDOUT,
-        "PID 1 SIG_DFL HUP/INT/QUIT/TERM must be ignored so futex timed wait returns ETIMEDOUT"
+        run.exit_code, 0,
+        "PID 1 SIG_DFL HUP/INT/QUIT/TERM must stay parked until SIGUSR2 wakes futex and exits 0"
     );
 }

@@ -1712,7 +1712,7 @@ where
 /// discarded, terminating ones end the process, and a stop signal, which has
 /// no job control here, fails the run closed.
 fn publish_soft_host_signals<X>(
-    engine: &SoftAarch64Engine<X>,
+    _engine: &SoftAarch64Engine<X>,
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
     external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
@@ -1721,19 +1721,16 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    use carrick_kernel::signal_ingress_producer::{HostIngressStep, HostIngressTarget};
+    use carrick_kernel::signal_ingress_producer::HostIngressTarget;
 
     let Some(queue) = carrick_el1_abi::signal_ingress_host() else {
         return Ok(());
     };
     let target = HostIngressTarget::from_context(context);
     let host_signal = Arc::clone(&dispatcher.host_signal);
-    let step = external_signals
+    let _ = external_signals
         .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
         .map_err(|error| format!("soft host signal ingress: {error:?}"))?;
-    if step == HostIngressStep::Published {
-        engine.kick_handle().raise_kick_sgi();
-    }
     Ok(())
 }
 

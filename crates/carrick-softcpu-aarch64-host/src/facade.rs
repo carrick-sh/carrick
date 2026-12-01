@@ -2079,6 +2079,27 @@ pub struct HandoffCensus {
 }
 
 /// Soft AArch64 vCPU implementing [`carrick_aarch64::Aarch64Vcpu`].
+/// Host handle retaining the soft carrier's stage-2 EL1 backing so atomic
+/// reads of [`carrick_el1_abi::Counters`] remain valid across early engine drop.
+pub struct RetainedEl1Counters {
+    _stage2: Arc<ExclusiveStage2>,
+    counters: NonNull<carrick_el1_abi::Counters>,
+}
+
+// SAFETY: `ExclusiveStage2` keeps the EL1 mapping alive for `Arc`'s lifetime,
+// and `Counters` exposes atomic fields for cross-thread reads.
+unsafe impl Send for RetainedEl1Counters {}
+unsafe impl Sync for RetainedEl1Counters {}
+
+impl RetainedEl1Counters {
+    /// Borrow the retained EL1 counters block.
+    #[must_use]
+    pub fn counters(&self) -> &carrick_el1_abi::Counters {
+        // SAFETY: `_stage2` keeps the backing mapped for `&self`'s lifetime.
+        unsafe { self.counters.as_ref() }
+    }
+}
+
 pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     cpu: CpuState,
     monitor: ExclusiveMonitor,
@@ -2172,6 +2193,22 @@ impl<X: ExecuteBlock + Send> SoftAarch64Vcpu<X>
 where
     X::Error: core::fmt::Debug,
 {
+    /// Retain the soft carrier's stage-2 EL1 backing to read counters safely.
+    #[must_use]
+    pub fn retain_el1_counters(&self) -> Option<RetainedEl1Counters> {
+        let ptr = carrick_el1_abi::get_el1_region_host_ptr();
+        if ptr == 0 {
+            return None;
+        }
+        let counters = NonNull::new(
+            (ptr + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize) as *mut carrick_el1_abi::Counters,
+        )?;
+        Some(RetainedEl1Counters {
+            _stage2: Arc::clone(&self.stage2),
+            counters,
+        })
+    }
+
     /// Route a stopped EL0 vCPU through the EL1 native signal checkpoint.
     pub fn enter_native_signal_checkpoint_el0(&mut self) -> Result<(), TrapError> {
         let mailbox = self
