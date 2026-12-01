@@ -1144,6 +1144,14 @@ where
         LINUX_EL1_KERNEL_SIZE as usize,
     ) {
         let ptr = el1_host_ptr as usize;
+        // SAFETY: `el1_host_ptr` backs the full writable EL1 region for `aperture_scope`,
+        // and no vCPU or host signal producer has accessed the ingress queue yet.
+        unsafe {
+            carrick_el1_abi::SharedSignalIngressQueue::initialize_at(
+                (ptr + carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET as usize)
+                    as *mut carrick_el1_abi::SharedSignalIngressQueue,
+            );
+        }
         record_el1_region_host_ptr(ptr);
         aperture_scope.el1_host_ptr = ptr;
         if let Some(ipc_backing) = &ipc {

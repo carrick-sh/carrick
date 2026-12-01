@@ -196,12 +196,12 @@ impl HostSignalIngressProducer {
         let Some(target) = target else {
             return Ok(HostIngressStep::Idle);
         };
-        let generation = queue
-            .issue_event_generation()
-            .ok_or(HostIngressError::EventGenerationExhausted)?;
         let Some(bridge_event) = take_bridge_signal(target.bridge_thread.raw()) else {
             return Ok(HostIngressStep::Idle);
         };
+        let generation = queue
+            .issue_event_generation()
+            .ok_or(HostIngressError::EventGenerationExhausted)?;
         let signum = bridge_event.signum;
         let signal =
             Signal::from_number(signum).ok_or(HostIngressError::InvalidBridgeSignal(signum))?;
