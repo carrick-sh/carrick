@@ -428,7 +428,7 @@ mod tests {
         edit.operation_generation = 9;
         edit.generation_paired = true;
         let edit_found = edit.found();
-        let mut parked_edit = edit.clone();
+        let mut parked_edit = edit;
         parked_edit.service_park = true;
         parked_edit.generation_paired = false;
         parked_edit.row = Some(RowView { link: true });
