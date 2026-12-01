@@ -16,7 +16,7 @@ use crate::emit::{EmitError, JitStage};
 use crate::mmu::{
     Cpl, CpuAccessMode, ExtentTable, FrameGpa, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK,
     SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory, SoftPageFault, SoftSeatError, SoftTlb,
-    SoftTlbStats, SoftVcpuSeat, SoftWalker, TranslatedTarget, is_canonical_va, translate_target_va,
+    SoftTlbStats, SoftVcpuSeat, SoftWalker, TranslatedTarget, is_canonical_va,
 };
 
 #[derive(Clone, Copy)]
@@ -32,6 +32,28 @@ struct ActiveInsn {
 type ActiveTranslateFn =
     unsafe fn(&mut SoftCpuContext, u64, SoftAccessKind) -> Result<TranslatedTarget, SoftPageFault>;
 
+enum ActiveMemOp {
+    CodePageWrite(carrick_softmmu::AuthenticatedGpa),
+    AcquireSplitLock,
+    ReleaseSplitLock,
+}
+
+type ActiveMemOpFn = unsafe fn(&mut SoftCpuContext, ActiveMemOp);
+
+unsafe fn mem_op_for_mem<M: SoftMmuMemory>(ctx: &mut SoftCpuContext, op: ActiveMemOp) {
+    let Some(mem_ptr) = ctx.active_mem_ptr else {
+        return;
+    };
+    let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
+    match op {
+        ActiveMemOp::CodePageWrite(frame) => {
+            let _ = mem.with_extents_mut(|extents| extents.on_code_page_write(frame, &mut []));
+        }
+        ActiveMemOp::AcquireSplitLock => mem.acquire_split_lock(),
+        ActiveMemOp::ReleaseSplitLock => mem.release_split_lock(),
+    }
+}
+
 /// Monomorphized [`ActiveTranslateFn`] adapter for any `M: SoftMmuMemory`.
 ///
 /// # Safety
@@ -44,7 +66,11 @@ unsafe fn translate_for_mem<M: SoftMmuMemory>(
 ) -> Result<TranslatedTarget, SoftPageFault> {
     let mem_ptr = ctx.active_mem_ptr.ok_or(SoftPageFault::new(va, 0))?;
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
-    translate_target_va(ctx, mem, va, kind)
+    let (target, code_frame) = crate::mmu::translate_target_va_with_code_frame(ctx, mem, va, kind)?;
+    if let Some(frame) = code_frame {
+        ctx.record_pending_code_write(frame);
+    }
+    Ok(target)
 }
 
 /// Architectural x86_64 general-purpose register indices in [`SoftCpuContext::gpr`].
@@ -437,6 +463,9 @@ pub struct SoftCpuContext {
     bounce_writeback: BounceWriteback,
     active_mem_ptr: Option<NonNull<()>>,
     active_translate_fn: Option<ActiveTranslateFn>,
+    active_mem_op_fn: Option<ActiveMemOpFn>,
+    pending_code_write_frames: [Option<carrick_softmmu::AuthenticatedGpa>; 2],
+    split_lock_held: bool,
     active_block_insns: Vec<ActiveInsn>,
     fp_leaves: HashMap<Vec<u8>, FpLeaf>,
     avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
@@ -625,6 +654,9 @@ impl SoftCpuContext {
             bounce_writeback: BounceWriteback::default(),
             active_mem_ptr: None,
             active_translate_fn: None,
+            active_mem_op_fn: None,
+            pending_code_write_frames: [None, None],
+            split_lock_held: false,
             active_block_insns: Vec::new(),
             fp_leaves: HashMap::new(),
             avx_leaves: HashMap::new(),
@@ -1061,8 +1093,11 @@ impl SoftCpuContext {
         struct Guard<'a>(&'a mut SoftCpuContext);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
+                self.0.release_split_lock_if_held();
+                self.0.pending_code_write_frames = [None, None];
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
+                self.0.active_mem_op_fn = None;
                 self.0.bounce_active = 0;
             }
         }
@@ -1070,8 +1105,11 @@ impl SoftCpuContext {
         self.entry_exec_addr = entry;
         self.exit_reason = 0;
         self.pending_exception = None;
+        self.pending_code_write_frames = [None, None];
+        self.split_lock_held = false;
         self.active_mem_ptr = Some(NonNull::from(mem).cast());
         self.active_translate_fn = Some(translate_for_mem::<M>);
+        self.active_mem_op_fn = Some(mem_op_for_mem::<M>);
         let guard = Guard(self);
         // SAFETY: the CPU owns entry and mem stays exclusively borrowed through return.
         unsafe { softcpu_enter_translated((guard.0 as *mut SoftCpuContext).cast()) }.map_err(
@@ -1204,20 +1242,28 @@ impl SoftCpuContext {
 
 #[inline]
 #[must_use]
-pub const fn pack_slow_path_meta(insn_off: u32, size: u8, kind: u8, align16: bool) -> u64 {
+pub const fn pack_slow_path_meta(
+    insn_off: u32,
+    size: u8,
+    kind: u8,
+    align16: bool,
+    locked: bool,
+) -> u64 {
     (insn_off as u64)
         | ((size as u64) << 32)
         | (((kind & 3) as u64) << 40)
         | (if align16 { 1u64 << 42 } else { 0 })
+        | (if locked { 1u64 << 43 } else { 0 })
 }
 
 #[inline]
-const fn unpack_slow_path_meta(meta: u64) -> (u32, usize, u8, bool) {
+const fn unpack_slow_path_meta(meta: u64) -> (u32, usize, u8, bool, bool) {
     (
         meta as u32,
         ((meta >> 32) & 0xff) as usize,
         ((meta >> 40) & 3) as u8,
         ((meta >> 42) & 1) != 0,
+        ((meta >> 43) & 1) != 0,
     )
 }
 
@@ -1250,6 +1296,54 @@ fn translate_or_record_target(
     }
 }
 
+impl SoftCpuContext {
+    fn record_pending_code_write(&mut self, frame: carrick_softmmu::AuthenticatedGpa) {
+        for slot in &mut self.pending_code_write_frames {
+            if *slot == Some(frame) {
+                return;
+            }
+            if slot.is_none() {
+                *slot = Some(frame);
+                return;
+            }
+        }
+    }
+
+    fn acquire_split_lock(&mut self) {
+        if !self.split_lock_held
+            && let Some(op) = self.active_mem_op_fn
+        {
+            // SAFETY: active_mem_ptr is valid for the active execute() call.
+            unsafe { op(self, ActiveMemOp::AcquireSplitLock) };
+            self.split_lock_held = true;
+        }
+    }
+
+    fn release_split_lock_if_held(&mut self) {
+        if self.split_lock_held {
+            self.split_lock_held = false;
+            if let Some(op) = self.active_mem_op_fn {
+                // SAFETY: active_mem_ptr is valid for the active execute() call.
+                unsafe { op(self, ActiveMemOp::ReleaseSplitLock) };
+            }
+        }
+    }
+
+    fn flush_pending_code_writes(&mut self) {
+        let frames = self.pending_code_write_frames;
+        self.pending_code_write_frames = [None, None];
+        if frames.iter().any(Option::is_some) {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if let Some(op) = self.active_mem_op_fn {
+                for frame in frames.into_iter().flatten() {
+                    // SAFETY: active_mem_ptr is valid for the active execute() call.
+                    unsafe { op(self, ActiveMemOp::CodePageWrite(frame)) };
+                }
+            }
+        }
+    }
+}
+
 fn translate_or_record_ram(
     ctx: &mut SoftCpuContext,
     va: u64,
@@ -1272,9 +1366,11 @@ extern "sysv64" fn softcpu_mem_slow_path(
     guest_va: u64,
     meta: u64,
 ) -> u64 {
-    let (insn_offset, size, access_code, align16) = unpack_slow_path_meta(meta);
+    let (insn_offset, size, access_code, align16, locked) = unpack_slow_path_meta(meta);
     let insn_va = ctx.block_start_va.wrapping_add(u64::from(insn_offset));
     ctx.bounce_active = 0;
+    ctx.pending_code_write_frames = [None, None];
+    ctx.release_split_lock_if_held();
 
     if size == 0 || size > ctx.bounce_buf.len() {
         record_exception(ctx, X86Exception::invalid_opcode(insn_va));
@@ -1395,6 +1491,9 @@ extern "sysv64" fn softcpu_mem_slow_path(
         }
     }
 
+    if locked && ctx.bounce_active == 1 {
+        ctx.acquire_split_lock();
+    }
     {
         // SAFETY: `read_ptrs.0` has `len0` valid bytes and `read_ptrs.1` has `len1` valid bytes.
         unsafe {
@@ -1420,6 +1519,8 @@ extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
             );
         }
         ctx.bounce_active = 0;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        ctx.release_split_lock_if_held();
     } else if ctx.bounce_active == 2 {
         let size = usize::from(ctx.lapic_mmio_size).min(8);
         let mut bytes = [0u8; 8];
@@ -1427,6 +1528,7 @@ extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
         ctx.lapic_mmio_write(ctx.lapic_mmio_offset, &bytes[..size]);
         ctx.bounce_active = 0;
     }
+    ctx.flush_pending_code_writes();
 }
 
 fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
@@ -2867,14 +2969,14 @@ mod tests {
         // below is live. Calls are synchronous, with no concurrent backing access,
         // and the context and translations are discarded before pages is dropped.
         unsafe impl SoftMmuMemory for Memory {
-            fn placement(&self) -> &LinearPlacement {
-                &self.0
+            fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+                f(&self.0)
             }
-            fn extents(&self) -> &ExtentTable {
-                &self.1
+            fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+                f(&self.1)
             }
-            fn extents_mut(&mut self) -> &mut ExtentTable {
-                &mut self.1
+            fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+                f(&mut self.1)
             }
         }
         #[repr(align(4096))]
@@ -2904,8 +3006,9 @@ mod tests {
         ctx.bounce_buf.fill(0xcc);
         ctx.active_mem_ptr = Some(NonNull::from(&mut memory).cast());
         ctx.active_translate_fn = Some(translate_for_mem::<Memory>);
+        ctx.active_mem_op_fn = Some(mem_op_for_mem::<Memory>);
         assert_ne!(
-            softcpu_mem_slow_path(&mut ctx, 0xff8, pack_slow_path_meta(0, 16, 1, false)),
+            softcpu_mem_slow_path(&mut ctx, 0xff8, pack_slow_path_meta(0, 16, 1, false, false)),
             0
         );
         ctx.bounce_buf[0] = 0xaa;
@@ -2958,13 +3061,13 @@ mod tests {
     // SAFETY: no placement or host pointer is ever returned; every memory method
     // panics. Register-only execution cannot obtain a dangling translation.
     unsafe impl SoftMmuMemory for NoMemory {
-        fn placement(&self) -> &crate::mmu::LinearPlacement {
+        fn with_placement<R>(&self, _: impl FnOnce(&crate::mmu::LinearPlacement) -> R) -> R {
             panic!("register-only fixture touched memory")
         }
-        fn extents(&self) -> &crate::mmu::ExtentTable {
+        fn with_extents<R>(&self, _: impl FnOnce(&crate::mmu::ExtentTable) -> R) -> R {
             panic!("register-only fixture touched memory")
         }
-        fn extents_mut(&mut self) -> &mut crate::mmu::ExtentTable {
+        fn with_extents_mut<R>(&mut self, _: impl FnOnce(&mut crate::mmu::ExtentTable) -> R) -> R {
             panic!("register-only fixture touched memory")
         }
     }

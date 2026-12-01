@@ -60,14 +60,14 @@ impl Memory {
 // SAFETY: owned initialized aligned storage remains alive and stationary;
 // execution and direct writes are synchronous with no concurrent references.
 unsafe impl SoftMmuMemory for Memory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
 }
 fn fixture() -> (SoftCpu, Memory) {
@@ -97,7 +97,7 @@ fn fixture() -> (SoftCpu, Memory) {
     assert!(std::is_x86_feature_detected!("movbe"));
     let mem = Memory::new();
     let mut cpu = SoftCpu::with_cpuid_view(
-        mem.extents(),
+        &mem.extents,
         Box::new(carrick_x86::GuestCpuidView::default()),
     )
     .unwrap();

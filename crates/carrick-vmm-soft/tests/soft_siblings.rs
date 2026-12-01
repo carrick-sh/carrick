@@ -1,0 +1,430 @@
+//! Sibling-vCPU, shared-view invalidation, and parallel multi-thread witnesses
+//! on the soft x86 carrier (#3386).
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#![allow(clippy::expect_used, clippy::panic)]
+
+use carrick_guest_arch::FrameGpa;
+use carrick_guest_mem::GuestMemory as _;
+use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
+use carrick_hal::{VcpuExit, VcpuKick as _};
+use carrick_kernel::dispatch::{DispatchOutcome, StdioReadiness, SyscallDispatcher};
+use carrick_kernel::kernel::KernelContext;
+use carrick_vmm_soft::carrier::soft_cpuid_for;
+use carrick_vmm_soft::{SoftBootImage, SoftCarrier, SoftKick, publish_worker_backings};
+use carrick_x86_cpl0_host::carrier_cpu::CarrierRunExit;
+use carrick_x86_cpl0_host::cpl0_boot::{
+    Cpl0BootCarrier, InitialReservationLimits, KernelEntry, PhysicalProcessExit, USER_CODE,
+    initial_extent_bytes_for, load_guest_mm,
+};
+use carrick_x86_cpl0_host::host_readiness::{
+    BoundHostFds, HostReadinessStep, ReadinessCrossing, ReadinessWait, StdioBinding,
+    sample_host_readiness,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+mod common;
+#[path = "../../carrick-cli/tests/fixtures/x86_process_entry.rs"]
+mod x86_process_entry;
+use common::{bind_issued_root, inventory, static_elf};
+
+const FIXTURE: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_FIXTURE_IMAGE"));
+const PRODUCTION: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_IMAGE"));
+const FIXTURE_MAX_BLOCKS: u64 = 1_000;
+const MAX_BLOCKS: u64 = 8_000_000;
+const MAX_EXITS: usize = 512;
+const EXIT_SEVEN: &[u8] = &[
+    0xbf, 7, 0, 0, 0, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
+#[test]
+fn two_views_one_host_write_retranslates_both() {
+    let program = [0xb8, 7, 0, 0, 0, 0xe7, 0x80, 0xeb, 0xf7];
+    let mut carrier = SoftCarrier::boot(
+        inventory(),
+        SoftBootImage {
+            elf: FIXTURE,
+            programs: [&program, EXIT_SEVEN],
+            initial_extent_bytes: None,
+            fixture_image: true,
+            ipc: None,
+        },
+        FIXTURE_MAX_BLOCKS,
+    )
+    .expect("soft fixture boot");
+    for cpu in [0, 1] {
+        carrier
+            .enter_kernel(
+                cpu,
+                KernelEntry {
+                    rip: USER_CODE,
+                    rdi: 0,
+                    rsp: 0,
+                    gs_base: 0,
+                },
+            )
+            .expect("enter fixture code at CPL0");
+        let exit = carrier.run_cpu(cpu).expect("cpu exit");
+        assert!(
+            matches!(&exit, VcpuExit::IoOut { port: 0x80, data } if data.as_slice() == 7u32.to_le_bytes()),
+            "cpu {cpu} expected 7"
+        );
+    }
+    carrier
+        .custody_mut()
+        .memory_mut()
+        .write(FrameGpa::new(USER_CODE + 1), &[9])
+        .expect("stopped physical write");
+    for cpu in [0, 1] {
+        let exit = carrier.run_cpu(cpu).expect("cpu exit after write");
+        assert!(
+            matches!(&exit, VcpuExit::IoOut { port: 0x80, data } if data.as_slice() == 9u32.to_le_bytes()),
+            "cpu {cpu} expected 9 after host write"
+        );
+    }
+}
+
+#[test]
+fn per_seat_apic_id_and_per_seat_kick() {
+    let apic0 = (soft_cpuid_for(0).cpuid(1, 0).ebx >> 24) & 0xff;
+    let apic1 = (soft_cpuid_for(1).cpuid(1, 0).ebx >> 24) & 0xff;
+    assert_eq!(apic0, 0);
+    assert_eq!(apic1, 1);
+
+    // Guest parks slot 0 in SYS_nanosleep(5s) inside the zone.
+    let park_code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x10, // sub rsp, 16
+        0x48, 0xc7, 0x04, 0x24, 5, 0, 0, 0, // mov qword [rsp], 5 (tv_sec)
+        0x48, 0xc7, 0x44, 0x24, 0x08, 0, 0, 0, 0, // mov qword [rsp+8], 0 (tv_nsec)
+        0x48, 0x89, 0xe7, // mov rdi, rsp
+        0x31, 0xf6, // xor esi, esi
+        0xb8, 35, 0, 0, 0, // mov eax, 35 (nanosleep)
+        0x0f, 0x05, // syscall
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, 231 (exit_group)
+        0x0f, 0x05, // syscall
+        0x0f, 0x0b, // ud2
+    ];
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let carrier = boot_initial_mm(&static_elf(park_code), &dispatcher, &root).expect("initial MM");
+    assert_eq!(carrier.cpu_count(), 2);
+
+    let (root_state, factory) = carrier
+        .into_worker_parts()
+        .expect("worker hand-off")
+        .into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut slot0 = factory.claim(0).expect("slot 0 lease");
+    let task = root_state.binding().task();
+    slot0.cpu_mut().load(root_state).expect("load root");
+    let mut slot1 = factory.claim(1).expect("slot 1 lease");
+    let kick0 = SoftKick::default();
+    let kick1 = SoftKick::default();
+    slot0
+        .arm_loaded_kick(task, &kick0)
+        .expect("arm slot 0 kick");
+    slot1.arm_idle_kick(&kick1).expect("arm slot 1 kick");
+
+    let slot0_exited = Arc::new(AtomicBool::new(false));
+    let slot0_exited_bg = Arc::clone(&slot0_exited);
+    let h0 = std::thread::spawn(move || {
+        let res = slot0.fixture_run_loaded(task);
+        slot0_exited_bg.store(true, Ordering::Release);
+        res
+    });
+    let h1 = std::thread::spawn(move || {
+        let r = slot1.run_idle_peer();
+        if let Ok(CarrierRunExit::FaultDoorbellWord(w)) = r {
+            let rec = slot1.capture_idle_peer_fault_record(w);
+            panic!("slot1 fault: {rec:?}");
+        }
+        r
+    });
+
+    assert!(
+        kick1.wait_until_parked(Duration::from_secs(5)),
+        "slot 1 did not park in HLT"
+    );
+    kick1.kick();
+    let exit1 = h1.join().expect("slot 1 thread");
+    assert!(
+        matches!(exit1, Ok(CarrierRunExit::Kick)),
+        "expected slot 1 kick exit"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !slot0_exited.load(Ordering::Acquire),
+        "kicking slot 1 must not wake slot 0"
+    );
+
+    kick0.kick();
+    let exit0 = h0.join().expect("slot 0 thread").expect("slot 0 run");
+    assert!(
+        matches!(exit0.exit, CarrierRunExit::Kick),
+        "expected slot 0 kick exit, got {:?}",
+        exit0.exit
+    );
+}
+
+fn boot_initial_mm(
+    elf: &[u8],
+    dispatcher: &SyscallDispatcher,
+    root: &KernelContext,
+) -> Result<SoftCarrier, String> {
+    let program = carrick_mem::elf::ElfProgram::load(elf, 62, &|_| None)
+        .map_err(|error| format!("setup: user ELF {error:?}"))?;
+    let image = carrick_mem::x86_initial_image::prepare_x86_elf(&program)
+        .map_err(|error| format!("setup: user ELF image {error:?}"))?;
+    let extent = initial_extent_bytes_for(&image, &[], &[]).map_err(|error| error.to_string())?;
+    let ipc = carrick_kernel::kernel::continuation::ipc::host_window_backing(dispatcher);
+    let mut carrier = SoftCarrier::boot(
+        inventory(),
+        SoftBootImage {
+            elf: PRODUCTION,
+            programs: [&[], &[]],
+            initial_extent_bytes: Some(extent),
+            fixture_image: false,
+            ipc,
+        },
+        MAX_BLOCKS,
+    )
+    .map_err(|error| format!("setup: {error}"))?;
+    bind_issued_root(&mut carrier, root).map_err(|error| format!("setup: {error}"))?;
+    load_guest_mm(
+        &mut carrier,
+        &image,
+        &[],
+        &[],
+        InitialReservationLimits::UNLIMITED,
+    )
+    .map_err(|error| format!("initial-MM admission: {error}"))?;
+    Ok(carrier)
+}
+
+#[test]
+fn two_threads_execute_in_parallel_on_soft_x86() {
+    let (exit_code, stdout) = run_production_c_fixture("tests/fixtures/soft_two_threads.c");
+    assert_eq!(exit_code, Some(7));
+    assert_eq!(stdout, b"ok");
+}
+
+#[test]
+fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
+    let (exit_code, _) = run_production_c_fixture("tests/fixtures/soft_code_gen_race.c");
+    assert_eq!(exit_code, Some(7));
+}
+
+fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_source);
+    let output = std::path::Path::new(env!("OUT_DIR")).join(format!(
+        "soft-fixture-{}-{}",
+        std::process::id(),
+        rel_source.replace("/", "_")
+    ));
+    x86_process_entry::compile_static_fixture(&source, &output, &["-nostdlib"]);
+    let elf = std::fs::read(&output).expect("read compiled threads fixture");
+    std::fs::remove_file(&output).expect("remove compiled threads fixture");
+
+    let mut dispatcher = SyscallDispatcher::default();
+    let reporter = carrick_kernel::compat::CompatReporter::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let carrier = boot_initial_mm(&elf, &dispatcher, &root).expect("initial MM");
+    let parts = carrier.into_worker_parts().expect("worker hand-off");
+    let (root_state, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let factory = Arc::new(factory);
+
+    let mut peer = factory.claim(1).expect("peer CPU claim");
+    let peer_kick = SoftKick::default();
+    peer.arm_idle_kick(&peer_kick).expect("arm peer kick");
+    let done = Arc::new(AtomicBool::new(false));
+    let done_peer = Arc::clone(&done);
+    let factory_peer = Arc::clone(&factory);
+    let kernel_peer = root.kernel();
+    let mut exit_code = None;
+    std::thread::scope(|scope| {
+        let peer_handle = scope.spawn(move || -> Result<(), String> {
+            while !done_peer.load(Ordering::Acquire) {
+                match peer
+                    .run_idle_peer()
+                    .map_err(|error| format!("peer run: {error}"))?
+                {
+                    CarrierRunExit::Kick => continue,
+                    exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                        let _ = peer
+                            .service_idle_peer_doorbell_with_host_file(
+                                &exit,
+                                |served, doorbell| {
+                                    carrick_kernel::el1_delegation::settle_host_work_boundary(
+                                        kernel_peer,
+                                        served,
+                                        doorbell,
+                                    );
+                                },
+                                &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
+                                &mut |_, _| Err(carrick_abi::LINUX_ENOSYS),
+                            )
+                            .map_err(|error| format!("peer doorbell: {error}"))?;
+                        publish_worker_backings(&factory_peer)
+                            .map_err(|error| format!("peer slot publication: {error}"))?;
+                    }
+                    other => return Err(format!("unexpected peer exit {other:?}")),
+                }
+            }
+            Ok(())
+        });
+
+        let mut lease = factory.claim(0).expect("root CPU claim");
+        let task = root_state.binding().task();
+        lease.cpu_mut().load(root_state).expect("root load");
+        let host_fds = BoundHostFds::from_stdio([0, 1, 2].map(|fd| {
+            dispatcher
+                .stdio_readiness(fd)
+                .map(|readiness| match readiness {
+                    StdioReadiness::AlwaysWritable => StdioBinding::AlwaysWritable,
+                    StdioReadiness::Host(fd) => StdioBinding::Host(fd),
+                })
+        }))
+        .expect("stdio readiness");
+
+        for _ in 0..MAX_EXITS {
+            let stopped = lease.fixture_run_loaded(task).expect("root run");
+            match stopped.exit {
+                CarrierRunExit::SyscallTrap => {
+                    let (value, token) = lease
+                        .capture_forward(task, |venue, frame| {
+                            let now = Instant::now();
+                            match ReadinessCrossing::decode(frame, || now).map_err(|e| {
+                                carrick_x86_cpl0_host::cpl0_boot::fail(e.to_string())
+                            })? {
+                                ReadinessCrossing::Other => {}
+                                ReadinessCrossing::Refused(errno) => {
+                                    return Ok((frame.rax, errno.guest_retval()));
+                                }
+                                ReadinessCrossing::Request(request) => {
+                                    return match sample_host_readiness(venue, &request, &host_fds)
+                                        .map_err(|e| {
+                                        carrick_x86_cpl0_host::cpl0_boot::fail(e.to_string())
+                                    })? {
+                                        HostReadinessStep::Ready(value) => Ok((frame.rax, value)),
+                                        HostReadinessStep::Wait(_) => match request.wait(now) {
+                                            ReadinessWait::Expired => Ok((frame.rax, 0)),
+                                            ReadinessWait::Until(t) => {
+                                                Err(carrick_x86_cpl0_host::cpl0_boot::fail(
+                                                    format!("unserved host readiness wait {t:?}"),
+                                                ))
+                                            }
+                                        },
+                                    };
+                                }
+                            }
+                            if frame.rax == carrick_el1_abi::HostObjectWriteCrossing::NUMBER
+                                && frame.rcx == carrick_el1_abi::HostObjectWriteCrossing::FRAME_TAG
+                            {
+                                let object = carrick_el1_abi::HostObjectBinding::from_encoded(
+                                    frame.rdi as u32,
+                                )
+                                .and_then(carrick_el1_abi::HostObjectBinding::stdio_fd)
+                                .filter(|fd| *fd == 1 || *fd == 2)
+                                .ok_or_else(|| {
+                                    carrick_x86_cpl0_host::cpl0_boot::fail(format!(
+                                        "unserved host object write {:#x}",
+                                        frame.rdi
+                                    ))
+                                })?;
+                                let bytes = venue
+                                    .read_bytes_prefix(frame.rsi, frame.rdx as usize)
+                                    .map_err(|error| {
+                                        carrick_x86_cpl0_host::cpl0_boot::fail(error.to_string())
+                                    })?;
+                                return Ok((
+                                    frame.rax,
+                                    dispatcher.forward_stdio_bytes(object, &bytes),
+                                ));
+                            }
+                            let syscall = carrick_guest_mem::X8664SyscallFrame {
+                                rax: frame.rax,
+                                rdi: frame.rdi,
+                                rsi: frame.rsi,
+                                rdx: frame.rdx,
+                                r10: frame.r10,
+                                r8: frame.r8,
+                                r9: frame.r9,
+                            };
+                            let SyscallNorm::Plain(raw) =
+                                X8664GuestArch::normalize_syscall(&syscall)
+                            else {
+                                return Err(carrick_x86_cpl0_host::cpl0_boot::fail(
+                                    "unserved arch_prctl forward".to_owned(),
+                                ));
+                            };
+                            let request = carrick_kernel::dispatch::SyscallRequest::from_raw(raw)
+                                .with_current_guest_sp(Some(frame.rsp));
+                            let outcome = dispatcher
+                                .dispatch(&root, request, venue, &reporter)
+                                .map_err(|error| {
+                                    carrick_x86_cpl0_host::cpl0_boot::fail(error.to_string())
+                                })?;
+                            Ok(match outcome {
+                                DispatchOutcome::Returned { value } => (frame.rax, value),
+                                DispatchOutcome::Errno { errno } => {
+                                    (frame.rax, errno.guest_retval())
+                                }
+                                other => {
+                                    return Err(carrick_x86_cpl0_host::cpl0_boot::fail(format!(
+                                        "unserved forward outcome {other:?}"
+                                    )));
+                                }
+                            })
+                        })
+                        .expect("forward capture");
+                    lease
+                        .complete_forward(task, token, value.1)
+                        .expect("forward completion");
+                }
+                CarrierRunExit::PhysicalDoorbell { .. } => {
+                    let kernel = root.kernel();
+                    let status = lease
+                        .service_physical_doorbell_with_host_file(
+                            task,
+                            &stopped.exit,
+                            |served, doorbell| {
+                                carrick_kernel::el1_delegation::settle_host_work_boundary(
+                                    kernel, served, doorbell,
+                                );
+                            },
+                            &mut |caller, record| {
+                                dispatcher
+                                    .serve_native_host_file_for(
+                                        record,
+                                        caller.executable,
+                                        caller.birth.record,
+                                    )
+                                    .map(|reply| reply.into_reply())
+                                    .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)
+                            },
+                            &mut |_, _| Err(carrick_abi::LINUX_ENOSYS),
+                        )
+                        .expect("doorbell");
+                    match status {
+                        None => publish_worker_backings(&factory).expect("slot publication"),
+                        Some(PhysicalProcessExit::Exited(status)) => {
+                            exit_code = Some(status.code() as i32);
+                            break;
+                        }
+                        Some(PhysicalProcessExit::RunFailed(cause)) => {
+                            panic!("run failed {cause}");
+                        }
+                    }
+                }
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected root exit {other:?}"),
+            }
+        }
+        done.store(true, Ordering::Release);
+        peer_kick.kick();
+        peer_handle.join().expect("peer thread").expect("peer ok");
+    });
+    (exit_code, dispatcher.stdout().to_vec())
+}

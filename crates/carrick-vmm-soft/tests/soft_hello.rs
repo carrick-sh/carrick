@@ -411,7 +411,7 @@ fn production_ring_runs_static_hello_to_exit_on_soft_cpu() {
 }
 
 #[test]
-fn production_soft_worker_refuses_peer_entry() {
+fn production_soft_worker_enters_and_kicks_peer() {
     let dispatcher = SyscallDispatcher::default();
     let root = dispatcher.capture_one_task_context().expect("issued root");
     let carrier = boot_initial_mm(&static_elf(HELLO), &dispatcher, &root).expect("initial MM");
@@ -420,10 +420,13 @@ fn production_soft_worker_refuses_peer_entry() {
         .expect("worker hand-off")
         .into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let mut peer = factory.claim(1).expect("peer lease");
+    let kick = carrick_vmm_soft::SoftKick::default();
+    peer.arm_idle_kick(&kick).expect("arm peer kick");
+    carrick_hal::VcpuKick::kick(&kick);
     let entry = peer.run_idle_peer();
     assert!(
-        matches!(entry, Err(carrick_hal::TrapError::UnsupportedPlatform)),
-        "the unconfigured soft peer reached guest entry: {entry:?}"
+        matches!(entry, Ok(CarrierRunExit::Kick)),
+        "expected kicked peer exit, got {entry:?}"
     );
 }
 

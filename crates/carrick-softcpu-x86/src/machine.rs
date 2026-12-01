@@ -68,7 +68,7 @@ pub struct SoftMachine<M: SoftMmuMemory> {
 impl<M: SoftMmuMemory> SoftMachine<M> {
     /// Create a [`SoftMachine`] seated in `mem.extents()` with `cpuid`.
     pub fn new(mem: M, cpuid: Box<dyn CpuidAuthority>) -> Result<Self, SoftCpuNewError> {
-        let cpu = SoftCpu::with_cpuid_view(mem.extents(), cpuid)?;
+        let cpu = mem.with_extents(|extents| SoftCpu::with_cpuid_view(extents, cpuid))?;
         Ok(Self {
             cpu,
             mem,
@@ -146,6 +146,12 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
             0,
             ticks_per_block.get(),
         )));
+        self.wait_for_armed_timer = true;
+    }
+
+    /// Share a host-monotonic block-floor TSC across sibling vCPUs.
+    pub fn set_shared_block_tsc_clock(&mut self, clock: Arc<MonotonicTscClock>) {
+        self.set_clock(clock);
         self.wait_for_armed_timer = true;
     }
 

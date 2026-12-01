@@ -743,13 +743,26 @@ impl ExtentTable {
         frame_gpa: AuthenticatedGpa,
         tlbs: &mut [&mut SoftTlb],
     ) -> u64 {
+        let (code_gen, _pending) = self.start_code_page(frame_gpa, None, tlbs);
+        code_gen
+    }
+
+    /// Mark a new code incarnation, flush the caller's write planes, and
+    /// return `(generation, pending)` so the caller can wait for every running
+    /// peer to revoke its write plane outside the extents lock.
+    pub fn start_code_page(
+        &mut self,
+        frame_gpa: AuthenticatedGpa,
+        requester: Option<crate::retirement::SoftRequester<'_>>,
+        tlbs: &mut [&mut SoftTlb],
+    ) -> (u64, Option<PendingRetirement>) {
         let entry = self.code_pages.entry(frame_gpa.raw()).or_insert((false, 0));
         let changed = !entry.0;
         if changed {
             // Reactivation after retirement/clear is a new code incarnation.
             // Refuse caching on exhaustion rather than resurrect an old key.
             let Some(next) = entry.1.checked_add(1) else {
-                return 0;
+                return (0, None);
             };
             entry.1 = next;
             entry.0 = true;
@@ -762,17 +775,19 @@ impl ExtentTable {
             // serves the published debt before its next access/block entry.
             // No retired storage is held here, so the completion need not be
             // retained. Dropping it does not cancel the domain's debt.
-            if commit_domain(&self.domain, InvalidationKind::RevokeWrite, None).is_err() {
+            let Ok(pending) = commit_domain(&self.domain, InvalidationKind::RevokeWrite, requester)
+            else {
                 self.terminal = true;
                 self.domain.make_terminal();
                 self.clear_code_page(frame_gpa);
-                return 0;
-            }
+                return (0, None);
+            };
             for tlb in tlbs {
                 tlb.flush_write_plane();
             }
+            return (code_gen, Some(pending));
         }
-        code_gen
+        (code_gen, None)
     }
     pub fn clear_code_page(&mut self, frame_gpa: AuthenticatedGpa) {
         if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw()) {
@@ -859,9 +874,9 @@ pub enum HostWriteError {
 /// ownership and advances code generations. Raw backing writes are only valid
 /// before publication or while no translations can exist.
 pub unsafe trait SoftMmuMemory {
-    fn placement(&self) -> &LinearPlacement;
-    fn extents(&self) -> &ExtentTable;
-    fn extents_mut(&mut self) -> &mut ExtentTable;
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R;
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R;
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R;
     /// Authenticated physical host copy through the inventory's generation
     /// authority; the exclusive memory borrow retains and protects its backing.
     fn write_host_bytes(
@@ -870,36 +885,60 @@ pub unsafe trait SoftMmuMemory {
         owner: OwnerGeneration,
         bytes: &[u8],
     ) -> Result<(), HostWriteError> {
-        let placement = *self.placement();
+        let placement = self.with_placement(|p| *p);
         // SAFETY: SoftMmuMemory owns the live placement and its inventory;
         // this exclusive borrow excludes competing accesses to the destination.
         unsafe {
-            self.extents_mut()
-                .write_host_bytes(&placement, start, owner, bytes)
+            self.with_extents_mut(|extents| {
+                extents.write_host_bytes(&placement, start, owner, bytes)
+            })
         }
     }
     fn on_descriptor_load(&self) {}
     fn before_descriptor_cas(&self, _pa: u64, _slot: &AtomicU64, _current: u64, _new: u64) {}
+    fn acquire_split_lock(&self) {}
+    fn release_split_lock(&self) {}
     fn mark_code_page(&mut self, frame_gpa: AuthenticatedGpa, tlbs: &mut [&mut SoftTlb]) -> u64 {
-        self.extents_mut().mark_code_page(frame_gpa, tlbs)
+        self.mark_code_page_for(frame_gpa, None, tlbs)
+    }
+    fn mark_code_page_for(
+        &mut self,
+        frame_gpa: AuthenticatedGpa,
+        requester: Option<crate::retirement::SoftRequester<'_>>,
+        tlbs: &mut [&mut SoftTlb],
+    ) -> u64 {
+        let (code_gen, pending) =
+            self.with_extents_mut(|extents| extents.start_code_page(frame_gpa, requester, tlbs));
+        if let Some(mut pending) = pending {
+            loop {
+                match pending.try_complete() {
+                    Ok(_) => break,
+                    Err(next) => {
+                        pending = next;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        code_gen
     }
     fn is_code_page(&self, frame_gpa: AuthenticatedGpa) -> bool {
-        self.extents().is_code_page(frame_gpa)
+        self.with_extents(|extents| extents.is_code_page(frame_gpa))
     }
     fn code_generation(&self, frame_gpa: AuthenticatedGpa) -> u64 {
-        self.extents().code_generation(frame_gpa)
+        self.with_extents(|extents| extents.code_generation(frame_gpa))
     }
 }
 
 /// Crate-owned [`LiveDescriptorWords`] adapter that authenticates every page-table frame load
 /// and `ACCESSED`/`DIRTY` CAS against `root`'s registered [`OwnerGeneration`] and accesses the
 /// authenticated [`AtomicU64`] at `placement.host(table_frame) + (pa & 0xfff)`.
-pub struct AuthenticatedDescriptorWords<'a, M: SoftMmuMemory + ?Sized> {
+pub struct AuthenticatedDescriptorWords<'a, M: SoftMmuMemory> {
     memory: &'a M,
     root: RootGpa,
 }
 
-impl<'a, M: SoftMmuMemory + ?Sized> AuthenticatedDescriptorWords<'a, M> {
+impl<'a, M: SoftMmuMemory> AuthenticatedDescriptorWords<'a, M> {
     pub const fn new(memory: &'a M, root: RootGpa) -> Self {
         Self { memory, root }
     }
@@ -907,20 +946,17 @@ impl<'a, M: SoftMmuMemory + ?Sized> AuthenticatedDescriptorWords<'a, M> {
         if (pa & 0x7) != 0 {
             return Err(DescriptorRefusal::BadRange);
         }
-        let expected_gen = self
-            .memory
-            .extents()
-            .expected_generation(self.root)
-            .ok_or(DescriptorRefusal::MissingTable)?;
-        let table_frame = self
-            .memory
-            .extents()
-            .authenticate_table_frame(Stage1Gpa::new(pa & PAGE_BASE_MASK_4K), expected_gen)
-            .ok_or(DescriptorRefusal::MissingTable)?;
+        let table_frame = self.memory.with_extents(|extents| {
+            let expected_gen = extents
+                .expected_generation(self.root)
+                .ok_or(DescriptorRefusal::MissingTable)?;
+            extents
+                .authenticate_table_frame(Stage1Gpa::new(pa & PAGE_BASE_MASK_4K), expected_gen)
+                .ok_or(DescriptorRefusal::MissingTable)
+        })?;
         let host_page = self
             .memory
-            .placement()
-            .host(table_frame)
+            .with_placement(|p| p.host(table_frame))
             .map_err(|_| DescriptorRefusal::MissingTable)?;
         let word_addr = host_page.page_base() + ((pa & PAGE_OFFSET_MASK_4K) as usize);
         // SAFETY: SoftMmuMemory guarantees live, initialized backing and atomic
@@ -930,7 +966,7 @@ impl<'a, M: SoftMmuMemory + ?Sized> AuthenticatedDescriptorWords<'a, M> {
     }
 }
 
-impl<M: SoftMmuMemory + ?Sized> LiveDescriptorWords for AuthenticatedDescriptorWords<'_, M> {
+impl<M: SoftMmuMemory> LiveDescriptorWords for AuthenticatedDescriptorWords<'_, M> {
     fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
         let slot = self.word_slot(pa)?;
         self.memory.on_descriptor_load();
@@ -1063,7 +1099,7 @@ pub type LeafResolution<W> = Result<
 /// host page. Each ISA binding (x86 [`SoftWalker::walk_and_fill`], the
 /// AArch64 soft CPU) calls this with its own walker and context, by static
 /// dispatch.
-pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory + ?Sized>(
+pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
     walker: &W,
     memory: &M,
     root: RootGpa,
@@ -1079,26 +1115,22 @@ pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory + ?Sized>(
     };
     let page_stage1 = Stage1Gpa::from_leaf_page(&leaf);
     let byte_gpa = leaf.output().raw();
-    if memory.placement().is_mmio_hole(page_stage1.raw())
-        || memory.placement().is_mmio_hole(byte_gpa)
-    {
+    if memory.with_placement(|p| p.is_mmio_hole(page_stage1.raw()) || p.is_mmio_hole(byte_gpa)) {
         return Ok(ResolvedLeaf::Mmio {
             gpa: byte_gpa,
             leaf,
         });
     }
-    let frame_gpa =
-        memory
-            .extents()
-            .authenticate_leaf(root, &leaf)
-            .map_err(
-                |expected_generation| LeafResolveError::UnauthenticatedExtent {
-                    stage1_gpa: Stage1Gpa::from_leaf_base(&leaf),
-                    expected_generation,
-                    leaf,
-                },
-            )?;
-    match memory.placement().host(frame_gpa) {
+    let frame_gpa = memory
+        .with_extents(|extents| extents.authenticate_leaf(root, &leaf))
+        .map_err(
+            |expected_generation| LeafResolveError::UnauthenticatedExtent {
+                stage1_gpa: Stage1Gpa::from_leaf_base(&leaf),
+                expected_generation,
+                leaf,
+            },
+        )?;
+    match memory.with_placement(|p| p.host(frame_gpa)) {
         Ok(host_page) => Ok(ResolvedLeaf::Ram {
             leaf,
             frame_gpa,
@@ -1203,6 +1235,32 @@ impl SoftWalker {
         access: Access,
         mode: CpuAccessMode,
     ) -> Result<WalkOutcome, SoftTranslationError> {
+        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, false)
+    }
+
+    pub fn walk_and_fill_deferred<M: SoftMmuMemory>(
+        &mut self,
+        memory: &mut M,
+        tlb: &mut SoftTlb,
+        root: RootGpa,
+        va: GuestVa,
+        access: Access,
+        mode: CpuAccessMode,
+    ) -> Result<WalkOutcome, SoftTranslationError> {
+        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_and_fill_inner<M: SoftMmuMemory>(
+        &mut self,
+        memory: &mut M,
+        tlb: &mut SoftTlb,
+        root: RootGpa,
+        va: GuestVa,
+        access: Access,
+        mode: CpuAccessMode,
+        defer_code_invalidation: bool,
+    ) -> Result<WalkOutcome, SoftTranslationError> {
         self.stats.walks += 1;
         if access == Access::Execute {
             self.stats.code_walks += 1;
@@ -1302,10 +1360,16 @@ impl SoftWalker {
                 self.stats.tlb_fills += 1;
                 if was_code_page {
                     tlb.flush_write_plane();
-                    memory
-                        .extents_mut()
-                        .on_code_page_write(frame_gpa, &mut [])
-                        .ok_or(SoftTranslationError::CodeGenerationExhausted { va, frame_gpa })?;
+                    if !defer_code_invalidation {
+                        memory
+                            .with_extents_mut(|extents| {
+                                extents.on_code_page_write(frame_gpa, &mut [])
+                            })
+                            .ok_or(SoftTranslationError::CodeGenerationExhausted {
+                                va,
+                                frame_gpa,
+                            })?;
+                    }
                     invalidated_code_page = true;
                     self.stats.code_page_invalidations += 1;
                 } else {

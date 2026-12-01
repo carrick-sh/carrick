@@ -20,7 +20,7 @@
 //! use carrick_softcpu_x86::{ExtentTable, LinearPlacement, SoftMmuMemory};
 //! struct ArbitraryMemory;
 //! impl SoftMmuMemory for ArbitraryMemory {
-//!     fn placement(&self) -> &LinearPlacement { unimplemented!() }
+//!     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R { unimplemented!() }
 //!     fn extents(&self) -> &ExtentTable { unimplemented!() }
 //!     fn extents_mut(&mut self) -> &mut ExtentTable { unimplemented!() }
 //! }
@@ -131,7 +131,7 @@ fn admit<'c, M: SoftMmuMemory>(
     mem: &M,
     va: u64,
 ) -> Result<HostAccess<'c>, SoftPageFault> {
-    ctx.admit_host_access(mem.extents())
+    mem.with_extents(|extents| ctx.admit_host_access(extents))
         .map_err(|_| SoftPageFault::new(va, 0))
 }
 
@@ -226,17 +226,25 @@ fn walk_target_mode<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-) -> Result<TranslatedTarget, SoftPageFault> {
+) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
     let ctx = access.context_mut();
     let root = ctx.root_gpa().ok_or(SoftPageFault::new(va, 0))?;
     match ctx
         .walker
-        .walk_and_fill(mem, &mut ctx.tlb, root, GuestVa::new(va), kind, mode)
+        .walk_and_fill_deferred(mem, &mut ctx.tlb, root, GuestVa::new(va), kind, mode)
     {
-        Ok(WalkOutcome::Ram(resolved)) => Ok(TranslatedTarget::Ram(resolved.host_addr as *mut u8)),
+        Ok(WalkOutcome::Ram(resolved)) => {
+            let code_frame = (kind == SoftAccessKind::Write
+                && mem.is_code_page(resolved.frame_gpa))
+            .then_some(resolved.frame_gpa);
+            Ok((
+                TranslatedTarget::Ram(resolved.host_addr as *mut u8),
+                code_frame,
+            ))
+        }
         Ok(WalkOutcome::Mmio { gpa, .. }) => {
             if let Some(offset) = is_lapic_mmio_gpa(ctx, gpa, kind) {
-                return Ok(TranslatedTarget::LapicMmio { offset });
+                return Ok((TranslatedTarget::LapicMmio { offset }, None));
             }
             let mut bits = if mode.cpl == Cpl::Ring3 {
                 PF_ERR_USER
@@ -252,7 +260,7 @@ fn walk_target_mode<M: SoftMmuMemory>(
         }
         Err(SoftTranslationError::UnauthenticatedExtent { leaf, .. }) => {
             if let Some(offset) = is_lapic_mmio_gpa(ctx, leaf.output.raw(), kind) {
-                return Ok(TranslatedTarget::LapicMmio { offset });
+                return Ok((TranslatedTarget::LapicMmio { offset }, None));
             }
             let mut bits = if mode.cpl == Cpl::Ring3 {
                 PF_ERR_USER
@@ -307,9 +315,18 @@ pub(crate) fn translate_target_va<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
 ) -> Result<TranslatedTarget, SoftPageFault> {
+    translate_target_va_with_code_frame(ctx, mem, va, kind).map(|(target, _)| target)
+}
+
+pub(crate) fn translate_target_va_with_code_frame<M: SoftMmuMemory>(
+    ctx: &mut SoftCpuContext,
+    mem: &mut M,
+    va: u64,
+    kind: SoftAccessKind,
+) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
     let mut access = admit(ctx, mem, va)?;
     let mode = access.access_mode();
-    probe_or_walk_target_mode(&mut access, mem, va, kind, mode)
+    probe_or_walk_target_mode_with_code_frame(&mut access, mem, va, kind, mode)
 }
 
 fn probe_or_walk_mode<M: SoftMmuMemory>(
@@ -336,12 +353,22 @@ fn probe_or_walk_target_mode<M: SoftMmuMemory>(
     kind: SoftAccessKind,
     mode: CpuAccessMode,
 ) -> Result<TranslatedTarget, SoftPageFault> {
+    probe_or_walk_target_mode_with_code_frame(access, mem, va, kind, mode).map(|(target, _)| target)
+}
+
+fn probe_or_walk_target_mode_with_code_frame<M: SoftMmuMemory>(
+    access: &mut HostAccess<'_>,
+    mem: &mut M,
+    va: u64,
+    kind: SoftAccessKind,
+    mode: CpuAccessMode,
+) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
     if let Some(host_addr) = access
         .context_mut()
         .tlb
         .probe(GuestVa::new(va), 1, kind, mode)
     {
-        return Ok(TranslatedTarget::Ram(host_addr as *mut u8));
+        return Ok((TranslatedTarget::Ram(host_addr as *mut u8), None));
     }
     walk_target_mode(access, mem, va, kind, mode)
 }
@@ -532,6 +559,20 @@ fn walk_span_mode<M: SoftMmuMemory>(
         while off < len {
             let chunk =
                 (len - off).min((SOFT_TLB_PAGE_SIZE - (cur & SOFT_TLB_OFFSET_MASK)) as usize);
+            let code_frame = if pass
+                && kind == SoftAccessKind::Write
+                && access
+                    .context_mut()
+                    .tlb
+                    .probe(GuestVa::new(cur), 1, SoftAccessKind::Write, mode)
+                    .is_none()
+            {
+                walk_with_frame_mode(&mut access, mem, cur, kind, mode)
+                    .ok()
+                    .map(|(_, frame)| frame)
+            } else {
+                None
+            };
             let target = probe_or_walk_target_mode(&mut access, mem, cur, kind, mode)?;
             // Validate the complete operand before any copy or device side effect.
             // A page boundary must not split an unsupported wide operand into valid chunks.
@@ -540,6 +581,14 @@ fn walk_span_mode<M: SoftMmuMemory>(
             }
             if pass {
                 commit(access.context_mut(), off, target, chunk);
+                if let Some(frame) = code_frame
+                    && matches!(target, TranslatedTarget::Ram(_))
+                    && mem.is_code_page(frame)
+                {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    let _ =
+                        mem.with_extents_mut(|extents| extents.on_code_page_write(frame, &mut []));
+                }
             }
             cur = cur.wrapping_add(chunk as u64);
             off += chunk;
@@ -581,9 +630,9 @@ pub(crate) fn code_page_matches<M: SoftMmuMemory>(
     mem: &mut M,
     page: &crate::block::CodePage,
 ) -> bool {
-    if !mem.extents().is_code_page(page.frame)
-        || mem.extents().code_generation(page.frame) != page.generation
-    {
+    if !mem.with_extents(|extents| {
+        extents.is_code_page(page.frame) && extents.code_generation(page.frame) == page.generation
+    }) {
         return false;
     }
     let Ok(mut access) = admit(ctx, mem, page.va.raw()) else {

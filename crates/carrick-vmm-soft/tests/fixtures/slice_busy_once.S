@@ -21,6 +21,13 @@ _start:
     movq $0, (%r12)
     movq $0, 8(%r12)
     movq $0, 0x1ff0(%r12)
+    movq $1, 16(%r12)
+    xor %edi, %edi
+    mov $8, %esi
+    lea 16(%r12), %rdx
+    mov $203, %eax
+    syscall
+    movq $0, 16(%r12)
 
     mov $0x00350f00, %edi
     lea 0x1ff0(%r12), %rsi
