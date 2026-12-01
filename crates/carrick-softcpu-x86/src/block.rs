@@ -1,5 +1,6 @@
 //! Variable-length x86_64 basic-block planner for `carrick-softcpu-x86`.
 
+use carrick_softmmu::X86HostPage4K;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
 
 use crate::context::SoftCpuContext;
@@ -79,6 +80,58 @@ pub struct PlannedBlock {
 
 /// Fetch one instruction at `va` through `mem`, reading into the next 4 KiB page
 /// ONLY if the instruction encoding actually straddles the page boundary.
+fn fetch_code_chunk<M: SoftMmuMemory>(
+    ctx: &mut SoftCpuContext,
+    mem: &mut M,
+    page_va: u64,
+    fetch_va: u64,
+    fault_rip: u64,
+    dst: &mut [u8],
+    pages: &mut Vec<CodePage>,
+) -> Result<(), BlockFetchFault> {
+    let page_off = (fetch_va & SOFT_TLB_OFFSET_MASK) as usize;
+    let (generation, frame, host_page) = loop {
+        let (_, initial_frame) = translate_with_frame(ctx, mem, fetch_va, SoftAccessKind::Execute)
+            .map_err(|fault| BlockFetchFault::PageFault {
+                rip: fault_rip,
+                fault,
+            })?;
+        let gen_before = {
+            let requester = ctx.requester();
+            mem.mark_code_page_for(initial_frame, Some(requester), &mut [])
+        };
+        ctx.tlb.flush_write_plane();
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let host_page_resolved = mem.with_placement(|placement| {
+            let host_page = placement.host(initial_frame).ok()?;
+            let ptr = (host_page.page_base() + page_off) as *const u8;
+            // SAFETY: `with_placement` holds the placement read guard across the copy,
+            // and `placement.host(initial_frame)` guarantees the extent is still live.
+            unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
+            Some(crate::mmu::HostVa::new(host_page.page_base()))
+        });
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(host_page) = host_page_resolved
+            && mem.code_generation(initial_frame) == gen_before
+        {
+            break (gen_before, initial_frame, host_page);
+        }
+    };
+    if let Some(existing) = pages.iter_mut().find(|p| p.va.raw() == page_va) {
+        existing.generation = generation;
+        existing.frame = frame;
+        existing.host_page = host_page;
+    } else {
+        pages.push(CodePage {
+            va: crate::mmu::GuestVa::new(page_va),
+            frame,
+            generation,
+            host_page,
+        });
+    }
+    Ok(())
+}
+
 fn fetch_one_insn<M: SoftMmuMemory>(
     va: u64,
     ctx: &mut SoftCpuContext,
@@ -95,19 +148,15 @@ fn fetch_one_insn<M: SoftMmuMemory>(
     let page_off = (va & SOFT_TLB_OFFSET_MASK) as usize;
     let first_chunk = (SOFT_TLB_PAGE_SIZE as usize - page_off).min(MAX_INSN_BYTES);
     let mut buf = [0u8; MAX_INSN_BYTES];
-    let (first_ptr, first_frame) = translate_with_frame(ctx, mem, va, SoftAccessKind::Execute)
-        .map_err(|fault| BlockFetchFault::PageFault { rip: va, fault })?;
-    let generation = mem.mark_code_page(first_frame, &mut [&mut ctx.tlb]);
-    if !pages.iter().any(|p| p.va.raw() == va & SOFT_TLB_PAGE_MASK) {
-        pages.push(CodePage {
-            va: crate::mmu::GuestVa::new(va & SOFT_TLB_PAGE_MASK),
-            frame: first_frame,
-            generation,
-            host_page: crate::mmu::HostVa::new(first_ptr as usize - page_off),
-        });
-    }
-    // SAFETY: `first_ptr` has at least `first_chunk` valid bytes within its 4 KiB page.
-    unsafe { std::ptr::copy_nonoverlapping(first_ptr, buf.as_mut_ptr(), first_chunk) };
+    fetch_code_chunk(
+        ctx,
+        mem,
+        va & SOFT_TLB_PAGE_MASK,
+        va,
+        va,
+        &mut buf[..first_chunk],
+        pages,
+    )?;
 
     let mut total_fetched = first_chunk;
     if first_chunk < MAX_INSN_BYTES {
@@ -121,19 +170,15 @@ fn fetch_one_insn<M: SoftMmuMemory>(
                     error_code: 0,
                 });
             }
-            let (second_ptr, second_frame) =
-                translate_with_frame(ctx, mem, next_page_va, SoftAccessKind::Execute)
-                    .map_err(|fault| BlockFetchFault::PageFault { rip: va, fault })?;
-            let generation = mem.mark_code_page(second_frame, &mut [&mut ctx.tlb]);
-            pages.push(CodePage {
-                va: crate::mmu::GuestVa::new(next_page_va),
-                frame: second_frame,
-                generation,
-                host_page: crate::mmu::HostVa::from_ptr(second_ptr),
-            });
-            let dst = buf[first_chunk..].as_mut_ptr();
-            // SAFETY: `second_ptr` and `dst` each have `MAX_INSN_BYTES - first_chunk` valid bytes.
-            unsafe { std::ptr::copy_nonoverlapping(second_ptr, dst, MAX_INSN_BYTES - first_chunk) };
+            fetch_code_chunk(
+                ctx,
+                mem,
+                next_page_va,
+                next_page_va,
+                va,
+                &mut buf[first_chunk..],
+                pages,
+            )?;
             total_fetched = MAX_INSN_BYTES;
         }
     }

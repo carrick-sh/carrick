@@ -216,14 +216,14 @@ impl TestSoftMmuMemory {
 // lifetime. It never moves or resizes; table accesses are atomic, native guest
 // accesses run synchronously, and no concurrent host references access the pool.
 unsafe impl SoftMmuMemory for TestSoftMmuMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
 }
 
@@ -6140,4 +6140,13 @@ fn hot_loop_survives_a_cold_scan() {
         cpu.translation_count(),
         after_first_loop + (chunk * chunks) as u64
     );
+}
+
+impl TestSoftMmuMemory {
+    fn extents(&self) -> &ExtentTable {
+        &self.extents
+    }
+    fn extents_mut(&mut self) -> &mut ExtentTable {
+        &mut self.extents
+    }
 }

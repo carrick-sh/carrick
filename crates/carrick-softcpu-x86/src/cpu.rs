@@ -441,7 +441,7 @@ impl SoftCpu {
         self.ctx.halted = false;
         let _ = self.ctx.poll_apic_timer();
         crate::context::prepare_gateway(self.ctx.rip)?;
-        if !mem.extents().is_member(&self.ctx.seat) {
+        if !mem.with_extents(|extents| extents.is_member(&self.ctx.seat)) {
             return Err(EmitError::ForeignInventory { va: self.ctx.rip });
         }
         // SAFETY: the caller is a `RunningCpu`, which parks on drop.

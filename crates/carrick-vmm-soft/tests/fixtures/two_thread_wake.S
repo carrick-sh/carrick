@@ -12,7 +12,15 @@ _start:
     syscall
     cmp $-4096, %rax
     ja .Lfail
-    lea 16384(%rax), %rsi       # child stack top
+    mov %rax, %r12
+    movq $1, (%r12)
+    xor %edi, %edi
+    mov $8, %esi
+    mov %r12, %rdx
+    mov $203, %eax              # SYS_sched_setaffinity(CPU 0)
+    syscall
+    movq $0, (%r12)
+    lea 16384(%r12), %rsi       # child stack top
 
     # clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM, stack_top, 0, 0, 0)
     mov $56, %rax               # SYS_clone

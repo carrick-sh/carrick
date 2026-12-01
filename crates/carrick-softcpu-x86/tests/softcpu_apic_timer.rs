@@ -212,24 +212,34 @@ impl ApicTestMemory {
 
 // SAFETY: placement points into the stable owned allocation; descriptor words are aligned atomics.
 unsafe impl SoftMmuMemory for ApicTestMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
     }
-    fn mark_code_page(
+    fn mark_code_page_for(
         &mut self,
         frame: carrick_softcpu_x86::AuthenticatedGpa,
+        requester: Option<carrick_softmmu::SoftRequester<'_>>,
         tlbs: &mut [&mut carrick_softcpu_x86::SoftTlb],
     ) -> u64 {
         if !self.code_frames.contains(&frame) {
             self.code_frames.push(frame);
         }
-        self.extents.mark_code_page(frame, tlbs)
+        let (code_gen, pending) = self.extents.start_code_page(frame, requester, tlbs);
+        if let Some(mut pending) = pending {
+            loop {
+                match pending.try_complete() {
+                    Ok(_) => break,
+                    Err(next) => pending = next,
+                }
+            }
+        }
+        code_gen
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
 }
 

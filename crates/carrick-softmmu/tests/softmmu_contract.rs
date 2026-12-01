@@ -212,15 +212,24 @@ impl VecGuestMemory {
 
 // SAFETY: Owns the full aligned, initialized backing via Arc; it never resizes
 // or relocates, and clones share only AtomicU64 descriptor accesses.
-unsafe impl SoftMmuMemory for VecGuestMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
-    }
+impl VecGuestMemory {
     fn extents(&self) -> &ExtentTable {
         &self.extents
     }
     fn extents_mut(&mut self) -> &mut ExtentTable {
         &mut self.extents
+    }
+}
+
+unsafe impl SoftMmuMemory for VecGuestMemory {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
     fn on_descriptor_load(&self) {
         self.descriptor_loads.fetch_add(1, Ordering::Relaxed);
@@ -371,7 +380,7 @@ fn linear_placement_enforces_alignment_bounds_and_mmio_holes() -> Result<(), Pla
     );
 
     let backing = VecGuestMemory::with_holes(TEST_SPAN_BYTES, MmioHoles::empty())?;
-    let base_k = backing.placement().base_host_addr();
+    let base_k = backing.with_placement(|p| p.base_host_addr());
     let span = TEST_SPAN_BYTES;
     let err_unaligned = PlacementError::UnalignedPlacement {
         base_host_addr: base_k + 1,
@@ -437,12 +446,15 @@ fn linear_placement_enforces_alignment_bounds_and_mmio_holes() -> Result<(), Pla
     let auth_before = rig.walk_ram(va_before, Access::Read, mode).frame_gpa;
     let two_pages = 2 * (PAGE_SIZE_4K as usize);
     assert_eq!(
-        rig.mem.placement().host_range(auth_before, two_pages),
+        rig.mem
+            .with_placement(|p| p.host_range(auth_before, two_pages)),
         Err(PlacementError::MmioHole { gpa: before_mmio })
     );
     let one_page = PAGE_SIZE_4K as usize;
     assert_eq!(
-        rig.mem.placement().host_range(auth_before, one_page)?.raw(),
+        rig.mem
+            .with_placement(|p| p.host_range(auth_before, one_page))?
+            .raw(),
         rig.mem.host_of(before_mmio)
     );
 
@@ -459,7 +471,7 @@ fn linear_placement_enforces_alignment_bounds_and_mmio_holes() -> Result<(), Pla
         panic!("expected Placement(OutOfBounds)");
     };
     assert_eq!((va, error), (va_oob, oob_err));
-    assert_eq!(rig.mem.placement().host(auth_oob), Err(oob_err));
+    assert_eq!(rig.mem.with_placement(|p| p.host(auth_oob)), Err(oob_err));
     Ok(())
 }
 
@@ -578,7 +590,7 @@ fn huge_page_authentication_2m_and_1g_at_zero_page_and_tail_offsets() -> Result<
     mem_1g.set(PML4_A_GPA, idx(va_1g, 0), PDPT_A_GPA | f);
     mem_1g.set(PDPT_A_GPA, idx(va_1g, 1), leaf_1g_gpa | f | HUGE);
 
-    let host_1g_base = mem_1g.placement().base_host_addr() + (leaf_1g_gpa as usize);
+    let host_1g_base = mem_1g.with_placement(|p| p.base_host_addr()) + (leaf_1g_gpa as usize);
     let mut rig_1g = Rig::from_mem(mem_1g, rig.root);
     for offset in [0u64, 0x1000, leaf_1g_size - 8] {
         let r = rig_1g.walk_ram(GuestVa::new(va_1g.raw() + offset), Access::Read, mode);
@@ -857,14 +869,14 @@ struct CasFaultMemory {
 // SAFETY: Delegates placement and extents to the owned VecGuestMemory; the
 // fault hook modifies live descriptor words only through AtomicU64.
 unsafe impl SoftMmuMemory for CasFaultMemory {
-    fn placement(&self) -> &LinearPlacement {
-        self.inner.placement()
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
     }
-    fn extents(&self) -> &ExtentTable {
-        self.inner.extents()
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.inner.with_extents(f)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        self.inner.extents_mut()
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.inner.with_extents_mut(f)
     }
     fn on_descriptor_load(&self) {
         self.inner.on_descriptor_load();
@@ -902,14 +914,14 @@ struct ConcurrentImmaterialWriterMemory {
 // SAFETY: Retains the inner Arc-backed placement and extents; the peer writer
 // uses AtomicU64 operations on the same live descriptor backing.
 unsafe impl SoftMmuMemory for ConcurrentImmaterialWriterMemory {
-    fn placement(&self) -> &LinearPlacement {
-        self.inner.placement()
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
     }
-    fn extents(&self) -> &ExtentTable {
-        self.inner.extents()
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.inner.with_extents(f)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        self.inner.extents_mut()
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.inner.with_extents_mut(f)
     }
     fn before_descriptor_cas(&self, pa: u64, _slot: &AtomicU64, _current: u64, _new: u64) {
         if pa != self.target_pa {
@@ -1125,14 +1137,14 @@ impl LiveDescriptorWords for DisagreeingRawPaMemory {
 // SAFETY: Delegates placement and extents to the owned VecGuestMemory. The
 // separate raw-PA adapter never changes the backing used by SoftMmuMemory.
 unsafe impl SoftMmuMemory for DisagreeingRawPaMemory {
-    fn placement(&self) -> &LinearPlacement {
-        self.inner.placement()
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
     }
-    fn extents(&self) -> &ExtentTable {
-        self.inner.extents()
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.inner.with_extents(f)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        self.inner.extents_mut()
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.inner.with_extents_mut(f)
     }
 }
 

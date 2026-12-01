@@ -138,13 +138,6 @@ impl SoftCpuBackend {
     fn vcpu(&mut self) -> SoftBootVcpu<'_> {
         SoftBootVcpu::new(self.runner.machine_mut().context_mut(), &self.cpuid)
     }
-
-    fn require_primary(&self) -> Result<(), TrapError> {
-        if self.run.slot != CpuId::new(0) {
-            return Err(TrapError::UnsupportedPlatform);
-        }
-        Ok(())
-    }
 }
 
 impl ProductionMemberCpu for SoftCpuBackend {
@@ -175,7 +168,6 @@ impl ProductionMemberCpu for SoftCpuBackend {
     }
 
     fn run_guest(&mut self) -> Result<VcpuExit, TrapError> {
-        self.require_primary()?;
         self.runner.refresh_memory()?;
         self.runner.admit_current_root()?;
         let kick = self.kick.clone();
@@ -296,7 +288,6 @@ impl CarrierCpuBackend for SoftCpuBackend {
     fn run(&mut self) -> Result<VcpuExit, TrapError> {
         // A parked M1 peer has a custody record for the shared two-slot
         // factory, but its extent table cannot participate in execution.
-        self.require_primary()?;
         let ram = Arc::clone(&self.run.ram);
         let table = ram
             .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())

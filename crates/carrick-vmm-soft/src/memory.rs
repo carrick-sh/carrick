@@ -5,15 +5,18 @@
 //!
 //! The KVM carrier registers each retained allocation (bootstrap windows,
 //! IPC backings, the kernel file region, the initial extent) as its own
-//! memslot. [`SoftVm`] records the same registrations; [`SoftCarrierMemory`]
-//! places each as one linear segment, so the soft CPU reads and writes the
-//! very allocations `CarrierMemory` owns. Nothing is copied: the view
-//! retains its own `Arc` of each backing.
+//! memslot. [`SoftVm`] records the same registrations and owns the shared
+//! [`ExtentTable`] invalidation domain and [`ApicCluster`]; [`SoftCarrierMemory`]
+//! places each slot as one linear segment, so the soft CPU reads and writes
+//! the very allocations `CarrierMemory` owns while every seated vCPU shares
+//! one code-page and retirement domain.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use carrick_hal::{OsError, TrapError};
+use carrick_softcpu_x86::apic::MonotonicTscClock;
 use carrick_softcpu_x86::{
     ApicCluster, ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration,
     RootGpa, SoftMmuMemory,
@@ -29,38 +32,66 @@ use crate::carrier::SoftCpuIo;
 const BOOT_GENERATION: OwnerGeneration = OwnerGeneration::FIRST;
 
 /// The soft carrier's slot namespace: the memory registrations a
-/// `CarrierMemory<SoftVm>` makes, keyed by slot. Clones share the table.
-#[derive(Clone, Default)]
+/// `CarrierMemory<SoftVm>` makes, keyed by slot, plus the shared invalidation
+/// domain (`ExtentTable`) and APIC cluster (`ApicCluster`). Clones share all
+/// three.
+#[derive(Clone)]
 pub struct SoftVm {
     slots: Arc<Mutex<SlotTable>>,
+    extents: Arc<RwLock<ExtentTable>>,
     cluster: Arc<ApicCluster>,
+    placement: Arc<RwLock<Option<Arc<PublishedPlacement>>>>,
+    sync_lock: Arc<Mutex<()>>,
+    split_lock: Arc<AtomicBool>,
+    tsc_clock: Arc<MonotonicTscClock>,
+}
+
+impl Default for SoftVm {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Default)]
 struct SlotTable {
     regions: BTreeMap<u32, CarrierMemoryRegion>,
     retained: Option<Arc<RetainedSlots>>,
-    host_written: BTreeSet<FrameGpa>,
+    dirty: bool,
+    retained_seq: u64,
+    published_seq: u64,
+    host_write_seq: u64,
+    host_writes: BTreeMap<FrameGpa, u64>,
+    published_extents: BTreeMap<u32, CarrierMemoryRegion>,
 }
 
 type RetainedSlots = BTreeMap<u32, RetainedSlot>;
 
-struct RetainedSlot {
-    region: CarrierMemoryRegion,
-    backing: Arc<BackingExtent>,
+struct PublishedPlacement {
+    placement: LinearPlacement,
+    _retained: Arc<RetainedSlots>,
 }
 
-impl RetainedSlot {
-    fn same_registration(&self, other: Option<&Self>) -> bool {
-        other.is_some_and(|other| {
-            self.region == other.region && Arc::ptr_eq(&self.backing, &other.backing)
-        })
-    }
+struct RetainedSlot {
+    region: CarrierMemoryRegion,
+    _backing: Arc<BackingExtent>,
 }
 
 impl SoftVm {
     pub fn new() -> Self {
-        Self::default()
+        #[allow(clippy::expect_used)]
+        let extents = ExtentTable::new().expect("fresh soft ExtentTable domain");
+        Self {
+            slots: Arc::new(Mutex::new(SlotTable::default())),
+            extents: Arc::new(RwLock::new(extents)),
+            cluster: Arc::new(ApicCluster::new()),
+            placement: Arc::new(RwLock::new(None)),
+            sync_lock: Arc::new(Mutex::new(())),
+            split_lock: Arc::new(AtomicBool::new(false)),
+            tsc_clock: Arc::new(MonotonicTscClock::with_block_floor(
+                0,
+                crate::carrier::SOFT_TSC_TICKS_PER_BLOCK.get(),
+            )),
+        }
     }
 
     /// Shared APIC cluster for MSI / IPI delivery across soft vCPUs.
@@ -68,15 +99,29 @@ impl SoftVm {
         Arc::clone(&self.cluster)
     }
 
+    pub(crate) fn tsc_clock(&self) -> Arc<MonotonicTscClock> {
+        Arc::clone(&self.tsc_clock)
+    }
+
     fn slots(&self) -> MutexGuard<'_, SlotTable> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        let guard = self.extents.read().unwrap_or_else(PoisonError::into_inner);
+        f(&guard)
+    }
+
+    pub fn with_extents_mut<R>(&self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        let mut guard = self.extents.write().unwrap_or_else(PoisonError::into_inner);
+        f(&mut guard)
     }
 
     pub(crate) fn publish_backings(
         memory: RetainedCarrierSlots<'_, Self>,
     ) -> Result<(), TrapError> {
         let mut slots = memory.vm().slots();
-        if slots.retained.is_some() {
+        if !slots.dirty && slots.retained.is_some() {
             return Ok(());
         }
 
@@ -104,20 +149,107 @@ impl SoftVm {
                     slot,
                     RetainedSlot {
                         region: *region,
-                        backing: Arc::clone(backing),
+                        _backing: Arc::clone(backing),
                     },
                 ))
             })
             .collect::<Result<_, TrapError>>()?;
         slots.retained = Some(Arc::new(retained));
+        slots.retained_seq = slots.retained_seq.saturating_add(1);
+        slots.dirty = false;
         Ok(())
     }
 
-    fn retained_slots(&self) -> Result<Arc<RetainedSlots>, TrapError> {
-        self.slots()
-            .retained
-            .clone()
-            .ok_or_else(|| fail("soft slots changed without retained backing publication"))
+    fn sync_extents(&self) -> Result<bool, TrapError> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (retained, seq, retired_bases, to_install, next_published) = {
+            let slots = self.slots();
+            let retained = slots
+                .retained
+                .clone()
+                .ok_or_else(|| fail("soft slots changed without retained backing publication"))?;
+            let seq = slots.retained_seq;
+            if seq <= slots.published_seq {
+                return Ok(false);
+            }
+            let mut retired = Vec::new();
+            let mut kept_bases = BTreeSet::new();
+            for (index, slot) in retained.iter() {
+                if slots.published_extents.get(index) == Some(&slot.region) {
+                    kept_bases.insert(slot.region.guest_phys_addr);
+                }
+            }
+            for (index, old_region) in &slots.published_extents {
+                if retained.get(index).map(|s| &s.region) != Some(old_region)
+                    && !kept_bases.contains(&old_region.guest_phys_addr)
+                {
+                    retired.push(FrameGpa::new(old_region.guest_phys_addr));
+                }
+            }
+            let mut install = Vec::new();
+            for (index, slot) in retained.iter() {
+                if slots.published_extents.get(index) != Some(&slot.region) {
+                    install.push(slot.region);
+                }
+            }
+            let published: BTreeMap<u32, CarrierMemoryRegion> = retained
+                .iter()
+                .map(|(&idx, slot)| (idx, slot.region))
+                .collect();
+            (retained, seq, retired, install, published)
+        };
+
+        let changed = !retired_bases.is_empty() || !to_install.is_empty();
+        if !changed {
+            self.slots().published_seq = seq;
+            return Ok(false);
+        }
+
+        for base in retired_bases {
+            let retirement = {
+                let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
+                extents
+                    .remove(base, None)
+                    .map_err(|error| fail(format!("soft slot retirement {base:?}: {error:?}")))?
+            };
+            if let Some(retirement) = retirement {
+                let mut pending = retirement.pending;
+                let completion = loop {
+                    match pending.try_complete() {
+                        Ok(completion) => break completion,
+                        Err(next) => {
+                            pending = next;
+                            std::thread::yield_now();
+                        }
+                    }
+                };
+                let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
+                extents.reclaim(&completion);
+            }
+        }
+
+        let next_placement = Arc::new(PublishedPlacement {
+            placement: SoftCarrierMemory::placement_for(&retained)?,
+            _retained: retained,
+        });
+        {
+            let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
+            for region in &to_install {
+                SoftCarrierMemory::install_extent(&mut extents, region)?;
+            }
+            *self
+                .placement
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(next_placement);
+        }
+
+        let mut slots = self.slots();
+        slots.published_extents = next_published;
+        slots.published_seq = seq;
+        Ok(true)
     }
 }
 
@@ -141,7 +273,7 @@ impl CarrierMemoryIo for SoftVm {
         } else {
             slots.regions.insert(region.slot, region);
         }
-        slots.retained = None;
+        slots.dirty = true;
         Ok(())
     }
 
@@ -164,34 +296,34 @@ impl CarrierMemoryIo for SoftVm {
         };
         let mask = !(PAGE_SIZE_4K - 1);
         let pages = ((start.raw() & mask)..=(last & mask)).step_by(PAGE_SIZE_4K as usize);
-        self.slots().host_written.extend(pages.map(FrameGpa::new));
+        let mut slots = self.slots();
+        slots.host_write_seq = slots.host_write_seq.saturating_add(1);
+        let seq = slots.host_write_seq;
+        for page in pages {
+            slots.host_writes.insert(FrameGpa::new(page), seq);
+        }
     }
 }
 
 /// The soft CPU's view of the registered slots. Each view retains its
-/// snapshot until the next stopped refresh, including when the slot table
-/// changes or custody drops its own references.
+/// placement snapshot until its next stopped refresh while sharing the VM's
+/// [`ExtentTable`] invalidation domain.
 pub struct SoftCarrierMemory {
-    placement: LinearPlacement,
-    extents: ExtentTable,
-    retained: Arc<RetainedSlots>,
     vm: SoftVm,
+    last_host_write_seq: u64,
 }
 
 impl SoftCarrierMemory {
-    pub(crate) fn new(vm: &SoftVm, root: u64) -> Result<Self, TrapError> {
-        let retained = vm.retained_slots()?;
-        let placement = Self::placement_for(&retained)?;
-        let mut extents =
-            ExtentTable::new().map_err(|_| fail("soft extent table generation exhausted"))?;
-        for slot in retained.values() {
-            Self::install_extent(&mut extents, &slot.region)?;
-        }
+    pub(crate) fn tsc_clock(&self) -> Arc<MonotonicTscClock> {
+        self.vm.tsc_clock()
+    }
+
+    pub fn new(vm: &SoftVm, root: u64) -> Result<Self, TrapError> {
+        let _ = vm.sync_extents()?;
+        let last_host_write_seq = vm.slots().host_write_seq;
         let mut memory = Self {
-            placement,
-            extents,
-            retained,
             vm: vm.clone(),
+            last_host_write_seq,
         };
         memory.admit_root(root)?;
         Ok(memory)
@@ -237,67 +369,43 @@ impl SoftCarrierMemory {
     }
 
     /// Refresh the published slot snapshot while the vCPU is stopped. Keep
-    /// the same invalidation domain and frame code generations across reuse.
-    pub(crate) fn refresh(&mut self) -> Result<bool, TrapError> {
-        let retained = self.vm.retained_slots()?;
-        if Arc::ptr_eq(&self.retained, &retained) {
-            return Ok(false);
-        }
-
-        let retired = self
-            .retained
-            .iter()
-            .filter(|(index, old)| !old.same_registration(retained.get(index)))
-            .map(|(_, old)| FrameGpa::new(old.region.guest_phys_addr))
-            .collect::<Vec<_>>();
-        if retired.is_empty() && self.retained.len() == retained.len() {
-            self.retained = retained;
-            return Ok(false);
-        }
-
-        let placement = Self::placement_for(&retained)?;
-        // The old snapshot keeps its backings alive during retirement. The
-        // only runnable vCPU parks at the end of each step, so completion is
-        // immediate and its next admission serves the invalidation debt.
-        for base in retired {
-            let retirement = self
-                .extents
-                .remove(base, None)
-                .map_err(|error| fail(format!("soft slot retirement {base:?}: {error:?}")))?
-                .ok_or_else(|| fail(format!("soft slot retirement missing extent {base:?}")))?;
-            let completion = retirement
-                .pending
-                .try_complete()
-                .map_err(|_| fail("soft slot retirement found a running vCPU"))?;
-            self.extents.reclaim(&completion);
-        }
-        for (index, slot) in retained.iter() {
-            if !slot.same_registration(self.retained.get(index)) {
-                Self::install_extent(&mut self.extents, &slot.region)?;
-            }
-        }
-
-        self.placement = placement;
-        self.retained = retained;
-        Ok(true)
+    /// the same shared invalidation domain and frame code generations across
+    /// reuse.
+    pub fn refresh(&mut self) -> Result<bool, TrapError> {
+        self.vm.sync_extents()
     }
 
-    /// Consume the writes in the only runnable (slot 0) view. A peer cannot
-    /// run with an independent code inventory until the multi-vCPU work.
-    pub(crate) fn invalidate_host_writes(&mut self) -> Result<(), TrapError> {
-        let mut slots = self.vm.slots();
-        for &page in &slots.host_written {
-            match self
-                .extents
-                .invalidate_host_written_page(page, BOOT_GENERATION)
-            {
-                // Custody recorded the write while the slot existed. A
-                // subsequent retirement already deactivated its code pages.
-                Ok(()) | Err(HostWriteError::Owner) => {}
-                Err(error) => return Err(fail(format!("soft host write {page:?}: {error:?}"))),
+    /// Invalidate every host-written page recorded after this view's cursor.
+    /// Does not clear `SoftVm`'s log so sibling views also observe the write.
+    pub fn invalidate_host_writes(&mut self) -> Result<(), TrapError> {
+        let (pages, max_seq) = {
+            let slots = self.vm.slots();
+            if slots.host_write_seq <= self.last_host_write_seq {
+                return Ok(());
             }
+            let pages: Vec<FrameGpa> = slots
+                .host_writes
+                .iter()
+                .filter_map(|(&page, &seq)| (seq > self.last_host_write_seq).then_some(page))
+                .collect();
+            (pages, slots.host_write_seq)
+        };
+        if !pages.is_empty() {
+            self.vm.with_extents_mut(|extents| {
+                for page in pages {
+                    match extents.invalidate_host_written_page(page, BOOT_GENERATION) {
+                        // Custody recorded the write while the slot existed. A
+                        // subsequent retirement already deactivated its code pages.
+                        Ok(()) | Err(HostWriteError::Owner) => {}
+                        Err(error) => {
+                            return Err(fail(format!("soft host write {page:?}: {error:?}")));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
-        slots.host_written.clear();
+        self.last_host_write_seq = max_seq;
         Ok(())
     }
 
@@ -306,13 +414,14 @@ impl SoftCarrierMemory {
     pub fn admit_root(&mut self, root: u64) -> Result<(), TrapError> {
         let root = RootGpa::page_aligned(FrameGpa::new(root))
             .ok_or_else(|| fail("soft root alignment"))?;
-        if self
-            .extents
-            .lookup_span(root.address().raw(), PAGE_SIZE_4K)
-            .is_some_and(|extent| extent.generation == BOOT_GENERATION)
-            && (self.extents.expected_generation(root) == Some(BOOT_GENERATION)
-                || self.extents.set_root_generation(root, BOOT_GENERATION))
-        {
+        let ok = self.vm.with_extents_mut(|extents| {
+            extents
+                .lookup_span(root.address().raw(), PAGE_SIZE_4K)
+                .is_some_and(|extent| extent.generation == BOOT_GENERATION)
+                && (extents.expected_generation(root) == Some(BOOT_GENERATION)
+                    || extents.set_root_generation(root, BOOT_GENERATION))
+        });
+        if ok {
             Ok(())
         } else {
             Err(fail(format!(
@@ -324,17 +433,41 @@ impl SoftCarrierMemory {
 }
 
 // SAFETY: each placement points to allocations held by its retained
-// snapshot. Refresh completes removals in the CPU's own invalidation domain
+// snapshot. Refresh completes removals in the shared invalidation domain
 // before replacing the placement or releasing the previous snapshot.
 unsafe impl SoftMmuMemory for SoftCarrierMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn acquire_split_lock(&self) {
+        while self
+            .vm
+            .split_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+
+    fn release_split_lock(&self) {
+        self.vm.split_lock.store(false, Ordering::Release);
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        let guard = self
+            .vm
+            .placement
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[allow(clippy::expect_used)]
+        let published = guard
+            .as_ref()
+            .expect("soft placement published before memory access");
+        f(&published.placement)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.vm.with_extents(f)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.vm.with_extents_mut(f)
     }
 }
 
@@ -368,12 +501,14 @@ mod tests {
                 memory_size: (N * 4096) as u64,
                 userspace_addr: host.0.as_mut_ptr() as u64,
             },
-            backing: Arc::clone(backing),
+            _backing: Arc::clone(backing),
         }
     }
 
     fn publish(vm: &SoftVm, slots: impl IntoIterator<Item = (u32, RetainedSlot)>) {
-        vm.slots().retained = Some(Arc::new(slots.into_iter().collect()));
+        let mut table = vm.slots();
+        table.retained = Some(Arc::new(slots.into_iter().collect()));
+        table.retained_seq = table.retained_seq.saturating_add(1);
     }
 
     #[test]
@@ -399,7 +534,7 @@ mod tests {
             ],
         );
         let mut memory = SoftCarrierMemory::new(&vm, ROOT_GPA).expect("soft memory");
-        assert!(memory.extents().lookup_span(CHILD_GPA, 4096).is_some());
+        assert!(memory.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_some()));
         let probe = [0x5a_u8; 8];
         memory
             .write_host_bytes(FrameGpa::new(CHILD_GPA), BOOT_GENERATION, &probe)
@@ -410,11 +545,11 @@ mod tests {
         publish(&vm, [(0, slot(0, ROOT_GPA, &mut root_host, &root_backing))]);
         assert!(memory.refresh().expect("refresh retires the slot"));
         assert!(
-            memory.extents().lookup_span(CHILD_GPA, 4096).is_none(),
+            memory.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_none()),
             "the retired slot's extent must be removed"
         );
         assert_eq!(
-            memory.extents().pending_identities(),
+            memory.with_extents(|e| e.pending_identities()),
             0,
             "the retirement must be reclaimed in the CPU's own domain"
         );
@@ -425,7 +560,7 @@ mod tests {
             "an access to the retired GPA must fault"
         );
         assert!(
-            memory.extents().lookup_span(ROOT_GPA, 4096).is_some(),
+            memory.with_extents(|e| e.lookup_span(ROOT_GPA, 4096).is_some()),
             "an unrelated slot survives the retirement"
         );
 
@@ -441,7 +576,7 @@ mod tests {
             ],
         );
         assert!(memory.refresh().expect("refresh installs the replacement"));
-        assert!(memory.extents().lookup_span(CHILD_GPA, 4096).is_some());
+        assert!(memory.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_some()));
         let fresh = [0xc3_u8; 8];
         memory
             .write_host_bytes(FrameGpa::new(CHILD_GPA), BOOT_GENERATION, &fresh)
@@ -456,5 +591,163 @@ mod tests {
             probe,
             "the retired backing is untouched"
         );
+    }
+
+    #[test]
+    fn code_page_publication_marks_peer_view_and_retirement_waits_for_running_peer_ack() {
+        use carrick_softmmu::{SoftTlb, X86HostPage4K};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let vm = SoftVm::new();
+        let mut root_host = Box::new(HostPages::<2>([[0; 4096]; 2]));
+        let mut child_host = Box::new(HostPages::<1>([[0; 4096]; 1]));
+        let root_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(ROOT_GPA), 2 * 4096).expect("root backing"),
+        );
+        let child_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(CHILD_GPA), 4096).expect("child backing"),
+        );
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (1, slot(1, CHILD_GPA, &mut child_host, &child_backing)),
+            ],
+        );
+        let mut view0 = SoftCarrierMemory::new(&vm, ROOT_GPA).expect("view0");
+        let view1 = SoftCarrierMemory::new(&vm, ROOT_GPA).expect("view1");
+        let mut tlb0 = SoftTlb::default();
+        let mut tlb1 = SoftTlb::default();
+        let mut seat0 =
+            unsafe { vm.with_extents(|e| e.register_vcpu_unguarded(&mut tlb0)) }.expect("seat0");
+        let mut seat1 =
+            unsafe { vm.with_extents(|e| e.register_vcpu_unguarded(&mut tlb1)) }.expect("seat1");
+
+        // Code-page publication in view0 is immediately visible in peer view1.
+        let auth_gpa = view0
+            .with_extents(|e| e.authenticate_frame(FrameGpa::new(CHILD_GPA), BOOT_GENERATION))
+            .expect("authenticate child gpa");
+        view0.mark_code_page(auth_gpa, &mut [&mut tlb0]);
+        assert!(view1.with_extents(|e| e.is_code_page(auth_gpa)));
+
+        // Put peer seat1 into running state, then retire CHILD_GPA from view0.
+        unsafe { seat1.block_entry_unguarded(&mut tlb1) }.expect("seat1 enter");
+        publish(&vm, [(0, slot(0, ROOT_GPA, &mut root_host, &root_backing))]);
+
+        let refresh_done = Arc::new(AtomicBool::new(false));
+        let refresh_done_bg = Arc::clone(&refresh_done);
+        let handle = std::thread::spawn(move || {
+            let changed = view0.refresh().expect("refresh retires child");
+            assert!(changed);
+            refresh_done_bg.store(true, Ordering::Release);
+            view0
+        });
+
+        // Wait for the retirement to request a safe point on running seat1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !seat1.exit_requested() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            seat1.exit_requested(),
+            "retirement should request safe point on running peer"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !refresh_done.load(Ordering::Acquire),
+            "retirement must wait for running peer acknowledgement before reclaim"
+        );
+
+        // Peer reaches a safe point and acknowledges; retirement completes.
+        let owed = unsafe { seat1.block_entry_unguarded(&mut tlb1) }.expect("seat1 ack");
+        assert!(owed, "running peer should owe retirement invalidation");
+        seat1.park();
+        seat0.park();
+
+        let mut view0 = handle.join().expect("refresh thread");
+        assert!(refresh_done.load(Ordering::Acquire));
+        assert!(view0.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_none()));
+
+        // Install a replacement backing at CHILD_GPA and verify peer view1
+        // reads the new backing through the unified placement/extents publication.
+        let mut replacement_host = Box::new(HostPages::<1>([[0x42; 4096]; 1]));
+        let replacement_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(CHILD_GPA), 4096).expect("replacement backing"),
+        );
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (
+                    1,
+                    slot(1, CHILD_GPA, &mut replacement_host, &replacement_backing),
+                ),
+            ],
+        );
+        assert!(view0.refresh().expect("refresh installs replacement"));
+        let auth = view1
+            .with_extents(|e| e.authenticate_frame(FrameGpa::new(CHILD_GPA), BOOT_GENERATION))
+            .expect("authenticate replacement gpa");
+        let host_page = view1
+            .with_placement(|p| p.host(auth))
+            .expect("peer view1 resolves replacement placement");
+        assert_eq!(
+            host_page.page_base(),
+            replacement_host.0[0].as_ptr() as usize
+        );
+
+        // Code-page activation while peer seat1 is running must wait for
+        // write-plane revocation before mark_code_page_for returns.
+        unsafe { seat1.block_entry_unguarded(&mut tlb1) }.expect("seat1 reenter");
+        let mark_done = Arc::new(AtomicBool::new(false));
+        let mark_done_bg = Arc::clone(&mark_done);
+        let vm_bg = vm.clone();
+        let mark_handle = std::thread::spawn(move || {
+            let mut tlb0_bg = SoftTlb::default();
+            let mut seat0_bg =
+                unsafe { vm_bg.with_extents(|e| e.register_vcpu_unguarded(&mut tlb0_bg)) }
+                    .expect("seat0_bg");
+            let req = unsafe {
+                carrick_softmmu::SoftRequester::new_unguarded(&mut seat0_bg, &mut tlb0_bg)
+            };
+            let gen_num = view0.mark_code_page_for(auth, Some(req), &mut []);
+            assert_ne!(gen_num, 0);
+            mark_done_bg.store(true, Ordering::Release);
+            seat0_bg.park();
+            view0
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !seat1.exit_requested() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            seat1.exit_requested(),
+            "code-page activation should request safe point on running peer"
+        );
+        assert!(
+            !mark_done.load(Ordering::Acquire),
+            "mark_code_page_for must wait for running peer write revocation"
+        );
+        let revoke_owed = unsafe { seat1.block_entry_unguarded(&mut tlb1) }.expect("seat1 revoke");
+        assert!(revoke_owed, "running peer should owe write revocation");
+        seat1.park();
+        let mut view0 = mark_handle.join().expect("mark thread");
+        assert!(mark_done.load(Ordering::Acquire));
+
+        // Per-view host-write cursors are independent.
+        let mut view1_mut = view1;
+        let gen_before_host = view0.with_extents(|e| e.code_generation(auth));
+        vm.host_wrote_ram(FrameGpa::new(CHILD_GPA), 4);
+        view0
+            .invalidate_host_writes()
+            .expect("view0 drains host write");
+        let gen_after_v0 = view0.with_extents(|e| e.code_generation(auth));
+        assert!(gen_after_v0 > gen_before_host);
+        view1_mut
+            .invalidate_host_writes()
+            .expect("view1 keeps own host-write cursor");
+        let gen_after_v1 = view1_mut.with_extents(|e| e.code_generation(auth));
+        assert!(gen_after_v1 > gen_after_v0);
     }
 }

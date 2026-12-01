@@ -256,14 +256,14 @@ impl SharedTwoVcpuSoftMemory {
 // SAFETY: the caller owns RAM through both joins; inventories are never edited after boot.
 // Guest data writes are disjoint, and only the owning CPU reads each scratch word.
 unsafe impl SoftMmuMemory for SharedTwoVcpuSoftMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
 }
 

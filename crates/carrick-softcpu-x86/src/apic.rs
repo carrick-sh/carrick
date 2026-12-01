@@ -194,7 +194,8 @@ impl MonotonicTscClock {
         Self::with_block_floor(base_tsc, 0)
     }
 
-    pub(crate) fn with_block_floor(base_tsc: u64, ticks_per_block: u64) -> Self {
+    #[must_use]
+    pub fn with_block_floor(base_tsc: u64, ticks_per_block: u64) -> Self {
         Self {
             base_tsc,
             anchor: Instant::now(),

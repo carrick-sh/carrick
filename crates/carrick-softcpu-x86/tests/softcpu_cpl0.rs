@@ -171,24 +171,34 @@ impl Cpl0TestMemory {
 
 // SAFETY: `Cpl0TestMemory` pairs `placement` with its single private `extents` domain.
 unsafe impl SoftMmuMemory for Cpl0TestMemory {
-    fn placement(&self) -> &LinearPlacement {
-        &self.placement
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.placement)
     }
-    fn extents(&self) -> &ExtentTable {
-        &self.extents
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.extents)
     }
-    fn mark_code_page(
+    fn mark_code_page_for(
         &mut self,
         frame: carrick_softcpu_x86::AuthenticatedGpa,
+        requester: Option<carrick_softmmu::SoftRequester<'_>>,
         tlbs: &mut [&mut carrick_softcpu_x86::SoftTlb],
     ) -> u64 {
         if !self.code_frames.contains(&frame) {
             self.code_frames.push(frame);
         }
-        self.extents.mark_code_page(frame, tlbs)
+        let (code_gen, pending) = self.extents.start_code_page(frame, requester, tlbs);
+        if let Some(mut pending) = pending {
+            loop {
+                match pending.try_complete() {
+                    Ok(_) => break,
+                    Err(next) => pending = next,
+                }
+            }
+        }
+        code_gen
     }
-    fn extents_mut(&mut self) -> &mut ExtentTable {
-        &mut self.extents
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.extents)
     }
 }
 
@@ -1232,10 +1242,10 @@ fn idt_delivery_enforces_sdm_double_fault_classes() {
         setup_cpl0_cpu(&[0x0F, 0x0B], Box::new(GuestCpuidView::default()));
     let code_gpa = translate_va(cpu.context_mut(), &mut mem, CODE_VA, SoftAccessKind::Read).unwrap()
         as usize
-        - mem.placement().base_host_addr();
+        - mem.with_placement(|p| p.base_host_addr());
     let stack_gpa = translate_va(cpu.context_mut(), &mut mem, STACK_VA, SoftAccessKind::Read)
         .unwrap() as usize
-        - mem.placement().base_host_addr();
+        - mem.with_placement(|p| p.base_host_addr());
     let (gp_h, np_h, pf_h, df_h) = (
         CODE_VA + 0x100,
         CODE_VA + 0x110,
@@ -1645,11 +1655,17 @@ fn issue1272_pushf_16_and_64_clear_rf_and_vm_in_image() {
         )
         .unwrap();
         let image = mem.read_gpa(
-            (stack as usize - mem.placement().base_host_addr()) as u64,
+            (stack as usize - mem.with_placement(|p| p.base_host_addr())) as u64,
             width as usize,
         );
         let mut value = [0u8; 8];
         value[..width as usize].copy_from_slice(&image);
         assert_eq!(u64::from_le_bytes(value), 0x202);
+    }
+}
+
+impl Cpl0TestMemory {
+    fn extents(&self) -> &ExtentTable {
+        &self.extents
     }
 }

@@ -574,8 +574,8 @@ impl SoftVcpu<AtomicU64> {
         access: crate::domains::Access,
         mode: crate::domains::CpuAccessMode,
     ) -> Result<crate::walker::AccessOutcome, crate::domains::SoftTranslationError> {
-        let mut admitted = self
-            .admit(memory.extents())
+        let mut admitted = memory
+            .with_extents(|extents| self.admit(extents))
             .map_err(|error| crate::domains::SoftTranslationError::Admission { va, error })?;
         admitted.probe_or_walk_outcome(walker, memory, root, va, access_len, access, mode)
     }
@@ -722,13 +722,15 @@ impl SeatAdmission<'_, AtomicU64> {
         access: crate::domains::Access,
         mode: crate::domains::CpuAccessMode,
     ) -> Result<crate::walker::AccessOutcome, crate::domains::SoftTranslationError> {
-        if !memory.extents().is_member(&self.vcpu.seat) {
+        if !memory.with_extents(|extents| extents.is_member(&self.vcpu.seat)) {
             return Err(crate::domains::SoftTranslationError::Admission {
                 va,
                 error: SoftAdmitError::ForeignInventory,
             });
         }
-        if self.vcpu.seat.domain.is_terminal() || memory.extents().is_terminal() {
+        if self.vcpu.seat.domain.is_terminal()
+            || memory.with_extents(|extents| extents.is_terminal())
+        {
             self.vcpu.seat.park();
             return Err(crate::domains::SoftTranslationError::Admission {
                 va,
