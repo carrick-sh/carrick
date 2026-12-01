@@ -1077,7 +1077,8 @@ pub fn check_image_abi(image: &[u8]) -> Result<ImageHeader, ImageAbiError> {
 /// whose copy differs.
 pub const EL1_ABI_LAYOUT_HASH: u64 = {
     let facts: &[u64] = &[
-        carrick_core_abi::X86_INITIAL_BOOT_VERSION as u64,
+        // Keep the ARM EL1 layout hash stable across x86-only boot-header bumps (was X86_INITIAL_BOOT_VERSION = 8).
+        8,
         EL1_REGION_BASE,
         EL1_REGION_SIZE,
         EL1_IMAGE_SIZE.raw(),
