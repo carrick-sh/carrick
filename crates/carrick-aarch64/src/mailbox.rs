@@ -464,6 +464,14 @@ pub const fn classify_hvc_immediate(immediate: u16) -> HvcImmediateKind {
     }
 }
 
+/// Classify an AArch64 `ESR_EL2` syndrome when it represents an `HVC #imm`
+/// (`EC = 0x16`), returning `None` for any non-HVC exception class.
+#[must_use]
+pub fn classify_hvc_syndrome(syndrome: u64) -> Option<HvcImmediateKind> {
+    carrick_hal::is_aarch64_hvc_exception(syndrome)
+        .then(|| classify_hvc_immediate((syndrome & 0xffff) as u16))
+}
+
 /// Portable single-slot `Aarch64SyscallMailbox` host wire protocol owner.
 ///
 /// Owns protocol generation, sequence, portal, continuation, and response
@@ -1697,3 +1705,6 @@ mod tests {
         assert_eq!(slot.pending_normal_return(), Ok(None));
     }
 }
+
+#[cfg(test)]
+mod hvc_tests;
