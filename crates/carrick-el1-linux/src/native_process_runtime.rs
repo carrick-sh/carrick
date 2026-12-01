@@ -3391,6 +3391,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         );
         let action = signals.action(event.signal());
         if row.metadata().namespace_pid == 1
+            && !blocked.contains(event.signal())
             && action.disposition == carrick_signal_core::policy::Disposition::Default
             && event.source() != carrick_el1_abi::ExternalSignalSource::HostFault
             && carrick_signal_core::policy::is_init_protected_default_signal(

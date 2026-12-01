@@ -4759,6 +4759,19 @@ pub fn zone_tables() -> Option<&'static ZoneTables> {
     Some(unsafe { &*((ptr + EL1_ZONE_OFFSET as usize) as *const ZoneTables) })
 }
 
+/// The EL1 counters block through the host's mapping of the EL1 region, when
+/// it is mapped.
+pub fn counters_host() -> Option<&'static Counters> {
+    let ptr = get_el1_region_host_ptr();
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: the region is mapped for the carrier's life while the pointer
+    // is recorded, suitably aligned, and Counters fields accessed cross-zone
+    // are atomics.
+    Some(unsafe { &*((ptr + EL1_COUNTERS_OFFSET as usize) as *const Counters) })
+}
+
 /// Publish the zone identity of the task loaded on `slot` (0 disables
 /// in-guest futex service for it).
 pub fn publish_zone_identity(slot: usize, zone_mm: u64, thread_serial: u64) {
