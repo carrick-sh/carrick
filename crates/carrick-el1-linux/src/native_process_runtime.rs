@@ -6028,7 +6028,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         {
             self.current.linux.mark_native_signal_work();
         }
-        let interrupt = signals.has_deliverable(signal_record, blocked);
+        let target_is_init = graph
+            .owner
+            .task(target_key)
+            .is_ok_and(|row| row.metadata().namespace_pid == 1);
+        let interrupt = signals.has_deliverable_with_init(signal_record, blocked, target_is_init);
         let ipc_channels = if interrupt {
             graph.pending.ipc_channels(&target_key)
         } else {
@@ -7070,6 +7074,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .task(self.key)
                 .map_err(|_| NativeFailure::Stale)?;
             let resources = row.native().resources();
+            let is_init = row.metadata().namespace_pid == 1;
             let signals = resources.signals().clone();
             let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
@@ -7103,7 +7108,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 return Ok(returned(i64::from(signal.number())));
             }
-            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
+            if signals.has_deliverable_with_init(self.record, blocked, is_init) {
                 return Ok(returned(
                     carrick_personality_linux::abi::signal::LINUX_EINTR.guest_retval(),
                 ));
@@ -7155,17 +7160,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         loop {
             // A publication after this snapshot must invalidate enrollment.
             let observed = channel.generation.generation();
-            let signals = self
-                .runtime
-                .graph
-                .lock()
-                .owner
-                .task(self.key)
-                .map_err(|_| NativeFailure::Stale)?
-                .native()
-                .resources()
-                .signals()
-                .clone();
+            let (signals, is_init) = {
+                let graph = self.runtime.graph.lock();
+                let row = graph
+                    .owner
+                    .task(self.key)
+                    .map_err(|_| NativeFailure::Stale)?;
+                (
+                    row.native().resources().signals().clone(),
+                    row.metadata().namespace_pid == 1,
+                )
+            };
             let now = self.service.signal_now()?;
             if now.raw() >= deadline.0.raw() {
                 return Ok(returned(0));
@@ -7173,7 +7178,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
             );
-            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
+            if signals.has_deliverable_with_init(self.record, blocked, is_init) {
                 return Ok(self.sleep_interrupted(remaining, deadline, now));
             }
             #[cfg(test)]
@@ -13286,7 +13291,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         fatal_signal_work |=
                             target_signals.has_default_terminating_deliverable(signal_record, mask);
                         if (preferred_member.is_none() || !mask.contains(signal))
-                            && target_signals.has_deliverable(signal_record, mask)
+                            && target_signals.has_deliverable_with_init(
+                                signal_record,
+                                mask,
+                                row.metadata().namespace_pid == 1,
+                            )
                         {
                             wake_target = true;
                             if let Some(zone_record) = zone_record {
@@ -13375,7 +13384,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
             );
-            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
+            if signals.has_deliverable_with_init(
+                self.record,
+                blocked,
+                row.metadata().namespace_pid == 1,
+            ) {
                 return Err(carrick_personality_linux::abi::signal::LINUX_EINTR);
             }
             #[cfg(test)]
@@ -13486,8 +13499,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .clone()
                 .ok_or(carrick_personality_linux::abi::signal::LINUX_ESRCH)?;
             let generation = channel.generation.generation();
-            let available =
-                signals.has_deliverable_with_init(self.record, mask, self.is_namespace_init());
+            let available = signals.has_deliverable_with_init(
+                self.record,
+                mask,
+                row.metadata().namespace_pid == 1,
+            );
             #[cfg(test)]
             if let Some(hook) = self.runtime.signal_check_hook.lock().take() {
                 hook();

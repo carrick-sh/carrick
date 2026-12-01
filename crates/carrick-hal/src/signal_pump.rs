@@ -84,12 +84,15 @@ fn install_sigchld_handler() {
     if SIGCHLD_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let mut saved = SAVED_SIGCHLD.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
+        let mut prev: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = sigchld_handler as *const () as libc::sighandler_t;
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
-        libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGCHLD, &action, &mut prev);
+        *saved = Some(prev);
     }
 }
 
@@ -251,16 +254,25 @@ fn install_handlers<G: HostSignalGlue>() {
 }
 
 fn restore_handlers() {
-    let Some(prevs) = SAVED_ACTIONS
+    if let Some(prevs) = SAVED_ACTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-    else {
-        return;
-    };
-    for (idx, &sig) in PUMP_SIGNALS.iter().enumerate() {
+    {
+        for (idx, &sig) in PUMP_SIGNALS.iter().enumerate() {
+            unsafe {
+                libc::sigaction(sig, &prevs[idx], std::ptr::null_mut());
+            }
+        }
+    }
+    if let Some(prev) = SAVED_SIGCHLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        SIGCHLD_INSTALLED.store(false, Ordering::SeqCst);
         unsafe {
-            libc::sigaction(sig, &prevs[idx], std::ptr::null_mut());
+            libc::sigaction(libc::SIGCHLD, &prev, std::ptr::null_mut());
         }
     }
 }
@@ -436,6 +448,8 @@ pub fn pump_passes() -> u64 {
 static PUMP_WAKE: Mutex<Option<PumpWake>> = Mutex::new(None);
 #[cfg(unix)]
 static SAVED_ACTIONS: Mutex<Option<[libc::sigaction; 4]>> = Mutex::new(None);
+#[cfg(unix)]
+static SAVED_SIGCHLD: Mutex<Option<libc::sigaction>> = Mutex::new(None);
 
 fn wake_bound_executors() {
     let wake = PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -468,8 +482,11 @@ impl Drop for PumpWakeBinding {
 /// start binds here before the guest's first instruction, so a host
 /// SIGHUP/SIGINT/QUIT/TERM is always the guest's to decide (#3258).
 pub fn bind_pump_wake<G: HostSignalGlue>(wake: PumpWake) -> PumpWakeBinding {
-    install_handlers::<G>();
-    *PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+    {
+        let mut bound = PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        install_handlers::<G>();
+        *bound = Some(Arc::clone(&wake));
+    }
     let binding = PumpWakeBinding(wake);
     if PUMP_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

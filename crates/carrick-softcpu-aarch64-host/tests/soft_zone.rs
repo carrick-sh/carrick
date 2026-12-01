@@ -1451,6 +1451,11 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     code.push(movz(5, 0, 0));
     code.push(movz(8, NR_FUTEX, 0));
     code.push(A64_SVC_0);
+    // Futex must have returned -EINTR (-4). If not, exit(99).
+    code.push(0xb100_101f); // cmn x0, #4
+    code.push(0x5400_0080); // b.eq +16 (skip movz x0,99; movz x8,93; svc #0)
+    code.push(movz(0, 99, 0));
+    exit_with_x0(&mut code);
     // After SIGQUIT wakes the futex and runs the handler, exit(caught - SIGQUIT).
     code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
     code.push(ldr(21, 9, 0));
