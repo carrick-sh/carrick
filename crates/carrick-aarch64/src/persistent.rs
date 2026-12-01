@@ -312,8 +312,11 @@ pub trait Aarch64CarrierMetadata:
 {
     /// The carrier's exact grant identity.
     fn carrier_identity(&self) -> core::num::NonZeroU64;
-    /// The settlement of guest EL1 COW completions for this carrier's MMs.
-    fn guest_cow_settlement(&self) -> std::sync::Arc<dyn carrick_el1_abi::CowGrantSettlement>;
+    /// The settlement of guest EL1 COW completions for this carrier's MMs, if
+    /// the carrier settles them on the host.
+    fn guest_cow_settlement(
+        &self,
+    ) -> Option<std::sync::Arc<dyn carrick_el1_abi::CowGrantSettlement>>;
     /// The venue this carrier's transfer custody serves private file pages
     /// through.
     fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue;

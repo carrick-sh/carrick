@@ -572,9 +572,9 @@ impl carrick_aarch64::persistent::Aarch64CarrierMetadata for CarrierMetadataAcce
         self.carrier.custody.transfer_carrier
     }
 
-    fn guest_cow_settlement(&self) -> Arc<dyn carrick_el1_abi::CowGrantSettlement> {
-        Arc::new(crate::trap::CarrierGuestCowSettlement::new(Arc::clone(
-            &self.carrier,
+    fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
+        Some(Arc::new(crate::trap::CarrierGuestCowSettlement::new(
+            Arc::clone(&self.carrier),
         )))
     }
 
