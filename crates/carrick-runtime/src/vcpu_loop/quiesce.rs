@@ -317,6 +317,38 @@ pub(super) struct PreparedVforkSuspension {
     pub(super) activation: executor::PreparedVforkChildActivation,
 }
 
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+pub(super) fn rollback_and_settle_fork_prepare_error(
+    kernel: &Kernel,
+    parent_context: &carrick_kernel::kernel::KernelContext,
+    installed_pidfd: Option<i32>,
+    child_key: carrick_kernel::kernel::TaskKey,
+    error: RuntimeError,
+) -> Result<PreparedInProcessFork, RuntimeError> {
+    if let Some(fd) = installed_pidfd {
+        let _ = kernel.dispatcher.remove_installed_hvpatch_child_pidfd(
+            parent_context,
+            fd,
+            child_key,
+        );
+    }
+    if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkWait(wait)) = error {
+        return Ok(PreparedInProcessFork::ParkOnOwner(wait));
+    }
+    if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkRefused { errno }) = &error {
+        let errno = if *errno == carrick_abi::LINUX_EBUSY
+            || *errno == carrick_abi::LINUX_ESTALE
+        {
+            crate::linux_abi::LINUX_EAGAIN
+        } else {
+            *errno
+        };
+        return Ok(PreparedInProcessFork::Complete(Some(errno.guest_retval())));
+    }
+    Err(error)
+}
+
 pub(super) enum PreparedInProcessFork {
     ParkOnOwner(carrick_el1_abi::PortalOwnerWait),
     Complete(Option<i64>),
@@ -1325,23 +1357,13 @@ where
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
-                rollback_pidfd(installed_pidfd);
-                if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkWait(wait)) = error {
-                    return Ok(PreparedInProcessFork::ParkOnOwner(wait));
-                }
-                if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkRefused { errno }) =
-                    &error
-                {
-                    let errno = if *errno == carrick_abi::LINUX_EBUSY
-                        || *errno == carrick_abi::LINUX_ESTALE
-                    {
-                        crate::linux_abi::LINUX_EAGAIN
-                    } else {
-                        *errno
-                    };
-                    return Ok(PreparedInProcessFork::Complete(Some(errno.guest_retval())));
-                }
-                return Err(error);
+                return rollback_and_settle_fork_prepare_error(
+                    kernel,
+                    parent_context,
+                    installed_pidfd,
+                    child_key,
+                    error,
+                );
             }
         };
         if let Some(scope) = kernel.dispatcher.work_scope() {
