@@ -187,6 +187,45 @@ fn signal_record_exists<C: ProcessContext>(zone: &ZoneTables<C>, record: RecordR
         })
 }
 
+fn interrupt_member_wait<
+    'a,
+    M: Clone,
+    C: ProcessContext,
+    S: NativeProcessService<'a, C, Mm = M>,
+>(
+    runtime: &NativeProcessRuntime<'a, M, C>,
+    zone: &'a ZoneTables<C>,
+    slot: SlotId,
+    service: &mut S,
+    record: RecordRef,
+    #[cfg(test)] probe: Option<&(dyn Fn(u32) + Sync)>,
+) -> Result<(), NativeFailure> {
+    runtime.cancel_service(record, slot, service)?;
+    if !runtime.graph.lock().has_member_wait(&record) {
+        let mut effects = WakeEffects::default();
+        let passes = carrick_sched_core::OwedPasses::new();
+        let claimed = zone.interrupt_parked_futex(
+            record,
+            slot,
+            carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+            &NativeBucketWait {
+                lifetime: core::marker::PhantomData,
+                #[cfg(test)]
+                probe,
+            },
+            &mut effects,
+            &passes,
+        );
+        service.send_owed_passes(passes);
+        if claimed {
+            service.wake_effects(effects);
+            return Ok(());
+        }
+    }
+    request_signal_reschedule(zone, service, record);
+    Ok(())
+}
+
 fn request_signal_reschedule<'a, C: ProcessContext, S: NativeProcessService<'a, C>>(
     zone: &ZoneTables<C>,
     service: &mut S,
@@ -3414,7 +3453,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 signals.enqueue_thread(member.record, event.signal(), info);
             }
         }
-        let interrupt = signals.has_deliverable(member.record, blocked);
+        let interrupt = signals.has_deliverable_with_init(
+            member.record,
+            blocked,
+            row.metadata().namespace_pid == 1,
+        );
         let ipc_channels = if interrupt {
             graph.pending.ipc_channels(&member.process)
         } else {
@@ -3433,31 +3476,15 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             )?;
         }
         if interrupt {
-            service_runtime.cancel_service(wake_record, publishing_slot, service)?;
-            if !service_runtime.graph.lock().has_member_wait(&wake_record) {
-                let mut effects = WakeEffects::default();
-                let passes = carrick_sched_core::OwedPasses::new();
-                let claimed = zone.interrupt_parked_futex(
-                    wake_record,
-                    publishing_slot,
-                    carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
-                    &NativeBucketWait {
-                        lifetime: core::marker::PhantomData,
-                        #[cfg(test)]
-                        probe: None,
-                    },
-                    &mut effects,
-                    &passes,
-                );
-                service.send_owed_passes(passes);
-                if claimed {
-                    service.wake_effects(effects);
-                } else {
-                    request_signal_reschedule(zone, service, wake_record);
-                }
-            } else {
-                request_signal_reschedule(zone, service, wake_record);
-            }
+            interrupt_member_wait(
+                &service_runtime,
+                zone,
+                publishing_slot,
+                service,
+                wake_record,
+                #[cfg(test)]
+                None,
+            )?;
         }
         if let Some(channel) = channel {
             publish_signal_channel(
@@ -6032,32 +6059,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     fn interrupt_member_record(&mut self, record: RecordRef) -> Result<(), NativeFailure> {
-        self.runtime
-            .cancel_service(record, self.source.slot, self.service)?;
-        if !self.runtime.graph.lock().has_member_wait(&record) {
-            let mut effects = WakeEffects::default();
-            let passes = carrick_sched_core::OwedPasses::new();
-            let claimed = self.source.zone.interrupt_parked_futex(
-                record,
-                self.source.slot,
-                carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
-                &NativeBucketWait {
-                    lifetime: core::marker::PhantomData,
-                    #[cfg(test)]
-                    probe: self.publication_wait_probe,
-                },
-                &mut effects,
-                &passes,
-            );
-            // A lost claim still owes the passes its queue-lock release did.
-            self.service.send_owed_passes(passes);
-            if claimed {
-                self.service.wake_effects(effects);
-                return Ok(());
-            }
-        }
-        request_signal_reschedule(self.source.zone, self.service, record);
-        Ok(())
+        interrupt_member_wait(
+            self.runtime,
+            self.source.zone,
+            self.source.slot,
+            self.service,
+            record,
+            #[cfg(test)]
+            self.publication_wait_probe,
+        )
     }
 
     /// See [`NativeProcessRuntime::give_fixture_root_a_cwd`].
@@ -7093,7 +7103,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
                 return Ok(returned(i64::from(signal.number())));
             }
-            if signals.has_deliverable(self.record, blocked) {
+            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
                 return Ok(returned(
                     carrick_personality_linux::abi::signal::LINUX_EINTR.guest_retval(),
                 ));
@@ -7163,7 +7173,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
             );
-            if signals.has_deliverable(self.record, blocked) {
+            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
                 return Ok(self.sleep_interrupted(remaining, deadline, now));
             }
             #[cfg(test)]
@@ -7474,7 +7484,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         row.native()
             .resources()
             .signals()
-            .has_deliverable(self.record, blocked)
+            .has_deliverable_with_init(self.record, blocked, row.metadata().namespace_pid == 1)
     }
 
     /// The member's group is closing for an exit (`exit_group`, or a fatal
@@ -13365,7 +13375,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                 carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
             );
-            if signals.has_deliverable(self.record, blocked) {
+            if signals.has_deliverable_with_init(self.record, blocked, self.is_namespace_init()) {
                 return Err(carrick_personality_linux::abi::signal::LINUX_EINTR);
             }
             #[cfg(test)]
@@ -13476,7 +13486,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .clone()
                 .ok_or(carrick_personality_linux::abi::signal::LINUX_ESRCH)?;
             let generation = channel.generation.generation();
-            let available = signals.has_deliverable(self.record, mask);
+            let available =
+                signals.has_deliverable_with_init(self.record, mask, self.is_namespace_init());
             #[cfg(test)]
             if let Some(hook) = self.runtime.signal_check_hook.lock().take() {
                 hook();

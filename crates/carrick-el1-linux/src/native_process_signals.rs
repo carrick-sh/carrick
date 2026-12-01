@@ -562,7 +562,15 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
     ) -> bool {
-        let deliverable = self.deliverable_now(tid, blocked);
+        self.has_deliverable_with_init(tid, blocked, false)
+    }
+    pub fn has_deliverable_with_init(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
+        let deliverable = self.deliverable_now_with_init(tid, blocked, is_namespace_init);
         #[cfg(test)]
         if !deliverable {
             let hook = self.resources.after_empty_check.lock().take();
@@ -618,7 +626,12 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         let previous = self.resources.after_empty_check.lock().replace(hook);
         assert!(previous.is_none(), "one armed empty-check hook");
     }
-    fn deliverable_now(&self, tid: carrick_sched_core::RecordRef, blocked: SigBlockMask) -> bool {
+    fn deliverable_now_with_init(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+        is_namespace_init: bool,
+    ) -> bool {
         let resources = self.resources.lock();
         let thread = resources.thread_pending_set(tid);
         let mut selected = blocked.select(resources.inbox.pending().present().union(thread));
@@ -627,7 +640,11 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 return false;
             };
             let action = resources.actions.action(signal);
-            if carrick_signal_core::policy::action_interrupts_wait(signal, action)
+            let init_protected = is_namespace_init
+                && action.disposition == Disposition::Default
+                && carrick_signal_core::policy::is_init_protected_default_signal(signal.number());
+            if !init_protected
+                && carrick_signal_core::policy::action_interrupts_wait(signal, action)
                 && !awaits_stop_custody(action, signal)
             {
                 return true;

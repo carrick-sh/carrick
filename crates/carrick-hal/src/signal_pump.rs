@@ -227,16 +227,42 @@ pub fn poke() {
 /// Install the `sigaction` disposition (`pump_handler::<G>`, `SA_RESTART`) for every
 /// pumped signal, plus the separate SIGCHLD reaper disposition. Idempotent.
 fn install_handlers<G: HostSignalGlue>() {
-    for &sig in &PUMP_SIGNALS {
+    let mut saved = SAVED_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut prevs: [libc::sigaction; 4] = unsafe { std::mem::zeroed() };
+    let capture = saved.is_none();
+    for (idx, &sig) in PUMP_SIGNALS.iter().enumerate() {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = pump_handler::<G> as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
             action.sa_flags = libc::SA_RESTART;
-            libc::sigaction(sig, &action, std::ptr::null_mut());
+            let prev_ptr = if capture {
+                &mut prevs[idx] as *mut libc::sigaction
+            } else {
+                std::ptr::null_mut()
+            };
+            libc::sigaction(sig, &action, prev_ptr);
         }
     }
+    if capture {
+        *saved = Some(prevs);
+    }
     install_sigchld_handler();
+}
+
+fn restore_handlers() {
+    let Some(prevs) = SAVED_ACTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return;
+    };
+    for (idx, &sig) in PUMP_SIGNALS.iter().enumerate() {
+        unsafe {
+            libc::sigaction(sig, &prevs[idx], std::ptr::null_mut());
+        }
+    }
 }
 
 /// Create the nonblocking, close-on-exec self-pipe and publish its write end.
@@ -408,6 +434,8 @@ pub fn pump_passes() -> u64 {
 /// The pump's current wake target. A plain std Mutex: only the pump thread
 /// and binding owners take it, never a signal handler.
 static PUMP_WAKE: Mutex<Option<PumpWake>> = Mutex::new(None);
+#[cfg(unix)]
+static SAVED_ACTIONS: Mutex<Option<[libc::sigaction; 4]>> = Mutex::new(None);
 
 fn wake_bound_executors() {
     let wake = PUMP_WAKE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -429,6 +457,7 @@ impl Drop for PumpWakeBinding {
             .is_some_and(|wake| Arc::ptr_eq(wake, &self.0))
         {
             *bound = None;
+            restore_handlers();
         }
     }
 }
