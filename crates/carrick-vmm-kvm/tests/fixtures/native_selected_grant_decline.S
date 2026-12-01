@@ -26,7 +26,7 @@ _start:
     /* Lazy 6 MiB arena; %r14 is its first 2 MiB-aligned grant window,
      * %r15 the next one. */
     xor %edi, %edi
-    mov $0x800000, %esi
+    mov $0x600000, %esi
     mov $3, %edx
     mov $0x22, %r10d
     mov $-1, %r8
