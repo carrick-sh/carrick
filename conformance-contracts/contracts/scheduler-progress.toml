@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The losing exec falls through to its own
 # service and terminal transfer. The winner retains the existing wait
 # enrollment and wake.

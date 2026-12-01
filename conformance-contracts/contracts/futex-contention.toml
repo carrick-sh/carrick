@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The new classification reads the exec
 # request under the existing graph lock. Futex owner admission retains its
 # existing bindings.

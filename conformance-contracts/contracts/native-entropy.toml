@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The caller comparison takes its record from
 # a pending exec. Entropy services retain their own reply authentication.
 # #2655: an x86 fork whose rows outgrow the residency table is refused

@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The host fixture edits drive the exec
 # checkpoint; refused-copyout fixtures retain their existing bindings.
 # #2645 slice A: behaviour-preserving move of the HVF BIND/open helpers,

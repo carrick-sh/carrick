@@ -1,3 +1,4 @@
+# #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The classification reads the caller of a
 # pending exec. Time service routing retains its existing bindings.
 # #2306: wait_query parks pre-reap status-copy OwnerWait via the existing
