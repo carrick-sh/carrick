@@ -29,9 +29,11 @@
 //!   cancelled birth (`is_cancelled`) is released, never run. A busy
 //!   adoption releases its custody (`release_first_entry_activation`),
 //!   re-places the birth (`place_first_entry`: home slot if homed, else an
-//!   idle peer if available, else `s`) and sets `resched_owed` (`owe_resched`)
-//!   on that selected destination; `TakeResched(dest)` (`take_resched`) then
-//!   consumes `dest`'s own flag and arms `dest`'s own reschedule SGI (#3420).
+//!   idle in-guest peer, else a running in-guest peer via `least_loaded`, else
+//!   `s`) and sets `resched_owed` (`owe_resched`) on that destination only when
+//!   it is `Running` (`Holding`/`NeedBorrow`) or `IdleWfi` (`Parked`);
+//!   `TakeResched(dest)` (`take_resched`) then consumes `dest`'s own flag and
+//!   arms `dest`'s own reschedule SGI (#3420).
 //!
 //! **Composition with [`crate::soft_smp`] (#3420).** `soft_smp` owns S1's
 //! stage-2 borrow/exclusive/cache-invalidation rules (`exclusive-progress`,
@@ -1007,21 +1009,33 @@ impl SoftPool {
                     // Two-step production path (#3420): unsuccessful adoption
                     // releases custody (`release_first_entry_activation`),
                     // `place_first_entry` selects one destination slot (home
-                    // if homed, else an idle peer if available, else `who`),
-                    // queues the birth there, and owes that single destination
-                    // `owe_resched(dest)` for `TakeResched(dest)` to consume.
+                    // if homed, else an idle in-guest peer `find_idle_except`,
+                    // else an in-guest peer `least_loaded(rec, true)`, else
+                    // `who`), queues the birth there, and owes `owe_resched`
+                    // only when `dest` is `Running` (`Holding`/`NeedBorrow`) or
+                    // `IdleWfi` (`Parked`), matching `carrick-sched-core`.
+                    let in_guest =
+                        |slot: usize| !matches!(s.seats[slot].lane, Lane::Adopting | Lane::Left);
                     let dest = if let Some(home) = s.tasks[task as usize].homed {
                         home as usize
-                    } else if let Some(idle) =
-                        (0..self.seats).find(|&other| other != who && s.seats[other].idle)
+                    } else if let Some(idle) = (0..self.seats)
+                        .find(|&other| other != who && in_guest(other) && s.seats[other].idle)
                     {
                         idle
+                    } else if let Some(running) =
+                        (0..self.seats).find(|&other| other != who && in_guest(other))
+                    {
+                        running
                     } else {
                         who
                     };
                     s.tasks[task as usize].last_slot = dest as u8;
                     self.enqueue(s, who, task, TaskState::Born, false, ledger)?;
-                    if !mutant::is(Mutant::AdoptBusyDropsResched) {
+                    let resched = matches!(
+                        s.seats[dest].lane,
+                        Lane::Holding | Lane::NeedBorrow | Lane::Parked
+                    );
+                    if resched && !mutant::is(Mutant::AdoptBusyDropsResched) {
                         s.seats[dest].resched_owed = true;
                     }
                 }
@@ -1429,7 +1443,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 8] = [19_710, 644, 672, 2_057, 129, 146_536, 5_933, 48_110];
+const STATES: [usize; 8] = [23_803, 648, 676, 2_021, 125, 164_135, 5_913, 48_016];
 
 #[test]
 fn each_soft_pool_mutant_dies_on_its_invariant() {
