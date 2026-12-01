@@ -236,6 +236,7 @@ type RootRetirement =
         Option<crate::hvpatch::Stage1RootRetirementTicket>,
     ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError>;
 
+#[derive(Clone, Copy)]
 struct Aarch64BindingOps {
     residency: Aarch64ResidencyProjection,
     retire_address_space: RootRetirement,
@@ -429,7 +430,7 @@ impl HvpatchTaskBinding {
             identity,
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
-            aarch64_backend: Self::platform_aarch64_backend(),
+            aarch64_backend: self.aarch64_backend,
             cpu_save: Mutex::new(None),
             stage1_mm: self.stage1_mm.clone(),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
@@ -450,7 +451,7 @@ impl HvpatchTaskBinding {
             identity,
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
-            aarch64_backend: Self::platform_aarch64_backend(),
+            aarch64_backend: self.aarch64_backend,
             cpu_save: Mutex::new(None),
             stage1_mm: Some(stage1_mm),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
@@ -1811,5 +1812,222 @@ mod tests {
         assert!(!drain.is_ready());
         second.publish();
         assert!(drain.is_ready());
+    }
+
+    #[test]
+    fn exec_replacement_preserves_selected_aarch64_binding_ops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ExitJob;
+        impl PersistentQuantumJob for ExitJob {
+            fn poll_quantum_with_engine(
+                &mut self,
+                _engine: &mut dyn std::any::Any,
+                _control: &mut crate::vcpu_loop::executor::HvpatchQuantumControl<'_, '_>,
+            ) -> crate::vcpu_loop::executor::ExecutorExit {
+                crate::vcpu_loop::executor::ExecutorExit::Exited
+            }
+        }
+
+        struct RecordedOps {
+            residency: Arc<crate::vcpu_loop::executor::HvpatchResidencyHandle>,
+            residency_calls: AtomicUsize,
+            retire_address_space_calls: AtomicUsize,
+            retire_exec_predecessor_calls: AtomicUsize,
+            retire_shared_mm_edge_calls: AtomicUsize,
+            cancel_dormant_calls: AtomicUsize,
+        }
+
+        fn project_recorded(
+            backend: &(dyn std::any::Any + Send),
+        ) -> Option<&Arc<crate::vcpu_loop::executor::HvpatchResidencyHandle>> {
+            let recorded = backend.downcast_ref::<Arc<RecordedOps>>()?;
+            recorded.residency_calls.fetch_add(1, Ordering::Relaxed);
+            Some(&recorded.residency)
+        }
+
+        fn retire_address_space_recorded(
+            binding: &HvpatchTaskBinding,
+            _root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+        ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError>
+        {
+            binding.inspect_backend::<Arc<RecordedOps>, _>(|recorded| {
+                recorded
+                    .retire_address_space_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })?;
+            Ok(None)
+        }
+
+        fn retire_exec_predecessor_recorded(
+            binding: &HvpatchTaskBinding,
+            _root_ticket: Option<crate::hvpatch::Stage1RootRetirementTicket>,
+        ) -> Result<Option<crate::hvpatch::Stage1RootRetirementReceipt>, crate::trap::TrapError>
+        {
+            binding.inspect_backend::<Arc<RecordedOps>, _>(|recorded| {
+                recorded
+                    .retire_exec_predecessor_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })?;
+            Ok(None)
+        }
+
+        fn retire_shared_mm_edge_recorded(
+            binding: &HvpatchTaskBinding,
+        ) -> Result<(), crate::trap::TrapError> {
+            binding.inspect_backend::<Arc<RecordedOps>, _>(|recorded| {
+                recorded
+                    .retire_shared_mm_edge_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+
+        fn cancel_dormant_recorded(
+            binding: &HvpatchTaskBinding,
+        ) -> Result<(), crate::trap::TrapError> {
+            binding.inspect_backend::<Arc<RecordedOps>, _>(|recorded| {
+                recorded
+                    .cancel_dormant_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+
+        let (_kernel, context) = bootstrap(15_478);
+        let state = crate::vcpu_loop::executor::tests::task_state(&context, 478);
+        let (_initial_pool, initial_mm) =
+            crate::hvpatch::Stage1MmPool::new_root_for_tests(0x8000, 2)
+                .expect("initial stage-1 test lease");
+        let (_replacement_pool, replacement_mm) =
+            crate::hvpatch::Stage1MmPool::new_root_for_tests(0x18000, 2)
+                .expect("replacement stage-1 test lease");
+        let initial_identity = crate::vcpu_loop::executor::TaskLoadIdentity {
+            abi: state.cpu.guest_abi(),
+            version: state.cpu.version(),
+            mm: state.mm,
+            asid_generation: initial_mm.asid_generation().generation(),
+        };
+        let replacement_identity = crate::vcpu_loop::executor::TaskLoadIdentity {
+            abi: state.cpu.guest_abi(),
+            version: state.cpu.version(),
+            mm: state.mm,
+            asid_generation: replacement_mm.asid_generation().generation(),
+        };
+        let quantum = Arc::new(HvpatchTaskQuantum::new(
+            Box::new(ExitJob),
+            LogicalJobCompletion::pending(),
+        ));
+        let selected_ops = Aarch64BindingOps {
+            residency: project_recorded,
+            retire_address_space: retire_address_space_recorded,
+            retire_exec_predecessor: retire_exec_predecessor_recorded,
+            retire_shared_mm_edge: retire_shared_mm_edge_recorded,
+            cancel_dormant: cancel_dormant_recorded,
+        };
+        let mut predecessor = HvpatchTaskBinding::new_with_stage1_mm(
+            initial_identity,
+            Arc::clone(&quantum),
+            Box::new(()),
+            initial_mm,
+        )
+        .expect("initial HVPatch binding");
+        predecessor.aarch64_backend = Some(selected_ops);
+
+        let assert_ops_preserved = |successor: &HvpatchTaskBinding| {
+            let recorded = Arc::new(RecordedOps {
+                residency: Arc::new(crate::vcpu_loop::executor::HvpatchResidencyHandle::new(
+                    None,
+                )),
+                residency_calls: AtomicUsize::new(0),
+                retire_address_space_calls: AtomicUsize::new(0),
+                retire_exec_predecessor_calls: AtomicUsize::new(0),
+                retire_shared_mm_edge_calls: AtomicUsize::new(0),
+                cancel_dormant_calls: AtomicUsize::new(0),
+            });
+            successor
+                .put_backend(Arc::clone(&recorded))
+                .expect("install successor backend");
+            assert_eq!(
+                successor
+                    .inspect_aarch64_residency(|_| ())
+                    .expect("inspect residency"),
+                Some(()),
+                "replacement must preserve selected residency projection"
+            );
+            successor
+                .cancel_dormant_backend()
+                .expect("cancel dormant backend");
+            successor
+                .retire_detached_exec_predecessor(None)
+                .expect("retire exec predecessor");
+            successor
+                .retire_detached_shared_mm_edge()
+                .expect("retire shared mm edge");
+            successor
+                .retire_detached_address_space(None)
+                .expect("retire address space");
+            assert_eq!(recorded.residency_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(recorded.cancel_dormant_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                recorded
+                    .retire_exec_predecessor_calls
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                recorded.retire_shared_mm_edge_calls.load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                recorded.retire_address_space_calls.load(Ordering::Relaxed),
+                1
+            );
+        };
+
+        let stage1_successor = predecessor
+            .replacement_with_stage1_mm(replacement_identity, Arc::clone(&replacement_mm))
+            .expect("stage-1 exec replacement");
+        assert_ops_preserved(&stage1_successor);
+
+        let test_successor = predecessor.replacement(replacement_identity);
+        assert_ops_preserved(&test_successor);
+
+        predecessor.aarch64_backend = None;
+        let none_stage1_successor = predecessor
+            .replacement_with_stage1_mm(replacement_identity, replacement_mm)
+            .expect("stage-1 exec replacement without aarch64 ops");
+        none_stage1_successor
+            .put_backend(())
+            .expect("install unit backend");
+        assert_eq!(
+            none_stage1_successor
+                .inspect_aarch64_residency(|_| ())
+                .expect("inspect residency with no ops"),
+            None
+        );
+        assert!(
+            none_stage1_successor
+                .retire_detached_shared_mm_edge()
+                .is_err()
+        );
+
+        let none_test_successor = predecessor.replacement(replacement_identity);
+        none_test_successor
+            .put_backend(())
+            .expect("install unit backend");
+        assert_eq!(
+            none_test_successor
+                .inspect_aarch64_residency(|_| ())
+                .expect("inspect residency with no ops"),
+            None
+        );
+        assert!(
+            none_test_successor
+                .retire_detached_shared_mm_edge()
+                .is_err()
+        );
     }
 }
