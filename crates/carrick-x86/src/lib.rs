@@ -39,7 +39,6 @@ pub use bringup_fns::{
     long_mode_segment_state, plan_windows, program_longmode_entry, program_user_segments, restore,
     run_elf_service_loop, seed_entry, snapshot, write_bringup_images,
 };
-pub use carrick_guest_arch::LeafRead;
 pub use engine::X86EngineCore;
 pub use fault::{
     FAULT_DOORBELL_PORT, FP_STUB_DOORBELL_PORT, FaultDoorbellRecord, FaultMemoryRecord,
@@ -54,7 +53,6 @@ pub use vmm::{
     X86FaultKind, X86Reg, X86Seg, X86Vcpu, X86Vmm, XSAVE_AVX_OFFSET, XSAVE_LEN, fxsave_to_xsave,
 };
 pub use vmm::{PANIC_REPORT_REGS, fatal_port_panic_report};
-pub use vmm::{SettledX86Leaf, load_live_descriptor_word, read_live_stable_leaf};
 
 pub mod cpl0_lifecycle;
 

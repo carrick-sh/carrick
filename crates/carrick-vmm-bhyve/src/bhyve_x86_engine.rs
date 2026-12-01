@@ -1578,12 +1578,15 @@ impl X86Vmm for BhyveVmm {
         self.translate_live_guest_va(va)
     }
 
-    fn stable_leaf(&self, va: u64) -> Option<carrick_x86::LeafRead<carrick_x86::SettledX86Leaf>> {
+    fn stable_leaf(
+        &self,
+        va: u64,
+    ) -> Option<carrick_x86::vmm::LeafRead<carrick_x86::vmm::SettledX86Leaf>> {
         let _pml4 = self.pml4_lock.lock().unwrap_or_else(|e| e.into_inner());
-        carrick_x86::read_live_stable_leaf(Gpa::new(X86_PML4_GPA), GuestVa::new(va), |pa| {
+        carrick_x86::vmm::read_live_stable_leaf(Gpa::new(X86_PML4_GPA), GuestVa::new(va), |pa| {
             let host = self.vm.map_gpa(pa, core::mem::size_of::<u64>())?;
             // SAFETY: `map_gpa(pa, 8)` proved 8 live guest-RAM bytes exist at `host`.
-            Some(unsafe { carrick_x86::load_live_descriptor_word(host) })
+            Some(unsafe { carrick_x86::vmm::load_live_descriptor_word(host) })
         })
     }
 
