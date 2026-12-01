@@ -2355,6 +2355,60 @@ pub const fn production_boundary(action: Action) -> ProductionBoundary {
     }
 }
 
+
+pub(crate) fn consume_selected_fault_supply<O>(
+    grant_slot: &carrick_el1_abi::PortalGrantSlot,
+    zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
+    slot: carrick_sched_core::SlotId,
+    prepared_mm: core::num::NonZeroU64,
+    fault_va: u64,
+    deliver: for<'z> fn(&'z carrick_el1::memory::reservations::X86Cpl0Zone, carrick_sched_core::Waker, carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>),
+    serve: impl FnOnce() -> O,
+    unresolved: impl FnOnce() -> O,
+) -> O {
+    let mm_key = prepared_mm.get();
+    let Some((sequence, _)) = grant_slot
+        .pending_fault_selection(mm_key, fault_va)
+        .or_else(|| grant_slot.pending_prepared_fault_selection(mm_key, fault_va))
+    else {
+        return unresolved();
+    };
+    let outcome = serve();
+    // The synchronous crossing consumes the selection or leaves the
+    // exact demand here for this lane to withdraw before it leaves.
+    if (grant_slot
+        .pending_fault_selection(mm_key, fault_va)
+        .is_some()
+        || grant_slot
+            .pending_prepared_fault_selection(mm_key, fault_va)
+            .is_some())
+        && !grant_slot.withdraw_native_demand(mm_key, sequence)
+    {
+        return unresolved();
+    }
+    release_fault_selection(zone, slot, prepared_mm, deliver);
+    outcome
+}
+
+pub(crate) fn release_fault_selection(
+    zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
+    slot: carrick_sched_core::SlotId,
+    mm: core::num::NonZeroU64,
+    deliver: for<'z> fn(&'z carrick_el1::memory::reservations::X86Cpl0Zone, carrick_sched_core::Waker, carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>),
+) {
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    let venue = SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::El1 { slot },
+        deliver: SpaceWakeDelivery::Function(deliver),
+    };
+    if zone.release_bound_selection(mm, venue).is_err() {
+        carrick_el1_linux::dispatch::invalid_completion(
+            carrick_el1_linux::dispatch::NativeInvariant::EntryBinding,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2364,6 +2418,82 @@ mod tests {
         assert_eq!(
             production_boundary(Action::ServedWithWork),
             ProductionBoundary::Work
+        );
+    }
+
+
+    #[test]
+    fn inherited_prepared_fault_selection_clears_lane_and_bound_count() {
+        extern crate alloc;
+        use carrick_el1::memory::reservations::X86Cpl0Zone;
+        use carrick_el1_abi::{
+            PortalGrantSlot, PortalGrantWindow, PortalOperation, ReservationMm, ReservationRange,
+        };
+
+        fn noop_wake<'z>(_z: &'z X86Cpl0Zone, _w: carrick_sched_core::Waker, _e: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'z, carrick_sched_core::ParkedContextWords>) {}
+
+        let layout = alloc::alloc::Layout::new::<X86Cpl0Zone>();
+        // SAFETY: `X86Cpl0Zone` is zero-initializable for tests.
+        let zone = unsafe {
+            let ptr = alloc::alloc::alloc_zeroed(layout).cast::<X86Cpl0Zone>();
+            assert!(!ptr.is_null());
+            alloc::boxed::Box::from_raw(ptr)
+        };
+        let mm = core::num::NonZeroU64::new(0x1234).unwrap();
+        let mm_index = zone.spaces.publish_closed(mm.get(), 0x1000, 0).expect("publish space");
+        zone.spaces.open(mm_index);
+        let slot_id = carrick_sched_core::SlotId::new(0);
+        let editor = zone
+            .spaces
+            .try_begin_edit(mm_index, mm.get(), core::num::NonZeroU64::MIN)
+            .expect("begin edit");
+
+        let fault_va = 0x4000_u64;
+        let sequence = core::num::NonZeroU64::new(7).unwrap();
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: core::num::NonZeroU64::MIN,
+                mm: ReservationMm::new(mm.get()).unwrap(),
+                incarnation: core::num::NonZeroU64::MIN,
+                sequence,
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: ReservationRange::new(fault_va, fault_va + 4096).unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let grant_slot = PortalGrantSlot::new();
+        assert!(
+            editor.publish_selection(|| grant_slot.publish_prepared_fault_selection(sequence.get(), window)),
+            "publish inherited prepared fault selection"
+        );
+        drop(editor);
+        assert_eq!(zone.spaces.bound_selections(mm_index), 1);
+
+        let outcome = crate::consume_selected_fault_supply(
+            &grant_slot,
+            &zone,
+            slot_id,
+            mm,
+            fault_va,
+            noop_wake,
+            || 1_u32,
+            || 9_u32,
+        );
+        assert_eq!(outcome, 1, "expected serve outcome, got unresolved {outcome}");
+        assert!(
+            grant_slot
+                .pending_prepared_fault_selection(mm.get(), fault_va)
+                .is_none(),
+            "prepared selection must be withdrawn from lane slot"
+        );
+        assert!(grant_slot.window().is_none(), "lane slot must be cleared");
+        assert_eq!(
+            zone.spaces.bound_selections(mm_index),
+            0,
+            "bound_selections count must be released"
         );
     }
 
