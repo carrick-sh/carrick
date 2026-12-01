@@ -860,6 +860,33 @@ where
         .map_or_else(Vec::new, |served| named_counts(served.into_iter()))
 }
 
+/// Sample the guest kernel's per-site process-entry census
+/// (`Counters::process_entries`, indexed by [`carrick_el1_abi::ProcessEntrySite`]).
+pub fn sample_el1_process_entries<X>(
+    engine: &SoftAarch64Engine<X>,
+) -> [u64; carrick_el1_abi::ProcessEntrySite::COUNT]
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    use carrick_aarch64::Aarch64Vmm as _;
+    use carrick_el1_abi::ProcessEntrySite;
+
+    let mut out = [0u64; ProcessEntrySite::COUNT];
+    let Ok(bytes) = engine.backend().read_gpa(
+        EL1_COUNTERS_BASE + offset_of!(Counters, process_entries) as u64,
+        ProcessEntrySite::COUNT * 8,
+    ) else {
+        return out;
+    };
+    for (slot, word) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(word);
+        *slot = u64::from_le_bytes(raw);
+    }
+    out
+}
+
 /// Syscalls the EL1 ring routed, summed over every native ordinal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct El1RouteCensus {

@@ -175,7 +175,7 @@ impl Frames {
     /// dropping the adapter's charge to zero.
     fn process_entry(&self) -> Result<usize, String> {
         Ok(self.required("::aarch64_process::with_process_entry::")?
-            + self.required("::aarch64_process::with_admitted_process::_$u7b$$u7b$closure")?)
+            + self.required("::aarch64_process::with_admitted_process_at::_$u7b$$u7b$closure")?)
     }
 
     fn sum(&self, fragments: &[&str]) -> usize {

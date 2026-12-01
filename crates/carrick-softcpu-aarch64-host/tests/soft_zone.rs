@@ -1188,3 +1188,91 @@ fn soft_root_mremap_grows_shrinks_and_moves_anonymous_rows_as_linux() {
         "each mremap returned Linux's address and every page its bytes"
     );
 }
+
+/// C6.2.53 CBNZ (64-bit): `cbnz xt, #rel_words * 4`.
+const fn cbnz(rt: u32, rel_words: i32) -> u32 {
+    0xb500_0000 | (((rel_words as u32) & 0x7_ffff) << 5) | rt
+}
+
+/// Hosted ARM64 soft-a64 twin of x86's
+/// `serial_host_native_root_ring_syscall_enters_the_process_once` (#3270):
+/// a syscall the production ARM EL1 ring serves, with no signal or terminal
+/// work owed at its return, enters the shared Linux process runtime once (at
+/// `ProcessEntrySite::Dispatch`) and never at `ProcessEntrySite::SyscallReturn`.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_ring_syscall_enters_the_process_once() {
+    use carrick_el1_abi::ProcessEntrySite;
+    use carrick_softcpu_aarch64_host::sample_el1_process_entries;
+
+    const NR_RT_SIGPROCMASK: u16 = 135;
+    const SCALE_POINTS: [u16; 3] = [64, 256, 1024];
+    const SYSCALLS_PER_ROUND: u64 = 2;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut points = Vec::with_capacity(SCALE_POINTS.len());
+
+    for rounds in SCALE_POINTS {
+        // Loop `rounds` times:
+        //   getppid()
+        //   rt_sigprocmask(SIG_SETMASK=2, NULL, DATA_VA + 0x10, 8)
+        let mut code = Vec::new();
+        code.push(movz(19, rounds, 0)); // x19 = loop counter
+        code.extend(mov32(20, DATA_VA + 0x10)); // x20 = old_mask buffer
+        let loop_head = code.len();
+        code.push(movz(8, NR_GETPPID, 0));
+        code.push(A64_SVC_0);
+        code.push(movz(0, 2, 0)); // SIG_SETMASK
+        code.push(movz(1, 0, 0)); // set = NULL
+        code.push(mov(2, 20)); // oldset = DATA_VA + 0x10
+        code.push(movz(3, 8, 0)); // sigsetsize = 8
+        code.push(movz(8, NR_RT_SIGPROCMASK, 0));
+        code.push(A64_SVC_0);
+        code.push(sub_imm(19, 19, 1));
+        let rel = (loop_head as i32) - (code.len() as i32);
+        code.push(cbnz(19, rel));
+        code.push(movz(0, 0, 0));
+        exit_with_x0(&mut code);
+
+        let (run, _) = run(&build_elf(&code, &[]), "/ring-syscall-cost", None);
+        let entries = sample_el1_process_entries(&run.engine);
+        let dispatch = entries[ProcessEntrySite::Dispatch as usize];
+        let syscall_return = entries[ProcessEntrySite::SyscallReturn as usize];
+        let irq_return = entries[ProcessEntrySite::IrqReturn as usize];
+        println!(
+            "rounds={rounds} syscalls={} dispatch_entries={dispatch} syscall_return_entries={syscall_return} irq_return_entries={irq_return}",
+            u64::from(rounds) * SYSCALLS_PER_ROUND
+        );
+        assert_eq!(run.exit_code, 0, "loop must exit cleanly");
+        assert_eq!(run.terminating_fault, None, "no fault during ring loop");
+        assert_eq!(
+            run.reply_census.kernel_dispatched, 0,
+            "every call must stay in the EL1 ring"
+        );
+        assert_eq!(
+            syscall_return, 0,
+            "WorkBudgetExceeded: {syscall_return} syscall-return process entries at {rounds} rounds;              a return that owes no signal or terminal work must not enter the process"
+        );
+        points.push((rounds, dispatch, syscall_return, irq_return));
+    }
+
+    let (base_rounds, base_dispatch, base_returns, _) = points[0];
+    for &(rounds, dispatch, returns, _) in &points[1..] {
+        let syscalls = u64::from(rounds - base_rounds) * SYSCALLS_PER_ROUND;
+        let dispatch_delta = dispatch
+            .checked_sub(base_dispatch)
+            .expect("dispatch entries must not decrease");
+        let return_delta = returns
+            .checked_sub(base_returns)
+            .expect("syscall-return entries must not decrease");
+        assert!(
+            dispatch_delta >= syscalls,
+            "IncompleteMeasurement: {dispatch_delta} more dispatch entries for {syscalls} more ring              syscalls; the ARM census did not observe the served calls"
+        );
+        assert!(
+            dispatch_delta + return_delta <= syscalls,
+            "WorkBudgetExceeded: {} more process entries ({dispatch_delta} dispatch, {return_delta}              syscall return) for {syscalls} more ring syscalls (budget {syscalls})",
+            dispatch_delta + return_delta
+        );
+    }
+}

@@ -184,7 +184,7 @@ fn a_dynamic_stack_allocation_fails_closed() {
 
 /// The `with_admitted_process` dispatch adapter as the image emits it.
 const ADMITTED_PROCESS_ADAPTER: &str =
-    "x::aarch64_process::with_admitted_process::_$u7b$$u7b$closure$u7d$$u7d$::h0";
+    "x::aarch64_process::with_admitted_process_at::_$u7b$$u7b$closure$u7d$$u7d$::h0";
 
 fn small_frames() -> Frames {
     let mut values = BTreeMap::new();
@@ -416,7 +416,7 @@ fn a_missing_admitted_dispatch_adapter_fails_closed() {
     assert_eq!(
         frames.check(16384, 288).unwrap_err(),
         "missing retained EL1 frame \
-         ::aarch64_process::with_admitted_process::_$u7b$$u7b$closure"
+         ::aarch64_process::with_admitted_process_at::_$u7b$$u7b$closure"
     );
 }
 

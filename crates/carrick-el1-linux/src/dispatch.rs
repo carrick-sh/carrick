@@ -589,7 +589,7 @@ where
         zone: service.zone,
         slot: service.slot,
     };
-    super::aarch64_process::with_admitted_process(
+    super::aarch64_process::with_admitted_process_at(
         source,
         service.task,
         entry,
@@ -597,6 +597,7 @@ where
         page,
         control,
         service,
+        carrick_el1_abi::ProcessEntrySite::Dispatch,
         |process| {
             // Dispatch may park this owner and install a peer's frame. The
             // final EL0 checkpoint re-enters that selected owner only after
@@ -2116,7 +2117,7 @@ where
 {
     let mut saved = alloc::boxed::Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
     sched::ThreadCpu::save(cpu, frame, &mut saved);
-    super::aarch64_process::with_admitted_process(
+    super::aarch64_process::with_admitted_process_at(
         source,
         task,
         carrick_sched_core::Aarch64EntryContext::saved(&saved),
@@ -2124,6 +2125,7 @@ where
         page,
         control,
         service,
+        carrick_el1_abi::ProcessEntrySite::Dispatch,
         begin,
     )
 }
@@ -2893,6 +2895,11 @@ where
 {
     let mut saved = alloc::boxed::Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
     sched::ThreadCpu::save(cpu, frame, &mut saved);
+    let site = if frame.esr == 0 {
+        carrick_el1_abi::ProcessEntrySite::IrqReturn
+    } else {
+        carrick_el1_abi::ProcessEntrySite::SyscallReturn
+    };
     let (action, _) = arm_signal_user_return_admitted_entry(
         source,
         task,
@@ -2901,6 +2908,7 @@ where
         page,
         control,
         service,
+        site,
         |process| {
             super::arm_signal::deliver_on_user_return_with_cpu(cpu, task, control, process, frame)
         },
@@ -3035,8 +3043,13 @@ pub(super) fn arm_signal_user_return_entry<X: super::aarch64_process::ForkStockC
     else {
         return Ok(Action::Served);
     };
+    let site = if esr == 0 {
+        carrick_el1_abi::ProcessEntrySite::IrqReturn
+    } else {
+        carrick_el1_abi::ProcessEntrySite::SyscallReturn
+    };
     let (action, terminal_owed) = arm_signal_user_return_admitted_entry(
-        source, task, entry, ttbr0, page, control, service, deliver,
+        source, task, entry, ttbr0, page, control, service, site, deliver,
     )?;
     assert!(
         admission || !terminal_owed,
@@ -3057,6 +3070,7 @@ pub(super) fn arm_signal_user_return_admitted_entry<
     page: &'static carrick_el1_abi::ThreadLifecyclePage,
     control: &'static carrick_el1_abi::ThreadControlSlot,
     service: &mut super::aarch64_process::Aarch64NativeProcessService<'static, X>,
+    site: carrick_el1_abi::ProcessEntrySite,
     deliver: impl FnOnce(
         &mut super::native_process_runtime::NativeProcessEntry<
             '_,
@@ -3069,7 +3083,7 @@ pub(super) fn arm_signal_user_return_admitted_entry<
 ) -> Result<(Action, bool), super::native_process_runtime::NativeProcessError> {
     // The owner reports whether this return owed the closing group's
     // terminal checkpoint, read before delivery can consume that request.
-    let (delivered, terminal_owed) = super::aarch64_process::with_admitted_process(
+    let (delivered, terminal_owed) = super::aarch64_process::with_admitted_process_at(
         source,
         task,
         entry,
@@ -3077,6 +3091,7 @@ pub(super) fn arm_signal_user_return_admitted_entry<
         page,
         control,
         service,
+        site,
         |process| {
             let owed = process.terminal_user_return_owed();
             (deliver(process), owed)
