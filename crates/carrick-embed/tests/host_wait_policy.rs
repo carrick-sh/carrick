@@ -292,6 +292,7 @@ fn handoff(
         61_000,
         ThreadId::synthetic_for_tests(61_000),
         "policy handoff".into(),
+        None,
         Arc::new(NoSignalCalls),
     )
     .unwrap();
@@ -407,6 +408,7 @@ fn handoff_disarms_fairness_deadline_and_refreshes_budget_on_resume() {
         62_000,
         ThreadId::synthetic_for_tests(62_000),
         "preemption handoff".into(),
+        None,
         Arc::new(NoSignalCalls),
     )
     .unwrap();
@@ -479,6 +481,7 @@ fn handoff_preserves_mandatory_control_reasons_through_resume() {
         63_000,
         ThreadId::synthetic_for_tests(63_000),
         "control reason handoff".into(),
+        None,
         Arc::new(NoSignalCalls),
     )
     .unwrap();

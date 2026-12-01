@@ -863,8 +863,16 @@ impl FsState {
             .expect("rootfs cannot be reconfigured after guest fork")
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_with_host_resolver(
         snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
+    ) -> Self {
+        Self::new_with_host_resolver_and_net_ns(snapshot, None)
+    }
+
+    pub(crate) fn new_with_host_resolver_and_net_ns(
+        snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
+        net_ns: Option<std::sync::Arc<crate::kernel::NetNs>>,
     ) -> Self {
         let pty_table = std::sync::Arc::new(parking_lot::Mutex::new(crate::vfs::PtyTable::new()));
         let rootfs_vfs = std::sync::Arc::new(carrick_vfs::RootFsVfs::new());
@@ -885,7 +893,11 @@ impl FsState {
                     ))),
                 );
                 m.mount("/proc", Box::new(crate::vfs::ProcVfs::new()));
-                m.mount("/sys", Box::new(crate::vfs::SysVfs::new()));
+                let sys_vfs = match net_ns {
+                    Some(net_ns) => crate::vfs::SysVfs::in_namespace(net_ns),
+                    None => crate::vfs::SysVfs::new(),
+                };
+                m.mount("/sys", Box::new(sys_vfs));
                 // Inject a working /etc/resolv.conf synthesized from the macOS
                 // host DNS config (the `--net host` / docker contract), so the
                 // guest resolver gets real nameservers instead of ENOENT →

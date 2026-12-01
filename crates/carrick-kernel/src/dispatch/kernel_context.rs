@@ -75,16 +75,20 @@ pub(crate) fn try_bootstrap_one_task_binding(
                 host_signal,
             )
         }
-        adapter => crate::kernel::RootBootstrap::for_one_task_adapter(
+        OneTaskRoot::AdapterIn(container) => crate::kernel::RootBootstrap::for_one_task_adapter(
             observed_pid,
             registry_id,
             "one-task-dispatch-adapter".to_owned(),
+            Some(container),
             host_signal,
-        )
-        .map(|bootstrap| match adapter {
-            OneTaskRoot::AdapterIn(container) => bootstrap.with_container(container),
-            OneTaskRoot::ReferenceModel | OneTaskRoot::PreparedLaunch(_) => bootstrap,
-        }),
+        ),
+        OneTaskRoot::ReferenceModel => crate::kernel::RootBootstrap::for_one_task_adapter(
+            observed_pid,
+            registry_id,
+            "one-task-dispatch-adapter".to_owned(),
+            None,
+            host_signal,
+        ),
     }
     .map_err(|error| {
         tracing::error!(%error, "cannot build initial kernel binding");
@@ -344,6 +348,7 @@ impl SyscallDispatcher {
             observed_pid,
             registry_id,
             "one-task-fork-child-adapter".to_owned(),
+            None,
             Arc::clone(&self.host_signal),
         )?;
         let (kernel, context) = crate::kernel::Kernel::bootstrap_root(bootstrap)?;

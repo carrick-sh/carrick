@@ -405,17 +405,22 @@ impl RootBootstrap {
 
     /// Build an identity-only root (no mm backend) for a dispatcher's
     /// one-task kernel adapter, consulting the carrier's `host_signal`.
+    ///
+    /// When `container` is `Some`, the root boots directly into that container
+    /// without constructing and discarding a reference-model container first.
     pub fn for_one_task_adapter(
         observed_pid: i32,
         registry_id: ThreadId,
         diagnostic_name: String,
+        container: Option<Arc<Container>>,
         host_signal: Arc<dyn HostSignalBridge>,
     ) -> Result<Self, KernelError> {
-        Self::new(
+        Self::new_in_container(
             observed_pid,
             registry_id,
             None,
             diagnostic_name,
+            container,
             host_signal,
         )
     }
@@ -447,15 +452,35 @@ impl RootBootstrap {
     ) -> Result<Self, KernelError> {
         // A reference-model kernel boots into the reference-model container.
         // Product bootstraps override this with `with_container`.
+        Self::new_in_container(
+            observed_pid,
+            registry_id,
+            mm_backend,
+            diagnostic_name,
+            None,
+            host_signal,
+        )
+    }
+
+    fn new_in_container(
+        observed_pid: i32,
+        registry_id: ThreadId,
+        mm_backend: Option<Arc<dyn MmBackend>>,
+        diagnostic_name: String,
+        container: Option<Arc<Container>>,
+        host_signal: Arc<dyn HostSignalBridge>,
+    ) -> Result<Self, KernelError> {
+        let task_id = carrick_personality_linux::identity::task_id_from_linux_pid(observed_pid)?;
+        let container = container.unwrap_or_else(|| Arc::new(Container::for_reference_model()));
         Ok(Self {
             birth_source: None,
             population_origin: KernelPopulationOrigin::Host,
-            task_id: carrick_personality_linux::identity::task_id_from_linux_pid(observed_pid)?,
+            task_id,
             shared_futex: carrick_thread::platform_futex::SharedFutexTable::new(),
             registry_id,
             mm_backend,
             diagnostic_name,
-            container: Arc::new(Container::for_reference_model()),
+            container,
             host_signal,
         })
     }
