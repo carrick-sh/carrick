@@ -755,6 +755,7 @@ mod tests {
         assert!(on_disk.contains("\"isa\": \"x86_64\""), "{on_disk}");
     }
 
+    #[cfg(target_os = "linux")]
     fn alive(pid: libc::pid_t) -> bool {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat.rsplit(") ").next().unwrap_or("").starts_with('Z'),
@@ -762,16 +763,70 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only probes process existence.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
     /// A `go` row whose carrick forks a grandchild and hangs; `prelude` runs
-    /// first. After the timeout nothing from the row's process group may live.
-    fn assert_timeout_kills_the_group(prelude: &str) {
+    /// first. Runs inside a dedicated `PR_SET_CHILD_SUBREAPER` child process so
+    /// the test itself owns reaping the reparented grandchild, verifies its
+    /// exact terminating signal, and proves the process group is empty (`ESRCH`).
+    fn assert_timeout_kills_the_group(
+        prelude: &str,
+        post_fork_prelude: &str,
+        expected_sigs: &[i32],
+        min_elapsed: Duration,
+        max_elapsed: Duration,
+        expect_leader_term: bool,
+        test_name: &str,
+    ) {
+        if std::env::var_os("CARRICK_SCOREBOARD_SUBREAPER").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let output = Command::new(exe)
+                .arg("--exact")
+                .arg(test_name)
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env("CARRICK_SCOREBOARD_SUBREAPER", "1")
+                .output()
+                .expect("spawn subreaper child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let marker = format!("CARRICK_SCOREBOARD_SUBREAPER_DONE:{test_name}");
+            assert!(
+                output.status.success() && stdout.contains(&marker),
+                "{test_name} subreaper child failed ({:?}, marker={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                stdout.contains(&marker),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: dedicated single-test child process owns orphan reaping.
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_CHILD_SUBREAPER,
+                    1 as libc::c_long,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                    0 as libc::c_long,
+                )
+            },
+            0,
+            "enable PR_SET_CHILD_SUBREAPER: {}",
+            io::Error::last_os_error()
+        );
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         let carrick = dir.path().join("carrick");
         write_executable_mode(
             &carrick,
             format!(
                 "#!/bin/sh\n{prelude}echo $$ > \"$0.pid\"\n\
-                 sleep 30 &\necho $! > \"$0.gc\"\nwait\n"
+                 sleep 30 &\necho $! > \"$0.gc\"\n{post_fork_prelude}wait\n"
             ),
             0o755,
         );
@@ -787,9 +842,17 @@ mod tests {
             bound_secs: 1,
             reaper: Some(reaper),
         };
+        let started = std::time::Instant::now();
         let receipt =
             run(dir.path(), args, &mut Vec::new()).unwrap_or_else(|_| std::process::abort());
         assert!(receipt.rows[0].timed_out);
+        if expect_leader_term {
+            assert_eq!(
+                read_lossy(&dir.path().join("carrick.leader")).trim(),
+                "term",
+                "leader must have exited via SIGTERM before SIGKILL escalation"
+            );
+        }
         let pid_of = |name: &str| -> libc::pid_t {
             read_lossy(&dir.path().join(name))
                 .trim()
@@ -798,22 +861,123 @@ mod tests {
         };
         let (leader, grandchild) = (pid_of("carrick.pid"), pid_of("carrick.gc"));
         assert!(leader > 0 && grandchild > 0, "fixture did not record pids");
-        // SAFETY: signal 0 only probes for a process group.
-        let group_gone = unsafe { libc::kill(-leader, 0) } == -1;
-        assert!(group_gone, "row's process group {leader} still has members");
+        #[cfg(target_os = "linux")]
+        {
+            let mut status: libc::c_int = 0;
+            // SAFETY: `grandchild` was reparented to this subreaper process.
+            let waited = loop {
+                let rc = unsafe { libc::waitpid(grandchild, &mut status, 0) };
+                if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
+            assert_eq!(
+                waited,
+                grandchild,
+                "subreaper failed to reap grandchild {grandchild}: {}",
+                io::Error::last_os_error()
+            );
+            assert!(
+                libc::WIFSIGNALED(status) && expected_sigs.contains(&libc::WTERMSIG(status)),
+                "expected grandchild {grandchild} to die by one of {expected_sigs:?}, got status {status:#x}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected_sigs;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                // SAFETY: signal 0 only probes for a process group; require ESRCH.
+                let probe_rc = unsafe { libc::kill(-leader, 0) };
+                let probe_err = io::Error::last_os_error();
+                if probe_rc == -1
+                    && probe_err.raw_os_error() == Some(libc::ESRCH)
+                    && !alive(grandchild)
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    assert_eq!(
+                        probe_rc, -1,
+                        "row's process group {leader} still has members"
+                    );
+                    assert_eq!(
+                        probe_err.raw_os_error(),
+                        Some(libc::ESRCH),
+                        "expected ESRCH probing process group {leader}, got {probe_err}"
+                    );
+                    assert!(
+                        !alive(grandchild),
+                        "grandchild {grandchild} survived the row"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: signal 0 only probes for a process group; require ESRCH.
+            let probe_rc = unsafe { libc::kill(-leader, 0) };
+            let probe_err = io::Error::last_os_error();
+            assert_eq!(
+                probe_rc, -1,
+                "row's process group {leader} still has members"
+            );
+            assert_eq!(
+                probe_err.raw_os_error(),
+                Some(libc::ESRCH),
+                "expected ESRCH probing process group {leader}, got {probe_err}"
+            );
+            assert!(
+                !alive(grandchild),
+                "grandchild {grandchild} survived the row"
+            );
+        }
+        let elapsed = started.elapsed();
         assert!(
-            !alive(grandchild),
-            "grandchild {grandchild} survived the row"
+            elapsed >= min_elapsed && elapsed < max_elapsed,
+            "row took {elapsed:?}, expected [{min_elapsed:?}, {max_elapsed:?})"
         );
+        println!("CARRICK_SCOREBOARD_SUBREAPER_DONE:{test_name}");
     }
 
     #[test]
     fn timeout_kills_the_whole_row() {
-        assert_timeout_kills_the_group("");
+        assert_timeout_kills_the_group(
+            "",
+            "",
+            &[libc::SIGTERM, libc::SIGKILL],
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            false,
+            "scoreboard::tests::timeout_kills_the_whole_row",
+        );
     }
 
     #[test]
     fn timeout_escalates_to_sigkill_when_sigterm_is_ignored() {
-        assert_timeout_kills_the_group("trap '' TERM ALRM\n");
+        assert_timeout_kills_the_group(
+            "trap '' TERM ALRM\n",
+            "",
+            &[libc::SIGKILL],
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+            false,
+            "scoreboard::tests::timeout_escalates_to_sigkill_when_sigterm_is_ignored",
+        );
+    }
+
+    #[test]
+    fn timeout_kills_term_ignoring_grandchild_after_leader_exits() {
+        assert_timeout_kills_the_group(
+            "trap '' TERM ALRM\n",
+            "trap 'echo term > \"$0.leader\"; exit 0' TERM\n",
+            &[libc::SIGKILL],
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            true,
+            "scoreboard::tests::timeout_kills_term_ignoring_grandchild_after_leader_exits",
+        );
     }
 }
