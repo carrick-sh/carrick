@@ -1273,6 +1273,21 @@ where
         };
         drop(root_ctx);
         #[cfg(not(target_os = "macos"))]
+        struct ClearSoftSignalPendingOnDrop;
+        #[cfg(not(target_os = "macos"))]
+        impl Drop for ClearSoftSignalPendingOnDrop {
+            fn drop(&mut self) {
+                carrick_signal_linux::clear_proc_pending();
+                carrick_signal_linux::clear_thread_pending();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _clear_signal_pending = {
+            carrick_signal_linux::clear_proc_pending();
+            carrick_signal_linux::clear_thread_pending();
+            ClearSoftSignalPendingOnDrop
+        };
+        #[cfg(not(target_os = "macos"))]
         let _pump_wake = {
             let pump_kick = engine.kick_handle();
             carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(move || {
@@ -1446,6 +1461,19 @@ where
         );
 
         publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
+        if pre_ctx.thread().control_slot().native_signal_owner()
+            && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
+            && engine
+                .vcpu()
+                .pending_syscall_return()
+                .map_err(|e| format!("pending soft syscall return: {e}"))?
+                .is_none()
+        {
+            engine
+                .vcpu_mut()
+                .enter_native_signal_checkpoint_el0()
+                .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
+        }
 
         let next = match zone.as_deref() {
             Some(zone) => {
@@ -1472,15 +1500,6 @@ where
             }
             Ok(None) => {
                 syscall_turns += 1;
-                publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
-                if pre_ctx.thread().control_slot().native_signal_owner()
-                    && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
-                {
-                    engine
-                        .vcpu_mut()
-                        .enter_native_signal_checkpoint_el0()
-                        .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
-                }
                 continue;
             }
             Err(
@@ -1606,30 +1625,50 @@ where
         match outcome {
             DispatchOutcome::Returned { value } => {
                 reply_census.kernel_dispatched += 1;
-                engine
-                    .complete_syscall(value)
-                    .map_err(|e| format!("complete_syscall({}): {e}", raw.number.raw()))?;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    value,
+                )
+                .map_err(|e| format!("complete_syscall({}): {e}", raw.number.raw()))?;
             }
             DispatchOutcome::Errno { errno } => {
                 reply_census.kernel_dispatched += 1;
-                engine
-                    .complete_syscall(errno.guest_retval())
-                    .map_err(|e| format!("complete_syscall({} errno): {e}", raw.number.raw()))?;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    errno.guest_retval(),
+                )
+                .map_err(|e| format!("complete_syscall({} errno): {e}", raw.number.raw()))?;
             }
             DispatchOutcome::SchedulerYield => {
                 reply_census.kernel_dispatched += 1;
-                engine
-                    .complete_syscall(0)
-                    .map_err(|e| format!("complete_syscall(sched_yield): {e}"))?;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    0,
+                )
+                .map_err(|e| format!("complete_syscall(sched_yield): {e}"))?;
             }
             DispatchOutcome::SetMemoryModel { tso } => {
                 engine
                     .set_memory_model(tso)
                     .map_err(|e| format!("set_memory_model: {e}"))?;
                 reply_census.kernel_dispatched += 1;
-                engine
-                    .complete_syscall(0)
-                    .map_err(|e| format!("complete_syscall(set_memory_model): {e}"))?;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    0,
+                )
+                .map_err(|e| format!("complete_syscall(set_memory_model): {e}"))?;
             }
             DispatchOutcome::MapHostAlias {
                 success_retval,
@@ -1659,9 +1698,14 @@ where
                     success_retval,
                 )?;
                 reply_census.kernel_dispatched += 1;
-                engine
-                    .complete_syscall(alias_result)
-                    .map_err(|e| format!("complete_syscall(MapHostAlias): {e}"))?;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    alias_result,
+                )
+                .map_err(|e| format!("complete_syscall(MapHostAlias): {e}"))?;
             }
             DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
                 reply_census.kernel_dispatched += 1;
@@ -1711,6 +1755,26 @@ where
 /// default-ignore signals and `SIGCONT` (the process is never stopped) are
 /// discarded, terminating ones end the process, and a stop signal, which has
 /// no job control here, fails the run closed.
+fn complete_soft_syscall<X>(
+    engine: &mut SoftAarch64Engine<X>,
+    dispatcher: &SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
+    value: i64,
+) -> Result<(), String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    if context.thread().control_slot().native_signal_owner() {
+        publish_soft_host_signals(engine, dispatcher, context, external_signals)?;
+        return engine
+            .complete_native_signal_return(value, true)
+            .map_err(|e| e.to_string());
+    }
+    engine.complete_syscall(value).map_err(|e| e.to_string())
+}
+
 fn publish_soft_host_signals<X>(
     _engine: &SoftAarch64Engine<X>,
     dispatcher: &SyscallDispatcher,
