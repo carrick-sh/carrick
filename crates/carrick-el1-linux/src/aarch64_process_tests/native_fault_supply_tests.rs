@@ -6773,3 +6773,128 @@ fn reply_selection_slot<'a>(
     // SAFETY: the claimed ticket retains its ring reply box until ACK.
     reply.map(|address| unsafe { &*(address.raw() as *const carrick_el1_abi::PortalGrantSlot) })
 }
+
+#[test]
+fn arm_fork_waits_for_unbound_fault_selection() {
+    use crate::mm_portal::NativeForkPortal;
+    use crate::mm_portal::test_support::{
+        IPA, ROOT, Region, Tables, VA, admit_notified, nodes, residency,
+    };
+    use carrick_core::mm::transaction::MmError;
+    use carrick_el1_abi::{PortalForkRequest, PortalForkTableArena, PortalOperation};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+
+    let region = Region::new();
+    let zone = region.zone();
+    let parent = admit_notified(&region, 77, ROOT, 2, 0);
+    let child_mm = ReservationMm::new(78).unwrap();
+    let child_base = ROOT + 8 * 4096;
+    let child_index = zone
+        .spaces
+        .publish_closed(child_mm.raw(), child_base, child_base)
+        .unwrap();
+    let view = nodes(&region);
+    let access = crate::sched::object_wait::space_access(zone, SlotId::new(0));
+    let parent_index = zone.spaces.find(parent.raw()).unwrap();
+    let tables = Tables::new(ROOT, IPA, 1);
+    let words = tables.live(&CallerInvalidatesAsid);
+
+    // A sibling on CPU 1 faults before fork publication. Stop at the
+    // production policy return, before any lane-to-reply transfer.
+    let slots = region.portal_slots();
+    assert!(slots.bind_carrier(NonZeroU64::MIN));
+    let supply = OwnerFaultSupply::new(slots);
+    let tasks = [CurrentTask::new(), CurrentTask::new()];
+    tasks[1].mm.key.store(parent.raw(), Ordering::Release);
+    let mut frame = carrick_el1_abi::TrapFrame {
+        slot: 1,
+        far: VA + 4096,
+        esr: 0x92000046,
+        ..Default::default()
+    };
+    assert_eq!(
+        carrick_el1::fault::dispatch_fault_with_prepared(
+            &mut frame,
+            &carrick_el1_abi::Counters::default(),
+            &tasks,
+            crate::sched::object_wait::space_access(zone, SlotId::new(1)),
+            carrick_el1::fault::FaultSupply::Owner(&supply),
+            Some(carrick_el1::fault::PreparedFaultPath {
+                residency: &residency(),
+                resolver: &mut SelectionWords(&words),
+                roots: Some(region.table()),
+                file_slots: Some(slots),
+            }),
+            &mut carrick_el1::fault::NoopCowResolver,
+        ),
+        carrick_el1_abi::Action::Forward
+    );
+    assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Selected);
+    let lane = slots.grant(1).unwrap();
+    let (sequence, _) = lane
+        .pending_fault_selection(parent.raw(), frame.far)
+        .unwrap();
+
+    let release = carrick_core::mm::reservation::RootReleaseVenue::new(
+        region.table(),
+        access.venue().unwrap(),
+    )
+    .unwrap();
+    let mut root = release
+        .lock_el1_resolved(parent_index.index(), parent, &view, 0)
+        .unwrap();
+    region
+        .table()
+        .publish(child_index.index(), child_mm, root.layout())
+        .unwrap();
+    let request = PortalForkRequest {
+        operation: PortalOperation {
+            carrier: NonZeroU64::MIN,
+            mm: parent,
+            incarnation: NonZeroU64::new(root.incarnation().raw()).unwrap(),
+            sequence: root.next_transfer_sequence().unwrap(),
+        },
+        parent_generation: root.generation(),
+        child_mm,
+        child_tables: PortalForkTableArena::new(child_base, 8 * 4096).unwrap(),
+        parent_tables: PortalForkTableArena::new(ROOT + 16 * 4096, 8 * 4096).unwrap(),
+        kernel_control_ipa: 0xa000_0000,
+    };
+    drop(root);
+    let portal =
+        crate::mm_portal::MmPortal::new(NonZeroU64::MIN, region.table(), &zone.spaces, &view)
+            .with_zone(zone)
+            .unwrap();
+    let pool = carrick_el1_abi::CowGrantPool::new();
+    let prepare = || {
+        let scratch = portal.census_fork(request, &words, 0).unwrap();
+        portal
+            .prepare_fork(request, scratch, &words, &pool, 0)
+            .unwrap()
+    };
+    let plan = prepare();
+
+    let original = tables.words[1536].load(Ordering::Acquire);
+    let wait = match portal.publish_fork(plan, &words, 0) {
+        Err(MmError::Wait(wait)) => wait,
+        Err(error) => panic!("a fork over an unbound fault selection returned {error:?}"),
+        Ok(_) => panic!("a fork published over an unbound fault selection"),
+    };
+    assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Selection);
+    assert_eq!(wait.handle().mm(), parent);
+    assert_eq!(tables.words[1536].load(Ordering::Acquire), original);
+    assert!(portal.admitted_handle(child_mm, 0).is_err());
+    let mm = NonZeroU64::new(parent.raw()).unwrap();
+    let source = zone.space_entry(mm).unwrap().live_notifications().unwrap();
+    assert_eq!(
+        source.observe(SpaceWaitCause::Selection).revision(),
+        wait.revision()
+    );
+    assert!(lane.withdraw_native_demand(parent.raw(), sequence));
+    zone.release_bound_selection(mm, access.venue().unwrap())
+        .unwrap();
+    assert!(source.observe(SpaceWaitCause::Selection).revision() > wait.revision());
+    let mut fork = portal.publish_fork(prepare(), &words, 0).unwrap();
+    fork.commit(&portal, 0).unwrap();
+    assert_eq!(portal.admitted_handle(child_mm, 0).unwrap().mm(), child_mm);
+}
