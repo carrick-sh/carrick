@@ -354,7 +354,7 @@ impl X86Vmm for KvmVmm {
             let host = self.ram.host_ptr(pa, core::mem::size_of::<u64>())?;
             // SAFETY: `self.ram.host_ptr(pa, 8)` returns a valid host pointer
             // into live guest RAM for the duration of this read.
-            Some(unsafe { carrick_x86::vmm::load_live_descriptor_word(host) })
+            unsafe { carrick_x86::vmm::load_live_descriptor_word(host) }
         })
     }
 
