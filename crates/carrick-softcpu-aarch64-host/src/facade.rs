@@ -3756,7 +3756,7 @@ where
         len: usize,
         _access: carrick_mmu_core::aarch64::UserLeafAccess,
     ) -> Result<(), TrapError> {
-        if len == 0 || target_ipa < SOFT_ALIAS_GPA_BASE || target_ipa >= SOFT_ALIAS_GPA_LIMIT {
+        if len == 0 || !(SOFT_ALIAS_GPA_BASE..SOFT_ALIAS_GPA_LIMIT).contains(&target_ipa) {
             return Ok(());
         }
         if !va.is_multiple_of(GUEST_PAGE_BYTES) || !target_ipa.is_multiple_of(GUEST_PAGE_BYTES) {
