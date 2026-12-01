@@ -31,6 +31,10 @@ struct SignalCase {
     /// the park is refused and the service yields through its owner
     /// checkpoint (#1467), then reparks (#3368 P1 G1a, the yield's arm).
     contended: bool,
+    /// An ordinary EL1 IRQ preemption (`Sched::enforce_affinity` -> `park_preempted`
+    /// -> `requeue_preempted`, with `service_parked() == false`) lands before
+    /// the interrupted reader replays its `svc` (#3390).
+    irq_preempt: bool,
 }
 
 struct ByteCopy;
@@ -166,6 +170,22 @@ fn serial_host_contended_irq_service_before_an_interrupted_pipe_read_keeps_its_e
         Some(SignalCase {
             irq_service: true,
             contended: true,
+            ..Default::default()
+        }),
+    );
+}
+
+/// #3390: an ordinary EL1 IRQ preemption (`Sched::enforce_affinity` ->
+/// `park_preempted` -> `requeue_preempted`, with `service_parked() == false`)
+/// lands on the interrupted reader's rewound `svc` before its rerun. The saved
+/// context and live `Signal` handback must survive the preemption, and after
+/// restoring context the replayed `read` must return `-EINTR` (-4).
+#[test]
+fn serial_host_irq_preemption_before_an_interrupted_pipe_read_keeps_its_eintr() {
+    two_native_children_pipe_eof_wake(
+        false,
+        Some(SignalCase {
+            irq_preempt: true,
             ..Default::default()
         }),
     );
@@ -713,6 +733,92 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
             // passes with `requeue_preempted` (`Handback::Resumed`). So the
             // IRQ lands on the last queued child, which is then the only one
             // queued, and the selection order is the run queue's.
+            if signal.is_some_and(|case| case.irq_preempt) && index + 1 == children.len() {
+                assert!(!fixture.zone.record(child.record.id).service_parked());
+                assert_eq!(
+                    fixture.zone.record(child.record.id).handback(),
+                    Some(carrick_sched_core::Handback::Signal),
+                    "the caught signal interrupted the read"
+                );
+                let pipe_op = fixture
+                    .zone
+                    .record(child.record.id)
+                    .object_wait_census()
+                    .unwrap();
+                // Queue a runnable peer on `fixture.slot` and advance the slice
+                // clock past `PREEMPT_SLICE_NS` so production `Sched::interrupt`
+                // preempts `child` through `preempt_record` -> `requeue_owned`
+                // -> `requeue_preempted` (with `service_parked() == false`).
+                let peer_identity = ThreadIdentity {
+                    tid: 999,
+                    serial: 999,
+                    ..fixture.zone.record(child.record.id).identity()
+                };
+                let peer_id = fixture
+                    .zone
+                    .alloc_record(peer_identity)
+                    .expect("allocate runnable peer record");
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(
+                            fixture.slot,
+                            peer_id,
+                            &carrick_sched_core::OwedPasses::new()
+                        )
+                        .is_queued()
+                );
+                fixture.zone.note_queued_since(fixture.slot, 1);
+                cpu.now = 1_000_000_000;
+                let counters = carrick_el1_abi::Counters::new();
+                let mut sched = crate::sched::Sched {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                    task: &fixture.task,
+                    cpu: &mut cpu,
+                    user: &crate::sched::HardwareUserWord,
+                    counters: &counters,
+                    handoff: None,
+                };
+                let _ = sched.interrupt(&mut frame, 0);
+                assert!(
+                    matches!(
+                        fixture.zone.record(child.record.id).claim(),
+                        Claim::Queued { .. }
+                    ),
+                    "production Sched::interrupt must preempt child onto the run queue"
+                );
+                assert_eq!(
+                    fixture.zone.record(child.record.id).handback(),
+                    Some(carrick_sched_core::Handback::Signal),
+                    "ordinary IRQ preemption overwrote the interrupted read's Signal handback"
+                );
+                let resumed = activate_target(source, &fixture.task, child);
+                assert_eq!(resumed.result, None);
+                let census = fixture
+                    .zone
+                    .record(child.record.id)
+                    .object_wait_census()
+                    .expect("the pipe operation stays across IRQ preemption");
+                assert_eq!(
+                    (census.queue, census.operation, census.operation_generation),
+                    (0, pipe_op.operation, pipe_op.operation_generation),
+                );
+                // Restore the context saved by `enforce_affinity` and verify
+                // the rewound SVC instruction survived intact.
+                frame = carrick_el1_abi::TrapFrame {
+                    slot: u64::from(fixture.slot.raw()),
+                    ..Default::default()
+                };
+                // SAFETY: activate_target owns this child's OnCpu record.
+                let context = unsafe { fixture.zone.record(child.record.id).ctx_mut() };
+                crate::sched::ThreadCpu::load(&mut cpu, &mut frame, context);
+                assert_eq!(
+                    (frame.elr, frame.syscall_position.get()),
+                    (0x4000, Some(carrick_sched_core::SavedSyscallPc::AtSyscall)),
+                    "IRQ preemption must preserve the rewound SVC for replay"
+                );
+            }
             if signal.is_some_and(|case| case.irq_service) && index + 1 == children.len() {
                 // #3256 G1. The signal left the owner's handback `Signal`
                 // with its pipe operation installed.

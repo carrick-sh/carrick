@@ -379,9 +379,7 @@ site ErrorLeavesRow R19 $SV '            .remove_service_wait(&self.record)
 site RetainedWakeEndsService R21 $OW 'self.end_link_flag(RETAINED_WAIT)' 'self.end_link_flag(RETAINED_WAIT | SERVICE_PARK)' $W21
 
 # shellcheck disable=SC2086
-site YieldWritesOwnerHandback Y1 $LIB '        // reads no handback (`switch_in_full` hands it `None`).
-        if !rec.service_parked() {' '        // reads no handback (`switch_in_full` hands it `None`).
-        if true {' $WY1
+site YieldWritesOwnerHandback Y1 $LIB '        if !keep_owner_handback {' '        if true {' $WY1
 
 # shellcheck disable=SC2086
 site FlagClearKeepsParkGeneration R25 $OW 'if self.object_operation_kind() == Some(OperationKind::AnonymousEdit)' 'if flag != SERVICE_PARK && self.object_operation_kind() == Some(OperationKind::AnonymousEdit)' $W25

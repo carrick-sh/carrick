@@ -14824,9 +14824,16 @@ fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_wake_handba
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = activate_target(source, &fixture.task, &target);
         }));
+        let payload = panicked
+            .expect_err("activate_target must panic instead of requeueing never-run sibling");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
         assert!(
-            panicked.is_err(),
-            "activate_target must panic instead of requeueing never-run sibling with {kind:?}"
+            msg.contains("pending wake handback"),
+            "unexpected panic message for {kind:?}: {msg:?}"
         );
     }
 }
