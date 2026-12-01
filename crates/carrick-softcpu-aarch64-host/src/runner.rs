@@ -1468,6 +1468,12 @@ where
                 .pending_syscall_return()
                 .map_err(|e| format!("pending soft syscall return: {e}"))?
                 .is_none()
+            && engine
+                .vcpu()
+                .get_reg(carrick_hal::Reg::Pstate)
+                .map_err(|e| format!("read soft PSTATE: {e}"))?
+                & 0xf
+                == 0
         {
             engine
                 .vcpu_mut()
@@ -1792,9 +1798,14 @@ where
     };
     let target = HostIngressTarget::from_context(context);
     let host_signal = Arc::clone(&dispatcher.host_signal);
-    let _ = external_signals
-        .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
-        .map_err(|error| format!("soft host signal ingress: {error:?}"))?;
+    for _ in 0..carrick_el1_abi::SIGNAL_INGRESS_CAPACITY {
+        let step = external_signals
+            .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
+            .map_err(|error| format!("soft host signal ingress: {error:?}"))?;
+        if step != carrick_kernel::signal_ingress_producer::HostIngressStep::Published {
+            break;
+        }
+    }
     Ok(())
 }
 
