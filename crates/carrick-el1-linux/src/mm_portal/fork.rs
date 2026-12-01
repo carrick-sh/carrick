@@ -16,7 +16,7 @@ use carrick_mmu_core::owner_mmu::Aarch64Mmu as NativeForkMmu;
 use carrick_mmu_core::owner_mmu::OwnerForkMmu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 use carrick_mmu_core::x86::owner_mmu::X86Mmu as NativeForkMmu;
-#[cfg(target_os = "none")]
+#[cfg(any(test, target_os = "none"))]
 use carrick_personality_linux::mm::MmErrorLinux;
 use core::num::NonZeroU64;
 #[cfg(not(target_os = "none"))]
@@ -642,6 +642,70 @@ pub(crate) fn reconcile_pending_parent_write<W: LiveDescriptorWords + ?Sized>(
         .map_err(Into::into)
 }
 
+#[cfg(any(test, target_os = "none"))]
+pub(super) fn serve_fork_slot(
+    frame: &mut carrick_el1_abi::TrapFrame,
+    slot: &carrick_el1_abi::PortalForkSlot,
+    run: impl FnOnce(
+        &mut carrick_el1_abi::TrapFrame,
+        &carrick_el1_abi::PortalForkService<'_>,
+    ) -> Result<(), MmError>,
+) {
+    let Some(service) = slot.claim() else {
+        frame.x[0] = 16;
+        return;
+    };
+    match run(frame, &service) {
+        Ok(()) => {
+            frame.x[0] = 0;
+        }
+        Err(error) => {
+            let errno = error.errno();
+            service.complete(errno);
+            frame.x[0] = u64::from(errno);
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "none"))]
+pub(super) fn publish_fork_service<P: PinnedMetadataExtent, B: OwnerForkMmu>(
+    frame: &mut carrick_el1_abi::TrapFrame,
+    service: &carrick_el1_abi::PortalForkService<'_>,
+    portal: &impl NativeForkPortal<P, B>,
+    words: &impl LiveDescriptorWords,
+    mut cross: impl FnMut(),
+) -> Result<UnpublishedEl1Child<B>, MmError> {
+    let request = service.request();
+    frame.x[1] = 4; // Reachable graph census.
+    let scratch = portal.census_fork(request, words, frame.slot as u32)?;
+    frame.x[1] = 5; // Owner fork preparation.
+    let plan = portal.prepare_fork(
+        request,
+        scratch,
+        words,
+        carrier_cow_pool()?,
+        frame.slot as u32,
+    )?;
+    frame.x[1] = 6; // Exact physical custody.
+    for (index, custody) in plan.custody().iter().copied().enumerate() {
+        if !service.retain(index as u64, custody, &mut cross) {
+            return Err(MmError::Busy);
+        }
+    }
+    frame.x[1] = 7; // Parent and closed child publication.
+    portal.publish_fork(plan, words, frame.slot as u32)
+}
+
+#[cfg(any(test, target_os = "none"))]
+pub(super) fn detach_fork_service(
+    frame: &mut carrick_el1_abi::TrapFrame,
+    service: &carrick_el1_abi::PortalForkService<'_>,
+    completion: PortalForkCompletion,
+) -> Result<(), MmError> {
+    frame.x[1] = 8; // Detached receipt publication.
+    service.publish_detached(completion).ok_or(MmError::Stale)
+}
+
 #[cfg(target_os = "none")]
 pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
     #[cfg(target_arch = "aarch64")]
@@ -653,12 +717,8 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
         frame.x[0] = 22;
         return;
     };
-    let Some(service) = slot.claim() else {
-        frame.x[0] = 16;
-        return;
-    };
-    let request = service.request();
-    let mut run = || -> Result<PortalForkCompletion, MmError> {
+    serve_fork_slot(frame, slot, |frame, service| {
+        let request = service.request();
         frame.x[1] = 1; // Exact operation and outstanding work.
         if slots.carrier() != Some(request.operation.carrier) {
             return Err(MmError::Stale);
@@ -726,24 +786,13 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
             }
             .map_err(|_| MmError::Stale)?
         };
-        frame.x[1] = 4; // Reachable graph census.
-        let scratch = portal.census_fork(request, &words, frame.slot as u32)?;
-        frame.x[1] = 5; // Owner fork preparation.
-        let plan = portal.prepare_fork(
-            request,
-            scratch,
+        let child = publish_fork_service(
+            frame,
+            service,
+            &portal,
             &words,
-            carrier_cow_pool()?,
-            frame.slot as u32,
+            super::production::yield_host_effect,
         )?;
-        frame.x[1] = 6; // Exact physical custody.
-        for (index, custody) in plan.custody().iter().copied().enumerate() {
-            if !service.retain(index as u64, custody, super::production::yield_host_effect) {
-                return Err(MmError::Busy);
-            }
-        }
-        frame.x[1] = 7; // Parent and closed child publication.
-        let child = portal.publish_fork(plan, &words, frame.slot as u32)?;
         #[cfg(target_arch = "aarch64")]
         crate::sched::ThreadCpu::invalidate_asid(&mut crate::sched::HardwareCpu, grant.ttbr0);
         #[cfg(target_arch = "x86_64")]
@@ -754,20 +803,8 @@ pub fn serve_fork_hw(frame: &mut carrick_el1_abi::TrapFrame) {
         }
         let completion = child.completion();
         *pending.lock() = Some(child);
-        frame.x[1] = 8; // Detached receipt publication.
-        service.publish_detached(completion).ok_or(MmError::Stale)?;
-        Ok(completion)
-    };
-    match run() {
-        Ok(_) => {
-            frame.x[0] = 0;
-        }
-        Err(error) => {
-            let errno = error.errno();
-            service.complete(errno);
-            frame.x[0] = u64::from(errno);
-        }
-    }
+        detach_fork_service(frame, service, completion)
+    });
 }
 
 #[cfg(target_os = "none")]
