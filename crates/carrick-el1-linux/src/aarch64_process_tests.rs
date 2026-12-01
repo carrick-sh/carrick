@@ -14320,7 +14320,9 @@ fn native_child_resources(mapping_last: Option<bool>) {
     let (pin, _) = authority.pin(table.id(), fd::Fd(4)).unwrap();
     assert_eq!(authority.holds(&pin), Ok((3, 2)));
     assert!(authority.unpin(pin).unwrap().is_none());
-    let mut guard = ipc.lock(object, &ShortLockSpin).unwrap();
+    let mut guard = ipc
+        .lock(object, &carrick_sched_core::BoundedSpin(64))
+        .unwrap();
     assert_eq!(guard.pipe().unwrap().references(End::Writer), 1);
     drop(guard);
     for child in children {
@@ -14369,7 +14371,7 @@ fn native_child_resources(mapping_last: Option<bool>) {
         "retired native namespace remains published"
     );
     assert_eq!(
-        ipc.lock(object, &ShortLockSpin)
+        ipc.lock(object, &carrick_sched_core::BoundedSpin(64))
             .unwrap()
             .pipe()
             .unwrap()
@@ -14384,7 +14386,7 @@ fn native_child_resources(mapping_last: Option<bool>) {
         "the exit boundary must settle the revoked namespace before its parent observes EOF"
     );
     assert_eq!(
-        ipc.lock(object, &ShortLockSpin)
+        ipc.lock(object, &carrick_sched_core::BoundedSpin(64))
             .unwrap()
             .pipe()
             .unwrap()
@@ -14393,7 +14395,7 @@ fn native_child_resources(mapping_last: Option<bool>) {
         "EOF is due only after both child writer descriptions close"
     );
     assert_eq!(
-        ipc.lock(object, &ShortLockSpin)
+        ipc.lock(object, &carrick_sched_core::BoundedSpin(64))
             .unwrap()
             .pipe()
             .unwrap()
@@ -14404,7 +14406,8 @@ fn native_child_resources(mapping_last: Option<bool>) {
     table.close(fd::Fd(3)).unwrap();
     drop(reader);
     assert!(
-        ipc.lock(object, &ShortLockSpin).is_err(),
+        ipc.lock(object, &carrick_sched_core::BoundedSpin(64))
+            .is_err(),
         "final pipe release leaked the object"
     );
     assert_eq!(owner.retained_host_resources(), 0);
@@ -14661,6 +14664,148 @@ fn activate_target(
         );
     }
     panic!("target record {:?} not runnable in slot", binding.record.id);
+}
+
+#[cfg(test)]
+fn make_queued_signal_and_target_pair() -> (
+    &'static Fixture,
+    BornInZoneSource<'static, Aarch64ParkedContext>,
+    super::native_process_runtime::NativeRecordBinding<
+        AddressContext<RootGpa>,
+        Aarch64ParkedContext,
+    >,
+    super::native_process_runtime::NativeRecordBinding<
+        AddressContext<RootGpa>,
+        Aarch64ParkedContext,
+    >,
+) {
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let make_identity = |tid: u64, serial: u64| ThreadIdentity {
+        tid,
+        serial,
+        ..fixture.leader
+    };
+    let sibling_id = fixture
+        .zone
+        .alloc_record(make_identity(201, 201))
+        .expect("allocate sibling record");
+    assert!(fixture.zone.mark_native_owned(sibling_id));
+    let sibling_ref = fixture.zone.record_ref(sibling_id);
+    // Park sibling on a wait bucket, claim it with Handback::Signal, and hand it
+    // back onto fixture.slot so it sits at the run-queue head with pending Signal.
+    let bucket = ZoneTables::bucket_of(fixture.address.mm.raw().get(), 0x1000);
+    let seq = fixture.zone.next_seq(sibling_id);
+    {
+        let guard = fixture
+            .zone
+            .lock(bucket, &carrick_sched_core::BoundedSpin(64))
+            .expect("lock wait bucket");
+        fixture
+            .zone
+            .enqueue(
+                &guard,
+                sibling_id,
+                seq,
+                fixture.address.mm.raw().get(),
+                0x1000,
+                u32::MAX,
+                0,
+            )
+            .expect("enqueue sibling waiter");
+        assert!(
+            fixture
+                .zone
+                .publish_guest_park(&guard, fixture.slot, sibling_id, seq)
+        );
+    }
+    assert_eq!(
+        fixture.zone.claim_for_host(
+            sibling_ref,
+            None,
+            carrick_sched_core::Handback::Signal,
+            &carrick_sched_core::BoundedSpin(64),
+            &|_| {},
+            &carrick_sched_core::OwedPasses::new(),
+        ),
+        carrick_sched_core::HostClaim::Claimed
+    );
+    assert!(
+        fixture
+            .zone
+            .place_native_handback(sibling_ref, &carrick_sched_core::OwedPasses::new())
+            .is_some()
+    );
+    assert_eq!(
+        fixture.zone.record(sibling_id).handback(),
+        Some(carrick_sched_core::Handback::Signal)
+    );
+
+    let target_id = fixture
+        .zone
+        .alloc_record(make_identity(202, 202))
+        .expect("allocate target record");
+    let target_ref = fixture.zone.record_ref(target_id);
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                target_id,
+                &carrick_sched_core::OwedPasses::new(),
+            )
+            .is_queued()
+    );
+
+    let mk_binding = |pid: u32, serial: u64, record: carrick_sched_core::RecordRef| {
+        super::native_process_runtime::NativeRecordBinding {
+            key: TaskKey {
+                id: carrick_personality_linux::identity::task_id_from_linux_pid(pid as i32)
+                    .unwrap(),
+                serial: TaskSerial::from_raw_u64(serial).unwrap(),
+            },
+            visible_pid: pid,
+            mm: fixture.address,
+            address: fixture.address,
+            words: Aarch64ParkedContext::from_parts(
+                unsafe { core::mem::zeroed() },
+                fixture.address,
+            ),
+            record,
+        }
+    };
+    (
+        fixture,
+        source,
+        mk_binding(201, 201, sibling_ref),
+        mk_binding(202, 202, target_ref),
+    )
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "pending wake handback")]
+fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_signal_handback() {
+    let (fixture, source, _sibling, target) = make_queued_signal_and_target_pair();
+    let _ = activate_target(source, &fixture.task, &target);
+}
+
+#[cfg(test)]
+#[test]
+fn activate_target_in_queue_order_preserves_pending_signal_handback() {
+    let (fixture, source, sibling, target) = make_queued_signal_and_target_pair();
+    let switched_sibling = activate_target(source, &fixture.task, &sibling);
+    assert_eq!(switched_sibling.record, sibling.record.id);
+    assert_eq!(
+        fixture.zone.record(sibling.record.id).handback(),
+        Some(carrick_sched_core::Handback::Signal),
+        "activating in queue order must preserve the sibling's pending Signal handback"
+    );
+    let switched_target = activate_target(source, &fixture.task, &target);
+    assert_eq!(switched_target.record, target.record.id);
 }
 
 /// The ARM EL1 vector's close(57)/fstat(80) fast return, as emitted by
