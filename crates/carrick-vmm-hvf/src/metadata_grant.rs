@@ -4046,31 +4046,7 @@ mod birth_source_tests {
     use super::*;
     use carrick_hal::birth_serial::{BirthSerialSource, BirthSourceError, BirthSourceIdentity};
     fn source() -> CarrierBirthSource {
-        #[derive(Debug)]
-        struct NoopNativeWaitWake;
-        impl NativeWaitChannelWake for NoopNativeWaitWake {
-            fn complete_mm_wake(
-                &self,
-                _: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-                _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-                    '_,
-                    carrick_el1_abi::Aarch64ParkedContext,
-                >,
-            ) {
-            }
-            fn complete_physical_release(&self, _: carrick_el1_abi::El1MmHandle) -> bool {
-                true
-            }
-            fn wake(
-                &self,
-                _: carrick_el1_abi::EntryMmKey,
-                _: core::num::NonZeroU64,
-            ) -> Option<u32> {
-                None
-            }
-        }
         let custody = Arc::new(crate::trap::CarrierVmCustody::new());
-        *custody.native_wait_channel_wake.lock() = Some(Arc::new(NoopNativeWaitWake));
         let generation = custody.begin_create().unwrap();
         custody.commit_create(generation).unwrap();
         let mapping = OwnedHostMapping::map_shared_anon(
@@ -4183,7 +4159,31 @@ mod birth_source_tests {
 
         let _serialize = crate::trap::foreign_mm_tests::global_state_test_lock();
         let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
+        #[derive(Debug)]
+        struct NoopNativeWaitWake;
+        impl NativeWaitChannelWake for NoopNativeWaitWake {
+            fn complete_mm_wake(
+                &self,
+                _: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+                _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                    '_,
+                    carrick_el1_abi::Aarch64ParkedContext,
+                >,
+            ) {
+            }
+            fn complete_physical_release(&self, _: carrick_el1_abi::El1MmHandle) -> bool {
+                true
+            }
+            fn wake(
+                &self,
+                _: carrick_el1_abi::EntryMmKey,
+                _: core::num::NonZeroU64,
+            ) -> Option<u32> {
+                None
+            }
+        }
         let custody = Arc::new(crate::trap::CarrierVmCustody::new());
+        *custody.native_wait_channel_wake.lock() = Some(Arc::new(NoopNativeWaitWake));
         let generation = custody.begin_create().unwrap();
         custody.commit_create(generation).unwrap();
         let mut region = carrick_test_support::TestEl1Region::zeroed();
@@ -4328,6 +4328,10 @@ mod birth_source_tests {
         assert!(
             io.replies.is_empty(),
             "fatal service error must write no guest reply"
+        );
+        assert!(
+            !returns.release_return_settlement(claim),
+            "fatal service error must release the owed-return claim"
         );
     }
 }
