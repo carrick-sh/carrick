@@ -1832,3 +1832,76 @@ fn a_guest_sending_sgis_without_end_still_meets_its_block_bound() {
         "every SGI reached vCPU 1's seat"
     );
 }
+
+#[derive(Debug)]
+struct RetainedTestBacking {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `ptr` is uniquely owned by `RetainedTestBacking` for `len` bytes and freed on drop.
+unsafe impl Send for RetainedTestBacking {}
+// SAFETY: `RetainedTestBacking` is immutable after creation.
+unsafe impl Sync for RetainedTestBacking {}
+
+impl RetainedTestBacking {
+    fn new(len: usize) -> Self {
+        let layout =
+            std::alloc::Layout::from_size_align(len, carrick_guest_mem::HOST_PAGE_GRANULE as usize)
+                .unwrap();
+        // SAFETY: non-zero aligned layout.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw).expect("allocate retained metadata backing");
+        Self { ptr, len, layout }
+    }
+}
+
+impl Drop for RetainedTestBacking {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `self.layout` in `RetainedTestBacking::new`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+// SAFETY: `host_base` returns `self.ptr..self.ptr + self.mapped_len()` which stays valid until `self` drops.
+unsafe impl carrick_hal::retained_metadata::RetainedMetadataBacking for RetainedTestBacking {
+    fn host_base(&self) -> carrick_guest_mem::HostVa {
+        carrick_guest_mem::HostVa::new(self.ptr.as_ptr() as usize)
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.len
+    }
+}
+
+#[test]
+fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
+    use carrick_hal::retained_metadata::{
+        RetainedMetadataBacking, RetainedMetadataExtent as _, RetainedMetadataMapper as _,
+    };
+
+    let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    let mapper = engine
+        .backend()
+        .retained_metadata()
+        .expect("retained_metadata");
+
+    let backing: Arc<dyn RetainedMetadataBacking> = Arc::new(RetainedTestBacking::new(
+        carrick_guest_mem::HOST_PAGE_GRANULE as usize,
+    ));
+    let caller_clone = Arc::clone(&backing);
+
+    let extent = mapper.map_retained(backing).expect("map_retained");
+    let pin = extent.pin().expect("pin");
+    let Err(extent) = extent.try_retire() else {
+        panic!("retire while a SoftMetadataPin is alive must be refused");
+    };
+    drop(pin);
+
+    assert!(
+        extent.try_retire().is_ok(),
+        "retire with no SoftMetadataPin alive must succeed even while caller keeps a backing clone"
+    );
+    drop(caller_clone);
+}
