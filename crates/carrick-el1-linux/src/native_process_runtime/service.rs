@@ -873,8 +873,6 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         service: &mut S,
     ) -> Result<(), NativeFailure> {
         let member = self.zone.record(record.id);
-        #[cfg(test)]
-        let _stop = super::host_test_support::CancelStop(self, record);
         // The link's owner decides the pairing (the model's
         // `CancelPairsOwnerTokenWithLink`): under `SERVICE_PARK` the link is
         // the service's, even when it parks on the queue its owner's
@@ -1145,6 +1143,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 // is sticky in the cell).
                 let passes = carrick_sched_core::OwedPasses::new();
                 let owned = link.and_then(|link| queue.wake_service_link(link, slot, &passes));
+                #[cfg(test)]
+                super::host_test_support::model_stop(
+                    carrick_model::service_park_view::ParkStop::Cancelled,
+                    self,
+                    record,
+                    Some(request.identity.sequence.get()),
+                );
                 drop(queue);
                 service.send_owed_passes(passes);
                 if let Some(owned) = owned {
@@ -1185,6 +1190,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 {
                     let passes = carrick_sched_core::OwedPasses::new();
                     let owned = link.and_then(|link| queue.wake_service_link(link, slot, &passes));
+                    #[cfg(test)]
+                    super::host_test_support::model_stop(
+                        carrick_model::service_park_view::ParkStop::Cancelled,
+                        self,
+                        record,
+                        Some(request.identity.sequence.get()),
+                    );
                     drop(queue);
                     service.send_owed_passes(passes);
                     if let Some(owned) = owned {
@@ -1198,6 +1210,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 guard
                     .notify_object(slot, &mut effects)
                     .map_err(|_| NativeFailure::Quarantined)?;
+                #[cfg(test)]
+                super::host_test_support::model_stop(
+                    carrick_model::service_park_view::ParkStop::Cancelled,
+                    self,
+                    record,
+                    Some(request.identity.sequence.get()),
+                );
                 drop(guard);
             }
         }
@@ -3112,6 +3131,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Began,
             self.runtime,
             self.record,
+            Some(request.identity.sequence.get()),
         );
         // The service parks by its link alone (#3368 P1): whatever the
         // owner holds in the record's operation slot (an IPC adapter's
@@ -3220,6 +3240,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Settled,
             self.runtime,
             self.record,
+            None,
         );
         let record = self.source.zone.record(self.record.id);
         if !record.has_adapter_operation() {
@@ -3423,6 +3444,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Held,
             self.runtime,
             self.record,
+            Some(request.identity.sequence.get()),
         );
         Ok(())
     }
@@ -3752,6 +3774,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Resumed,
             self.runtime,
             self.record,
+            Some(request.identity.sequence.get()),
         );
         let (wait, notice_wait, checkpoints_owner, adapter) =
             self.runtime.graph.lock().service_wait(&self.record).map_or(
@@ -3806,6 +3829,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Discharged,
             self.runtime,
             self.record,
+            Some(request.identity.sequence.get()),
         );
         match (result, discharged) {
             (Err(error), _) => Some(Err(error)),
@@ -4778,6 +4802,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Retired { adopt: true },
             self.runtime,
             self.record,
+            None,
         );
         self.require_service_park_ended(NativeServiceQuarantine::ExecAdoptServiceParked)?;
         let successor = match self

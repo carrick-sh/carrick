@@ -138,7 +138,10 @@ fn owner_untouched(found: &Found, view: &ParkView, stop: ParkStop) -> Result<(),
     {
         return broke("owner-untouched", stop, "the owner's operation changed");
     }
-    if found.generation_paired && !view.generation_paired {
+    // While `SERVICE_PARK` is set, `object.generation` holds the service
+    // queue's generation; the owner's `(operation, operation_generation)` is
+    // checked above, and `generation_paired` must be restored once consumed.
+    if !view.service_park && found.generation_paired && !view.generation_paired {
         return broke(
             "owner-untouched",
             stop,
@@ -416,5 +419,29 @@ mod tests {
         );
         cancelled.cancellation_published = false;
         assert!(check_view(Some(&found), &cancelled, ParkStop::Cancelled).is_err());
+
+        // While parked, `object.generation` holds the service queue's
+        // generation (`generation_paired == false`); after consume, it must be
+        // restored.
+        let mut edit = quiet();
+        edit.operation = 1;
+        edit.operation_generation = 9;
+        edit.generation_paired = true;
+        let edit_found = edit.found();
+        let mut parked_edit = edit.clone();
+        parked_edit.service_park = true;
+        parked_edit.generation_paired = false;
+        parked_edit.row = Some(RowView { link: true });
+        assert_eq!(
+            check_view(Some(&edit_found), &parked_edit, ParkStop::Held),
+            Ok(())
+        );
+        let mut resumed_unpaired = edit;
+        resumed_unpaired.generation_paired = false;
+        assert_eq!(
+            check_view(Some(&edit_found), &resumed_unpaired, ParkStop::Resumed)
+                .map_err(|v| v.invariant),
+            Err("owner-untouched")
+        );
     }
 }

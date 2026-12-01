@@ -207,6 +207,17 @@ PY
     verdict="SURVIVED"
   elif inv=$(grep -Eo 'model invariant [a-z0-9-]+' "$log" | awk 'NR == 1 { print $3 }') && [ -n "$inv" ]; then
     verdict="MODEL-KILLED $inv"
+  elif [ -n "${EXPECT_DIAG:-}" ]; then
+    local n_w n_d
+    n_w=$(wc -w <<< "$*")
+    n_d=$(grep -Fc "$EXPECT_DIAG" "$log" || true)
+    if [ "$n_d" -lt "$n_w" ]; then
+      verdict="INVALID (missing expected diagnostic on $n_d/$n_w witnesses: $EXPECT_DIAG)"
+    elif msg=$(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log") && [ -n "$msg" ]; then
+      verdict="BESPOKE-KILLED $msg"
+    else
+      verdict="INVALID (failed without panic)"
+    fi
   elif msg=$(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log") && [ -n "$msg" ]; then
     verdict="BESPOKE-KILLED $msg"
   else
@@ -382,8 +393,10 @@ site CancelPairsOwnerTokenWithLink R28 $SV '        if !member.service_parked()
 # --- production rulings, including the six previously unsited model rows ---
 ruling ExecDischargesAfterHandoff Structural "the service row is removed before a close handoff; discharge cannot follow that handoff"
 ruling CancelledExecDischargesAfterHandoff Structural "as for ExecDischargesAfterHandoff, the cancelled exec removes its row before close handoff"
+EXPECT_DIAG='losing exec checkpoint must retire quietly: NativeRunFailureCause { reason: NativeStale'
 # shellcheck disable=SC2086
 site LoserStaleAtCheckpoint R3436 $SV '                ExecClosingOwner::OtherMember => return None,' '                ExecClosingOwner::OtherMember => return Some(Err(NativeProcessError::Stale)),' $WLOSER
+EXPECT_DIAG=
 ruling OwnerCancelSpins BlindLiveness "the closing adapter cancel can spin on the endpoint backing lock; no finite model stop observes lost progress"
 ruling AbortBypassesObligation Blind "abort_unpublished_service fails at duplicate-custody bridge settlement before a model stop can inspect its row"
 ruling ExpireSetsOwnerExpired Equivalent "no production service park carries a deadline: every ServiceParkRequest constructor passes None and the link park arms no timer"
