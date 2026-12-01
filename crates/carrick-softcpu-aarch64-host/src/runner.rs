@@ -328,6 +328,14 @@ pub struct SoftFaultTermination {
     pub syndrome: u64,
 }
 
+/// Namespace IDs attached to the launched soft root task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoftRootNamespaces {
+    pub net: carrick_kernel::namespace::NsId,
+    pub uts: carrick_kernel::namespace::NsId,
+    pub pid: Option<carrick_kernel::namespace::NsId>,
+}
+
 /// Outcome and post-exit inspection handle for [`run_single_process`].
 pub struct SoftProcessRun<X = HostBlockRunner>
 where
@@ -344,6 +352,7 @@ where
     pub counted_enosys: Vec<(u64, &'static str, u64)>,
     pub vmas: Vec<VmaSummary>,
     pub frame_inventory: FrameInventorySnapshot,
+    pub root_namespaces: SoftRootNamespaces,
     pub engine: SoftAarch64Engine<X>,
 }
 
@@ -1279,6 +1288,11 @@ where
         } else {
             Ok(())
         };
+        let root_namespaces = SoftRootNamespaces {
+            net: root_ctx.task().net_ns().id(),
+            uts: root_ctx.task().uts_ns().id(),
+            pid: dispatcher.container().pid_region().map(|r| r.ns_id()),
+        };
         drop(root_ctx);
         #[cfg(not(target_os = "macos"))]
         struct ClearSoftSignalPendingOnDrop;
@@ -1317,10 +1331,10 @@ where
             .zone
             .take()
             .map_or(Ok(()), |mut zone| zone.close());
-        run.and_then(|summary| closed.map(|()| summary))
+        run.and_then(|summary| closed.map(|()| (summary, root_namespaces)))
     };
     drop(aperture_scope);
-    let summary = outcome?;
+    let (summary, root_namespaces) = outcome?;
     Ok(SoftProcessRun {
         exit_code: summary.exit_code,
         stdout: summary.stdout,
@@ -1331,6 +1345,7 @@ where
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
+        root_namespaces,
         engine,
     })
 }
@@ -1386,6 +1401,12 @@ where
     if get_el1_region_host_ptr() != 0 {
         register_handback_publisher(wake_slot.publisher());
     }
+    let container = dispatcher.container();
+    let root_namespaces = SoftRootNamespaces {
+        net: container.net_ns().id(),
+        uts: container.uts_ns().id(),
+        pid: container.pid_region().map(|r| r.ns_id()),
+    };
     let summary =
         drive_single_process_syscalls(&mut engine, dispatcher, &wake_slot, None, max_syscalls)?;
     Ok(SoftProcessRun {
@@ -1398,6 +1419,7 @@ where
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
+        root_namespaces,
         engine,
     })
 }

@@ -3791,26 +3791,29 @@ fn soft_single_process_startup_probes_host_network_once_with_no_discarded_namesp
     };
     let config = SoftSingleProcessConfig::new(&elf, "/startup-probe-budget");
 
-    let probes_before = carrick_kernel::network::model::host_wire_probe_count();
-    let ns_id_before = carrick_kernel::namespace::process::alloc_ns_id();
+    let probe_scope = carrick_kernel::network::model::HostWireProbeScope::enter();
+    let ns_scope = carrick_kernel::namespace::process::NsIdAllocScope::enter();
 
     let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("the root must run to exit on the production soft entry");
 
-    let probes_after = carrick_kernel::network::model::host_wire_probe_count();
-    let ns_id_after = carrick_kernel::namespace::process::alloc_ns_id();
-    let ns_ids_allocated = ns_id_after - ns_id_before - 1;
+    let probes = probe_scope.finish();
+    let allocated_ns_ids = ns_scope.finish();
 
     assert_eq!(run.exit_code, 0, "guest must exit cleanly");
     assert_eq!(
-        probes_after - probes_before,
-        1,
+        probes, 1,
         "soft launch must probe the host network exactly once, not build and discard a second reference container"
     );
+    let pid_ns = run
+        .root_namespaces
+        .pid
+        .expect("soft launch must install a private PidNs on the live root");
     assert_eq!(
-        ns_ids_allocated, 3,
-        "soft launch must allocate only its own NetNs, UtsNs, and private PidNs ids (no discarded namespace ids)"
+        allocated_ns_ids,
+        vec![run.root_namespaces.net, run.root_namespaces.uts, pid_ns],
+        "every namespace ID allocated during soft startup must belong to the live root (NetNs, UtsNs, private PidNs), with zero discarded namespace IDs"
     );
 }
