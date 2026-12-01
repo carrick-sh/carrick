@@ -1420,32 +1420,18 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     assert_eq!(run.exit_code, 0, "SIGTERM handler must run and exit 0");
 }
 
-/// PID 1 with `SIG_DFL` ignores host `SIGTERM`, `SIGINT`, and `SIGHUP`,
-/// proven by `SharedSignalIngressQueue::drain_generation` advancing for each while
-/// the guest remains parked in untimed `FUTEX_WAIT`, before a caught `SIGQUIT` wakes
-/// the parked futex, runs its handler, and exits 0 (#3323, #3297, #3321).
+/// PID 1 with `SIG_DFL` ignores host `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT`,
+/// proven by `SharedSignalIngressQueue::drain_generation` advancing for all four
+/// while the guest remains parked in untimed `FUTEX_WAIT`, before a cross-zone
+/// futex wake finds the waiter (`woken == 1`) and lets it exit 0 (#3323, #3297, #3321).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     let _carrier_lock = lock_soft_carrier_test();
-    const SIGQUIT: u16 = 3;
     const FUTEX_WORD_OFFSET: u64 = 0x100;
-    const HANDLER_WORD: usize = 0x800 / 4;
-    const RESTORER_WORD: usize = 0xc00 / 4;
-    let mut action = [0u8; 32];
-    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
-    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
-    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
 
     let mut code = Vec::new();
-    // rt_sigaction(SIGQUIT, &action, NULL, 8); leave HUP/INT/TERM at SIG_DFL.
-    code.push(movz(0, SIGQUIT, 0));
-    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
-    code.push(movz(2, 0, 0));
-    code.push(movz(3, 8, 0));
-    code.push(movz(8, NR_RT_SIGACTION, 0));
-    code.push(A64_SVC_0);
-    // futex(DATA_VA + FUTEX_WORD_OFFSET, FUTEX_WAIT_PRIVATE, 0, NULL, 0, 0)
+    // Leave HUP/INT/QUIT/TERM at SIG_DFL and park in untimed FUTEX_WAIT_PRIVATE.
     code.extend(mov32(0, DATA_VA + FUTEX_WORD_OFFSET));
     code.push(movz(1, FUTEX_WAIT_PRIVATE, 0));
     code.push(movz(2, 0, 0));
@@ -1454,24 +1440,8 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     code.push(movz(5, 0, 0));
     code.push(movz(8, NR_FUTEX, 0));
     code.push(A64_SVC_0);
-    // Futex must have returned -EINTR (-4). If not, exit(99).
-    code.push(0xb100_101f); // cmn x0, #4
-    code.push(0x5400_0080); // b.eq +16 (skip movz x0,99; movz x8,93; svc #0)
-    code.push(movz(0, 99, 0));
+    // Cross-zone wake returns 0; exit with x0.
     exit_with_x0(&mut code);
-    // After SIGQUIT wakes the futex and runs the handler, exit(caught - SIGQUIT).
-    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
-    code.push(ldr(21, 9, 0));
-    code.push(sub_imm(0, 21, u32::from(SIGQUIT)));
-    exit_with_x0(&mut code);
-    assert!(code.len() <= HANDLER_WORD);
-    code.resize(HANDLER_WORD, A64_NOP);
-    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
-    code.push(str_imm(0, 9, 0));
-    code.push(A64_RET);
-    code.resize(RESTORER_WORD, A64_NOP);
-    code.push(movz(8, NR_RT_SIGRETURN, 0));
-    code.push(A64_SVC_0);
 
     struct JoinGuard {
         abort: Arc<std::sync::atomic::AtomicBool>,
@@ -1489,7 +1459,7 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
         }
     }
 
-    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action)]);
+    let elf = build_elf(&code, &[]);
     let el1 = production_el1();
     let mut config = SoftSingleProcessConfig::new(&elf, "/pid1-sig-dfl");
     config.el1_elf_override = Some(&el1);
@@ -1501,6 +1471,8 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     };
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
+    let woken = Arc::new(Mutex::new(None));
+    let woken_in_setup = Arc::clone(&woken);
     let run_res = run_single_process_with_executor_and_setup(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
@@ -1524,8 +1496,33 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                     assert!(Instant::now() < deadline, "the vCPU never parked in WFI");
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                struct WakeOnExit {
+                    retained: carrick_softcpu_aarch64_host::SoftRetainedMetadata,
+                    woken: Arc<Mutex<Option<u32>>>,
+                }
+                impl Drop for WakeOnExit {
+                    fn drop(&mut self) {
+                        let zone = self.retained.zone_tables();
+                        if let Some(mm) = carrick_kernel::kernel::MmId::from_raw_u64(
+                            zone.slot(carrick_el1_abi::SlotId::new(0)).mm(),
+                        ) && let Some(queue) =
+                            carrick_kernel::el1_zone::FutexQueueAuthority::of_mm(mm).zone()
+                            && let Some(key) = carrick_personality_linux::sched::MmFutexKey::private(
+                                carrick_guest_arch::UserVa::new(DATA_VA + FUTEX_WORD_OFFSET),
+                            )
+                        {
+                            let wake = queue.wake(key, u32::MAX, 1);
+                            carrick_kernel::el1_zone::hand_back(&wake.handed);
+                            *self.woken.lock().unwrap() = Some(wake.count);
+                        }
+                    }
+                }
+                let _wake = WakeOnExit {
+                    retained: retained.clone(),
+                    woken: Arc::clone(&woken_in_setup),
+                };
                 let queue = retained.signal_ingress();
-                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
                     let before = queue.drain_generation();
                     // SAFETY: sending signal to self while SoftSignalGlue pump is bound.
                     unsafe {
@@ -1543,29 +1540,24 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                struct WakeOnExit;
-                impl Drop for WakeOnExit {
-                    fn drop(&mut self) {
-                        // SAFETY: SIGQUIT is handled by the host pump and wakes the parked futex.
-                        unsafe {
-                            let _ = libc::kill(libc::getpid(), libc::SIGQUIT);
-                        }
-                    }
-                }
-                let _wake = WakeOnExit;
             }));
             Ok(())
         },
     );
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
-    let run = run_res.expect("PID 1 must stay parked until SIGQUIT wakes futex and exits 0");
+    let run = run_res.expect("PID 1 must stay parked through all 4 SIG_DFL signals and exit 0");
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
+    assert_eq!(
+        *woken.lock().unwrap(),
+        Some(1),
+        "PID 1 must still be parked in futex after all 4 SIG_DFL signals"
+    );
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert_eq!(
         run.exit_code, 0,
-        "PID 1 SIG_DFL HUP/INT/TERM must stay parked until SIGQUIT wakes futex and exits 0"
+        "PID 1 SIG_DFL HUP/INT/QUIT/TERM must stay parked until futex wake returns 0"
     );
 }
