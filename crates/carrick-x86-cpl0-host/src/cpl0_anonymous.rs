@@ -219,6 +219,9 @@ pub(super) enum GrantBacking {
     /// One page of a shared file window slot. The carrier keeps the slot for
     /// the run, so the grant owns nothing to cancel.
     Window,
+    /// An inherited prepared leaf whose physical custody already belongs to
+    /// the MM; this grant only publishes `PRESENT`.
+    InheritedPrepared,
 }
 
 struct BackingGrant {
@@ -3034,17 +3037,21 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .grant_portal()?
             .grant(index)
             .ok_or_else(|| fail("owner grant slot"))?;
-        let Some((generation, window)) = grant_slot
-            .pending_fault_selection(mm.get(), far)
-            .or_else(|| grant_slot.pending_prepared_fault_selection(mm.get(), far))
-        else {
-            // No selection is published: the member asks for its MM's
-            // copy-on-write completions to be settled.
-            return self.settle_cow_grants(
-                carrick_el1_abi::ReservationMm::new(mm.get())
-                    .ok_or_else(|| fail("owner COW settlement MM"))?,
-            );
-        };
+        let (is_prepared, generation, window) =
+            if let Some((generation, window)) = grant_slot.pending_fault_selection(mm.get(), far) {
+                (false, generation, window)
+            } else if let Some((generation, window)) =
+                grant_slot.pending_prepared_fault_selection(mm.get(), far)
+            {
+                (true, generation, window)
+            } else {
+                // No selection is published: the member asks for its MM's
+                // copy-on-write completions to be settled.
+                return self.settle_cow_grants(
+                    carrick_el1_abi::ReservationMm::new(mm.get())
+                        .ok_or_else(|| fail("owner COW settlement MM"))?,
+                );
+            };
         let reply = self
             .grant_portal()?
             .grant(index)
@@ -3052,7 +3059,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             as *const carrick_el1_abi::PortalGrantSlot;
         // SAFETY: the carrier retains this initialized slot across staging.
         let reply = unsafe { &*reply };
-        match self.prepare_native_backing_grant(execution, window, file, reply)? {
+        match self.prepare_native_backing_grant(execution, window, is_prepared, file, reply)? {
             Ok(BackingPreparation::Prepared(pending)) => {
                 self.anonymous_pending[index] = Some(*pending);
             }
@@ -3229,7 +3236,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     self._vm
                         .publish(native, publication, custody, &mut **inventory)
                 }
-                GrantBacking::Window => {
+                GrantBacking::Window | GrantBacking::InheritedPrepared => {
                     self._vm
                         .publish(native, publication, custody, &mut WindowInventory)
                 }
@@ -3242,7 +3249,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         // File grants settle through the same publisher, but are outside
         // the anonymous-leaf evidence population.
-        if pending.window.host_backing.is_none() {
+        if pending.window.host_backing.is_none()
+            && matches!(pending.backing, GrantBacking::Private { .. })
+        {
             self.private_anonymous_witness.record_settled(
                 crate::cpl0_private_witness::SettledPrivateGrant {
                     memory: &self._vm,
@@ -3306,7 +3315,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 unsafe { self._vm.cancel_prepared(&[*handle], &mut **inventory) }
                     .map_err(|error| fail(error.to_string()))
             }
-            GrantBacking::Window => Ok(()),
+            GrantBacking::Window | GrantBacking::InheritedPrepared => Ok(()),
         }
     }
 
@@ -3332,6 +3341,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         execution: GrantExecution,
         window: PortalGrantWindow,
+        is_prepared: bool,
         file: Option<FileSupply>,
         reply: &carrick_el1_abi::PortalGrantSlot,
     ) -> Result<Result<BackingPreparation, carrick_core_abi::PortalOwnerWait>, TrapError> {
@@ -3407,7 +3417,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         };
         // Keep this exclusion through allocation and the read-only table plan:
         // a contended native call waits before creating any physical journal.
-        let pending = self.prepare_backing_grant(execution, window, file, reply, stock_observed)?;
+        let pending = self.prepare_backing_grant(
+            execution,
+            window,
+            is_prepared,
+            file,
+            reply,
+            stock_observed,
+        )?;
         drop(pause);
         wake.finish()?;
         match pending {
@@ -3433,6 +3450,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         execution: GrantExecution,
         window: PortalGrantWindow,
+        is_prepared: bool,
         file: Option<FileSupply>,
         reply: &carrick_el1_abi::PortalGrantSlot,
         stock_observed: carrick_hal::fork_stock::StockRelease,
@@ -3459,6 +3477,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 window.operation.incarnation,
             )
         };
+        if is_prepared {
+            return self.prepare_published_grant(execution, window, owner, reply, stock_observed);
+        }
         let bytes = match (window.host_backing, file) {
             (Some(_), Some(file)) if file.execution.matches(execution) && file.window == window => {
                 match file.contents {
@@ -3575,6 +3596,61 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     /// the chunk installed when `HostFileOp::MapShared` replies (subject to
     /// `WindowSlotBudget`, rolled back by `ReleaseWindow` if placement fails
     /// before committing); each MM that faults it is admitted to it.
+    fn prepare_published_grant(
+        &mut self,
+        execution: GrantExecution,
+        window: PortalGrantWindow,
+        owner: carrick_el1_abi::El1MmHandle,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        stock_observed: carrick_hal::fork_stock::StockRelease,
+    ) -> Result<Result<BackingPreparation, PlanBusy>, TrapError> {
+        use carrick_mmu_core::x86::descriptor_txn::{
+            ADDRESS, NO_ACCESS, PREPARED, PRESENT, read_terminal_descriptor,
+        };
+        let (entry, span_bytes) = match read_terminal_descriptor(
+            &self._vm.words(),
+            execution.context.root,
+            carrick_guest_arch::UserVa::new(window.fault_page),
+        ) {
+            Ok(found) => found,
+            Err(
+                carrick_mmu_core::descriptor_refusal::DescriptorRefusal::MissingTable
+                | carrick_mmu_core::descriptor_refusal::DescriptorRefusal::Contended
+                | carrick_mmu_core::descriptor_refusal::DescriptorRefusal::RelinkStaged,
+            ) => return Ok(Ok(BackingPreparation::Raced)),
+            Err(refusal) => {
+                return Err(fail(format!(
+                    "inherited prepared leaf read refused: {refusal:?}"
+                )));
+            }
+        };
+        if entry & PREPARED == 0 || entry & PRESENT != 0 || entry & NO_ACCESS != 0 {
+            return Ok(Ok(BackingPreparation::Raced));
+        }
+        let expected_ipa = (entry & ADDRESS) + (window.fault_page & (span_bytes - 1));
+        let access = if window.protection.bits() & 3 != 0 {
+            carrick_mmu_core::aarch64::LeafAccess::Read
+        } else {
+            carrick_mmu_core::aarch64::LeafAccess::Execute
+        };
+        let op = WireOp::Publish {
+            span: PageSpan::new(window.fault_page, 4096),
+            expected_ipa: SubstrateGpa(expected_ipa),
+            access,
+        };
+        self.submit_backing_grant(
+            execution,
+            window,
+            owner,
+            BackingGrant {
+                op,
+                backing: GrantBacking::InheritedPrepared,
+            },
+            reply,
+            stock_observed,
+        )
+    }
+
     fn prepare_window_grant(
         &mut self,
         execution: GrantExecution,
@@ -3654,12 +3730,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let context = execution.context;
         let mm = context.mm.raw();
         let root = context.root;
-        let tables: Vec<SubstrateGpa> = self
-            .fork_stock
-            .descriptor_table_candidates()
-            .iter()
-            .map(|table| SubstrateGpa(table.address().raw()))
-            .collect();
+        let tables: Vec<SubstrateGpa> = if matches!(op, WireOp::Publish { .. }) {
+            Vec::new()
+        } else {
+            self.fork_stock
+                .descriptor_table_candidates()
+                .iter()
+                .map(|table| SubstrateGpa(table.address().raw()))
+                .collect()
+        };
         let mut txn = WireTxn {
             id: DescriptorTxnId {
                 mm_key: mm,

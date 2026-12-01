@@ -1883,6 +1883,14 @@ mod forward_execution_tests {
         let portal = unsafe { &*portal_ptr };
         let carrier = fixture.custody.0._vm.identity().nonzero();
 
+        use carrick_mmu_core::aarch64::descriptor_txn::{DescriptorOp, DescriptorOutcome};
+        use carrick_mmu_core::owner_mmu::OwnerGrantMmu;
+        use carrick_mmu_core::x86::descriptor_txn::{
+            ADDRESS, MAY_WRITE, NX, PREPARED, PRESENT, PRIVATE, USER, WRITE,
+            read_terminal_descriptor,
+        };
+        use carrick_mmu_core::x86::owner_mmu::X86Mmu;
+
         let root = RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap();
         let owner = unsafe {
             carrick_el1_abi::El1MmHandle::from_admitted_owner(
@@ -1896,7 +1904,7 @@ mod forward_execution_tests {
             .0
             .fork_stock
             .install(
-                (3..12)
+                (6..12)
                     .map(|page| RootGpa::page_aligned(FrameGpa::new(page * 4096)).unwrap())
                     .collect(),
                 carrick_hal::fork_stock::TableReserve::EMPTY,
@@ -1909,7 +1917,33 @@ mod forward_execution_tests {
             .fork_stock
             .register_root(owner, root)
             .unwrap();
+
         let fault_va = 0x4000_u64;
+        let fault_va2 = 0x5000_u64;
+        let inherited_frame = 0x20000_u64;
+        let inherited_frame2 = 0x21000_u64;
+        let write_u64 = |gpa: u64, val: u64| unsafe {
+            fixture
+                .custody
+                .0
+                .ram
+                .host_ptr(gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .write_unaligned(val);
+        };
+        write_u64(0x2000, 0x3000 | PRESENT | WRITE | USER);
+        write_u64(0x3000, 0x4000 | PRESENT | WRITE | USER);
+        write_u64(0x4000, 0x5000 | PRESENT | WRITE | USER);
+        write_u64(
+            0x5000 + (fault_va >> 12) * 8,
+            inherited_frame | PRIVATE | PREPARED | USER | WRITE | MAY_WRITE | NX,
+        );
+        write_u64(
+            0x5000 + (fault_va2 >> 12) * 8,
+            inherited_frame2 | PRIVATE | PREPARED | USER | WRITE | MAY_WRITE | NX,
+        );
+
         let sequence = NonZeroU64::new(13).unwrap();
         let window = carrick_el1_abi::PortalGrantWindow {
             operation: carrick_el1_abi::PortalOperation {
@@ -1920,7 +1954,7 @@ mod forward_execution_tests {
             },
             mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
             range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + 4096).unwrap(),
-            protection: carrick_el1_abi::ReservationProtection::READ,
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
             fault_page: fault_va,
             host_backing: None,
             fork_sequence: None,
@@ -1936,10 +1970,13 @@ mod forward_execution_tests {
             "publish state-5 prepared selection"
         );
         drop(editor);
+        assert_eq!(
+            grant_slot.selection_snapshot().0,
+            carrick_el1_abi::PortalGrantSlot::PREPARED_SELECTION_STATE
+        );
         assert_eq!(zone.spaces.bound_selections(mm_index), 1);
 
-        let mut image = context_with_root(1, RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap())
-            .hardware_image();
+        let mut image = context_with_root(1, root).hardware_image();
         image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
         image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
         image.cr3 = 0x2000;
@@ -1949,66 +1986,116 @@ mod forward_execution_tests {
             io: &mut lease_io,
         };
 
-        // 1. First host crossing: state-5 selection must prepare backing, not settle COW.
         fixture
             .custody
             .0
             .service_anonymous_grant(&lease, None)
-            .expect("host crossing prepares state-5 selection");
+            .expect("host crossing publishes state-5 selection");
+        assert!(fixture.custody.0.anonymous_pending[0].is_some());
+        assert_eq!(grant_slot.selection_snapshot().0, 2);
+        assert_eq!(grant_slot.window(), Some(window));
+
+        let claimed = grant_slot
+            .descriptor()
+            .claim_for_mm(mm)
+            .expect("submitted Publish txn");
+        let txn = claimed.txn().expect("valid wire txn");
         assert!(
-            fixture.custody.0.anonymous_pending[0].is_some(),
-            "state-5 selection must prepare an anonymous backing grant"
+            matches!(
+                txn.op,
+                DescriptorOp::Publish {
+                    span,
+                    expected_ipa,
+                    ..
+                } if span.va == fault_va && expected_ipa.raw() == inherited_frame
+            ),
+            "expected WireOp::Publish for inherited frame, got {:?}",
+            txn.op
         );
+        let outcome =
+            X86Mmu::execute_grant(&fixture.custody.0._vm.words(), root.address().raw(), txn);
+        assert!(
+            matches!(outcome, DescriptorOutcome::Applied(_)),
+            "Publish must succeed on occupied PREPARED leaf: {outcome:?}"
+        );
+        claimed.complete(outcome, || {});
+        let (published_leaf, _) = read_terminal_descriptor(
+            &fixture.custody.0._vm.words(),
+            root,
+            carrick_guest_arch::UserVa::new(fault_va),
+        )
+        .unwrap();
+        assert_ne!(published_leaf & PRESENT, 0, "leaf must now be PRESENT");
+        assert_eq!(published_leaf & PREPARED, 0, "PREPARED bit must clear");
         assert_eq!(
-            grant_slot.window(),
-            Some(window),
-            "descriptor slot must be submitted for CPL0"
+            published_leaf & ADDRESS,
+            inherited_frame,
+            "inherited frame backing must be preserved"
         );
 
-        // 2. Second host crossing settles the unapplied state-5 grant cleanly.
         fixture
             .custody
             .0
             .service_anonymous_grant(&lease, None)
-            .expect("second host crossing settles state-5 grant");
+            .expect("second host crossing settles state-5 Publish grant");
         assert!(fixture.custody.0.anonymous_pending[0].is_none());
+        assert_eq!(grant_slot.selection_snapshot().0, 0);
         assert!(grant_slot.window().is_none());
-        assert!(
-            zone.release_bound_selection(
-                NonZeroU64::new(mm).unwrap(),
-                carrick_sched_core::spaces::notification::SpaceReleaseVenue {
-                    zone,
-                    waker: carrick_sched_core::Waker::Host,
-                    deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
-                        &|_, _, _| {},
-                    ),
-                },
-            )
-            .is_ok()
-        );
+        let release_venue = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &|_, _, _| {},
+            ),
+        };
+        zone.release_bound_selection(NonZeroU64::new(mm).unwrap(), release_venue)
+            .unwrap();
         assert_eq!(zone.spaces.bound_selections(mm_index), 0);
 
-        // 3. Editor contention cancels state-5 selection cleanly via cancel_fault_selection.
         let seq2 = NonZeroU64::new(14).unwrap();
         let mut window2 = window;
         window2.operation.sequence = seq2;
+        window2.range =
+            carrick_el1_abi::ReservationRange::new(fault_va2, fault_va2 + 4096).unwrap();
+        window2.fault_page = fault_va2;
+        lease_io.image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va2;
+        let lease2 = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut lease_io,
+        };
         let editor = access
             .try_begin_edit(mm_index, mm, NonZeroU64::MIN)
             .unwrap();
         assert!(editor.publish_selection(|| {
             grant_slot.publish_prepared_fault_selection(seq2.get(), window2)
         }));
-        // Hold editor while host crossing runs: host must cancel state-5 without error.
+        assert_eq!(
+            grant_slot.selection_snapshot().0,
+            carrick_el1_abi::PortalGrantSlot::PREPARED_SELECTION_STATE
+        );
         fixture
             .custody
             .0
-            .service_anonymous_grant(&lease, None)
+            .service_anonymous_grant(&lease2, None)
             .expect("contended state-5 selection must cancel cleanly");
+        assert_eq!(grant_slot.selection_snapshot().0, 0);
+        assert!(grant_slot.window().is_none());
         assert!(
-            grant_slot.window().is_none(),
-            "cancelled state-5 selection must clear lane slot"
+            grant_slot
+                .pending_prepared_fault_selection(mm, fault_va2)
+                .is_none()
         );
         drop(editor);
+        let release_venue2 = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &|_, _, _| {},
+            ),
+        };
+        zone.release_bound_selection(NonZeroU64::new(mm).unwrap(), release_venue2)
+            .unwrap();
+        assert_eq!(zone.spaces.bound_selections(mm_index), 0);
     }
 
     #[test]

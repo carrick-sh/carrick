@@ -465,7 +465,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         reply: &carrick_el1_abi::PortalGrantSlot,
     ) -> Result<(bool, Option<carrick_core_abi::PortalOwnerWait>), TrapError> {
         Ok(
-            match self.prepare_native_backing_grant(execution, window, file, reply)? {
+            match self.prepare_native_backing_grant(execution, window, false, file, reply)? {
                 Ok(anonymous_owner::BackingPreparation::Prepared(pending)) => {
                     self.native_backing_pending.insert(address, *pending);
                     (true, None)
