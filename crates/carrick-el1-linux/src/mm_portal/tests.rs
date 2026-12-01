@@ -2896,6 +2896,263 @@ fn owner_fork_portal_preserves_bound_selection_wait_then_publishes() {
     assert_eq!(receipt.completion().child.mm(), request.child_mm);
 }
 
+fn run_owner_fork_wait_then_publishes(
+    expected_cause: carrick_el1_abi::PortalWaitCause,
+    hold_contention: impl for<'a> FnOnce(
+        &'a Region,
+        &'a MmPortal<'a, NoPin>,
+        carrick_el1_abi::El1MmHandle,
+    ) -> Box<dyn FnOnce() + 'a>,
+    custody_fails_once: bool,
+) {
+    use carrick_aarch64::fork::ForkCustody;
+    use carrick_el1_abi::{
+        Aarch64ParkedContext, MmPortalSlots, PortalForkCustody, PortalForkRequest,
+        PortalWaitEnrollment, TrapFrame,
+    };
+    use carrick_sched_core::object_wait::{OperationToken, OwnedObjectWakeEffects};
+    use carrick_sched_core::{BoundedSpin, Claim, ThreadIdentity};
+    use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct ParentFrames(AtomicBool);
+    impl ForkCustody for ParentFrames {
+        type Retention = ();
+
+        fn retain(
+            &self,
+            _: PortalForkRequest,
+            selected: PortalForkCustody,
+        ) -> Result<Option<()>, carrick_hal::TrapError> {
+            assert!(matches!(
+                selected,
+                PortalForkCustody::Frame { ipa: IPA, .. }
+            ));
+            if self.0.swap(false, AtomicOrdering::AcqRel) {
+                return Ok(None);
+            }
+            Ok(Some(()))
+        }
+    }
+
+    let region = Region::new();
+    let zone = region.zone();
+    let spaces = &zone.spaces;
+    let parent = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), spaces, &view)
+        .with_zone(zone)
+        .unwrap();
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request_with_root(
+        &region,
+        spaces,
+        parent,
+        portal.root(parent, 0).unwrap(),
+        78,
+        &child,
+        &supply,
+    );
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let storage = carrick_test_support::TestEl1Region::zeroed();
+    // SAFETY: the slot is at its aligned offset within the retained zeroed ABI region.
+    let slots = unsafe {
+        &*storage
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    let slot = slots.fork(0).unwrap();
+    let mut unpublished = None;
+    let mut run = |mut frame: TrapFrame, effect: &mut dyn FnMut() -> bool| {
+        fork::serve_fork_slot(&mut frame, slot, |frame, service| {
+            let child = fork::publish_fork_service(frame, service, &portal, &words, || {
+                assert!(effect());
+            })?;
+            let completion = child.completion();
+            unpublished = Some(child);
+            Ok(completion)
+        });
+        Ok(frame)
+    };
+
+    let handle = portal.admitted_handle(parent, 0).unwrap();
+    let observed = portal
+        .observe_wait(handle, expected_cause)
+        .unwrap()
+        .unwrap();
+    let release = hold_contention(&region, &portal, handle);
+    let custody = ParentFrames(AtomicBool::new(custody_fails_once));
+    let result = carrick_aarch64::fork::prepare(request, slot, &custody, |frame, effect| {
+        run(frame, effect)
+    });
+    let wait = match result {
+        Err(carrick_hal::TrapError::OwnerForkWait(wait)) => wait,
+        Ok(Err(errno)) => panic!("{expected_cause:?} contention returned errno {errno}; expected OwnerForkWait"),
+        Ok(Ok(_)) => panic!("{expected_cause:?} contention published while held"),
+        Err(error) => panic!("{expected_cause:?} contention returned {error}; expected OwnerForkWait"),
+    };
+    assert_eq!(wait.cause(), expected_cause);
+    assert_eq!(wait, observed);
+    assert!(!region.table().admitted(spaces.find(78).unwrap().index(), request.child_mm));
+
+    let record = zone
+        .alloc_record(ThreadIdentity {
+            tid: 101,
+            serial: 1001,
+            mm: parent.raw(),
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 0,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    let record_ref = zone.record_ref(record);
+    let operation = OperationToken::new(701, 11).unwrap();
+    let operation_identity = operation.identity();
+    let mut delivered = None;
+    let complete = |owned: OwnedObjectWakeEffects<'_, Aarch64ParkedContext>| {
+        let _ = owned.defer_handbacks();
+    };
+    PortalWaitEnrollment::for_owner(zone, handle, wait)
+        .unwrap()
+        .park_host(record, operation, &complete)
+        .unwrap();
+    assert!(matches!(zone.record(record).claim(), Claim::Parked { .. }));
+
+    release();
+    zone.take_completion_handbacks(&BoundedSpin(0), &mut |record| {
+        assert!(delivered.replace(record).is_none());
+    });
+    assert_eq!(delivered, Some(record_ref));
+    // SAFETY: this test owns the record and has received its host handback.
+    assert_eq!(
+        unsafe { zone.record(record).take_object_operation() }
+            .unwrap()
+            .identity(),
+        operation_identity
+    );
+    zone.free_record(record);
+
+    let released = portal
+        .observe_wait(handle, expected_cause)
+        .unwrap()
+        .unwrap();
+    assert!(released.revision() > observed.revision());
+    let pending = carrick_aarch64::fork::prepare(request, slot, &custody, run)
+        .unwrap()
+        .unwrap();
+    let receipt = pending
+        .finish(true, |frame, _| {
+            assert_eq!(slot.finish_request(), Some((request, true)));
+            let completion = unpublished.take().unwrap().commit(&portal, 0).unwrap();
+            assert!(slot.complete_finish_receipt(completion));
+            Ok(frame)
+        })
+        .unwrap();
+    assert_eq!(receipt.completion().child.mm(), request.child_mm);
+}
+
+#[test]
+fn owner_fork_portal_preserves_held_editor_wait_then_publishes() {
+    run_owner_fork_wait_then_publishes(
+        carrick_el1_abi::PortalWaitCause::Editor,
+        |region, portal, handle| {
+            let index = region.zone().spaces.find(handle.mm().raw()).unwrap();
+            let access = portal.space_access(1).unwrap();
+            let editor = access
+                .try_begin_edit(index, handle.mm().raw(), NonZeroU64::new(2).unwrap())
+                .unwrap();
+            Box::new(move || drop(editor))
+        },
+        false,
+    );
+}
+
+#[test]
+fn owner_fork_portal_preserves_reservations_wait_then_publishes() {
+    run_owner_fork_wait_then_publishes(
+        carrick_el1_abi::PortalWaitCause::Reservations,
+        |_region, portal, handle| {
+            let root = portal.root(handle.mm(), 1).unwrap();
+            Box::new(move || drop(root))
+        },
+        false,
+    );
+}
+
+#[test]
+fn owner_fork_portal_preserves_pending_fork_wait_then_publishes() {
+    run_owner_fork_wait_then_publishes(
+        carrick_el1_abi::PortalWaitCause::PendingEdit,
+        |_region, portal, handle| {
+            let mut root = portal.root(handle.mm(), 1).unwrap();
+            let carrick_el1::memory::reservations::Decision::Work(pending) = root
+                .mprotect(
+                    ReservationRange::new(VA, VA + 4096).unwrap(),
+                    ReservationProtection::from_bits(1).unwrap(),
+                )
+                .unwrap()
+            else {
+                panic!("fixture needs pending proposal");
+            };
+            drop(root);
+            Box::new(move || {
+                let mut root = portal.root(handle.mm(), 1).unwrap();
+                root.refuse(pending).unwrap();
+                drop(root);
+            })
+        },
+        false,
+    );
+}
+
+#[test]
+fn owner_fork_portal_preserves_gate_wait_then_publishes() {
+    run_owner_fork_wait_then_publishes(
+        carrick_el1_abi::PortalWaitCause::Gate,
+        |region, portal, handle| {
+            let zone = region.zone();
+            let index = zone.spaces.find(handle.mm().raw()).unwrap();
+            let access = portal.space_access(1).unwrap();
+            access.raise(index);
+            Box::new(move || {
+                portal.space_access(1).unwrap().lower(index);
+            })
+        },
+        false,
+    );
+}
+
+#[test]
+fn owner_fork_portal_preserves_custody_retention_wait_then_publishes() {
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    use carrick_sched_core::Waker;
+    run_owner_fork_wait_then_publishes(
+        carrick_el1_abi::PortalWaitCause::Metadata,
+        |region, _portal, _handle| {
+            let zone = region.zone();
+            Box::new(move || {
+                zone.notify_metadata_waiters(SpaceReleaseVenue {
+                    zone,
+                    waker: Waker::Host,
+                    deliver: SpaceWakeDelivery::Captured(&|_, _, owned| {
+                        let _ = owned.defer_handbacks();
+                    }),
+                });
+            })
+        },
+        true,
+    );
+}
+
 /// #3408: the root's sparse mmap arena is reserved as tagged placeholders,
 /// invalid words only the root's own host process replaces. A native child
 /// has no such path, so it inherits none: its backing probe read them as a
