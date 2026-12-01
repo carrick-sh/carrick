@@ -84,7 +84,7 @@ const OWNER: OwnerGeneration = OwnerGeneration::FIRST;
 
 /// Stage-2 GPA cursor for dynamic `MapHostAlias` installations (`< 1 TiB` 40-bit IPA).
 pub const SOFT_ALIAS_GPA_BASE: u64 = 0x30_0000_0000;
-const SOFT_ALIAS_GPA_LIMIT: u64 = 0xFF_0000_0000;
+pub const SOFT_ALIAS_GPA_LIMIT: u64 = 0xFF_0000_0000;
 
 /// Default soft-CPU block slice per `run_controlled` poll and total slice cap per exit.
 const DEFAULT_BLOCK_QUANTUM: u64 = 250_000;
@@ -185,23 +185,223 @@ pub struct Stage2Abort {
     pub reason: Stage2AbortReason,
 }
 
+struct OwnedMmapAlloc {
+    base: NonNull<u8>,
+    mapped_len: usize,
+}
+
+impl Drop for OwnedMmapAlloc {
+    fn drop(&mut self) {
+        if self.mapped_len > 0 {
+            // SAFETY: `base` and `mapped_len` came from a successful `libc::mmap`
+            // (or a host-page-aligned sub-range thereof) owned exclusively by this alloc.
+            unsafe {
+                let _ = libc::munmap(self.base.as_ptr().cast(), self.mapped_len);
+            }
+        }
+    }
+}
+
+// SAFETY: `OwnedMmapAlloc` owns an isolated host `mmap` region accessed only
+// through `ExclusiveStage2`'s Acquire/Release borrow guard.
+unsafe impl Send for OwnedMmapAlloc {}
+unsafe impl Sync for OwnedMmapAlloc {}
+
 enum WindowBacking {
+    /// Exclusively owned host `mmap` covering `[alloc.base, alloc.base + alloc.mapped_len)`.
+    /// The window's guest GPA start maps to `alloc.base + host_offset`, where
+    /// `host_offset < host_backing_granule` and `host_offset + guest_len <= alloc.mapped_len`.
     OwnedMmap {
-        base: NonNull<u8>,
-        mapped_len: usize,
+        alloc: OwnedMmapAlloc,
+        host_offset: usize,
+    },
+    /// Shared host `mmap` backing used only when a partial unmap punches a
+    /// sub-host-page hole on a host with `host_backing_granule > GUEST_PAGE_BYTES`
+    /// so left and right survivors straddle the same host page.
+    SharedMmap {
+        alloc: Arc<OwnedMmapAlloc>,
+        host_offset: usize,
     },
     External,
 }
 
-impl Drop for WindowBacking {
-    fn drop(&mut self) {
-        if let Self::OwnedMmap { base, mapped_len } = *self
-            && mapped_len > 0
-        {
-            // SAFETY: `base` and `mapped_len` came from a successful `libc::mmap` owned
-            // exclusively by this `WindowBacking`.
-            unsafe {
-                let _ = libc::munmap(base.as_ptr().cast(), mapped_len);
+impl WindowBacking {
+    /// Split or trim this backing by removing guest byte slice `[cut_start, cut_end)`
+    /// out of `[0, guest_len)`, immediately `munmap`ping any whole host pages that
+    /// no surviving slice needs.
+    fn split_and_drop(
+        self,
+        host_ptr: NonNull<u8>,
+        guest_len: usize,
+        cut_start: usize,
+        cut_end: usize,
+        host_granule: usize,
+    ) -> (Option<(NonNull<u8>, Self)>, Option<(NonNull<u8>, Self)>) {
+        debug_assert!(cut_start < cut_end && cut_end <= guest_len);
+        debug_assert!(host_granule.is_power_of_two());
+        if cut_start == 0 && cut_end == guest_len {
+            drop(self);
+            return (None, None);
+        }
+        match self {
+            Self::External => {
+                let left = (cut_start > 0).then_some((host_ptr, Self::External));
+                let right = (cut_end < guest_len).then(|| {
+                    // SAFETY: `cut_end < guest_len` lies within the external window.
+                    let ptr = unsafe { NonNull::new_unchecked(host_ptr.as_ptr().add(cut_end)) };
+                    (ptr, Self::External)
+                });
+                (left, right)
+            }
+            Self::SharedMmap { alloc, host_offset } => {
+                let left = (cut_start > 0).then(|| {
+                    // SAFETY: `host_offset` lies within `alloc`.
+                    let ptr =
+                        unsafe { NonNull::new_unchecked(alloc.base.as_ptr().add(host_offset)) };
+                    (
+                        ptr,
+                        Self::SharedMmap {
+                            alloc: Arc::clone(&alloc),
+                            host_offset,
+                        },
+                    )
+                });
+                let right = (cut_end < guest_len).then(|| {
+                    let right_off = host_offset + cut_end;
+                    // SAFETY: `right_off < alloc.mapped_len`.
+                    let ptr = unsafe { NonNull::new_unchecked(alloc.base.as_ptr().add(right_off)) };
+                    (
+                        ptr,
+                        Self::SharedMmap {
+                            alloc,
+                            host_offset: right_off,
+                        },
+                    )
+                });
+                (left, right)
+            }
+            Self::OwnedMmap { alloc, host_offset } => {
+                let base = alloc.base;
+                let mapped_len = alloc.mapped_len;
+                core::mem::forget(alloc);
+                let mask = host_granule - 1;
+                let align_down = |v: usize| v & !mask;
+                let align_up = |v: usize| v.saturating_add(mask).min(mapped_len) & !mask;
+
+                if cut_start == 0 {
+                    // Prefix trim: keep `[cut_end, guest_len)`.
+                    let new_raw_off = host_offset + cut_end;
+                    let drop_prefix = align_down(new_raw_off);
+                    if drop_prefix > 0 {
+                        // SAFETY: `[base, base + drop_prefix)` is a host-page-aligned prefix
+                        // of our exclusively owned `mmap` no longer needed by the survivor.
+                        unsafe {
+                            let _ = libc::munmap(base.as_ptr().cast(), drop_prefix);
+                        }
+                    }
+                    // SAFETY: `drop_prefix <= new_raw_off < mapped_len`.
+                    let new_base =
+                        unsafe { NonNull::new_unchecked(base.as_ptr().add(drop_prefix)) };
+                    let new_len = mapped_len - drop_prefix;
+                    let new_off = new_raw_off - drop_prefix;
+                    // SAFETY: `new_off < new_len`.
+                    let right_ptr =
+                        unsafe { NonNull::new_unchecked(new_base.as_ptr().add(new_off)) };
+                    let right = Self::OwnedMmap {
+                        alloc: OwnedMmapAlloc {
+                            base: new_base,
+                            mapped_len: new_len,
+                        },
+                        host_offset: new_off,
+                    };
+                    (None, Some((right_ptr, right)))
+                } else if cut_end == guest_len {
+                    // Suffix trim: keep `[0, cut_start)`.
+                    let keep_end = align_up(host_offset + cut_start);
+                    if keep_end < mapped_len {
+                        // SAFETY: `[base + keep_end, base + mapped_len)` is a host-page-aligned
+                        // suffix of our exclusively owned `mmap` no longer needed by the survivor.
+                        unsafe {
+                            let _ = libc::munmap(
+                                base.as_ptr().add(keep_end).cast(),
+                                mapped_len - keep_end,
+                            );
+                        }
+                    }
+                    // SAFETY: `host_offset < keep_end`.
+                    let left_ptr =
+                        unsafe { NonNull::new_unchecked(base.as_ptr().add(host_offset)) };
+                    let left = Self::OwnedMmap {
+                        alloc: OwnedMmapAlloc {
+                            base,
+                            mapped_len: keep_end,
+                        },
+                        host_offset,
+                    };
+                    (Some((left_ptr, left)), None)
+                } else {
+                    // Middle punch: keep `[0, cut_start)` and `[cut_end, guest_len)`.
+                    let left_keep_end = align_up(host_offset + cut_start);
+                    let right_keep_start = align_down(host_offset + cut_end);
+                    if left_keep_end <= right_keep_start {
+                        // Disjoint host pages: unmap any whole host pages in the hole.
+                        if right_keep_start > left_keep_end {
+                            // SAFETY: `[base + left_keep_end, base + right_keep_start)` is a
+                            // host-page-aligned interior slice no longer needed by either survivor.
+                            unsafe {
+                                let _ = libc::munmap(
+                                    base.as_ptr().add(left_keep_end).cast(),
+                                    right_keep_start - left_keep_end,
+                                );
+                            }
+                        }
+                        // SAFETY: `host_offset < left_keep_end`.
+                        let left_ptr =
+                            unsafe { NonNull::new_unchecked(base.as_ptr().add(host_offset)) };
+                        let left = Self::OwnedMmap {
+                            alloc: OwnedMmapAlloc {
+                                base,
+                                mapped_len: left_keep_end,
+                            },
+                            host_offset,
+                        };
+                        // SAFETY: `right_keep_start <= host_offset + cut_end < mapped_len`.
+                        let r_base =
+                            unsafe { NonNull::new_unchecked(base.as_ptr().add(right_keep_start)) };
+                        let r_len = mapped_len - right_keep_start;
+                        let r_off = (host_offset + cut_end) - right_keep_start;
+                        // SAFETY: `r_off < r_len`.
+                        let right_ptr =
+                            unsafe { NonNull::new_unchecked(r_base.as_ptr().add(r_off)) };
+                        let right = Self::OwnedMmap {
+                            alloc: OwnedMmapAlloc {
+                                base: r_base,
+                                mapped_len: r_len,
+                            },
+                            host_offset: r_off,
+                        };
+                        (Some((left_ptr, left)), Some((right_ptr, right)))
+                    } else {
+                        // Sub-host-page hole straddling a single host page on a >4 KiB host.
+                        let shared = Arc::new(OwnedMmapAlloc { base, mapped_len });
+                        // SAFETY: `host_offset < mapped_len`.
+                        let left_ptr =
+                            unsafe { NonNull::new_unchecked(base.as_ptr().add(host_offset)) };
+                        let right_off = host_offset + cut_end;
+                        // SAFETY: `right_off < mapped_len`.
+                        let right_ptr =
+                            unsafe { NonNull::new_unchecked(base.as_ptr().add(right_off)) };
+                        let left = Self::SharedMmap {
+                            alloc: Arc::clone(&shared),
+                            host_offset,
+                        };
+                        let right = Self::SharedMmap {
+                            alloc: shared,
+                            host_offset: right_off,
+                        };
+                        (Some((left_ptr, left)), Some((right_ptr, right)))
+                    }
+                }
             }
         }
     }
@@ -710,7 +910,10 @@ impl SoftStage2 {
         }
         let base = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| TrapError::Hypervisor("mmap returned null".to_owned()))?;
-        let backing = WindowBacking::OwnedMmap { base, mapped_len };
+        let backing = WindowBacking::OwnedMmap {
+            alloc: OwnedMmapAlloc { base, mapped_len },
+            host_offset: 0,
+        };
         self.install_window(
             extent,
             base,
@@ -742,9 +945,8 @@ impl SoftStage2 {
         )))
     }
 
-    /// Unmap the window from the core, which hands its host backing back to
-    /// drop.
-    fn remove_window(&mut self, extent: GpaExtent) -> Result<(), TrapError> {
+    /// Unmap the window from the core and return its host pointer and owned backing.
+    fn take_window(&mut self, extent: GpaExtent) -> Result<(NonNull<u8>, WindowHost), TrapError> {
         let view = self
             .core
             .installed_at_or_below(extent.ipa())
@@ -753,17 +955,32 @@ impl SoftStage2 {
                 TrapError::Hypervisor(format!("no soft window at {:#x}", extent.ipa()))
             })?;
         let mapping = view.id;
+        let host_ptr = NonNull::new(view.host_addr as *mut u8).ok_or_else(|| {
+            TrapError::Hypervisor(format!("null soft window host_addr at {:#x}", extent.ipa()))
+        })?;
         let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
             TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
         })?;
-        match self.core.finish_unmap(ticket, BackendResult::Done) {
-            Ok(host) => drop(host),
+        let host = match self.core.finish_unmap(ticket, BackendResult::Done) {
+            Ok(Some(host)) => host,
+            Ok(None) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "soft window unmap returned no host at {:#x}",
+                    extent.ipa()
+                )));
+            }
             Err(refused) => soft_carrier_broken(format_args!(
                 "soft unmap ticket refused at once: {:?}",
                 refused.reason
             )),
-        }
-        Ok(())
+        };
+        Ok((host_ptr, host))
+    }
+
+    /// Unmap the window from the core, which hands its host backing back to
+    /// drop.
+    fn remove_window(&mut self, extent: GpaExtent) -> Result<(), TrapError> {
+        self.take_window(extent).map(|_| ())
     }
 }
 
@@ -865,7 +1082,10 @@ impl SoftStage2 {
         }
         let base = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| TrapError::Hypervisor("file mmap returned null".to_owned()))?;
-        let backing = WindowBacking::OwnedMmap { base, mapped_len };
+        let backing = WindowBacking::OwnedMmap {
+            alloc: OwnedMmapAlloc { base, mapped_len },
+            host_offset: 0,
+        };
         self.install_window(
             extent,
             base,
@@ -993,6 +1213,117 @@ impl SoftStage2 {
         }
         let extent = Self::checked_window_extent(window.start, window.end)?;
         self.remove_window(extent)
+    }
+
+    /// Retire `[gpa, gpa + len)` from stage 2, splitting or trimming any window
+    /// that only partly overlaps the unmapped range and immediately releasing
+    /// retired GPA extents and whole host pages.
+    pub fn unmap_stage2_range(&mut self, gpa: u64, len: u64) -> Result<(), TrapError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = gpa
+            .checked_add(len)
+            .ok_or_else(|| TrapError::Hypervisor("unmap_stage2_range overflow".to_owned()))?;
+        if !gpa.is_multiple_of(GUEST_PAGE_BYTES) || !end.is_multiple_of(GUEST_PAGE_BYTES) {
+            return Err(TrapError::Hypervisor(format!(
+                "unaligned unmap_stage2_range {gpa:#x}..{end:#x}"
+            )));
+        }
+        let overlapping: Vec<GpaExtent> = self
+            .core
+            .reserved_extents()
+            .filter(|ext| ext.end() > gpa && ext.ipa() < end)
+            .collect();
+        let host_granule = usize::try_from(self.geometry.host_backing_granule)
+            .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
+        for extent in overlapping {
+            let win_start = extent.ipa();
+            let win_end = extent.end();
+            let cut_start = gpa.max(win_start);
+            let cut_end = end.min(win_end);
+            let guest_len = usize::try_from(win_end - win_start).map_err(|_| {
+                TrapError::Hypervisor("stage-2 window exceeds host usize".to_owned())
+            })?;
+            let cut_start_off = usize::try_from(cut_start - win_start).map_err(|_| {
+                TrapError::Hypervisor("stage-2 cut start exceeds host usize".to_owned())
+            })?;
+            let cut_end_off = usize::try_from(cut_end - win_start).map_err(|_| {
+                TrapError::Hypervisor("stage-2 cut end exceeds host usize".to_owned())
+            })?;
+            if let Some(retirement) = self
+                .extents
+                .remove(FrameGpa::new(win_start), None)
+                .map_err(|e| {
+                    TrapError::Hypervisor(format!("extent remove {win_start:#x}: {e:?}"))
+                })?
+            {
+                let completion = retirement.pending.try_complete().map_err(|e| {
+                    TrapError::Hypervisor(format!("extent complete {win_start:#x}: {e:?}"))
+                })?;
+                self.extents.reclaim(&completion);
+            }
+            let stale_keys: Vec<u64> = self
+                .page_perms
+                .range(cut_start..cut_end)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in stale_keys {
+                self.page_perms.remove(&key);
+            }
+            let (old_ptr, old_host) = self.take_window(extent)?;
+            let default_perms = old_host.default_perms;
+            let shared = old_host.shared;
+            let (left, right) = old_host._backing.split_and_drop(
+                old_ptr,
+                guest_len,
+                cut_start_off,
+                cut_end_off,
+                host_granule,
+            );
+            if let Some((left_ptr, left_backing)) = left {
+                let left_extent = Self::checked_window_extent(win_start, cut_start)?;
+                self.install_window(
+                    left_extent,
+                    left_ptr,
+                    WindowHost {
+                        default_perms,
+                        shared,
+                        _backing: left_backing,
+                    },
+                )?;
+                self.install_code_record(left_extent)?;
+            }
+            if let Some((right_ptr, right_backing)) = right {
+                let right_extent = Self::checked_window_extent(cut_end, win_end)?;
+                self.install_window(
+                    right_extent,
+                    right_ptr,
+                    WindowHost {
+                        default_perms,
+                        shared,
+                        _backing: right_backing,
+                    },
+                )?;
+                self.install_code_record(right_extent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Total stage-2 GPA bytes currently occupied inside the soft alias arena
+    /// `[SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT)`.
+    #[must_use]
+    pub fn alias_arena_occupied_bytes(&self) -> u64 {
+        self.core
+            .reserved_extents()
+            .filter(|ext| ext.end() > SOFT_ALIAS_GPA_BASE && ext.ipa() < SOFT_ALIAS_GPA_LIMIT)
+            .map(|ext| {
+                let start = ext.ipa().max(SOFT_ALIAS_GPA_BASE);
+                let end = ext.end().min(SOFT_ALIAS_GPA_LIMIT);
+                end.saturating_sub(start)
+            })
+            .sum()
     }
 
     #[must_use]
@@ -2446,14 +2777,75 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     }
 }
 
+/// Live guest-VA to stage-2-GPA extent for one host alias mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SoftHostAlias {
+    va_end: u64,
+    gpa_start: u64,
+}
+
+/// Retire `[va, va + aligned_len)` from `host_aliases` and `stage2`, trimming or
+/// splitting any partially overlapped alias so its retired GPA slice is immediately
+/// reclaimed.
+fn retire_host_alias_range(
+    host_aliases: &mut BTreeMap<u64, SoftHostAlias>,
+    stage2: &mut SoftStage2,
+    next_alias_gpa: &mut u64,
+    va: u64,
+    aligned_len: u64,
+) -> Result<(), TrapError> {
+    if aligned_len == 0 || host_aliases.is_empty() {
+        return Ok(());
+    }
+    let unmap_start = va;
+    let unmap_end = va.saturating_add(aligned_len);
+    let mut overlapping = Vec::new();
+    if let Some((&entry_start, &alias)) = host_aliases.range(..unmap_start).next_back()
+        && alias.va_end > unmap_start
+    {
+        overlapping.push((entry_start, alias));
+    }
+    for (&entry_start, &alias) in host_aliases.range(unmap_start..unmap_end) {
+        overlapping.push((entry_start, alias));
+    }
+    for (entry_start, alias) in overlapping {
+        let cut_va_start = unmap_start.max(entry_start);
+        let cut_va_end = unmap_end.min(alias.va_end);
+        let cut_gpa_start = alias.gpa_start + (cut_va_start - entry_start);
+        let cut_len = cut_va_end - cut_va_start;
+        stage2.unmap_stage2_range(cut_gpa_start, cut_len)?;
+        *next_alias_gpa = (*next_alias_gpa).min(cut_gpa_start);
+        host_aliases.remove(&entry_start);
+        if entry_start < cut_va_start {
+            host_aliases.insert(
+                entry_start,
+                SoftHostAlias {
+                    va_end: cut_va_start,
+                    gpa_start: alias.gpa_start,
+                },
+            );
+        }
+        if cut_va_end < alias.va_end {
+            host_aliases.insert(
+                cut_va_end,
+                SoftHostAlias {
+                    va_end: alias.va_end,
+                    gpa_start: alias.gpa_start + (cut_va_end - entry_start),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Soft AArch64 VM backend implementing [`Aarch64Vmm`] over [`SoftStage2`].
 pub struct SoftAarch64Vmm<X: SpawnExecutor = HostBlockRunner> {
     stage2: Arc<ExclusiveStage2>,
     protections: Arc<MemoryProtections>,
     seat: Arc<SoftRunSeat>,
     next_alias_gpa: u64,
+    host_aliases: BTreeMap<u64, SoftHostAlias>,
     pending_alias_inventory: Option<PendingAliasInventory>,
-    next_inventory_generation: u64,
     spawner: Mutex<X::Spawner>,
     next_slot: u64,
     boot_count: u64,
@@ -2533,8 +2925,8 @@ where
             protections,
             seat,
             next_alias_gpa: SOFT_ALIAS_GPA_BASE,
+            host_aliases: BTreeMap::new(),
             pending_alias_inventory: None,
-            next_inventory_generation: 1,
             spawner,
             next_slot: 1,
             boot_count,
@@ -2550,6 +2942,24 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     #[must_use]
     pub fn carrier(&self) -> CarrierId {
         self.stage2.carrier
+    }
+
+    /// Total stage-2 GPA bytes currently occupied in the soft alias arena.
+    #[must_use]
+    pub fn alias_arena_occupied_bytes(&self) -> u64 {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .alias_arena_occupied_bytes()
+    }
+
+    /// Lowest free GPA of size `len` in the soft alias arena, if any.
+    #[must_use]
+    pub fn alias_arena_free_gpa(&self, len: u64) -> Option<u64> {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .allocate_free_gpa(SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, len)
     }
 
     pub fn stage2_geometry(&self) -> Result<MappingGeometry, TrapError> {
@@ -3024,20 +3434,47 @@ where
         })
     }
 
+    fn on_unmap(&mut self, va: u64, len: usize) -> Result<(), TrapError> {
+        if len == 0 || self.host_aliases.is_empty() {
+            return Ok(());
+        }
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        let aligned_len = stage2
+            .geometry()
+            .align_up_guest(len as u64)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| TrapError::Hypervisor(format!("invalid unmap length {len:#x}")))?;
+        retire_host_alias_range(
+            &mut self.host_aliases,
+            &mut stage2,
+            &mut self.next_alias_gpa,
+            va,
+            aligned_len,
+        )
+    }
+
     fn add_alias(
         &mut self,
-        _va: u64,
+        va: u64,
         _ipa: u64,
         len: u64,
         payload: &[u8],
         backing: HostAliasBacking,
     ) -> Result<(u64, bool), TrapError> {
+        if !va.is_multiple_of(GUEST_PAGE_BYTES) {
+            return Err(TrapError::Hypervisor(format!(
+                "unaligned alias guest VA {va:#x}"
+            )));
+        }
         let mut stage2 = self.stage2.arbiter.borrow_when_released();
         let aligned_len = stage2
             .geometry()
             .align_up_guest(len)
             .filter(|v| *v > 0)
             .ok_or_else(|| TrapError::Hypervisor(format!("invalid alias length {len:#x}")))?;
+        let va_end = va.checked_add(aligned_len).ok_or_else(|| {
+            TrapError::Hypervisor(format!("alias VA overflow {va:#x}+{aligned_len:#x}"))
+        })?;
         let gpa = stage2
             .allocate_free_gpa(self.next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, aligned_len)
             .or_else(|| {
@@ -3084,6 +3521,20 @@ where
                 )?;
             }
         }
+        retire_host_alias_range(
+            &mut self.host_aliases,
+            &mut stage2,
+            &mut self.next_alias_gpa,
+            va,
+            aligned_len,
+        )?;
+        self.host_aliases.insert(
+            va,
+            SoftHostAlias {
+                va_end,
+                gpa_start: gpa,
+            },
+        );
         if aligned_len <= 0x1_0000_0000
             && let Some(next) = gpa.checked_add(aligned_len)
             && next < SOFT_ALIAS_GPA_LIMIT
@@ -3102,11 +3553,7 @@ where
             let mapping = reservation
                 .claim_mapping()
                 .map_err(|e| TrapError::Hypervisor(format!("alias claim_mapping: {e}")))?;
-            let raw_gen = NonZeroU64::new(self.next_inventory_generation).ok_or_else(|| {
-                TrapError::Hypervisor("alias generation wrapped to zero".to_owned())
-            })?;
-            self.next_inventory_generation = self.next_inventory_generation.saturating_add(1);
-            let generation = MappingGeneration::from_backend_counter(raw_gen);
+            let generation = MappingGeneration::from_backend_counter(NonZeroU64::MIN);
             let length_nz = NonZeroU64::new(aligned_len)
                 .ok_or_else(|| TrapError::Hypervisor("alias zero aligned_len".to_owned()))?;
             let length = FrameLength::from_mapping_extent(length_nz);
@@ -3224,5 +3671,220 @@ where
         Err(TrapError::Hypervisor(
             "the soft carrier does not serve lazy owner file grants".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rw_perms() -> MemPerms {
+        MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        }
+    }
+
+    fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        stage2.geometry = MappingGeometry {
+            guest_page_bytes: GUEST_PAGE_BYTES,
+            host_backing_granule,
+        };
+        stage2
+    }
+
+    #[test]
+    fn soft_stage2_partial_unmap_prefix_suffix_and_middle_across_granules() {
+        let host_page = MappingGeometry::probe().host_backing_granule;
+        for granule in [
+            host_page,
+            host_page.max(16 * 1024),
+            host_page.max(64 * 1024),
+        ] {
+            // 1) Prefix trim then suffix trim on a 5-page window.
+            let mut stage2 = stage2_with_granule(granule);
+            let gpa = SOFT_ALIAS_GPA_BASE;
+            let pages = 5u64;
+            stage2
+                .map_owned_anonymous(gpa, pages * GUEST_PAGE_BYTES, rw_perms(), true)
+                .expect("map 5-page alias");
+            for i in 0..pages {
+                let tag = (0xA0u64 + i).to_le_bytes();
+                stage2
+                    .write_gpa_bytes(gpa + i * GUEST_PAGE_BYTES, &tag)
+                    .expect("seed page");
+            }
+            // Prefix trim pages 0..2.
+            stage2
+                .unmap_stage2_range(gpa, 2 * GUEST_PAGE_BYTES)
+                .expect("prefix trim");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 3 * GUEST_PAGE_BYTES);
+            assert!(stage2.host_ptr(gpa, GUEST_PAGE_BYTES as usize).is_none());
+            assert!(
+                stage2
+                    .host_ptr(gpa + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+                    .is_none()
+            );
+            // Suffix trim page 4.
+            stage2
+                .unmap_stage2_range(gpa + 4 * GUEST_PAGE_BYTES, GUEST_PAGE_BYTES)
+                .expect("suffix trim");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 2 * GUEST_PAGE_BYTES);
+            assert!(
+                stage2
+                    .host_ptr(gpa + 4 * GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+                    .is_none()
+            );
+            for i in 2..4 {
+                let ptr = stage2
+                    .host_ptr(gpa + i * GUEST_PAGE_BYTES, 8)
+                    .expect("surviving page mapped");
+                // SAFETY: `host_ptr` verified 8 live bytes.
+                let got = u64::from_le_bytes(unsafe { *(ptr as *const [u8; 8]) });
+                assert_eq!(got, 0xA0u64 + i, "granule={granule} page={i}");
+            }
+            // Finish retiring the surviving 2 pages.
+            stage2
+                .unmap_stage2_range(gpa + 2 * GUEST_PAGE_BYTES, 2 * GUEST_PAGE_BYTES)
+                .expect("retire remainder");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 0);
+
+            // 2) Middle punch: 3 pages, punch middle page (straddles host page when granule > 4K).
+            let mut stage2 = stage2_with_granule(granule);
+            stage2
+                .map_owned_anonymous(gpa, 3 * GUEST_PAGE_BYTES, rw_perms(), true)
+                .expect("map 3-page alias");
+            for i in 0..3u64 {
+                let tag = (0xB0u64 + i).to_le_bytes();
+                stage2
+                    .write_gpa_bytes(gpa + i * GUEST_PAGE_BYTES, &tag)
+                    .expect("seed 3-page");
+            }
+            stage2
+                .unmap_stage2_range(gpa + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES)
+                .expect("middle punch");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 2 * GUEST_PAGE_BYTES);
+            assert!(
+                stage2
+                    .host_ptr(gpa + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+                    .is_none()
+            );
+            for i in [0u64, 2u64] {
+                let ptr = stage2
+                    .host_ptr(gpa + i * GUEST_PAGE_BYTES, 8)
+                    .expect("surrounding page mapped");
+                // SAFETY: `host_ptr` verified 8 live bytes.
+                let got = u64::from_le_bytes(unsafe { *(ptr as *const [u8; 8]) });
+                assert_eq!(got, 0xB0u64 + i, "middle punch granule={granule} page={i}");
+            }
+            stage2
+                .unmap_stage2_range(gpa, 3 * GUEST_PAGE_BYTES)
+                .expect("unmap both halves");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn soft_alias_arena_reclaims_past_full_828_gib_limit_on_partial_unmap() {
+        // 4 GiB * 220 = 880 GiB > 828 GiB (SOFT_ALIAS_GPA_LIMIT - SOFT_ALIAS_GPA_BASE).
+        const CHUNK: u64 = 4 * 1024 * 1024 * 1024;
+        const HALF: u64 = CHUNK / 2;
+        const ITERS: u64 = 220;
+        const HIGH_VA: u64 = 0x4000_0000_0000;
+
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let mut host_aliases = BTreeMap::new();
+        let mut next_alias_gpa = SOFT_ALIAS_GPA_BASE;
+
+        // Pattern 1: map 4 GiB, partial-unmap first 2 GiB, then second 2 GiB, past 828 GiB.
+        for i in 0..ITERS {
+            let gpa = stage2
+                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, CHUNK)
+                .or_else(|| {
+                    stage2.allocate_free_gpa(SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, CHUNK)
+                })
+                .unwrap_or_else(|| panic!("split-then-full arena exhausted at iter {i}"));
+            stage2
+                .map_owned_anonymous(gpa, CHUNK, rw_perms(), true)
+                .expect("map 4 GiB alias");
+            retire_host_alias_range(
+                &mut host_aliases,
+                &mut stage2,
+                &mut next_alias_gpa,
+                HIGH_VA,
+                CHUNK,
+            )
+            .expect("retire prior");
+            host_aliases.insert(
+                HIGH_VA,
+                SoftHostAlias {
+                    va_end: HIGH_VA + CHUNK,
+                    gpa_start: gpa,
+                },
+            );
+            if let Some(next) = gpa.checked_add(CHUNK)
+                && next < SOFT_ALIAS_GPA_LIMIT
+            {
+                next_alias_gpa = next;
+            }
+            retire_host_alias_range(
+                &mut host_aliases,
+                &mut stage2,
+                &mut next_alias_gpa,
+                HIGH_VA,
+                HALF,
+            )
+            .expect("unmap first half");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), HALF);
+            retire_host_alias_range(
+                &mut host_aliases,
+                &mut stage2,
+                &mut next_alias_gpa,
+                HIGH_VA + HALF,
+                HALF,
+            )
+            .expect("unmap second half");
+            assert_eq!(stage2.alias_arena_occupied_bytes(), 0);
+        }
+
+        // Pattern 2: map 4 GiB, unmap 4 GiB - 4 KiB while keeping 4 KiB live, past 828 GiB.
+        for i in 0..ITERS {
+            let va = HIGH_VA + i * GUEST_PAGE_BYTES;
+            let gpa = stage2
+                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, CHUNK)
+                .or_else(|| {
+                    stage2.allocate_free_gpa(SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, CHUNK)
+                })
+                .unwrap_or_else(|| panic!("keep-first-page arena exhausted at iter {i}"));
+            stage2
+                .map_owned_anonymous(gpa, CHUNK, rw_perms(), true)
+                .expect("map 4 GiB alias");
+            host_aliases.insert(
+                va,
+                SoftHostAlias {
+                    va_end: va + CHUNK,
+                    gpa_start: gpa,
+                },
+            );
+            if let Some(next) = gpa.checked_add(CHUNK)
+                && next < SOFT_ALIAS_GPA_LIMIT
+            {
+                next_alias_gpa = next;
+            }
+            retire_host_alias_range(
+                &mut host_aliases,
+                &mut stage2,
+                &mut next_alias_gpa,
+                va + GUEST_PAGE_BYTES,
+                CHUNK - GUEST_PAGE_BYTES,
+            )
+            .expect("trim tail");
+        }
+        assert_eq!(
+            stage2.alias_arena_occupied_bytes(),
+            ITERS * GUEST_PAGE_BYTES
+        );
     }
 }
