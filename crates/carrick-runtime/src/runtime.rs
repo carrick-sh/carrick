@@ -563,12 +563,14 @@ where
         path: resolved,
         bytes,
         argv,
+        file_identity,
     } = crate::execute::prepare_initial_entrypoint(&dispatcher, &launch_context, path, argv, &env)?;
     let path = resolved.as_str();
     // Redirect x86_64 binaries through Rosetta 2 (binfmt_misc-style). argv is
     // already opaque bytes (Linux ABI).
     let mut needs_at_base = false;
     let mut main_image_path = path;
+    let mut main_image_identity = Some(file_identity);
     let (bytes, argv): (Vec<u8>, Vec<Vec<u8>>) =
         match maybe_redirect_to_rosetta(path, &bytes, &argv) {
             None => (bytes, argv),
@@ -579,6 +581,7 @@ where
                 // /proc/self/cmdline survives Rosetta's argv-skip.
                 needs_at_base = redirect.target_is_dynamic;
                 main_image_path = carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER;
+                main_image_identity = None;
                 dispatcher.enter_binfmt(&redirect.argv);
                 (redirect.interpreter_bytes, redirect.argv)
             }
@@ -598,9 +601,11 @@ where
         )
     });
     drop(launch_context);
-    let image = built?
-        .with_arm_ring_first(arm_ring_first)
-        .with_main_file_path(main_image_path);
+    let built = built?.with_arm_ring_first(arm_ring_first);
+    let image = match main_image_identity {
+        Some(id) => built.with_main_file_identity(main_image_path, id.dev, id.ino),
+        None => built.with_main_file_path(main_image_path),
+    };
     crate::hvpatch::finish_hvpatch_image_on(
         image,
         dispatcher,

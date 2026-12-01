@@ -280,6 +280,16 @@ impl ExecSource {
         &self.resolved_path
     }
 
+    /// Guest `(device, inode)` identity of the object this source opened.
+    pub fn file_identity(&self) -> carrick_vfs::InodeIdentity {
+        let inode = match self.object_id {
+            ExecutableObjectId::Host { inode, .. } => inode,
+            ExecutableObjectId::Memory(id) => id,
+            ExecutableObjectId::Description(id) => id.raw(),
+        };
+        carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, inode)
+    }
+
     pub fn host(file: std::fs::File, resolved_path: String) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {

@@ -346,8 +346,7 @@ impl carrick_core_abi::ReservationPolicy for LinuxReservationPolicy {
     }
     fn flags(node: &ReservationNodeData) -> ReservationNodeFlags {
         // Nodes are only written from validated flags.
-        ReservationNodeFlags::from_bits(u32::from(node.flags))
-            .unwrap_or(ReservationNodeFlags::EMPTY)
+        ReservationNodeFlags::from_bits(node.flags).unwrap_or(ReservationNodeFlags::EMPTY)
     }
     fn protection(node: &ReservationNodeData) -> ReservationProtection {
         ReservationProtection::from_bits(u64::from(node.prot))

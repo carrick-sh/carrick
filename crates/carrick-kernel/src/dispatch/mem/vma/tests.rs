@@ -19,12 +19,14 @@ fn boot_vma_preserves_file_subranges_and_anonymous_bss() {
             end: 0x2000,
             file_page_offset: 0,
             path: "/fixture".to_owned(),
+            file_identity: None,
         },
         crate::core_dump::FileMapping {
             start: 0x3000,
             end: 0x4000,
             file_page_offset: 2,
             path: "/fixture".to_owned(),
+            file_identity: None,
         },
     ];
     let vmas = semantic_vmas_from_boot_regions(

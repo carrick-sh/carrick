@@ -1238,6 +1238,7 @@ pub struct AddressSpaceFileMapping {
     /// Offset in 4 KiB guest pages, matching NT_FILE's third column.
     pub file_page_offset: u64,
     pub path: String,
+    pub file_identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1839,6 +1840,29 @@ impl AddressSpace {
         for mapping in &mut self.file_mappings {
             if mapping.path.is_empty() {
                 mapping.path.clone_from(&path);
+            }
+        }
+        self
+    }
+
+    /// Bind the already-parsed main PT_LOAD records to the exact guest path
+    /// and `(device, inode)` identity from the `ExecSource` that supplied them.
+    pub fn with_main_file_identity(mut self, path: impl Into<String>, dev: u64, ino: u64) -> Self {
+        let path = path.into();
+        for mapping in &mut self.file_mappings {
+            if mapping.path.is_empty() {
+                mapping.path.clone_from(&path);
+                mapping.file_identity = Some((dev, ino));
+            }
+        }
+        self
+    }
+
+    /// Attach `(device, inode)` identity to already-named file mappings (e.g. PT_INTERP).
+    pub fn with_file_identity(mut self, path: &str, dev: u64, ino: u64) -> Self {
+        for mapping in &mut self.file_mappings {
+            if mapping.path == path {
+                mapping.file_identity = Some((dev, ino));
             }
         }
         self
@@ -3312,10 +3336,20 @@ fn elf_guest_regions(plan: &LoadPlan) -> Vec<GuestImageRegion> {
         .windows(2)
         .filter_map(|pair| {
             let (start, end) = (pair[0], pair[1]);
-            let &(_, _, perms) = spans
-                .iter()
-                .rev()
-                .find(|&&(lo, hi, _)| lo <= start && end <= hi)?;
+            let mut perms: Option<SegmentPerms> = None;
+            for &(lo, hi, segment_perms) in &spans {
+                if lo <= start && end <= hi {
+                    perms = Some(match perms {
+                        None => segment_perms,
+                        Some(acc) => SegmentPerms {
+                            read: acc.read || segment_perms.read,
+                            write: acc.write || segment_perms.write,
+                            execute: acc.execute || segment_perms.execute,
+                        },
+                    });
+                }
+            }
+            let perms = perms?;
             Some(GuestImageRegion {
                 start,
                 end,
@@ -3344,6 +3378,7 @@ fn file_mappings_from_load_plan(plan: &LoadPlan, path: &str) -> Vec<AddressSpace
                 end,
                 file_page_offset: (segment.file_offset & !(PAGE - 1)) / PAGE,
                 path: path.to_owned(),
+                file_identity: None,
             })
         })
         .collect()
@@ -7450,6 +7485,7 @@ mod loader_tests {
                 end: 0x404000,
                 file_page_offset: 3,
                 path: "/opt/bin/exact".to_owned(),
+                file_identity: None,
             }]
         );
     }

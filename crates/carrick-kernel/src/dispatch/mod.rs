@@ -1733,6 +1733,9 @@ impl SyscallDispatcher {
         let mut identities = mem::ImageFileIdentities::new();
         for file in files {
             identities.entry(file.path.clone()).or_insert_with(|| {
+                if let Some(identity) = file.file_identity {
+                    return identity;
+                }
                 let inode = self
                     .fs
                     .rootfs_vfs

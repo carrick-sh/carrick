@@ -2088,6 +2088,7 @@ impl PreparedRun {
                         path: _resolved_path,
                         bytes,
                         argv,
+                        file_identity: _,
                     } = crate::execute::prepare_initial_entrypoint(
                         &dispatcher,
                         &root_context,

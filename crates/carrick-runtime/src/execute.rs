@@ -685,6 +685,8 @@ pub(crate) struct InitialEntrypoint {
     pub path: String,
     pub bytes: Vec<u8>,
     pub argv: Vec<Vec<u8>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub file_identity: carrick_vfs::InodeIdentity,
 }
 
 /// Resolve and bind the initial image once, independent of the carrier ISA.
@@ -728,6 +730,7 @@ pub(crate) fn prepare_initial_entrypoint(
             };
             RuntimeError::AddressSpace(AddressSpaceError::Io(error))
         })?;
+    let file_identity = executable_source.file_identity();
     let bytes = executable_source
         .read_all()
         .map_err(AddressSpaceError::Io)?;
@@ -741,6 +744,7 @@ pub(crate) fn prepare_initial_entrypoint(
         path: resolved,
         bytes,
         argv,
+        file_identity,
     })
 }
 

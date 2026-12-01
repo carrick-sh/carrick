@@ -554,7 +554,9 @@ fn proc_row_at(dispatcher: &SyscallDispatcher, address: u64) -> Option<ProcMapsE
         .find(|row| row.start <= address && address < row.end)
 }
 
-fn proc_maps_image_for_witness() -> SyscallDispatcher {
+const WITNESS_EXPLICIT_INODE: u64 = 0x4242_1234;
+
+fn proc_maps_image_for_witness() -> (SyscallDispatcher, String) {
     use crate::kernel::exec_transaction::{
         core_file_mappings_from_address_space, proc_maps_from_address_space,
     };
@@ -563,21 +565,36 @@ fn proc_maps_image_for_witness() -> SyscallDispatcher {
         &super::native_successor::tests::two_segment_exec(),
     )
     .unwrap()
-    .with_main_file_path("/bin/two")
+    .with_main_file_identity(
+        "/bin/two",
+        carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+        WITNESS_EXPLICIT_INODE,
+    )
+    .with_linux_initial_stack(Vec::<String>::new(), Vec::<String>::new())
+    .unwrap()
     .with_vdso()
     .unwrap()
     .with_el0_trampoline()
     .unwrap();
+    let entries = proc_maps_from_address_space(&image);
+    let stack_entry = entries
+        .iter()
+        .find(|entry| entry.path == "[stack]")
+        .expect("initial stack entry");
+    let stack_row = format!(
+        "{:08x}-{:08x} rw-p 00000000 00:00 0 [stack]",
+        stack_entry.start, stack_entry.end
+    );
     let mut dispatcher = SyscallDispatcher::new();
     dispatcher
         .publish_initial_image_state(
-            proc_maps_from_address_space(&image),
+            entries,
             image.linux_auxv_image().to_vec(),
             core_file_mappings_from_address_space(&image),
             super::backing::boot_private_file_backings(&image),
         )
         .unwrap();
-    dispatcher
+    (dispatcher, stack_row)
 }
 
 fn read_proc_maps_rows(dispatcher: &mut SyscallDispatcher) -> Vec<String> {
@@ -630,8 +647,10 @@ fn read_proc_maps_rows(dispatcher: &mut SyscallDispatcher) -> Vec<String> {
         .collect()
 }
 
-fn expected_proc_maps_image_rows() -> Vec<String> {
-    let inode = crate::dispatch::inode_for_path(std::path::Path::new("/bin/two"));
+fn expected_proc_maps_image_rows(stack_row: String) -> Vec<String> {
+    let hashed = crate::dispatch::inode_for_path(std::path::Path::new("/bin/two"));
+    assert_ne!(WITNESS_EXPLICIT_INODE, hashed);
+    let inode = WITNESS_EXPLICIT_INODE;
     vec![
         format!("00400000-00402000 r-xp 00000000 00:01 {inode} /bin/two"),
         format!("00402000-00403000 rw-p 00002000 00:01 {inode} /bin/two"),
@@ -639,6 +658,7 @@ fn expected_proc_maps_image_rows() -> Vec<String> {
         "2e00000000-2e00001000 r--p 00000000 00:00 0 [vvar]".into(),
         "2e00010000-2e00011000 r-xp 00000000 00:00 0 [vdso]".into(),
         "3000000000-3000004000 r-xp 00000000 00:00 0 [sigreturn]".into(),
+        stack_row,
     ]
 }
 
@@ -652,15 +672,16 @@ fn add_proc_maps_arena_base_mapping(root: &Root) -> String {
 
 #[test]
 fn proc_maps_run_root_shows_exact_guest_rows() {
-    let mut dispatcher = proc_maps_image_for_witness();
-    let mut expected = expected_proc_maps_image_rows();
+    let (mut dispatcher, stack_row) = proc_maps_image_for_witness();
+    let mut expected = expected_proc_maps_image_rows(stack_row);
     assert_eq!(
         read_proc_maps_rows(&mut dispatcher),
         expected,
         "host-setup image"
     );
     let root = Root::admit(&dispatcher);
-    expected.push(add_proc_maps_arena_base_mapping(&root));
+    let arena_pos = expected.len() - 1;
+    expected.insert(arena_pos, add_proc_maps_arena_base_mapping(&root));
     assert_eq!(
         read_proc_maps_rows(&mut dispatcher),
         expected,
@@ -670,10 +691,11 @@ fn proc_maps_run_root_shows_exact_guest_rows() {
 
 #[test]
 fn proc_maps_fork_child_shows_exact_owner_rows() {
-    let mut parent = proc_maps_image_for_witness();
+    let (mut parent, stack_row) = proc_maps_image_for_witness();
     let root = Root::admit(&parent);
-    let mut expected = expected_proc_maps_image_rows();
-    expected.push(add_proc_maps_arena_base_mapping(&root));
+    let mut expected = expected_proc_maps_image_rows(stack_row);
+    let arena_pos = expected.len() - 1;
+    expected.insert(arena_pos, add_proc_maps_arena_base_mapping(&root));
     let mut child = fork_child(&parent);
     let _child_root = root.publish_child(&child);
     assert_eq!(fork_commit(&parent, &child), Ok(El1Admission::Delegated));
@@ -964,6 +986,7 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
                         end: start + PAGE,
                         file_page_offset: 0,
                         path: "/tmp/elf-exec-errno".to_owned(),
+                        file_identity: None,
                     }],
                     vec![PrivateFileMapEntry {
                         start,
@@ -4893,6 +4916,7 @@ fn populated_host_setup_mm() -> (SyscallDispatcher, CountingMmapMemory, u64) {
             end: IMAGE + 2 * PAGE,
             file_page_offset: 0,
             path: "/bin/image".into(),
+            file_identity: None,
         });
         mem.private_file_maps
             .push(super::backing::PrivateFileMapEntry {
@@ -9774,6 +9798,7 @@ mod private_file_owner {
                     end: start + PAGE,
                     file_page_offset: 0,
                     path: "/usr/bin/python3".to_owned(),
+                    file_identity: None,
                 }],
                 vec![PrivateFileMapEntry {
                     start,

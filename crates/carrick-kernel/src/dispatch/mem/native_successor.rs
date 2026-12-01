@@ -305,12 +305,13 @@ pub(super) mod tests {
     /// its data unnamed.
     #[test]
     fn proc_maps_names_the_binary_only_on_its_file_pages() {
-        let image = crate::memory::AddressSpace::load_elf_bytes(&two_segment_exec())
-            .expect("two-segment image")
-            .with_main_file_path("/bin/two");
         use crate::kernel::exec_transaction::{
             core_file_mappings_from_address_space, proc_maps_from_address_space,
         };
+        let image = crate::memory::AddressSpace::load_elf_bytes(&two_segment_exec())
+            .expect("two-segment image")
+            .with_main_file_path("/bin/two");
+
         let layout = MemoryLayout::hvf_default();
         let maps = semantic_vmas_from_boot_regions(
             &proc_maps_from_address_space(&image),
@@ -420,5 +421,60 @@ pub(super) mod tests {
                 "opaque"
             );
         }
+    }
+
+    #[test]
+    fn shared_page_exec_preserves_union_permissions() {
+        const PT_LOAD: u32 = 1;
+        let mut elf = vec![0_u8; 0x3000];
+        elf[0..4].copy_from_slice(b"ELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183_u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x401000_u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        let segment = |elf: &mut Vec<u8>,
+                       ph: usize,
+                       flags: u32,
+                       offset: u64,
+                       va: u64,
+                       file: u64,
+                       mem: u64| {
+            elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
+            elf[ph + 8..ph + 16].copy_from_slice(&offset.to_le_bytes());
+            elf[ph + 16..ph + 24].copy_from_slice(&va.to_le_bytes());
+            elf[ph + 24..ph + 32].copy_from_slice(&va.to_le_bytes());
+            elf[ph + 32..ph + 40].copy_from_slice(&file.to_le_bytes());
+            elf[ph + 40..ph + 48].copy_from_slice(&mem.to_le_bytes());
+            elf[ph + 48..ph + 56].copy_from_slice(&0x1000_u64.to_le_bytes());
+        };
+        // Text (R-X): 0..0x1800 at 0x400000..0x401800.
+        segment(&mut elf, 64, 5, 0, 0x400000, 0x1800, 0x1800);
+        // Data (RW-): 0x1800..0x2400 at 0x401800..0x403000 (shares page 0x401000..0x402000).
+        segment(&mut elf, 120, 6, 0x1800, 0x401800, 0xc00, 0x1800);
+        elf[0x1000..0x1004].copy_from_slice(&0xd503_201f_u32.to_le_bytes());
+        elf[0x1800..0x1804].copy_from_slice(b"DATA");
+
+        let image = crate::memory::AddressSpace::load_elf_bytes(&elf)
+            .unwrap()
+            .with_main_file_path("/bin/shared_page");
+        let plan = successor_plan(&image, MemoryLayout::hvf_default()).unwrap();
+        let shared = plan
+            .rows
+            .iter()
+            .find(|row| row.range.start() == 0x401000)
+            .expect("shared page row");
+        assert_eq!(
+            shared.protection,
+            carrick_core_abi::mm::ReservationProtection::READ_WRITE_EXECUTE,
+            "RX + RW sharing page 0x401000 must preserve X"
+        );
     }
 }

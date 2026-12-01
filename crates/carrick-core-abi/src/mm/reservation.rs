@@ -466,11 +466,11 @@ pub struct ReservationNodeData {
     pub incarnation: u64,
     pub left: u32,
     pub right: u32,
-    pub height: u32,
+    pub height: u16,
     /// [`ReservationProtection`] bits (three) and [`ReservationNodeFlags`]
     /// bits (seven), packed so the bootstrap table fits its region.
     pub prot: u16,
-    pub flags: u16,
+    pub flags: u32,
     pub host_backing: Option<crate::HostBackingIdentity>,
 }
 /// Placement authority available for a private anonymous advisory hint.

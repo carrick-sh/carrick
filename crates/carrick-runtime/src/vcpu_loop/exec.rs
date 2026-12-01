@@ -1039,6 +1039,7 @@ mod exec_image_verification_tests {
             end: 0x2_1000,
             file_page_offset: 0,
             path: "/bin/static".to_owned(),
+            file_identity: None,
         };
 
         assert_eq!(

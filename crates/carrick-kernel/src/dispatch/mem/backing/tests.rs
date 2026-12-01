@@ -1514,6 +1514,7 @@ fn core_file_provenance_keeps_mmap_offset_and_excludes_anonymous_exec() {
             end: 0x7000_2000,
             file_page_offset: 3,
             path: "/tmp/nonzero-map".to_owned(),
+            file_identity: None,
         }]
     );
 }
@@ -1528,6 +1529,7 @@ fn core_file_trim_preserves_disjoint_neighbors_and_split_offsets() {
             end: start + pages * page,
             file_page_offset: offset,
             path: format!("/file-{start:x}"),
+            file_identity: None,
         });
     }
     mem.trim_core_file_mappings(0x5000, page);

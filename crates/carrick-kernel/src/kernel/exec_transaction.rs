@@ -532,6 +532,9 @@ pub fn core_file_mappings_from_address_space(
             end: mapping.end,
             file_page_offset: mapping.file_page_offset,
             path: mapping.path.clone(),
+            file_identity: mapping
+                .file_identity
+                .map(|(dev, ino)| carrick_vfs::InodeIdentity::new(dev, ino)),
         })
         .collect()
 }

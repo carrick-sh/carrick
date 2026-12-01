@@ -394,9 +394,9 @@ unsafe impl Sync for Root {}
 const fn pack_prot(prot: ReservationProtection) -> u16 {
     prot.bits() as u16
 }
-/// Lossless: validated node flags use eleven bits.
-const fn pack_flags(flags: ReservationNodeFlags) -> u16 {
-    flags.bits() as u16
+/// Lossless: validated node flags fit in 32 bits.
+const fn pack_flags(flags: ReservationNodeFlags) -> u32 {
+    flags.bits()
 }
 
 #[derive(::core::default::Default)]
@@ -7007,7 +7007,7 @@ mod tests {
     /// Check AVL balance, stored heights and strictly increasing
     /// `(start, end)` keys in order; return the height.
     fn checked_avl_height(g: &mut Reservations<'_>, tree: u32) -> u32 {
-        fn balanced(g: &mut Reservations<'_>, id: u32) -> u32 {
+        fn balanced(g: &mut Reservations<'_>, id: u32) -> u16 {
             if id == 0 {
                 return 0;
             }
@@ -7034,7 +7034,7 @@ mod tests {
             keys.windows(2).all(|pair| pair[0] < pair[1]),
             "keys out of order"
         );
-        balanced(g, tree)
+        u32::from(balanced(g, tree))
     }
 
     /// #705: a fork of an MM whose reservation tree is AVL height 20 (the

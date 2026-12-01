@@ -1031,6 +1031,7 @@ impl<'a> MemView<'a> {
                 end,
                 file_page_offset,
                 path: commit.path.clone(),
+                file_identity: None,
             });
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
@@ -1536,6 +1537,7 @@ impl<'a> MemView<'a> {
                 end,
                 file_page_offset,
                 path: path.clone(),
+                file_identity: None,
             });
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
