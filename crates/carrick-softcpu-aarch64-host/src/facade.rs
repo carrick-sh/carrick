@@ -255,7 +255,7 @@ impl CoreVenue for SoftCoreVenue {
 /// the carrier for as long as any pin is out, and the extent does not retire
 /// while one is.
 #[derive(Debug)]
-struct RetainedLease(Arc<dyn RetainedMetadataBacking>);
+struct RetainedLease(Arc<Arc<dyn RetainedMetadataBacking>>);
 
 /// The soft carrier's stage-2 records: every window is one backend mapping.
 /// The vCPU's run borrows them for as long as it executes.
@@ -312,11 +312,11 @@ impl SoftAperture {
                 refused.reason
             ));
         }
-        match core.carve(extent, RetainedLease(backing)) {
+        match core.carve(extent, RetainedLease(Arc::new(backing))) {
             Ok(id) => Ok(id),
             Err(refused) => {
                 Self::unmap(&mut core, extent);
-                Err(refused.offered.0)
+                Err(Arc::try_unwrap(refused.offered.0).unwrap_or_else(|arc| Arc::clone(&*arc)))
             }
         }
     }
@@ -1467,7 +1467,7 @@ impl CarrierReservationAccess for SoftRetainedMetadata {
 pub struct SoftMetadataPin {
     extent: MetadataExtent,
     host: NonNull<u8>,
-    _backing: Arc<dyn RetainedMetadataBacking>,
+    _backing: Arc<Arc<dyn RetainedMetadataBacking>>,
 }
 
 // SAFETY: the held backing keeps the stable host range allocated; access to
