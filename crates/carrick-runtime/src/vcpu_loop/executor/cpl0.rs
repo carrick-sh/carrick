@@ -2405,6 +2405,7 @@ mod tests {
             pid,
             ThreadId::synthetic_for_tests(pid),
             "kvm continuation test".to_owned(),
+            None,
             Arc::new(IsolatedHostSignalBridge),
         )
         .expect("bootstrap input");

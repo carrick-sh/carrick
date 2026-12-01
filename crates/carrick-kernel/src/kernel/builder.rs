@@ -69,6 +69,7 @@ impl KernelBuilder {
             self.observed_pid,
             ThreadId::synthetic_for_tests(self.observed_pid),
             self.diagnostic_name,
+            None,
             host_signal,
         )?;
         let (kernel, context) = Kernel::bootstrap_root(bootstrap)?;

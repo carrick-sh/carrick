@@ -3777,3 +3777,40 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
     assert!(memory.fetch(VirtualAddress(base), &mut [0u8; 4]).is_err());
     assert_eq!(memory.code_generation(f0), None);
 }
+
+#[test]
+fn soft_single_process_startup_probes_host_network_once_with_no_discarded_namespaces() {
+    let _test_guard = lock_soft_carrier_test();
+    let elf = build_witness_elf(&[A64_SVC_0], &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = SequenceHvc2Executor {
+        mailbox: Arc::clone(&mailbox),
+        calls: vec![(NR_EXIT_GROUP, [0; 6])],
+        returns: Arc::new(Mutex::new(Vec::new())),
+        next_seq: 1,
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/startup-probe-budget");
+
+    let probes_before = carrick_kernel::network::model::host_wire_probe_count();
+    let ns_id_before = carrick_kernel::namespace::process::alloc_ns_id();
+
+    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("the root must run to exit on the production soft entry");
+
+    let probes_after = carrick_kernel::network::model::host_wire_probe_count();
+    let ns_id_after = carrick_kernel::namespace::process::alloc_ns_id();
+    let ns_ids_allocated = ns_id_after - ns_id_before - 1;
+
+    assert_eq!(run.exit_code, 0, "guest must exit cleanly");
+    assert_eq!(
+        probes_after - probes_before,
+        1,
+        "soft launch must probe the host network exactly once, not build and discard a second reference container"
+    );
+    assert_eq!(
+        ns_ids_allocated, 3,
+        "soft launch must allocate only its own NetNs, UtsNs, and private PidNs ids (no discarded namespace ids)"
+    );
+}

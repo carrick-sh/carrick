@@ -552,8 +552,14 @@ impl RuntimeNetwork {
     pub fn host_default() -> Self {
         let spec = NetworkNamespaceSpec::default();
         let model = linux_model_for_spec(&spec, None);
+        Self::host_default_with_model(model)
+    }
+
+    /// Build the host-default runtime network from an already-resolved network
+    /// model, without probing the host network again.
+    pub fn host_default_with_model(model: model::LinuxNetworkModel) -> Self {
         Self {
-            spec,
+            spec: NetworkNamespaceSpec::default(),
             model,
             provider: Box::<HostNetworkProvider>::default(),
             lease: NetworkLease {

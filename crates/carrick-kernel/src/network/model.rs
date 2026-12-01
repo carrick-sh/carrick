@@ -724,6 +724,19 @@ pub struct HostWireInterface {
     pub(crate) loopback: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn host_wire_probe_counter() -> &'static std::sync::atomic::AtomicU64 {
+    static HOST_WIRE_PROBE_COUNT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    &HOST_WIRE_PROBE_COUNT
+}
+
+/// Number of `HostWireSnapshot::probe()` calls executed in this process.
+#[cfg(any(test, feature = "test-support"))]
+pub fn host_wire_probe_count() -> u64 {
+    host_wire_probe_counter().load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl HostWireSnapshot {
     /// The ONE `getifaddrs(3)` on the guest-facing path.
     ///
@@ -731,6 +744,8 @@ impl HostWireSnapshot {
     /// asks a wire question, at namespace creation, and its answer then lives in
     /// the namespace.
     pub(crate) fn probe() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        host_wire_probe_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = Self::default();
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: getifaddrs allocates a list we free via freeifaddrs below.

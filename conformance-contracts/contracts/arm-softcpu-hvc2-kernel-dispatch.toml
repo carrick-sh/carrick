@@ -95,6 +95,7 @@ vm_free = [
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_stage2_enforces_execute_permission_and_extent_code_generations",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_sysv_shm_alias_publishes_kernel_frame_inventory",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_cpu_runs_root_lifecycle_and_portal_through_production_dispatch",
+  "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_single_process_startup_probes_host_network_once_with_no_discarded_namespaces",
   "carrick-aarch64::stopped_abi::tests::root_exit_authenticates_only_the_stopped_lane_that_wrote_it",
   "carrick-kernel::run_result::tests::native_terminal_exit_keeps_codes_and_names_signals",
   "carrick-aarch64::esr::tests::decodes_el0_translation_and_permission_fault_access",

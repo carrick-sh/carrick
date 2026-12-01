@@ -197,13 +197,21 @@ impl SyscallDispatcher {
         bridges: CarrierBridges,
         container: Arc<crate::kernel::Container>,
     ) -> Result<Self, crate::run_result::RuntimeError> {
+        let network = Arc::new(crate::network::RuntimeNetwork::host_default_with_model(
+            container.net_ns().view().as_ref().clone(),
+        ));
         let (kernel_binding, mm_id) = super::kernel_context::try_bootstrap_one_task_binding(
             Arc::clone(&bridges.host_signal),
             super::kernel_context::OneTaskRoot::AdapterIn(Arc::clone(&container)),
         )?;
-        let mut dispatcher = Self::new_with_kernel_binding(None, bridges, kernel_binding, mm_id);
-        dispatcher.set_container(container);
-        Ok(dispatcher)
+        Ok(Self::new_with_kernel_binding(
+            None,
+            bridges,
+            kernel_binding,
+            mm_id,
+            network,
+            Some(container),
+        ))
     }
 
     fn new_with_host_resolver(
@@ -211,7 +219,14 @@ impl SyscallDispatcher {
         bridges: CarrierBridges,
     ) -> Self {
         let (kernel_binding, mm_id) = bootstrap_one_task_binding(Arc::clone(&bridges.host_signal));
-        Self::new_with_kernel_binding(snapshot, bridges, kernel_binding, mm_id)
+        Self::new_with_kernel_binding(
+            snapshot,
+            bridges,
+            kernel_binding,
+            mm_id,
+            Arc::new(crate::network::RuntimeNetwork::host_default()),
+            None,
+        )
     }
 
     fn new_with_kernel_binding(
@@ -219,15 +234,20 @@ impl SyscallDispatcher {
         bridges: CarrierBridges,
         kernel_binding: crate::kernel::KernelTaskBinding,
         mm_id: crate::kernel::MmId,
+        network: Arc<crate::network::RuntimeNetwork>,
+        container: Option<Arc<crate::kernel::Container>>,
     ) -> Self {
         let CarrierBridges {
             host_signal,
             timers,
         } = bridges;
         let mm_authority = Arc::new(DispatchMmAuthority::new(mm_id));
+        let sys_net_ns = container
+            .as_ref()
+            .map(|container| Arc::clone(container.net_ns()));
         Self {
             kernel_binding: RwLock::new(kernel_binding),
-            container: RwLock::new(None),
+            container: RwLock::new(container),
             timer_delivery: RwLock::new(None),
             host_signal,
             timers,
@@ -235,7 +255,7 @@ impl SyscallDispatcher {
             io: fs::RuntimeIo::new(),
             mm_binding: DispatchMmBinding::new(mm_authority),
             proc: Mutex::new(proc::ProcState::new()),
-            fs: fs::FsState::new_with_host_resolver(snapshot),
+            fs: fs::FsState::new_with_host_resolver_and_net_ns(snapshot, sys_net_ns),
             seccomp: crate::seccomp::SeccompState::default(),
             // Unconfined until a frontend applies a policy or installs observers.
             observers: None,
@@ -243,7 +263,7 @@ impl SyscallDispatcher {
             sysv: Arc::new(sysv::SysvIpcNamespace::new()),
             sysv_process: Mutex::new(sysv::SysvProcessAttachments::default()),
             mqueue: Arc::new(mqueue::MqueueRegistry::default()),
-            network: std::sync::Arc::new(crate::network::RuntimeNetwork::host_default()),
+            network,
             page_geometry: crate::page_profile::PageGeometry {
                 host_page_size: crate::page_profile::DEFAULT_LINUX_PAGE_SIZE,
                 linux_page_size: crate::page_profile::DEFAULT_LINUX_PAGE_SIZE,
@@ -268,7 +288,15 @@ impl SyscallDispatcher {
         snapshot: Option<&carrick_vfs::HostResolverSnapshot>,
         bridges: CarrierBridges,
     ) -> Self {
-        let mut dispatcher = Self::new_with_host_resolver(snapshot, bridges);
+        let (kernel_binding, mm_id) = bootstrap_one_task_binding(Arc::clone(&bridges.host_signal));
+        let mut dispatcher = Self::new_with_kernel_binding(
+            snapshot,
+            bridges,
+            kernel_binding,
+            mm_id,
+            Arc::clone(&network),
+            None,
+        );
         // Bare/reference-model callers do not subsequently install the
         // product container that `Runtime::prepare` supplies. Give those
         // callers one coherent namespace object now so `/sys`, rtnetlink,
@@ -302,9 +330,14 @@ impl SyscallDispatcher {
             Arc::clone(&bridges.host_signal),
             super::kernel_context::OneTaskRoot::PreparedLaunch(Arc::clone(&container)),
         )?;
-        let mut dispatcher =
-            Self::new_with_kernel_binding(snapshot, bridges, kernel_binding, mm_id);
-        dispatcher.set_container(container);
+        let mut dispatcher = Self::new_with_kernel_binding(
+            snapshot,
+            bridges,
+            kernel_binding,
+            mm_id,
+            Arc::clone(&network),
+            Some(container),
+        );
         if should_mount_network_resolv_conf(&network.model) {
             dispatcher.fs.vfs_mounts_mut().mount(
                 "/etc/resolv.conf",
