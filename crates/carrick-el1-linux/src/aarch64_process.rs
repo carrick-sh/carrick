@@ -1611,12 +1611,43 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 struct NativeWriteVenue<'a, X> {
     allow_backing: bool,
-    task: &'a CurrentTask,
-    slot: SlotId,
-    crossing: &'a X,
-    slots: &'a carrick_el1_abi::MmPortalSlots,
+    service: &'a Aarch64NativeProcessService<'a, X>,
     prepared: carrick_el1::fault::HardwarePreparedResolver,
     cow: crate::cow_resolver::HardwareCowResolver,
+}
+
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+impl<X: ForkStockCrossing> NativeWriteVenue<'_, X> {
+    #[inline(never)]
+    fn publish_deferred_selection(
+        &self,
+        lane: &carrick_el1_abi::PortalGrantSlot,
+        window: carrick_el1_abi::PortalGrantWindow,
+        demand: carrick_el1_abi::NativeDemand,
+    ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<NativeProcessError>> {
+        use carrick_core::mm::transaction::VenueRefusal;
+        let mm = window.operation.mm.raw();
+        let access = crate::sched::object_wait::space_access(self.service.zone, self.service.slot);
+        let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
+        let owner = NonZeroU64::MIN.saturating_add(u64::from(self.service.slot.raw()));
+        let editor = access
+            .try_begin_edit(index, mm, owner)
+            .ok_or(VenueRefusal::EditorHeld)?;
+        let sequence = window.operation.sequence.get();
+        Err(if editor.publish_selection(|| match demand {
+            carrick_el1_abi::NativeDemand::Cow => {
+                lane.publish_cow_fault_selection(sequence, window)
+            }
+            carrick_el1_abi::NativeDemand::Backing => {
+                lane.publish_fault_selection(sequence, window)
+            }
+        }) {
+            NativeProcessError::SupplySelected
+        } else {
+            NativeProcessError::Busy
+        }
+        .into())
+    }
 }
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -1630,7 +1661,7 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
             prepared: &mut self.prepared,
             cow: &mut self.cow,
             residency: carrick_el1::isa::frame_grant_residency_guest(),
-            slot: u32::from(self.slot.raw()),
+            slot: u32::from(self.service.slot.raw()),
         }
     }
 
@@ -1647,21 +1678,19 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         &mut self,
         window: carrick_el1_abi::PortalGrantWindow,
     ) -> Result<(), carrick_core::mm::transaction::VenueRefusal<Self::Error>> {
-        let cpu = u64::from(self.slot.raw());
+        let cpu = u64::from(self.service.slot.raw());
         // A supply the carrier refused is withdrawn before this returns; a
         // selection left published would be read by this CPU's next native
         // service as its own (#3040). The HVF host's supply crossing takes
         // no guest editor: it answers success only once it took the
         // selection, and a denial otherwise, which the crossing reads as
-        // its own failure. So this venue has no `EditorHeld` (#3096), and
-        // its refusal keeps the lane's one reading.
-        let slot = self
-            .slots
-            .grant(usize::from(self.slot.raw()))
-            .ok_or(NativeProcessError::Stale)?;
+        // its own failure (#3096). Only the deferred publication below
+        // acquires the editor and can return `EditorHeld`.
+        let slot = self.service.fault_lane().ok_or(NativeProcessError::Stale)?;
         match slot
             .supply_cow_selection(window, || {
-                self.crossing
+                self.service
+                    .crossing
                     .cross_cow_supply(UserVa::new(window.fault_page), cpu)
             })
             .map_err(NativeProcessError::from_cow_supply)
@@ -1671,14 +1700,9 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
             // not prepare asks for preparation; preparation publishes the
             // selection, and the caller retains its operation while that
             // service serves it, exactly as `supply_backing` does.
-            Err(NativeProcessError::NeedsSupply) if self.allow_backing => Err(if slot
-                .publish_cow_fault_selection(window.operation.sequence.get(), window)
-            {
-                NativeProcessError::SupplySelected
-            } else {
-                NativeProcessError::Busy
+            Err(NativeProcessError::NeedsSupply) if self.allow_backing => {
+                self.publish_deferred_selection(slot, window, carrick_el1_abi::NativeDemand::Cow)
             }
-            .into()),
             result => result.map_err(carrick_core::mm::transaction::VenueRefusal::Failed),
         }
     }
@@ -1690,19 +1714,10 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         if !self.allow_backing {
             return None;
         }
-        let Some(slot) = self.slots.grant(usize::from(self.slot.raw())) else {
+        let Some(slot) = self.service.fault_lane() else {
             return Some(Err(NativeProcessError::Stale.into()));
         };
-        Some(Err(
-            if slot.publish_fault_selection(window.operation.sequence.get(), window) {
-                // The existing native fault service owns physical supply. The
-                // caller retains its operation while that service releases CPU.
-                NativeProcessError::SupplySelected
-            } else {
-                NativeProcessError::Busy
-            }
-            .into(),
-        ))
+        Some(self.publish_deferred_selection(slot, window, carrick_el1_abi::NativeDemand::Backing))
     }
 
     fn copy(
@@ -1711,7 +1726,7 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
         bytes: &[u8],
     ) -> bool {
         let mut copy = crate::lifecycle::LinuxUserCopy(crate::file::ValidatedCopy {
-            task: self.task,
+            task: self.service.task,
             validator: &crate::file::HardwareValidator,
         });
         carrick_personality_linux::lifecycle::UserCopy::copy_out(
@@ -1789,17 +1804,9 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
                     .map_err(|_| NativeProcessError::Stale)?,
                 ))
             };
-            // SAFETY: the running carrier retains the fixed atomic portal
-            // slots until this native checkpoint finishes.
-            let slots = unsafe {
-                &*(carrick_el1_abi::EL1_MM_PORTAL_BASE as *const carrick_el1_abi::MmPortalSlots)
-            };
             let mut venue = NativeWriteVenue {
                 allow_backing: bytes.is_none(),
-                task: self.task,
-                slot: self.slot,
-                crossing: &self.crossing,
-                slots,
+                service: self,
                 prepared: carrick_el1::fault::HardwarePreparedResolver,
                 cow: crate::cow_resolver::HardwareCowResolver {
                     service_slot: Some(carrick_el1_abi::SlotId::new(self.slot.raw())),
@@ -3113,27 +3120,6 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         #[cfg(not(any(test, all(target_os = "none", target_arch = "aarch64"))))]
         {
             None
-        }
-    }
-    fn cancel_copyout_fault(&self, address: UserVa, sequence: NonZeroU64) {
-        #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-        {
-            // SAFETY: boot maps the initialized per-CPU portal slots at EL1_MM_PORTAL_BASE.
-            let slots = unsafe {
-                &*(carrick_el1_abi::EL1_MM_PORTAL_BASE as *const carrick_el1_abi::MmPortalSlots)
-            };
-            let Some(slot) = slots.grant(usize::from(self.slot.raw())) else {
-                return;
-            };
-            let mm = self.task.mm.key.load(Ordering::Acquire);
-            // Either kind of demand, exactly: a COW demand left published
-            // would refuse every later publication on this CPU (#2976).
-            let _ = address;
-            let _ = slot.withdraw_native_demand(mm, sequence.get());
-        }
-        #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
-        {
-            let _ = (address, sequence);
         }
     }
     fn copy_syscall_output(

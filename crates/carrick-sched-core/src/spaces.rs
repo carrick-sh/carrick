@@ -168,10 +168,9 @@ pub struct SpaceEntry {
     journal_tail: AtomicU64,
     journal: [JournalSlot; VMA_JOURNAL_ENTRIES],
     notifications: NotificationSource,
-    /// Fault selections of this MM bound into a parked request's reply and
-    /// not yet taken by the host or withdrawn by the ring (#3422). A fork of
-    /// the MM is not now while it is nonzero: it waits on the
-    /// `SpaceWaitCause::Selection` release every reply exit publishes.
+    /// Live fault selections of this MM, on a CPU lane or in a reply.
+    /// The fork gate reads this under the editor that admits new selections
+    /// and waits on the `Selection` release when the count is nonzero.
     bound_selections: AtomicU64,
 }
 
@@ -325,6 +324,18 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'a, C> {
     /// The slot of that address space in the table.
     pub fn index(&self) -> SpaceIndex {
         self.index
+    }
+
+    /// Count a selection before exposing it on the lane. The editor keeps
+    /// fork publication out until a failed publication has rolled back.
+    #[must_use]
+    pub fn publish_selection(&self, publish: impl FnOnce() -> bool) -> bool {
+        self.entry.bound_selections.fetch_add(1, Ordering::SeqCst);
+        if publish() {
+            return true;
+        }
+        self.entry.bound_selections.fetch_sub(1, Ordering::SeqCst);
+        false
     }
 
     pub fn mmap_next(&self) -> u64 {
@@ -1093,14 +1104,14 @@ impl AddressSpaces {
         NonZeroU64::new(self.entry(index).active_editor.load(Ordering::SeqCst))
     }
 
-    /// The MM's fault selections bound into a reply and not yet taken or
-    /// withdrawn (#3422): the fork gate's reading.
+    /// The MM's live fault selections on lanes and in replies.
+    /// The fork gate reads this count under the MM editor.
     pub fn bound_selections(&self, index: SpaceIndex) -> u64 {
         self.entry(index).bound_selections.load(Ordering::SeqCst)
     }
 
-    /// Count one selection of `mm` bound into its request's reply. `false`
-    /// when no live entry names `mm`: the bind must not proceed.
+    /// Count one selection of `mm` for fixtures that seed a live selection.
+    /// Production publishers use `SpaceEditor::publish_selection`.
     #[must_use]
     pub fn bind_selection(&self, mm: u64) -> bool {
         let Some(index) = self.find(mm) else {
@@ -1112,8 +1123,8 @@ impl AddressSpaces {
         true
     }
 
-    /// Uncount one bound selection of `mm` that left its reply. An MM no
-    /// longer published has no fork to release: `Ok`.
+    /// Uncount one selection of `mm` that left its lane or reply. An MM
+    /// no longer published has no fork to release.
     pub fn unbind_selection(&self, mm: u64) -> Result<(), UncountedSelection> {
         let Some(index) = self.find(mm) else {
             return Ok(());
