@@ -183,6 +183,7 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
 
     /// Probe once for a non-run borrow without blocking.
     #[must_use]
+    #[cfg(test)]
     pub fn try_borrow(&self) -> Option<SeatBorrow<'_, T, S>> {
         self.probe(false)
     }

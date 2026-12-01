@@ -73,6 +73,11 @@ MUTANTS = {
     # write_gpa keeps refusing a held borrow.
     "M6": [
         (
+            ARBITER,
+            "    #[cfg(test)]\n    pub fn try_borrow(&self) -> Option<SeatBorrow<'_, T, S>> {\n",
+            "    pub fn try_borrow(&self) -> Option<SeatBorrow<'_, T, S>> {\n",
+        ),
+        (
             FACADE,
             "    fn write_gpa(&self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {\n"
             "        self.stage2\n"
@@ -287,6 +292,53 @@ MUTANTS = {
             FACADE,
             "                    spent += report.blocks;\n",
             "                    spent += 0;\n",
+        )
+    ],
+
+    # #3409: dropping tenure.acquire() after a hand-off leaves tenure expired.
+    "M31": [
+        (
+            FACADE,
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n"
+            "                    self.tenure.acquire();\n"
+            "                }\n"
+            "                // The WFI retired.",
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n"
+            "                }\n"
+            "                // The WFI retired.",
+        )
+    ],
+    # #3409: dropping tenure.acquire() after a WFI park leaves pre-WFI tenure.
+    "M32": [
+        (
+            FACADE,
+            "                    self.seat.park(deadline);\n"
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n"
+            "                    self.tenure.acquire();\n",
+            "                    self.seat.park(deadline);\n"
+            "                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);\n",
+        )
+    ],
+    # #3409: a hand-off wrongly consumes one of max_quanta_per_exit.
+    "M33": [
+        (
+            FACADE,
+            "                Stop::Handoff => {\n"
+            "                    self.handoffs.handoffs += 1;\n",
+            "                Stop::Handoff => {\n"
+            "                    quanta += 1;\n"
+            "                    self.handoffs.handoffs += 1;\n",
+        )
+    ],
+    # #3409: forced hand-off stops emitting carrick:soft-handoff-forced.
+    "M34": [
+        (
+            FACADE,
+            "                        carrick_kernel::probes::soft_handoff_forced(\n"
+            "                            self.seat.mpidr,\n"
+            "                            u64::from(self.tenure.deferred()),\n"
+            "                        );\n",
+            "",
         )
     ],
 }
