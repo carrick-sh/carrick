@@ -424,7 +424,7 @@ pub(crate) use wait_wake::{
 };
 
 pub(crate) mod terminal;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use terminal::ForkCloseAttempt;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use terminal::ProcessExitClaim;
@@ -457,7 +457,7 @@ pub(crate) use lifecycle::install_hvpatch_process_failpoint;
 pub(in crate::vcpu_loop) use lifecycle::{
     HvpatchCloneBackendOps, HvpatchCloneThreadRequest, PersistentHvpatchCloneAttempt,
 };
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use lifecycle::{HvpatchProcessBackendOps, HvpatchProcessInventoryPreparation};
 
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -3747,6 +3747,12 @@ pub(crate) mod tests {
         pub(crate) injected_signals: Vec<(Option<i64>, Option<i64>, bool)>,
         // The frame-COW resolver (the HVF one refills the EL1 grant chain).
         pub(crate) frame_cow_fault: Option<FrameCowFault>,
+        pub(crate) in_process_fork: bool,
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "aarch64"),
+            expect(dead_code, reason = "read by the non-macOS test fork backend in binding.rs")
+        )]
+        pub(crate) owner_fork_wait_once: Option<carrick_el1_abi::PortalOwnerWait>,
     }
 
     pub(crate) type FrameCowFault =
@@ -4218,6 +4224,10 @@ pub(crate) mod tests {
         ) -> Result<(), TrapError> {
             self.installed_table_arena_sources += 1;
             Ok(())
+        }
+
+        fn supports_in_process_fork(&self) -> bool {
+            self.in_process_fork
         }
 
         fn take_guest_run_receipt_ns(&mut self) -> u64 {

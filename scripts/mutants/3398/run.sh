@@ -208,5 +208,14 @@ mutate OwnerForkWaitSkipsPhysicalSettle crates/carrick-aarch64/src/engine.rs car
                 return Err(error);
             }'
 
+# rv3398r2 P0-A: cpl0_anonymous host ignores state-5 prepared selection, settling COW instead.
+mutate HostIgnoresPreparedSelection crates/carrick-x86-cpl0-host/src/cpl0_anonymous.rs carrick-x86-cpl0-host \
+"prepared_fault_selection_serves_and_cancels_through_host_crossing" \
+'        let Some((generation, window)) = grant_slot
+            .pending_fault_selection(mm.get(), far)
+            .or_else(|| grant_slot.pending_prepared_fault_selection(mm.get(), far))' \
+'        let Some((generation, window)) = grant_slot
+            .pending_fault_selection(mm.get(), far)'
+
 echo "survivors: $survivors (log $LOG)"
 exit $survivors

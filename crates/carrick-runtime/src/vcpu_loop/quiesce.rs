@@ -17,12 +17,12 @@ use carrick_fatal::carrick_fatal;
 #[cfg(test)]
 use carrick_kernel::dispatch::mm_quiesce::PtPauseBudget;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 enum ForkMemoryAuthority<'a> {
     Setup(carrick_kernel::dispatch::mm_mutation::MmMutationGuard<'a>),
     Owner(carrick_kernel::dispatch::mm_mutation::OwnerMmTopologyGuard<'a>),
 }
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 impl ForkMemoryAuthority<'_> {
     fn host_alias_permit(&self) -> carrick_kernel::dispatch::mm_mutation::HostAliasPermit<'_> {
         match self {
@@ -51,7 +51,7 @@ impl ForkMemoryAuthority<'_> {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 enum PreparedHvpatchProcessMm {
     Copied(crate::hvpatch::PreparedStage1Mm),
     Shared {
@@ -64,7 +64,7 @@ enum PreparedHvpatchProcessMm {
     },
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 impl PreparedHvpatchProcessMm {
     fn binding(&self) -> carrick_kernel::kernel::MmBinding {
         match self {
@@ -486,7 +486,7 @@ impl Drop for ProcessForkCoordinator {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E>
 where
     E::SiblingSpec: 'static,
@@ -1709,10 +1709,14 @@ where
                 "child KernelState missing HVPatch runtime binding during task backend initialization: child_pid={child_pid}"
             )
         });
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let carrier_tasks = runtime.carrier_tasks(child_context.kernel());
+        #[cfg(all(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+        let carrier_tasks = ();
         let mut task_backend = ops
             .commit(
                 prepared_backend,
-                runtime.carrier_tasks(child_context.kernel()),
+                carrier_tasks,
             )
             .unwrap_or_else(|error| {
                 tracing::error!(child_pid, %error, "commit process child task backend");
@@ -1842,34 +1846,36 @@ where
                     );
                 });
         }
-        let mut logical = prepare_hvpatch_logical_job(HvpatchLogicalJobInput {
-            kernel: Arc::clone(&child_kernel),
-            state: child_state,
-            task_backend: ops.make_binding_state(task_backend),
-            context: child_context.retain_exact(),
-            cpu: task_state,
-            generation,
-            injected_lease,
-            bootstrap_process_child: Some(if is_external_exec {
-                ProcessChildBootstrap::ExternalControlExec { shares_mm }
-            } else {
-                ProcessChildBootstrap::GuestFork {
-                    shares_mm,
-                    child_settid: request
-                        .child_tid_addr
-                        .map(|address| (address, guest_child_pid)),
-                }
-            }),
-            bootstrap_thread_child: false,
-        })
-        .unwrap_or_else(|error| {
-            tracing::error!(child_pid, %error, "prepare process child logical job");
-            carrick_fatal!(
-                "vcpu_loop::logical_job",
-                "prepare process child logical job failed: child_pid={child_pid}, error={error}"
-            );
-        });
-        let (grant_thread, grant_generation) =
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let mut logical = prepare_hvpatch_logical_job(HvpatchLogicalJobInput {
+                kernel: Arc::clone(&child_kernel),
+                state: child_state,
+                task_backend: ops.make_binding_state(task_backend),
+                context: child_context.retain_exact(),
+                cpu: task_state,
+                generation,
+                injected_lease,
+                bootstrap_process_child: Some(if is_external_exec {
+                    ProcessChildBootstrap::ExternalControlExec { shares_mm }
+                } else {
+                    ProcessChildBootstrap::GuestFork {
+                        shares_mm,
+                        child_settid: request
+                            .child_tid_addr
+                            .map(|address| (address, guest_child_pid)),
+                    }
+                }),
+                bootstrap_thread_child: false,
+            })
+            .unwrap_or_else(|error| {
+                tracing::error!(child_pid, %error, "prepare process child logical job");
+                carrick_fatal!(
+                    "vcpu_loop::logical_job",
+                    "prepare process child logical job failed: child_pid={child_pid}, error={error}"
+                );
+            });
+            let (grant_thread, grant_generation) =
             control.current_submission_key().unwrap_or_else(|error| {
                 tracing::error!(child_pid, %error, "capture process-fork worker grant");
                 carrick_fatal!(
@@ -1877,49 +1883,49 @@ where
                     "capture process-fork worker grant failed: child_pid={child_pid}, error={error}"
                 );
             });
-        let shape = if is_external_exec || request.clone_parent {
-            executor::TaskSubmissionShape::PeerRoot {
-                grant: (grant_thread, grant_generation),
+            let shape = if is_external_exec || request.clone_parent {
+                executor::TaskSubmissionShape::PeerRoot {
+                    grant: (grant_thread, grant_generation),
+                }
+            } else {
+                executor::TaskSubmissionShape::Descendant {
+                    grant: (grant_thread, grant_generation),
+                }
+            };
+            let dormant = control
+                .prepare_hvpatch_submission(
+                    runtime.persistent_bindings(),
+                    shape,
+                    Arc::clone(child_context.thread()),
+                    generation,
+                    Arc::clone(&logical.binding),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::error!(child_pid, %error, "prepare dormant process child");
+                    carrick_fatal!(
+                        "vcpu_loop::dormant_child",
+                        "prepare dormant process child failed: child_pid={child_pid}, error={error}"
+                    );
+                });
+            child_kernel
+                .register_hvpatch_runtime_endpoint(Arc::clone(&child_kicker), child_platform_futex);
+            if let Err(error) = child_kernel.admit_external_exec(child_context.task().key()) {
+                return Err(ops.fail_stop(error));
             }
-        } else {
-            executor::TaskSubmissionShape::Descendant {
-                grant: (grant_thread, grant_generation),
+            if let Err(error) = check_hvpatch_process_failpoint(
+                parent_context.task(),
+                HvpatchProcessFailpoint::DormantHandle,
+            ) {
+                return Err(ops.fail_stop(error));
             }
-        };
-        let dormant = control
-            .prepare_hvpatch_submission(
-                runtime.persistent_bindings(),
-                shape,
-                Arc::clone(child_context.thread()),
-                generation,
-                Arc::clone(&logical.binding),
-            )
-            .unwrap_or_else(|error| {
-                tracing::error!(child_pid, %error, "prepare dormant process child");
+            let started = published.start_child().unwrap_or_else(|error| {
+                tracing::error!(child_pid, %error, "open process child start gate");
                 carrick_fatal!(
-                    "vcpu_loop::dormant_child",
-                    "prepare dormant process child failed: child_pid={child_pid}, error={error}"
+                    "kernel::start_gate",
+                    "open process child start gate failed: child_pid={child_pid}, error={error}"
                 );
             });
-        child_kernel
-            .register_hvpatch_runtime_endpoint(Arc::clone(&child_kicker), child_platform_futex);
-        if let Err(error) = child_kernel.admit_external_exec(child_context.task().key()) {
-            return Err(ops.fail_stop(error));
-        }
-        if let Err(error) = check_hvpatch_process_failpoint(
-            parent_context.task(),
-            HvpatchProcessFailpoint::DormantHandle,
-        ) {
-            return Err(ops.fail_stop(error));
-        }
-        let started = published.start_child().unwrap_or_else(|error| {
-            tracing::error!(child_pid, %error, "open process child start gate");
-            carrick_fatal!(
-                "kernel::start_gate",
-                "open process child start gate failed: child_pid={child_pid}, error={error}"
-            );
-        });
-        let start_gate = started
+            let start_gate = started
             .context()
             .thread()
             .take_opened_start_gate(generation)
@@ -1929,7 +1935,7 @@ where
                     "opened start gate missing from child thread: child_pid={child_pid}, gen={generation:?}"
                 )
             });
-        logical
+            logical
             .install_start_gate(start_gate)
             .unwrap_or_else(|error| {
                 tracing::error!(child_pid, %error, "install process child start proof");
@@ -1938,50 +1944,50 @@ where
                     "install process child start proof failed: child_pid={child_pid}, error={error}"
                 );
             });
-        let proof = logical.activation_proof().unwrap_or_else(|error| {
+            let proof = logical.activation_proof().unwrap_or_else(|error| {
             tracing::error!(child_pid, %error, "validate process child activation proof");
             carrick_fatal!(
                 "vcpu_loop::logical_job",
                 "validate process child activation proof failed: child_pid={child_pid}, error={error}"
             );
         });
-        if let Err(error) = check_hvpatch_process_failpoint(
-            parent_context.task(),
-            HvpatchProcessFailpoint::StartProof,
-        ) {
-            return Err(ops.fail_stop(error));
-        }
-        let member_publication = PersistentProcessMemberPublication::new(
-            child_threads.clone(),
-            &logical.terminal_settlement,
-        );
-        let (_, vfork_parent_wait) = started.into_parts();
-        let (scheduler, _) = runtime.continuation_services(child_context.kernel());
-        // The committed Kernel row is authoritative now, but a non-vfork
-        // child may run and exit as soon as `activate` publishes it to the
-        // scheduler. Snapshot and emit the fork lifecycle identity before that
-        // edge: forkstackstorm's `_exit` children otherwise legitimately win
-        // the race, making this required event disappear and leaking a warning
-        // into guest-visible conformance output.
-        child_process.trace_lifecycle(
-            carrick_observability::probes::HvpatchGuestLifecyclePhase::Fork,
-            child_tid,
-            0,
-        );
-        let activation = if vfork_parent_wait.is_some() {
-            Some(executor::PreparedVforkChildActivation::new(
-                dormant,
-                Arc::clone(&scheduler),
-                Arc::clone(child_context.thread()),
-                proof,
-                member_publication,
-                process_job_reservation,
-                logical.result.clone(),
-                logical.completion.clone(),
-                logical.process_retirement.clone(),
-            ))
-        } else {
-            dormant
+            if let Err(error) = check_hvpatch_process_failpoint(
+                parent_context.task(),
+                HvpatchProcessFailpoint::StartProof,
+            ) {
+                return Err(ops.fail_stop(error));
+            }
+            let member_publication = PersistentProcessMemberPublication::new(
+                child_threads.clone(),
+                &logical.terminal_settlement,
+            );
+            let (_, vfork_parent_wait) = started.into_parts();
+            let (scheduler, _) = runtime.continuation_services(child_context.kernel());
+            // The committed Kernel row is authoritative now, but a non-vfork
+            // child may run and exit as soon as `activate` publishes it to the
+            // scheduler. Snapshot and emit the fork lifecycle identity before that
+            // edge: forkstackstorm's `_exit` children otherwise legitimately win
+            // the race, making this required event disappear and leaking a warning
+            // into guest-visible conformance output.
+            child_process.trace_lifecycle(
+                carrick_observability::probes::HvpatchGuestLifecyclePhase::Fork,
+                child_tid,
+                0,
+            );
+            let activation = if vfork_parent_wait.is_some() {
+                Some(executor::PreparedVforkChildActivation::new(
+                    dormant,
+                    Arc::clone(&scheduler),
+                    Arc::clone(child_context.thread()),
+                    proof,
+                    member_publication,
+                    process_job_reservation,
+                    logical.result.clone(),
+                    logical.completion.clone(),
+                    logical.process_retirement.clone(),
+                ))
+            } else {
+                dormant
                 .activate(&scheduler, Arc::clone(child_context.thread()), proof)
                 .unwrap_or_else(|error| {
                     tracing::error!(child_pid, %error, "activate process child logical job");
@@ -1990,76 +1996,117 @@ where
                         "activate process child logical job failed: child_pid={child_pid}, error={error}"
                     );
                 });
-            member_publication.commit();
-            process_job_reservation.activate_with_process_retirement(
-                logical.result.clone(),
-                logical.completion.clone(),
-                logical.process_retirement.clone(),
-            )?;
-            if let Err(error) = check_hvpatch_process_failpoint(
-                parent_context.task(),
-                HvpatchProcessFailpoint::Activation,
-            ) {
-                return Err(ops.fail_stop(error));
-            }
-            None
-        };
-        process_fork_release.release();
-        // Publication is now authoritative and the child has its execution
-        // owner. Reopen clone admission and release the process-fork permit
-        // before a possible vfork parent wait: a sibling exec must be able to
-        // replace a vfork-suspended caller.
-        drop(fork_clone_admission);
-        drop(process_fork_admission);
-        carrick_kernel::event_ring::rec(carrick_kernel::event_ring::FORK, child_pid, 0, 0);
-        emit_fork_runtime_stage(
-            carrick_observability::probes::HvpatchForkRuntimeStagePhase::Publication,
-            fork_stage_started,
-            child_pid,
-        );
-        emit_fork_runtime_stage(
-            carrick_observability::probes::HvpatchForkRuntimeStagePhase::Total,
-            fork_total_started,
-            child_pid,
-        );
-        if let Some(wait) = vfork_parent_wait {
-            let current = parent_context
-                .task_binding()
-                .capture(self.linux_tid)
-                .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
-            self.service_kernel_context = Some(current.retain_exact());
-            let request = SyscallRequest::new(
-                220,
-                crate::compat::SyscallArgs([
-                    request.flags,
-                    request.child_stack,
-                    request.parent_tid_addr.unwrap_or(0),
-                    u64::from(request.exit_signal),
-                    request.child_tid_addr.unwrap_or(0),
-                    request.vfork.unwrap_or(0),
-                ]),
-            )
-            .with_guest_abi(<E::Arch as carrick_hal::GuestArch>::linux_guest_abi())
-            .with_current_guest_sp(ops.guest_sp(memory));
-            let activation = activation.unwrap_or_else(|| {
+                member_publication.commit();
+                process_job_reservation.activate_with_process_retirement(
+                    logical.result.clone(),
+                    logical.completion.clone(),
+                    logical.process_retirement.clone(),
+                )?;
+                if let Err(error) = check_hvpatch_process_failpoint(
+                    parent_context.task(),
+                    HvpatchProcessFailpoint::Activation,
+                ) {
+                    return Err(ops.fail_stop(error));
+                }
+                None
+            };
+            process_fork_release.release();
+            // Publication is now authoritative and the child has its execution
+            // owner. Reopen clone admission and release the process-fork permit
+            // before a possible vfork parent wait: a sibling exec must be able to
+            // replace a vfork-suspended caller.
+            drop(fork_clone_admission);
+            drop(process_fork_admission);
+            carrick_kernel::event_ring::rec(carrick_kernel::event_ring::FORK, child_pid, 0, 0);
+            emit_fork_runtime_stage(
+                carrick_observability::probes::HvpatchForkRuntimeStagePhase::Publication,
+                fork_stage_started,
+                child_pid,
+            );
+            emit_fork_runtime_stage(
+                carrick_observability::probes::HvpatchForkRuntimeStagePhase::Total,
+                fork_total_started,
+                child_pid,
+            );
+            if let Some(wait) = vfork_parent_wait {
+                let current = parent_context
+                    .task_binding()
+                    .capture(self.linux_tid)
+                    .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+                self.service_kernel_context = Some(current.retain_exact());
+                let request = SyscallRequest::new(
+                    220,
+                    crate::compat::SyscallArgs([
+                        request.flags,
+                        request.child_stack,
+                        request.parent_tid_addr.unwrap_or(0),
+                        u64::from(request.exit_signal),
+                        request.child_tid_addr.unwrap_or(0),
+                        request.vfork.unwrap_or(0),
+                    ]),
+                )
+                .with_guest_abi(<E::Arch as carrick_hal::GuestArch>::linux_guest_abi())
+                .with_current_guest_sp(ops.guest_sp(memory));
+                let activation = activation.unwrap_or_else(|| {
                 carrick_fatal!(
                     "vcpu_loop::vfork_suspension",
                     "missing child thread activation proof when constructing PreparedVforkSuspension: child_pid={child_pid}"
                 )
             });
-            return Ok(PreparedInProcessFork::SuspendVfork(
-                PreparedVforkSuspension {
-                    child_pid: guest_child_pid,
-                    request,
-                    child: child_key,
-                    wait,
-                    activation,
-                },
-            ));
+                return Ok(PreparedInProcessFork::SuspendVfork(
+                    PreparedVforkSuspension {
+                        child_pid: guest_child_pid,
+                        request,
+                        child: child_key,
+                        wait,
+                        activation,
+                    },
+                ));
+            }
+            Ok(PreparedInProcessFork::Complete(Some(i64::from(
+                guest_child_pid,
+            ))))
         }
-        Ok(PreparedInProcessFork::Complete(Some(i64::from(
-            guest_child_pid,
-        ))))
+        #[cfg(all(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+        {
+            let _ = runtime;
+            let _ = (
+                child_kernel,
+                child_state,
+                child_context,
+                child_threads,
+                child_process,
+                child_tid,
+                child_pid,
+                child_key,
+                child_kicker,
+                child_platform_futex,
+                generation,
+                shares_mm,
+                is_external_exec,
+                injected_lease,
+                task_backend,
+                task_state,
+                process_job_reservation,
+                control,
+                fork_stage_started,
+                fork_total_started,
+                memory,
+                ops,
+            );
+            let _ = published.start_child().unwrap_or_else(|error| {
+                carrick_fatal!(
+                    "kernel::start_gate",
+                    "open process child start gate failed: error={error}"
+                )
+            });
+            process_fork_release.release();
+            drop(fork_clone_admission);
+            drop(process_fork_admission);
+            Ok(PreparedInProcessFork::Complete(
+                (!is_external_exec).then_some(i64::from(guest_child_pid)),
+            ))
+        }
     }
 }
 
