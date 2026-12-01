@@ -91,6 +91,17 @@
 //! 12. `NoServeOnEntry`: a parked member re-enters and runs a block before
 //!     serving the revocation it owes: `no-write-to-code`.
 //!
+//! **Composition with [`crate::soft_pool`] (#3420).** `soft_smp` is the S1
+//! borrow-arbiter and cache-invalidation model: it owns `handoff-at-block-entry`
+//! (with `Q`, `CAP`, and exclusive-monitor deferral), `executor-fifo` (including
+//! host borrowers), `exclusive-progress`, `exclusive-atomicity`,
+//! `no-spurious-kick`, `no-write-to-code`, and `no-reclaim-under-execution`.
+//! The seat-per-thread lifecycle ops (`Clone`/`Materialize`,
+//! `seat-outlives-terminal`) remain here for S1's per-vCPU seat carrier; S3's
+//! fixed-pool seat lifecycle, EL1 placement/stealing, two-step host adoption,
+//! and carrier pool stop are owned by [`crate::soft_pool`], which also checks
+//! `handoff-at-block-entry` and `executor-fifo` on its own borrow transitions.
+//!
 //! **Which instance S1 builds.** S1 (per-vCPU seats) builds the one-executor
 //! instances: the seats are serialised on the stage-2 borrow, which is the
 //! executor here, and the hand-off at block entry is the borrow's release to
