@@ -2048,6 +2048,14 @@ impl VcpuKick for SoftKickHandle {
     }
 }
 
+impl SoftKickHandle {
+    /// Make `GIC_KICK_INTID` pending on this seat so the next guest entry
+    /// traps into EL1 even if EL0 is spinning without syscalls.
+    pub fn raise_kick_sgi(&self) {
+        self.seat.raise_sgi(carrick_el1_abi::GIC_KICK_INTID);
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl SoftKickHandle {
     /// The SGIs (one bit per INTID 0-15) other seats delivered to this seat
@@ -4506,7 +4514,7 @@ mod tests {
         let seat = Arc::new(SoftRunSeat::new(slot_mpidr(0)));
         stage2.arbiter.seat(&seat);
         let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_bridges(
-            crate::runner::refusing_soft_bridges(),
+            crate::runner::soft_bridges(),
         );
         let ctx = dispatcher.capture_one_task_context().expect("task context");
         let kernel = Arc::clone(ctx.kernel());

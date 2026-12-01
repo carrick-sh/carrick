@@ -123,6 +123,7 @@ pub mod pty_relay;
 pub mod run_result;
 pub mod run_state;
 pub(crate) mod seccomp;
+pub mod signal_ingress_producer;
 pub mod syslog;
 pub mod timer_personality;
 pub mod vdso_policy;

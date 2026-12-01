@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
+use carrick_abi::CanonicalNr;
 use carrick_abi::syscall::nr;
-use carrick_abi::{CanonicalNr, SigBlockMask, SigSet};
 use carrick_el1_abi::{
     Counters, CurrentTask, EL1_COUNTERS_BASE, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET,
     El1TaskId, IpcWindow, MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration,
@@ -26,8 +26,8 @@ use carrick_el1_abi::{
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
 use carrick_hal::{
-    GuestTimerBridge, HostSignalBridge, InGuestFlag, NO_PENDING_SIGNAL, PosixTimerSpec,
-    SyscallTrap, ThreadedEngine, TimerDelivery, TimerSpecNs, TrapError, VcpuRegistry,
+    GuestTimerBridge, InGuestFlag, PosixTimerSpec, SyscallTrap, ThreadedEngine, TimerDelivery,
+    TimerSpecNs, TrapError, VcpuRegistry,
 };
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
@@ -70,92 +70,49 @@ use carrick_vfs::rootfs::RootFs;
 use crate::HostBlockRunner;
 use crate::facade::{GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm, SoftRetainedMetadata};
 
-/// Fail-closed signal bridge for single-process soft-CPU bring-up before
-/// `#2645` wires guest signal delivery: passive pending queries report empty,
-/// and any attempt to publish or arm host signal delivery is counted and refused.
-#[derive(Default)]
-struct RefusingSoftSignalBridge {
-    refused_ops: AtomicU64,
-}
+/// Host signal glue for the soft AArch64 runner: binds `carrick-signal-linux`
+/// pending sets and pump wakeups without installing a host kick signal handler
+/// (the soft runner kicks via `SoftKickHandle`).
+pub struct SoftSignalGlue;
 
-impl HostSignalBridge for RefusingSoftSignalBridge {
-    fn has_unblocked_pending_for(&self, _tid: i32, _block_mask: SigBlockMask) -> bool {
-        false
+impl carrick_signal_linux::HostSignalGlue for SoftSignalGlue {
+    fn kick_signal() -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            libc::SIGRTMIN()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            30
+        }
     }
 
-    fn claim_pending_in_for(&self, _tid: i32, _eligible: SigSet) -> bool {
-        false
-    }
-
-    fn take_pending_for(&self, _tid: i32) -> i32 {
-        NO_PENDING_SIGNAL
-    }
-
-    fn take_pending_in_for(&self, _tid: i32, _wait_set: SigSet) -> i32 {
-        NO_PENDING_SIGNAL
-    }
-
-    fn publish_pending_for(&self, _tid: i32, _signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn publish_process_signal(&self, _signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn last_sender_for(&self, _signum: i32) -> i32 {
-        0
-    }
-
-    fn raise_for_self(&self, _signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn wake_all_waiters(&self) {}
-
-    fn ensure_host_handler(&self, _linux_signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn set_host_ignore(&self, _linux_signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn set_host_default(&self, _linux_signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn reset_routed_handlers_after_execve(&self, _ignored: SigSet) {}
-
-    fn xsig_enqueue(
-        &self,
-        _target_host_pid: i32,
-        _signum: i32,
-        _code: i32,
-        _sender_ns_pid: i32,
-        _sender_uid: u32,
-        _value: i64,
-        _target_ns_tid: i32,
-    ) -> bool {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-        false
-    }
-
-    fn xsig_nudge(&self, _target_host_pid: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn xsig_drain_for_self(&self) -> Vec<(i32, i32, i32, u32, i64, i32)> {
-        Vec::new()
-    }
-
-    fn host_to_linux_signum(&self, host_signum: i32) -> i32 {
+    fn host_to_linux(host_signum: i32) -> i32 {
         host_signum
     }
 
-    fn linux_to_host_signum(&self, linux_signum: i32) -> i32 {
+    fn linux_to_host(linux_signum: i32) -> i32 {
         linux_signum
     }
+
+    fn is_claimed(linux_signum: i32) -> bool {
+        matches!(
+            linux_signum,
+            carrick_abi::LINUX_SIGHUP
+                | carrick_abi::LINUX_SIGINT
+                | carrick_abi::LINUX_SIGQUIT
+                | carrick_abi::LINUX_SIGTERM
+                | carrick_abi::LINUX_SIGCHLD
+                | carrick_abi::LINUX_SIGPIPE
+        ) || linux_signum == Self::kick_signal()
+            || linux_signum == Self::nudge_signum()
+    }
+
+    fn poke() {
+        carrick_hal::signal_pump::poke();
+    }
+
+    fn install_kick_handler() {}
 }
 
 /// Fail-closed timer bridge for single-process soft-CPU bring-up: implements
@@ -232,9 +189,11 @@ impl GuestTimerBridge for RefusingSoftTimerBridge {
     }
 }
 
-pub(crate) fn refusing_soft_bridges() -> CarrierBridges {
+pub(crate) fn soft_bridges() -> CarrierBridges {
     CarrierBridges {
-        host_signal: Arc::new(RefusingSoftSignalBridge::default()),
+        host_signal: Arc::new(carrick_hal::host_signal_bridge::GenericHostSignalBridge::<
+            SoftSignalGlue,
+        >::new()),
         timers: Arc::new(RefusingSoftTimerBridge::default()),
     }
 }
@@ -1090,9 +1049,8 @@ where
     container
         .install_private_pid_ns()
         .map_err(|e| format!("soft root PID namespace: {e}"))?;
-    let mut dispatcher =
-        SyscallDispatcher::with_bridges_in_container(refusing_soft_bridges(), container)
-            .map_err(|e| format!("soft root bootstrap: {e}"))?;
+    let mut dispatcher = SyscallDispatcher::with_bridges_in_container(soft_bridges(), container)
+        .map_err(|e| format!("soft root bootstrap: {e}"))?;
     if let Some(root_dir) = config.rootfs_dir {
         let rootfs = RootFs::from_immutable_host_dir(root_dir).map_err(|e| {
             format!(
@@ -1296,6 +1254,11 @@ where
             Ok(())
         };
         drop(root_ctx);
+        let pump_kick = engine.kick_handle();
+        let _pump_wake =
+            carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(move || {
+                carrick_hal::VcpuKick::kick(&pump_kick);
+            }));
         let run = zone.and_then(|()| setup(&mut engine)).and_then(|()| {
             drive_single_process_syscalls(
                 &mut engine,
@@ -1424,6 +1387,8 @@ where
     let mut syscalls_dispatched = 0u64;
     let mut reply_census = Hvc2ReplyCensus::default();
     let mut syscall_turns = 0usize;
+    let mut external_signals =
+        carrick_kernel::signal_ingress_producer::HostSignalIngressProducer::new();
     // The frame inventory outlives the exiting task: hold the kernel so the
     // summary samples it after `exit_group` retires the task leader.
     let init_ctx = dispatcher
@@ -1460,6 +1425,8 @@ where
             pre_ctx.resources().files().id().raw(),
         );
 
+        publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
+
         let next = match zone.as_deref() {
             Some(zone) => {
                 let next = zone.run_guest(pre_ctx.thread(), || engine.next_syscall());
@@ -1470,6 +1437,7 @@ where
                         ));
                     }
                     syscall_turns += 1;
+                    publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
                     zone.serve_idle_exit(engine, dispatcher)?;
                     continue;
                 }
@@ -1714,6 +1682,32 @@ where
 /// default-ignore signals and `SIGCONT` (the process is never stopped) are
 /// discarded, terminating ones end the process, and a stop signal, which has
 /// no job control here, fails the run closed.
+fn publish_soft_host_signals<X>(
+    engine: &SoftAarch64Engine<X>,
+    dispatcher: &SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<(), String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    use carrick_kernel::signal_ingress_producer::{HostIngressStep, HostIngressTarget};
+
+    let Some(queue) = carrick_el1_abi::signal_ingress_host() else {
+        return Ok(());
+    };
+    let target = HostIngressTarget::from_context(context);
+    let host_signal = Arc::clone(&dispatcher.host_signal);
+    let step = external_signals
+        .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
+        .map_err(|error| format!("soft host signal ingress: {error:?}"))?;
+    if step == HostIngressStep::Published {
+        engine.kick_handle().raise_kick_sgi();
+    }
+    Ok(())
+}
+
 fn default_signal_death(
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
@@ -1786,5 +1780,62 @@ where
         counted_enosys,
         vmas,
         frame_inventory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_signal_linux::HostSignalGlue as _;
+
+    static SOFT_SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct SoftSignalGuard;
+
+    impl Drop for SoftSignalGuard {
+        fn drop(&mut self) {
+            carrick_signal_linux::clear_proc_pending();
+            carrick_signal_linux::clear_thread_pending();
+        }
+    }
+
+    #[test]
+    fn soft_bridges_deliver_host_sigterm_via_signal_linux() {
+        let _lock = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        carrick_signal_linux::clear_proc_pending();
+        carrick_signal_linux::clear_thread_pending();
+        let _guard = SoftSignalGuard;
+
+        let bridges = soft_bridges();
+        assert!(
+            !SoftSignalGlue::is_claimed(carrick_abi::LINUX_SIGKILL),
+            "SIGKILL is uncatchable and must not be claimed"
+        );
+        assert!(SoftSignalGlue::is_claimed(carrick_abi::LINUX_SIGTERM));
+
+        carrick_signal_linux::publish_process_signal(carrick_abi::LINUX_SIGTERM);
+        let event = bridges
+            .host_signal
+            .take_pending_event_for(1)
+            .expect("soft_bridges must drain host SIGTERM from carrick-signal-linux");
+        assert_eq!(event.signum, carrick_abi::LINUX_SIGTERM);
+    }
+
+    #[test]
+    fn soft_signal_glue_binds_pump_wake_without_refusal() {
+        let _lock = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        carrick_signal_linux::clear_proc_pending();
+        carrick_signal_linux::clear_thread_pending();
+        let _guard = SoftSignalGuard;
+
+        let _binding = carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(|| {}));
+        SoftSignalGlue::install_kick_handler();
+        SoftSignalGlue::poke();
+        assert_eq!(SoftSignalGlue::host_to_linux(15), 15);
+        assert_eq!(SoftSignalGlue::linux_to_host(15), 15);
     }
 }

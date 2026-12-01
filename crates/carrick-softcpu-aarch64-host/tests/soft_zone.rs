@@ -1292,4 +1292,101 @@ fn soft_root_ring_syscall_enters_the_process_once() {
             dispatch_delta + return_delta
         );
     }
+/// Host `SIGTERM` delivered through `carrick-signal-linux` + `SoftSignalGlue`
+/// interrupts a guest spinning in EL0, enters EL1 via `GIC_KICK_INTID`, runs
+/// the guest's `SIGTERM` handler, and lets the guest exit 0 (#3323, #3297).
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
+    let _carrier_lock = lock_soft_carrier_test();
+    const SIGTERM: u16 = 15;
+    const HANDLER_WORD: usize = 0x800 / 4;
+    const RESTORER_WORD: usize = 0xc00 / 4;
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGTERM, &action, NULL, 8)
+    code.push(movz(0, SIGTERM, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    // Spin in EL0 until the SIGTERM handler writes CAUGHT_OFFSET.
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    let loop_idx = code.len();
+    code.push(ldr(21, 9, 0));
+    // cbz x21, loop_idx (offset 0) or b.eq back: use cmp x21, #0; b.eq loop_idx
+    code.push(0xf100_02bf); // cmp x21, #0
+    let branch_idx = code.len();
+    let rel = (loop_idx as isize - branch_idx as isize) as i32;
+    let imm19 = ((rel as u32) & 0x7_ffff) << 5;
+    code.push(0x5400_0000 | imm19); // b.eq loop_idx
+    code.push(sub_imm(0, 21, u32::from(SIGTERM)));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+    // Handler: store x0 into CAUGHT_OFFSET, return to restorer.
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(0, 9, 0));
+    code.push(A64_RET);
+    code.resize(RESTORER_WORD, A64_NOP);
+    code.push(movz(8, NR_RT_SIGRETURN, 0));
+    code.push(A64_SVC_0);
+
+    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action)]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-spin");
+    config.el1_elf_override = Some(&el1);
+    let host_thread = Arc::new(Mutex::new(None));
+    let host_thread_in_setup = Arc::clone(&host_thread);
+    let run = run_single_process_with_executor_and_setup(
+        &config,
+        HostBlockRunner::new().expect("native arm64 block runner"),
+        move |_engine| {
+            *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
+                // Allow the guest to complete `rt_sigaction` and enter the EL0 spin.
+                std::thread::sleep(Duration::from_millis(50));
+                carrick_signal_linux::publish_process_signal(i32::from(SIGTERM));
+                carrick_hal::signal_pump::poke();
+            }));
+            Ok(())
+        },
+    )
+    .expect("spinning root must exit after host SIGTERM handler");
+    if let Some(thread) = host_thread.lock().unwrap().take() {
+        thread.join().expect("host sender thread joined");
+    }
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert_eq!(run.exit_code, 0, "SIGTERM handler must run and exit 0");
+}
+
+/// PID 1 with `SIG_DFL` ignores host `SIGTERM` (#3323, #3297).
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
+    let _carrier_lock = lock_soft_carrier_test();
+    const SIGTERM: i32 = 15;
+    let (run, _) = run(
+        &timed_wait_elf(Duration::from_millis(100)),
+        "/pid1-sigterm-dfl",
+        Some(Box::new(move || {
+            carrick_signal_linux::publish_process_signal(SIGTERM);
+            carrick_hal::signal_pump::poke();
+        })),
+    );
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert_eq!(
+        run.exit_code, LINUX_ETIMEDOUT,
+        "PID 1 SIG_DFL SIGTERM must be ignored so the timed wait expires cleanly"
+    );
 }
