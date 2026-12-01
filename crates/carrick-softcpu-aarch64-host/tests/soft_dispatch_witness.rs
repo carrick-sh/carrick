@@ -3505,6 +3505,16 @@ fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
         Some(baseline_free.load(Ordering::Acquire)),
         "reclaimed soft alias arena must return to its boot free-GPA cursor"
     );
+    let live_alias_inv: Vec<_> = run
+        .frame_inventory
+        .mappings
+        .iter()
+        .filter(|m| m.gpa.raw() >= carrick_softcpu_aarch64_host::SOFT_ALIAS_GPA_BASE)
+        .collect();
+    assert!(
+        live_alias_inv.is_empty(),
+        "reclaimed host aliases must also retire their kernel frame-inventory records, got {live_alias_inv:?}"
+    );
 }
 
 /// Regression witness for #3309: trimming a host alias must release the retired
@@ -3561,6 +3571,22 @@ fn soft_host_alias_partial_unmap_frees_retired_slice_while_survivor_lives() {
             - baseline_occupied.load(Ordering::Acquire),
         ITERATIONS * GUEST_PAGE_BYTES,
         "trimmed host aliases must keep only their surviving 4 KiB pages in stage 2"
+    );
+    let live_alias_inv: Vec<_> = run
+        .frame_inventory
+        .mappings
+        .iter()
+        .filter(|m| m.gpa.raw() >= carrick_softcpu_aarch64_host::SOFT_ALIAS_GPA_BASE)
+        .collect();
+    assert_eq!(
+        live_alias_inv.len() as u64,
+        ITERATIONS,
+        "each surviving 4 KiB slice must have one exact kernel frame-inventory record"
+    );
+    assert_eq!(
+        live_alias_inv.iter().map(|m| m.length.raw()).sum::<u64>(),
+        ITERATIONS * GUEST_PAGE_BYTES,
+        "kernel frame-inventory must match the trimmed 4 KiB survivor lengths"
     );
 }
 
@@ -3639,5 +3665,23 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
             .host_ptr(alias_gpa + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
             .is_none(),
         "punched middle page must be unmapped in stage 2, not only stage 1"
+    );
+    let live_alias_inv: Vec<_> = run
+        .frame_inventory
+        .mappings
+        .iter()
+        .filter(|m| m.gpa.raw() >= carrick_softcpu_aarch64_host::SOFT_ALIAS_GPA_BASE)
+        .collect();
+    assert_eq!(
+        live_alias_inv.len(),
+        2,
+        "middle-punched 3-page alias must split into 2 live kernel frame-inventory records, got {live_alias_inv:?}"
+    );
+    assert!(
+        live_alias_inv
+            .iter()
+            .all(|m| m.length.raw() == GUEST_PAGE_BYTES
+                && m.gpa.raw() != alias_gpa + GUEST_PAGE_BYTES),
+        "neither surviving frame-inventory record may cover the punched middle page, got {live_alias_inv:?}"
     );
 }
