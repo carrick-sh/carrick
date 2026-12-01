@@ -135,6 +135,7 @@ pub(super) enum Mutant {
     BorrowSkipsFifo,
     TakeReschedNoKick,
     StealPicksCancelled,
+    LeaveGuestSkipsScanEnrol,
 }
 crate::mutants!(Mutant {
     ReschedBeforeEnqueue,
@@ -156,6 +157,7 @@ crate::mutants!(Mutant {
     BorrowSkipsFifo,
     TakeReschedNoKick,
     StealPicksCancelled,
+    LeaveGuestSkipsScanEnrol,
 });
 
 use crate::Mutant as _;
@@ -253,8 +255,11 @@ pub(super) struct Seat {
     request: bool,
     /// It ran a step since it took the borrow.
     ran: bool,
-    /// Host set `owe_resched` after `AdoptBusy`; `TakeResched` consumes it.
+    /// Host set `owe_resched` after `AdoptBusy` or `owe_scan_passes`; `TakeResched` consumes it.
     resched_owed: bool,
+    /// Idle scanner enrolled on a peer's queue (`slot_lock_or_enrol_scan`);
+    /// `leave_guest` (`PickAdopt`) delivers `owe_scan_passes` to wake it.
+    scan_enrolled: bool,
 }
 
 impl Seat {
@@ -267,6 +272,7 @@ impl Seat {
             request: false,
             ran: false,
             resched_owed: false,
+            scan_enrolled: false,
         }
     }
 }
@@ -494,8 +500,8 @@ const EXEC_BOUND: SoftPool = SoftPool {
     programs: [
         &[
             Step::CloneEnqueueHomed(2),
-            Step::CloneEnqueueExecBound(1),
             Step::CloneResched,
+            Step::CloneEnqueueExecBound(1),
             Step::Join(1),
             Step::Join(2),
             Step::ExitGroup,
@@ -571,30 +577,6 @@ impl SoftPool {
 
     fn work_visible_for(&self, s: &World, who: usize) -> bool {
         self.find_pickable(s, who).is_some()
-    }
-
-    /// Pickable work whose presence guarantees a peer wake if `who` is parked.
-    /// Excludes non-`Born` `executor_bound` tasks left on a peer's `Adopting`
-    /// slot: `leave_guest` does not unconditionally kick parked peers, and the
-    /// victim itself returns to run them (while an awake peer may still steal).
-    fn guaranteed_work_for(&self, s: &World, who: usize) -> bool {
-        for off in 0..self.seats {
-            let slot = (who + off) % self.seats;
-            for entry in &s.queues[slot] {
-                let Some(task) = *entry else {
-                    break;
-                };
-                if !Self::pickable_from(s, who, slot, task) {
-                    continue;
-                }
-                let rec = &s.tasks[task as usize];
-                if slot != who && rec.executor_bound && rec.state != TaskState::Born {
-                    continue;
-                }
-                return true;
-            }
-        }
-        false
     }
 
     fn push(s: &mut World, slot: usize, task: u8) {
@@ -717,7 +699,9 @@ impl SoftPool {
                         TaskState::Born
                     };
                     self.enqueue(s, who, child, initial_state, false, ledger)?;
-                    s.owed = true;
+                    if !matches!(step, Step::CloneEnqueueExecBound(_)) {
+                        s.owed = true;
+                    }
                 }
             }
             Step::CloneResched => {
@@ -1012,6 +996,17 @@ impl SoftPool {
                 Self::release(s, who, ledger)?;
                 s.seats[who].lane = Lane::Adopting;
                 Self::publish(s, SPACE, ledger)?;
+                if !mutant::is(Mutant::LeaveGuestSkipsScanEnrol) {
+                    for (other, &kick_wait) in KICK.iter().enumerate().take(self.seats) {
+                        if other != who && s.seats[other].scan_enrolled {
+                            s.seats[other].scan_enrolled = false;
+                            s.seats[other].resched_owed = true;
+                            if s.seats[other].lane == Lane::Parked {
+                                Self::publish(s, kick_wait, ledger)?;
+                            }
+                        }
+                    }
+                }
                 Class::Done
             }
             Act::Adopt(who) => {
@@ -1070,8 +1065,10 @@ impl SoftPool {
                         s.seats[dest].lane,
                         Lane::Holding | Lane::NeedBorrow | Lane::Parked
                     );
-                    if resched && !mutant::is(Mutant::AdoptBusyDropsResched) {
-                        s.seats[dest].resched_owed = true;
+                    if resched {
+                        if !mutant::is(Mutant::AdoptBusyDropsResched) {
+                            s.seats[dest].resched_owed = true;
+                        }
                         if s.seats[dest].lane == Lane::Parked {
                             // `deliver_placement` kicks the sleeping WFI vCPU so
                             // it wakes to consume `take_resched(dest)`.
@@ -1116,12 +1113,17 @@ impl SoftPool {
                 {
                     s.seats[who].idle = false;
                     s.seats[who].kick = false;
+                    s.seats[who].scan_enrolled = false;
                     if s.holder != Some(who as u8) {
                         Self::want_borrow(s, who);
                     } else {
                         s.seats[who].lane = Lane::Holding;
                     }
                 } else {
+                    let peer_in_guest = (0..self.seats).any(|other| {
+                        other != who && !matches!(s.seats[other].lane, Lane::Adopting | Lane::Left)
+                    });
+                    s.seats[who].scan_enrolled = peer_in_guest;
                     s.seats[who].lane = Lane::Parked;
                 }
                 Class::Done
@@ -1132,6 +1134,7 @@ impl SoftPool {
                 }
                 s.seats[who].kick = false;
                 s.seats[who].idle = false;
+                s.seats[who].scan_enrolled = false;
                 if s.holder == Some(who as u8) {
                     s.seats[who].lane = Lane::Holding;
                 } else {
@@ -1310,9 +1313,7 @@ impl Protocol for SoftPool {
             && s.terminal == Terminal::Live
             && !resched_in_flight
             && (0..self.seats).any(|who| {
-                seats[who].lane == Lane::Parked
-                    && !seats[who].kick
-                    && self.guaranteed_work_for(s, who)
+                seats[who].lane == Lane::Parked && !seats[who].kick && self.work_visible_for(s, who)
             })
         {
             return Err(Violation::IdleSeatBesideWork);
@@ -1458,6 +1459,14 @@ impl Protocol for SoftPool {
         }
         if self.name == "exec-bound"
             && seats[0].lane == Lane::Adopting
+            && seats[1].lane == Lane::Parked
+            && seats[1].resched_owed
+            && !seats[1].kick
+        {
+            coverage.note("a scan-enrolled peer woke on leave_guest");
+        }
+        if self.name == "exec-bound"
+            && seats[0].lane == Lane::Adopting
             && seats[1].lane == Lane::Adopting
             && seats[1].task == Some(1)
             && s.tasks[1].executor_bound
@@ -1516,6 +1525,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
         "steal_from skipped a cancelled queued record",
         "a homed record stayed on its home slot while a peer idled",
         "an executor-bound record stayed with an in-guest victim",
+        "a scan-enrolled peer woke on leave_guest",
         "an executor-bound record was stolen once its victim stopped",
     ] {
         assert!(coverage.has(shape), "missing coverage: {shape}");
@@ -1525,7 +1535,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 8] = [24_720, 648, 676, 2_021, 125, 178_111, 5_913, 44_191];
+const STATES: [usize; 8] = [25_776, 648, 676, 2_157, 125, 185_527, 19_393, 149_876];
 
 #[test]
 fn each_soft_pool_mutant_dies_on_its_invariant() {
@@ -1625,6 +1635,11 @@ fn each_soft_pool_mutant_dies_on_its_invariant() {
             Mutant::StealPicksCancelled.name(),
             InvariantId::Protocol("space-outlives-terminal"),
         ),
+        (
+            Mutant::LeaveGuestSkipsScanEnrol,
+            Mutant::LeaveGuestSkipsScanEnrol.name(),
+            InvariantId::Protocol("idle-seat-beside-work"),
+        ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
     let found = mutants_killed(&cases, |which| {
@@ -1641,6 +1656,7 @@ fn each_soft_pool_mutant_dies_on_its_invariant() {
             Mutant::AdoptAfterTerminal
             | Mutant::ExitGroupSkipsQueued
             | Mutant::StealPicksCancelled => &GROUP,
+            Mutant::LeaveGuestSkipsScanEnrol => &EXEC_BOUND,
             _ => &JOIN,
         };
         mutant::with(which, || explore(instance, Bound::depth(DEPTH)))
