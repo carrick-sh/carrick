@@ -51,7 +51,7 @@ for m in "${mutants[@]}"; do
     fi
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
-    (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib classify_hvc_syndrome_matches_canonical_immediates_and_exit_class hvc_immediates_classify_canonically) > "$log" 2>&1
+    (cd "$repo" && cargo test --locked -p carrick-aarch64 --lib -- classify_hvc_syndrome_matches_canonical_immediates_and_exit_class hvc_immediates_classify_canonically) > "$log" 2>&1
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
         echo "$m KILLED ($(grep -c '\.\.\. FAILED$' "$log") failed)"
