@@ -3050,3 +3050,594 @@ fn soft_reservation_backing_retains_the_carrier_region_past_its_engine() {
         "the retained reservation table is readable past the engine"
     );
 }
+
+#[derive(Clone, Copy)]
+enum PartialAliasCase {
+    /// Loop `iterations` times: `mmap(HIGH_HINT, chunk)` MAP_SHARED|MAP_ANONYMOUS,
+    /// `munmap` first half, `munmap` second half.
+    SplitThenFull { chunk: u64, iterations: u64 },
+    /// Loop `iterations` times: `mmap(HIGH_BASE + i * 4K, chunk)`, store sentinel at
+    /// page 0, `munmap(va + 4K, chunk - 4K)`, load back page 0 and verify sentinel.
+    /// After the loop, verify iteration 0's survivor still reads its sentinel.
+    KeepFirstPageLoop { chunk: u64, iterations: u64 },
+    /// Map 3 pages at high hint, store sentinels to pages 0, 1, 2, `munmap` middle
+    /// page 1, verify pages 0 and 2 still read their sentinels, then load page 1
+    /// (must fault with SEGV_MAPERR).
+    MiddleHoleFault,
+}
+
+struct PartialAliasExecutor {
+    mailbox: Arc<AtomicPtr<Aarch64SyscallMailbox>>,
+    case: PartialAliasCase,
+    high_base: u64,
+    iter: u64,
+    phase: u64,
+    current_va: u64,
+    next_seq: u64,
+}
+
+struct PartialAliasSpawner {
+    mailbox: Arc<AtomicPtr<Aarch64SyscallMailbox>>,
+    case: PartialAliasCase,
+    high_base: u64,
+}
+
+impl PartialAliasExecutor {
+    fn publish_mailbox_request(&mut self, cpu: &CpuState) -> Result<(), String> {
+        let ptr = self.mailbox.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return Err("mailbox pointer was not bound before HVC #2".to_owned());
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        // SAFETY: `ptr` points to the stage-2 `Aarch64SyscallMailbox` slot.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*ptr).sequence, seq);
+            core::ptr::write_volatile(&raw mut (*ptr).trap_kind, MailboxTrapKind::Syscall.raw());
+            core::ptr::write_volatile(&raw mut (*ptr).native_nr, rx(cpu, 8));
+            core::ptr::write_volatile(
+                &raw mut (*ptr).args,
+                [
+                    rx(cpu, 0),
+                    rx(cpu, 1),
+                    rx(cpu, 2),
+                    rx(cpu, 3),
+                    rx(cpu, 4),
+                    rx(cpu, 5),
+                ],
+            );
+            core::ptr::write_volatile(&raw mut (*ptr).resume_pc, cpu.el1.elr.0);
+            core::ptr::write_volatile(&raw mut (*ptr).spsr, cpu.el1.spsr.0);
+            core::ptr::write_volatile(&raw mut (*ptr).fp, rx(cpu, 29));
+            core::ptr::write_volatile(&raw mut (*ptr).lr, rx(cpu, 30));
+            core::ptr::write_volatile(&raw mut (*ptr).sp, cpu.sp_el0.0);
+            core::ptr::write_volatile(&raw mut (*ptr).esr, cpu.el1.esr.0);
+            (*ptr)
+                .state
+                .store(MailboxState::RequestReady.raw(), Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn consume_mailbox_response(&self, cpu: &mut CpuState) -> Result<(), String> {
+        let ptr = self.mailbox.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return Err("mailbox pointer was not bound on ERET".to_owned());
+        }
+        // SAFETY: `ptr` points to the stage-2 `Aarch64SyscallMailbox` slot.
+        unsafe {
+            let state = (*ptr).state.load(Ordering::Acquire);
+            if state == MailboxState::Idle.raw() {
+                return Ok(());
+            }
+            if state != MailboxState::ResponseReady.raw() {
+                return Err(format!("expected ResponseReady (2) on ERET, got {state}"));
+            }
+            let retval = core::ptr::read_volatile(&raw const (*ptr).return_value);
+            wx(cpu, 0, retval);
+            (*ptr)
+                .state
+                .store(MailboxState::Idle.raw(), Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl ExecuteBlock for PartialAliasExecutor {
+    type Error = String;
+    type Code = ();
+
+    fn prepare(&mut self, _block: &TranslatedBlock) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        block: &TranslatedBlock,
+        _code: &(),
+        cpu: &mut CpuState,
+    ) -> Result<usize, Self::Error> {
+        if cpu.pstate.el == ExceptionLevel::El0 {
+            let x0 = rx(cpu, 0);
+            match self.case {
+                PartialAliasCase::SplitThenFull { chunk, iterations } if cpu.pc.0 == CODE_VA => {
+                    // Program words:
+                    // 0: svc #0 (mmap / munmap / exit_group)
+                    // 1: b .-4
+                    let half = chunk / 2;
+                    match self.phase {
+                        0 => {
+                            if self.iter > 0 && x0 != 0 {
+                                return Err(format!(
+                                    "iter {} second-half munmap failed: {}",
+                                    self.iter - 1,
+                                    x0 as i64
+                                ));
+                            }
+                            if self.iter >= iterations {
+                                ScriptedHvc2Executor::set_call(
+                                    cpu,
+                                    NR_EXIT_GROUP,
+                                    [0, 0, 0, 0, 0, 0],
+                                );
+                                self.phase = 3;
+                            } else {
+                                ScriptedHvc2Executor::set_call(
+                                    cpu,
+                                    NR_MMAP,
+                                    [
+                                        self.high_base,
+                                        chunk,
+                                        PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_ANONYMOUS,
+                                        u64::MAX,
+                                        0,
+                                    ],
+                                );
+                                self.phase = 1;
+                            }
+                        }
+                        1 => {
+                            if (x0 as i64) < 0 || !x0.is_multiple_of(GUEST_PAGE_BYTES) {
+                                return Err(format!(
+                                    "iter {} mmap({chunk:#x}) failed: {}",
+                                    self.iter, x0 as i64
+                                ));
+                            }
+                            self.current_va = x0;
+                            ScriptedHvc2Executor::set_call(
+                                cpu,
+                                NR_MUNMAP,
+                                [self.current_va, half, 0, 0, 0, 0],
+                            );
+                            self.phase = 2;
+                        }
+                        2 => {
+                            if x0 != 0 {
+                                return Err(format!(
+                                    "iter {} first-half munmap failed: {}",
+                                    self.iter, x0 as i64
+                                ));
+                            }
+                            ScriptedHvc2Executor::set_call(
+                                cpu,
+                                NR_MUNMAP,
+                                [self.current_va + half, half, 0, 0, 0, 0],
+                            );
+                            self.iter += 1;
+                            self.phase = 0;
+                        }
+                        other => return Err(format!("unexpected phase {other}")),
+                    }
+                }
+                PartialAliasCase::SplitThenFull { .. } => {}
+                PartialAliasCase::KeepFirstPageLoop { chunk, iterations } => {
+                    // Program words:
+                    // 0: svc #0 (mmap)
+                    // 1: str x2, [x1]
+                    // 2: svc #0 (munmap tail)
+                    // 3: ldr x3, [x1]
+                    // 4: ldr x4, [x5]
+                    // 5: b .-20 (loop back to word 0)
+                    let step = (cpu.pc.0 - CODE_VA) / 4;
+                    match step {
+                        0 => {
+                            if self.iter > 0 {
+                                let prev = self.iter - 1;
+                                let expected_cur = 0xA11A_5000_0000_0000u64 | prev;
+                                if rx(cpu, 3) != expected_cur {
+                                    return Err(format!(
+                                        "iter {prev} survivor load mismatch: got {:#x}, want {expected_cur:#x}",
+                                        rx(cpu, 3)
+                                    ));
+                                }
+                                let expected_first = 0xA11A_5000_0000_0000u64;
+                                if rx(cpu, 4) != expected_first {
+                                    return Err(format!(
+                                        "iter {prev} first survivor load mismatch: got {:#x}, want {expected_first:#x}",
+                                        rx(cpu, 4)
+                                    ));
+                                }
+                            }
+                            if self.iter >= iterations {
+                                ScriptedHvc2Executor::set_call(
+                                    cpu,
+                                    NR_EXIT_GROUP,
+                                    [0, 0, 0, 0, 0, 0],
+                                );
+                            } else {
+                                let hint = self.high_base + self.iter * GUEST_PAGE_BYTES;
+                                ScriptedHvc2Executor::set_call(
+                                    cpu,
+                                    NR_MMAP,
+                                    [
+                                        hint,
+                                        chunk,
+                                        PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                                        u64::MAX,
+                                        0,
+                                    ],
+                                );
+                            }
+                        }
+                        1 => {
+                            let expected_va = self.high_base + self.iter * GUEST_PAGE_BYTES;
+                            if x0 != expected_va {
+                                return Err(format!(
+                                    "iter {} mmap({expected_va:#x}, {chunk:#x}) failed: {x0:#x} ({})",
+                                    self.iter, x0 as i64
+                                ));
+                            }
+                            self.current_va = x0;
+                            wx(cpu, 1, x0);
+                            wx(cpu, 2, 0xA11A_5000_0000_0000u64 | self.iter);
+                        }
+                        2 => {
+                            ScriptedHvc2Executor::set_call(
+                                cpu,
+                                NR_MUNMAP,
+                                [
+                                    self.current_va + GUEST_PAGE_BYTES,
+                                    chunk - GUEST_PAGE_BYTES,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ],
+                            );
+                        }
+                        3 => {
+                            if x0 != 0 {
+                                return Err(format!(
+                                    "iter {} tail munmap failed: {}",
+                                    self.iter, x0 as i64
+                                ));
+                            }
+                            wx(cpu, 1, self.current_va);
+                        }
+                        4 => {
+                            wx(cpu, 5, self.high_base);
+                            self.iter += 1;
+                        }
+                        5 => {}
+                        other => return Err(format!("unexpected step {other}")),
+                    }
+                }
+                PartialAliasCase::MiddleHoleFault => {
+                    // Program words:
+                    // 0: svc #0 (mmap 3 pages)
+                    // 1: str x2, [x1] (page 0)
+                    // 2: str x2, [x1] (page 1)
+                    // 3: str x2, [x1] (page 2)
+                    // 4: svc #0 (munmap page 1)
+                    // 5: ldr x3, [x1] (page 0)
+                    // 6: ldr x4, [x1] (page 2)
+                    // 7: ldr x3, [x1] (page 1 -> must fault SEGV_MAPERR)
+                    // 8: svc #0 (exit_group)
+                    let step = (cpu.pc.0 - CODE_VA) / 4;
+                    match step {
+                        0 => ScriptedHvc2Executor::set_call(
+                            cpu,
+                            NR_MMAP,
+                            [
+                                self.high_base,
+                                3 * GUEST_PAGE_BYTES,
+                                PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                                u64::MAX,
+                                0,
+                            ],
+                        ),
+                        1 => {
+                            if x0 != self.high_base {
+                                return Err(format!("mmap 3 pages failed: {x0:#x}"));
+                            }
+                            self.current_va = x0;
+                            wx(cpu, 1, x0);
+                            wx(cpu, 2, 0x1111_2222_3333_4444);
+                        }
+                        2 => {
+                            wx(cpu, 1, self.current_va + GUEST_PAGE_BYTES);
+                            wx(cpu, 2, 0x5555_6666_7777_8888);
+                        }
+                        3 => {
+                            wx(cpu, 1, self.current_va + 2 * GUEST_PAGE_BYTES);
+                            wx(cpu, 2, 0x9999_AAAA_BBBB_CCCC);
+                        }
+                        4 => ScriptedHvc2Executor::set_call(
+                            cpu,
+                            NR_MUNMAP,
+                            [
+                                self.current_va + GUEST_PAGE_BYTES,
+                                GUEST_PAGE_BYTES,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ],
+                        ),
+                        5 => {
+                            if x0 != 0 {
+                                return Err(format!("middle munmap failed: {}", x0 as i64));
+                            }
+                            wx(cpu, 1, self.current_va);
+                        }
+                        6 => {
+                            if rx(cpu, 3) != 0x1111_2222_3333_4444 {
+                                return Err(format!("page 0 mismatch: {:#x}", rx(cpu, 3)));
+                            }
+                            wx(cpu, 1, self.current_va + 2 * GUEST_PAGE_BYTES);
+                        }
+                        7 => {
+                            if rx(cpu, 4) != 0x9999_AAAA_BBBB_CCCC {
+                                return Err(format!("page 2 mismatch: {:#x}", rx(cpu, 4)));
+                            }
+                            wx(cpu, 1, self.current_va + GUEST_PAGE_BYTES);
+                        }
+                        other => {
+                            return Err(format!(
+                                "guest must fault at step 7, not reach step {other}"
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if cpu.pstate.el == ExceptionLevel::El1 {
+            if cpu.pc.0 == LINUX_EL1_VECTORS_BASE + 0x400 {
+                if carrick_hal::aarch64::is_aarch64_svc_exception(cpu.el1.esr.0) {
+                    self.publish_mailbox_request(cpu)?;
+                }
+            } else if cpu.pc.0 == LINUX_EL1_VECTORS_BASE + 0x404 {
+                self.consume_mailbox_response(cpu)?;
+            }
+        }
+        match block.terminator() {
+            Terminator::Handler(idx) | Terminator::Jump(idx) | Terminator::Fallthrough(idx) => {
+                Ok(idx)
+            }
+            Terminator::Conditional { .. } => Err("unexpected conditional terminator".to_owned()),
+        }
+    }
+}
+
+impl SpawnExecutor for PartialAliasExecutor {
+    type Spawner = PartialAliasSpawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        PartialAliasSpawner {
+            mailbox: Arc::clone(&self.mailbox),
+            case: self.case,
+            high_base: self.high_base,
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            mailbox: Arc::clone(&spawner.mailbox),
+            case: spawner.case,
+            high_base: spawner.high_base,
+            iter: 0,
+            phase: 0,
+            current_va: 0,
+            next_seq: 1,
+        })
+    }
+}
+
+/// Regression witness for #3309: repeated `mmap` + partial `munmap` + tail `munmap`
+/// cycles on the soft carrier must reclaim stage-2 alias GPA extents so looping past
+/// the bounded soft alias arena (`SOFT_ALIAS_GPA_LIMIT - SOFT_ALIAS_GPA_BASE`) keeps
+/// succeeding, as on Linux.
+#[test]
+fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
+    let _test_guard = lock_soft_carrier_test();
+    const CHUNK: u64 = 64 * 1024 * 1024;
+    const ITERATIONS: u64 = 8;
+    const HIGH_HINT: u64 = 0x4000_0000_0000;
+
+    let code_words = [A64_SVC_0, A64_B_BACK_1];
+    let elf = build_witness_elf(&code_words, &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = PartialAliasExecutor {
+        mailbox: Arc::clone(&mailbox),
+        case: PartialAliasCase::SplitThenFull {
+            chunk: CHUNK,
+            iterations: ITERATIONS,
+        },
+        high_base: HIGH_HINT,
+        iter: 0,
+        phase: 0,
+        current_va: 0,
+        next_seq: 1,
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/alias-partial-unmap-arena");
+    let baseline_occupied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let baseline_free = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let occ_for_setup = Arc::clone(&baseline_occupied);
+    let free_for_setup = Arc::clone(&baseline_free);
+    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+        occ_for_setup.store(
+            engine.backend().alias_arena_occupied_bytes(),
+            Ordering::Release,
+        );
+        free_for_setup.store(
+            engine
+                .backend()
+                .alias_arena_free_gpa(CHUNK)
+                .ok_or_else(|| "no free GPA in soft alias arena at boot".to_owned())?,
+            Ordering::Release,
+        );
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("repeated map + partial-unmap cycles past soft alias arena must succeed");
+
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(
+        run.engine.backend().alias_arena_occupied_bytes()
+            - baseline_occupied.load(Ordering::Acquire),
+        0,
+        "all partially and then fully unmapped host aliases must vacate the soft alias arena"
+    );
+    assert_eq!(
+        run.engine.backend().alias_arena_free_gpa(CHUNK),
+        Some(baseline_free.load(Ordering::Acquire)),
+        "reclaimed soft alias arena must return to its boot free-GPA cursor"
+    );
+}
+
+/// Regression witness for #3309: trimming a host alias must release the retired
+/// sub-extent immediately even while a live slice of that alias remains mapped,
+/// preserving the live slice's contents across the split.
+#[test]
+fn soft_host_alias_partial_unmap_frees_retired_slice_while_survivor_lives() {
+    let _test_guard = lock_soft_carrier_test();
+    const CHUNK: u64 = 64 * 1024 * 1024;
+    const ITERATIONS: u64 = 8;
+    const HIGH_BASE: u64 = 0x4000_0000_0000;
+    // ldr x4, [x5] -> 0xf940_00a4; b .-20 -> 0x17ff_fffb
+    const A64_LDR_X4_X5: u32 = 0xf940_00a4;
+    const A64_B_BACK_5: u32 = 0x17ff_fffb;
+
+    let code_words = [
+        A64_SVC_0,
+        A64_STR_X2_X1,
+        A64_SVC_0,
+        A64_LDR_X3_X1,
+        A64_LDR_X4_X5,
+        A64_B_BACK_5,
+    ];
+    let elf = build_witness_elf(&code_words, &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = PartialAliasExecutor {
+        mailbox: Arc::clone(&mailbox),
+        case: PartialAliasCase::KeepFirstPageLoop {
+            chunk: CHUNK,
+            iterations: ITERATIONS,
+        },
+        high_base: HIGH_BASE,
+        iter: 0,
+        phase: 0,
+        current_va: 0,
+        next_seq: 1,
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/alias-partial-unmap-survivor");
+    let baseline_occupied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let occ_for_setup = Arc::clone(&baseline_occupied);
+    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+        occ_for_setup.store(
+            engine.backend().alias_arena_occupied_bytes(),
+            Ordering::Release,
+        );
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("partial unmap must free retired slice while keeping survivor intact");
+
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(
+        run.engine.backend().alias_arena_occupied_bytes()
+            - baseline_occupied.load(Ordering::Acquire),
+        ITERATIONS * GUEST_PAGE_BYTES,
+        "trimmed host aliases must keep only their surviving 4 KiB pages in stage 2"
+    );
+}
+
+/// Regression witness for #3309: punching a middle hole in a host alias preserves
+/// both surrounding slices while unmapping the middle page so loading it faults.
+#[test]
+fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
+    let _test_guard = lock_soft_carrier_test();
+    const HIGH_BASE: u64 = 0x4000_0000_0000;
+    const A64_LDR_X4_X1: u32 = 0xf940_0024;
+
+    let code_words = [
+        A64_SVC_0,
+        A64_STR_X2_X1,
+        A64_STR_X2_X1,
+        A64_STR_X2_X1,
+        A64_SVC_0,
+        A64_LDR_X3_X1,
+        A64_LDR_X4_X1,
+        A64_LDR_X3_X1,
+        A64_SVC_0,
+    ];
+    let elf = build_witness_elf(&code_words, &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = PartialAliasExecutor {
+        mailbox: Arc::clone(&mailbox),
+        case: PartialAliasCase::MiddleHoleFault,
+        high_base: HIGH_BASE,
+        iter: 0,
+        phase: 0,
+        current_va: 0,
+        next_seq: 1,
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/alias-middle-hole-fault");
+    let baseline_occupied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let first_alias_gpa = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let occ_for_setup = Arc::clone(&baseline_occupied);
+    let gpa_for_setup = Arc::clone(&first_alias_gpa);
+    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+        occ_for_setup.store(
+            engine.backend().alias_arena_occupied_bytes(),
+            Ordering::Release,
+        );
+        gpa_for_setup.store(
+            engine
+                .backend()
+                .alias_arena_free_gpa(3 * GUEST_PAGE_BYTES)
+                .ok_or_else(|| "no free GPA in soft alias arena at boot".to_owned())?,
+            Ordering::Release,
+        );
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("loading from punched middle hole must terminate with lowered SIGSEGV");
+
+    assert_eq!(run.exit_code, 128 + 11);
+    assert_eq!(
+        run.terminating_fault,
+        Some(SoftFaultTermination {
+            signum: 11,
+            si_code: 1,
+            fault_addr: HIGH_BASE + GUEST_PAGE_BYTES,
+            elr: CODE_VA + 7 * 4,
+            syndrome: 0x9200_0007,
+        })
+    );
+    assert_eq!(
+        run.engine.backend().alias_arena_occupied_bytes()
+            - baseline_occupied.load(Ordering::Acquire),
+        2 * GUEST_PAGE_BYTES,
+        "middle-punched 3-page alias must occupy only its 2 surviving pages in stage 2"
+    );
+    let alias_gpa = first_alias_gpa.load(Ordering::Acquire);
+    assert!(
+        run.engine
+            .backend()
+            .host_ptr(alias_gpa + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+            .is_none(),
+        "punched middle page must be unmapped in stage 2, not only stage 1"
+    );
+}
