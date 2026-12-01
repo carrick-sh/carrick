@@ -270,7 +270,11 @@ pub(super) fn model_stop<M: Clone, C: ProcessContext>(
         }
         ParkStop::Discharged => {
             if let Some(seq) = sequence
-                && !view.row.is_some_and(|row| row.link)
+                && runtime
+                    .graph
+                    .lock()
+                    .service_wait(&record)
+                    .is_none_or(|pending| pending.request.identity.sequence.get() != seq)
             {
                 map.remove(&(runtime_id, rec_id, inc, seq));
             }
