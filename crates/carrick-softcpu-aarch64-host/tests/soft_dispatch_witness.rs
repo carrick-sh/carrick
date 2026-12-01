@@ -3446,9 +3446,11 @@ impl SpawnExecutor for PartialAliasExecutor {
 }
 
 /// Regression witness for #3309: repeated `mmap` + partial `munmap` + tail `munmap`
-/// cycles on the soft carrier must reclaim stage-2 alias GPA extents so looping past
-/// the bounded soft alias arena (`SOFT_ALIAS_GPA_LIMIT - SOFT_ALIAS_GPA_BASE`) keeps
-/// succeeding, as on Linux.
+/// cycles (512 MiB across 8 x 64 MiB iterations) on the production soft dispatch path
+/// must reclaim stage-2 alias GPA extents and retire kernel frame-inventory mappings
+/// and frames back to baseline (full 828 GiB arena wrap-around past
+/// `SOFT_ALIAS_GPA_LIMIT - SOFT_ALIAS_GPA_BASE` is covered by
+/// `facade::tests::soft_alias_arena_reclaims_past_full_828_gib_limit_on_partial_unmap`).
 #[test]
 fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
     let _test_guard = lock_soft_carrier_test();
@@ -3514,6 +3516,16 @@ fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
     assert!(
         live_alias_inv.is_empty(),
         "reclaimed host aliases must also retire their kernel frame-inventory records, got {live_alias_inv:?}"
+    );
+    let zero_ref_frames: Vec<_> = run
+        .frame_inventory
+        .frames
+        .iter()
+        .filter(|f| f.mappings.is_empty())
+        .collect();
+    assert!(
+        zero_ref_frames.is_empty(),
+        "reclaimed host aliases must retire their FrameId rows too, got zero-ref frames {zero_ref_frames:?}"
     );
 }
 
@@ -3587,6 +3599,16 @@ fn soft_host_alias_partial_unmap_frees_retired_slice_while_survivor_lives() {
         live_alias_inv.iter().map(|m| m.length.raw()).sum::<u64>(),
         ITERATIONS * GUEST_PAGE_BYTES,
         "kernel frame-inventory must match the trimmed 4 KiB survivor lengths"
+    );
+    let zero_ref_frames: Vec<_> = run
+        .frame_inventory
+        .frames
+        .iter()
+        .filter(|f| f.mappings.is_empty())
+        .collect();
+    assert!(
+        zero_ref_frames.is_empty(),
+        "trimmed host aliases must retire replaced FrameId rows without leaving zero-ref frames: {zero_ref_frames:?}"
     );
 }
 
@@ -3683,5 +3705,15 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
             .all(|m| m.length.raw() == GUEST_PAGE_BYTES
                 && m.gpa.raw() != alias_gpa + GUEST_PAGE_BYTES),
         "neither surviving frame-inventory record may cover the punched middle page, got {live_alias_inv:?}"
+    );
+    let zero_ref_frames: Vec<_> = run
+        .frame_inventory
+        .frames
+        .iter()
+        .filter(|f| f.mappings.is_empty())
+        .collect();
+    assert!(
+        zero_ref_frames.is_empty(),
+        "middle-punched host alias must retire its original 3-page FrameId row without leaving zero-ref frames: {zero_ref_frames:?}"
     );
 }

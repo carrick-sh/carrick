@@ -43,10 +43,10 @@ use carrick_hal::retained_metadata::{
     RetainedMetadataBacking, RetainedMetadataExtent, RetainedMetadataMapper,
 };
 use carrick_hal::{
-    FrameEventCapacity, FrameInventoryCommit, FrameInventoryEvent, FrameInventoryReservation,
-    FrameLength, GenericVcpuRegistry, GuestEntryRegs, GuestVmBackend, HostAliasBacking,
-    HostAliasSharing, MappingGeneration, MappingId, MemPerms, OsError, Reg, SysReg, TrapError,
-    VcpuKick, VcpuRegistry,
+    FrameEventCapacity, FrameId, FrameInventoryCommit, FrameInventoryEvent,
+    FrameInventoryReservation, FrameLength, GenericVcpuRegistry, GuestEntryRegs, GuestVmBackend,
+    HostAliasBacking, HostAliasSharing, MappingGeneration, MappingId, MemPerms, OsError, Reg,
+    SysReg, TrapError, VcpuKick, VcpuRegistry,
 };
 use carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess;
 use carrick_kernel::kernel::{Kernel, MmId};
@@ -2877,6 +2877,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
 /// Kernel frame-inventory record published for one live host alias extent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AliasInventoryRecord {
+    frame: FrameId,
     mapping: MappingId,
     generation: NonZeroU64,
     permissions: MemPerms,
@@ -2928,22 +2929,22 @@ fn uncovered_gpa_ranges(
     uncovered
 }
 
-/// Retire or split one alias's kernel frame-inventory record before its GPA slice
-/// is returned to the stage-2 allocator.
+/// Retire one alias's kernel frame-inventory mapping AND frame (`RetireFrameIfLastUnmap`)
+/// and publish fresh `(frame, mapping)` records for each surviving slice in `slices`,
+/// all in one atomic `FrameInventory` transaction before returning reclaimed GPAs.
 fn update_alias_frame_inventory(
     kernel_inventory: Option<&(std::sync::Weak<Kernel>, MmId)>,
     old_record: Option<AliasInventoryRecord>,
-    left_slice: Option<(u64, u64)>,
-    right_slice: Option<(u64, u64)>,
-) -> Result<(Option<AliasInventoryRecord>, Option<AliasInventoryRecord>), TrapError> {
+    slices: &[(u64, u64)],
+) -> Result<Vec<Option<AliasInventoryRecord>>, TrapError> {
     let (Some((weak_kernel, mm_id)), Some(rec)) = (kernel_inventory, old_record) else {
-        return Ok((None, None));
+        return Ok(vec![None; slices.len()]);
     };
     let Some(kernel) = weak_kernel.upgrade() else {
-        return Ok((None, None));
+        return Ok(vec![None; slices.len()]);
     };
-    let survivor_count = usize::from(left_slice.is_some()) + usize::from(right_slice.is_some());
-    let event_cap = FrameEventCapacity::for_event_count(1 + 2 * survivor_count).map_err(|e| {
+    let survivor_count = slices.len();
+    let event_cap = FrameEventCapacity::for_event_count(2 + 2 * survivor_count).map_err(|e| {
         TrapError::Hypervisor(format!("alias retirement event capacity invalid: {e}"))
     })?;
     let mut reservation = kernel
@@ -2954,60 +2955,64 @@ fn update_alias_frame_inventory(
         .generation
         .checked_add(1)
         .ok_or_else(|| TrapError::Hypervisor("alias inventory generation overflow".into()))?;
+    let next_generation = MappingGeneration::from_backend_counter(next_gen);
     reservation
         .push(FrameInventoryEvent::UnmapMapping {
             transaction,
             mapping: rec.mapping,
-            generation: MappingGeneration::from_backend_counter(next_gen),
+            generation: next_generation,
         })
         .map_err(|e| TrapError::Hypervisor(format!("alias UnmapMapping: {e}")))?;
+    reservation
+        .push(FrameInventoryEvent::RetireFrameIfLastUnmap {
+            transaction,
+            frame: rec.frame,
+            generation: next_generation,
+        })
+        .map_err(|e| TrapError::Hypervisor(format!("alias RetireFrameIfLastUnmap: {e}")))?;
 
-    let mut stage_survivor =
-        |slice: Option<(u64, u64)>| -> Result<Option<AliasInventoryRecord>, TrapError> {
-            let Some((gpa, len)) = slice else {
-                return Ok(None);
-            };
-            let frame = reservation
-                .claim_frame()
-                .map_err(|e| TrapError::Hypervisor(format!("alias split claim_frame: {e}")))?;
-            let mapping = reservation
-                .claim_mapping()
-                .map_err(|e| TrapError::Hypervisor(format!("alias split claim_mapping: {e}")))?;
-            let length_nz = NonZeroU64::new(len)
-                .ok_or_else(|| TrapError::Hypervisor("alias split zero length".into()))?;
-            let generation = MappingGeneration::from_backend_counter(NonZeroU64::MIN);
-            reservation
-                .push(FrameInventoryEvent::PrepareMapping {
-                    transaction,
-                    frame,
-                    mapping,
-                    generation,
-                    gpa: Gpa::new(gpa),
-                    length: FrameLength::from_mapping_extent(length_nz),
-                    permissions: rec.permissions,
-                })
-                .map_err(|e| TrapError::Hypervisor(format!("alias split PrepareMapping: {e}")))?;
-            reservation
-                .push(FrameInventoryEvent::PublishMapping {
-                    transaction,
-                    mapping,
-                    generation,
-                })
-                .map_err(|e| TrapError::Hypervisor(format!("alias split PublishMapping: {e}")))?;
-            Ok(Some(AliasInventoryRecord {
+    let mut new_records = Vec::with_capacity(survivor_count);
+    for &(gpa, len) in slices {
+        let frame = reservation
+            .claim_frame()
+            .map_err(|e| TrapError::Hypervisor(format!("alias split claim_frame: {e}")))?;
+        let mapping = reservation
+            .claim_mapping()
+            .map_err(|e| TrapError::Hypervisor(format!("alias split claim_mapping: {e}")))?;
+        let length_nz = NonZeroU64::new(len)
+            .ok_or_else(|| TrapError::Hypervisor("alias split zero length".into()))?;
+        let generation = MappingGeneration::from_backend_counter(NonZeroU64::MIN);
+        reservation
+            .push(FrameInventoryEvent::PrepareMapping {
+                transaction,
+                frame,
                 mapping,
-                generation: NonZeroU64::MIN,
+                generation,
+                gpa: Gpa::new(gpa),
+                length: FrameLength::from_mapping_extent(length_nz),
                 permissions: rec.permissions,
-            }))
-        };
+            })
+            .map_err(|e| TrapError::Hypervisor(format!("alias split PrepareMapping: {e}")))?;
+        reservation
+            .push(FrameInventoryEvent::PublishMapping {
+                transaction,
+                mapping,
+                generation,
+            })
+            .map_err(|e| TrapError::Hypervisor(format!("alias split PublishMapping: {e}")))?;
+        new_records.push(Some(AliasInventoryRecord {
+            frame,
+            mapping,
+            generation: NonZeroU64::MIN,
+            permissions: rec.permissions,
+        }));
+    }
 
-    let left_inv = stage_survivor(left_slice)?;
-    let right_inv = stage_survivor(right_slice)?;
     kernel
         .frame_inventory()
         .apply(*mm_id, reservation.commit(()))
         .map_err(|e| TrapError::Hypervisor(format!("apply alias inventory retirement: {e}")))?;
-    Ok((left_inv, right_inv))
+    Ok(new_records)
 }
 
 /// Retire `[va, va + aligned_len)` from `host_aliases`, updating kernel frame
@@ -3046,6 +3051,7 @@ fn retire_host_alias_range(
         let cut_va_end = unmap_end.min(alias.va_end);
         let cut_gpa_start = alias.gpa_start + (cut_va_start - entry_start);
         let cut_gpa_end = alias.gpa_start + (cut_va_end - entry_start);
+        let cut_len = cut_gpa_end - cut_gpa_start;
 
         host_aliases.remove(&entry_start);
         let left_slice =
@@ -3054,52 +3060,65 @@ fn retire_host_alias_range(
             (cut_va_end < alias.va_end).then_some((cut_gpa_end, alias.va_end - cut_va_end));
 
         let uncovered = uncovered_gpa_ranges(host_aliases, cut_gpa_start, cut_gpa_end);
-        if uncovered.is_empty() {
-            // Another live VA (e.g. an `MREMAP_FIXED` destination from
-            // `publish_shared_repoint`) still references this entire GPA slice.
-            // Transfer inventory ownership if the destination covers the same extent.
+        if uncovered.is_empty() && left_slice.is_none() && right_slice.is_none() {
+            // Whole-extent move (e.g. full-range `MREMAP_FIXED` from
+            // `publish_shared_repoint`): transfer the live inventory record directly
+            // when a single unowned destination covers the exact same extent.
+            let alias_len = alias.va_end - entry_start;
+            let mut transferred = false;
             if let Some(rec) = alias.inventory {
-                let alias_len = alias.va_end - entry_start;
                 for (&other_va, other) in host_aliases.iter_mut() {
                     if other.inventory.is_none()
                         && other.gpa_start == alias.gpa_start
                         && (other.va_end - other_va) == alias_len
                     {
                         other.inventory = Some(rec);
+                        transferred = true;
                         break;
                     }
                 }
             }
-            if let Some((gpa, len)) = left_slice {
-                host_aliases.insert(
-                    entry_start,
-                    SoftHostAlias {
-                        va_end: entry_start + len,
-                        gpa_start: gpa,
-                        inventory: None,
-                    },
-                );
+            if transferred || alias.inventory.is_none() {
+                continue;
             }
-            if let Some((gpa, len)) = right_slice {
-                host_aliases.insert(
-                    cut_va_end,
-                    SoftHostAlias {
-                        va_end: cut_va_end + len,
-                        gpa_start: gpa,
-                        inventory: None,
-                    },
-                );
-            }
-            continue;
         }
 
+        // Collect every surviving slice that needs a split inventory record:
+        // left/right source survivors plus any unowned repointed destination
+        // covering the moved sub-range when `uncovered` is empty.
+        let mut repoint_target_va: Option<u64> = None;
+        if uncovered.is_empty() && alias.inventory.is_some() {
+            for (&other_va, other) in host_aliases.iter() {
+                if other.inventory.is_none()
+                    && other.gpa_start == cut_gpa_start
+                    && (other.va_end - other_va) == cut_len
+                {
+                    repoint_target_va = Some(other_va);
+                    break;
+                }
+            }
+        }
+
+        let mut inv_slices = Vec::with_capacity(3);
+        let left_idx = left_slice.map(|s| {
+            let idx = inv_slices.len();
+            inv_slices.push(s);
+            idx
+        });
+        let right_idx = right_slice.map(|s| {
+            let idx = inv_slices.len();
+            inv_slices.push(s);
+            idx
+        });
+        let repoint_idx = repoint_target_va.map(|_| {
+            let idx = inv_slices.len();
+            inv_slices.push((cut_gpa_start, cut_len));
+            idx
+        });
+
         // Update authoritative kernel frame inventory BEFORE releasing GPAs to stage 2.
-        let (left_inv, right_inv) = update_alias_frame_inventory(
-            kernel_inventory,
-            alias.inventory,
-            left_slice,
-            right_slice,
-        )?;
+        let new_invs =
+            update_alias_frame_inventory(kernel_inventory, alias.inventory, &inv_slices)?;
 
         if let Some((gpa, len)) = left_slice {
             host_aliases.insert(
@@ -3107,7 +3126,7 @@ fn retire_host_alias_range(
                 SoftHostAlias {
                     va_end: entry_start + len,
                     gpa_start: gpa,
-                    inventory: left_inv,
+                    inventory: left_idx.and_then(|i| new_invs[i]),
                 },
             );
         }
@@ -3117,9 +3136,14 @@ fn retire_host_alias_range(
                 SoftHostAlias {
                     va_end: cut_va_end + len,
                     gpa_start: gpa,
-                    inventory: right_inv,
+                    inventory: right_idx.and_then(|i| new_invs[i]),
                 },
             );
+        }
+        if let (Some(target_va), Some(idx)) = (repoint_target_va, repoint_idx)
+            && let Some(target) = host_aliases.get_mut(&target_va)
+        {
+            target.inventory = new_invs[idx];
         }
         gpa_cuts_to_unmap.extend(uncovered);
     }
@@ -3775,6 +3799,14 @@ where
         let va_end = va.checked_add(aligned_len).ok_or_else(|| {
             TrapError::Hypervisor(format!("repoint VA overflow {va:#x}+{aligned_len:#x}"))
         })?;
+        retire_host_alias_range(
+            &mut self.host_aliases,
+            self.kernel_inventory.as_ref(),
+            &self.stage2,
+            &mut self.next_alias_gpa,
+            va,
+            aligned_len,
+        )?;
         self.host_aliases.insert(
             va,
             SoftHostAlias {
@@ -3922,6 +3954,7 @@ where
                 self.pending_alias_inventory =
                     Some(PendingAliasInventory::Committed(reservation.commit(())));
                 Ok(AliasInventoryRecord {
+                    frame,
                     mapping,
                     generation: NonZeroU64::MIN,
                     permissions: inv_perms,
@@ -3945,6 +3978,22 @@ where
             None
         };
 
+        if let Err(err) = retire_host_alias_range(
+            &mut self.host_aliases,
+            self.kernel_inventory.as_ref(),
+            &self.stage2,
+            &mut self.next_alias_gpa,
+            va,
+            aligned_len,
+        ) {
+            let _ = self.abandon_alias_inventory();
+            let _ = self
+                .stage2
+                .arbiter
+                .borrow_when_released()
+                .unmap_stage2(gpa, aligned_len);
+            return Err(err);
+        }
         self.host_aliases.insert(
             va,
             SoftHostAlias {
@@ -4383,6 +4432,294 @@ mod tests {
                 .borrow_when_released()
                 .alias_arena_occupied_bytes(),
             ITERS * GUEST_PAGE_BYTES
+        );
+    }
+
+    fn publish_test_alias_inventory(
+        kernel: &Arc<Kernel>,
+        mm: MmId,
+        gpa: u64,
+        len: u64,
+    ) -> AliasInventoryRecord {
+        let mut reservation = kernel
+            .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
+            .expect("reserve test alias");
+        let transaction = reservation.transaction();
+        let frame = reservation.claim_frame().expect("frame");
+        let mapping = reservation.claim_mapping().expect("mapping");
+        let generation = MappingGeneration::from_backend_counter(NonZeroU64::MIN);
+        let length = FrameLength::from_mapping_extent(NonZeroU64::new(len).expect("non-zero"));
+        let permissions = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        reservation
+            .push(FrameInventoryEvent::PrepareMapping {
+                transaction,
+                frame,
+                mapping,
+                generation,
+                gpa: Gpa::new(gpa),
+                length,
+                permissions,
+            })
+            .expect("prepare");
+        reservation
+            .push(FrameInventoryEvent::PublishMapping {
+                transaction,
+                mapping,
+                generation,
+            })
+            .expect("publish");
+        kernel
+            .frame_inventory()
+            .apply(mm, reservation.commit(()))
+            .expect("apply");
+        AliasInventoryRecord {
+            frame,
+            mapping,
+            generation: NonZeroU64::MIN,
+            permissions,
+        }
+    }
+
+    /// Regression witness for rv3449 P0 #1 & #3: replacing the first page of a
+    /// 3-page host alias at the same start VA must trim the predecessor's pages
+    /// 2..3 rather than overwriting the map entry by key and orphaning pages 2..3's
+    /// stage-2 GPA extent and kernel frame-inventory row.
+    #[test]
+    fn soft_map_fixed_partial_replacement_preserves_and_retires_tail_without_leaking_frames() {
+        const VA: u64 = 0x4000_0000_0000;
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_bridges(
+            crate::runner::refusing_soft_bridges(),
+        );
+        let ctx = dispatcher.capture_one_task_context().expect("task context");
+        let kernel = Arc::clone(ctx.kernel());
+        let mm = ctx.shared().mm().id();
+        let weak_inv = (Arc::downgrade(&kernel), mm);
+        let stage2 = ExclusiveStage2::new(SoftStage2::new().expect("allocate SoftStage2"))
+            .expect("ExclusiveStage2");
+        let mut host_aliases = BTreeMap::new();
+        let mut next_alias_gpa = SOFT_ALIAS_GPA_BASE;
+
+        // 1) Map 3 pages at VA..VA+3P.
+        let gpa3 = {
+            let mut s2 = stage2.arbiter.borrow_when_released();
+            let g = s2
+                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, 3 * GUEST_PAGE_BYTES)
+                .expect("gpa3");
+            s2.map_owned_anonymous(g, 3 * GUEST_PAGE_BYTES, rw_perms(), true)
+                .expect("map 3P");
+            g
+        };
+        next_alias_gpa = gpa3 + 3 * GUEST_PAGE_BYTES;
+        let inv3 = publish_test_alias_inventory(&kernel, mm, gpa3, 3 * GUEST_PAGE_BYTES);
+        host_aliases.insert(
+            VA,
+            SoftHostAlias {
+                va_end: VA + 3 * GUEST_PAGE_BYTES,
+                gpa_start: gpa3,
+                inventory: Some(inv3),
+            },
+        );
+
+        // 2) MAP_FIXED replacement of page 0 at the same start VA.
+        let gpa1 = {
+            let mut s2 = stage2.arbiter.borrow_when_released();
+            let g = s2
+                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, GUEST_PAGE_BYTES)
+                .expect("gpa1");
+            s2.map_owned_anonymous(g, GUEST_PAGE_BYTES, rw_perms(), true)
+                .expect("map 1P");
+            g
+        };
+        let inv1 = publish_test_alias_inventory(&kernel, mm, gpa1, GUEST_PAGE_BYTES);
+        retire_host_alias_range(
+            &mut host_aliases,
+            Some(&weak_inv),
+            &stage2,
+            &mut next_alias_gpa,
+            VA,
+            GUEST_PAGE_BYTES,
+        )
+        .expect("trim predecessor page 0");
+        host_aliases.insert(
+            VA,
+            SoftHostAlias {
+                va_end: VA + GUEST_PAGE_BYTES,
+                gpa_start: gpa1,
+                inventory: Some(inv1),
+            },
+        );
+
+        // Pages 1..3 of the predecessor must remain tracked and live (total 3 pages: 1P new + 2P tail).
+        assert_eq!(
+            stage2
+                .arbiter
+                .borrow_when_released()
+                .alias_arena_occupied_bytes(),
+            3 * GUEST_PAGE_BYTES
+        );
+        let mid_snap = kernel.frame_inventory().snapshot();
+        assert_eq!(mid_snap.mappings.len(), 2);
+        assert_eq!(mid_snap.frames.len(), 2);
+
+        // 3) Unmap all 3 pages VA..VA+3P: both stage 2 and kernel frame inventory (mappings + frames) return to 0.
+        retire_host_alias_range(
+            &mut host_aliases,
+            Some(&weak_inv),
+            &stage2,
+            &mut next_alias_gpa,
+            VA,
+            3 * GUEST_PAGE_BYTES,
+        )
+        .expect("unmap all 3 pages");
+        assert_eq!(
+            stage2
+                .arbiter
+                .borrow_when_released()
+                .alias_arena_occupied_bytes(),
+            0
+        );
+        let final_snap = kernel.frame_inventory().snapshot();
+        assert!(
+            final_snap.mappings.is_empty(),
+            "leaked mappings: {:?}",
+            final_snap.mappings
+        );
+        assert!(
+            final_snap.frames.is_empty(),
+            "leaked frames: {:?}",
+            final_snap.frames
+        );
+    }
+
+    /// Regression witness for rv3449 P0 #2 & #3: subrange `MREMAP_FIXED` moving the
+    /// middle page of a 3-page alias must split the original 3-page inventory record
+    /// across the left survivor, right survivor, and repointed destination so all three
+    /// retire cleanly without leaking mappings or zero-ref `FrameId` rows.
+    #[test]
+    fn soft_subrange_shared_repoint_splits_and_retires_frame_inventory() {
+        const OLD_VA: u64 = 0x4000_0000_0000;
+        const NEW_VA: u64 = 0x4000_1000_0000;
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_bridges(
+            crate::runner::refusing_soft_bridges(),
+        );
+        let ctx = dispatcher.capture_one_task_context().expect("task context");
+        let kernel = Arc::clone(ctx.kernel());
+        let mm = ctx.shared().mm().id();
+        let weak_inv = (Arc::downgrade(&kernel), mm);
+        let stage2 = ExclusiveStage2::new(SoftStage2::new().expect("allocate SoftStage2"))
+            .expect("ExclusiveStage2");
+        let gpa = {
+            let mut s2 = stage2.arbiter.borrow_when_released();
+            let g = s2
+                .allocate_free_gpa(
+                    SOFT_ALIAS_GPA_BASE,
+                    SOFT_ALIAS_GPA_LIMIT,
+                    3 * GUEST_PAGE_BYTES,
+                )
+                .expect("gpa");
+            s2.map_owned_anonymous(g, 3 * GUEST_PAGE_BYTES, rw_perms(), true)
+                .expect("map 3P");
+            g
+        };
+        let inv3 = publish_test_alias_inventory(&kernel, mm, gpa, 3 * GUEST_PAGE_BYTES);
+        let mut host_aliases = BTreeMap::new();
+        host_aliases.insert(
+            OLD_VA,
+            SoftHostAlias {
+                va_end: OLD_VA + 3 * GUEST_PAGE_BYTES,
+                gpa_start: gpa,
+                inventory: Some(inv3),
+            },
+        );
+        // Simulate subrange `MREMAP_FIXED` moving middle page [OLD_VA+1P, OLD_VA+2P) -> NEW_VA.
+        host_aliases.insert(
+            NEW_VA,
+            SoftHostAlias {
+                va_end: NEW_VA + GUEST_PAGE_BYTES,
+                gpa_start: gpa + GUEST_PAGE_BYTES,
+                inventory: None,
+            },
+        );
+        let mut next_alias_gpa = gpa + 3 * GUEST_PAGE_BYTES;
+        retire_host_alias_range(
+            &mut host_aliases,
+            Some(&weak_inv),
+            &stage2,
+            &mut next_alias_gpa,
+            OLD_VA + GUEST_PAGE_BYTES,
+            GUEST_PAGE_BYTES,
+        )
+        .expect("unmap moved middle source page");
+
+        // All 3 pages stay mapped in stage 2, and kernel frame inventory now has 3 exact 1-page records (and 3 frames).
+        assert_eq!(
+            stage2
+                .arbiter
+                .borrow_when_released()
+                .alias_arena_occupied_bytes(),
+            3 * GUEST_PAGE_BYTES
+        );
+        let mid_snap = kernel.frame_inventory().snapshot();
+        assert_eq!(
+            mid_snap.mappings.len(),
+            3,
+            "expected 3 split mappings: {:?}",
+            mid_snap.mappings
+        );
+        assert_eq!(
+            mid_snap.frames.len(),
+            3,
+            "expected 3 live frames (old 3P frame retired): {:?}",
+            mid_snap.frames
+        );
+        assert!(
+            mid_snap
+                .mappings
+                .iter()
+                .all(|m| m.length.raw() == GUEST_PAGE_BYTES)
+        );
+
+        // Now unmap the 3 surviving VAs (OLD_VA page 0, OLD_VA page 2, NEW_VA): everything returns to 0.
+        retire_host_alias_range(
+            &mut host_aliases,
+            Some(&weak_inv),
+            &stage2,
+            &mut next_alias_gpa,
+            OLD_VA,
+            3 * GUEST_PAGE_BYTES,
+        )
+        .expect("unmap old VA ends");
+        retire_host_alias_range(
+            &mut host_aliases,
+            Some(&weak_inv),
+            &stage2,
+            &mut next_alias_gpa,
+            NEW_VA,
+            GUEST_PAGE_BYTES,
+        )
+        .expect("unmap repointed destination");
+
+        assert_eq!(
+            stage2
+                .arbiter
+                .borrow_when_released()
+                .alias_arena_occupied_bytes(),
+            0
+        );
+        let final_snap = kernel.frame_inventory().snapshot();
+        assert!(
+            final_snap.mappings.is_empty(),
+            "leaked mappings: {:?}",
+            final_snap.mappings
+        );
+        assert!(
+            final_snap.frames.is_empty(),
+            "leaked frames: {:?}",
+            final_snap.frames
         );
     }
 }

@@ -232,7 +232,7 @@ impl GuestTimerBridge for RefusingSoftTimerBridge {
     }
 }
 
-fn refusing_soft_bridges() -> CarrierBridges {
+pub(crate) fn refusing_soft_bridges() -> CarrierBridges {
     CarrierBridges {
         host_signal: Arc::new(RefusingSoftSignalBridge::default()),
         timers: Arc::new(RefusingSoftTimerBridge::default()),
