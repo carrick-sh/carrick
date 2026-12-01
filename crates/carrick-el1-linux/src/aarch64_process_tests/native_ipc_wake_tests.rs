@@ -745,30 +745,24 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     .record(child.record.id)
                     .object_wait_census()
                     .unwrap();
-                // Queue a runnable peer on `fixture.slot` and advance the slice
-                // clock past `PREEMPT_SLICE_NS` so production `Sched::interrupt`
+                // The first child (`children[0]`) is already queued on
+                // `fixture.slot` as a runnable peer. Advance the slice clock
+                // past `PREEMPT_SLICE_NS` so production `Sched::interrupt`
                 // preempts `child` through `preempt_record` -> `requeue_owned`
                 // -> `requeue_preempted` (with `service_parked() == false`).
-                let peer_identity = ThreadIdentity {
-                    tid: 999,
-                    serial: 999,
-                    ..fixture.zone.record(child.record.id).identity()
-                };
-                let peer_id = fixture
-                    .zone
-                    .alloc_record(peer_identity)
-                    .expect("allocate runnable peer record");
-                assert!(
-                    fixture
-                        .zone
-                        .requeue_preempted(
-                            fixture.slot,
-                            peer_id,
-                            &carrick_sched_core::OwedPasses::new()
-                        )
-                        .is_queued()
+                let peer_id = children[0].record.id;
+                assert_eq!(
+                    fixture.zone.runnable_head(fixture.slot),
+                    Some(peer_id),
+                    "first child must already be waiting as the runnable peer"
                 );
+                // Stamp a live callee-saved register not present in the earlier
+                // pipe-park snapshot so the restore check proves `Sched::interrupt`
+                // saved this exact live frame before requeueing `child`.
+                const LIVE_REG_SENTINEL: u64 = 0xdead_beef_3390;
+                frame.x[19] = LIVE_REG_SENTINEL;
                 fixture.zone.note_queued_since(fixture.slot, 1);
+                cpu.ttbr = (child.address.root.address().raw(), 0);
                 cpu.now = 1_000_000_000;
                 let counters = carrick_el1_abi::Counters::new();
                 let mut sched = crate::sched::Sched {
@@ -780,7 +774,32 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     counters: &counters,
                     handoff: None,
                 };
-                let _ = sched.interrupt(&mut frame, 0);
+                let action = sched.interrupt(&mut frame, 0);
+                assert!(
+                    matches!(
+                        action,
+                        carrick_el1_abi::Action::Served | carrick_el1_abi::Action::Idle
+                    ),
+                    "production Sched::interrupt must preempt child: {action:?}"
+                );
+                if action == carrick_el1_abi::Action::Idle {
+                    assert_eq!(
+                        fixture.zone.runnable_head(fixture.slot),
+                        Some(peer_id),
+                        "production Sched::interrupt must place the peer ahead of the preempted child"
+                    );
+                    let peer_turn = fixture
+                        .zone
+                        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                        .expect("peer must take its turn before the preempted child");
+                    assert_eq!(peer_turn.record, peer_id);
+                } else {
+                    assert_eq!(
+                        fixture.zone.slot(fixture.slot).current(),
+                        Some(peer_id),
+                        "production Sched::interrupt must give the queued peer its turn"
+                    );
+                }
                 assert!(
                     matches!(
                         fixture.zone.record(child.record.id).claim(),
@@ -814,9 +833,13 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                 let context = unsafe { fixture.zone.record(child.record.id).ctx_mut() };
                 crate::sched::ThreadCpu::load(&mut cpu, &mut frame, context);
                 assert_eq!(
-                    (frame.elr, frame.syscall_position.get()),
-                    (0x4000, Some(carrick_sched_core::SavedSyscallPc::AtSyscall)),
-                    "IRQ preemption must preserve the rewound SVC for replay"
+                    (frame.elr, frame.syscall_position.get(), frame.x[19]),
+                    (
+                        0x4000,
+                        Some(carrick_sched_core::SavedSyscallPc::AtSyscall),
+                        LIVE_REG_SENTINEL,
+                    ),
+                    "IRQ preemption must save and restore the live frame and rewound SVC for replay"
                 );
             }
             if signal.is_some_and(|case| case.irq_service) && index + 1 == children.len() {
