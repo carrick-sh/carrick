@@ -1584,18 +1584,19 @@ impl<V: X86Vmm> carrick_hal::core_read::CoreMemorySource for X86EngineCore<V> {
         &self,
         va: GuestVa,
     ) -> Result<carrick_guest_arch::LeafRead<Option<Gpa>>, MemoryError> {
-        // No x86 read here can tell a CPL0-staged relink leaf from a
-        // settled one, so every answer reads as settled:
-        // - an identity window (`needs_stage1_translation` false) returns
-        //   the VA as its GPA without walking any table;
-        // - any other VA goes through the VMM's `translate_va`, which
-        //   answers present leaves only (KVM walks its host `Pml4Manager`
-        //   image; bhyve walks a copy of the live guest tables). A staged
-        //   x86 leaf is non-present, so it reads as no output, which the
-        //   policy turns into pristine file data, zero or a hole.
-        // A stage-aware x86 leaf read is the seam, #3369.
+        // Read the live guest terminal leaf through `StableLeaf::read` before
+        // any identity-window or cached-translation fast path (#3369): a CPL0
+        // relink stages a non-present leaf in the live guest tables, including
+        // inside windows where `needs_stage1_translation` is false.
+        let live_output = match self.vm.stable_leaf(va.raw()) {
+            Some(carrick_guest_arch::LeafRead::InFlight) => {
+                return Ok(carrick_guest_arch::LeafRead::InFlight);
+            }
+            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),
+            None => None,
+        };
         Ok(carrick_guest_arch::LeafRead::Settled(
-            self.syscall_buffer_gpa(va, 1),
+            live_output.or_else(|| self.syscall_buffer_gpa(va, 1)),
         ))
     }
 
@@ -3253,5 +3254,90 @@ mod tests {
             }
             spaces.lower(index);
         }
+    }
+
+    #[test]
+    fn read_live_stable_leaf_handles_all_x86_leaf_sizes_and_absent_tables() {
+        use carrick_mmu_core::x86::descriptor_txn::{
+            HUGE, NO_ACCESS, PRESENT, PRIVATE, RELINK_STAGED, USER, WRITE,
+        };
+
+        let root = 0x1000u64;
+        let pdpt = 0x2000u64;
+        let pd = 0x3000u64;
+        let pt = 0x4000u64;
+        let mut words = std::collections::BTreeMap::<u64, u64>::new();
+
+        // PML4[0] -> pdpt
+        words.insert(root, pdpt | PRESENT | WRITE | USER);
+        // PDPT[0] -> pd (4K / 2M branch)
+        words.insert(pdpt, pd | PRESENT | WRITE | USER);
+        // PDPT[1] -> 1 GiB huge page at GPA 0x4000_0000
+        words.insert(pdpt + 8, 0x4000_0000 | PRESENT | WRITE | USER | HUGE);
+        // PD[0] -> pt (4K branch)
+        words.insert(pd, pt | PRESENT | WRITE | USER);
+        // PD[1] -> 2 MiB huge page at GPA 0x0080_0000
+        words.insert(pd + 8, 0x0080_0000 | PRESENT | WRITE | USER | HUGE);
+        // PT[0] -> 4 KiB present leaf at GPA 0x0009_0000
+        words.insert(pt, 0x0009_0000 | PRESENT | WRITE | USER);
+        // PT[1] -> settled non-present NO_ACCESS private leaf
+        words.insert(pt + 8, 0x000a_0000 | PRIVATE | NO_ACCESS | USER);
+        // PT[2] -> staged relink leaf
+        words.insert(pt + 16, 0x000b_0000 | PRIVATE | RELINK_STAGED | USER);
+
+        let load = |pa: u64| Some(*words.get(&pa).unwrap_or(&0));
+
+        // 4 KiB present leaf preserves offset
+        let va_4k = GuestVa::new(0x0123);
+        let leaf_4k = match crate::read_live_stable_leaf(Gpa::new(root), va_4k, load) {
+            Some(crate::LeafRead::Settled(leaf)) => leaf,
+            other => panic!("expected settled 4K leaf, got {other:?}"),
+        };
+        assert_eq!(leaf_4k.span_bytes(), 0x1000);
+        assert_eq!(leaf_4k.present_output(va_4k), Some(Gpa::new(0x0009_0123)));
+
+        // 2 MiB huge leaf preserves 21-bit offset
+        let va_2m = GuestVa::new(0x0020_0000 + 0x12_3456);
+        let leaf_2m = match crate::read_live_stable_leaf(Gpa::new(root), va_2m, load) {
+            Some(crate::LeafRead::Settled(leaf)) => leaf,
+            other => panic!("expected settled 2M leaf, got {other:?}"),
+        };
+        assert_eq!(leaf_2m.span_bytes(), 1 << 21);
+        assert_eq!(leaf_2m.present_output(va_2m), Some(Gpa::new(0x0092_3456)));
+
+        // 1 GiB huge leaf preserves 30-bit offset
+        let va_1g = GuestVa::new(0x4000_0000 + 0x1234_5678);
+        let leaf_1g = match crate::read_live_stable_leaf(Gpa::new(root), va_1g, load) {
+            Some(crate::LeafRead::Settled(leaf)) => leaf,
+            other => panic!("expected settled 1G leaf, got {other:?}"),
+        };
+        assert_eq!(leaf_1g.span_bytes(), 1 << 30);
+        assert_eq!(leaf_1g.present_output(va_1g), Some(Gpa::new(0x5234_5678)));
+
+        // Non-present NO_ACCESS leaf is settled with no present output
+        let va_na = GuestVa::new(0x1000);
+        let leaf_na = match crate::read_live_stable_leaf(Gpa::new(root), va_na, load) {
+            Some(crate::LeafRead::Settled(leaf)) => leaf,
+            other => panic!("expected settled NO_ACCESS leaf, got {other:?}"),
+        };
+        assert_eq!(leaf_na.present_output(va_na), None);
+
+        // Staged relink leaf is InFlight
+        assert_eq!(
+            crate::read_live_stable_leaf(Gpa::new(root), GuestVa::new(0x2000), load),
+            Some(crate::LeafRead::InFlight)
+        );
+
+        // Absent intermediate table returns None
+        assert_eq!(
+            crate::read_live_stable_leaf(Gpa::new(root), GuestVa::new(0x80_0000_0000), load),
+            None
+        );
+
+        // Unaligned root returns None
+        assert_eq!(
+            crate::read_live_stable_leaf(Gpa::new(root + 8), va_4k, load),
+            None
+        );
     }
 }

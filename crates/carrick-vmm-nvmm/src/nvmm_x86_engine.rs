@@ -804,6 +804,20 @@ impl X86Vmm for NvmmVmm {
         lock_page_tables(&self.page_tables).as_ref()?.translate(va)
     }
 
+    fn stable_leaf(&self, va: u64) -> Option<carrick_x86::LeafRead<carrick_x86::SettledX86Leaf>> {
+        let _page_tables = lock_page_tables(&self.page_tables);
+        let regions = read_regions(&self.regions);
+        carrick_x86::read_live_stable_leaf(
+            Gpa::new(NVMM_X86_LAYOUT.pml4_base),
+            GuestVa::new(va),
+            |pa| {
+                let host = resolve_region_gpa(&regions, pa, core::mem::size_of::<u64>())?;
+                // SAFETY: `resolve_region_gpa` proved 8 live guest-RAM bytes exist at `host`.
+                Some(unsafe { carrick_x86::load_live_descriptor_word(host) })
+            },
+        )
+    }
+
     fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
         let vcpu = self.mach.create_vcpu(0).map_err(map_err)?;
         let regions = read_regions(&self.regions);

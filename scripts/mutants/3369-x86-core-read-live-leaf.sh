@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# #3369 mutants of the x86 core read's live-leaf refusal of a staged relink leaf.
+# Each mutant is applied in place in this checkout and restored on exit.
+#   X1: X86EngineCore::core_stage1_output skips stable_leaf and falls straight
+#       back to syscall_buffer_gpa (pre-fix behavior).
+#   X2: X86EngineCore::core_stage1_output treats LeafRead::InFlight as no live
+#       output (falls back to hole / reserved zero / identity).
+#   X3: X86EngineCore::core_stage1_output ignores a settled leaf's present_output
+#       and falls back to syscall_buffer_gpa (misses moved frame after ExposeRelink).
+set -uo pipefail
+repo=$(git rev-parse --show-toplevel)
+engine=$repo/crates/carrick-x86/src/engine.rs
+out=${MUTANT_OUT:-$repo/target/mutants-3369}
+mkdir -p "$out"
+if [ -n "$(git -C "$repo" status --porcelain -- "$engine")" ]; then
+    echo "refusing: uncommitted edits in a mutated file; commit them first" >&2
+    exit 2
+fi
+restore() { git -C "$repo" checkout HEAD -- "$engine"; }
+trap restore EXIT
+
+replace() {
+    FROM=$1 TO=$2 perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$3"
+}
+
+mutate() {
+    case $1 in
+    X1) replace '        let live_output = match self.vm.stable_leaf(va.raw()) {
+            Some(carrick_guest_arch::LeafRead::InFlight) => {
+                return Ok(carrick_guest_arch::LeafRead::InFlight);
+            }
+            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),
+            None => None,
+        };' '        let live_output: Option<Gpa> = None;' "$engine" ;;
+    X2) replace '            Some(carrick_guest_arch::LeafRead::InFlight) => {
+                return Ok(carrick_guest_arch::LeafRead::InFlight);
+            }' '            Some(carrick_guest_arch::LeafRead::InFlight) => None,' "$engine" ;;
+    X3) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(_)) => None,' "$engine" ;;
+    *) echo "unknown mutant $1" >&2; return 2 ;;
+    esac
+    if git -C "$repo" diff --quiet -- "$engine"; then
+        echo "mutant $1 did not apply" >&2
+        return 2
+    fi
+}
+
+status=0
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(X1 X2 X3); fi
+for m in "${mutants[@]}"; do
+    restore
+    mutate "$m" || { status=1; continue; }
+    log=$out/$m.log
+    (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1
+    rc=$?
+    if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
+        echo "$m KILLED ($(grep -c '\.\.\. FAILED$' "$log") failed)"
+    elif [ $rc != 0 ]; then
+        echo "$m NOT RUN (rc=$rc)"; status=1
+    else
+        echo "$m SURVIVED"; status=1
+    fi
+done
+exit $status
