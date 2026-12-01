@@ -3492,7 +3492,7 @@ fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
         );
         install_hvc2_bridge(engine, &mailbox)
     })
-    .expect("repeated map + partial-unmap cycles past soft alias arena must succeed");
+    .expect("repeated 64 MiB map + partial-unmap cycles must succeed");
 
     assert_eq!(run.exit_code, 0);
     assert_eq!(run.terminating_fault, None);

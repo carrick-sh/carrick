@@ -2896,11 +2896,13 @@ struct SoftHostAlias {
 /// zero remaining VA references.
 fn uncovered_gpa_ranges(
     host_aliases: &BTreeMap<u64, SoftHostAlias>,
+    exclude_va: u64,
     gpa_start: u64,
     gpa_end: u64,
 ) -> Vec<(u64, u64)> {
     let mut covered: Vec<(u64, u64)> = host_aliases
         .iter()
+        .filter(|&(&va_start, _)| va_start != exclude_va)
         .filter_map(|(&va_start, alias)| {
             let alias_gpa_end = alias.gpa_start.saturating_add(alias.va_end - va_start);
             let s = alias.gpa_start.max(gpa_start);
@@ -3051,55 +3053,63 @@ fn retire_host_alias_range(
         let cut_va_end = unmap_end.min(alias.va_end);
         let cut_gpa_start = alias.gpa_start + (cut_va_start - entry_start);
         let cut_gpa_end = alias.gpa_start + (cut_va_end - entry_start);
-        let cut_len = cut_gpa_end - cut_gpa_start;
 
-        host_aliases.remove(&entry_start);
         let left_slice =
             (entry_start < cut_va_start).then_some((alias.gpa_start, cut_va_start - entry_start));
         let right_slice =
             (cut_va_end < alias.va_end).then_some((cut_gpa_end, alias.va_end - cut_va_end));
 
-        let uncovered = uncovered_gpa_ranges(host_aliases, cut_gpa_start, cut_gpa_end);
+        let uncovered = uncovered_gpa_ranges(host_aliases, entry_start, cut_gpa_start, cut_gpa_end);
         if uncovered.is_empty() && left_slice.is_none() && right_slice.is_none() {
             // Whole-extent move (e.g. full-range `MREMAP_FIXED` from
             // `publish_shared_repoint`): transfer the live inventory record directly
             // when a single unowned destination covers the exact same extent.
             let alias_len = alias.va_end - entry_start;
-            let mut transferred = false;
-            if let Some(rec) = alias.inventory {
-                for (&other_va, other) in host_aliases.iter_mut() {
-                    if other.inventory.is_none()
+            let mut transfer_va = None;
+            if alias.inventory.is_some() {
+                for (&other_va, other) in host_aliases.iter() {
+                    if other_va != entry_start
+                        && other.inventory.is_none()
                         && other.gpa_start == alias.gpa_start
                         && (other.va_end - other_va) == alias_len
                     {
-                        other.inventory = Some(rec);
-                        transferred = true;
+                        transfer_va = Some(other_va);
                         break;
                     }
                 }
             }
-            if transferred || alias.inventory.is_none() {
+            if let Some(target_va) = transfer_va {
+                host_aliases.remove(&entry_start);
+                if let Some(target) = host_aliases.get_mut(&target_va) {
+                    target.inventory = alias.inventory;
+                }
+                continue;
+            }
+            if alias.inventory.is_none() {
+                host_aliases.remove(&entry_start);
                 continue;
             }
         }
 
         // Collect every surviving slice that needs a split inventory record:
-        // left/right source survivors plus any unowned repointed destination
-        // covering the moved sub-range when `uncovered` is empty.
-        let mut repoint_target_va: Option<u64> = None;
-        if uncovered.is_empty() && alias.inventory.is_some() {
+        // left/right source survivors plus any unowned repointed destination(s)
+        // whose GPA extent overlaps `[cut_gpa_start, cut_gpa_end)` (including
+        // exact, growing, or shrinking subrange `MREMAP_FIXED`).
+        let mut repoint_targets: Vec<(u64, u64, u64)> = Vec::new();
+        if alias.inventory.is_some() {
             for (&other_va, other) in host_aliases.iter() {
-                if other.inventory.is_none()
-                    && other.gpa_start == cut_gpa_start
-                    && (other.va_end - other_va) == cut_len
-                {
-                    repoint_target_va = Some(other_va);
-                    break;
+                if other_va == entry_start || other.inventory.is_some() {
+                    continue;
+                }
+                let other_len = other.va_end - other_va;
+                let other_gpa_end = other.gpa_start.saturating_add(other_len);
+                if other.gpa_start < cut_gpa_end && other_gpa_end > cut_gpa_start {
+                    repoint_targets.push((other_va, other.gpa_start, other_len));
                 }
             }
         }
 
-        let mut inv_slices = Vec::with_capacity(3);
+        let mut inv_slices = Vec::with_capacity(2 + repoint_targets.len());
         let left_idx = left_slice.map(|s| {
             let idx = inv_slices.len();
             inv_slices.push(s);
@@ -3110,16 +3120,21 @@ fn retire_host_alias_range(
             inv_slices.push(s);
             idx
         });
-        let repoint_idx = repoint_target_va.map(|_| {
-            let idx = inv_slices.len();
-            inv_slices.push((cut_gpa_start, cut_len));
-            idx
-        });
+        let repoint_indices: Vec<(u64, usize)> = repoint_targets
+            .into_iter()
+            .map(|(target_va, target_gpa, target_len)| {
+                let idx = inv_slices.len();
+                inv_slices.push((target_gpa, target_len));
+                (target_va, idx)
+            })
+            .collect();
 
-        // Update authoritative kernel frame inventory BEFORE releasing GPAs to stage 2.
+        // Update authoritative kernel frame inventory BEFORE mutating `host_aliases`
+        // or releasing GPAs to stage 2, so an error preserves predecessor ownership.
         let new_invs =
             update_alias_frame_inventory(kernel_inventory, alias.inventory, &inv_slices)?;
 
+        host_aliases.remove(&entry_start);
         if let Some((gpa, len)) = left_slice {
             host_aliases.insert(
                 entry_start,
@@ -3140,10 +3155,10 @@ fn retire_host_alias_range(
                 },
             );
         }
-        if let (Some(target_va), Some(idx)) = (repoint_target_va, repoint_idx)
-            && let Some(target) = host_aliases.get_mut(&target_va)
-        {
-            target.inventory = new_invs[idx];
+        for (target_va, idx) in repoint_indices {
+            if let Some(target) = host_aliases.get_mut(&target_va) {
+                target.inventory = new_invs[idx];
+            }
         }
         gpa_cuts_to_unmap.extend(uncovered);
     }
@@ -3961,10 +3976,7 @@ where
                 })
             })();
             match stage_result {
-                Ok(rec) => {
-                    self.staged_alias_va = Some(va);
-                    Some(rec)
-                }
+                Ok(rec) => Some(rec),
                 Err(err) => {
                     let _ = self
                         .stage2
@@ -4002,6 +4014,9 @@ where
                 inventory: inv_record,
             },
         );
+        if inv_record.is_some() {
+            self.staged_alias_va = Some(va);
+        }
         if aligned_len <= 0x1_0000_0000
             && let Some(next) = gpa.checked_add(aligned_len)
             && next < SOFT_ALIAS_GPA_LIMIT
@@ -4435,153 +4450,132 @@ mod tests {
         );
     }
 
-    fn publish_test_alias_inventory(
-        kernel: &Arc<Kernel>,
-        mm: MmId,
-        gpa: u64,
-        len: u64,
-    ) -> AliasInventoryRecord {
-        let mut reservation = kernel
-            .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
-            .expect("reserve test alias");
-        let transaction = reservation.transaction();
-        let frame = reservation.claim_frame().expect("frame");
-        let mapping = reservation.claim_mapping().expect("mapping");
-        let generation = MappingGeneration::from_backend_counter(NonZeroU64::MIN);
-        let length = FrameLength::from_mapping_extent(NonZeroU64::new(len).expect("non-zero"));
-        let permissions = MemPerms {
-            read: true,
-            write: true,
-            exec: false,
-        };
-        reservation
-            .push(FrameInventoryEvent::PrepareMapping {
-                transaction,
-                frame,
-                mapping,
-                generation,
-                gpa: Gpa::new(gpa),
-                length,
-                permissions,
-            })
-            .expect("prepare");
-        reservation
-            .push(FrameInventoryEvent::PublishMapping {
-                transaction,
-                mapping,
-                generation,
-            })
-            .expect("publish");
-        kernel
-            .frame_inventory()
-            .apply(mm, reservation.commit(()))
-            .expect("apply");
-        AliasInventoryRecord {
-            frame,
-            mapping,
-            generation: NonZeroU64::MIN,
-            permissions,
+    struct DummyExecutor;
+
+    impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for DummyExecutor {
+        type Error = String;
+        type Code = ();
+
+        fn prepare(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+            _code: &(),
+            _cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        ) -> Result<usize, Self::Error> {
+            Ok(0)
         }
     }
 
-    /// Regression witness for rv3449 P0 #1 & #3: replacing the first page of a
-    /// 3-page host alias at the same start VA must trim the predecessor's pages
-    /// 2..3 rather than overwriting the map entry by key and orphaning pages 2..3's
-    /// stage-2 GPA extent and kernel frame-inventory row.
-    #[test]
-    fn soft_map_fixed_partial_replacement_preserves_and_retires_tail_without_leaking_frames() {
-        const VA: u64 = 0x4000_0000_0000;
+    impl SpawnExecutor for DummyExecutor {
+        type Spawner = ();
+
+        fn spawner(&self) -> Self::Spawner {}
+
+        fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    fn make_test_vmm() -> (
+        SoftAarch64Vmm<DummyExecutor>,
+        carrick_kernel::dispatch::SyscallDispatcher,
+        Arc<Kernel>,
+        MmId,
+    ) {
+        let stage2 = Arc::new(
+            ExclusiveStage2::new(SoftStage2::new().expect("allocate SoftStage2"))
+                .expect("ExclusiveStage2"),
+        );
+        let seat = Arc::new(SoftRunSeat::new(slot_mpidr(0)));
+        stage2.arbiter.seat(&seat);
         let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_bridges(
             crate::runner::refusing_soft_bridges(),
         );
         let ctx = dispatcher.capture_one_task_context().expect("task context");
         let kernel = Arc::clone(ctx.kernel());
         let mm = ctx.shared().mm().id();
-        let weak_inv = (Arc::downgrade(&kernel), mm);
-        let stage2 = ExclusiveStage2::new(SoftStage2::new().expect("allocate SoftStage2"))
-            .expect("ExclusiveStage2");
-        let mut host_aliases = BTreeMap::new();
-        let mut next_alias_gpa = SOFT_ALIAS_GPA_BASE;
-
-        // 1) Map 3 pages at VA..VA+3P.
-        let gpa3 = {
-            let mut s2 = stage2.arbiter.borrow_when_released();
-            let g = s2
-                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, 3 * GUEST_PAGE_BYTES)
-                .expect("gpa3");
-            s2.map_owned_anonymous(g, 3 * GUEST_PAGE_BYTES, rw_perms(), true)
-                .expect("map 3P");
-            g
+        drop(ctx);
+        let mut vmm = SoftAarch64Vmm {
+            stage2,
+            protections: Arc::new(MemoryProtections::default()),
+            seat,
+            next_alias_gpa: SOFT_ALIAS_GPA_BASE,
+            host_aliases: BTreeMap::new(),
+            pending_alias_inventory: None,
+            staged_alias_va: None,
+            kernel_inventory: None,
+            spawner: Mutex::new(()),
+            next_slot: 1,
+            boot_count: 1,
         };
-        next_alias_gpa = gpa3 + 3 * GUEST_PAGE_BYTES;
-        let inv3 = publish_test_alias_inventory(&kernel, mm, gpa3, 3 * GUEST_PAGE_BYTES);
-        host_aliases.insert(
-            VA,
-            SoftHostAlias {
-                va_end: VA + 3 * GUEST_PAGE_BYTES,
-                gpa_start: gpa3,
-                inventory: Some(inv3),
-            },
-        );
+        vmm.bind_kernel_frame_inventory(&kernel, mm);
+        (vmm, dispatcher, kernel, mm)
+    }
 
-        // 2) MAP_FIXED replacement of page 0 at the same start VA.
-        let gpa1 = {
-            let mut s2 = stage2.arbiter.borrow_when_released();
-            let g = s2
-                .allocate_free_gpa(next_alias_gpa, SOFT_ALIAS_GPA_LIMIT, GUEST_PAGE_BYTES)
-                .expect("gpa1");
-            s2.map_owned_anonymous(g, GUEST_PAGE_BYTES, rw_perms(), true)
-                .expect("map 1P");
-            g
-        };
-        let inv1 = publish_test_alias_inventory(&kernel, mm, gpa1, GUEST_PAGE_BYTES);
-        retire_host_alias_range(
-            &mut host_aliases,
-            Some(&weak_inv),
-            &stage2,
-            &mut next_alias_gpa,
-            VA,
-            GUEST_PAGE_BYTES,
-        )
-        .expect("trim predecessor page 0");
-        host_aliases.insert(
-            VA,
-            SoftHostAlias {
-                va_end: VA + GUEST_PAGE_BYTES,
-                gpa_start: gpa1,
-                inventory: Some(inv1),
-            },
-        );
+    fn vmm_add_anon_alias(
+        vmm: &mut SoftAarch64Vmm<DummyExecutor>,
+        kernel: &Arc<Kernel>,
+        mm: MmId,
+        va: u64,
+        len: u64,
+    ) -> u64 {
+        let reservation = kernel
+            .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
+            .expect("reserve alias");
+        vmm.begin_alias_inventory(reservation)
+            .expect("begin_alias_inventory");
+        let (gpa, writable) = vmm
+            .add_alias(
+                va,
+                0,
+                len,
+                &[],
+                HostAliasBacking::Anonymous {
+                    sharing: HostAliasSharing::Shared,
+                },
+            )
+            .expect("add_alias");
+        assert!(writable);
+        let commit = vmm.take_alias_inventory().expect("staged alias inventory");
+        kernel
+            .frame_inventory()
+            .apply(mm, commit)
+            .expect("apply alias inventory");
+        gpa
+    }
+
+    /// Regression witness for rv3449 P0 #1 & rv3449r2 P0 #3: replacing the first
+    /// page of a 3-page host alias at the same start VA via `Aarch64Vmm::add_alias`
+    /// must trim the predecessor's pages 2..3 rather than overwriting by start VA
+    /// and orphaning pages 2..3's stage-2 GPA extent and kernel frame-inventory row.
+    #[test]
+    fn soft_map_fixed_partial_replacement_preserves_and_retires_tail_without_leaking_frames() {
+        const VA: u64 = 0x4000_0000_0000;
+        let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+
+        // 1) Map 3 pages at VA..VA+3P through Aarch64Vmm::add_alias.
+        let _gpa3 = vmm_add_anon_alias(&mut vmm, &kernel, mm, VA, 3 * GUEST_PAGE_BYTES);
+
+        // 2) Replace page 0 at the same start VA through Aarch64Vmm::add_alias.
+        let _gpa1 = vmm_add_anon_alias(&mut vmm, &kernel, mm, VA, GUEST_PAGE_BYTES);
 
         // Pages 1..3 of the predecessor must remain tracked and live (total 3 pages: 1P new + 2P tail).
-        assert_eq!(
-            stage2
-                .arbiter
-                .borrow_when_released()
-                .alias_arena_occupied_bytes(),
-            3 * GUEST_PAGE_BYTES
-        );
+        assert_eq!(vmm.alias_arena_occupied_bytes(), 3 * GUEST_PAGE_BYTES);
         let mid_snap = kernel.frame_inventory().snapshot();
         assert_eq!(mid_snap.mappings.len(), 2);
         assert_eq!(mid_snap.frames.len(), 2);
 
-        // 3) Unmap all 3 pages VA..VA+3P: both stage 2 and kernel frame inventory (mappings + frames) return to 0.
-        retire_host_alias_range(
-            &mut host_aliases,
-            Some(&weak_inv),
-            &stage2,
-            &mut next_alias_gpa,
-            VA,
-            3 * GUEST_PAGE_BYTES,
-        )
-        .expect("unmap all 3 pages");
-        assert_eq!(
-            stage2
-                .arbiter
-                .borrow_when_released()
-                .alias_arena_occupied_bytes(),
-            0
-        );
+        // 3) Unmap all 3 pages through Aarch64Vmm::on_unmap: both stage 2 and kernel frame inventory return to 0.
+        vmm.on_unmap(VA, (3 * GUEST_PAGE_BYTES) as usize)
+            .expect("on_unmap 3P");
+        assert_eq!(vmm.alias_arena_occupied_bytes(), 0);
         let final_snap = kernel.frame_inventory().snapshot();
         assert!(
             final_snap.mappings.is_empty(),
@@ -4595,131 +4589,137 @@ mod tests {
         );
     }
 
-    /// Regression witness for rv3449 P0 #2 & #3: subrange `MREMAP_FIXED` moving the
-    /// middle page of a 3-page alias must split the original 3-page inventory record
-    /// across the left survivor, right survivor, and repointed destination so all three
-    /// retire cleanly without leaking mappings or zero-ref `FrameId` rows.
+    /// Regression witness for rv3449r2 P0 #1: if predecessor retirement fails inside
+    /// `Aarch64Vmm::add_alias` (e.g. due to an inventory error), `host_aliases` must
+    /// keep the predecessor intact so a subsequent `on_unmap` still reclaims it, while
+    /// the candidate's stage-2 window and staged inventory are rolled back.
+    #[test]
+    fn soft_map_fixed_failed_predecessor_retire_preserves_predecessor_ownership() {
+        const VA: u64 = 0x4000_0000_0000;
+        let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+
+        let _gpa3 = vmm_add_anon_alias(&mut vmm, &kernel, mm, VA, 3 * GUEST_PAGE_BYTES);
+        // Corrupt the predecessor's recorded generation so `update_alias_frame_inventory`
+        // fails with `GenerationMismatch` when `add_alias` tries to trim it.
+        let orig_gen = vmm
+            .host_aliases
+            .get_mut(&VA)
+            .and_then(|a| a.inventory.as_mut())
+            .expect("predecessor inventory");
+        let saved_gen = orig_gen.generation;
+        orig_gen.generation = NonZeroU64::new(99).expect("99");
+
+        let reservation = kernel
+            .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
+            .expect("reserve candidate");
+        vmm.begin_alias_inventory(reservation)
+            .expect("begin_alias_inventory");
+        let err = vmm
+            .add_alias(
+                VA,
+                0,
+                GUEST_PAGE_BYTES,
+                &[],
+                HostAliasBacking::Anonymous {
+                    sharing: HostAliasSharing::Shared,
+                },
+            )
+            .expect_err("corrupted predecessor generation must fail retirement");
+        assert!(
+            err.to_string().contains("apply alias inventory retirement"),
+            "unexpected error: {err}"
+        );
+        // Candidate window was rolled back (only the original 3P remains) and predecessor stays tracked.
+        assert_eq!(vmm.alias_arena_occupied_bytes(), 3 * GUEST_PAGE_BYTES);
+        assert!(
+            vmm.host_aliases.contains_key(&VA),
+            "predecessor must remain in host_aliases after failed retirement"
+        );
+
+        // Restore valid generation and verify `on_unmap` cleanly retires the intact predecessor.
+        vmm.host_aliases
+            .get_mut(&VA)
+            .and_then(|a| a.inventory.as_mut())
+            .expect("predecessor still present")
+            .generation = saved_gen;
+        vmm.on_unmap(VA, (3 * GUEST_PAGE_BYTES) as usize)
+            .expect("on_unmap intact predecessor");
+        assert_eq!(vmm.alias_arena_occupied_bytes(), 0);
+        let snap = kernel.frame_inventory().snapshot();
+        assert!(
+            snap.mappings.is_empty(),
+            "leaked mappings: {:?}",
+            snap.mappings
+        );
+        assert!(snap.frames.is_empty(), "leaked frames: {:?}", snap.frames);
+    }
+
+    /// Regression witness for rv3449 P0 #2/#3 and rv3449r2 P0 #2/#3: both exact
+    /// subrange and growing subrange `MREMAP_FIXED` through
+    /// `Aarch64Vmm::publish_shared_repoint` + `Aarch64Vmm::on_unmap` must split the
+    /// original inventory record across source survivors and the repointed destination
+    /// so every live VA retires cleanly with zero leaked mappings or `FrameId` rows.
     #[test]
     fn soft_subrange_shared_repoint_splits_and_retires_frame_inventory() {
         const OLD_VA: u64 = 0x4000_0000_0000;
         const NEW_VA: u64 = 0x4000_1000_0000;
-        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_bridges(
-            crate::runner::refusing_soft_bridges(),
-        );
-        let ctx = dispatcher.capture_one_task_context().expect("task context");
-        let kernel = Arc::clone(ctx.kernel());
-        let mm = ctx.shared().mm().id();
-        let weak_inv = (Arc::downgrade(&kernel), mm);
-        let stage2 = ExclusiveStage2::new(SoftStage2::new().expect("allocate SoftStage2"))
-            .expect("ExclusiveStage2");
-        let gpa = {
-            let mut s2 = stage2.arbiter.borrow_when_released();
-            let g = s2
-                .allocate_free_gpa(
-                    SOFT_ALIAS_GPA_BASE,
-                    SOFT_ALIAS_GPA_LIMIT,
-                    3 * GUEST_PAGE_BYTES,
-                )
-                .expect("gpa");
-            s2.map_owned_anonymous(g, 3 * GUEST_PAGE_BYTES, rw_perms(), true)
-                .expect("map 3P");
-            g
-        };
-        let inv3 = publish_test_alias_inventory(&kernel, mm, gpa, 3 * GUEST_PAGE_BYTES);
-        let mut host_aliases = BTreeMap::new();
-        host_aliases.insert(
-            OLD_VA,
-            SoftHostAlias {
-                va_end: OLD_VA + 3 * GUEST_PAGE_BYTES,
-                gpa_start: gpa,
-                inventory: Some(inv3),
-            },
-        );
-        // Simulate subrange `MREMAP_FIXED` moving middle page [OLD_VA+1P, OLD_VA+2P) -> NEW_VA.
-        host_aliases.insert(
-            NEW_VA,
-            SoftHostAlias {
-                va_end: NEW_VA + GUEST_PAGE_BYTES,
-                gpa_start: gpa + GUEST_PAGE_BYTES,
-                inventory: None,
-            },
-        );
-        let mut next_alias_gpa = gpa + 3 * GUEST_PAGE_BYTES;
-        retire_host_alias_range(
-            &mut host_aliases,
-            Some(&weak_inv),
-            &stage2,
-            &mut next_alias_gpa,
-            OLD_VA + GUEST_PAGE_BYTES,
-            GUEST_PAGE_BYTES,
-        )
-        .expect("unmap moved middle source page");
+        for dest_pages in [1u64, 2u64] {
+            let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+            let gpa = vmm_add_anon_alias(&mut vmm, &kernel, mm, OLD_VA, 3 * GUEST_PAGE_BYTES);
 
-        // All 3 pages stay mapped in stage 2, and kernel frame inventory now has 3 exact 1-page records (and 3 frames).
-        assert_eq!(
-            stage2
-                .arbiter
-                .borrow_when_released()
-                .alias_arena_occupied_bytes(),
-            3 * GUEST_PAGE_BYTES
-        );
-        let mid_snap = kernel.frame_inventory().snapshot();
-        assert_eq!(
-            mid_snap.mappings.len(),
-            3,
-            "expected 3 split mappings: {:?}",
-            mid_snap.mappings
-        );
-        assert_eq!(
-            mid_snap.frames.len(),
-            3,
-            "expected 3 live frames (old 3P frame retired): {:?}",
-            mid_snap.frames
-        );
-        assert!(
-            mid_snap
-                .mappings
-                .iter()
-                .all(|m| m.length.raw() == GUEST_PAGE_BYTES)
-        );
+            // Publish subrange MREMAP_FIXED destination (1P exact or 2P growing) via Aarch64Vmm::publish_shared_repoint.
+            vmm.publish_shared_repoint(
+                NEW_VA,
+                gpa + GUEST_PAGE_BYTES,
+                (dest_pages * GUEST_PAGE_BYTES) as usize,
+                carrick_mmu_core::aarch64::UserLeafAccess::READ_WRITE,
+            )
+            .expect("publish_shared_repoint");
+            vmm.on_unmap(OLD_VA + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+                .expect("unmap moved middle source page");
 
-        // Now unmap the 3 surviving VAs (OLD_VA page 0, OLD_VA page 2, NEW_VA): everything returns to 0.
-        retire_host_alias_range(
-            &mut host_aliases,
-            Some(&weak_inv),
-            &stage2,
-            &mut next_alias_gpa,
-            OLD_VA,
-            3 * GUEST_PAGE_BYTES,
-        )
-        .expect("unmap old VA ends");
-        retire_host_alias_range(
-            &mut host_aliases,
-            Some(&weak_inv),
-            &stage2,
-            &mut next_alias_gpa,
-            NEW_VA,
-            GUEST_PAGE_BYTES,
-        )
-        .expect("unmap repointed destination");
+            assert_eq!(vmm.alias_arena_occupied_bytes(), 3 * GUEST_PAGE_BYTES);
+            let mid_snap = kernel.frame_inventory().snapshot();
+            assert_eq!(
+                mid_snap.mappings.len(),
+                3,
+                "dest_pages={dest_pages}: expected 3 split mappings (left, right, dest): {:?}",
+                mid_snap.mappings
+            );
+            assert_eq!(
+                mid_snap.frames.len(),
+                3,
+                "dest_pages={dest_pages}: expected 3 live frames (old 3P frame retired): {:?}",
+                mid_snap.frames
+            );
+            assert!(
+                mid_snap
+                    .mappings
+                    .iter()
+                    .any(|m| m.gpa.raw() == gpa + GUEST_PAGE_BYTES
+                        && m.length.raw() == dest_pages * GUEST_PAGE_BYTES),
+                "dest_pages={dest_pages}: destination must own its {dest_pages}P inventory record: {:?}",
+                mid_snap.mappings
+            );
 
-        assert_eq!(
-            stage2
-                .arbiter
-                .borrow_when_released()
-                .alias_arena_occupied_bytes(),
-            0
-        );
-        let final_snap = kernel.frame_inventory().snapshot();
-        assert!(
-            final_snap.mappings.is_empty(),
-            "leaked mappings: {:?}",
-            final_snap.mappings
-        );
-        assert!(
-            final_snap.frames.is_empty(),
-            "leaked frames: {:?}",
-            final_snap.frames
-        );
+            // Unmap source ends and repointed destination through Aarch64Vmm::on_unmap: everything returns to 0.
+            vmm.on_unmap(OLD_VA, (3 * GUEST_PAGE_BYTES) as usize)
+                .expect("unmap old VA ends");
+            vmm.on_unmap(NEW_VA, (dest_pages * GUEST_PAGE_BYTES) as usize)
+                .expect("unmap repointed destination");
+
+            assert_eq!(vmm.alias_arena_occupied_bytes(), 0);
+            let final_snap = kernel.frame_inventory().snapshot();
+            assert!(
+                final_snap.mappings.is_empty(),
+                "dest_pages={dest_pages}: leaked mappings: {:?}",
+                final_snap.mappings
+            );
+            assert!(
+                final_snap.frames.is_empty(),
+                "dest_pages={dest_pages}: leaked frames: {:?}",
+                final_snap.frames
+            );
+        }
     }
 }
