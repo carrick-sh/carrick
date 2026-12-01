@@ -3434,7 +3434,30 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         }
         if interrupt {
             service_runtime.cancel_service(wake_record, publishing_slot, service)?;
-            request_signal_reschedule(zone, service, wake_record);
+            if !service_runtime.graph.lock().has_member_wait(&wake_record) {
+                let mut effects = WakeEffects::default();
+                let passes = carrick_sched_core::OwedPasses::new();
+                let claimed = zone.interrupt_parked_futex(
+                    wake_record,
+                    publishing_slot,
+                    carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64,
+                    &NativeBucketWait {
+                        lifetime: core::marker::PhantomData,
+                        #[cfg(test)]
+                        probe: None,
+                    },
+                    &mut effects,
+                    &passes,
+                );
+                service.send_owed_passes(passes);
+                if claimed {
+                    service.wake_effects(effects);
+                } else {
+                    request_signal_reschedule(zone, service, wake_record);
+                }
+            } else {
+                request_signal_reschedule(zone, service, wake_record);
+            }
         }
         if let Some(channel) = channel {
             publish_signal_channel(
@@ -13513,11 +13536,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return None;
         }
         let row = graph.owner.task(self.key).ok()?;
+        let is_namespace_init = row.metadata().namespace_pid == 1;
         let (signal, info, action, forced) = row
             .native()
             .resources()
             .signals()
-            .take_deliverable_with_forced(self.record, blocked)?;
+            .take_deliverable_with_forced(self.record, blocked, is_namespace_init)?;
         self.last_forced_fault = forced;
         Some((signal, info, action))
     }
