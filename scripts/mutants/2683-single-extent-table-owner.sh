@@ -6,6 +6,7 @@
 #   M4: memory.rs constructs a second ExtentTable::new().
 #   M5: SoftStage2::inline_ram drops read-frame page alignment check.
 #   M6: SoftMemory::write routes to write_gpa_bytes, bypassing stage-2 write permission.
+#   M7: facade.rs adds a type-aliased stored & populated mirror ExtentTable on SoftStage2.
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel) || exit 2
 base_sha=$(git -C "$repo" rev-parse HEAD) || exit 2
@@ -61,6 +62,19 @@ mutate() {
                 return None;
             }' '        let read_ptr = read.and_then(|frame| {' "$fac" ;;
     M6) replace '        self.stage2.write(address, bytes)' '        self.stage2.write_gpa_bytes(address.0, bytes).map_err(|_| MemoryFault { address })' "$mem" ;;
+    M7) replace 'pub struct SoftStage2 {
+    geometry: MappingGeometry,
+    extents: ExtentTable,' 'type MirrorExtents = ExtentTable;
+pub struct SoftStage2 {
+    geometry: MappingGeometry,
+    extents: ExtentTable,
+    mirror_extents: MirrorExtents,' "$fac"
+        replace '            extents,
+            core,' '            extents,
+            mirror_extents: MirrorExtents::new().map_err(|e| TrapError::Hypervisor(format!("mirror: {e:?}")))?,
+            core,' "$fac"
+        replace '        if self.extents.install(ExtentRecord::new(' '        let _ = self.mirror_extents.install(ExtentRecord::new(FrameGpa::new(extent.ipa()), extent.len().get(), OWNER));
+        if self.extents.install(ExtentRecord::new(' "$fac" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$repo" diff --quiet -- "$mem" "$fac"; then
@@ -70,7 +84,7 @@ mutate() {
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4 M5 M6); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4 M5 M6 M7); fi
 for m in "${mutants[@]}"; do
     if ! restore; then
         echo "error: restore before $m failed" >&2
@@ -81,7 +95,7 @@ for m in "${mutants[@]}"; do
     log=$out/$m.log
     case $m in
     M1 | M2 | M3 | M5 | M6) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_memory_shares_single_extent_table_domain_with_soft_stage2) > "$log" 2>&1 ;;
-    M4) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_stage2_is_the_only_extent_table_owner_in_crate) > "$log" 2>&1 ;;
+    M4 | M7) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_stage2_is_the_only_extent_table_owner_in_crate) > "$log" 2>&1 ;;
     esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
