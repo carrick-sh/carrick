@@ -1717,10 +1717,10 @@ impl<X: ForkStockCrossing> UserWriteVenue<Aarch64ParkedContext> for NativeWriteV
             &*(carrick_el1_abi::EL1_ZONE_BASE as *const ZoneTables<Aarch64ParkedContext>)
         };
         carrick_el1::memory::settle_owed_for_transfer(
-            self.task,
-            carrick_el1::substrate::sched::object_wait::space_access(zone, self.slot),
+            self.service.task,
+            carrick_el1::substrate::sched::object_wait::space_access(zone, self.service.slot),
             carrick_el1::memory::reservations::shared_guest(),
-            u32::from(self.slot.raw()),
+            u32::from(self.service.slot.raw()),
             carrick_el1::isa::aarch64::cross_hvc_return_settlement,
         )
     }

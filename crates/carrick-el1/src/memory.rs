@@ -2034,8 +2034,10 @@ pub fn settle_owed_for_transfer<
             SpaceWaitCause::PendingEdit => Wire::PendingEdit,
             SpaceWaitCause::Gate => Wire::Gate,
             SpaceWaitCause::Metadata => Wire::Metadata,
-            // The doorbell answers no prepared overlap.
-            SpaceWaitCause::PreparedOverlap => return OwedSettlement::Unavailable,
+            // The doorbell answers no prepared overlap or fault selection.
+            SpaceWaitCause::PreparedOverlap | SpaceWaitCause::Selection => {
+                return OwedSettlement::Unavailable;
+            }
         }),
         SettlementProbe::Stale => OwedSettlement::Unavailable,
     }
