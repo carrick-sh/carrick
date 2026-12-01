@@ -150,7 +150,7 @@ mod serial_host {
                 carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
             let mut root = carrick_vfs::RootFsVfs::new();
             drop(root.set_overlay(Box::new(backend)));
-            let mut fs = FsState::new_with_host_resolver(None);
+            let mut fs = FsState::new_with_host_resolver(None, None);
             fs.rootfs_vfs = Arc::new(root);
             Self { scratch, fs }
         }

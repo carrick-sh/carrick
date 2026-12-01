@@ -11489,7 +11489,7 @@ impl FsViewFixture {
             .expect("fixture kernel context");
         let mm_authority = Arc::new(DispatchMmAuthority::new(mm_id));
         Self {
-            fs: FsState::new_with_host_resolver(None),
+            fs: FsState::new_with_host_resolver(None, None),
             file_authority: RwLock::new(None),
             io: RuntimeIo::new(),
             mm_binding: DispatchMmBinding::new(mm_authority),
