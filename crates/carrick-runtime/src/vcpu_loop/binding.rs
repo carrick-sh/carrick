@@ -10554,6 +10554,7 @@ mod tests {
                     .unwrap(),
             );
             state.zone_mm = Some(mm.raw());
+            state.service_kernel_context = Some(root.retain_exact());
             let task = executor::tests::task_state(&root, 843);
             let binding = executor::tests::hvpatch_test_binding(&root, &task, 843);
             let mut snapshot = task.cpu;
