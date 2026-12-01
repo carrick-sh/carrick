@@ -892,6 +892,13 @@ impl SettledX86Leaf {
         self.span_bytes
     }
 
+    /// Whether this settled leaf is an owner-issued private leaf (`PRIVATE` bit).
+    /// Host-installed `Pml4Manager` leaves (compact GPAs, high-VA aliases) never
+    /// carry `PRIVATE`.
+    pub const fn is_private(self) -> bool {
+        self.word.raw() & carrick_mmu_core::x86::descriptor_txn::PRIVATE != 0
+    }
+
     /// Physical output GPA for `va` when the settled leaf is present.
     pub const fn present_output(self, va: GuestVa) -> Option<Gpa> {
         let raw = self.word.raw();
@@ -901,6 +908,17 @@ impl SettledX86Leaf {
         let offset_mask = self.span_bytes.saturating_sub(1);
         let addr_mask = carrick_mmu_core::x86::descriptor_txn::ADDRESS & !offset_mask;
         Some(Gpa::new((raw & addr_mask) | (va.raw() & offset_mask)))
+    }
+
+    /// Physical output GPA for `va` when this is an owner-issued present private
+    /// leaf. Non-private host-mapped leaves return `None` so callers keep the
+    /// backend's VA-keyed window resolution (e.g. NVMM compact GPAs, KVM high-VA
+    /// aliases).
+    pub const fn private_present_output(self, va: GuestVa) -> Option<Gpa> {
+        if !self.is_private() {
+            return None;
+        }
+        self.present_output(va)
     }
 }
 
@@ -939,22 +957,25 @@ impl<F: Fn(u64) -> Option<u64>> carrick_mmu_core::x86::descriptor_txn::LiveDescr
 }
 
 /// Read one live 64-bit x86 page-table descriptor from a mapped guest-RAM
-/// host pointer using an acquire atomic load when 8-byte aligned.
+/// host pointer using an acquire atomic load. Returns `None` if `host` is not
+/// 8-byte aligned (every live x86 page-table descriptor slot is naturally
+/// 8-byte aligned inside a 4 KiB-aligned frame).
 ///
 /// # Safety
-/// `host` must point to 8 readable bytes of live guest RAM that remain valid
-/// for the duration of this call.
-pub unsafe fn load_live_descriptor_word(host: *const u8) -> u64 {
-    if (host as usize) & (core::mem::align_of::<u64>() - 1) == 0 {
-        // SAFETY: caller guarantees 8 valid readable bytes and alignment was checked.
-        unsafe {
-            std::sync::atomic::AtomicU64::from_ptr(host as *mut u64)
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
-    } else {
-        // SAFETY: caller guarantees 8 valid readable bytes.
-        unsafe { core::ptr::read_unaligned(host as *const u64) }
+/// `host` must point to 8 readable bytes of live guest RAM that remain mapped
+/// and valid for the duration of this call, with no concurrent non-atomic host
+/// writes to those 8 bytes (callers hold their backend PML4 lock to exclude
+/// host bulk table copies).
+pub unsafe fn load_live_descriptor_word(host: *const u8) -> Option<u64> {
+    if (host as usize) & (core::mem::align_of::<u64>() - 1) != 0 {
+        return None;
     }
+    // SAFETY: caller guarantees 8 valid readable bytes with no concurrent
+    // non-atomic host writes, and 8-byte alignment was checked above.
+    Some(unsafe {
+        std::sync::atomic::AtomicU64::from_ptr(host as *mut u64)
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
 }
 
 /// Walk the live guest x86-64 page tables rooted at `root` for `va` and

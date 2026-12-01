@@ -808,17 +808,27 @@ impl X86Vmm for NvmmVmm {
         &self,
         va: u64,
     ) -> Option<carrick_x86::vmm::LeafRead<carrick_x86::vmm::SettledX86Leaf>> {
-        let _page_tables = lock_page_tables(&self.page_tables);
+        // Lock order matches `NvmmVmm::resolve`: `regions` before `page_tables`.
         let regions = read_regions(&self.regions);
+        let _page_tables = lock_page_tables(&self.page_tables);
         carrick_x86::vmm::read_live_stable_leaf(
             Gpa::new(NVMM_X86_LAYOUT.pml4_base),
             GuestVa::new(va),
             |pa| {
                 let host = resolve_region_gpa(&regions, pa, core::mem::size_of::<u64>())?;
-                // SAFETY: `resolve_region_gpa` proved 8 live guest-RAM bytes exist at `host`.
-                Some(unsafe { carrick_x86::vmm::load_live_descriptor_word(host) })
+                // SAFETY: `regions` read guard keeps the mapping valid and `_page_tables`
+                // excludes host bulk PML4 copies during this acquire load.
+                unsafe { carrick_x86::vmm::load_live_descriptor_word(host) }
             },
         )
+    }
+
+    fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
+        if gpa.raw() != va.raw() {
+            let regions = read_regions(&self.regions);
+            return resolve_region_gpa(&regions, gpa.raw(), len);
+        }
+        self.host_ptr(va.raw(), len)
     }
 
     fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {

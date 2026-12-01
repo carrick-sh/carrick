@@ -5,18 +5,23 @@
 #       back to syscall_buffer_gpa (pre-fix behavior).
 #   X2: X86EngineCore::core_stage1_output treats LeafRead::InFlight as no live
 #       output (falls back to hole / reserved zero / identity).
-#   X3: X86EngineCore::core_stage1_output ignores a settled leaf's present_output
-#       and falls back to syscall_buffer_gpa (misses moved frame after ExposeRelink).
+#   X3: X86EngineCore::core_stage1_output ignores a settled private leaf's
+#       private_present_output and falls back to syscall_buffer_gpa (misses moved
+#       frame after ExposeRelink).
+#   X4: X86EngineCore::core_stage1_output uses present_output even for non-private
+#       host-mapped leaves (breaks NVMM compact-GPA and KVM high-VA-alias lookups).
 set -uo pipefail
-repo=$(git rev-parse --show-toplevel)
+repo=$(git rev-parse --show-toplevel) || exit 2
+base_sha=$(git -C "$repo" rev-parse HEAD) || exit 2
 engine=$repo/crates/carrick-x86/src/engine.rs
 out=${MUTANT_OUT:-$repo/target/mutants-3369}
 mkdir -p "$out"
-if [ -n "$(git -C "$repo" status --porcelain -- "$engine")" ]; then
+dirty=$(git -C "$repo" status --porcelain -- "$engine") || exit 2
+if [ -n "$dirty" ]; then
     echo "refusing: uncommitted edits in a mutated file; commit them first" >&2
     exit 2
 fi
-restore() { git -C "$repo" checkout HEAD -- "$engine"; }
+restore() { git -C "$repo" checkout "$base_sha" -- "$engine"; }
 trap restore EXIT
 
 replace() {
@@ -29,13 +34,14 @@ mutate() {
             Some(carrick_guest_arch::LeafRead::InFlight) => {
                 return Ok(carrick_guest_arch::LeafRead::InFlight);
             }
-            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),
+            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),
             None => None,
         };' '        let live_output: Option<Gpa> = None;' "$engine" ;;
     X2) replace '            Some(carrick_guest_arch::LeafRead::InFlight) => {
                 return Ok(carrick_guest_arch::LeafRead::InFlight);
             }' '            Some(carrick_guest_arch::LeafRead::InFlight) => None,' "$engine" ;;
-    X3) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(_)) => None,' "$engine" ;;
+    X3) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(_)) => None,' "$engine" ;;
+    X4) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),' "$engine" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$repo" diff --quiet -- "$engine"; then
@@ -45,12 +51,15 @@ mutate() {
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(X1 X2 X3); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(X1 X2 X3 X4); fi
 for m in "${mutants[@]}"; do
     restore
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
-    (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1
+    case $m in
+    X1 | X2 | X3) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1 ;;
+    X4) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_preserves_va_keyed_backing_for_non_private_host_leaves) > "$log" 2>&1 ;;
+    esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then
         echo "$m KILLED ($(grep -c '\.\.\. FAILED$' "$log") failed)"

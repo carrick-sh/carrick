@@ -1592,7 +1592,7 @@ impl<V: X86Vmm> carrick_hal::core_read::CoreMemorySource for X86EngineCore<V> {
             Some(carrick_guest_arch::LeafRead::InFlight) => {
                 return Ok(carrick_guest_arch::LeafRead::InFlight);
             }
-            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),
+            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),
             None => None,
         };
         Ok(carrick_guest_arch::LeafRead::Settled(

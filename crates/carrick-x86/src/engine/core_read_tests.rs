@@ -58,7 +58,7 @@ impl LiveRelinkTables {
         let pages = self.pages.lock().ok()?;
         let page = pages.get(&base)?;
         // SAFETY: `page` is an aligned 4 KiB heap allocation and `off + 8 <= 0x1000`.
-        Some(unsafe { crate::vmm::load_live_descriptor_word(page.as_ptr().add(off)) })
+        unsafe { crate::vmm::load_live_descriptor_word(page.as_ptr().add(off)) }
     }
 
     fn execute(
@@ -474,4 +474,68 @@ fn read_live_stable_leaf_handles_all_x86_leaf_sizes_and_absent_tables() {
         crate::vmm::read_live_stable_leaf(Gpa::new(root + 8), va_4k, load),
         None
     );
+}
+
+/// Non-private host-installed leaves (e.g. NVMM compact GPAs or KVM high-VA
+/// aliases, which never carry `PRIVATE`) must preserve the VA-keyed host window
+/// resolution rather than redirecting `syscall_buffer_host_ptr` to the raw
+/// physical slot GPA.
+#[test]
+fn core_read_preserves_va_keyed_backing_for_non_private_host_leaves() {
+    use carrick_mmu_core::x86::descriptor_txn::{PRESENT, USER, WRITE};
+
+    let layout = test_layout();
+    let tables = std::sync::Arc::new(LiveRelinkTables::new(layout.pml4_base));
+    let mut next_table_gpa = layout.pml4_base + 0x1000;
+
+    let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x90_0000;
+    let compact_gpa = 0x0001_0000_0000u64;
+    tables.ensure_table_path(va, &mut next_table_gpa);
+
+    // Install a non-PRIVATE host leaf mapping `va -> compact_gpa` (as NVMM
+    // compact GPAs and KVM high-VA aliases do).
+    let root = layout.pml4_base;
+    let pml4e = tables.load_word(root + ((va >> 39) & 511) * 8).unwrap();
+    let pdpte = tables
+        .load_word(
+            (pml4e & carrick_mmu_core::x86::descriptor_txn::ADDRESS) + ((va >> 30) & 511) * 8,
+        )
+        .unwrap();
+    let pde = tables
+        .load_word(
+            (pdpte & carrick_mmu_core::x86::descriptor_txn::ADDRESS) + ((va >> 21) & 511) * 8,
+        )
+        .unwrap();
+    let pt_pa = (pde & carrick_mmu_core::x86::descriptor_txn::ADDRESS) + ((va >> 12) & 511) * 8;
+    carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords::store_unlinked(
+        tables.as_ref(),
+        pt_pa,
+        compact_gpa | PRESENT | WRITE | USER,
+    )
+    .unwrap();
+
+    let mut vm = LiveRelinkVmm::new(std::sync::Arc::clone(&tables), compact_gpa);
+    // Backing is keyed by VA (as on NVMM compact GPA and KVM high-VA alias),
+    // NOT by compact_gpa.
+    vm.backing_pages.remove(&compact_gpa);
+    vm.backing_pages.insert(va, Box::new([0x77; 0x1000]));
+
+    let mut engine = X86EngineCore::from_parts(vm, TestVcpu::default(), layout);
+    const MM: u64 = 99;
+    engine.mm_generation = MM;
+
+    let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+    let index = spaces.publish_closed(MM, 0x1000, 0).unwrap();
+    {
+        let excluded = spaces.raise_and_wait_for_editor(index, || {});
+        let bytes = carrick_hal::core_read::read_core_bytes(&engine, &excluded, va, 16)
+            .expect("non-private host leaf preserves VA-keyed backing");
+        assert_eq!(bytes, vec![0x77; 16]);
+        assert_eq!(
+            engine.vm.translated_reads.lock().unwrap().as_slice(),
+            &[(va, va)],
+            "non-private host leaf must resolve via VA-keyed syscall_buffer_gpa"
+        );
+    }
+    spaces.lower(index);
 }
