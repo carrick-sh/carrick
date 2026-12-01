@@ -10481,8 +10481,13 @@ mod tests {
         use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
 
         let dispatcher = SyscallDispatcher::new();
-        let (_runtime, scheduler, kernel, root, process, generation) =
+        let (runtime, scheduler, kernel, root, process, generation) =
             test_carrier_graph_with_dispatcher!(72_843, dispatcher);
+        use crate::vcpu_loop::executor::binding::TaskBindingResolver;
+        let root_authority = runtime
+            .persistent_bindings()
+            .take_submission_authority(root.thread().key(), generation)
+            .unwrap();
         let registration = scheduler
             .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
             .unwrap();
@@ -10603,7 +10608,7 @@ mod tests {
                 registration: Some(&registration),
                 scheduler: &scheduler,
                 publish_test_descendant: &|_, _| unreachable!(),
-                current: None,
+                current: Some(&root_authority),
                 authority: executor::ExecutionLeaseAuthoritySlot::from(Some(running.take_lease())),
                 exec_replacement: None,
             };
