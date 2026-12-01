@@ -547,6 +547,8 @@ struct Seen {
     /// first contiguous streak before switching away (`first_streak`).
     count_pc: std::sync::atomic::AtomicU64,
     counted: std::sync::atomic::AtomicU64,
+    cur_streak: std::sync::atomic::AtomicU64,
+    streaks: Mutex<Vec<u64>>,
     first_streak: std::sync::atomic::AtomicU64,
     first_streak_done: AtomicBool,
 }
@@ -602,10 +604,15 @@ impl ExecuteBlock for WatchExecutor {
         if watched_pc != 0 {
             if start == watched_pc {
                 self.seen.counted.fetch_add(1, Ordering::AcqRel);
+                self.seen.cur_streak.fetch_add(1, Ordering::AcqRel);
                 if !self.seen.first_streak_done.load(Ordering::Acquire) {
                     self.seen.first_streak.fetch_add(1, Ordering::AcqRel);
                 }
             } else if previous == watched_pc {
+                let len = self.seen.cur_streak.swap(0, Ordering::AcqRel);
+                if len > 0 {
+                    self.seen.streaks.lock().unwrap().push(len);
+                }
                 self.seen.first_streak_done.store(true, Ordering::Release);
             }
         }
@@ -1925,71 +1932,88 @@ fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
 
 /// W13 (#3409): a host borrower waiting on a holder whose exclusive monitor is
 /// permanently open waits at most `Q + CAP` (+ 1 in-flight) blocks and forces a
-/// hand-off (firing `carrick:soft-handoff-forced`).
+/// hand-off (emitting `carrick:soft-handoff-forced`).
 #[test]
 fn a_host_borrow_waits_at_most_quantum_plus_cap_blocks() {
     use carrick_aarch64::Aarch64Vmm as _;
     use carrick_hal::GuestVmBackend as _;
     let _carrier_lock = lock_soft_carrier_test();
     let (mut engine, seen, root) = watched(&[A64_HVC_IDLE]);
-    let spin_pc = sibling_entry_va() + 4;
-    place(&engine, sibling_entry_va(), &[A64_LDXR_X1_X0, A64_B_SELF]);
+    // Seat 1: open the exclusive monitor on DATA_WORD, then poll FLAG_WORD
+    // (initially 0) until the host writer sets it to 1, then exit via HVC #5.
+    // Because seat 1 exits on its very first block after the host write
+    // publishes FLAG_WORD=1, zero post-borrow blocks are counted.
+    let loop_pc = sibling_entry_va() + 4;
+    place(
+        &engine,
+        sibling_entry_va(),
+        &[
+            A64_LDXR_X1_X0,
+            A64_LDR_W4_X5,
+            A64_TBNZ_W4_BACK1,
+            A64_HVC_IDLE,
+        ],
+    );
+    engine
+        .backend()
+        .write_gpa(FLAG_WORD, &1u64.to_le_bytes())
+        .unwrap();
     let mut vcpu1 = engine
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("add sibling vCPU 1");
-    let kick1 = vcpu1.kick_handle();
     let rule = vcpu1.handoff_rule();
     let bound = rule.quantum.get() + u64::from(rule.cap) + 1;
     program_entry(&mut vcpu1, root, sibling_entry_va());
     vcpu1.set_reg(Reg::X(0), DATA_WORD).unwrap();
-    seen.count_pc.store(spin_pc, Ordering::Release);
-    let stop1 = AtomicBool::new(false);
+    vcpu1.set_reg(Reg::X(5), FLAG_WORD).unwrap();
+    seen.count_pc.store(loop_pc, Ordering::Release);
     let backend = engine.backend();
-    let (written, before, after, runs1) = std::thread::scope(|scope| {
-        let stop = &stop1;
+    let (written, before, after, exit1) = std::thread::scope(|scope| {
         let vcpu1 = &mut vcpu1;
-        let spinner = scope.spawn(move || run_seat(vcpu1, stop));
-        let end_spinner = || {
-            stop1.store(true, Ordering::Release);
-            kick1.kick();
-        };
-        if !seen.wait_for(spin_pc) {
-            end_spinner();
-            panic!("vCPU 1 never entered its open-monitor spin");
-        }
-        let before = seen.counted.load(Ordering::Acquire);
+        let spinner = scope.spawn(move || vcpu1.run());
+        assert!(
+            seen.wait_for(loop_pc),
+            "vCPU 1 never entered its open-monitor spin"
+        );
         let (tx, rx) = mpsc::channel();
+        let seen_writer = Arc::clone(&seen);
         let writer = scope.spawn(move || {
-            let _ = tx.send(
-                backend
-                    .write_gpa(DATA_WORD, &0x1234_5678_u64.to_le_bytes())
-                    .map_err(|e| format!("{e:?}")),
-            );
+            let before = seen_writer.counted.load(Ordering::Acquire);
+            let res = backend
+                .write_gpa(FLAG_WORD, &0u64.to_le_bytes())
+                .map_err(|e| format!("{e:?}"));
+            let after = seen_writer.counted.load(Ordering::Acquire);
+            let _ = tx.send((res, before, after));
         });
-        let written = rx.recv_timeout(DETECTOR);
-        let after = seen.counted.load(Ordering::Acquire);
-        end_spinner();
+        let (written, before, after) = rx.recv_timeout(DETECTOR).expect("host write finished");
         writer.join().unwrap();
-        (written, before, after, spinner.join().unwrap())
+        let exit1 = spinner.join().unwrap();
+        (written, before, after, exit1)
     });
-    assert_eq!(written.expect("host write finished"), Ok(()));
-    assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
+    assert_eq!(written, Ok(()));
+    assert!(matches!(exit1, Ok(Aarch64Exit::Halt)), "exit1={exit1:?}");
     let waited = after.saturating_sub(before);
     assert!(
         waited <= bound,
         "host borrower waited {waited} blocks (bound Q + CAP + 1 = {bound})"
     );
-    assert!(
-        vcpu1.handoff_census().forced >= 1,
-        "open-monitor host borrow must force at least one hand-off: {:?}",
-        vcpu1.handoff_census()
+    let census = vcpu1.handoff_census();
+    assert_eq!(
+        census.forced, 1,
+        "open-monitor host borrow must force exactly one hand-off: {census:?}"
+    );
+    assert_eq!(
+        census.withheld,
+        u64::from(rule.cap),
+        "open-monitor host borrow must withhold exactly CAP={} boundaries: {census:?}",
+        rule.cap
     );
 }
 
-/// W14 (#3409): after a hand-off, `run_seated` resets tenure (`tenure.acquire`)
-/// so the seat receives a full `Q`-block quantum on every re-acquisition inside
-/// the same `run()`, and hand-offs never consume `max_quanta_per_exit`.
+/// W14 (#3409): after every hand-off, `run_seated` resets tenure (`tenure.acquire`)
+/// so every re-acquired streak runs at least `Q` blocks before handing off again,
+/// and hand-offs never consume `max_quanta_per_exit`.
 #[test]
 fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
     let _carrier_lock = lock_soft_carrier_test();
@@ -2019,41 +2043,46 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
         let guard = seen.pcs.lock().unwrap();
         let _ = seen
             .cv
-            .wait_timeout_while(guard, DETECTOR, |_| {
-                seen.switches.load(Ordering::Acquire) < 12
-            })
+            .wait_timeout_while(guard, DETECTOR, |_| seen.streaks.lock().unwrap().len() < 6)
             .unwrap();
         stop.store(true, Ordering::Release);
         kick0.kick();
         kick1.kick();
         (first.join().unwrap(), second.join().unwrap())
     });
-    assert_eq!(
-        runs0.kicked, 1,
+    assert!(
+        matches!(runs0.last, Ok(Aarch64Exit::Kicked)) && runs0.kicked == 1,
         "hand-offs must not end run() via budget: {runs0:?}"
     );
-    assert!(matches!(runs0.last, Ok(Aarch64Exit::Kicked)));
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
-    let blocks0 = seen.counted.load(Ordering::Acquire);
-    let h0 = engine.vcpu().handoff_census().handoffs;
-    assert!(h0 >= 4, "expected at least 4 hand-offs by vCPU 0, got {h0}");
+    let streaks = seen.streaks.lock().unwrap().clone();
     assert!(
-        blocks0 >= h0 * quantum,
-        "every hand-off must grant a fresh {quantum}-block tenure: {blocks0} blocks across {h0} hand-offs"
+        streaks.len() >= 5,
+        "expected at least 5 completed streaks by vCPU 0, got {streaks:?}"
     );
+    // Ignore streaks[0] (pre-first-handoff uncontended run) and verify every
+    // subsequent post-handoff reacquisition runs at least a full `Q` blocks.
+    for (idx, &streak) in streaks[1..].iter().enumerate() {
+        assert!(
+            streak >= quantum,
+            "every hand-off must grant a fresh {quantum}-block tenure: post-handoff streak {} ran {streak} blocks (all={streaks:?})",
+            idx + 1
+        );
+    }
 }
 
 /// W15 (#3409): after waking from a WFI park inside `run_seated`, the seat
-/// resets tenure (`tenure.acquire`) so its first post-WFI burst runs a full
-/// `Q`-block quantum before handing off to a contending peer.
+/// resets tenure (`tenure.acquire`) so it does not hand off before its first
+/// post-WFI block and its first post-WFI streak runs a full `Q`-block quantum.
 #[test]
 fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
     const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
-    // `subs x10, x10, #1` (64-bit immediate 1) and `b.ne .-4`.
+    // `sub x10, x10, #1` (set_flags=false) and `tbnz w10, #8, .-4`:
+    // starting at x10 = 511 (0x1ff), runs 256 blocks (reaching Q = 256)
+    // before bit 8 clears at 255 and falls through to WFI.
     const A64_SUB_X10_X10_1: u32 = 0xd100_054a;
     const A64_TBNZ_X10_8_BACK1: u32 = 0x3747_ffea;
     let _carrier_lock = lock_soft_carrier_test();
-    // Seat 0: burn 260 (> Q = 256) blocks, then WFI, then spin at `post_wfi_pc`.
     let (mut engine, seen, root) =
         watched(&[A64_SUB_X10_X10_1, A64_TBNZ_X10_8_BACK1, A64_WFI, A64_B_SELF]);
     let wfi_pc = el1_idle_entry_va() + 8;
@@ -2097,6 +2126,10 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         kick1.kick();
         (first.join().unwrap(), second.join().unwrap())
     });
+    assert!(
+        seen.first_streak_done.load(Ordering::Acquire),
+        "timed out waiting for vCPU 0's first post-WFI streak to hand off"
+    );
     assert!(matches!(runs0.last, Ok(Aarch64Exit::Kicked)));
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
     assert!(
@@ -2104,20 +2137,30 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         "vCPU 0 must have parked in WFI"
     );
     let first_streak = seen.first_streak.load(Ordering::Acquire);
+    let h0 = engine.vcpu().handoff_census().handoffs;
     assert!(
-        first_streak >= quantum,
-        "waking from WFI must grant a fresh {quantum}-block tenure before first hand-off (got {first_streak})"
+        first_streak >= quantum && h0 == 1,
+        "waking from WFI must grant a fresh {quantum}-block tenure on the first reacquisition without an immediate pre-block hand-off (first_streak={first_streak}, handoffs={h0})"
     );
 }
 
-/// W16 (#3409): `carrick:soft-handoff-forced` is emitted on the forced-handoff
-/// path in `facade.rs` and counted by `scripts/dtrace/soft-handoff-forced.d`.
+/// W16 (#3409): `carrick:soft-handoff-forced` is emitted in executable code on
+/// the forced-handoff path in `facade.rs`, and `scripts/dtrace/soft-handoff-forced.d`
+/// is well-formed and counts `carrick*:::soft-handoff-forced`.
 #[test]
 fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let facade = std::fs::read_to_string(manifest_dir.join("src/facade.rs")).expect("facade.rs");
+    let facade_code: String = facade
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
     assert!(
-        facade.contains("carrick_kernel::probes::soft_handoff_forced("),
+        facade_code.contains("carrick_kernel::probes::soft_handoff_forced("),
         "facade.rs must emit carrick_kernel::probes::soft_handoff_forced on forced hand-off"
     );
     let script =
@@ -2127,4 +2170,13 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
         script.contains("carrick*:::soft-handoff-forced"),
         "soft-handoff-forced.d must count carrick*:::soft-handoff-forced"
     );
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("printf(") || trimmed.starts_with("printa(") {
+            assert!(
+                trimmed.matches('"').count() == 2,
+                "DTrace string literal must not span raw newlines: {trimmed}"
+            );
+        }
+    }
 }
