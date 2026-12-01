@@ -1358,8 +1358,11 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     impl Drop for JoinGuard {
         fn drop(&mut self) {
             self.abort.store(true, Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+            if let Some(handle) = self.handle.take()
+                && let Err(payload) = handle.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -1477,8 +1480,11 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     impl Drop for JoinGuard {
         fn drop(&mut self) {
             self.abort.store(true, Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+            if let Some(handle) = self.handle.take()
+                && let Err(payload) = handle.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -1537,10 +1543,16 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                // SAFETY: SIGQUIT is handled by the host pump and wakes the parked futex.
-                unsafe {
-                    assert_eq!(libc::kill(libc::getpid(), libc::SIGQUIT), 0);
+                struct WakeOnExit;
+                impl Drop for WakeOnExit {
+                    fn drop(&mut self) {
+                        // SAFETY: SIGQUIT is handled by the host pump and wakes the parked futex.
+                        unsafe {
+                            let _ = libc::kill(libc::getpid(), libc::SIGQUIT);
+                        }
+                    }
                 }
+                let _wake = WakeOnExit;
             }));
             Ok(())
         },

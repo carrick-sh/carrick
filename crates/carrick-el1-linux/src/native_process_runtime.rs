@@ -6023,15 +6023,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(control.blocked().0),
         );
-        if signal == carrick_signal_core::policy::Signal::KILL
-            || signals.has_default_terminating_deliverable(signal_record, blocked)
-        {
-            self.current.linux.mark_native_signal_work();
-        }
         let target_is_init = graph
             .owner
             .task(target_key)
             .is_ok_and(|row| row.metadata().namespace_pid == 1);
+        if signal == carrick_signal_core::policy::Signal::KILL
+            || signals.has_default_terminating_deliverable_with_init(
+                signal_record,
+                blocked,
+                target_is_init,
+            )
+        {
+            self.current.linux.mark_native_signal_work();
+        }
         let interrupt = signals.has_deliverable_with_init(signal_record, blocked, target_is_init);
         let ipc_channels = if interrupt {
             graph.pending.ipc_channels(&target_key)
@@ -7527,7 +7531,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .native()
             .resources()
             .signals()
-            .default_terminating_deliverable(self.record, blocked);
+            .default_terminating_deliverable_with_init(
+                self.record,
+                blocked,
+                row.metadata().namespace_pid == 1,
+            );
         if let Some(signal) = fatal
             && let Some(pending) = graph.service_wait(&self.record)
         {
@@ -13288,8 +13296,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         let mask = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
                             carrick_signal_core::SignalSet::from_bits(control.blocked().0),
                         );
-                        fatal_signal_work |=
-                            target_signals.has_default_terminating_deliverable(signal_record, mask);
+                        fatal_signal_work |= target_signals
+                            .has_default_terminating_deliverable_with_init(
+                                signal_record,
+                                mask,
+                                row.metadata().namespace_pid == 1,
+                            );
                         if (preferred_member.is_none() || !mask.contains(signal))
                             && target_signals.has_deliverable_with_init(
                                 signal_record,
