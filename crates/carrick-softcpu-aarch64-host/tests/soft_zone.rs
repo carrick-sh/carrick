@@ -1301,9 +1301,7 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     let _carrier_lock = lock_soft_carrier_test();
     const SIGTERM: u16 = 15;
     const NR_WRITE: u16 = 64;
-    const NR_CLOSE: u16 = 57;
-    const O_CREAT_WRONLY: u16 = 0x41;
-    const READY_PATH_OFFSET: u64 = 0x100;
+    const NR_GETPID: u16 = 172;
     const T_BYTE_OFFSET: u64 = 0x110;
     const HANDLER_WORD: usize = 0x800 / 4;
     const RESTORER_WORD: usize = 0xc00 / 4;
@@ -1311,9 +1309,6 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
     action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
     action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
-
-    let temp = tempfile::tempdir().expect("create rootfs tempdir");
-    let ready_path = temp.path().join("ready");
 
     let mut code = Vec::new();
     // rt_sigaction(SIGTERM, &action, NULL, 8)
@@ -1323,14 +1318,8 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     code.push(movz(3, 8, 0));
     code.push(movz(8, NR_RT_SIGACTION, 0));
     code.push(A64_SVC_0);
-    // openat(AT_FDCWD, "/ready", O_CREAT | O_WRONLY, 0o644) -> close(fd)
-    code.push(0x9280_0c60); // movn x0, #99 (-100 = AT_FDCWD)
-    code.extend(mov32(1, DATA_VA + READY_PATH_OFFSET));
-    code.push(movz(2, O_CREAT_WRONLY, 0));
-    code.push(movz(3, 0o644, 0));
-    code.push(movz(8, NR_OPENAT, 0));
-    code.push(A64_SVC_0);
-    code.push(movz(8, NR_CLOSE, 0));
+    // getpid() marks that rt_sigaction completed before the host sends SIGTERM.
+    code.push(movz(8, NR_GETPID, 0));
     code.push(A64_SVC_0);
     // Spin in EL0 until the SIGTERM handler writes CAUGHT_OFFSET.
     code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
@@ -1361,28 +1350,24 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     code.push(movz(8, NR_RT_SIGRETURN, 0));
     code.push(A64_SVC_0);
 
-    let elf = build_elf(
-        &code,
-        &[
-            (SIGACTION_OFFSET, &action),
-            (READY_PATH_OFFSET, b"/ready "),
-            (T_BYTE_OFFSET, b"T"),
-        ],
-    );
+    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action), (T_BYTE_OFFSET, b"T")]);
     let el1 = production_el1();
     let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-spin");
     config.el1_elf_override = Some(&el1);
-    config.rootfs_dir = Some(temp.path());
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
     let run = run_single_process_with_executor_and_setup(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
         move |_engine| {
+            let counters = carrick_el1_abi::counters_host().ok_or("the carrier has no counters")?;
             *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
                 let deadline = Instant::now() + PARK_DEADLINE;
-                while !ready_path.exists() {
-                    assert!(Instant::now() < deadline, "guest never reached /ready");
+                while counters.served[usize::from(NR_GETPID)].load(Ordering::Acquire) == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "guest never completed rt_sigaction + getpid"
+                    );
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
@@ -1406,117 +1391,41 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
 }
 
 /// PID 1 with `SIG_DFL` ignores host `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT`,
-/// proven by `SharedSignalIngressQueue::drain_generation` advancing for each before
-/// a caught `SIGUSR1` exits 0 (#3323, #3297, #3321).
+/// proven by `SharedSignalIngressQueue::drain_generation` advancing for each while
+/// the guest remains parked in `FUTEX_WAIT` until `ETIMEDOUT` (#3323, #3297, #3321).
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     let _carrier_lock = lock_soft_carrier_test();
-    const NR_CLOSE: u16 = 57;
-    const O_CREAT_WRONLY: u16 = 0x41;
-    const READY_PATH_OFFSET: u64 = 0x100;
-    const HANDLER_WORD: usize = 0x800 / 4;
-    const RESTORER_WORD: usize = 0xc00 / 4;
-    let mut action = [0u8; 32];
-    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
-    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
-    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
-
-    let temp = tempfile::tempdir().expect("create rootfs tempdir");
-    let ready_path = temp.path().join("ready");
-
-    let mut code = Vec::new();
-    // rt_sigaction(SIGUSR1, &action, NULL, 8); leave HUP/INT/QUIT/TERM at SIG_DFL.
-    code.push(movz(0, SIGUSR1, 0));
-    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
-    code.push(movz(2, 0, 0));
-    code.push(movz(3, 8, 0));
-    code.push(movz(8, NR_RT_SIGACTION, 0));
-    code.push(A64_SVC_0);
-    // openat(AT_FDCWD, "/ready", O_CREAT | O_WRONLY, 0o644) -> close(fd)
-    code.push(0x9280_0c60); // movn x0, #99 (-100 = AT_FDCWD)
-    code.extend(mov32(1, DATA_VA + READY_PATH_OFFSET));
-    code.push(movz(2, O_CREAT_WRONLY, 0));
-    code.push(movz(3, 0o644, 0));
-    code.push(movz(8, NR_OPENAT, 0));
-    code.push(A64_SVC_0);
-    code.push(movz(8, NR_CLOSE, 0));
-    code.push(A64_SVC_0);
-    // Spin until SIGUSR1 handler sets CAUGHT_OFFSET.
-    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
-    let loop_idx = code.len();
-    code.push(ldr(21, 9, 0));
-    code.push(0xf100_02bf); // cmp x21, #0
-    let branch_idx = code.len();
-    let rel = (loop_idx as isize - branch_idx as isize) as i32;
-    let imm19 = ((rel as u32) & 0x7_ffff) << 5;
-    code.push(0x5400_0000 | imm19); // b.eq loop_idx
-    code.push(sub_imm(0, 21, u32::from(SIGUSR1)));
-    exit_with_x0(&mut code);
-    assert!(code.len() <= HANDLER_WORD);
-    code.resize(HANDLER_WORD, A64_NOP);
-    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
-    code.push(str_imm(0, 9, 0));
-    code.push(A64_RET);
-    code.resize(RESTORER_WORD, A64_NOP);
-    code.push(movz(8, NR_RT_SIGRETURN, 0));
-    code.push(A64_SVC_0);
-
-    let elf = build_elf(
-        &code,
-        &[(SIGACTION_OFFSET, &action), (READY_PATH_OFFSET, b"/ready ")],
-    );
-    let el1 = production_el1();
-    let mut config = SoftSingleProcessConfig::new(&elf, "/pid1-sig-dfl");
-    config.el1_elf_override = Some(&el1);
-    config.rootfs_dir = Some(temp.path());
-    let host_thread = Arc::new(Mutex::new(None));
-    let host_thread_in_setup = Arc::clone(&host_thread);
-    let run = run_single_process_with_executor_and_setup(
-        &config,
-        HostBlockRunner::new().expect("native arm64 block runner"),
-        move |_engine| {
-            *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
-                let deadline = Instant::now() + PARK_DEADLINE;
-                while !ready_path.exists() {
-                    assert!(Instant::now() < deadline, "guest never reached /ready");
+    let (run, _elapsed) = run(
+        &timed_wait_elf(Duration::from_millis(500)),
+        "/pid1-sig-dfl",
+        Some(Box::new(|| {
+            let queue = carrick_el1_abi::signal_ingress_host()
+                .expect("carrier has SharedSignalIngressQueue");
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+                let before = queue.drain_generation();
+                // SAFETY: sending signal to self while SoftSignalGlue pump is bound.
+                unsafe {
+                    assert_eq!(libc::kill(libc::getpid(), sig), 0);
+                }
+                let sig_deadline = Instant::now() + Duration::from_secs(10);
+                while queue.drain_generation() == before {
+                    assert!(
+                        Instant::now() < sig_deadline,
+                        "signal {sig} was not drained by EL1 ingress"
+                    );
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                let queue = carrick_el1_abi::signal_ingress_host()
-                    .expect("carrier has SharedSignalIngressQueue");
-                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                    let before = queue.drain_generation();
-                    // SAFETY: sending signal to self while SoftSignalGlue pump is bound.
-                    unsafe {
-                        assert_eq!(libc::kill(libc::getpid(), sig), 0);
-                    }
-                    let sig_deadline = Instant::now() + Duration::from_secs(10);
-                    while queue.drain_generation() == before {
-                        assert!(
-                            Instant::now() < sig_deadline,
-                            "signal {sig} was not drained by EL1 ingress"
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                // SAFETY: SIGUSR1 has a guest handler and terminates the spin cleanly with 0.
-                unsafe {
-                    assert_eq!(libc::kill(libc::getpid(), libc::SIGUSR1), 0);
-                }
-            }));
-            Ok(())
-        },
-    )
-    .expect("PID 1 must survive default HUP/INT/QUIT/TERM and exit 0 on SIGUSR1");
-    if let Some(thread) = host_thread.lock().unwrap().take() {
-        thread.join().expect("host sender thread joined");
-    }
+            }
+        })),
+    );
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert_eq!(
-        run.exit_code, 0,
-        "PID 1 SIG_DFL HUP/INT/QUIT/TERM must be ignored so SIGUSR1 handler exits 0"
+        run.exit_code, LINUX_ETIMEDOUT,
+        "PID 1 SIG_DFL HUP/INT/QUIT/TERM must be ignored so futex timed wait returns ETIMEDOUT"
     );
 }

@@ -951,6 +951,20 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         let continuation = self
             .vm
             .take_task_continuation_for_executor_switch(self.vcpu.get_mut())?;
+        self.snapshot_task_state_with_continuation(continuation)
+    }
+
+    /// Snapshot initial root CPU state without detaching a persistent executor mailbox.
+    pub fn snapshot_initial_task_state(&mut self) -> Result<GuestCpuState, TrapError> {
+        require_migratable_fpsimd_authority(self.vm.fpsimd_enabled())?;
+        self.settle_owed_resume_invalidation()?;
+        self.snapshot_task_state_with_continuation(None)
+    }
+
+    fn snapshot_task_state_with_continuation(
+        &mut self,
+        continuation: Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>,
+    ) -> Result<GuestCpuState, TrapError> {
         let snapshot = self.vcpu.get_mut().snapshot()?;
         Ok(GuestCpuState::from_aarch64_v1(
             aarch64_task_state_from_snapshot(
