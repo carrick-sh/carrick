@@ -270,23 +270,23 @@ fn fault_error(msg: impl Into<String>) -> TrapError {
     TrapError::Hypervisor(format!("x86 fault tables: {}", msg.into()))
 }
 
-pub fn fault_idt_base(layout: BringupLayout) -> u64 {
+pub const fn fault_idt_base(layout: BringupLayout) -> u64 {
     layout.pml4_base + X86_PML4_CAPACITY
 }
 
-pub fn fault_stub_base(layout: BringupLayout) -> u64 {
+pub const fn fault_stub_base(layout: BringupLayout) -> u64 {
     fault_idt_base(layout) + X86_FAULT_SLOTS * 4096
 }
 
-pub fn fault_tss_base(layout: BringupLayout) -> u64 {
+pub const fn fault_tss_base(layout: BringupLayout) -> u64 {
     fault_stub_base(layout) + X86_FAULT_SLOTS * 4096
 }
 
-pub fn fault_stack_base(layout: BringupLayout) -> u64 {
+pub const fn fault_stack_base(layout: BringupLayout) -> u64 {
     fault_tss_base(layout) + X86_FAULT_SLOTS * 4096
 }
 
-pub fn fault_record_base(layout: BringupLayout) -> u64 {
+pub const fn fault_record_base(layout: BringupLayout) -> u64 {
     fault_stack_base(layout) + X86_FAULT_SLOTS * 4096
 }
 

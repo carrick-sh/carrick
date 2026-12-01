@@ -343,7 +343,7 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
         },
     };
     let source_root = carrick_el1::isa::x86::hardware_live_root().ok()?;
-    if source_root.address().raw() != 0x60_0000 {
+    if source_root.address().raw() != carrick_core_abi::X86_CPL0_BOOT_PML4_BASE {
         return None;
     }
     let mut source = GrantedFrames {

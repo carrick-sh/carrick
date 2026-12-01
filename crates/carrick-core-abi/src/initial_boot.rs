@@ -3,7 +3,7 @@
 //! supervisor direct alias. No host pointer crosses this record.
 
 pub const X86_INITIAL_BOOT_MAGIC: u64 = u64::from_le_bytes(*b"CXRUN001");
-pub const X86_INITIAL_BOOT_VERSION: u32 = 8;
+pub const X86_INITIAL_BOOT_VERSION: u32 = 9;
 pub const X86_INITIAL_BOOT_HEADER_GPA: u64 = 0x10_1000;
 pub const X86_INITIAL_BOOT_PORT: u16 = 0xc6;
 /// Physical stop after the initial MM is installed, before entering EL0.
@@ -23,7 +23,9 @@ pub const X86_CPL0_COUNTERS_OFFSET: u64 = 0x1_0000;
 pub const X86_CPL0_RESERVATIONS_OFFSET: u64 = 0x2_0000;
 pub const X86_CPL0_ZONE_OFFSET: u64 = 0x40_0000;
 /// Physical base of the retained CPL0 metadata region.
-pub const X86_CPL0_METADATA_GPA: u64 = 0xc0_0000;
+pub const X86_CPL0_BOOT_GDT_BASE: u64 = 0x70_0000;
+pub const X86_CPL0_BOOT_PML4_BASE: u64 = 0x80_0000;
+pub const X86_CPL0_METADATA_GPA: u64 = 0x100_0000;
 
 pub const X86_INITIAL_BOOT_PENDING: u32 = 0;
 pub const X86_INITIAL_BOOT_LOADED: u32 = 1;

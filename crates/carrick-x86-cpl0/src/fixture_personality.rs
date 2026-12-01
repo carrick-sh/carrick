@@ -1361,7 +1361,7 @@ fn shared_large_cow_fault(counters: &Counters, task: &CurrentTask) -> bool {
     // A 2 MiB-aligned user VA beside the fixture's pages, its 2 MiB-aligned
     // frame, a fresh table page from the fixture arena, and a free compound.
     const VA: u64 = 0x20_0000;
-    const LARGE: u64 = 0x40_0000;
+    const LARGE: u64 = 0x60_0000;
     const TABLE: u64 = 0xd2_8000;
     const GRANT: u64 = 0xd1_c000;
     const FAR: u64 = VA + 0x1_2345;

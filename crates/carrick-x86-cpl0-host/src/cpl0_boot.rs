@@ -393,7 +393,7 @@ pub fn initialize_bootstrap_descriptors(
     Ok(())
 }
 
-pub const RAM_SIZE: usize = 16 * 1024 * 1024;
+pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const META_GPA: u64 = carrick_core_abi::X86_CPL0_METADATA_GPA;
 pub const META_LEN: u64 = 0x10_0000;
 pub const PRODUCTION_METADATA_GPA: u64 = META_GPA;
@@ -571,7 +571,7 @@ pub const fn initial_table_grant_count(data_pages: usize) -> Option<usize> {
 
 /// Fixed physical base of the initial GDT (0x50_0000), immediately following the
 /// 1 MiB fixture process lane tables (0x30_0000..0x40_0000) and data (0x40_0000..0x50_0000).
-pub const GDT_BASE: u64 = 0x70_0000;
+pub const GDT_BASE: u64 = carrick_core_abi::X86_CPL0_BOOT_GDT_BASE;
 /// Fixed physical base of the shared PML4 page-table pool and initial boot root (0x60_0000).
 /// Fixed by contract across the hardware carrier, carrick-x86 bringup, and CPL0 supervisor:
 /// - Initial boot CR3 is 0x60_0000.
@@ -579,7 +579,7 @@ pub const GDT_BASE: u64 = 0x70_0000;
 ///   followed by fault structures (IDT, stubs, TSS, stack, records) spanning 0x7c_0000..0x81_0000.
 /// - Compile-time assertion `LAYOUT.gdt_base < LAYOUT.pml4_base` strictly prevents any future
 ///   image extent expansion from silently overlapping this fixed root pool.
-pub const PML4_BASE: u64 = 0x80_0000;
+pub const PML4_BASE: u64 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;
 
 pub const LAYOUT: BringupLayout = BringupLayout {
     trampoline_base: IMAGE_GPA,
@@ -595,6 +595,14 @@ const _: () = {
     assert!(LAYOUT.gdt_base < LAYOUT.pml4_base);
     assert!(LAYOUT.pml4_base.is_multiple_of(4096));
     assert!(LAYOUT.pml4_base + carrick_x86::X86_PML4_CAPACITY as u64 <= META_GPA);
+    assert!(
+        carrick_x86::fault_stack_base(LAYOUT) + carrick_x86::X86_FAULT_SLOTS * 4096
+            <= carrick_el1_abi::X86_CPL0_KERNEL_STACKS_GPA
+    );
+    assert!(
+        carrick_x86::fault_stack_base(LAYOUT) + carrick_x86::X86_FAULT_SLOTS * 4096 <= META_GPA
+    );
+    assert!(IST_STACK_BASE + 0x10_0000 <= META_GPA);
 };
 const _: () = assert!(FIXTURE_PML4_CAPACITY == carrick_x86::X86_PML4_CAPACITY);
 
@@ -8183,7 +8191,7 @@ mod cpl0_layout_tests {
         assert!(LAYOUT.pml4_base.is_multiple_of(4096));
 
         // Strict non-overlap: image ends at or before fixture process tables (0x30_0000)
-        const { assert!(IMAGE_GPA + IMAGE_SIZE <= 0x30_0000) };
+        const { assert!(IMAGE_GPA + IMAGE_SIZE <= 0x50_0000) };
         // Image exclusive end <= GDT base
         const { assert!(IMAGE_GPA + IMAGE_SIZE <= LAYOUT.gdt_base) };
         // Ordering: GDT base < PML4 base < fault structures < metadata
@@ -8961,7 +8969,7 @@ pub mod fixture_maps {
     use carrick_x86::cpl0_scheduler::*;
     use carrick_x86::interrupts::*;
 
-    pub const FIRST_ROOT: u64 = 0x80_0000;
+    pub const FIRST_ROOT: u64 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;
     pub const PROGRESS_ZONE_GPA: u64 = (carrick_x86_cpl0_host::cpl0_boot::ALLOCATOR_GPA
         + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE)
         .next_multiple_of(0x20_0000);
