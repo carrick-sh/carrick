@@ -528,6 +528,20 @@ impl PhysicalStock {
                 .unwrap()
         );
     }
+    pub fn settle_cow(&mut self, excluded: &carrick_sched_core::ExcludedEditor<'_>, root: RootGpa) {
+        let pool = self.pool.unwrap();
+        let mm = ReservationMm::new(excluded.key()).unwrap();
+        if let Some(grants) = self
+            .owner
+            .child_physical_mut(mm, root)
+            .unwrap()
+            .supplied
+            .as_mut()
+        {
+            self.settled += grants.settle(pool, excluded).unwrap().len();
+        }
+    }
+
     pub fn retire(
         &mut self,
         zone: &ZoneTables<Aarch64ParkedContext>,
@@ -540,16 +554,7 @@ impl PhysicalStock {
             let exclusion = access
                 .try_exclude_editor(access.find(mm).unwrap(), mm)
                 .unwrap();
-            let root = execution.context.root;
-            if let Some(grants) = self
-                .owner
-                .child_physical_mut(ReservationMm::new(mm).unwrap(), root)
-                .unwrap()
-                .supplied
-                .as_mut()
-            {
-                self.settled += grants.settle(pool, exclusion.proof()).unwrap().len();
-            }
+            self.settle_cow(exclusion.proof(), execution.context.root);
             pool.release_mm(exclusion.proof());
         }
         self.owner.retire_child(execution, record).unwrap();

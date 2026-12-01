@@ -1491,7 +1491,23 @@ mod owed_window_publication_tests {
     }
 
     type Policy = carrick_personality_linux::mm::LinuxReservationPolicy;
-    type Geometry = carrick_el1::memory::reservations::NativeReservationGeometry;
+    // Both MMUs use the same host reservation fixture. Only the live
+    // descriptor adapter varies; this table never uses guest metadata banks.
+    struct Geometry;
+    impl ReservationGeometry for Geometry {
+        const RESERVATIONS_OFFSET: usize = 0;
+        const ZONE_OFFSET: usize = 0;
+        const BOOTSTRAP_BASE: u64 = 0;
+        const BOOTSTRAP_SIZE: u64 = 0;
+        const USER_VA_END: u64 = 1 << 47;
+        const ROOT_HINT_VENUE: carrick_core_abi::AnonymousHintVenue =
+            carrick_core_abi::AnonymousHintVenue::Ring;
+
+        fn authorizes_internal_read(_: u64, _: u64) -> bool {
+            false
+        }
+    }
+
     type Table = SharedReservations<Policy, Geometry>;
 
     fn table() -> Box<Table> {
