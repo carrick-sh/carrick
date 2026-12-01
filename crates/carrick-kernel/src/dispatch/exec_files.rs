@@ -530,19 +530,24 @@ impl ExecFilesystem {
             }
         }
 
-        if let Some((bytes, metadata)) = self.mounts.resolve(path).and_then(|mount| {
-            let metadata = mount.vfs.lookup(path).ok()?;
-            let bytes = mount.vfs.read_file(path).ok()?;
-            Some((bytes, metadata))
+        if let Some((bytes, metadata, real_stat)) = self.mounts.resolve(path).and_then(|mount| {
+            let metadata = mount.vfs.lookup(&mount.full_path).ok()?;
+            let bytes = mount.vfs.read_file(&mount.full_path).ok()?;
+            let real_stat = mount.vfs.real_stat(&mount.full_path, true);
+            Some((bytes, metadata, real_stat))
         }) {
-            return Ok(ExecSource::shared(
+            let mut source = ExecSource::shared(
                 bytes.into(),
                 carrick_vfs::fs_backend::fresh_file_object_id(),
                 path.to_owned(),
                 metadata.mode,
                 carrick_abi::NsUid::new(metadata.uid),
                 carrick_abi::NsGid::new(metadata.gid),
-            ));
+            );
+            if let Some(real) = real_stat {
+                source = source.with_stat_inode(real.ino);
+            }
+            return Ok(source);
         }
 
         Err(std::io::Error::from_raw_os_error(libc::ENOENT))

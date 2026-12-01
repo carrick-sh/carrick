@@ -690,6 +690,70 @@ fn proc_maps_run_root_shows_exact_guest_rows() {
 }
 
 #[test]
+fn proc_maps_later_mmap_does_not_inherit_image_inode_on_path_reuse() {
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    use std::os::unix::fs::MetadataExt;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const BUFFER: u64 = 0x10000;
+
+    let (mut dispatcher, _stack_row) = proc_maps_image_for_witness();
+    let _root = Root::admit(&dispatcher);
+
+    // Mount a different file at the reused pathname "/bin/two" and open+mmap it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let replacement = dir.path().join("two");
+    std::fs::write(&replacement, vec![0x5a; PAGE as usize]).expect("write replacement");
+    let replacement_ino = std::fs::metadata(&replacement).unwrap().ino();
+    assert_ne!(replacement_ino, WITNESS_EXPLICIT_INODE);
+    dispatcher.register_mount(
+        "/bin",
+        Box::new(carrick_vfs::BindVfs::new("/bin", dir.path(), true)),
+    );
+
+    let mut memory = CountingMmapMemory::new(BUFFER, PAGE as usize);
+    let path = b"/bin/two ";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    ));
+    assert!(fd >= 0, "openat(/bin/two) failed: {fd}");
+    let mapped = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        0,
+        PAGE,
+        LINUX_PROT_READ,
+        LINUX_MAP_PRIVATE,
+        fd as i32,
+    )) as u64;
+    assert_eq!(mapped, LINUX_MMAP_BASE);
+    assert_eq!(
+        returned(call(
+            &mut dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd as u64, 0, 0, 0, 0, 0]
+        )),
+        0
+    );
+
+    let rows = read_proc_maps_rows(&mut dispatcher);
+    let mmap_prefix = format!("{LINUX_MMAP_BASE:08x}-{:08x}", LINUX_MMAP_BASE + PAGE);
+    let mmap_row = rows
+        .iter()
+        .find(|row| row.starts_with(&mmap_prefix))
+        .expect("later mmap row");
+    assert!(
+        mmap_row.contains(&format!(" {replacement_ino} /bin/two")),
+        "later mmap must carry its own inode {replacement_ino}, not image inode {WITNESS_EXPLICIT_INODE}: {mmap_row}"
+    );
+}
+
+#[test]
 fn proc_maps_fork_child_shows_exact_owner_rows() {
     let (mut parent, stack_row) = proc_maps_image_for_witness();
     let root = Root::admit(&parent);

@@ -1011,6 +1011,21 @@ impl<'a> MemView<'a> {
         if let Some(description) = commit.writable_memfd {
             mem.writable_memfd_maps.push((replacement, description));
         }
+        let mapped_identity = commit
+            .private_file
+            .as_ref()
+            .and_then(|entry| match &entry.backing {
+                PrivateFileBacking::Description(reference) => {
+                    reference.description().file_identity()
+                }
+                PrivateFileBacking::LoadedImage { .. } => None,
+            })
+            .or_else(|| {
+                commit
+                    .shared_file_alias
+                    .as_ref()
+                    .and_then(|alias| alias.description.file_identity())
+            });
         if let Some(shared_alias) = commit.shared_file_alias {
             mem.shared_file_alias_maps.push(SharedFileAliasEntry {
                 range: replacement,
@@ -1023,16 +1038,19 @@ impl<'a> MemView<'a> {
         if let Some(source) = commit.private_file {
             mem.private_file_maps.push(source);
         }
+        let mut commit_file_mappings = Vec::new();
         if let Some(file_page_offset) = commit.file_page_offset
             && !commit.path.is_empty()
         {
-            mem.core_file_mappings.push(crate::core_dump::FileMapping {
+            let mapping = crate::core_dump::FileMapping {
                 start: commit.start,
                 end,
                 file_page_offset,
                 path: commit.path.clone(),
-                file_identity: None,
-            });
+                file_identity: mapped_identity,
+            };
+            commit_file_mappings.push(mapping.clone());
+            mem.core_file_mappings.push(mapping);
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
         }
@@ -1059,11 +1077,7 @@ impl<'a> MemView<'a> {
         } else {
             let mut semantic = semantic_vmas_from_boot_regions(
                 std::slice::from_ref(&entry),
-                if commit.file_page_offset.is_some() {
-                    &mem.core_file_mappings
-                } else {
-                    &[]
-                },
+                &commit_file_mappings,
                 mem.layout,
                 mem.program_break(),
             );

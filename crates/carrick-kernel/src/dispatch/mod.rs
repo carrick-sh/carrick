@@ -2010,10 +2010,9 @@ impl SyscallDispatcher {
         &self,
         path: &str,
     ) -> Option<(Vec<u8>, carrick_vfs::InodeIdentity)> {
-        let source = self.exec_filesystem().acquire_at(path).ok().or_else(|| {
-            let resolved = self.exec_symlink_resolved(path)?;
-            self.exec_filesystem().acquire_at(&resolved).ok()
-        })?;
+        let resolved = self.exec_symlink_resolved(path);
+        let target = resolved.as_deref().unwrap_or(path);
+        let source = self.exec_filesystem().acquire_at(target).ok()?;
         let identity = source.file_identity();
         let bytes = source.read_all().ok()?;
         Some((bytes, identity))

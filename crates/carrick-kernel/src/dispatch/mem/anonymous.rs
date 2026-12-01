@@ -309,6 +309,7 @@ fn anonymous_row(mapping: &Mapping, layout: MemoryLayout) -> SemanticVma {
             String::new()
         },
         file_page_offset: None,
+        file_identity: None,
     }
 }
 
@@ -352,7 +353,7 @@ fn guest_special_label(flags: ReservationNodeFlags) -> Option<&'static str> {
     .find_map(|(kind, label)| flags.contains(kind).then_some(label))
 }
 
-fn guest_proc_row(vma: &SemanticVma, image_files: &super::ImageFileIdentities) -> GuestVma {
+fn guest_proc_row(vma: &SemanticVma) -> GuestVma {
     let kind = match vma.provenance {
         VmaBackingProvenance::PrivateFile | VmaBackingProvenance::SharedFile => GuestVmaKind::File,
         _ => match vma.path.as_str() {
@@ -368,7 +369,7 @@ fn guest_proc_row(vma: &SemanticVma, image_files: &super::ImageFileIdentities) -
         range: proc_row(vma),
         kind,
         file_offset: vma.file_page_offset.unwrap_or_default() * LINUX_PAGE_SIZE,
-        file_identity: image_files.get(&vma.path).copied(),
+        file_identity: vma.file_identity,
     }
 }
 
@@ -811,9 +812,13 @@ impl MemState {
             VmaBackingProvenance::SpecialKernelSynthetic
         };
         if let Some(source) = mapping.host_backing {
-            if let Some((label, offset)) = self.host_backing_custody.file_label_and_offset(source) {
+            if let Some((label, offset, file_identity)) = self
+                .host_backing_custody
+                .file_label_offset_and_identity(source, &self.image_file_identities)
+            {
                 row.path = label;
                 row.file_page_offset = Some(offset / LINUX_PAGE_SIZE);
+                row.file_identity = file_identity;
             }
         } else if let Some(label) = guest_special_label(mapping.flags) {
             row.path = label.into();
@@ -825,10 +830,7 @@ impl MemState {
     /// file mapping is held in private byte-source custody, and is shown as
     /// the shared mapping its caller made.
     fn owner_proc_row(&self, mapping: &Mapping) -> GuestVma {
-        let mut row = guest_proc_row(
-            &self.owner_observed_row(mapping),
-            &self.image_file_identities,
-        );
+        let mut row = guest_proc_row(&self.owner_observed_row(mapping));
         if mapping
             .flags
             .contains(ReservationNodeFlags::SHARED_READ_ONLY)
@@ -874,11 +876,7 @@ impl MemState {
     fn proc_regions_from(&self, root: Option<&[Mapping]>) -> Option<Vec<GuestVma>> {
         let mut rows = Vec::new();
         if !self.owner_rows_exclusive {
-            rows.extend(
-                self.semantic_vmas
-                    .iter()
-                    .map(|vma| guest_proc_row(vma, &self.image_file_identities)),
-            );
+            rows.extend(self.semantic_vmas.iter().map(guest_proc_row));
         }
         if let Some(mappings) = root {
             rows.extend(

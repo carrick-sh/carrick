@@ -5799,6 +5799,7 @@ fn test_semantic_vma(
         droppable,
         path: "[mremap-policy]".to_owned(),
         file_page_offset: None,
+        file_identity: None,
     }
 }
 
@@ -8225,6 +8226,7 @@ fn mprotect_and_restore_leaves_one_merged_dynamic_row() {
         droppable: false,
         path: String::new(),
         file_page_offset: None,
+        file_identity: None,
     }]);
 
     mem.set_mapping_prot(start + 0x1000, start + 0x2000, LinuxProtFlags::READ);

@@ -47,6 +47,7 @@ pub struct SemanticVma {
     pub droppable: bool,
     pub path: String,
     pub file_page_offset: Option<u64>,
+    pub file_identity: Option<carrick_vfs::InodeIdentity>,
 }
 
 impl SemanticVma {
@@ -61,6 +62,7 @@ impl SemanticVma {
             droppable: self.droppable,
             path: self.path.clone(),
             file_page_offset: self.file_page_offset,
+            file_identity: self.file_identity,
         }
     }
 
@@ -77,6 +79,7 @@ impl SemanticVma {
             droppable: attrs.droppable,
             path: attrs.path,
             file_page_offset: attrs.file_page_offset,
+            file_identity: attrs.file_identity,
         }
     }
 }
@@ -93,6 +96,7 @@ pub struct VmaAttributes {
     pub droppable: bool,
     pub path: String,
     pub file_page_offset: Option<u64>,
+    pub file_identity: Option<carrick_vfs::InodeIdentity>,
 }
 
 impl VmaAttributes {
@@ -662,6 +666,7 @@ impl VmaMap {
                 droppable: false,
                 path: "[heap]".to_owned(),
                 file_page_offset: None,
+                file_identity: None,
             };
             let _ = self.insert(grown);
         }
@@ -1165,6 +1170,7 @@ pub(crate) fn semantic_vmas_from_boot_regions(
                 path: file_mapping
                     .map_or_else(|| region.path.clone(), |mapping| mapping.path.clone()),
                 file_page_offset,
+                file_identity: file_mapping.and_then(|mapping| mapping.file_identity),
             });
         }
     }

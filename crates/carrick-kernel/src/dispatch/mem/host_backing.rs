@@ -123,6 +123,36 @@ impl HostBackingCustody {
         Some(HostBackingLease(record))
     }
 
+    pub(super) fn file_label_offset_and_identity(
+        &self,
+        identity: HostBackingIdentity,
+        image_files: &super::ImageFileIdentities,
+    ) -> Option<(String, u64, Option<carrick_vfs::InodeIdentity>)> {
+        if identity.generation() != NonZeroU64::MIN {
+            return None;
+        }
+        let record = self
+            .state
+            .lock()
+            .records
+            .get(&identity.handle().get())?
+            .upgrade()?;
+        let (offset, file_identity) = match &record.source {
+            PrivateFileBacking::LoadedImage {
+                file_position: (file, backing),
+                ..
+            } => (
+                file.checked_add(identity.offset().checked_sub(*backing)?)?,
+                image_files.get(&record.label).copied(),
+            ),
+            PrivateFileBacking::Description(reference) => {
+                (identity.offset(), reference.description().file_identity())
+            }
+        };
+        Some((record.label.clone(), offset, file_identity))
+    }
+
+    #[allow(dead_code)]
     pub(super) fn file_label_and_offset(
         &self,
         identity: HostBackingIdentity,
