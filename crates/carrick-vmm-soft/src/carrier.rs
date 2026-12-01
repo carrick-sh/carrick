@@ -331,6 +331,13 @@ impl SoftCarrier {
         let view = SoftCarrierMemory::new(&vm, LAYOUT.pml4_base)?;
         let mut machine = SoftMachine::new(view, Box::new(cpuid))
             .map_err(|error| fail(format!("soft CPU: {error:?}")))?;
+        machine
+            .context_mut()
+            .lapic_mut()
+            .attach_cluster(vm.cluster());
+        if production {
+            machine.set_hlt_wait_timeout(Some(std::time::Duration::from_secs(60)));
+        }
         let slot = carrick_guest_arch::CpuId::new(0);
         let state = BootCpuState::new(plan.entry, &boot, slot, hardware_interrupts, production)?;
         let peer = BootCpuState::new(
@@ -393,6 +400,11 @@ impl SoftCarrier {
     /// The ring image's entry point.
     pub fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// Attach a custom [`carrick_softcpu_x86::TscClock`] to the root soft CPU.
+    pub fn set_clock(&mut self, clock: Arc<dyn carrick_softcpu_x86::TscClock>) {
+        self.runner.machine_mut().set_clock_with_timer_wait(clock);
     }
 
     pub fn trace(&self) -> &SoftRunTrace {

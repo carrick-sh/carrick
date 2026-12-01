@@ -443,6 +443,9 @@ pub struct ApicNode {
     kick_flag: AtomicBool,
     wait_lock: Mutex<u64>,
     wait_cv: Condvar,
+    parked_state: Mutex<bool>,
+    parked_cv: Condvar,
+    timer_deliveries: AtomicU64,
 }
 
 impl fmt::Debug for ApicNode {
@@ -470,6 +473,9 @@ impl ApicNode {
             kick_flag: AtomicBool::new(false),
             wait_lock: Mutex::new(0),
             wait_cv: Condvar::new(),
+            parked_state: Mutex::new(false),
+            parked_cv: Condvar::new(),
+            timer_deliveries: AtomicU64::new(0),
         }
     }
 
@@ -509,6 +515,28 @@ impl ApicNode {
         let previous = self.irr[word].fetch_or(mask, Ordering::AcqRel);
         self.kick();
         Some(previous & mask == 0)
+    }
+
+    /// Number of unmasked APIC timer interrupts latched for delivery.
+    #[must_use]
+    pub fn timer_deliveries(&self) -> u64 {
+        self.timer_deliveries.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_timer_delivery(&self) {
+        self.timer_deliveries.fetch_add(1, Ordering::Release);
+    }
+
+    /// Waits until the vCPU is parked in `wait_for_event_enrolled`.
+    pub fn wait_until_parked(&self, timeout: std::time::Duration) -> bool {
+        let Ok(guard) = self.parked_state.lock() else {
+            return false;
+        };
+        let (guard, _) = self
+            .parked_cv
+            .wait_timeout_while(guard, timeout, |parked| !*parked)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
     }
 
     /// Sets the kick flag and notifies the enrolled interrupt waiter.
@@ -579,7 +607,7 @@ impl ApicNode {
         self.wait_for_event_enrolled(timeout, ready, || {})
     }
 
-    fn wait_for_event_enrolled(
+    pub fn wait_for_event_enrolled(
         &self,
         timeout: Duration,
         ready: impl Fn() -> bool,
@@ -595,8 +623,26 @@ impl ApicNode {
         if pending() {
             return true;
         }
+        struct ParkedGuard<'a>(&'a ApicNode);
+        impl Drop for ParkedGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut parked) = self.0.parked_state.lock() {
+                    *parked = false;
+                }
+            }
+        }
+
         let start_epoch = *guard;
         enrolled();
+        let _parked = if !pending() {
+            if let Ok(mut parked) = self.parked_state.lock() {
+                *parked = true;
+            }
+            self.parked_cv.notify_all();
+            Some(ParkedGuard(self))
+        } else {
+            None
+        };
         let _ = self
             .wait_cv
             .wait_timeout_while(guard, timeout, |epoch| *epoch == start_epoch && !pending());
