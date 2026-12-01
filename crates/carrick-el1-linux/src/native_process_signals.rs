@@ -668,6 +668,14 @@ impl<'a, T> NativeProcessSignals<'a, T> {
         tid: carrick_sched_core::RecordRef,
         blocked: SigBlockMask,
     ) -> Option<(Signal, Option<T>, Action)> {
+        self.take_deliverable_with_forced(tid, blocked)
+            .map(|(signal, info, action, _forced)| (signal, info, action))
+    }
+    pub fn take_deliverable_with_forced(
+        &self,
+        tid: carrick_sched_core::RecordRef,
+        blocked: SigBlockMask,
+    ) -> Option<(Signal, Option<T>, Action, bool)> {
         loop {
             let mut resources = self.resources.lock();
             let mut thread_pending = resources.take_thread_pending(tid);
@@ -694,7 +702,8 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 .refresh_summary(&resources, ProjectionUpdate::Member(tid));
             let delivery = delivery?;
             let signal = delivery.entry.signal;
-            if resources.forced_faults.contains(&(tid, signal)) {
+            let forced = resources.forced_faults.contains(&(tid, signal));
+            if forced {
                 resources
                     .forced_faults
                     .retain(|pair| *pair != (tid, signal));
@@ -713,7 +722,7 @@ impl<'a, T> NativeProcessSignals<'a, T> {
                 signal,
                 &mut carrick_signal_core::policy::MaskState::new(blocked),
             );
-            return Some((signal, delivery.entry.info, action));
+            return Some((signal, delivery.entry.info, action, forced));
         }
     }
     pub fn take_timedwait(

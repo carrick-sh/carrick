@@ -376,7 +376,8 @@ where
                     slot.synchronous_fault_default();
                     return None;
                 }
-                if process.is_namespace_init()
+                if !process.last_selected_forced_fault()
+                    && process.is_namespace_init()
                     && policy::is_init_protected_default_signal(sig.number())
                 {
                     if carrick_signal_core::wait::interrupted_wait(

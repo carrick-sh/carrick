@@ -182,6 +182,20 @@ pub fn registry() -> &'static NativeProcessRegistry<'static, Mm, Aarch64ParkedCo
     &REGISTRY
 }
 
+/// Drain host-published external signals while a vCPU is in the EL1 idle entry.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[inline(never)]
+pub(super) fn drain_idle_signal_ingress(
+    zone: &'static carrick_sched_core::ZoneTables<Aarch64ParkedContext>,
+    slot: carrick_sched_core::SlotId,
+    task: &'static carrick_el1_abi::CurrentTask,
+) {
+    let Ok(mut service) = Aarch64NativeProcessService::new(task, slot) else {
+        return;
+    };
+    drain_native_signal_ingress(registry(), BornInZoneSource { zone, slot }, &mut service);
+}
+
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[inline(never)]
 fn drain_native_signal_ingress<'a, X: ForkStockCrossing>(
