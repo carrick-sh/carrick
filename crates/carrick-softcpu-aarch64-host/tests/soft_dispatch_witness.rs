@@ -3717,3 +3717,57 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
         "middle-punched host alias must retire its original 3-page FrameId row without leaving zero-ref frames: {zero_ref_frames:?}"
     );
 }
+
+#[test]
+fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
+    use carrick_softcpu_aarch64::handler::{GuestMemory, InlineRam};
+    use carrick_softcpu_aarch64_host::SoftMemory;
+
+    let mut memory = SoftMemory::new().expect("allocate SoftMemory");
+    assert_eq!(
+        memory.code_cache_domain(),
+        memory.stage2().code_cache_domain()
+    );
+    assert!(memory.code_cache_domain().is_some());
+
+    let base = 0x0090_0000u64;
+    let f0 = FrameGpa::new(base);
+    let f1 = FrameGpa::new(base + 4096);
+    memory
+        .stage2_mut()
+        .map_owned_anonymous(
+            base,
+            8192,
+            MemPerms {
+                read: true,
+                write: true,
+                exec: true,
+            },
+            false,
+        )
+        .expect("map 2-page RWX window");
+    let code_gen = memory.mark_code_page(f0).expect("mark code page");
+    assert_eq!(memory.stage2().code_generation(f0), Some(code_gen));
+    assert!(matches!(
+        memory.inline_ram(Some(FrameGpa::new(base + 8)), Some(f1)),
+        InlineRam::Separate {
+            read: None,
+            write: Some(_),
+        }
+    ));
+    memory
+        .stage2_mut()
+        .protect_stage2(
+            base,
+            4096,
+            MemPerms {
+                read: true,
+                write: false,
+                exec: false,
+            },
+        )
+        .expect("protect RO");
+    assert!(memory.write(VirtualAddress(base), &[0u8; 4]).is_err());
+    assert!(memory.fetch(VirtualAddress(base), &mut [0u8; 4]).is_err());
+    assert_eq!(memory.code_generation(f0), None);
+}

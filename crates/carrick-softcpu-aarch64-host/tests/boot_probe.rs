@@ -110,6 +110,14 @@ impl GuestMemory for Pages {
         self.memory.stage1_is_local()
     }
 
+    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+        self.memory.code_cache_domain()
+    }
+
+    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.memory.fetch(address, bytes)
+    }
+
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.memory.read(address, bytes)?;
         if address.0 == LINUX_PAGE_TABLES_BASE && bytes.len() == size_of::<u64>() {
