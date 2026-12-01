@@ -3748,10 +3748,6 @@ pub(crate) mod tests {
         // The frame-COW resolver (the HVF one refills the EL1 grant chain).
         pub(crate) frame_cow_fault: Option<FrameCowFault>,
         pub(crate) in_process_fork: bool,
-        #[cfg_attr(
-            all(target_os = "macos", target_arch = "aarch64"),
-            expect(dead_code, reason = "read by the non-macOS test fork backend in binding.rs")
-        )]
         pub(crate) owner_fork_wait_once: Option<carrick_el1_abi::PortalOwnerWait>,
     }
 
