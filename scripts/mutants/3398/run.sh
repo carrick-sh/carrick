@@ -105,10 +105,19 @@ mutate_target ForkSeesLanesOnlyX86 $FORK carrick-core "--test x86_acceleration" 
 '        if self.spaces.bound_selections(index) != 0 {' \
 '        if false && self.spaces.bound_selections(index) != 0 {'
 
-# #3422: the bind does not count its selection.
-mutate BindNotCounted $SVC carrick-el1-linux "$DROP" \
-'            if !self.source.zone.spaces.bind_selection(mm) {' \
-'            if false && !self.source.zone.spaces.bind_selection(mm) {'
+# P0-1: the fault policy exposes an uncounted selection on the CPU lane.
+mutate SelectNotCounted "$FAULT" carrick-el1-linux "arm_fork_waits_for_unbound_fault_selection" \
+'            editor
+                .publish_selection(|| {
+                    slot.publish_fault_selection(window.operation.sequence.get(), window)
+                })' \
+'            slot.publish_fault_selection(window.operation.sequence.get(), window)'
+
+# #3422: the reply receives the selection without its count.
+mutate BindNotCounted "$SVC" carrick-el1-linux "$DROP" \
+'            reply.bound = Some((counted, sequence));' \
+'            reply.release.release_selection(counted);
+            reply.bound = Some((counted, sequence));'
 
 # #3422: the reply's drop withdraws without releasing (TakeWithoutRelease's
 # ring-side twin): the count stays and a waiting fork is never woken.
