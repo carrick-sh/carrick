@@ -6883,4 +6883,111 @@ mod host_tests {
             OperationToken::new(491, 11).unwrap()
         );
     }
+
+    /// #3390: an ordinary IRQ preemption (`requeue_preempted`) that lands after
+    /// an interrupted wait is switched in and before its replayed syscall
+    /// consumes its installed object operation must preserve `Signal` and
+    /// `Timeout` (with `service_parked() == false`), while still resetting a
+    /// plain `Woken` handback without an installed object operation to `Resumed`.
+    #[test]
+    fn requeue_preempted_preserves_signal_and_timeout_while_object_operation_is_installed() {
+        for kind in [Handback::Signal, Handback::Timeout] {
+            let zone = fixture(true);
+            let record = allocate(&zone, 501);
+            assert!(zone.mark_native_owned(record));
+            let record_ref = zone.record_ref(record);
+            assert!(
+                zone.requeue_preempted(SLOT, record, &OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+            let key = ObjectWaitKey::native_service(record_ref).unwrap();
+            zone.bind_object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+            let op = OperationToken::new(u64::from(record.raw()), 41).unwrap();
+            {
+                let queue = zone
+                    .object_wait(key, &SpinForever, &|owned| {
+                        let _ = owned.into_parts();
+                    })
+                    .unwrap();
+                assert!(
+                    queue
+                        .park_rechecked(queue.snapshot(), record, op, || true)
+                        .is_ok()
+                );
+            }
+            assert_eq!(
+                zone.claim_for_host(
+                    record_ref,
+                    None,
+                    kind,
+                    &SpinForever,
+                    &|owned| {
+                        let _ = owned.into_parts();
+                    },
+                    &OwedPasses::new(),
+                ),
+                HostClaim::Claimed
+            );
+            assert!(
+                zone.place_native_handback(record_ref, &OwedPasses::new())
+                    .is_some()
+            );
+            let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+            assert_eq!(selected.record, record);
+            assert!(!zone.record(record).service_parked());
+            assert!(zone.record(record).has_object_operation());
+            assert_eq!(zone.record(record).handback(), Some(kind));
+
+            assert!(
+                zone.requeue_preempted(SLOT, record, &OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(
+                zone.record(record).handback(),
+                Some(kind),
+                "requeue_preempted overwrote live {kind:?} handback while object operation was still installed"
+            );
+            let resumed = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+            assert_eq!(resumed.record, record);
+            assert_eq!(zone.record(record).handback(), Some(kind));
+        }
+
+        // Control: a plain `Woken` handback without an installed object
+        // operation still resets to `Handback::Resumed` on `requeue_preempted`.
+        let zone = fixture(true);
+        let plain = allocate(&zone, 502);
+        let bucket = ZoneTables::bucket_of(1, 0x2000);
+        let seq = zone.next_seq(plain);
+        {
+            let guard = zone.lock(bucket, &SpinForever).unwrap();
+            zone.enqueue(&guard, plain, seq, 1, 0x2000, u32::MAX, 0)
+                .unwrap();
+            assert!(zone.publish_guest_park(&guard, SLOT, plain, seq));
+        }
+        assert_eq!(
+            zone.claim_for_host(
+                zone.record_ref(plain),
+                None,
+                Handback::Woken,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            ),
+            HostClaim::Claimed
+        );
+        assert!(zone.place_from_host(plain, &OwedPasses::new()).is_some());
+        assert_eq!(zone.record(plain).handback(), Some(Handback::Woken));
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(plain));
+        assert!(
+            zone.requeue_preempted(SLOT, plain, &OwedPasses::new())
+                .is_queued()
+        );
+        assert_eq!(zone.record(plain).handback(), Some(Handback::Resumed));
+    }
 }

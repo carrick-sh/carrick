@@ -5484,12 +5484,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// registers as they were. Room was made by the switch that follows (the
     /// caller switched the head in first).
     ///
-    /// **Precondition (#3390):** `record` must be either a freshly allocated
-    /// `Claim::Free` birth/boot record or an actively running thread whose
-    /// prior wake handback has already been consumed (never a selected-but-
-    /// never-run record still holding a pending `Signal`, `Timeout`, or
-    /// `Woken` handback), because `requeue_resumed` stores
-    /// [`Handback::Resumed`] whenever `!rec.service_parked()`.
+    /// **Handback preservation (#3390):** `requeue_resumed` preserves an
+    /// unconsumed `Signal` or `Timeout` wake handback while either
+    /// `rec.service_parked()` or `rec.has_object_operation()` holds (so an
+    /// IRQ preemption before syscall replay never loses `-EINTR` /
+    /// `-ETIMEDOUT`), and stores [`Handback::Resumed`] otherwise (clearing
+    /// stale `Woken` or non-object-operation handbacks).
     pub fn requeue_preempted(
         &self,
         slot: SlotId,
@@ -5558,7 +5558,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // live `Signal` or `Timeout` must survive for the owner's rerun (the
         // model's `YieldWritesOwnerHandback`), and the service's own resume
         // reads no handback (`switch_in_full` hands it `None`).
-        if !rec.service_parked() {
+        // Also preserve a live `Signal` or `Timeout` handback while an object
+        // wait operation is still installed: an ordinary IRQ preemption (x86
+        // `signal_irq_return`, ARM `enforce_affinity`/tick) can land after
+        // `switch_in_full` and before the replayed syscall consumes that
+        // operation (#3390, matching `settle_vacated_handback`).
+        let keep_owner_handback = rec.service_parked()
+            || (rec.has_object_operation()
+                && matches!(
+                    Handback::from_raw(rec.handback.load(Ordering::Acquire)),
+                    Some(Handback::Signal | Handback::Timeout)
+                ));
+        if !keep_owner_handback {
             rec.handback
                 .store(Handback::Resumed as u32, Ordering::Release);
         }

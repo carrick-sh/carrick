@@ -14701,7 +14701,9 @@ type TestRecordBinding = super::native_process_runtime::NativeRecordBinding<
 >;
 
 #[cfg(test)]
-fn make_queued_signal_and_target_pair() -> (
+fn make_queued_handback_and_target_pair(
+    kind: carrick_sched_core::Handback,
+) -> (
     &'static Fixture,
     BornInZoneSource<'static, Aarch64ParkedContext>,
     TestRecordBinding,
@@ -14754,7 +14756,7 @@ fn make_queued_signal_and_target_pair() -> (
         fixture.zone.claim_for_host(
             sibling_ref,
             None,
-            carrick_sched_core::Handback::Signal,
+            kind,
             &carrick_sched_core::BoundedSpin(64),
             &|_| {},
             &carrick_sched_core::OwedPasses::new(),
@@ -14767,10 +14769,7 @@ fn make_queued_signal_and_target_pair() -> (
             .place_native_handback(sibling_ref, &carrick_sched_core::OwedPasses::new())
             .is_some()
     );
-    assert_eq!(
-        fixture.zone.record(sibling_id).handback(),
-        Some(carrick_sched_core::Handback::Signal)
-    );
+    assert_eq!(fixture.zone.record(sibling_id).handback(), Some(kind));
 
     let target_id = fixture
         .zone
@@ -14815,25 +14814,42 @@ fn make_queued_signal_and_target_pair() -> (
 
 #[cfg(test)]
 #[test]
-#[should_panic(expected = "pending wake handback")]
-fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_signal_handback() {
-    let (fixture, source, _sibling, target) = make_queued_signal_and_target_pair();
-    let _ = activate_target(source, &fixture.task, &target);
+fn activate_target_refuses_to_requeue_never_run_sibling_with_pending_wake_handback() {
+    for kind in [
+        carrick_sched_core::Handback::Signal,
+        carrick_sched_core::Handback::Timeout,
+        carrick_sched_core::Handback::Woken,
+    ] {
+        let (fixture, source, _sibling, target) = make_queued_handback_and_target_pair(kind);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = activate_target(source, &fixture.task, &target);
+        }));
+        assert!(
+            panicked.is_err(),
+            "activate_target must panic instead of requeueing never-run sibling with {kind:?}"
+        );
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn activate_target_in_queue_order_preserves_pending_signal_handback() {
-    let (fixture, source, sibling, target) = make_queued_signal_and_target_pair();
-    let switched_sibling = activate_target(source, &fixture.task, &sibling);
-    assert_eq!(switched_sibling.record, sibling.record.id);
-    assert_eq!(
-        fixture.zone.record(sibling.record.id).handback(),
-        Some(carrick_sched_core::Handback::Signal),
-        "activating in queue order must preserve the sibling's pending Signal handback"
-    );
-    let switched_target = activate_target(source, &fixture.task, &target);
-    assert_eq!(switched_target.record, target.record.id);
+fn activate_target_in_queue_order_preserves_pending_wake_handback() {
+    for kind in [
+        carrick_sched_core::Handback::Signal,
+        carrick_sched_core::Handback::Timeout,
+        carrick_sched_core::Handback::Woken,
+    ] {
+        let (fixture, source, sibling, target) = make_queued_handback_and_target_pair(kind);
+        let switched_sibling = activate_target(source, &fixture.task, &sibling);
+        assert_eq!(switched_sibling.record, sibling.record.id);
+        assert_eq!(
+            fixture.zone.record(sibling.record.id).handback(),
+            Some(kind),
+            "activating in queue order must preserve the sibling's pending {kind:?} handback"
+        );
+        let switched_target = activate_target(source, &fixture.task, &target);
+        assert_eq!(switched_target.record, target.record.id);
+    }
 }
 
 /// The ARM EL1 vector's close(57)/fstat(80) fast return, as emitted by

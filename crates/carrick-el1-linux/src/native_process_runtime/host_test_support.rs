@@ -15516,7 +15516,7 @@ fn owner_copyout_invariant_is_a_run_failure() {
 #[cfg(all(test, not(target_os = "macos")))]
 #[test]
 fn native_zone_poll_signal_before_enrolment_completes_eintr_and_delivers_once() {
-    native_zone_poll_signal_eintr(false);
+    native_zone_poll_signal_eintr(PollPreRerun::None);
 }
 
 /// #3368 P1 G1a, x86 (`ParkedContextWords`): a signal interrupts a parked
@@ -15529,9 +15529,28 @@ fn native_zone_poll_signal_before_enrolment_completes_eintr_and_delivers_once() 
 /// write the owner's wake state: `Signal` survives each, and the rerun
 /// returns `-EINTR` (4).
 #[cfg(all(test, not(target_os = "macos")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollPreRerun {
+    None,
+    ContendedService,
+    IrqPreempt,
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
 #[test]
 fn contended_service_yield_keeps_an_interrupted_polls_signal() {
-    native_zone_poll_signal_eintr(true);
+    native_zone_poll_signal_eintr(PollPreRerun::ContendedService);
+}
+
+/// #3390: an ordinary IRQ preemption (`requeue_preempted`, with
+/// `service_parked() == false`) landing after `switch_in_full` and before the
+/// interrupted `ppoll` replays its `SYSCALL` must preserve `Handback::Signal`
+/// while the adapter operation is still installed, so the replayed `ppoll`
+/// still returns `-EINTR` (-4).
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn irq_preemption_before_syscall_replay_keeps_an_interrupted_polls_signal() {
+    native_zone_poll_signal_eintr(PollPreRerun::IrqPreempt);
 }
 
 /// The contended carrier service of
@@ -15717,7 +15736,7 @@ fn contended_service_before_the_owners_rerun(
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
-fn native_zone_poll_signal_eintr(contended_service: bool) {
+fn native_zone_poll_signal_eintr(pre_rerun: PollPreRerun) {
     use crate::file_table::{LINUX_POLLIN, PollFd};
     use carrick_el1_abi::ipc::{IpcBacking, IpcLimits, fd, pipe::End, pipe::WaitFor};
     use carrick_kernel::el1_ipc::{HostIpc, HostTable};
@@ -15964,8 +15983,37 @@ fn native_zone_poll_signal_eintr(contended_service: bool) {
         .expect("post-enrolment signal wake must requeue the parked poll record");
     assert_eq!(selected.record, fixture.record.id);
 
-    if contended_service {
-        contended_service_before_the_owners_rerun(&fixture, source, &mut service);
+    if pre_rerun != PollPreRerun::None {
+        match pre_rerun {
+            PollPreRerun::ContendedService => {
+                contended_service_before_the_owners_rerun(&fixture, source, &mut service);
+            }
+            PollPreRerun::IrqPreempt => {
+                assert!(!fixture.zone.record(fixture.record.id).service_parked());
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(
+                            fixture.slot,
+                            fixture.record.id,
+                            &carrick_sched_core::OwedPasses::new()
+                        )
+                        .is_queued()
+                );
+                assert_eq!(
+                    fixture.zone.record(fixture.record.id).handback(),
+                    Some(carrick_sched_core::Handback::Signal),
+                    "ordinary IRQ preemption overwrote the interrupted poll's Signal handback"
+                );
+                let resumed = fixture
+                    .zone
+                    .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                    .expect("preempted poll record must switch back in");
+                assert_eq!(resumed.record, fixture.record.id);
+                assert_eq!(resumed.result, None);
+            }
+            PollPreRerun::None => unreachable!(),
+        }
         // The owner's rerun: the retried poll consumes the surviving
         // `Signal`, retires its adapter operation and returns -EINTR.
         let mut entry = fixture
