@@ -3047,7 +3047,6 @@ fn retire_host_alias_range(
         return Ok(());
     }
 
-    let mut gpa_cuts_to_unmap = Vec::new();
     for (entry_start, alias) in overlapping {
         let cut_va_start = unmap_start.max(entry_start);
         let cut_va_end = unmap_end.min(alias.va_end);
@@ -3160,14 +3159,12 @@ fn retire_host_alias_range(
                 target.inventory = new_invs[idx];
             }
         }
-        gpa_cuts_to_unmap.extend(uncovered);
-    }
-
-    if !gpa_cuts_to_unmap.is_empty() {
-        let mut s2 = stage2.arbiter.borrow_when_released();
-        for (u_start, u_end) in gpa_cuts_to_unmap {
-            s2.unmap_stage2_range(u_start, u_end - u_start)?;
-            *next_alias_gpa = (*next_alias_gpa).min(u_start);
+        if !uncovered.is_empty() {
+            let mut s2 = stage2.arbiter.borrow_when_released();
+            for (u_start, u_end) in uncovered {
+                s2.unmap_stage2_range(u_start, u_end - u_start)?;
+                *next_alias_gpa = (*next_alias_gpa).min(u_start);
+            }
         }
     }
     Ok(())
@@ -4652,6 +4649,76 @@ mod tests {
             snap.mappings
         );
         assert!(snap.frames.is_empty(), "leaked frames: {:?}", snap.frames);
+
+        // Multi-predecessor partial failure (rv3449r3 P0 #1): span two adjacent
+        // predecessor aliases [VA, VA+1P) and [VA+1P, VA+2P) where the second fails
+        // inventory retirement. The first alias's stage-2 backing must already be
+        // reclaimed (never orphaned) while the second stays intact in host_aliases.
+        let gpa_a = vmm_add_anon_alias(&mut vmm, &kernel, mm, VA, GUEST_PAGE_BYTES);
+        let _gpa_b = vmm_add_anon_alias(
+            &mut vmm,
+            &kernel,
+            mm,
+            VA + GUEST_PAGE_BYTES,
+            GUEST_PAGE_BYTES,
+        );
+        let b_inv = vmm
+            .host_aliases
+            .get_mut(&(VA + GUEST_PAGE_BYTES))
+            .and_then(|a| a.inventory.as_mut())
+            .expect("second predecessor inventory");
+        let saved_b_gen = b_inv.generation;
+        b_inv.generation = NonZeroU64::new(99).expect("99");
+
+        let reservation2 = kernel
+            .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
+            .expect("reserve 2P candidate");
+        vmm.begin_alias_inventory(reservation2)
+            .expect("begin_alias_inventory");
+        let err2 = vmm
+            .add_alias(
+                VA,
+                0,
+                2 * GUEST_PAGE_BYTES,
+                &[],
+                HostAliasBacking::Anonymous {
+                    sharing: HostAliasSharing::Shared,
+                },
+            )
+            .expect_err("second predecessor error must abort add_alias");
+        assert!(
+            err2.to_string()
+                .contains("apply alias inventory retirement")
+        );
+        // First predecessor was committed AND its stage-2 GPA was reclaimed; only the second remains.
+        assert_eq!(vmm.alias_arena_occupied_bytes(), GUEST_PAGE_BYTES);
+        assert!(
+            vmm.stage2
+                .arbiter
+                .borrow_when_released()
+                .host_ptr(gpa_a, GUEST_PAGE_BYTES as usize)
+                .is_none(),
+            "committed first predecessor must not have orphaned stage-2 backing"
+        );
+        assert!(!vmm.host_aliases.contains_key(&VA));
+        assert!(vmm.host_aliases.contains_key(&(VA + GUEST_PAGE_BYTES)));
+
+        // Restore second predecessor's generation and retire it cleanly.
+        vmm.host_aliases
+            .get_mut(&(VA + GUEST_PAGE_BYTES))
+            .and_then(|a| a.inventory.as_mut())
+            .expect("second predecessor intact")
+            .generation = saved_b_gen;
+        vmm.on_unmap(VA + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
+            .expect("unmap intact second predecessor");
+        assert_eq!(vmm.alias_arena_occupied_bytes(), 0);
+        let snap2 = kernel.frame_inventory().snapshot();
+        assert!(
+            snap2.mappings.is_empty(),
+            "leaked mappings: {:?}",
+            snap2.mappings
+        );
+        assert!(snap2.frames.is_empty(), "leaked frames: {:?}", snap2.frames);
     }
 
     /// Regression witness for rv3449 P0 #2/#3 and rv3449r2 P0 #2/#3: both exact
@@ -4666,6 +4733,13 @@ mod tests {
         for dest_pages in [1u64, 2u64] {
             let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
             let gpa = vmm_add_anon_alias(&mut vmm, &kernel, mm, OLD_VA, 3 * GUEST_PAGE_BYTES);
+            // Seed a live predecessor at NEW_VA so publish_shared_repoint must retire it.
+            let old_dest_gpa =
+                vmm_add_anon_alias(&mut vmm, &kernel, mm, NEW_VA, dest_pages * GUEST_PAGE_BYTES);
+            assert_eq!(
+                vmm.alias_arena_occupied_bytes(),
+                (3 + dest_pages) * GUEST_PAGE_BYTES
+            );
 
             // Publish subrange MREMAP_FIXED destination (1P exact or 2P growing) via Aarch64Vmm::publish_shared_repoint.
             vmm.publish_shared_repoint(
@@ -4675,6 +4749,32 @@ mod tests {
                 carrick_mmu_core::aarch64::UserLeafAccess::READ_WRITE,
             )
             .expect("publish_shared_repoint");
+            assert_eq!(
+                vmm.alias_arena_occupied_bytes(),
+                3 * GUEST_PAGE_BYTES,
+                "publish_shared_repoint must retire the destination predecessor's stage-2 backing"
+            );
+            assert!(
+                vmm.stage2
+                    .arbiter
+                    .borrow_when_released()
+                    .host_ptr(old_dest_gpa, GUEST_PAGE_BYTES as usize)
+                    .is_none(),
+                "retired destination predecessor GPA must be unmapped in stage 2"
+            );
+            let after_repoint_snap = kernel.frame_inventory().snapshot();
+            assert_eq!(
+                after_repoint_snap.mappings.len(),
+                1,
+                "destination predecessor mapping must be retired before source unmap: {:?}",
+                after_repoint_snap.mappings
+            );
+            assert_eq!(
+                after_repoint_snap.frames.len(),
+                1,
+                "destination predecessor frame must be retired before source unmap: {:?}",
+                after_repoint_snap.frames
+            );
             vmm.on_unmap(OLD_VA + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES as usize)
                 .expect("unmap moved middle source page");
 
