@@ -157,5 +157,26 @@ mutate RerunWithNoSelection $NPR carrick-el1-linux "$P03" \
 mutate AbandonWithoutWithdraw "$SVC" carrick-el1-linux "ipc_copy_selection_abandon_withdraws" \
 '            self.cancel_unpublished_fault(preparation.service, preparation.sequence);' ''
 
+# P0-2: an owner fork wait is turned into -EAGAIN instead of parking.
+mutate_target OwnerForkWaitAsErrno crates/carrick-runtime/src/vcpu_loop/binding.rs carrick-runtime \
+"--no-default-features --features platform-linux --lib" \
+"serial_host_owner_fork_wait_parks_until_selection_release_and_redispatches" \
+'            (quiesce::PreparedInProcessFork::ParkOnOwner(wait), Some(frame)) => self
+                .owner_memory_park(
+                    engine,
+                    control,
+                    frame,
+                    wait,
+                    OwnedSyscallResume::CopyoutRedispatch,
+                ),' \
+'            (quiesce::PreparedInProcessFork::ParkOnOwner(_), Some(_)) => {
+                self.state.complete_returned(
+                    engine,
+                    &self.kernel,
+                    crate::linux_abi::LINUX_EAGAIN.guest_retval(),
+                )?;
+                Ok(executor::ExecutorExit::Syscall)
+            }'
+
 echo "survivors: $survivors (log $LOG)"
 exit $survivors

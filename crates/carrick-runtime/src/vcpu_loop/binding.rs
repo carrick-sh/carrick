@@ -1004,7 +1004,7 @@ where
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let _ = deferred_resume_blocked;
         match (prepared, frame) {
-            (quiesce::PreparedInProcessFork::OwnerWait(wait), Some(frame)) => self
+            (quiesce::PreparedInProcessFork::ParkOnOwner(wait), Some(frame)) => self
                 .owner_memory_park(
                     engine,
                     control,
@@ -1013,7 +1013,7 @@ where
                     OwnedSyscallResume::CopyoutRedispatch,
                 ),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            (quiesce::PreparedInProcessFork::OwnerWait(_), None) => {
+            (quiesce::PreparedInProcessFork::ParkOnOwner(_), None) => {
                 // External exec has no fork syscall to redispatch. Restore
                 // the init's displaced continuation as on a refused exec.
                 self.finish_control_quantum(engine, control, deferred_resume_blocked)
@@ -10577,7 +10577,7 @@ mod tests {
                     &mut control,
                     Some(frame),
                     None,
-                    quiesce::PreparedInProcessFork::OwnerWait(wait),
+                    quiesce::PreparedInProcessFork::ParkOnOwner(wait),
                 )
                 .unwrap();
             let executor::ExecutorExit::BlockedContinuation {

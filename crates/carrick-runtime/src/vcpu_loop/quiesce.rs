@@ -318,7 +318,7 @@ pub(super) struct PreparedVforkSuspension {
 }
 
 pub(super) enum PreparedInProcessFork {
-    OwnerWait(carrick_el1_abi::PortalOwnerWait),
+    ParkOnOwner(carrick_el1_abi::PortalOwnerWait),
     Complete(Option<i64>),
     SuspendVfork(PreparedVforkSuspension),
     Retry {
@@ -1327,7 +1327,7 @@ where
             Err(error) => {
                 rollback_pidfd(installed_pidfd);
                 if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkWait(wait)) = error {
-                    return Ok(PreparedInProcessFork::OwnerWait(wait));
+                    return Ok(PreparedInProcessFork::ParkOnOwner(wait));
                 }
                 if let RuntimeError::Trap(carrick_hal::TrapError::OwnerForkRefused { errno }) =
                     &error
