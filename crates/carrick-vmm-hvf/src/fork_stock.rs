@@ -509,7 +509,7 @@ pub(crate) fn fork_table_accounting(custody: &CarrierVmCustody) -> impl ForkTabl
     &*custody.el1_frame_grants
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use carrick_el1_abi::{
         EntryMmKey, EntryTaskKey, EntryThreadGeneration, ExecutionBinding, ForkLifecycleLoan,
@@ -701,7 +701,115 @@ mod tests {
         );
     }
 
-    fn test_execution(task: u64, cpu: u32, mm: u64) -> GrantExecution {
+    pub(crate) fn register_test_child(
+        custody: &std::sync::Arc<crate::trap::CarrierVmCustody>,
+        cpu: CpuId,
+        mm: ReservationMm,
+    ) -> RootGpa {
+        #[derive(Debug)]
+        struct Tables;
+        impl carrick_hal::fork_stock::NativeForkTableReservation for Tables {
+            fn arenas(&self) -> &[RootGpa] {
+                &[]
+            }
+        }
+        struct Inventory;
+        impl carrick_hal::PhysicalFrameInventory for Inventory {
+            fn bind(
+                &self,
+                _: carrick_hal::GuestFrameOwner,
+            ) -> std::sync::Arc<dyn carrick_hal::FrameCowAuthority> {
+                unreachable!()
+            }
+            fn allocate_backing_ids(
+                &self,
+            ) -> Result<
+                (carrick_hal::FrameId, carrick_hal::MappingId),
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                unreachable!()
+            }
+            fn retire_mm(&self, _: MmGeneration) -> Result<usize, carrick_hal::MmRetireBroken> {
+                Ok(0)
+            }
+            fn frame_is_mapped(&self, _: carrick_hal::FrameId) -> bool {
+                false
+            }
+        }
+        let mut ledger = fork_table_accounting(custody);
+        let mut stock = custody.fork_stock.lock();
+        stock.backing = Some(NativeForkBacking {
+            _arenas: Vec::new(),
+            resources: carrick_hal::fork_stock::NativeForkStockResources {
+                tables: std::sync::Arc::new(Tables),
+                inventory: std::sync::Arc::new(Inventory),
+            },
+        });
+        stock.owner.set_carrier(custody.transfer_carrier);
+        let stock_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        stock
+            .owner
+            .install(
+                (0..4).map(|i| page(stock_base + i * 4096)).collect(),
+                carrick_hal::fork_stock::TableReserve::EMPTY,
+                vec![ForkLifecycleLoan::ARM_DEFAULT],
+            )
+            .unwrap();
+        stock
+            .owner
+            .provide_arm_control_capacity(0x5000_0000)
+            .unwrap();
+        let parent = test_execution(40, cpu.raw(), 4);
+        let mut req = test_request(parent, mm.raw(), 1, 1);
+        req.operation.carrier = custody.transfer_carrier;
+        let mut exchange = ForkStockExchange::new(req).unwrap();
+        let loan = stock
+            .owner
+            .loan(&mut ledger, parent, &mut exchange, |_| true)
+            .unwrap();
+        let done = carrick_el1_abi::PortalForkCompletion {
+            request: loan.request,
+            // SAFETY: exact admitted loan identity in the VM-free fixture.
+            child: unsafe {
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    custody.transfer_carrier,
+                    loan.request.child_mm,
+                    NonZeroU64::MIN,
+                )
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_tables_used: 4096,
+            parent_tables_used: 0,
+        };
+        let mut reserve =
+            carrick_el1_abi::ForkStockSettlement::reserve(loan, done, KernelVa::new(0x1000), 0)
+                .unwrap();
+        stock
+            .owner
+            .reserve_custody(
+                parent,
+                &mut reserve,
+                |_| true,
+                |_| true,
+                |_, _, _| Ok(NativeChildPhysical::default()),
+            )
+            .unwrap();
+        let mut commit = carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, done).unwrap();
+        stock
+            .owner
+            .settle(
+                &mut ledger,
+                parent,
+                &mut commit,
+                |_| true,
+                |_| true,
+                |_| true,
+            )
+            .unwrap();
+        stock.owner.child_root(mm).unwrap()
+    }
+
+    pub(crate) fn test_execution(task: u64, cpu: u32, mm: u64) -> GrantExecution {
         GrantExecution::new(
             CpuId::new(cpu),
             ExecutionBinding {
@@ -718,7 +826,7 @@ mod tests {
         )
     }
 
-    fn test_request(
+    pub(crate) fn test_request(
         exec: GrantExecution,
         child_mm: u64,
         child_pages: u64,

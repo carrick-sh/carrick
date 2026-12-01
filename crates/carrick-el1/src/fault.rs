@@ -3175,6 +3175,305 @@ mod tests {
         }
     }
 
+    fn owed_page_fault_parks_on_editor_release_and_reruns(x86: bool) {
+        use crate::memory::reservations::{Decision, Layout, Placement, SharedReservations};
+        use carrick_el1_abi::{
+            OwedReturnRetirement, PortalWaitCause, ReservationBackingReceipt,
+            ReservationCompletion, ReservationMm, ReservationProtection, ReservationRange,
+            ReturnJournal, ReturnSettlementRequest, SettlementBound, SettlementDoorbellReply,
+        };
+        use carrick_sched_core::object_wait::OwnedObjectWakeEffects;
+        use carrick_sched_core::spaces::notification::{
+            SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+        };
+        use carrick_sched_core::{ThreadCtx, Waker, ZoneTables};
+
+        fn noop_deliver(
+            _: &ZoneTables<ThreadCtx>,
+            _: Waker,
+            _: OwnedObjectWakeEffects<'_, ThreadCtx>,
+        ) {
+        }
+
+        const MM: u64 = 82;
+        const BASE: u64 = 0x4000_0000;
+        const VA: u64 = BASE + 0x5000;
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let ptr = region.as_mut_ptr();
+        // SAFETY: TestEl1Region owns the aligned zero-valid EL1 ABI storage.
+        let zone = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables<ThreadCtx>>()
+        };
+        // SAFETY: SharedReservations sits at EL1_RESERVATIONS_OFFSET in TestEl1Region.
+        let roots = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+                .cast::<SharedReservations>()
+        };
+        let space = zone.spaces.publish_closed(MM, 0x8800_0000, 0).unwrap();
+        let venue = SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: SpaceWakeDelivery::Function(noop_deliver),
+        };
+        let access = SpaceAccess::notified(venue);
+        access.open(space);
+        let raw = ReservationMm::new(MM).unwrap();
+        let index = zone.spaces.find(MM).unwrap().index();
+        roots
+            .publish(
+                index,
+                raw,
+                Layout {
+                    heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
+                    arena: ReservationRange::new(0x4000_0000, 0x8000_0000).unwrap(),
+                    brk: 0x1000,
+                    address_limit: u64::MAX,
+                    data_limit: u64::MAX,
+                    external_address_bytes: 0,
+                    external_data_bytes: 0,
+                },
+            )
+            .unwrap();
+        let expected_rev;
+        {
+            let mut model = roots.lock_in(access, index, raw, 0).unwrap();
+            model.finish_import().unwrap();
+            let entry = zone.space_entry(NonZeroU64::new(MM).unwrap()).unwrap();
+            expected_rev = entry
+                .notifications(NonZeroU64::new(1).unwrap())
+                .unwrap()
+                .key(SpaceWaitCause::Editor)
+                .generation();
+            let Ok(Decision::Work(map_req)) = model.mmap(
+                Placement::Fixed(BASE),
+                0x10000,
+                ReservationProtection::from_bits(3).unwrap(),
+            ) else {
+                panic!("initial mapping must produce a transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor commit.
+            let map_done = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    map_req,
+                    ReservationBackingReceipt {
+                        receipt: map_req.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(map_done).unwrap();
+            let Ok(Decision::Work(request)) =
+                model.discard_range(ReservationRange::new(BASE + 0x4000, BASE + 0x8000).unwrap())
+            else {
+                panic!("discard of resident memory must produce a transaction");
+            };
+            let slot = model.reserve_return(request.range).unwrap();
+            // SAFETY: VM-free test models completed descriptor retirement.
+            let completion = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete_deferring_return(completion, slot).unwrap();
+            assert!(model.owed_return_at(VA));
+        }
+        let task = CurrentTask::new();
+        task.mm.key.store(MM, Ordering::Release);
+        let slots = unsafe {
+            let ptr = std::alloc::alloc_zeroed(std::alloc::Layout::new::<
+                carrick_el1_abi::MmPortalSlots,
+            >());
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr.cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(slots.bind_carrier(NonZeroU64::new(9).unwrap()));
+        let phase = core::cell::Cell::new(0u32);
+        let held_editor = core::cell::RefCell::new(None);
+        let ring = |record: &mut carrick_el1_abi::ReturnSettlementDoorbell| {
+            let (mm, claim) = record.decode().expect("the ring names its claim");
+            assert_eq!(mm, raw);
+            assert!(roots.release_return_settlement(claim));
+            if phase.get() == 0 {
+                let mut held = held_editor.borrow_mut();
+                if held.is_none() {
+                    *held = Some(access.try_exclude_editor(space, MM).unwrap());
+                }
+                record.answer(SettlementDoorbellReply::Editor);
+            } else {
+                phase.set(2);
+                struct NoopRetire;
+                impl OwedReturnRetirement for NoopRetire {
+                    type Prepared = ();
+                    type Error = ();
+                    fn prepare(&mut self, _: &ReturnSettlementRequest) -> Result<(), ()> {
+                        Ok(())
+                    }
+                    fn apply(&mut self, (): ()) {}
+                }
+                let exclusion = access.try_exclude_editor(space, MM).unwrap();
+                let mut model = roots.lock_in(access, index, raw, 0).unwrap();
+                loop {
+                    let request = model.owed_returns().unwrap();
+                    if request.is_empty() {
+                        break;
+                    }
+                    let settled = request
+                        .retire_and_apply(
+                            exclusion.proof(),
+                            SettlementBound::Chunk,
+                            &mut NoopRetire,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    for chunk in settled.into_chunks() {
+                        model.acknowledge_chunk(chunk).unwrap();
+                    }
+                }
+                record.answer(SettlementDoorbellReply::Settled);
+            }
+        };
+        // SAFETY: fixture binds carrier 9 to admitted space MM with incarnation 1.
+        let handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(9).unwrap(),
+                raw,
+                NonZeroU64::new(1).unwrap(),
+            )
+        };
+        let residency = carrick_el1_abi::FrameGrantResidencyTable::new();
+        struct FirstTouchResolver {
+            selections: usize,
+        }
+        impl PreparedPageResolver for FirstTouchResolver {
+            fn select_backing_window(
+                &mut self,
+                _root: u64,
+                window: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<
+                carrick_el1_abi::PortalGrantWindow,
+                carrick_mmu_core::descriptor_refusal::DescriptorRefusal,
+            > {
+                self.selections += 1;
+                Ok(window)
+            }
+            fn commit_prepared(
+                &mut self,
+                _ttbr0: u64,
+                _va: u64,
+                _expected_ipa: u64,
+                _access: LeafAccess,
+            ) -> Result<GuestPreparedCommit, GuestPreparedCommitError> {
+                unreachable!("owner supply forwards instead of committing")
+            }
+        }
+        let mut resolver = FirstTouchResolver { selections: 0 };
+        let dispatch = |resolver: &mut FirstTouchResolver| {
+            let supply = OwnerFaultSupply::new(&slots)
+                .with_handle(handle)
+                .with_settlement(&ring);
+            let prepared = Some(PreparedFaultPath::<_> {
+                residency: &residency,
+                resolver,
+                roots: Some(roots),
+                file_slots: None,
+            });
+            let action = if x86 {
+                dispatch_x86_fault_with_prepared(
+                    carrick_guest_arch::CpuId::new(0),
+                    carrick_guest_arch::FaultInfo {
+                        address: carrick_guest_arch::UserVa::new(VA),
+                        access: carrick_guest_arch::Access::Write,
+                        cause: carrick_guest_arch::FaultCause::Translation,
+                    },
+                    &Counters::default(),
+                    &task,
+                    access,
+                    FaultSupply::Owner(&supply),
+                    prepared,
+                    &mut NoopCowResolver,
+                )
+            } else {
+                dispatch_fault_with_prepared(
+                    &mut write_translation_fault(0, VA),
+                    &Counters::default(),
+                    core::slice::from_ref(&task),
+                    access,
+                    FaultSupply::Owner(&supply),
+                    prepared,
+                    &mut NoopCowResolver,
+                )
+            };
+            (action, supply.outcome())
+        };
+
+        // Entry 1: editor is contended -> parks on live owner release with exact revision.
+        let (action1, outcome1) = dispatch(&mut resolver);
+        assert_eq!(action1, Action::Forward);
+        assert!(held_editor.borrow().is_some());
+        assert_eq!(resolver.selections, 0);
+        assert!(
+            slots
+                .grant(0)
+                .unwrap()
+                .pending_fault_selection(MM, VA)
+                .is_none()
+        );
+        match outcome1 {
+            OwnerFaultSupplyOutcome::Wait(wait) => {
+                assert_eq!(wait.cause(), PortalWaitCause::Editor);
+                assert_eq!(wait.revision(), expected_rev + 1);
+            }
+            other => panic!("expected OwnerFaultSupplyOutcome::Wait(Editor), got {other:?}"),
+        }
+
+        // Entry 2: editor released -> settlement succeeds and reruns.
+        phase.set(1);
+        drop(
+            held_editor
+                .borrow_mut()
+                .take()
+                .expect("editor was held during entry 1"),
+        );
+        let (action2, _outcome2) = dispatch(&mut resolver);
+        assert_eq!(action2, Action::Served);
+        assert_eq!(phase.get(), 2);
+        assert_eq!(resolver.selections, 0);
+
+        // Entry 3: unchanged access reruns as plain first touch and supplies.
+        let (action3, outcome3) = dispatch(&mut resolver);
+        assert_eq!(action3, Action::Forward);
+        assert_eq!(outcome3, OwnerFaultSupplyOutcome::Selected);
+        assert_eq!(resolver.selections, 1);
+        assert!(
+            slots
+                .grant(0)
+                .unwrap()
+                .pending_fault_selection(MM, VA)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn arm_owed_page_fault_parks_on_editor_release_and_reruns() {
+        owed_page_fault_parks_on_editor_release_and_reruns(false);
+    }
+
+    #[test]
+    fn x86_owed_page_fault_parks_on_editor_release_and_reruns() {
+        owed_page_fault_parks_on_editor_release_and_reruns(true);
+    }
+
     #[test]
     fn arm_retired_leaf_with_stale_residency_selects_fresh_owner_grant() {
         retired_leaf_with_stale_residency_selects_fresh_owner_grant(false);

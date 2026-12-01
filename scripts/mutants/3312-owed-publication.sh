@@ -27,8 +27,12 @@ PY
     if run; then
         echo "$name SURVIVED"
         status=1
-    else
+    elif grep -qE '^test result: FAILED\. 0 passed; 1 failed;' "$log" &&
+        grep -qF "$witness" "$log"; then
         echo "$name killed"
+    else
+        echo "$name did not reach the witness ($log)"
+        status=1
     fi
     mv "$file.orig" "$file"
 }
