@@ -403,9 +403,18 @@ fn run_elf_in_zone_with(
 #[test]
 fn soft_zone_private_futex_timed_wait_expires_on_the_soft_apic_timer() {
     let elf = build_futex_wait_fixture(0, 100_000_000, 100_000_000);
+    let clock = ManualTscClock::new();
+    let clock_bg = Arc::clone(&clock);
     let kick = SoftKick::default();
-    let summary =
-        run_elf_in_zone_with(&elf, kick, None, |_| {}, |_| {}).expect("timed futex wait run");
+    let kick_bg = kick.clone();
+    let driver = std::thread::spawn(move || {
+        let parked = kick_bg.wait_until_parked(Duration::from_secs(30));
+        clock_bg.advance_ns(150_000_000, SOFT_TSC_HZ);
+        assert!(parked, "vCPU did not park within 30s");
+    });
+    let summary = run_elf_in_zone_with(&elf, kick, Some(clock), |_| {}, |_| {})
+        .expect("timed futex wait run");
+    driver.join().expect("timer driver join");
     assert_eq!(summary.exit_code, 110, "expected ETIMEDOUT (110)");
     assert_eq!(summary.host_forwards, 0, "expected zero host forwards");
     assert!(
