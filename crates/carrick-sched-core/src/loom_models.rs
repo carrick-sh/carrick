@@ -85,34 +85,7 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
         );
         init!(
             records,
-            core::array::from_fn(|_| ZoneRecord {
-                claim: AtomicU64::new(0),
-                incarnation: AtomicU64::new(0),
-                tid: AtomicU64::new(0),
-                serial: AtomicU64::new(0),
-                mm: AtomicU64::new(0),
-                file_table: AtomicU64::new(0),
-                generation: AtomicU64::new(0),
-                lifecycle_page: AtomicU64::new(0),
-                control_slot: AtomicU64::new(0),
-                result: AtomicU64::new(0),
-                handback: AtomicU32::new(0),
-                first_entry: AtomicU32::new(0),
-                entry_count: AtomicU32::new(0),
-                last_seq: AtomicU32::new(0),
-                home: AtomicU32::new(0),
-                last_slot: AtomicU32::new(0),
-                next: AtomicU32::new(0),
-                deadline: AtomicU64::new(0),
-                affinity: AtomicU64::new(0),
-                affinity_source: AtomicU64::new(0),
-                cancelled: IncarnationRequest(AtomicU64::new(0)),
-                host_wanted: HostRequest(AtomicU64::new(0)),
-                object: core::mem::zeroed(),
-                native_owned: AtomicU32::new(0),
-                ctx: UnsafeCell::new(zerocopy::FromZeros::new_zeroed()),
-                wake: WakeLink::default(),
-            })
+            core::array::from_fn(|_| ZoneRecord::new_zeroed_for_loom())
         );
         Arc::from(Box::from_raw(ptr))
     }

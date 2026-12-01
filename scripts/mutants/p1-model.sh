@@ -253,7 +253,7 @@ site ParkRefusesOccupiedOwner - $OW '        if rec.object.queue.load(Ordering::
             || rec.object.expired.load(Ordering::Relaxed) & (SERVICE_PARK | RETAINED_WAIT) != 0' $WS_PARK
 
 # shellcheck disable=SC2086
-site WakeWritesOwnerHandback - $LIB 'if rec.end_retained_wait() || rec.service_parked() {' 'if rec.end_retained_wait() {' $WS_HOSTSIG
+site WakeWritesOwnerHandback - $LIB 'if self.service_parked() && raw_handback != Handback::Cancelled as u32 {' 'if false && raw_handback != Handback::Cancelled as u32 {' $WS_HOSTSIG
 
 # shellcheck disable=SC2086
 site NativeEntryMissesServicePark - $LIB '        if self.service_parked() {
@@ -379,7 +379,7 @@ site ErrorLeavesRow R19 $SV '            .remove_service_wait(&self.record)
 site RetainedWakeEndsService R21 $OW 'self.end_link_flag(RETAINED_WAIT)' 'self.end_link_flag(RETAINED_WAIT | SERVICE_PARK)' $W21
 
 # shellcheck disable=SC2086
-site YieldWritesOwnerHandback Y1 $LIB '        if !keep_owner_handback {' '        if true {' $WY1
+site YieldWritesOwnerHandback Y1 $LIB 'if self.service_parked() && raw_handback != Handback::Cancelled as u32 {' 'if false && raw_handback != Handback::Cancelled as u32 {' $WY1
 
 # shellcheck disable=SC2086
 site FlagClearKeepsParkGeneration R25 $OW 'if self.object_operation_kind() == Some(OperationKind::AnonymousEdit)' 'if flag != SERVICE_PARK && self.object_operation_kind() == Some(OperationKind::AnonymousEdit)' $W25

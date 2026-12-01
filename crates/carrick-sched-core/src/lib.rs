@@ -878,57 +878,275 @@ impl HostRequest {
 /// Incarnation-tagged host request encoding; included in the shared ABI hash.
 pub const HOST_REQUEST_PROTOCOL: u64 = 2;
 
-/// One parked thread. See the crate docs for the ownership protocol.
-#[repr(C, align(64))]
-pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
-    claim: AtomicU64,
-    /// Bumped on every allocation; with the index it names one use.
-    incarnation: AtomicU64,
-    tid: AtomicU64,
-    serial: AtomicU64,
-    mm: AtomicU64,
-    file_table: AtomicU64,
-    generation: AtomicU64,
-    lifecycle_page: AtomicU64,
-    control_slot: AtomicU64,
-    /// The syscall return value to apply when woken (0, or a waitv index).
-    result: AtomicU64,
-    handback: AtomicU32,
-    /// First queue entry of the current park (entries chain via `sibling`).
-    first_entry: AtomicU32,
-    entry_count: AtomicU32,
-    /// The last park's sequence number (the next park uses +1).
-    last_seq: AtomicU32,
-    /// The host retired the thread while EL1 held its record: whoever next
-    /// owns the record discards it instead of running or handing it back.
-    cancelled: IncarnationRequest,
-    /// `slot + 1` while this is that slot's home record (the host-loaded
-    /// thread's own record): it may run on that slot only. 0: not homed.
-    home: AtomicU32,
-    /// `slot + 1` of the slot it last ran on (0: never ran in-guest).
-    last_slot: AtomicU32,
-    /// The next record on the run queue it is queued on (0: the tail).
-    /// Written only under that slot's run-queue lock.
-    next: AtomicU32,
-    /// The native process owner, rather than a host scheduler thread, owns
-    /// this record's next execution. It may enter EL0 from an idle vCPU.
-    native_owned: AtomicU32,
-    /// The host wants the thread back (a signal, an exit or exec drain)
-    /// while EL1 held its record: the slot's executor hands it back at its
-    /// next exit ([`ZoneTables::take_host_wanted`]) instead of leaving it
-    /// queued.
-    host_wanted: HostRequest,
-    /// CNTVCT deadline of the current park (0: untimed).
-    deadline: AtomicU64,
-    /// Host authority address when bound; otherwise the fixture mask.
-    affinity: AtomicU64,
-    object: object_wait::ObjectRecord,
-    affinity_source: AtomicU64,
-    ctx: UnsafeCell<C>,
-    /// The futex wake holding this record's `Transferring` custody chains it
-    /// here, between collection and delivery ([`WakeLink`]).
-    wake: WakeLink,
+mod record {
+    use super::{
+        AtomicU32, AtomicU64, Handback, HostRequest, IncarnationRequest, Ordering, ThreadCtx,
+        UnsafeCell, WakeLink, object_wait,
+    };
+
+    /// Outcome of writing a record's owner wake state (`handback`, `result`,
+    /// or `deadline`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OwnerWake {
+        /// The write committed to the owner's wake-state field(s).
+        Written,
+        /// `SERVICE_PARK` is set on the record: the owner's wake state was
+        /// left untouched (only [`Handback::Cancelled`] may overwrite under
+        /// `SERVICE_PARK`).
+        ServiceParked,
+    }
+
+    /// One parked thread. See the crate docs for the ownership protocol.
+    ///
+    /// The owner wake-state fields (`result`, `handback`, `deadline`) are
+    /// private to this module so every mutation passes through
+    /// [`ZoneRecord::store_owner_wake`] or [`ZoneRecord::set_owner_deadline`]
+    /// (enforcing the `SERVICE_PARK` owner-untouched invariant in the type).
+    #[repr(C, align(64))]
+    pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
+        pub(super) claim: AtomicU64,
+        /// Bumped on every allocation; with the index it names one use.
+        pub(super) incarnation: AtomicU64,
+        pub(super) tid: AtomicU64,
+        pub(super) serial: AtomicU64,
+        pub(super) mm: AtomicU64,
+        pub(super) file_table: AtomicU64,
+        pub(super) generation: AtomicU64,
+        pub(super) lifecycle_page: AtomicU64,
+        pub(super) control_slot: AtomicU64,
+        /// The syscall return value to apply when woken (0, or a waitv index).
+        result: AtomicU64,
+        handback: AtomicU32,
+        /// First queue entry of the current park (entries chain via `sibling`).
+        pub(super) first_entry: AtomicU32,
+        pub(super) entry_count: AtomicU32,
+        /// The last park's sequence number (the next park uses +1).
+        pub(super) last_seq: AtomicU32,
+        /// The host retired the thread while EL1 held its record: whoever next
+        /// owns the record discards it instead of running or handing it back.
+        pub(super) cancelled: IncarnationRequest,
+        /// `slot + 1` while this is that slot's home record (the host-loaded
+        /// thread's own record): it may run on that slot only. 0: not homed.
+        pub(super) home: AtomicU32,
+        /// `slot + 1` of the slot it last ran on (0: never ran in-guest).
+        pub(super) last_slot: AtomicU32,
+        /// The next record on the run queue it is queued on (0: the tail).
+        /// Written only under that slot's run-queue lock.
+        pub(super) next: AtomicU32,
+        /// The native process owner, rather than a host scheduler thread, owns
+        /// this record's next execution. It may enter EL0 from an idle vCPU.
+        pub(super) native_owned: AtomicU32,
+        /// The host wants the thread back (a signal, an exit or exec drain)
+        /// while EL1 held its record: the slot's executor hands it back at its
+        /// next exit ([`crate::ZoneTables::take_host_wanted`]) instead of leaving it
+        /// queued.
+        pub(super) host_wanted: HostRequest,
+        /// CNTVCT deadline of the current park (0: untimed).
+        deadline: AtomicU64,
+        /// Host authority address when bound; otherwise the fixture mask.
+        pub(super) affinity: AtomicU64,
+        pub(super) object: object_wait::ObjectRecord,
+        pub(super) affinity_source: AtomicU64,
+        pub(super) ctx: UnsafeCell<C>,
+        /// The futex wake holding this record's `Transferring` custody chains it
+        /// here, between collection and delivery ([`WakeLink`]).
+        pub(super) wake: WakeLink,
+    }
+
+    impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
+        /// CNTVCT deadline of the current park, if it is timed.
+        pub fn deadline(&self) -> Option<u64> {
+            match self.deadline.load(Ordering::Acquire) {
+                0 => None,
+                deadline => Some(deadline),
+            }
+        }
+
+        pub fn result(&self) -> u64 {
+            self.result.load(Ordering::Acquire)
+        }
+
+        pub(super) fn raw_handback(&self) -> u32 {
+            self.handback.load(Ordering::Acquire)
+        }
+
+        /// The sole production store to `handback` and `result`. Refuses
+        /// everything except [`Handback::Cancelled`] while `SERVICE_PARK` is set.
+        fn write_owner_wake_raw(&self, raw_handback: u32, result: Option<u64>) -> OwnerWake {
+            if self.service_parked() && raw_handback != Handback::Cancelled as u32 {
+                return OwnerWake::ServiceParked;
+            }
+            if let Some(result) = result {
+                self.result.store(result, Ordering::Relaxed);
+            }
+            self.handback.store(raw_handback, Ordering::Release);
+            OwnerWake::Written
+        }
+
+        /// Write the owner's wake reason (`handback`) and optional syscall
+        /// `result`. Under `SERVICE_PARK`, refuses every kind except
+        /// [`Handback::Cancelled`] without storing.
+        pub fn store_owner_wake(&self, kind: Handback, result: Option<u64>) -> OwnerWake {
+            self.write_owner_wake_raw(kind as u32, result)
+        }
+
+        /// Write the owner's park `deadline` (0: untimed). Refuses without
+        /// storing while `SERVICE_PARK` is set.
+        pub fn set_owner_deadline(&self, deadline: u64) -> OwnerWake {
+            if self.service_parked() {
+                return OwnerWake::ServiceParked;
+            }
+            self.deadline.store(deadline, Ordering::Release);
+            OwnerWake::Written
+        }
+
+        /// Clear the owner wake-state fields for a freshly allocated,
+        /// unpublished record (caller already cleared `SERVICE_PARK`).
+        pub(super) fn reset_owner_wake_for_alloc(&self) {
+            let wake = self.write_owner_wake_raw(0, Some(0));
+            let deadline = self.set_owner_deadline(0);
+            debug_assert_eq!(wake, OwnerWake::Written);
+            debug_assert_eq!(deadline, OwnerWake::Written);
+        }
+
+        /// Clear `handback` to 0 when publishing a non-service owner park,
+        /// returning the prior raw value for CAS-failure rollback. Returns
+        /// `None` without storing if `SERVICE_PARK` is set.
+        pub(super) fn clear_owner_handback_for_park(&self) -> Option<u32> {
+            let previous = self.handback.load(Ordering::Relaxed);
+            match self.write_owner_wake_raw(0, None) {
+                OwnerWake::Written => Some(previous),
+                OwnerWake::ServiceParked => None,
+            }
+        }
+
+        /// Restore a previous raw `handback` after a failed owner-park CAS.
+        pub(super) fn restore_owner_handback_after_failed_park(&self, previous: u32) {
+            let _ = self.write_owner_wake_raw(previous, None);
+        }
+
+        #[cfg(all(test, feature = "loom"))]
+        pub(super) unsafe fn new_zeroed_for_loom() -> Self {
+            Self {
+                claim: AtomicU64::new(0),
+                incarnation: AtomicU64::new(0),
+                tid: AtomicU64::new(0),
+                serial: AtomicU64::new(0),
+                mm: AtomicU64::new(0),
+                file_table: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
+                lifecycle_page: AtomicU64::new(0),
+                control_slot: AtomicU64::new(0),
+                result: AtomicU64::new(0),
+                handback: AtomicU32::new(0),
+                first_entry: AtomicU32::new(0),
+                entry_count: AtomicU32::new(0),
+                last_seq: AtomicU32::new(0),
+                home: AtomicU32::new(0),
+                last_slot: AtomicU32::new(0),
+                next: AtomicU32::new(0),
+                deadline: AtomicU64::new(0),
+                affinity: AtomicU64::new(0),
+                affinity_source: AtomicU64::new(0),
+                cancelled: IncarnationRequest(AtomicU64::new(0)),
+                host_wanted: HostRequest(AtomicU64::new(0)),
+                // SAFETY: caller's loom fixture zero-initializes ObjectRecord.
+                object: unsafe { core::mem::zeroed() },
+                native_owned: AtomicU32::new(0),
+                ctx: UnsafeCell::new(zerocopy::FromZeros::new_zeroed()),
+                wake: WakeLink::default(),
+            }
+        }
+
+        #[cfg(all(test, not(feature = "loom")))]
+        pub(super) fn seed_result_for_test(&self, result: u64) {
+            debug_assert!(!self.service_parked());
+            self.result.store(result, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(super) fn assert_zone_record_abi_layout() {
+        use core::mem::{align_of, offset_of, size_of};
+        macro_rules! field {
+            ($record:ty, $field:ident, $ty:ty, $offset:literal, $size:literal, $align:literal) => {
+                let _ = |record: &$record| {
+                    let _: &$ty = &record.$field;
+                };
+                assert_eq!(
+                    (
+                        offset_of!($record, $field),
+                        size_of::<$ty>(),
+                        align_of::<$ty>()
+                    ),
+                    ($offset, $size, $align),
+                    concat!(stringify!($record), "::", stringify!($field))
+                );
+            };
+        }
+        assert_eq!(
+            (size_of::<ZoneRecord>(), align_of::<ZoneRecord>()),
+            (1088, 64)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |ZoneRecord {
+                     claim: _,
+                     incarnation: _,
+                     tid: _,
+                     serial: _,
+                     mm: _,
+                     file_table: _,
+                     generation: _,
+                     lifecycle_page: _,
+                     control_slot: _,
+                     result: _,
+                     handback: _,
+                     first_entry: _,
+                     entry_count: _,
+                     last_seq: _,
+                     cancelled: _,
+                     home: _,
+                     last_slot: _,
+                     next: _,
+                     host_wanted: _,
+                     deadline: _,
+                     affinity: _,
+                     object: _,
+                     affinity_source: _,
+                     native_owned: _,
+                     ctx: _,
+                     wake: _,
+                 }: ZoneRecord| {};
+        field!(ZoneRecord, claim, AtomicU64, 0, 8, 8);
+        field!(ZoneRecord, incarnation, AtomicU64, 8, 8, 8);
+        field!(ZoneRecord, tid, AtomicU64, 16, 8, 8);
+        field!(ZoneRecord, serial, AtomicU64, 24, 8, 8);
+        field!(ZoneRecord, mm, AtomicU64, 32, 8, 8);
+        field!(ZoneRecord, file_table, AtomicU64, 40, 8, 8);
+        field!(ZoneRecord, generation, AtomicU64, 48, 8, 8);
+        field!(ZoneRecord, lifecycle_page, AtomicU64, 56, 8, 8);
+        field!(ZoneRecord, control_slot, AtomicU64, 64, 8, 8);
+        field!(ZoneRecord, result, AtomicU64, 72, 8, 8);
+        field!(ZoneRecord, handback, AtomicU32, 80, 4, 4);
+        field!(ZoneRecord, first_entry, AtomicU32, 84, 4, 4);
+        field!(ZoneRecord, entry_count, AtomicU32, 88, 4, 4);
+        field!(ZoneRecord, last_seq, AtomicU32, 92, 4, 4);
+        field!(ZoneRecord, cancelled, IncarnationRequest, 96, 8, 8);
+        field!(ZoneRecord, home, AtomicU32, 104, 4, 4);
+        field!(ZoneRecord, last_slot, AtomicU32, 108, 4, 4);
+        field!(ZoneRecord, next, AtomicU32, 112, 4, 4);
+        field!(ZoneRecord, host_wanted, HostRequest, 120, 8, 8);
+        field!(ZoneRecord, deadline, AtomicU64, 128, 8, 8);
+        field!(ZoneRecord, affinity, AtomicU64, 136, 8, 8);
+        field!(ZoneRecord, object, object_wait::ObjectRecord, 144, 40, 8);
+        field!(ZoneRecord, affinity_source, AtomicU64, 184, 8, 8);
+        field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
+        field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
+        field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
+    }
 }
+
+pub use record::{OwnerWake, ZoneRecord};
 
 #[cfg(not(all(test, feature = "loom")))]
 const _: () = {
@@ -998,18 +1216,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         SlotId::from_plus_one(self.last_slot.load(Ordering::Relaxed))
     }
 
-    /// CNTVCT deadline of the current park, if it is timed.
-    pub fn deadline(&self) -> Option<u64> {
-        match self.deadline.load(Ordering::Acquire) {
-            0 => None,
-            deadline => Some(deadline),
-        }
-    }
-
-    pub fn result(&self) -> u64 {
-        self.result.load(Ordering::Acquire)
-    }
-
     /// The syscall result a selection hands this record, for every
     /// switch-in (`switch_in_full` and a steal): `None` resumes its saved
     /// context unchanged.
@@ -1048,7 +1254,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         {
             Some(Handback::GroupStop)
         } else {
-            Handback::from_raw(self.handback.load(Ordering::Acquire))
+            Handback::from_raw(self.raw_handback())
         }
     }
 
@@ -1122,8 +1328,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
             _ => false,
         };
         if !keep {
-            self.handback
-                .store(Handback::Woken as u32, Ordering::Release);
+            let _ = self.store_owner_wake(Handback::Woken, None);
         }
     }
 
@@ -1135,7 +1340,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                 Some(Handback::Woken | Handback::Resumed | Handback::Service)
             )
         {
-            self.handback.store(kind as u32, Ordering::Release);
+            let _ = self.store_owner_wake(kind, None);
         }
     }
 
@@ -1323,11 +1528,14 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     }
 
     fn apply_first_entry_request(&self, incarnation: u64) {
+        if self.service_parked() {
+            return;
+        }
         // Only the exclusive first-entry owner writes the untagged payload.
         // A delayed requester can publish an old tagged intent after reuse,
         // but cannot change the replacement's return reason.
         if let Some(kind) = self.host_wanted.take(incarnation) {
-            self.handback.store(kind as u32, Ordering::Release);
+            let _ = self.store_owner_wake(kind, None);
         }
     }
 
@@ -2441,8 +2649,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostTransfer<'_, C> {
                 && rec.host_wanted.take(self.record.incarnation) == Some(Handback::GroupStop)
                 && rec.has_object_operation()
             {
-                rec.handback
-                    .store(Handback::GroupStop as u32, Ordering::Release);
+                let _ = rec.store_owner_wake(Handback::GroupStop, None);
             }
             match claim {
                 Claim::Transferring { seq, cancelled, .. }
@@ -2458,8 +2665,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostTransfer<'_, C> {
                     if rec.holds_custody() {
                         // Cancellation must reach the adapter while its exact
                         // endpoint token is still retained by this incarnation.
-                        rec.handback
-                            .store(Handback::Cancelled as u32, Ordering::Release);
+                        let _ = rec.store_owner_wake(Handback::Cancelled, None);
                         if rec.cas(claim, rec.ready_host_claim(seq)) {
                             return Some(self.record);
                         }
@@ -3199,8 +3405,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         unsafe {
             *record.ctx.get() = C::new_zeroed();
         }
-        record.result.store(0, Ordering::Relaxed);
-        record.handback.store(0, Ordering::Relaxed);
+        record.object.reset_completion_flags();
+        record.reset_owner_wake_for_alloc();
         record.first_entry.store(NIL, Ordering::Relaxed);
         record.entry_count.store(0, Ordering::Relaxed);
         record.cancelled.clear();
@@ -3208,8 +3414,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record.last_slot.store(0, Ordering::Relaxed);
         record.next.store(NIL, Ordering::Relaxed);
         record.host_wanted.clear();
-        record.deadline.store(0, Ordering::Relaxed);
-        record.object.reset_completion_flags();
         record.native_owned.store(0, Ordering::Relaxed);
         self.cpu_ledger.reset_record(id, record.incarnation());
         record.claim.store(Claim::Free.encode(), Ordering::Release);
@@ -3261,8 +3465,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let seq = self.next_seq(id);
         let rec = self.record(id);
         rec.last_seq.store(seq, Ordering::Relaxed);
-        rec.handback
-            .store(Handback::Service as u32, Ordering::Release);
+        let _ = rec.store_owner_wake(Handback::Service, None);
         rec.claim
             .store(rec.ready_host_claim(seq).encode(), Ordering::Release);
         Ok(id)
@@ -3286,8 +3489,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let transfer = self.begin_host_transfer(identity, Claim::Queued { slot, seq })?;
         self.remove_locked(&guard, record);
         if rec.is_cancelled() && rec.has_adapter_operation() {
-            rec.handback
-                .store(Handback::Cancelled as u32, Ordering::Release);
+            let _ = rec.store_owner_wake(Handback::Cancelled, None);
         }
         drop(guard);
         if rec.handback() == Some(Handback::Service) {
@@ -3325,8 +3527,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.remove_locked(&guard, record);
         let first_entry = rec.needs_host_first_entry();
         if !first_entry && rec.is_cancelled() && rec.has_adapter_operation() {
-            rec.handback
-                .store(Handback::Cancelled as u32, Ordering::Release);
+            let _ = rec.store_owner_wake(Handback::Cancelled, None);
         }
         drop(guard);
         if first_entry {
@@ -3711,17 +3912,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             {
                 self.remove_locked(&guard, record);
                 if rec.is_cancelled() {
-                    rec.handback
-                        .store(Handback::Cancelled as u32, Ordering::Release);
-                } else if !rec.service_parked()
-                    && !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service))
-                {
+                    let _ = rec.store_owner_wake(Handback::Cancelled, None);
+                } else if !matches!(rec.handback(), Some(Handback::Resumed | Handback::Service)) {
                     // A pending native service goes to its host continuation
-                    // with its owner's handback as it is: its native entry
-                    // (`requires_native_entry`) resumes the service, and the
-                    // owner's own interruption stays the owner's.
-                    rec.handback
-                        .store(Handback::Woken as u32, Ordering::Release);
+                    // with its owner's handback as it is: `store_owner_wake`
+                    // returns `ServiceParked` without storing.
+                    let _ = rec.store_owner_wake(Handback::Woken, None);
                 }
                 taken += 1;
                 if let Some(ready) = transfer.publish() {
@@ -3756,8 +3952,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             {
                 self.remove_locked(&guard, record);
                 rec.retire_terminal_metadata_operation();
-                rec.handback
-                    .store(Handback::Cancelled as u32, Ordering::Release);
+                let _ = rec.store_owner_wake(Handback::Cancelled, None);
                 transfer.retire();
                 freed += 1;
             }
@@ -3916,6 +4111,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// use [`Self::publish_guest_park`] to arbitrate with host requests.
     pub fn publish_park(&self, record: RecordId, seq: u32) {
         let rec = self.record(record);
+        if rec.service_parked() {
+            return;
+        }
         let timer = rec.deadline().and_then(|deadline| {
             self.timers
                 .admission(self.record_ref(record), seq, deadline)
@@ -3923,7 +4121,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // This allocation has not been exposed to a host requester.
         rec.host_wanted.clear();
         rec.last_seq.store(seq, Ordering::Relaxed);
-        rec.handback.store(0, Ordering::Relaxed);
+        let _ = rec.clear_owner_handback_for_park();
         rec.claim
             .store(Claim::Parked { seq }.encode(), Ordering::Release);
         if let Some(timer) = timer {
@@ -3945,15 +4143,16 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             self.timers
                 .admission(self.record_ref(record), seq, deadline)
         });
+        let Some(previous_handback) = rec.clear_owner_handback_for_park() else {
+            return false;
+        };
         let previous_seq = rec.last_seq.load(Ordering::Relaxed);
-        let previous_handback = rec.handback.load(Ordering::Relaxed);
         rec.last_seq.store(seq, Ordering::Relaxed);
-        rec.handback.store(0, Ordering::Relaxed);
         if !rec.cas(from, Claim::Parked { seq }) {
             // The requester published its intent before its CAS; keep it for
             // the running owner's exit, exactly as `publish_guest_park` does.
             rec.last_seq.store(previous_seq, Ordering::Relaxed);
-            rec.handback.store(previous_handback, Ordering::Relaxed);
+            rec.restore_owner_handback_after_failed_park(previous_handback);
             return false;
         }
         // A request satisfied before this park is consumed by it. A host
@@ -4038,10 +4237,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             })
             .filter(|ticket| ticket.slot == timer_index::Serving::SlotTimer(slot));
         let from = rec.claim();
+        let Some(previous_handback) = rec.clear_owner_handback_for_park() else {
+            self.withdraw_guest_park(guard, record);
+            return false;
+        };
         let previous_seq = rec.last_seq.load(Ordering::Relaxed);
-        let previous_handback = rec.handback.load(Ordering::Relaxed);
         rec.last_seq.store(seq, Ordering::Relaxed);
-        rec.handback.store(0, Ordering::Relaxed);
         if matches!(from, Claim::Free | Claim::OnCpu { .. }) && rec.cas(from, Claim::Parked { seq })
         {
             if let Some(timer) = timer {
@@ -4053,7 +4254,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // for this slot's exit; it cannot consume this unpublished entry.
         self.withdraw_guest_park(guard, record);
         rec.last_seq.store(previous_seq, Ordering::Relaxed);
-        rec.handback.store(previous_handback, Ordering::Relaxed);
+        rec.restore_owner_handback_after_failed_park(previous_handback);
         false
     }
 
@@ -4067,16 +4268,14 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             self.unlink(guard, entry);
             self.drop_entry(rec, entry);
         }
-        rec.deadline.store(0, Ordering::Relaxed);
+        let _ = rec.set_owner_deadline(0);
         self.timers.cancel_record(record);
     }
 
     /// Set the CNTVCT deadline of `record`'s next park (0: untimed). The
     /// parker calls this before [`Self::publish_park`].
     pub fn set_deadline(&self, record: RecordId, deadline: u64) {
-        self.record(record)
-            .deadline
-            .store(deadline, Ordering::Release);
+        let _ = self.record(record).set_owner_deadline(deadline);
     }
 
     /// The host's futex wake: up to `count` waiters on `(mm, uaddr)` whose
@@ -4113,9 +4312,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 // transfer, after the bucket is released (#3191).
                 if let Some(transfer) = self.take_host_transfer(identity, Claim::Parked { seq }) {
                     let rec = self.record(record);
-                    rec.result.store(index, Ordering::Relaxed);
-                    rec.handback
-                        .store(Handback::Woken as u32, Ordering::Release);
+                    let _ = rec.store_owner_wake(Handback::Woken, Some(index));
                     self.counters.host_wakes.fetch_add(1, Ordering::Relaxed);
                     self.unlink(guard, cursor);
                     let _ = self.free_sibling_entry(rec, cursor);
@@ -4748,10 +4945,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // service park's wake leaves its owner's wake state alone (the
         // model's `WakeWritesOwnerHandback`): the service reads its own
         // completion from its row. `RETAINED_WAIT` ends first.
-        if rec.end_retained_wait() || rec.service_parked() {
+        if rec.end_retained_wait() {
             return;
         }
-        rec.result.store(result, Ordering::Relaxed);
         // Readiness schedules the saved operation entry, never a synthetic
         // syscall result. The operation's exact endpoint remains pinned by
         // its token until the adapter resumes or cancels it.
@@ -4760,7 +4956,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         } else {
             Handback::Woken
         };
-        rec.handback.store(kind as u32, Ordering::Release);
+        let _ = rec.store_owner_wake(kind, Some(result));
     }
 
     /// Interrupt an exact single-entry futex park (`UserReturn`) with `result`
@@ -5661,12 +5857,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let keep_owner_handback = rec.service_parked()
             || (rec.has_object_operation()
                 && matches!(
-                    Handback::from_raw(rec.handback.load(Ordering::Acquire)),
+                    Handback::from_raw(rec.raw_handback()),
                     Some(Handback::Signal | Handback::Timeout)
                 ));
         if !keep_owner_handback {
-            rec.handback
-                .store(Handback::Resumed as u32, Ordering::Release);
+            let _ = rec.store_owner_wake(Handback::Resumed, None);
         }
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         let s = self.slot(slot);
@@ -6184,8 +6379,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             };
             if rec.is_cancelled() {
                 rec.retire_terminal_metadata_operation();
-                rec.handback
-                    .store(Handback::Cancelled as u32, Ordering::Release);
+                let _ = rec.store_owner_wake(Handback::Cancelled, None);
                 let discard = !rec.holds_custody();
                 if discard {
                     drain.discarded += 1;
@@ -6241,8 +6435,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         };
         if rec.is_cancelled() {
             rec.retire_terminal_metadata_operation();
-            rec.handback
-                .store(Handback::Cancelled as u32, Ordering::Release);
+            let _ = rec.store_owner_wake(Handback::Cancelled, None);
             if !rec.holds_custody() {
                 transfer.retire();
                 return CurrentHandback::Retired;
@@ -6255,10 +6448,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         // A service-parked record's handback is its owner's (the model's
         // `YieldWritesOwnerHandback`, as in `requeue_resumed`).
-        if !rec.service_parked() {
-            rec.handback
-                .store(Handback::Resumed as u32, Ordering::Release);
-        }
+        let _ = rec.store_owner_wake(Handback::Resumed, None);
         self.counters
             .reconcile_resumed
             .fetch_add(1, Ordering::Relaxed);
@@ -7060,8 +7250,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 let discard = rec.is_cancelled();
                 if discard {
                     rec.retire_terminal_metadata_operation();
-                    rec.handback
-                        .store(Handback::Cancelled as u32, Ordering::Release);
+                    let _ = rec.store_owner_wake(Handback::Cancelled, None);
                 } else {
                     rec.settle_vacated_handback();
                 }
@@ -7351,7 +7540,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                             // the claimant's action follows its resume.
                             rec.settle_claimed_handback(kind);
                         } else {
-                            rec.handback.store(kind as u32, Ordering::Release);
+                            let _ = rec.store_owner_wake(kind, None);
                         }
                         self.unlink_all(r.id, wait, completion);
                         if let Some(counter) = self.counters.host_claims.get(kind as usize) {
@@ -7934,65 +8123,7 @@ mod layout_manifest {
 
     #[test]
     fn zone_record() {
-        assert_eq!(
-            (size_of::<ZoneRecord>(), align_of::<ZoneRecord>()),
-            (1088, 64)
-        );
-        // Exhaustive pattern makes newly added fields require a manifest entry.
-        let _ = |ZoneRecord {
-                     claim: _,
-                     incarnation: _,
-                     tid: _,
-                     serial: _,
-                     mm: _,
-                     file_table: _,
-                     generation: _,
-                     lifecycle_page: _,
-                     control_slot: _,
-                     result: _,
-                     handback: _,
-                     first_entry: _,
-                     entry_count: _,
-                     last_seq: _,
-                     cancelled: _,
-                     home: _,
-                     last_slot: _,
-                     next: _,
-                     host_wanted: _,
-                     deadline: _,
-                     affinity: _,
-                     object: _,
-                     affinity_source: _,
-                     native_owned: _,
-                     ctx: _,
-                     wake: _,
-                 }: ZoneRecord| {};
-        field!(ZoneRecord, claim, AtomicU64, 0, 8, 8);
-        field!(ZoneRecord, incarnation, AtomicU64, 8, 8, 8);
-        field!(ZoneRecord, tid, AtomicU64, 16, 8, 8);
-        field!(ZoneRecord, serial, AtomicU64, 24, 8, 8);
-        field!(ZoneRecord, mm, AtomicU64, 32, 8, 8);
-        field!(ZoneRecord, file_table, AtomicU64, 40, 8, 8);
-        field!(ZoneRecord, generation, AtomicU64, 48, 8, 8);
-        field!(ZoneRecord, lifecycle_page, AtomicU64, 56, 8, 8);
-        field!(ZoneRecord, control_slot, AtomicU64, 64, 8, 8);
-        field!(ZoneRecord, result, AtomicU64, 72, 8, 8);
-        field!(ZoneRecord, handback, AtomicU32, 80, 4, 4);
-        field!(ZoneRecord, first_entry, AtomicU32, 84, 4, 4);
-        field!(ZoneRecord, entry_count, AtomicU32, 88, 4, 4);
-        field!(ZoneRecord, last_seq, AtomicU32, 92, 4, 4);
-        field!(ZoneRecord, cancelled, IncarnationRequest, 96, 8, 8);
-        field!(ZoneRecord, home, AtomicU32, 104, 4, 4);
-        field!(ZoneRecord, last_slot, AtomicU32, 108, 4, 4);
-        field!(ZoneRecord, next, AtomicU32, 112, 4, 4);
-        field!(ZoneRecord, host_wanted, HostRequest, 120, 8, 8);
-        field!(ZoneRecord, deadline, AtomicU64, 128, 8, 8);
-        field!(ZoneRecord, affinity, AtomicU64, 136, 8, 8);
-        field!(ZoneRecord, object, object_wait::ObjectRecord, 144, 40, 8);
-        field!(ZoneRecord, affinity_source, AtomicU64, 184, 8, 8);
-        field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
-        field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
-        field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
+        record::assert_zone_record_abi_layout();
     }
 
     #[test]

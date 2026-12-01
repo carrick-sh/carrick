@@ -30,9 +30,7 @@ step x86-cpl0 cargo test -p carrick-x86-cpl0 --lib
 step test-touched just test-touched origin/main
 # The 17 + 8 guarded bodies byte-identical, one changed assert per token-tag test.
 step guard python3 scripts/p1-guard.py origin/main HEAD
-# Every production access to owner wake state has a spec row.
-step inventory python3 scripts/p1-inventory.py --check scripts/p1-inventory.expected
-# The guard's and the inventory's known answers.
+# The guard's known answers (owner wake-state inventory retired into ZoneRecord::store_owner_wake, #3411).
 step proofs-kat env P1_KAT_DIR="$D/kat" bash scripts/p1-proofs-kat.sh
 # The sched-core mutants, each killed by its named witness.
 step mutants env P1_MUTANT_DIR="$D/mutants" bash scripts/mutants/p1-sched-core.sh
