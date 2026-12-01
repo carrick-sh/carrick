@@ -120,6 +120,7 @@ W21="native_exec_drains_a_spinning_sibling_without_reentering_el0"
 W25="arm_irq_service_before_a_parked_anonymous_edit_keeps_the_edit irq_service_before_a_parked_anonymous_edit_keeps_the_edit exec_entry_cancels_parked_anonymous_edit_without_effects s:a_cancelled_service_park_keeps_its_owners_anonymous_edit"
 W28="L:anonymous_edit portal_wait_cancellation_leaves_the_owners_anonymous_edit"
 WY1="contended_service_yield_keeps_an_interrupted_polls_signal serial_host_contended_irq_service_before_an_interrupted_pipe_read_keeps_its_eintr"
+WLOSER="arm_concurrent_native_exec_loser_is_killed_without_a_run_failure concurrent_native_exec_loser_is_killed_without_a_run_failure"
 WS_PARK="$SW::service_link_park_keeps_the_owners_operation_and_wake_state"
 WS_HOSTSIG="$SW::host_signal_on_a_woken_service_park_waits_for_its_owner"
 WS_CANCEL="$SW::a_cancelled_service_park_reaches_its_checkpoint"
@@ -128,7 +129,7 @@ WS_RECEIPT="$SW::a_cancelled_service_park_keeps_its_owners_metadata_receipt"
 # The unmutated head: every named witness green with the hook on.
 if [ -z "${P1_MODEL_ONLY:-}" ] || [ "${P1_MODEL_BASE:-0}" = 1 ]; then
   # shellcheck disable=SC2086
-  set -- $W1 $W3 $W4 $W5 $W7 $W7A $W8 $W8A $W8B $W8C $W14 $W15 $W15B $W18 $W21 $W25 $W28 $WY1 \
+  set -- $W1 $W3 $W4 $W5 $W7 $W7A $W8 $W8A $W8B $W8C $W14 $W15 $W15B $W18 $W21 $W25 $W28 $WY1 $WLOSER \
     $WS_PARK $WS_HOSTSIG $WS_CANCEL $WS_RECEIPT
   if ! build_for "$D/base" "$@"; then echo "base build FAILED" >> "$S"; cat "$S"; exit 1; fi
   run "$D/base.log" "$@"
@@ -366,7 +367,8 @@ site CancelPairsOwnerTokenWithLink R28 $SV '        if !member.service_parked()
 # --- production rulings, including the six previously unsited model rows ---
 ruling ExecDischargesAfterHandoff Structural "the service row is removed before a close handoff; discharge cannot follow that handoff"
 ruling CancelledExecDischargesAfterHandoff Structural "as for ExecDischargesAfterHandoff, the cancelled exec removes its row before close handoff"
-ruling LoserStaleAtCheckpoint Gap "#3433: a losing concurrent exec reaches NativeStale at resume_checkpoint; this row needs its production fix before a model kill can be claimed"
+# shellcheck disable=SC2086
+site LoserStaleAtCheckpoint R3436 $SV '                ExecClosingOwner::OtherMember => return None,' '                ExecClosingOwner::OtherMember => return Some(Err(NativeProcessError::Stale)),' $WLOSER
 ruling OwnerCancelSpins BlindLiveness "the closing adapter cancel can spin on the endpoint backing lock; no finite model stop observes lost progress"
 ruling AbortBypassesObligation Blind "abort_unpublished_service fails at duplicate-custody bridge settlement before a model stop can inspect its row"
 ruling ExpireSetsOwnerExpired Equivalent "no production service park carries a deadline: every ServiceParkRequest constructor passes None and the link park arms no timer"
