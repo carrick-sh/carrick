@@ -5578,6 +5578,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// runnable at the tail of the slot's run queue, to resume with its
     /// registers as they were. Room was made by the switch that follows (the
     /// caller switched the head in first).
+    ///
+    /// **Precondition (#3390):** `record` must be either a freshly allocated
+    /// `Claim::Free` birth/boot record or an actively running thread whose
+    /// prior wake handback has already been consumed (never a selected-but-
+    /// never-run record still holding a pending `Signal`, `Timeout`, or
+    /// `Woken` handback), because `requeue_resumed` stores
+    /// [`Handback::Resumed`] whenever `!rec.service_parked()`.
     pub fn requeue_preempted(
         &self,
         slot: SlotId,

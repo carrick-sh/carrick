@@ -3031,6 +3031,20 @@ fn native_fork_child_cputime_and_times_account_user_system_and_children() {
             if switched.record == target.record.id {
                 break;
             }
+            let pending_handback = fixture.zone.record(switched.record).handback();
+            assert!(
+                !matches!(
+                    pending_handback,
+                    Some(
+                        carrick_sched_core::Handback::Signal
+                            | carrick_sched_core::Handback::Timeout
+                            | carrick_sched_core::Handback::Woken
+                    )
+                ),
+                "activate_target must not requeue never-run sibling {:?} with pending wake handback {:?} via requeue_preempted (#3390); activate in queue order instead",
+                switched.record,
+                pending_handback
+            );
             assert!(
                 fixture
                     .zone
@@ -14653,6 +14667,20 @@ fn activate_target(
             task.publish_lifecycle(identity.lifecycle_page, identity.control_slot);
             return switched;
         }
+        let pending_handback = zone.record(switched.record).handback();
+        assert!(
+            !matches!(
+                pending_handback,
+                Some(
+                    carrick_sched_core::Handback::Signal
+                        | carrick_sched_core::Handback::Timeout
+                        | carrick_sched_core::Handback::Woken
+                )
+            ),
+            "activate_target must not requeue never-run sibling {:?} with pending wake handback {:?} via requeue_preempted (#3390); activate in queue order instead",
+            switched.record,
+            pending_handback
+        );
         assert!(
             zone.requeue_preempted(
                 source.slot,
@@ -14666,17 +14694,17 @@ fn activate_target(
 }
 
 #[cfg(test)]
+type TestRecordBinding = super::native_process_runtime::NativeRecordBinding<
+    AddressContext<RootGpa>,
+    Aarch64ParkedContext,
+>;
+
+#[cfg(test)]
 fn make_queued_signal_and_target_pair() -> (
     &'static Fixture,
     BornInZoneSource<'static, Aarch64ParkedContext>,
-    super::native_process_runtime::NativeRecordBinding<
-        AddressContext<RootGpa>,
-        Aarch64ParkedContext,
-    >,
-    super::native_process_runtime::NativeRecordBinding<
-        AddressContext<RootGpa>,
-        Aarch64ParkedContext,
-    >,
+    TestRecordBinding,
+    TestRecordBinding,
 ) {
     let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
     let source = BornInZoneSource {
