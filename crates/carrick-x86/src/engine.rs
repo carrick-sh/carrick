@@ -1607,12 +1607,20 @@ impl<V: X86Vmm> carrick_hal::core_read::CoreMemorySource for X86EngineCore<V> {
         output: Gpa,
         length: usize,
     ) -> Result<Vec<u8>, MemoryError> {
-        let host = self.vm.syscall_buffer_host_ptr(va, output, length).ok_or(
-            MemoryError::OutOfBounds {
-                address: va.raw(),
-                length,
-            },
-        )?;
+        let is_live_private = matches!(
+            self.vm.stable_leaf(va.raw()),
+            Some(carrick_guest_arch::LeafRead::Settled(leaf))
+                if leaf.private_present_output(va) == Some(output)
+        );
+        let host = if is_live_private {
+            self.vm.guest_physical_host_ptr(output, length)
+        } else {
+            self.vm.syscall_buffer_host_ptr(va, output, length)
+        }
+        .ok_or(MemoryError::OutOfBounds {
+            address: va.raw(),
+            length,
+        })?;
         let mut bytes = vec![0; length];
         // SAFETY: the VMM resolved the complete fragment to one live host
         // window; the caller's exclusion keeps the MM's translations still and

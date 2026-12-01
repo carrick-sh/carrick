@@ -148,9 +148,14 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for LiveRelinkTa
 
 struct LiveRelinkVmm {
     tables: std::sync::Arc<LiveRelinkTables>,
+    /// GPA-keyed guest-physical backing frames (resolved by `guest_physical_host_ptr`).
     backing_pages: std::collections::BTreeMap<u64, Box<[u8; 0x1000]>>,
+    /// VA-keyed host window backing (resolved by `syscall_buffer_host_ptr`, mirroring
+    /// compact-GPA backends like bhyve and NVMM).
+    va_windows: std::collections::BTreeMap<u64, Box<[u8; 0x1000]>>,
     reserved_pages: std::collections::BTreeSet<u64>,
     translated_reads: std::sync::Mutex<Vec<(u64, u64)>>,
+    va_window_reads: std::sync::Mutex<Vec<(u64, u64)>>,
 }
 
 impl LiveRelinkVmm {
@@ -160,9 +165,20 @@ impl LiveRelinkVmm {
         Self {
             tables,
             backing_pages,
+            va_windows: std::collections::BTreeMap::new(),
             reserved_pages: std::collections::BTreeSet::new(),
             translated_reads: std::sync::Mutex::new(Vec::new()),
+            va_window_reads: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn va_window_ptr(&self, va: u64, len: usize) -> Option<*mut u8> {
+        let base = va & !0xfff;
+        let offset = usize::try_from(va - base).ok()?;
+        (offset.checked_add(len)? <= 0x1000).then(|| {
+            let page = self.va_windows.get(&base)?;
+            Some(unsafe { page.as_ptr().add(offset) as *mut u8 })
+        })?
     }
 }
 
@@ -213,16 +229,23 @@ impl X86Vmm for LiveRelinkVmm {
     }
 
     fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
-        // Mirror compact-GPA backends (bhyve, NVMM): resolve by GPA only when
-        // `syscall_buffer_uses_translated_gpa(va, gpa)` holds; otherwise look up
-        // the VA-keyed window via `host_ptr(va, len)`.
-        let key = if crate::vmm::syscall_buffer_uses_translated_gpa(va, gpa) {
-            gpa.raw()
+        // Mirror compact-GPA backends (bhyve, NVMM): resolve VA-keyed windows
+        // via `va_windows`, and shared-aperture translations via `backing_pages`.
+        let (ptr, key) = if carrick_mem::memory::needs_stage1_translation(va.raw(), len as u64) {
+            (self.host_ptr(gpa.raw(), len)?, gpa.raw())
         } else {
-            va.raw()
+            (self.va_window_ptr(gpa.raw(), len)?, gpa.raw())
         };
-        let ptr = self.host_ptr(key, len)?;
-        self.translated_reads.lock().unwrap().push((va.raw(), key));
+        self.va_window_reads.lock().unwrap().push((va.raw(), key));
+        Some(ptr)
+    }
+
+    fn guest_physical_host_ptr(&self, gpa: Gpa, len: usize) -> Option<*mut u8> {
+        let ptr = self.host_ptr(gpa.raw(), len)?;
+        self.translated_reads
+            .lock()
+            .unwrap()
+            .push((gpa.raw(), gpa.raw()));
         Some(ptr)
     }
 
@@ -335,8 +358,7 @@ fn core_read_refuses_a_staged_relink_leaf_under_capture_exclusion() {
     let mut vm = LiveRelinkVmm::new(std::sync::Arc::clone(&tables), frame_gpa);
     // Also map an unrelated page at `identity_dst` GPA so a broken identity fallback
     // would read bogus bytes instead of refusing.
-    vm.backing_pages
-        .insert(identity_dst, Box::new([0xee; 0x1000]));
+    vm.va_windows.insert(identity_dst, Box::new([0xee; 0x1000]));
     let mut engine = X86EngineCore::from_parts(vm, TestVcpu::default(), layout);
     const MM: u64 = 88;
     engine.mm_generation = MM;
@@ -391,8 +413,13 @@ fn core_read_refuses_a_staged_relink_leaf_under_capture_exclusion() {
             assert_eq!(read, vec![CORE_BACKING_BYTE; 16]);
             assert_eq!(
                 engine.vm.translated_reads.lock().unwrap().as_slice(),
-                &[(dst, frame_gpa)],
-                "the exposed page must read the moved frame at 0x{frame_gpa:x}, not identity"
+                &[(frame_gpa, frame_gpa)],
+                "the exposed page must read the moved physical frame at 0x{frame_gpa:x}"
+            );
+            assert_eq!(
+                engine.vm.va_window_reads.lock().unwrap().as_slice(),
+                &[],
+                "the exposed private page must not fall back to VA-window lookup"
             );
         }
         spaces.lower(index);
@@ -526,7 +553,7 @@ fn core_read_preserves_va_keyed_backing_for_non_private_host_leaves() {
     // Backing is keyed by VA (as on NVMM compact GPA and KVM high-VA alias),
     // NOT by compact_gpa.
     vm.backing_pages.remove(&compact_gpa);
-    vm.backing_pages.insert(va, Box::new([0x77; 0x1000]));
+    vm.va_windows.insert(va, Box::new([0x77; 0x1000]));
 
     let mut engine = X86EngineCore::from_parts(vm, TestVcpu::default(), layout);
     const MM: u64 = 99;
@@ -540,9 +567,101 @@ fn core_read_preserves_va_keyed_backing_for_non_private_host_leaves() {
             .expect("non-private host leaf preserves VA-keyed backing");
         assert_eq!(bytes, vec![0x77; 16]);
         assert_eq!(
-            engine.vm.translated_reads.lock().unwrap().as_slice(),
+            engine.vm.va_window_reads.lock().unwrap().as_slice(),
             &[(va, va)],
-            "non-private host leaf must resolve via VA-keyed syscall_buffer_gpa"
+            "non-private host leaf must resolve via VA-keyed syscall_buffer_host_ptr"
+        );
+        assert_eq!(
+            engine.vm.translated_reads.lock().unwrap().as_slice(),
+            &[],
+            "non-private host leaf must not call guest_physical_host_ptr"
+        );
+    }
+    spaces.lower(index);
+}
+
+/// #3369 (rv3448 P0): an exposed `PRIVATE` leaf whose physical frame GPA equals
+/// its destination VA numerically (`frame_gpa == dst`) must still resolve
+/// through `guest_physical_host_ptr`, never through VA-keyed
+/// `syscall_buffer_host_ptr` (which on compact-GPA backends like bhyve/NVMM
+/// would read the VA window instead of the live physical frame).
+#[test]
+fn core_read_uses_physical_backing_for_exposed_private_leaf_even_when_gpa_equals_va() {
+    use carrick_mmu_core::x86::descriptor_txn::{
+        BackingIdentity, DescriptorOp, DescriptorOutcome, PageSpan, Permissions,
+    };
+    use std::num::NonZeroU64;
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let layout = test_layout();
+    let tables = std::sync::Arc::new(LiveRelinkTables::new(layout.pml4_base));
+    let mut next_table_gpa = layout.pml4_base + 0x1000;
+
+    let src = carrick_mem::memory::LINUX_MMAP_BASE + 0xa0_0000;
+    let dst = src + 16 * 0x1000;
+    // Choose a physical frame GPA numerically equal to `dst` (`gpa == va`).
+    let frame_gpa = dst;
+    for va in [src, dst] {
+        tables.ensure_table_path(va, &mut next_table_gpa);
+    }
+
+    let prep = tables.execute(
+        40,
+        DescriptorOp::Prepare {
+            span: PageSpan::new(src, 0x1000),
+            output: carrick_guest_arch::FrameGpa::new(frame_gpa),
+            permissions: Permissions {
+                writable: true,
+                executable: false,
+                user: true,
+            },
+            resident: PageSpan::new(src, 0x1000),
+            backing: BackingIdentity {
+                frame_id: nz(7),
+                mapping_id: nz(8),
+                owner_generation: nz(9),
+                inventory_revision: nz(10),
+            },
+        },
+    );
+    assert!(matches!(prep, DescriptorOutcome::Applied { .. }));
+    let relink = tables.execute(
+        41,
+        DescriptorOp::Relink {
+            src: PageSpan::new(src, 0x1000),
+            dst,
+        },
+    );
+    assert!(matches!(relink, DescriptorOutcome::Applied { .. }));
+    let expose = tables.execute(42, DescriptorOp::ExposeRelink(PageSpan::new(dst, 0x1000)));
+    assert!(matches!(expose, DescriptorOutcome::Applied { .. }));
+
+    let mut vm = LiveRelinkVmm::new(std::sync::Arc::clone(&tables), frame_gpa);
+    // Seed a distinct sentinel byte in the VA-keyed window at the exact same
+    // numeric address `dst` so any fallback to `syscall_buffer_host_ptr` reads
+    // `0xee` instead of the physical frame's `CORE_BACKING_BYTE` (`0x5a`).
+    vm.va_windows.insert(dst, Box::new([0xee; 0x1000]));
+
+    let mut engine = X86EngineCore::from_parts(vm, TestVcpu::default(), layout);
+    const MM: u64 = 101;
+    engine.mm_generation = MM;
+
+    let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+    let index = spaces.publish_closed(MM, 0x1000, 0).unwrap();
+    {
+        let excluded = spaces.raise_and_wait_for_editor(index, || {});
+        let bytes = carrick_hal::core_read::read_core_bytes(&engine, &excluded, dst, 16)
+            .expect("exposed private leaf with gpa == va reads physical frame");
+        assert_eq!(bytes, vec![CORE_BACKING_BYTE; 16]);
+        assert_eq!(
+            engine.vm.translated_reads.lock().unwrap().as_slice(),
+            &[(frame_gpa, frame_gpa)],
+            "must resolve through guest_physical_host_ptr even when gpa == va"
+        );
+        assert_eq!(
+            engine.vm.va_window_reads.lock().unwrap().as_slice(),
+            &[],
+            "must not fall back to VA-keyed syscall_buffer_host_ptr"
         );
     }
     spaces.lower(index);

@@ -405,6 +405,18 @@ pub trait X86Vmm: Sized + GuestVmBackend {
         self.host_ptr(gpa.raw(), len)
     }
 
+    /// Resolve a guest-physical backing frame (`gpa`, `len`) directly to host
+    /// memory without reinterpreting `gpa` as a guest VA (#3369).
+    ///
+    /// Compact-GPA backends (`BhyveVmm`, `NvmmVmm`) key `host_ptr` by guest VA,
+    /// so a live `PRIVATE` stage-1 leaf whose physical GPA equals its
+    /// destination VA numerically must not fall back to VA-keyed window lookup.
+    /// Backends whose `host_ptr` is already GPA-keyed (`KvmVmm`) inherit the
+    /// default.
+    fn guest_physical_host_ptr(&self, gpa: Gpa, len: usize) -> Option<*mut u8> {
+        self.host_ptr(gpa.raw(), len)
+    }
+
     /// Mutable counterpart of [`Self::syscall_buffer_host_ptr`]. Sparse
     /// backends may materialize an ordinary VA here before resolving its host
     /// pointer; a translated fragment must retain the exact GPA selected above.
@@ -1010,13 +1022,4 @@ where
             }
         },
     )
-}
-
-/// Whether a compact-GPA backend's `syscall_buffer_host_ptr` must resolve
-/// `gpa` directly in guest-physical memory rather than looking up `va` in a
-/// VA-keyed window table: true whenever stage-1 translation selected a moved
-/// or repointed physical frame (`gpa != va`), including after `ExposeRelink`
-/// outside the shared aperture (#3369).
-pub const fn syscall_buffer_uses_translated_gpa(va: GuestVa, gpa: Gpa) -> bool {
-    gpa.raw() != va.raw()
 }
