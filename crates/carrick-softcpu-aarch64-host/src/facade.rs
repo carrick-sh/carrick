@@ -2012,6 +2012,14 @@ struct SoftRunSeat {
     sgis: AtomicU32,
     parked: Mutex<()>,
     wake: Condvar,
+    /// Hand-offs served by this seat, mirrored for cross-thread witness
+    /// epoch binding (#3409).
+    #[cfg(any(test, feature = "test-support"))]
+    handoffs: AtomicU64,
+    /// `(mpidr, deferred)` arguments passed to `carrick:soft-handoff-forced`
+    /// on this seat, mirrored for runtime witness verification (#3409).
+    #[cfg(any(test, feature = "test-support"))]
+    forced_probes: Mutex<Vec<(u64, u64)>>,
 }
 
 impl SoftRunSeat {
@@ -2022,6 +2030,10 @@ impl SoftRunSeat {
             sgis: AtomicU32::new(0),
             parked: Mutex::new(()),
             wake: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            handoffs: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            forced_probes: Mutex::new(Vec::new()),
         }
     }
 
@@ -2106,6 +2118,29 @@ impl SoftKickHandle {
     #[doc(hidden)]
     pub fn untaken_sgis(&self) -> u32 {
         self.seat.sgis.load(Ordering::Acquire)
+    }
+
+    /// Whether a hand-off request is currently pending on this seat (#3409).
+    #[doc(hidden)]
+    pub fn handoff_requested(&self) -> bool {
+        self.seat.control.handoff_requested()
+    }
+
+    /// How many stage-2 hand-offs this seat has served so far (#3409).
+    #[doc(hidden)]
+    pub fn handoffs(&self) -> u64 {
+        self.seat.handoffs.load(Ordering::Acquire)
+    }
+
+    /// Every `(mpidr, deferred)` pair emitted to `carrick:soft-handoff-forced`
+    /// on this seat (#3409).
+    #[doc(hidden)]
+    pub fn forced_handoff_probes(&self) -> Vec<(u64, u64)> {
+        self.seat
+            .forced_probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -2300,12 +2335,18 @@ where
                 // open, up to its `CAP`; one served with it open is forced.
                 Stop::Handoff => {
                     self.handoffs.handoffs += 1;
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.seat.handoffs.fetch_add(1, Ordering::Release);
                     if self.monitor.is_open() {
                         self.handoffs.forced += 1;
-                        carrick_kernel::probes::soft_handoff_forced(
-                            self.seat.mpidr,
-                            u64::from(self.tenure.deferred()),
-                        );
+                        let deferred = u64::from(self.tenure.deferred());
+                        carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred);
+                        #[cfg(any(test, feature = "test-support"))]
+                        self.seat
+                            .forced_probes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((self.seat.mpidr, deferred));
                     }
                     self.monitor.clear();
                     drop(stage2);
