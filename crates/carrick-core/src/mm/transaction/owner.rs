@@ -205,6 +205,20 @@ impl<
         root.observe_mappings(&mut |_| count += 1)?;
         Ok(count)
     }
+    pub fn fork_mapping_count_for(
+        &self,
+        handle: El1MmHandle,
+        worker: u32,
+    ) -> Result<usize, MmError> {
+        let pending = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
+        let mut root = self.root_for(handle, worker)?;
+        if !root.fork_ready() {
+            return Err(pending.map_or(MmError::Busy, MmError::Wait));
+        }
+        let mut count = 0usize;
+        root.observe_mappings(&mut |_| count += 1)?;
+        Ok(count)
+    }
     pub fn child_root(
         &self,
         mm: carrick_core_abi::ReservationMm,
@@ -462,6 +476,7 @@ impl<
             Wire::Gate => Cause::Gate,
             Wire::Metadata => Cause::Metadata,
             Wire::Selection => Cause::Selection,
+            Wire::Transfer => Cause::Transfer,
             // Not MM resources: the pool has its own queue, and a host
             // readiness wait is observed on the waiting member's queue.
             Wire::ReservationPool | Wire::HostReadiness => return Err(MmError::Invalid),

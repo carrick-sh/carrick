@@ -97,6 +97,7 @@ impl<'a, S: PreparedService, P: TransferPin> PreparedWrite<'a, S, P> {
         };
         for index in 0..prepared.pages.len() {
             let request = prepared.pages[index].retained.request;
+            let _notify_transfer = super::NotifyTransferOnDrop::for_slots(slots);
             let mut ticket = slot.submit_prepare(request).unwrap_or_else(|| {
                 carrick_fatal::carrick_fatal!(
                     "aarch64::prepared_copy",
@@ -189,6 +190,7 @@ impl<'a, S: PreparedService, P: TransferPin> PreparedWrite<'a, S, P> {
             Settlement::Bytes(None) => 0,
             Settlement::AtomicU32 { .. } => 4,
         };
+        let _notify_transfer = super::NotifyTransferOnDrop::for_slot_ptr(self.slot);
         let mut ticket = match settlement {
             Settlement::Bytes(Some(_)) | Settlement::AtomicU32 { .. } => {
                 self.slot.submit_commit(request, permit, completed)

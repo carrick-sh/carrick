@@ -376,8 +376,15 @@ pub(super) fn resolve_owner_file_fault(
             "owner file fault lost source identity".into(),
         ));
     }
-    let completed = engine
-        .service_owner_file_fault(mm_key, generation)?
+    let fault_outcome = engine.service_owner_file_fault(mm_key, generation);
+    // SAFETY: `region` was retained by the driving engine above and holds
+    // the aligned `ZoneTables` at `EL1_ZONE_OFFSET`.
+    let zone = unsafe {
+        &*((region + carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            as *const carrick_el1_abi::ZoneTables)
+    };
+    carrick_kernel::el1_zone::notify_transfer_waiters(zone, None);
+    let completed = fault_outcome?
         .ok_or_else(|| TrapError::Hypervisor("owner file fault selection was displaced".into()))?;
     if completed == carrick_hal::OwnerFileFaultOutcome::Resolved
         || matches!(completed, carrick_hal::OwnerFileFaultOutcome::Pending(_))

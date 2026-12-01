@@ -448,7 +448,7 @@ const fn anonymous_edit_key(index: u32) -> bool {
 const _: () = assert!(
     cause_queue_index(
         spaces::ADDRESS_SPACES - 1,
-        spaces::notification::SpaceWaitCause::Selection
+        spaces::notification::SpaceWaitCause::Transfer
     ) + 1
         == DELEGATED_FILE_WAIT_BASE
 );

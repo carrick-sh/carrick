@@ -2370,6 +2370,30 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         resolve_cpl0_residency(&self._vm)
     }
 
+    fn notify_transfer_waiters(&self) -> Result<(), TrapError> {
+        use carrick_sched_core::spaces::notification::SpaceReleaseVenue;
+        let ram = Arc::clone(&self.ram);
+        let zone = retained_cow_zone(&ram)?;
+        let wake = HostCowWake::new(&ram, self._vm.clone_vm())?;
+        let delivery = |zone: &X86Cpl0Zone,
+                        waker: Waker,
+                        owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        >| wake.deliver(zone, waker, owned);
+        zone.notify_transfer_waiters(
+            None,
+            SpaceReleaseVenue {
+                zone,
+                waker: Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                    &delivery,
+                ),
+            },
+        );
+        wake.finish()?;
+        Ok(())
+    }
     fn supply_cow_grant(
         &mut self,
         index: usize,
@@ -3079,11 +3103,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 if !reply.cancel_fault_selection(window, generation) {
                     return Err(fail("contended owner fault selection changed"));
                 }
+                self.notify_transfer_waiters()?;
             }
             Err(wait) if wait.cause() == carrick_core_abi::PortalWaitCause::Editor => {
                 if !reply.cancel_fault_selection(window, generation) {
                     return Err(fail("contended owner fault selection changed"));
                 }
+                self.notify_transfer_waiters()?;
             }
             Err(wait) => {
                 if !reply.complete_pool_wait(window, generation, wait) {
