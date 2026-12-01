@@ -547,14 +547,16 @@ struct Seen {
     count_pc: std::sync::atomic::AtomicU64,
     counted: std::sync::atomic::AtomicU64,
     /// Optional seat handle whose `handoff_requested()` flag is sampled on
-    /// every block at `count_pc`, counting only blocks started after the
-    /// arbiter requested a hand-off and before that hand-off completes (#3409).
+    /// every executed block, counting all blocks started after the arbiter
+    /// requested a hand-off and before that hand-off completes (#3409).
     handoff_watch: Mutex<Option<carrick_softcpu_aarch64_host::SoftKickHandle>>,
     blocks_while_handoff_requested: std::sync::atomic::AtomicU64,
     /// Optional seat handle whose `handoffs()` epoch is sampled on every block
-    /// at `count_pc`, recording exact per-tenure block counts (#3409).
+    /// at `count_pc`, recording exact per-tenure block counts and whether a
+    /// pending hand-off request was already present at block 0 of each epoch (#3409).
     epoch_watch: Mutex<Option<carrick_softcpu_aarch64_host::SoftKickHandle>>,
     epoch_blocks: Mutex<std::collections::BTreeMap<u64, u64>>,
+    contended_epochs: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl Seen {
@@ -604,23 +606,27 @@ impl ExecuteBlock for WatchExecutor {
         if switched {
             self.seen.switches.fetch_add(1, Ordering::AcqRel);
         }
+        if let Some(handle) = self.seen.handoff_watch.lock().unwrap().as_ref()
+            && handle.handoff_requested()
+        {
+            self.seen
+                .blocks_while_handoff_requested
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let watched_pc = self.seen.count_pc.load(Ordering::Acquire);
         let mut epoch_advanced = false;
         if watched_pc != 0 && start == watched_pc {
             self.seen.counted.fetch_add(1, Ordering::AcqRel);
-            if let Some(handle) = self.seen.handoff_watch.lock().unwrap().as_ref()
-                && handle.handoff_requested()
-            {
-                self.seen
-                    .blocks_while_handoff_requested
-                    .fetch_add(1, Ordering::AcqRel);
-            }
             if let Some(handle) = self.seen.epoch_watch.lock().unwrap().as_ref() {
                 let epoch = handle.handoffs();
+                let contended_at_entry = handle.handoff_requested();
                 let mut map = self.seen.epoch_blocks.lock().unwrap();
                 let entry = map.entry(epoch).or_insert(0);
                 if *entry == 0 {
                     epoch_advanced = true;
+                    if contended_at_entry {
+                        self.seen.contended_epochs.lock().unwrap().insert(epoch);
+                    }
                 }
                 *entry += 1;
             }
@@ -1940,9 +1946,9 @@ fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
 }
 
 /// W13 (#3409): a host borrower (`write_gpa`) waiting on a seat spinning with
-/// an open exclusive monitor waits at most `Q + CAP` blocks executed while the
-/// arbiter's hand-off request is pending, and forces exactly one hand-off after
-/// `CAP` withheld boundaries.
+/// an open exclusive monitor waits at most `Q + CAP` total blocks executed while
+/// the arbiter's hand-off request is pending (counting every block, both load
+/// and branch), and forces exactly one hand-off after `CAP` withheld boundaries.
 #[test]
 fn a_host_borrow_waits_at_most_quantum_plus_cap_blocks() {
     use carrick_hal::GuestVmBackend as _;
@@ -1978,7 +1984,6 @@ fn a_host_borrow_waits_at_most_quantum_plus_cap_blocks() {
     vcpu1.set_reg(Reg::X(0), DATA_WORD).unwrap();
     vcpu1.set_reg(Reg::X(5), FLAG_WORD).unwrap();
     *seen.handoff_watch.lock().unwrap() = Some(kick1);
-    seen.count_pc.store(loop_pc, Ordering::Release);
     let backend = engine.backend();
     let (written, exit1) = std::thread::scope(|scope| {
         let vcpu1 = &mut vcpu1;
@@ -2019,32 +2024,40 @@ fn a_host_borrow_waits_at_most_quantum_plus_cap_blocks() {
     );
 }
 
-/// W14 (#3409): after every hand-off, `run_seated` resets tenure (`tenure.acquire`)
-/// so every individual re-acquired tenure runs at least `Q` blocks before handing
-/// off again (catching any single skipped reset, including a zero-block tenure),
-/// and hand-offs never consume `max_quanta_per_exit`.
+/// W14 (#3409): with two contending peers (three spinning seats in FIFO), every
+/// re-acquisition of seat 0 already has a pending hand-off request before block
+/// 0. `run_seated` resets tenure (`tenure.acquire`) after every hand-off so
+/// every individual post-handoff epoch runs at least `Q` blocks (catching any
+/// single skipped reset even under peer scheduling delay), and hand-offs never
+/// consume `max_quanta_per_exit`.
 #[test]
 fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
     let _carrier_lock = lock_soft_carrier_test();
     let (mut engine, seen, root) = watched(&[A64_B_SELF]);
+    let sibling2_va = sibling_entry_va() + 0x100;
     place(&engine, sibling_entry_va(), &[A64_B_SELF]);
+    place(&engine, sibling2_va, &[A64_B_SELF]);
     let kick0 = engine.backend().kick_handle();
     let mut vcpu1 = engine
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("add sibling vCPU 1");
     let kick1 = vcpu1.kick_handle();
+    let mut vcpu2 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 2");
+    let kick2 = vcpu2.kick_handle();
     let quantum = engine.vcpu().handoff_rule().quantum.get();
-    // Keep max_quanta_per_exit small (4) with large block_quantum so 6+ hand-offs
-    // stay inside ONE run() unless Stop::Handoff wrongly increments `quanta`.
     engine.vcpu_mut().set_block_bound(100_000, 4);
     program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
     program_entry(&mut vcpu1, root, sibling_entry_va());
+    program_entry(&mut vcpu2, root, sibling2_va);
     *seen.epoch_watch.lock().unwrap() = Some(kick0.clone());
     seen.count_pc.store(el1_idle_entry_va(), Ordering::Release);
     let stop = AtomicBool::new(false);
     let vcpu0_done = AtomicBool::new(false);
-    let (runs0, runs1) = std::thread::scope(|scope| {
+    let (runs0, runs1, runs2) = std::thread::scope(|scope| {
         let stop0 = &stop;
         let vcpu0_done_ref = &vcpu0_done;
         let seen0 = Arc::clone(&seen);
@@ -2059,6 +2072,9 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
         let stop1 = &stop;
         let vcpu1 = &mut vcpu1;
         let second = scope.spawn(move || run_seat(vcpu1, stop1));
+        let stop2 = &stop;
+        let vcpu2 = &mut vcpu2;
+        let third = scope.spawn(move || run_seat(vcpu2, stop2));
         let guard = seen.pcs.lock().unwrap();
         let (guard, wait_res) = seen
             .cv
@@ -2071,7 +2087,12 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
         stop.store(true, Ordering::Release);
         kick0.kick();
         kick1.kick();
-        let runs = (first.join().unwrap(), second.join().unwrap());
+        kick2.kick();
+        let runs = (
+            first.join().unwrap(),
+            second.join().unwrap(),
+            third.join().unwrap(),
+        );
         assert!(
             !timed_out,
             "timed out waiting for 6 hand-offs on vCPU 0 (got {})",
@@ -2084,20 +2105,26 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_hand_off() {
         "hand-offs must not end run() via budget: {runs0:?}"
     );
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
+    assert!(matches!(runs2.last, Ok(Aarch64Exit::Kicked)));
     let epoch_blocks = seen.epoch_blocks.lock().unwrap().clone();
+    let contended = seen.contended_epochs.lock().unwrap().clone();
     for epoch in 1..6u64 {
         let blocks = epoch_blocks.get(&epoch).copied().unwrap_or(0);
         assert!(
             blocks >= quantum,
-            "every hand-off must grant a fresh {quantum}-block tenure: post-handoff epoch {epoch} ran {blocks} blocks (epochs={epoch_blocks:?})"
+            "every hand-off must grant a fresh {quantum}-block tenure: post-handoff epoch {epoch} ran {blocks} blocks (epochs={epoch_blocks:?}, contended={contended:?})"
+        );
+        assert!(
+            contended.contains(&epoch),
+            "post-handoff epoch {epoch} must observe a queued peer's hand-off request at block 0 (contended={contended:?})"
         );
     }
 }
 
-/// W15 (#3409): after waking from a WFI park inside `run_seated`, the seat
-/// resets tenure (`tenure.acquire`) so it does not hand off before its first
-/// post-WFI block and its first post-WFI tenure (epoch 0, before hand-off #1)
-/// runs a full `Q`-block quantum.
+/// W15 (#3409): after waking from a WFI park inside `run_seated` with two
+/// contending sibling seats in FIFO (so a hand-off request is already pending
+/// at reacquisition), the seat resets tenure (`tenure.acquire`) and runs a full
+/// `Q`-block quantum in epoch 0 before hand-off #1.
 #[test]
 fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
     const RESCHED: u64 = carrick_el1_abi::GIC_RESCHED_INTID as u64;
@@ -2108,30 +2135,45 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         watched(&[A64_SUB_X10_X10_1, A64_TBNZ_X10_8_BACK1, A64_WFI, A64_B_SELF]);
     let wfi_pc = el1_idle_entry_va() + 8;
     let post_wfi_pc = el1_idle_entry_va() + 12;
+    let sibling2_va = sibling_entry_va() + 0x100;
     place(
         &engine,
         sibling_entry_va(),
         &[msr(ICC_SGI1R_EL1, 0), A64_B_SELF],
     );
+    place(&engine, sibling2_va, &[A64_B_SELF]);
     let kick0 = engine.backend().kick_handle();
     let mut vcpu1 = engine
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("add sibling vCPU 1");
     let kick1 = vcpu1.kick_handle();
+    let mut vcpu2 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 2");
+    let kick2 = vcpu2.kick_handle();
     let quantum = engine.vcpu().handoff_rule().quantum.get();
     program_entry(engine.vcpu_mut(), root, el1_idle_entry_va());
     engine.vcpu_mut().set_reg(Reg::X(10), 511).unwrap();
     program_entry(&mut vcpu1, root, sibling_entry_va());
     vcpu1.set_reg(Reg::X(0), (RESCHED << 24) | 1).unwrap();
+    program_entry(&mut vcpu2, root, sibling2_va);
     *seen.epoch_watch.lock().unwrap() = Some(kick0.clone());
     seen.count_pc.store(post_wfi_pc, Ordering::Release);
     let stop = AtomicBool::new(false);
-    let (runs0, runs1) = std::thread::scope(|scope| {
+    let (runs0, runs1, runs2) = std::thread::scope(|scope| {
         let stop0 = &stop;
         let vcpu0 = engine.vcpu_mut();
         let first = scope.spawn(move || run_seat(vcpu0, stop0));
         assert!(seen.wait_for(wfi_pc), "vCPU 0 never reached its WFI park");
+        let stop2 = &stop;
+        let vcpu2 = &mut vcpu2;
+        let third = scope.spawn(move || run_seat(vcpu2, stop2));
+        assert!(
+            seen.wait_for(sibling2_va),
+            "vCPU 2 never acquired the stage-2 borrow"
+        );
         let stop1 = &stop;
         let vcpu1 = &mut vcpu1;
         let second = scope.spawn(move || run_seat(vcpu1, stop1));
@@ -2145,7 +2187,12 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         stop.store(true, Ordering::Release);
         kick0.kick();
         kick1.kick();
-        let runs = (first.join().unwrap(), second.join().unwrap());
+        kick2.kick();
+        let runs = (
+            first.join().unwrap(),
+            second.join().unwrap(),
+            third.join().unwrap(),
+        );
         assert!(
             !timed_out,
             "timed out waiting for vCPU 0's first post-WFI tenure to hand off"
@@ -2154,6 +2201,7 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
     });
     assert!(matches!(runs0.last, Ok(Aarch64Exit::Kicked)));
     assert!(matches!(runs1.last, Ok(Aarch64Exit::Kicked)));
+    assert!(matches!(runs2.last, Ok(Aarch64Exit::Kicked)));
     assert!(
         engine.vcpu().idle_parks() >= 1,
         "vCPU 0 must have parked in WFI"
@@ -2165,18 +2213,25 @@ fn a_seat_gets_a_fresh_tenure_quantum_after_a_wfi_park() {
         .get(&0)
         .copied()
         .unwrap_or(0);
+    let contended = seen.contended_epochs.lock().unwrap().clone();
     assert!(
         first_post_wfi_blocks >= quantum,
-        "waking from WFI must grant a fresh {quantum}-block tenure before hand-off #1 (epoch 0 ran {first_post_wfi_blocks} blocks, total handoffs={})",
+        "waking from WFI must grant a fresh {quantum}-block tenure before hand-off #1 (epoch 0 ran {first_post_wfi_blocks} blocks, total handoffs={}, contended={contended:?})",
         kick0.handoffs()
+    );
+    assert!(
+        contended.contains(&0),
+        "epoch 0 after WFI must observe a queued peer's hand-off request at block 0 (contended={contended:?})"
     );
 }
 
-/// W16 (#3409): runtime witness that a forced stage-2 hand-off on seat 1 emits
-/// `carrick:soft-handoff-forced` exactly once with `(mpidr=1, deferred=CAP)`,
-/// wired in `facade.rs`, and `scripts/dtrace/soft-handoff-forced.d` aggregates
-/// `@by_seat[arg0, arg1] = count()` and `@forced = count()`.
-/// (Live `dtrace` execution is macOS-only; Linux hosts have no `dtrace` binary.)
+/// W16 (#3409): verifies the real compiled `carrick:soft-handoff-forced` USDT
+/// probe descriptor in the test binary (`.note.stapsdt` on x86_64 Linux/FreeBSD
+/// ELF, `__DATA,__dof_carrick` on macOS Mach-O — fails if `probes::soft_handoff_forced`
+/// is replaced with a no-op), drives a real forced hand-off on seat 1, checks
+/// inline probe wiring in `facade.rs`, and verifies every clause of
+/// `scripts/dtrace/soft-handoff-forced.d` (`BEGIN`, probe clause, `tick-30s`, `END`).
+/// Live `dtrace` execution is macOS-only (Linux hosts have no `dtrace` binary).
 #[test]
 fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
     use carrick_hal::GuestVmBackend as _;
@@ -2205,7 +2260,6 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("add sibling vCPU 1");
-    let kick1 = vcpu1.kick_handle();
     let cap = u64::from(vcpu1.handoff_rule().cap);
     program_entry(&mut vcpu1, root, sibling_entry_va());
     vcpu1.set_reg(Reg::X(0), DATA_WORD).unwrap();
@@ -2226,13 +2280,50 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
     });
     assert_eq!(written, Ok(()));
     assert!(matches!(exit1, Ok(Aarch64Exit::Halt)));
-    assert_eq!(vcpu1.handoff_census().forced, 1);
-    let expected_mpidr = 0x8000_0001u64;
-    assert_eq!(
-        kick1.forced_handoff_probes(),
-        vec![(expected_mpidr, cap)],
-        "forced hand-off on seat 1 must emit soft-handoff-forced(mpidr={expected_mpidr:#x}, deferred={cap}) once"
-    );
+    let census = vcpu1.handoff_census();
+    assert_eq!(census.forced, 1);
+    assert_eq!(census.withheld, cap);
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            target_arch = "x86_64"
+        )
+    ))]
+    {
+        let exe_bytes =
+            std::fs::read(std::env::current_exe().expect("current_exe")).expect("read test binary");
+        let parsed = goblin::Object::parse(&exe_bytes).expect("parse test binary");
+        let probe_found = match parsed {
+            goblin::Object::Elf(elf) => elf.section_headers.iter().any(|sh| {
+                let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("");
+                if name != ".note.stapsdt" {
+                    return false;
+                }
+                let start = sh.sh_offset as usize;
+                let end = start.saturating_add(sh.sh_size as usize);
+                let data = &exe_bytes[start..end.min(exe_bytes.len())];
+                let needle = b"carrick\0soft-handoff-forced\0";
+                data.windows(needle.len()).any(|w| w == needle)
+            }),
+            goblin::Object::Mach(goblin::mach::Mach::Binary(macho)) => {
+                macho.segments.iter().any(|seg| {
+                    seg.sections().into_iter().flatten().any(|(sec, data)| {
+                        sec.name().ok() == Some("__dof_carrick")
+                            && data
+                                .windows(b"soft-handoff-forced\0".len())
+                                .any(|w| w == b"soft-handoff-forced\0")
+                    })
+                })
+            }
+            _ => false,
+        };
+        assert!(
+            probe_found,
+            "compiled test binary must embed the real carrick:soft-handoff-forced USDT probe descriptor"
+        );
+    }
 
     let strip_comments = |src: &str| -> String {
         let mut out = String::with_capacity(src.len());
@@ -2261,9 +2352,11 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
         .join(" ");
     assert!(
         facade_norm.contains(
-            "self.handoffs.forced += 1; let deferred = u64::from(self.tenure.deferred()); carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred);"
+            "self.handoffs.forced += 1; carrick_kernel::probes::soft_handoff_forced( self.seat.mpidr, u64::from(self.tenure.deferred()), );"
+        ) || facade_norm.contains(
+            "self.handoffs.forced += 1; carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, u64::from(self.tenure.deferred()));"
         ),
-        "facade.rs must emit carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred) immediately on forced hand-off"
+        "facade.rs must emit carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, u64::from(self.tenure.deferred())) immediately on forced hand-off"
     );
     let script =
         std::fs::read_to_string(manifest_dir.join("../../scripts/dtrace/soft-handoff-forced.d"))
@@ -2271,10 +2364,18 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
     let script_code = strip_comments(&script);
     let script_norm: String = script_code.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
+        script_norm.contains("BEGIN { started = 1; }"),
+        "soft-handoff-forced.d BEGIN clause must only initialize started = 1 (no early exit): {script_norm}"
+    );
+    assert!(
         script_norm.contains(
             "carrick*:::soft-handoff-forced /pid == $target || progenyof($target)/ { @by_seat[arg0, arg1] = count(); @forced = count(); }"
         ),
         "soft-handoff-forced.d must count carrick*:::soft-handoff-forced into @by_seat[arg0, arg1] and @forced: {script_norm}"
+    );
+    assert!(
+        script_norm.contains("tick-30s { exit(0); }"),
+        "soft-handoff-forced.d must bound capture with tick-30s {{ exit(0); }}: {script_norm}"
     );
     assert!(
         script_norm.contains("@by_seat);") && script_norm.contains("@forced);"),

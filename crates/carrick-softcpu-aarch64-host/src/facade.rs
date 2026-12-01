@@ -2016,10 +2016,6 @@ struct SoftRunSeat {
     /// epoch binding (#3409).
     #[cfg(any(test, feature = "test-support"))]
     handoffs: AtomicU64,
-    /// `(mpidr, deferred)` arguments passed to `carrick:soft-handoff-forced`
-    /// on this seat, mirrored for runtime witness verification (#3409).
-    #[cfg(any(test, feature = "test-support"))]
-    forced_probes: Mutex<Vec<(u64, u64)>>,
 }
 
 impl SoftRunSeat {
@@ -2032,8 +2028,6 @@ impl SoftRunSeat {
             wake: Condvar::new(),
             #[cfg(any(test, feature = "test-support"))]
             handoffs: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            forced_probes: Mutex::new(Vec::new()),
         }
     }
 
@@ -2130,17 +2124,6 @@ impl SoftKickHandle {
     #[doc(hidden)]
     pub fn handoffs(&self) -> u64 {
         self.seat.handoffs.load(Ordering::Acquire)
-    }
-
-    /// Every `(mpidr, deferred)` pair emitted to `carrick:soft-handoff-forced`
-    /// on this seat (#3409).
-    #[doc(hidden)]
-    pub fn forced_handoff_probes(&self) -> Vec<(u64, u64)> {
-        self.seat
-            .forced_probes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
     }
 }
 
@@ -2339,14 +2322,10 @@ where
                     self.seat.handoffs.fetch_add(1, Ordering::Release);
                     if self.monitor.is_open() {
                         self.handoffs.forced += 1;
-                        let deferred = u64::from(self.tenure.deferred());
-                        carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred);
-                        #[cfg(any(test, feature = "test-support"))]
-                        self.seat
-                            .forced_probes
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push((self.seat.mpidr, deferred));
+                        carrick_kernel::probes::soft_handoff_forced(
+                            self.seat.mpidr,
+                            u64::from(self.tenure.deferred()),
+                        );
                     }
                     self.monitor.clear();
                     drop(stage2);

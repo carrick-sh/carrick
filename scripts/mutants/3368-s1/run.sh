@@ -129,5 +129,7 @@ run_mutant M33 "$W14" "hand-offs must not end run() via budget"
 run_mutant M34 "$W16" "facade.rs must emit carrick_kernel::probes::soft_handoff_forced"
 run_mutant M35 "$W14" "post-handoff epoch 2 ran"
 run_mutant M36 "$W16" "soft-handoff-forced.d must count carrick*:::soft-handoff-forced"
+run_mutant M37 "$W16" "compiled test binary must embed the real carrick:soft-handoff-forced USDT probe descriptor"
+run_mutant M38 "$W16" "soft-handoff-forced.d BEGIN clause must only initialize started = 1"
 # M23 and M24 die only on boot_probe's native-chain witnesses, which need
 # the aarch64 Linux host JIT: run them there with native-mutants.sh.
