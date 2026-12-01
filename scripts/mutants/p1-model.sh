@@ -63,6 +63,10 @@ run1() { # bin, log, test-or-suffix
   out=$("$1" "$exact" --exact --test-threads=1 2>&1) || rc=1
   printf '%s\n' "$out" >> "$2"
   if printf '%s' "$out" | grep -q "running 0 tests"; then echo "NO-TEST $exact" >> "$2"; rc=2; fi
+  if [ "$rc" -eq 1 ] && [ -n "${EXPECT_DIAG:-}" ] && ! printf '%s' "$out" | grep -Fq "$EXPECT_DIAG"; then
+    echo "MISSING-DIAG $exact: $EXPECT_DIAG" >> "$2"
+    rc=3
+  fi
   return $rc
 }
 
@@ -70,7 +74,7 @@ run1() { # bin, log, test-or-suffix
 run() {
   local log=$1; shift
   : > "$log"
-  local rc=0 t r n matched sr
+  local rc=0 t r n matched sr any_pass=0
   for t in "$@"; do
     case "$t" in
       s:*) run1 "$SCHED_BIN" "$log" "${t#s:}"; r=$? ;;
@@ -88,8 +92,13 @@ run() {
            fi ;;
       *) run1 "$EL1_BIN" "$log" "$t"; r=$? ;;
     esac
+    [ "$r" -eq 0 ] && any_pass=1
     [ "$r" -gt "$rc" ] && rc=$r
   done
+  if [ "$rc" -eq 1 ] && [ -n "${EXPECT_DIAG:-}" ] && [ "$any_pass" -eq 1 ]; then
+    echo "WITNESS-PASSED under EXPECT_DIAG" >> "$log"
+    rc=3
+  fi
   return $rc
 }
 
@@ -203,21 +212,12 @@ PY
   local verdict inv
   if [ $rc -eq 2 ]; then
     verdict="INVALID (a witness ran no test)"
+  elif [ $rc -eq 3 ]; then
+    verdict="INVALID (witness failed without expected diagnostic: ${EXPECT_DIAG:-})"
   elif [ $rc -eq 0 ]; then
     verdict="SURVIVED"
   elif inv=$(grep -Eo 'model invariant [a-z0-9-]+' "$log" | awk 'NR == 1 { print $3 }') && [ -n "$inv" ]; then
     verdict="MODEL-KILLED $inv"
-  elif [ -n "${EXPECT_DIAG:-}" ]; then
-    local n_w n_d
-    n_w=$(wc -w <<< "$*")
-    n_d=$(grep -Fc "$EXPECT_DIAG" "$log" || true)
-    if [ "$n_d" -lt "$n_w" ]; then
-      verdict="INVALID (missing expected diagnostic on $n_d/$n_w witnesses: $EXPECT_DIAG)"
-    elif msg=$(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log") && [ -n "$msg" ]; then
-      verdict="BESPOKE-KILLED $msg"
-    else
-      verdict="INVALID (failed without panic)"
-    fi
   elif msg=$(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log") && [ -n "$msg" ]; then
     verdict="BESPOKE-KILLED $msg"
   else

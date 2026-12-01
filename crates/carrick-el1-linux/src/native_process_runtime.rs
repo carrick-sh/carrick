@@ -8512,6 +8512,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Retired { adopt: false },
             self.runtime,
             self.record,
+            None,
         );
         self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
             .map_err(|_| {
@@ -9554,6 +9555,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_model::service_park_view::ParkStop::Retired { adopt: false },
             self.runtime,
             self.record,
+            None,
         );
         self.require_service_park_ended(NativeServiceQuarantine::TerminalServiceParked)
             .map_err(|_| {
