@@ -226,7 +226,7 @@ fn compact_parked_context_owner_clones_two_roots_and_selects_exact_cow_supply() 
 
 #[test]
 fn compact_native_portal_prepares_and_publishes_initial_private_ranges() {
-    compact_native_fork(false);
+    compact_native_fork(ForkSelection::None);
 }
 
 /// #3422: a sibling's fault selection of the parent, bound into its parked
@@ -237,10 +237,22 @@ fn compact_native_portal_prepares_and_publishes_initial_private_ranges() {
 /// rerun publishes and commits: wait once, then success.
 #[test]
 fn compact_native_fork_waits_for_a_bound_fault_selection_then_publishes() {
-    compact_native_fork(true);
+    compact_native_fork(ForkSelection::Bound);
 }
 
-fn compact_native_fork(bound_selection: bool) {
+#[test]
+fn x86_fork_waits_for_unbound_fault_selection() {
+    compact_native_fork(ForkSelection::Lane);
+}
+
+#[derive(Clone, Copy)]
+enum ForkSelection {
+    None,
+    Bound,
+    Lane,
+}
+
+fn compact_native_fork(selection: ForkSelection) {
     type Portal<'a> = MmPortal<
         'a,
         NoPin,
@@ -302,7 +314,7 @@ fn compact_native_fork(bound_selection: bool) {
     )
     .unwrap();
 
-    let request = {
+    {
         let mut parent = release
             .lock(indices[0].index(), mms[0], &NoRootWait)
             .unwrap();
@@ -321,6 +333,56 @@ fn compact_native_fork(bound_selection: bool) {
             )
             .unwrap();
         parent.finish_import().unwrap();
+    }
+    CompactVenue::space_access(zone, SlotId::new(0)).open(indices[0]);
+    let slots = region.portal_slots();
+    let lane = slots.grant(1).unwrap();
+    let sequence = if matches!(selection, ForkSelection::Lane) {
+        use carrick_el1::fault::{
+            FaultSupply, OwnerFaultSupply, OwnerFaultSupplyOutcome, PreparedFaultPath,
+            dispatch_x86_fault_with_prepared,
+        };
+        assert!(slots.bind_carrier(NonZeroU64::MIN));
+        let supply = OwnerFaultSupply::new(slots);
+        let task = carrick_el1_abi::CurrentTask::new();
+        task.mm.key.store(mms[0].raw(), Ordering::Release);
+        let address = carrick_guest_arch::UserVa::new(VA + 4096);
+        assert_eq!(
+            dispatch_x86_fault_with_prepared(
+                carrick_guest_arch::CpuId::new(1),
+                carrick_guest_arch::FaultInfo {
+                    address,
+                    access: carrick_guest_arch::Access::Write,
+                    cause: carrick_guest_arch::FaultCause::Permission,
+                },
+                &carrick_el1_abi::Counters::default(),
+                &task,
+                CompactVenue::space_access(zone, SlotId::new(1)),
+                FaultSupply::Owner(&supply),
+                Some(PreparedFaultPath {
+                    residency: &carrick_el1_linux::mm_portal::test_support::residency(),
+                    resolver: &mut NoopPreparedResolver,
+                    roots: Some(roots),
+                    file_slots: Some(slots),
+                }),
+                &mut NeedPhysicalSupply,
+            ),
+            carrick_el1_abi::Action::Forward
+        );
+        assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::CowSelected);
+        Some(
+            lane.pending_cow_fault_selection(mms[0].raw(), address.raw())
+                .unwrap()
+                .0,
+        )
+    } else {
+        None
+    };
+
+    let request = {
+        let mut parent = release
+            .lock(indices[0].index(), mms[0], &NoRootWait)
+            .unwrap();
         PortalForkRequest {
             operation: PortalOperation {
                 carrier: NonZeroU64::MIN,
@@ -344,7 +406,6 @@ fn compact_native_fork(bound_selection: bool) {
         zone: Some(zone),
         vma_visits: core::sync::atomic::AtomicUsize::new(0),
     };
-    CompactVenue::space_access(zone, SlotId::new(0)).open(indices[0]);
     let parent = Tables::new(0x6000, IPA, 2);
     for (entry, offset) in [(0, 4096), (513, 8192), (1024, 12288)] {
         parent.words[entry].store(
@@ -433,20 +494,21 @@ fn compact_native_fork(bound_selection: bool) {
             ..
         }
     )));
-    let plan = if bound_selection {
+    let plan = if !matches!(selection, ForkSelection::None) {
         use carrick_sched_core::spaces::notification::SpaceWaitCause;
         let parent_mm = NonZeroU64::new(mms[0].raw()).unwrap();
-        // The ring counts the sibling's selection as it binds it into the
-        // reply (`prepare_service_inner`).
-        assert!(zone.spaces.bind_selection(parent_mm.get()));
+        if matches!(selection, ForkSelection::Bound) {
+            // The bound case models a selection already in the reply.
+            assert!(zone.spaces.bind_selection(parent_mm.get()));
+        }
         let before = [
             parent.words[1536].load(Ordering::Acquire),
             parent.words[1537].load(Ordering::Acquire),
         ];
         let wait = match portal.publish_fork(plan, &words, 0) {
             Err(MmError::Wait(wait)) => wait,
-            Err(error) => panic!("a fork over a bound selection must wait, not refuse: {error:?}"),
-            Ok(_) => panic!("a fork published over a bound fault selection"),
+            Err(error) => panic!("a fork over a live selection returned {error:?}"),
+            Ok(_) => panic!("a fork published over a live fault selection"),
         };
         assert_eq!(wait.cause(), PortalWaitCause::Selection);
         assert_eq!(wait.handle().mm(), mms[0]);
@@ -472,7 +534,10 @@ fn compact_native_fork(bound_selection: bool) {
             wait.revision(),
             "the fork enrols at the current revision"
         );
-        // The host takes the selection out of the reply.
+        if let Some(sequence) = sequence {
+            assert!(lane.withdraw_native_demand(parent_mm.get(), sequence));
+        }
+        // The lane withdrew its selection or the host took the reply.
         zone.release_bound_selection(
             parent_mm,
             SpaceReleaseVenue {
