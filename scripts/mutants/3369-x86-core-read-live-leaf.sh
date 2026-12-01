@@ -10,21 +10,20 @@
 #       frame after ExposeRelink).
 #   X4: X86EngineCore::core_stage1_output uses present_output even for non-private
 #       host-mapped leaves (breaks NVMM compact-GPA and KVM high-VA-alias lookups).
-#   X5: syscall_buffer_uses_translated_gpa returns false (compact-GPA backends
-#       discard a moved private frame's GPA and read stale destination VA bytes).
+#   X5: X86EngineCore::read_core_backing uses numeric `output != va` instead of
+#       checking live private leaf domain (breaks exposed private leaf when gpa == va).
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel) || exit 2
 base_sha=$(git -C "$repo" rev-parse HEAD) || exit 2
 engine=$repo/crates/carrick-x86/src/engine.rs
-vmm=$repo/crates/carrick-x86/src/vmm.rs
 out=${MUTANT_OUT:-$repo/target/mutants-3369}
 mkdir -p "$out"
-dirty=$(git -C "$repo" status --porcelain -- "$engine" "$vmm") || exit 2
+dirty=$(git -C "$repo" status --porcelain -- "$engine") || exit 2
 if [ -n "$dirty" ]; then
     echo "refusing: uncommitted edits in a mutated file; commit them first" >&2
     exit 2
 fi
-restore() { git -C "$repo" checkout "$base_sha" -- "$engine" "$vmm"; }
+restore() { git -C "$repo" checkout "$base_sha" -- "$engine"; }
 cleanup() {
     local rc=$?
     if ! restore; then
@@ -53,14 +52,10 @@ mutate() {
             }' '            Some(carrick_guest_arch::LeafRead::InFlight) => None,' "$engine" ;;
     X3) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(_)) => None,' "$engine" ;;
     X4) replace '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.private_present_output(va),'         '            Some(carrick_guest_arch::LeafRead::Settled(leaf)) => leaf.present_output(va),' "$engine" ;;
-    X5) replace 'pub const fn syscall_buffer_uses_translated_gpa(va: GuestVa, gpa: Gpa) -> bool {
-    gpa.raw() != va.raw()
-}' 'pub const fn syscall_buffer_uses_translated_gpa(_va: GuestVa, _gpa: Gpa) -> bool {
-    false
-}' "$vmm" ;;
+    X5) replace '        let host = if is_live_private {'         '        let host = if is_live_private && output.raw() != va.raw() {' "$engine" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
-    if git -C "$repo" diff --quiet -- "$engine" "$vmm"; then
+    if git -C "$repo" diff --quiet -- "$engine"; then
         echo "mutant $1 did not apply" >&2
         return 2
     fi
@@ -77,8 +72,9 @@ for m in "${mutants[@]}"; do
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
     case $m in
-    X1 | X2 | X3 | X5) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1 ;;
+    X1 | X2 | X3) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_refuses_a_staged_relink_leaf_under_capture_exclusion) > "$log" 2>&1 ;;
     X4) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_preserves_va_keyed_backing_for_non_private_host_leaves) > "$log" 2>&1 ;;
+    X5) (cd "$repo" && cargo test --locked -p carrick-x86 --lib core_read_uses_physical_backing_for_exposed_private_leaf_even_when_gpa_equals_va) > "$log" 2>&1 ;;
     esac
     rc=$?
     if grep -q '^test result: FAILED' "$log" || grep -q '\.\.\. FAILED$' "$log"; then

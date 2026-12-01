@@ -1591,16 +1591,17 @@ impl X86Vmm for BhyveVmm {
     }
 
     fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
-        if carrick_x86::vmm::syscall_buffer_uses_translated_gpa(va, gpa)
-            || carrick_mem::memory::needs_stage1_translation(va.raw(), len as u64)
-        {
-            return self
-                .ram
-                .contains_gpa(gpa.raw(), len)
-                .then(|| self.vm.map_gpa(gpa.raw(), len))
-                .flatten();
+        if carrick_mem::memory::needs_stage1_translation(va.raw(), len as u64) {
+            return self.guest_physical_host_ptr(gpa, len);
         }
         self.host_ptr(va.raw(), len)
+    }
+
+    fn guest_physical_host_ptr(&self, gpa: Gpa, len: usize) -> Option<*mut u8> {
+        self.ram
+            .contains_gpa(gpa.raw(), len)
+            .then(|| self.vm.map_gpa(gpa.raw(), len))
+            .flatten()
     }
 
     fn syscall_buffer_host_ptr_mut(
