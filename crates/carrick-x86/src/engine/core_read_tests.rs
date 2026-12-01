@@ -6,18 +6,21 @@ use std::sync::Arc;
 
 const CORE_BACKING_BYTE: u8 = 0x5a;
 
+#[repr(align(4096))]
+struct AlignedPage([u8; 0x1000]);
+
 /// Live guest page-table words backed by page-aligned host buffers, used to
 /// drive the production x86 descriptor executor (`execute_descriptor_txn`)
 /// on live words and expose those same live words to `X86Vmm::stable_leaf`.
 struct LiveRelinkTables {
     root: u64,
-    pages: std::sync::Mutex<std::collections::BTreeMap<u64, Box<[u8; 0x1000]>>>,
+    pages: std::sync::Mutex<std::collections::BTreeMap<u64, Box<AlignedPage>>>,
 }
 
 impl LiveRelinkTables {
     fn new(root: u64) -> Self {
         let mut pages = std::collections::BTreeMap::new();
-        pages.insert(root, Box::new([0u8; 0x1000]));
+        pages.insert(root, Box::new(AlignedPage([0u8; 0x1000])));
         Self {
             root,
             pages: std::sync::Mutex::new(pages),
@@ -33,17 +36,17 @@ impl LiveRelinkTables {
             let off = idx * 8;
             let entry = {
                 let page = pages.get(&table).expect("table page");
-                u64::from_le_bytes(page[off..off + 8].try_into().unwrap())
+                u64::from_le_bytes(page.0[off..off + 8].try_into().unwrap())
             };
             if entry & PRESENT != 0 {
                 table = entry & ADDRESS;
             } else {
                 let child = *next_table_gpa;
                 *next_table_gpa += 0x1000;
-                pages.insert(child, Box::new([0u8; 0x1000]));
+                pages.insert(child, Box::new(AlignedPage([0u8; 0x1000])));
                 let new_entry = child | PRESENT | WRITE | USER;
                 let page = pages.get_mut(&table).expect("table page");
-                page[off..off + 8].copy_from_slice(&new_entry.to_le_bytes());
+                page.0[off..off + 8].copy_from_slice(&new_entry.to_le_bytes());
                 table = child;
             }
         }
@@ -58,7 +61,7 @@ impl LiveRelinkTables {
         let pages = self.pages.lock().ok()?;
         let page = pages.get(&base)?;
         // SAFETY: `page` is an aligned 4 KiB heap allocation and `off + 8 <= 0x1000`.
-        unsafe { crate::vmm::load_live_descriptor_word(page.as_ptr().add(off)) }
+        unsafe { crate::vmm::load_live_descriptor_word(page.0.as_ptr().add(off)) }
     }
 
     fn execute(
@@ -111,11 +114,11 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for LiveRelinkTa
         let page = pages
             .get_mut(&base)
             .ok_or(carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal::MissingTable)?;
-        let existing = u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
+        let existing = u64::from_le_bytes(page.0[off..off + 8].try_into().unwrap());
         if existing != current {
             return Ok(false);
         }
-        page[off..off + 8].copy_from_slice(&new.to_le_bytes());
+        page.0[off..off + 8].copy_from_slice(&new.to_le_bytes());
         Ok(true)
     }
 
@@ -134,7 +137,7 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for LiveRelinkTa
         let page = pages
             .get_mut(&base)
             .ok_or(carrick_mmu_core::x86::descriptor_txn::DescriptorRefusal::MissingTable)?;
-        page[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        page.0[off..off + 8].copy_from_slice(&value.to_le_bytes());
         Ok(())
     }
 
@@ -210,11 +213,16 @@ impl X86Vmm for LiveRelinkVmm {
     }
 
     fn syscall_buffer_host_ptr(&self, va: GuestVa, gpa: Gpa, len: usize) -> Option<*mut u8> {
-        let ptr = self.host_ptr(gpa.raw(), len)?;
-        self.translated_reads
-            .lock()
-            .unwrap()
-            .push((va.raw(), gpa.raw()));
+        // Mirror compact-GPA backends (bhyve, NVMM): resolve by GPA only when
+        // `syscall_buffer_uses_translated_gpa(va, gpa)` holds; otherwise look up
+        // the VA-keyed window via `host_ptr(va, len)`.
+        let key = if crate::vmm::syscall_buffer_uses_translated_gpa(va, gpa) {
+            gpa.raw()
+        } else {
+            va.raw()
+        };
+        let ptr = self.host_ptr(key, len)?;
+        self.translated_reads.lock().unwrap().push((va.raw(), key));
         Some(ptr)
     }
 
