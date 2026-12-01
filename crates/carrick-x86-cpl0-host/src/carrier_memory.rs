@@ -1967,7 +1967,8 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                             | DescriptorOp::UnmapWindow(_)
                             | DescriptorOp::Retire(_)
                             | DescriptorOp::ProtectWindow { .. }
-                    ) =>
+                    ) || (custody == SettlementCustody::EditorReleased
+                        && matches!(txn.op, DescriptorOp::Publish { .. })) =>
                 {
                     (0, PAGE)
                 }
@@ -1978,7 +1979,11 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 DescriptorOp::Map { output, .. } | DescriptorOp::Prepare { output, .. } => {
                     Some(output.raw())
                 }
-                DescriptorOp::Publish { expected, .. } => Some(expected.raw()),
+                DescriptorOp::Publish { expected, .. }
+                    if custody == SettlementCustody::EditorHeld =>
+                {
+                    Some(expected.raw())
+                }
                 DescriptorOp::CowRepoint { new, .. } => Some(new.raw()),
                 _ => None,
             };
@@ -2043,7 +2048,10 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                             SettlementCustody::EditorReleased => Self::within_ceiling(entry),
                         }
                 }
-                DescriptorOp::Publish { .. } => entry & PRESENT != 0 && entry & PREPARED == 0,
+                DescriptorOp::Publish { .. } => match custody {
+                    SettlementCustody::EditorHeld => entry & PRESENT != 0 && entry & PREPARED == 0,
+                    SettlementCustody::EditorReleased => entry & PREPARED == 0,
+                },
                 // A COW-armed leaf records write as intent (#3121).
                 DescriptorOp::Protect { permissions, .. } if entry & COW != 0 => {
                     entry & (PRESENT | PREPARED) != 0

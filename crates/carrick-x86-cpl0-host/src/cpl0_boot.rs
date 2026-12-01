@@ -1922,12 +1922,9 @@ mod forward_execution_tests {
         let fault_va2 = 0x5000_u64;
         let inherited_frame = 0x20000_u64;
         let inherited_frame2 = 0x21000_u64;
+        let ram = Arc::clone(&fixture.custody.0.ram);
         let write_u64 = |gpa: u64, val: u64| unsafe {
-            fixture
-                .custody
-                .0
-                .ram
-                .host_ptr(gpa, 8)
+            ram.host_ptr(gpa, 8)
                 .unwrap()
                 .cast::<u64>()
                 .write_unaligned(val);
@@ -2033,11 +2030,22 @@ mod forward_execution_tests {
             "inherited frame backing must be preserved"
         );
 
+        // Simulate a sibling in the same MM COW-repointing the now-present leaf
+        // after the ring drops the editor and before the second host crossing settles.
+        let sibling_cow_frame = 0x22000_u64;
+        write_u64(
+            0x5000 + (fault_va >> 12) * 8,
+            sibling_cow_frame | PRIVATE | PRESENT | USER | WRITE | MAY_WRITE | NX,
+        );
+
         fixture
             .custody
             .0
             .service_anonymous_grant(&lease, None)
-            .expect("second host crossing settles state-5 Publish grant");
+            .expect(
+                "second host crossing settles state-5 Publish grant even after sibling COW repoint",
+            );
+        assert!(!fixture.custody.0._vm.is_quarantined());
         assert!(fixture.custody.0.anonymous_pending[0].is_none());
         assert_eq!(grant_slot.selection_snapshot().0, 0);
         assert!(grant_slot.window().is_none());
