@@ -25,7 +25,7 @@ cd "$(git rev-parse --show-toplevel)"
 D=${P1_MODEL_MUTANT_DIR:-${TMPDIR:-/tmp}/p1-model}
 KAT=${P1_MODEL_KAT:-0}
 rm -rf "$D"; mkdir -p "$D"; S=$D/summary; : > "$S"
-if ! git diff --quiet; then echo "dirty tree: commit first" > "$S"; cat "$S"; exit 2; fi
+if ! git diff --quiet || ! git diff --cached --quiet; then echo "dirty tree: commit first" > "$S"; cat "$S"; exit 2; fi
 [ "$KAT" = 1 ] && export CARRICK_P2_KAT_IGNORE_OWNER=1
 
 TABLE=crates/carrick-model/src/service_park_view.rs
@@ -55,7 +55,7 @@ PY
 run1() { # bin, log, test
   echo "=== $3" >> "$2"
   local out rc=0
-  out=$("$1" "$3" --test-threads=1 2>&1) || rc=1
+  out=$("$1" "$3" --exact --test-threads=1 2>&1) || rc=1
   printf '%s\n' "$out" >> "$2"
   if printf '%s' "$out" | grep -q "running 0 tests"; then echo "NO-TEST $3" >> "$2"; rc=2; fi
   return $rc
@@ -69,9 +69,12 @@ run() {
   for t in "$@"; do
     case "$t" in
       s:*) run1 "$SCHED_BIN" "$log" "${t#s:}"; r=$? ;;
-      L:*) r=0
+      L:*) r=2
            for n in $("$EL1_BIN" --list 2>/dev/null | sed -n 's/: test$//p' | grep -- "${t#L:}"); do
-             run1 "$EL1_BIN" "$log" "$n"; [ $? -eq 1 ] && r=1
+             [ "$r" = 2 ] && r=0
+             run1 "$EL1_BIN" "$log" "$n"
+             sr=$?
+             [ $sr -gt $r ] && r=$sr
            done ;;
       *) run1 "$EL1_BIN" "$log" "$t"; r=$? ;;
     esac
@@ -194,8 +197,10 @@ PY
     verdict="SURVIVED"
   elif inv=$(grep -Eo 'model invariant [a-z0-9-]+' "$log" | awk 'NR == 1 { print $3 }') && [ -n "$inv" ]; then
     verdict="MODEL-KILLED $inv"
+  elif msg=$(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log") && [ -n "$msg" ]; then
+    verdict="BESPOKE-KILLED $msg"
   else
-    verdict="BESPOKE-KILLED $(awk '/panicked at/ { getline m; print substr(m, 1, 160); exit }' "$log")"
+    verdict="INVALID (failed without panic)"
   fi
   local ok=MISMATCH
   if [ $kat_owner = 1 ]; then
