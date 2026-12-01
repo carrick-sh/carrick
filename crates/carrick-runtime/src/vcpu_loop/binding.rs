@@ -10605,53 +10605,63 @@ mod tests {
                 suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
             let mut running = scheduler.try_take(&registration).unwrap().unwrap();
             assert_eq!(running.generation(), generation);
-            let mut submission = executor::ExecutorSubmissionContext {
-                registration: Some(&registration),
-                scheduler: &scheduler,
-                publish_test_descendant: &|_, _| unreachable!(),
-                current: Some(&root_authority),
-                authority: executor::ExecutionLeaseAuthoritySlot::from(Some(running.take_lease())),
-                exec_replacement: None,
-            };
             let need_resched = std::sync::atomic::AtomicBool::new(false);
-            let mut control =
-                executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
-            control.binding = Some(&binding);
+            let (continuation, initial_reads) = {
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: Some(&root_authority),
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
 
-            let parked = job
-                .poll_with_engine_typed(&mut engine, &mut control)
-                .unwrap();
-            let initial_reads = reads.lock().clone();
-            assert!(!initial_reads.is_empty());
-            assert_eq!(
-                root.resources().files().slot_count(),
-                0,
-                "OwnerForkWait must roll back reserved pidfd"
-            );
-            let executor::ExecutorExit::BlockedContinuation {
-                continuation,
-                vfork_activation: None,
-            } = parked
-            else {
-                panic!("owner fork must yield a continuation: {parked:?}");
+                let parked = job
+                    .poll_with_engine_typed(&mut engine, &mut control)
+                    .unwrap();
+                let initial_reads = reads.lock().clone();
+                assert!(!initial_reads.is_empty());
+                assert_eq!(
+                    root.resources().files().slot_count(),
+                    0,
+                    "OwnerForkWait must roll back reserved pidfd"
+                );
+                let executor::ExecutorExit::BlockedContinuation {
+                    continuation,
+                    vfork_activation: None,
+                } = parked
+                else {
+                    panic!("owner fork must yield a continuation: {parked:?}");
+                };
+                assert!(
+                    job.state.guest_execution.is_none(),
+                    "fork releases its executor participation"
+                );
+                assert!(
+                    engine.completed_syscalls.is_empty(),
+                    "fork still owes a return"
+                );
+                running
+                    .restore_lease(control.submission.take_execution_lease().unwrap())
+                    .unwrap();
+                (continuation, initial_reads)
             };
             let record = continuation.zone_wait().unwrap().record;
-            assert!(
-                job.state.guest_execution.is_none(),
-                "fork releases its executor participation"
-            );
-            assert!(
-                engine.completed_syscalls.is_empty(),
-                "fork still owes a return"
-            );
+            runtime
+                .persistent_bindings()
+                .restore_submission_authority(root_authority)
+                .ok()
+                .unwrap();
             let wait_service = carrick_kernel::kernel::continuation::CarrierWaitService::new(
                 Arc::clone(&scheduler),
             );
             let mut enrollment = wait_service.prepare_registration(&continuation);
             wait_service.enroll(&mut enrollment).unwrap();
-            running
-                .restore_lease(control.submission.take_execution_lease().unwrap())
-                .unwrap();
             scheduler
                 .settle_blocked_continuation(running, *continuation, enrollment)
                 .unwrap();
@@ -10684,10 +10694,23 @@ mod tests {
                 .try_take(&registration)
                 .unwrap()
                 .expect("selection release must wake fork");
-            control.submission.authority =
-                executor::ExecutionLeaseAuthoritySlot::from(Some(resumed.take_lease()));
+            let resumed_authority = runtime
+                .persistent_bindings()
+                .take_submission_authority(root.thread().key(), resumed.generation())
+                .unwrap();
+            let mut resume_submission = executor::ExecutorSubmissionContext {
+                registration: Some(&registration),
+                scheduler: &scheduler,
+                publish_test_descendant: &|_, _| unreachable!(),
+                current: Some(&resumed_authority),
+                authority: executor::ExecutionLeaseAuthoritySlot::from(Some(resumed.take_lease())),
+                exec_replacement: None,
+            };
+            let mut resume_control =
+                executor::HvpatchQuantumControl::for_test(&need_resched, &mut resume_submission);
+            resume_control.binding = Some(&binding);
             let completed = job
-                .poll_with_engine_typed(&mut engine, &mut control)
+                .poll_with_engine_typed(&mut engine, &mut resume_control)
                 .unwrap();
             assert!(
                 matches!(completed, executor::ExecutorExit::Syscall),
@@ -10707,7 +10730,7 @@ mod tests {
                 "retried owner fork must publish real child pid: {child_pid}"
             );
             resumed
-                .restore_lease(control.submission.take_execution_lease().unwrap())
+                .restore_lease(resume_control.submission.take_execution_lease().unwrap())
                 .unwrap();
             scheduler.settle_exited(resumed).unwrap();
             scheduler.unregister_executor(&registration).unwrap();
