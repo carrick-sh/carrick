@@ -1179,7 +1179,7 @@ where
                         .snapshot_task_state_from_live_executor()
                         .map_err(|e| format!("snapshot soft root CPU state: {e}"))?,
                     mm: root_ctx.shared().mm().id(),
-                    asid_generation: 1,
+                    asid_generation: root_mm,
                 })
                 .map_err(|e| format!("publish soft root initial execution state: {e}"))?;
             SnapshotGeneration::from_raw(generation.raw())
@@ -1733,8 +1733,12 @@ fn default_signal_death(
     context: &carrick_kernel::kernel::KernelContext,
 ) -> Result<Option<i32>, String> {
     let tid = context.thread().registry_id();
+    let is_init = carrick_kernel::namespace::pid::ns_visible_task_pid(context.task()) == Some(1);
     while let Some(signum) = dispatcher.take_deliverable_pending(context, tid) {
-        if is_default_ignore_signal(signum) || signum == carrick_abi::LINUX_SIGCONT {
+        if is_default_ignore_signal(signum)
+            || signum == carrick_abi::LINUX_SIGCONT
+            || (is_init && carrick_kernel::namespace::pid::is_init_protected_default_signal(signum))
+        {
             continue;
         }
         if is_default_stop_signal(signum) {

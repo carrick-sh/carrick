@@ -376,6 +376,19 @@ where
                     slot.synchronous_fault_default();
                     return None;
                 }
+                if process.is_namespace_init()
+                    && policy::is_init_protected_default_signal(sig.number())
+                {
+                    if carrick_signal_core::wait::interrupted_wait(
+                        carrick_signal_core::wait::RestartClass::IfSaRestart,
+                        carrick_signal_core::wait::WaitProgress::Blocked,
+                        None,
+                    ) == carrick_signal_core::wait::WaitDecision::Continue
+                    {
+                        let _ = rewind_interrupted_wait(process, frame, machine);
+                    }
+                    return None;
+                }
                 return if let policy::Delivery::Terminate { .. } = policy::default_delivery(sig) {
                     Some(match process.exit_with_signal(sig) {
                         Ok(LifecycleOutcome::HostCustody) => process.user_return_host_custody(),
