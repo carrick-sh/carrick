@@ -8919,7 +8919,13 @@ fn finish_syscall_exit(request: MailboxRequest) -> carrick_aarch64::Aarch64Exit 
 /// Dispatch route selected by `run_to_exit_inner` for an AArch64 exception
 /// syndrome, derived solely from [`carrick_aarch64::mailbox::classify_hvc_syndrome`]
 /// and [`is_aarch64_svc_exception`] (#2682).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    ::core::fmt::Debug,
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub(crate) enum HvfTrapRoute {
     CurrentElFault,
     Idle,
