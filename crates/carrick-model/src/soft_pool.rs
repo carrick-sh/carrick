@@ -28,9 +28,9 @@
 //!   `Kernel::adopt_born_thread_at_first_entry`, then `try_take`. A
 //!   cancelled birth (`is_cancelled`) is released, never run. A busy
 //!   adoption releases its custody (`release_first_entry_activation`),
-//!   puts the birth back on its queue, and sets the slot's reschedule flag
-//!   (`owe_resched`); `TakeResched(s)` (`take_resched`) then delivers the
-//!   reschedule SGI to idle seats in a separate step (#3420).
+//!   puts the birth back on its queue, and sets `resched_owed` (`owe_resched`)
+//!   on `s` and any idle peer; `TakeResched(slot)` (`take_resched`) then
+//!   consumes `slot`'s own flag and arms `slot`'s own reschedule SGI (#3420).
 //!
 //! **Composition with [`crate::soft_smp`] (#3420).** `soft_smp` owns S1's
 //! stage-2 borrow/exclusive/cache-invalidation rules (`exclusive-progress`,
@@ -45,10 +45,11 @@
 //!   the seat idle (`enter_guest_idle`) and give the borrow up, then probe
 //!   the queues once, then park in the WFI until a reschedule SGI or kick.
 //! - **`Enqueue`**: every op that makes a task runnable (a clone, a
-//!   `CLONE_CHILD_CLEARTID` futex wake of a joiner, a preemption, a busy
-//!   adoption) queues it on its home slot and then sends the reschedule SGI
+//!   `CLONE_CHILD_CLEARTID` futex wake of a joiner, a preemption) queues it on
+//!   its last slot (or home slot when homed) and then sends the reschedule SGI
 //!   to every idle seat (`OwedPasses`, `resched_slot`; #3409's `SgiSent`
-//!   delivers it before the sender's next block).
+//!   delivers it before the sender's next block); `AdoptBusy` uses the
+//!   two-step `owe_resched` → `TakeResched` path instead.
 //! - **`Tick(s)`**: the virtual timer preempts the running task while other
 //!   work is queued: the queue's only rotation.
 //! - **Programs**: `Clone` is two steps, the record (`CloneEnqueue`) and
@@ -95,8 +96,9 @@
 //! 13. `CloseIgnoresParked`: the pool stop counts a parked seat as gone:
 //!     `seat-outlives-carrier`.
 //!
-//! **Stated limits.** Every task may run on every seat (no affinity mask),
-//! and a task's home slot is the slot it was queued from. Preemption is
+//! **Stated limits.** Homed (`rec.home()`) and executor-bound (`needs_executor`)
+//! placement guards are modelled, but not arbitrary CPU affinity bitmasks;
+//! an unhomed task's last slot is the slot it was queued from. Preemption is
 //! modelled only while other work is queued and the terminal is live. One
 //! busy adoption per instance. The hand-off rule is the one-quantum form of
 //! `soft_smp`'s (no exclusive monitor here: `soft_smp` owns `Q`, `CAP` and
@@ -474,22 +476,25 @@ const HOMED: SoftPool = SoftPool {
     ],
 };
 
-/// An executor-bound record (`needs_executor`) queued on slot 0: left with an
-/// in-guest victim (seat 0 holding/waiting on borrow), stolen once seat 0 stops.
+/// An executor-bound record (`needs_executor`) queued on slot 0 behind a homed
+/// `Born` task 2: while seat 0 is in-guest, seat 1 probes and leaves task 1 on
+/// slot 0; once seat 0 drops root in `Join(1)` and enters `Lane::Adopting` for
+/// homed task 2 (host-stopped), seat 1 steals executor-bound task 1.
 const EXEC_BOUND: SoftPool = SoftPool {
     name: "exec-bound",
     seats: 2,
     preempt: false,
     programs: [
         &[
+            Step::CloneEnqueueHomed(2),
             Step::CloneEnqueueExecBound(1),
             Step::CloneResched,
-            Step::Work,
             Step::Join(1),
+            Step::Join(2),
             Step::ExitGroup,
         ],
         &[Step::Work, Step::Exit],
-        &[],
+        &[Step::Work, Step::Exit],
     ],
 };
 
@@ -515,7 +520,8 @@ impl SoftPool {
     /// - never picks a cancelled task;
     /// - never steals a homed (`rec.home()`) task from another slot;
     /// - leaves executor-bound non-`FirstEntry` work with an in-guest victim
-    ///   (`Lane::Holding | Lane::NeedBorrow`), stealing it once the victim stops.
+    ///   (`!matches!(lane, Lane::Adopting | Lane::Left)`, matching `SlotState::in_guest`),
+    ///   stealing it once the victim stops in host custody.
     fn pickable_from(s: &World, thief: usize, victim: usize, task_id: u8) -> bool {
         let task = &s.tasks[task_id as usize];
         if task.cancelled || task.state == TaskState::Cancelled {
@@ -530,7 +536,7 @@ impl SoftPool {
         if task.homed.is_some() {
             return false;
         }
-        let victim_in_guest = matches!(s.seats[victim].lane, Lane::Holding | Lane::NeedBorrow);
+        let victim_in_guest = !matches!(s.seats[victim].lane, Lane::Adopting | Lane::Left);
         if victim_in_guest && task.executor_bound && task.state != TaskState::Born {
             return false;
         }
@@ -800,8 +806,20 @@ impl SoftPool {
                     }
                 }
                 Lane::Unpublished => out.push(Act::Publish(who)),
-                Lane::Idle => out.push(Act::Probe(who)),
-                Lane::Parked => out.push(Act::Wait(who)),
+                Lane::Idle => {
+                    if seat.resched_owed {
+                        out.push(Act::TakeResched(who));
+                    } else {
+                        out.push(Act::Probe(who));
+                    }
+                }
+                Lane::Parked => {
+                    if seat.resched_owed {
+                        out.push(Act::TakeResched(who));
+                    } else {
+                        out.push(Act::Wait(who));
+                    }
+                }
                 Lane::Holding => {
                     let cancelled = seat
                         .task
@@ -882,11 +900,12 @@ impl SoftPool {
                 if s.holder.is_some() {
                     return Ok(Class::NotNow(BORROW.at(ledger.epoch(BORROW))));
                 }
-                if s.order[0] != Some(who as u8) {
-                    if mutant::is(Mutant::BorrowSkipsFifo) {
-                        return Err(Violation::ExecutorFifo);
-                    }
+                let turn = s.order[0] == Some(who as u8);
+                if !turn && !mutant::is(Mutant::BorrowSkipsFifo) {
                     return Ok(Class::NotNow(BORROW.at(ledger.epoch(BORROW))));
+                }
+                if !turn {
+                    return Err(Violation::ExecutorFifo);
                 }
                 for i in 0..SEATS - 1 {
                     s.order[i] = s.order[i + 1];
@@ -939,6 +958,13 @@ impl SoftPool {
                 Self::release(s, who, ledger)?;
                 s.seats[who].lane = Lane::Adopting;
                 Self::publish(s, SPACE, ledger)?;
+                // Leaving guest custody makes any remaining unhomed
+                // executor-bound work on `who` stealable by idle peers.
+                if s.queues[who].iter().flatten().any(|&t| {
+                    s.tasks[t as usize].executor_bound && s.tasks[t as usize].homed.is_none()
+                }) {
+                    self.resched(s, who, ledger)?;
+                }
                 Class::Done
             }
             Act::Adopt(who) => {
@@ -965,6 +991,11 @@ impl SoftPool {
                     self.enqueue(s, who, task, TaskState::Born, false, ledger)?;
                     if !mutant::is(Mutant::AdoptBusyDropsResched) {
                         s.seats[who].resched_owed = true;
+                        for other in 0..self.seats {
+                            if other != who && s.seats[other].idle {
+                                s.seats[other].resched_owed = true;
+                            }
+                        }
                     }
                 }
                 Self::want_borrow(s, who);
@@ -972,7 +1003,7 @@ impl SoftPool {
             }
             Act::TakeResched(who) => {
                 s.seats[who].resched_owed = false;
-                self.resched(s, who, ledger)?;
+                Self::kick(s, who, ledger)?;
                 Class::Done
             }
             Act::IdleEnter(who) => {
@@ -1282,8 +1313,10 @@ impl Protocol for SoftPool {
         if seats.iter().any(|seat| seat.resched_owed) {
             coverage.note("a busy adoption owed a reschedule for EL1 to take");
         }
-        if self.seats > 1
+        if self.name == "homed"
+            && s.tasks[0].pc >= 2
             && seats[1].lane == Lane::Parked
+            && !seats[1].kick
             && s.queues[0]
                 .iter()
                 .flatten()
@@ -1291,14 +1324,23 @@ impl Protocol for SoftPool {
         {
             coverage.note("a homed record stayed on its home slot while a peer idled");
         }
-        if self.seats > 1
+        if self.name == "exec-bound"
+            && s.tasks[0].pc >= 3
             && seats[1].lane == Lane::Parked
-            && matches!(seats[0].lane, Lane::Holding | Lane::NeedBorrow)
+            && !seats[1].kick
+            && !matches!(seats[0].lane, Lane::Adopting | Lane::Left)
             && s.queues[0].iter().flatten().any(|&t| {
                 s.tasks[t as usize].executor_bound && s.tasks[t as usize].state == TaskState::Queued
             })
         {
             coverage.note("an executor-bound record stayed with an in-guest victim");
+        }
+        if self.name == "exec-bound"
+            && seats[0].lane == Lane::Adopting
+            && seats[1].task == Some(1)
+            && s.tasks[1].executor_bound
+        {
+            coverage.note("an executor-bound record was stolen once its victim stopped");
         }
         if s.busy_left == 0 && s.tasks.iter().any(|task| task.state == TaskState::Born) {
             coverage.note("a busy adoption requeued its birth");
@@ -1350,6 +1392,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
         "a busy adoption owed a reschedule for EL1 to take",
         "a homed record stayed on its home slot while a peer idled",
         "an executor-bound record stayed with an in-guest victim",
+        "an executor-bound record was stolen once its victim stopped",
     ] {
         assert!(coverage.has(shape), "missing coverage: {shape}");
     }
@@ -1358,7 +1401,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 8] = [18_332, 642, 670, 2_029, 127, 120_723, 8_444, 1_734];
+const STATES: [usize; 8] = [20_064, 644, 672, 2_057, 129, 151_011, 11_506, 44_225];
 
 #[test]
 fn each_soft_pool_mutant_dies_on_its_invariant() {
