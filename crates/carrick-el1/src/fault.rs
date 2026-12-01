@@ -3307,7 +3307,16 @@ mod tests {
             if phase.get() == 0 {
                 let mut held = held_editor.borrow_mut();
                 if held.is_none() {
-                    *held = Some(access.try_exclude_editor(space, MM).unwrap());
+                    *held = Some(
+                        zone.spaces
+                            .try_begin_edit_with_venue(
+                                space,
+                                MM,
+                                NonZeroU64::new(9).unwrap(),
+                                Some(venue),
+                            )
+                            .expect("fixture editor must be available"),
+                    );
                 }
                 record.answer(SettlementDoorbellReply::Editor);
             } else {
@@ -3429,21 +3438,52 @@ mod tests {
                 .pending_fault_selection(MM, VA)
                 .is_none()
         );
-        match outcome1 {
+        let editor_rev = || {
+            use carrick_core_abi::ReleaseTicketPortalExt;
+            use carrick_sched_core::refusal::{Attempt, ContentionSource, Refusal, ReleaseCause};
+            let source = zone
+                .space_entry(NonZeroU64::new(MM).unwrap())
+                .unwrap()
+                .notifications(NonZeroU64::new(1).unwrap())
+                .unwrap();
+            let Err(Refusal::Contended(ticket)) = source.contend(|| {
+                Err::<(), _>(Attempt::<()>::Contended(ReleaseCause::Space(
+                    SpaceWaitCause::Editor,
+                )))
+            }) else {
+                panic!("contended Editor probe must observe live Editor source");
+            };
+            // SAFETY: fixture binds carrier 9 to admitted space MM with incarnation 1.
+            let authority =
+                unsafe { carrick_core_abi::PortalWaitAuthority::from_retained_zone(zone, handle) };
+            ticket.into_portal_wait(&authority).unwrap().revision()
+        };
+        let waited_rev = match outcome1 {
             OwnerFaultSupplyOutcome::Wait(wait) => {
                 assert_eq!(wait.cause(), PortalWaitCause::Editor);
                 assert_eq!(wait.revision(), expected_rev + 1);
+                wait.revision()
             }
             other => panic!("expected OwnerFaultSupplyOutcome::Wait(Editor), got {other:?}"),
-        }
+        };
+        assert_eq!(
+            editor_rev(),
+            waited_rev,
+            "editor source must not advance while SpaceEditor is held"
+        );
 
-        // Entry 2: editor released -> settlement succeeds and reruns.
+        // Entry 2: editor released -> live Editor source advances before settlement reruns.
         phase.set(1);
         drop(
             held_editor
                 .borrow_mut()
                 .take()
                 .expect("editor was held during entry 1"),
+        );
+        assert_eq!(
+            editor_rev(),
+            waited_rev + 1,
+            "dropping SpaceEditor must advance the live Editor wait source"
         );
         let (action2, _outcome2) = dispatch(&mut resolver);
         assert_eq!(action2, Action::Served);
