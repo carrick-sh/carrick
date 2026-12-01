@@ -1844,7 +1844,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             return Err((ObjectWaitError::Changed, operation));
         }
         let previous_expired = rec.object.expired.load(Ordering::Relaxed);
-        let previous_deadline = rec.deadline.load(Ordering::Relaxed);
+        let previous_deadline = rec.deadline().unwrap_or(0);
         rec.object.expired.store(
             match destination {
                 OperationDestination::Guest => 0,
@@ -1953,7 +1953,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
                 }
                 let transfer = self.zone.begin_host_transfer(record, from)?;
                 self.unlink(record.id);
-                rec.handback.store(kind as u32, Ordering::Release);
+                let _ = rec.store_owner_wake(kind, None);
                 self.zone.counters.host_claims[kind as usize].fetch_add(1, Ordering::Relaxed);
                 rec.object.next.store(0, Ordering::Relaxed);
                 // The returned completion receipt owns this detached transfer.
@@ -5338,8 +5338,10 @@ mod host_tests {
         let zone = fixture(true);
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
-        rec.handback
-            .store(Handback::Signal as u32, Ordering::Release);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
         let owner = owner_wake_state(rec);
         assert_eq!(owner.0, Some(Handback::Signal));
         assert!(owner.4, "the owner's park expired");
@@ -5459,6 +5461,236 @@ mod host_tests {
     /// hands the woken record to its host continuation, still with the
     /// owner's wake state, whose native entry resumes the service.
     #[test]
+    fn owner_wake_writer_refuses_non_cancelled_and_deadline_under_service_park() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        // SAFETY: the test owns the switched-in context.
+        assert!(unsafe { rec.take_object_operation() }.is_some());
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, Some(0x5a5a)),
+            crate::OwnerWake::Written
+        );
+        assert_eq!(rec.set_owner_deadline(999), crate::OwnerWake::Written);
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap();
+        }
+        zone.clear_current(SLOT);
+        assert!(rec.service_parked());
+        assert_eq!(
+            rec.store_owner_wake(Handback::Woken, Some(0x1111)),
+            crate::OwnerWake::ServiceParked
+        );
+        assert_eq!(
+            rec.store_owner_wake(Handback::Resumed, Some(0x2222)),
+            crate::OwnerWake::ServiceParked
+        );
+        assert_eq!(rec.set_owner_deadline(0), crate::OwnerWake::ServiceParked);
+        assert_eq!(rec.handback(), Some(Handback::Signal));
+        assert_eq!(rec.result(), 0x5a5a);
+        assert_eq!(rec.deadline(), Some(999));
+        assert_eq!(
+            rec.store_owner_wake(Handback::Cancelled, None),
+            crate::OwnerWake::Written
+        );
+        assert_eq!(rec.handback(), Some(Handback::Cancelled));
+        assert_eq!(rec.result(), 0x5a5a);
+    }
+
+    #[test]
+    fn service_parked_owner_signal_survives_vacate_handback() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        // Clear the owner's object operation so vacate's keep-check cannot
+        // preserve `Signal` via `has_object_operation()`.
+        // SAFETY: the test owns the switched-in context.
+        assert!(unsafe { rec.take_object_operation() }.is_some());
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap();
+        }
+        zone.clear_current(SLOT);
+        let mut effects = crate::WakeEffects::default();
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        assert!(rec.service_parked());
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "waking the service park must keep the owner's Signal before vacate"
+        );
+        let mut drained = 0usize;
+        zone.drain_slot(
+            SLOT,
+            &mut |_, _| {
+                drained += 1;
+            },
+            &OwedPasses::new(),
+        );
+        assert_eq!(drained, 1, "queued service-parked record must be vacated");
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "vacating a service-parked record must keep the owner's Signal"
+        );
+    }
+
+    #[test]
+    fn service_parked_owner_signal_survives_claimed_handback() {
+        let zone = fixture(true);
+        let record = switched_in_expired_operation(&zone);
+        let rec = zone.record(record);
+        let record_ref = zone.record_ref(record);
+        // SAFETY: the test owns the switched-in context.
+        assert!(unsafe { rec.take_object_operation() }.is_some());
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap();
+        }
+        zone.clear_current(SLOT);
+        assert!(rec.service_parked());
+        // Public host-claim path while Parked: non-Cancelled claim defers and keeps Signal.
+        assert_eq!(
+            zone.claim_for_host(
+                record_ref,
+                None,
+                Handback::Control,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            ),
+            crate::HostClaim::Deferred
+        );
+        assert!(rec.host_wanted());
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "public claim_for_host on a parked service-parked record must defer and keep the owner's Signal"
+        );
+        // Wake onto the run queue (`Claim::Queued`): public claim still defers (El1Held) and keeps Signal.
+        let mut effects = crate::WakeEffects::default();
+        {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        }
+        assert_eq!(
+            zone.claim_for_host(
+                record_ref,
+                None,
+                Handback::Control,
+                &SpinForever,
+                &|owned| {
+                    let _ = owned.into_parts();
+                },
+                &OwedPasses::new(),
+            ),
+            crate::HostClaim::El1Held { slot: SLOT }
+        );
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "public claim_for_host on a queued service-parked record must keep the owner's Signal"
+        );
+        // Direct settlement path: settle_claimed_handback itself also refuses non-Cancelled under SERVICE_PARK.
+        rec.settle_claimed_handback(Handback::Control);
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "claiming a service-parked record with a non-Cancelled kind must keep the owner's Signal"
+        );
+        rec.settle_claimed_handback(Handback::Woken);
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Signal),
+            "claiming a service-parked record with Woken must keep the owner's Signal"
+        );
+        rec.settle_claimed_handback(Handback::Cancelled);
+        assert_eq!(
+            rec.handback(),
+            Some(Handback::Cancelled),
+            "Cancelled is the sole wake kind allowed to overwrite under SERVICE_PARK"
+        );
+    }
+
+    #[test]
     fn host_signal_on_a_woken_service_park_waits_for_its_owner() {
         let zone = fixture(true);
         let record = switched_in_expired_operation(&zone);
@@ -5466,8 +5698,10 @@ mod host_tests {
         let record_ref = zone.record_ref(record);
         // The owner's own interrupted wait (G1a's shape): its `Signal` must
         // survive the service and the executor's take.
-        rec.handback
-            .store(Handback::Signal as u32, Ordering::Release);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
         let owner = owner_wake_state(rec);
         let key = ObjectWaitKey::native_service(record_ref).unwrap();
         zone.bind_object_wait(key, &SpinForever, &|owned| {
@@ -5565,8 +5799,10 @@ mod host_tests {
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
         let record_ref = zone.record_ref(record);
-        rec.handback
-            .store(Handback::Signal as u32, Ordering::Release);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Signal, None),
+            crate::OwnerWake::Written
+        );
         let owner = owner_wake_state(rec);
         let key = ObjectWaitKey::native_service(record_ref).unwrap();
         zone.bind_object_wait(key, &SpinForever, &|owned| {
@@ -6013,7 +6249,7 @@ mod host_tests {
         assert_eq!(switched.record, record);
         assert_eq!(switched.result, None);
         // A word no release writes, so an overwritten result is visible.
-        zone.record(record).result.store(0x66, Ordering::Relaxed);
+        zone.record(record).seed_result_for_test(0x66);
         record
     }
 
@@ -6058,7 +6294,7 @@ mod host_tests {
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
         let before = retained_state(rec);
-        let deadline = rec.deadline.load(Ordering::Relaxed);
+        let deadline = rec.deadline();
         park_retained(&zone, 2, record).unwrap();
         assert!(matches!(rec.claim(), Claim::Parked { .. }));
         assert_eq!(
@@ -6066,7 +6302,7 @@ mod host_tests {
             None,
             "no timer for a retained park"
         );
-        assert_eq!(rec.deadline.load(Ordering::Relaxed), deadline);
+        assert_eq!(rec.deadline(), deadline);
         assert!(rec.object.retained_wait());
         assert_eq!(
             notify(&zone, 1).0.visited,
@@ -6095,9 +6331,10 @@ mod host_tests {
         let rec = zone.record(record);
         // SAFETY: the test owns the switched-in context.
         assert!(unsafe { rec.take_object_operation() }.is_some());
-        rec.result.store(0x55, Ordering::Relaxed);
-        rec.handback
-            .store(Handback::Woken as u32, Ordering::Release);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Woken, Some(0x55)),
+            crate::OwnerWake::Written
+        );
         park_retained(&zone, 2, record).unwrap();
         let guard = zone
             .object_wait(key(2), &SpinForever, &|owned| {
@@ -6163,8 +6400,10 @@ mod host_tests {
         let rec = zone.record(record);
         // SAFETY: the test owns the switched-in context.
         assert!(unsafe { rec.take_object_operation() }.is_some());
-        rec.handback
-            .store(Handback::Woken as u32, Ordering::Release);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Woken, None),
+            crate::OwnerWake::Written
+        );
         park_retained(&zone, 2, record).unwrap();
         assert_eq!(
             zone.claim_for_host(

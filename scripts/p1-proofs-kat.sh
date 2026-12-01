@@ -1,5 +1,5 @@
 #!/bin/bash
-# Known-answer runs (#3368 P1) for scripts/p1-guard.py and scripts/p1-inventory.py.
+# Known-answer runs (#3368 P1) for scripts/p1-guard.py.
 set -u
 R=$(git rev-parse --show-toplevel)
 D=${P1_KAT_DIR:-${TMPDIR:-/tmp}/p1-proofs-kat}
@@ -43,19 +43,6 @@ echo "guard-seeded $rc (want 1)" >> "$S"
 for want in "FAIL exec_entry_cancels_parked_anonymous_edit_without_effects" "FAIL refused_exec_preparation_is_cancelled_exactly_once" "FAIL host_contended_service_park"; do
   grep -q "$want" "$D/guard-seeded.log" && echo "  found: $want" >> "$S" || echo "  MISSING: $want" >> "$S"
 done
-# 3. Inventory, unmutated PASS; seeded new handback store FAIL naming it.
-python3 scripts/p1-inventory.py --check scripts/p1-inventory.expected > "$D/inv-clean.log" 2>&1; echo "inventory-clean $? (want 0)" >> "$S"
-(
-  cd "$WT"
-  python3 - <<'EOF'
-p = "crates/carrick-sched-core/src/lib.rs"
-s = open(p).read()
-s += "\n#[allow(dead_code)]\nfn seeded_writer<C: Copy + Send + Sync + zerocopy::FromZeros>(rec: &ZoneRecord<C>) {\n    rec.handback\n        .store(0, Ordering::Release);\n}\n"
-open(p, "w").write(s)
-EOF
-  python3 "$R/scripts/p1-inventory.py" --check "$R/scripts/p1-inventory.expected" > "$D/inv-seeded.log" 2>&1; echo "inventory-seeded $? (want 1)" >> "$S"
-)
-grep -q "NEW  handback_store.*seeded_writer" "$D/inv-seeded.log" && echo "  found: seeded_writer" >> "$S" || echo "  MISSING: seeded_writer" >> "$S"
 git worktree remove --force "$WT"
 cat "$S"
 # Every step must give its wanted status, and every seeded case must be named.

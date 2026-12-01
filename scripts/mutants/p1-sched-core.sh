@@ -30,7 +30,7 @@ EOF
     echo "mutant $1 SURVIVED-or-INVALID rc=$rc" >> $S
   fi
 }
-mutant WakeWritesOwnerHandback $F "if rec.end_retained_wait() || rec.service_parked() {" "if rec.end_retained_wait() {" \
+mutant WakeWritesOwnerHandback $F "if self.service_parked() && raw_handback != Handback::Cancelled as u32 {" "if false && raw_handback != Handback::Cancelled as u32 {" \
   $W::host_signal_on_a_woken_service_park_waits_for_its_owner "left: \(Some\(Resumed\)"
 mutant NativeEntryMissesServicePark $F "        if self.service_parked() {
             return true;
@@ -51,10 +51,8 @@ mutant HostClaimTakesServicePark-Parked $F "                    // \`Cancelled\`
                     if rec.service_parked() && kind != Handback::Cancelled {" "                    // \`Cancelled\` transfers it (\`HostCancel\`).
                     if false && kind != Handback::Cancelled {" \
   $W::host_signal_on_a_woken_service_park_waits_for_its_owner "left: Claimed"
-mutant ExecutorWritesOwnerHandback $F "                } else if !rec.service_parked()
-                    && !matches!" "                } else if true
-                    && !matches!" \
-  $W::host_signal_on_a_woken_service_park_waits_for_its_owner "left: \(Some\(Woken\)"
+mutant ExecutorWritesOwnerHandback $F "if self.service_parked() && raw_handback != Handback::Cancelled as u32 {" "if false && raw_handback != Handback::Cancelled as u32 {" \
+  $W::service_parked_owner_signal_survives_vacate_handback "left: Some\(Woken\)"
 mutant CancelReaderMissesService $F "            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 continue;" "            if !rec.is_cancelled() || rec.has_adapter_operation() {
                 continue;" \
@@ -80,7 +78,7 @@ mutant OwnerWakeIgnoresServicePark $OW "            || rec.service_parked()
 mutant HeldClaimWritesOwner $F "                    // model's \`HostClaim\`). Only \`Cancelled\` transfers it.
                     if rec.service_parked() && kind != Handback::Cancelled {" "                    // model's \`HostClaim\`). Only \`Cancelled\` transfers it.
                     if false && kind != Handback::Cancelled {" \
-  $W::host_claim_on_a_held_service_park_waits_for_its_owner "a host claim on a held service park wrote the owner's wake state"
+  $W::host_claim_on_a_held_service_park_waits_for_its_owner "left: Claimed|a host claim on a held service park wrote the owner's wake state"
 git diff --stat >> $S
 cat $S
 if grep -q "SURVIVED\|^fmt [1-9]\|^clippy [1-9]\|^sched-core-lib [1-9]" $S; then echo "MUTANTS FAIL"; exit 1; fi

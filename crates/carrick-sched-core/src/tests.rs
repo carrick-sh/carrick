@@ -6137,10 +6137,7 @@ fn a_futex_interruption_takes_no_slot_or_timer_lock_under_its_bucket() {
         zone.record(timed).claim(),
         Claim::Queued { slot: SLOT, .. }
     ));
-    assert_eq!(
-        zone.record(timed).result.load(Ordering::Relaxed),
-        (-4i64) as u64
-    );
+    assert_eq!(zone.record(timed).result(), (-4i64) as u64);
     assert_eq!(zone.timer_deadline(SLOT), None, "the park's timer is gone");
     assert_placed_after_bucket(taken, 1, 1);
 }
@@ -6352,10 +6349,7 @@ fn a_timer_expiry_a_host_claim_overtakes_hands_the_thread_to_the_host() {
     zone.take_completion_handbacks(&HostWait, &mut |r| handed.push(r.id));
     assert_eq!(handed, [timed], "the host boundary hands it over once");
     assert_eq!(zone.record(timed).claim(), Claim::Host { seq });
-    assert_eq!(
-        zone.record(timed).result.load(Ordering::Relaxed),
-        0xdead_beef
-    );
+    assert_eq!(zone.record(timed).result(), 0xdead_beef);
 }
 
 /// #3191, the delivery window: a wake collected under its bucket keeps the
@@ -6455,7 +6449,7 @@ fn assert_overtaken_handed_over(
     assert_eq!(handed, [record], "the hand-off hands it over once");
     assert_eq!(zone.record(record).claim(), Claim::Host { seq });
     assert_eq!(zone.record(record).handback(), Some(Handback::Woken));
-    assert_eq!(zone.record(record).result.load(Ordering::Relaxed), result);
+    assert_eq!(zone.record(record).result(), result);
 }
 
 /// An EL1 futex wake ([`ZoneTables::wake_placed`]) that a host claim of
@@ -6465,7 +6459,7 @@ fn overtaken_el1_wake(kind: Handback) {
     enter(&zone, SLOT, 0);
     let parked = el1_park(&zone, SLOT, 1, 0x4000, 500);
     let seq = zone.record(parked).claim().seq();
-    zone.record(parked).result.store(0x5a5a, Ordering::Relaxed);
+    zone.record(parked).seed_result_for_test(0x5a5a);
     let (woken, effects) = overtake_delivery(&zone, parked, SLOT, kind, || {
         let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x4000), &crate::ShortLockSpin);
         let mut effects = WakeEffects::default();
@@ -6504,7 +6498,7 @@ fn overtaken_host_wake(kind: Handback) {
     enter(&zone, OTHER, 1);
     let parked = el1_park(&zone, OTHER, 1, 0x4000, 500);
     let seq = zone.record(parked).claim().seq();
-    zone.record(parked).result.store(0x5a5a, Ordering::Relaxed);
+    zone.record(parked).seed_result_for_test(0x5a5a);
     let (woken, handed, placed) = overtake_delivery(&zone, parked, OTHER, kind, || {
         host_wake(&zone, 0x4000, 1, true)
     });
