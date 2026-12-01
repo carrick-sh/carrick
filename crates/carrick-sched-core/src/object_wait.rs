@@ -1978,7 +1978,6 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     /// own cell carries why it woke. A park that already ended returns
     /// `None`, and `passes` collects what the claim owes idle scans, as for
     /// [`Self::wake_owner_operation`].
-    #[cfg(test)]
     pub fn has_parked_service_link(&self, link: ServiceLink) -> bool {
         link.queue == self.key
             && self.zone.live(link.record).is_some_and(|rec| {
