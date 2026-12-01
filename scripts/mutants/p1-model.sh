@@ -52,12 +52,17 @@ for line in open(sys.argv[1]):
 PY
 }
 
-run1() { # bin, log, test
+run1() { # bin, log, test-or-suffix
   echo "=== $3" >> "$2"
-  local out rc=0
-  out=$("$1" "$3" --exact --test-threads=1 2>&1) || rc=1
+  local exact out rc=0
+  exact=$("$1" --list 2>/dev/null | sed -n 's/: test$//p' | grep -E "(^|::)${3}$" || true)
+  if [ -z "$exact" ] || [ "$(printf '%s\n' "$exact" | wc -l)" -ne 1 ]; then
+    echo "NO-TEST $3 (matches: $exact)" >> "$2"
+    return 2
+  fi
+  out=$("$1" "$exact" --exact --test-threads=1 2>&1) || rc=1
   printf '%s\n' "$out" >> "$2"
-  if printf '%s' "$out" | grep -q "running 0 tests"; then echo "NO-TEST $3" >> "$2"; rc=2; fi
+  if printf '%s' "$out" | grep -q "running 0 tests"; then echo "NO-TEST $exact" >> "$2"; rc=2; fi
   return $rc
 }
 
@@ -65,17 +70,22 @@ run1() { # bin, log, test
 run() {
   local log=$1; shift
   : > "$log"
-  local rc=0 t r n
+  local rc=0 t r n matched sr
   for t in "$@"; do
     case "$t" in
       s:*) run1 "$SCHED_BIN" "$log" "${t#s:}"; r=$? ;;
-      L:*) r=2
+      L:*) r=0
+           matched=0
            for n in $("$EL1_BIN" --list 2>/dev/null | sed -n 's/: test$//p' | grep -- "${t#L:}"); do
-             [ "$r" = 2 ] && r=0
+             matched=1
              run1 "$EL1_BIN" "$log" "$n"
              sr=$?
-             [ $sr -gt $r ] && r=$sr
-           done ;;
+             [ "$sr" -gt "$r" ] && r=$sr
+           done
+           if [ "$matched" = 0 ]; then
+             echo "NO-TEST $t" >> "$log"
+             r=2
+           fi ;;
       *) run1 "$EL1_BIN" "$log" "$t"; r=$? ;;
     esac
     [ "$r" -gt "$rc" ] && rc=$r
