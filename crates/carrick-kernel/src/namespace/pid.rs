@@ -748,10 +748,7 @@ pub fn init_handles(signum: i32) -> bool {
 /// (init never gets the default action for an unhandled signal). The caller
 /// supplies the "is there a handler" check (the dispatcher's own handler table).
 pub fn is_init_protected_default_signal(signum: i32) -> bool {
-    if signum == 9 || signum == 19 {
-        return false;
-    }
-    is_default_lethal(signum)
+    carrick_signal_core::policy::is_init_protected_default_signal(signum)
 }
 
 /// The signals whose default action terminates the process and which pid-1 is

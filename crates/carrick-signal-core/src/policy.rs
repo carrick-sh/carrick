@@ -482,6 +482,39 @@ impl ExecPastNoReturn {
     }
 }
 
+/// Returns `true` when `signum` is a default-lethal signal from which namespace
+/// init (PID 1) is protected when its disposition is `SIG_DFL` (`pid_namespaces(7)`).
+#[must_use]
+pub const fn is_init_protected_default_signal(signum: i32) -> bool {
+    if signum == 9 || signum == 19 {
+        return false;
+    }
+    matches!(
+        signum,
+        1 | 2
+            | 3
+            | 4
+            | 5
+            | 6
+            | 7
+            | 8
+            | 10
+            | 11
+            | 12
+            | 13
+            | 14
+            | 15
+            | 16
+            | 24
+            | 25
+            | 26
+            | 27
+            | 29
+            | 30
+            | 31
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

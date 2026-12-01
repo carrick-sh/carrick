@@ -3390,6 +3390,15 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             carrick_signal_core::SignalSet::from_bits(member.control.blocked().0),
         );
         let action = signals.action(event.signal());
+        if row.metadata().namespace_pid == 1
+            && action.disposition == carrick_signal_core::policy::Disposition::Default
+            && event.source() != carrick_el1_abi::ExternalSignalSource::HostFault
+            && carrick_signal_core::policy::is_init_protected_default_signal(
+                event.signal().number(),
+            )
+        {
+            return Ok(false);
+        }
         let reserve_for_claimed_member = claimed_by_member
             && !blocked.contains(event.signal())
             && carrick_signal_core::policy::action_interrupts_wait(event.signal(), action);

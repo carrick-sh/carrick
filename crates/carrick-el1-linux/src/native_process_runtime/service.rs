@@ -1568,6 +1568,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// operation the delivery held while its frame copy was parked. A record
     /// that cannot take it back is broken custody (`Stale`).
     #[inline(never)]
+    pub(crate) fn is_namespace_init(&self) -> bool {
+        let graph = self.runtime.graph.lock();
+        graph
+            .owner
+            .task(self.key)
+            .is_ok_and(|task| task.metadata().namespace_pid == 1)
+    }
+
     pub(crate) fn take_pending_signal_delivery(
         &mut self,
     ) -> Result<Option<Box<PendingSignalDelivery>>, NativeProcessError> {
