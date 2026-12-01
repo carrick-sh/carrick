@@ -28,9 +28,10 @@
 //!   `Kernel::adopt_born_thread_at_first_entry`, then `try_take`. A
 //!   cancelled birth (`is_cancelled`) is released, never run. A busy
 //!   adoption releases its custody (`release_first_entry_activation`),
-//!   puts the birth back on its queue, and sets `resched_owed` (`owe_resched`)
-//!   on `s` and any idle peer; `TakeResched(slot)` (`take_resched`) then
-//!   consumes `slot`'s own flag and arms `slot`'s own reschedule SGI (#3420).
+//!   re-places the birth (`place_first_entry`: home slot if homed, else an
+//!   idle peer if available, else `s`) and sets `resched_owed` (`owe_resched`)
+//!   on that selected destination; `TakeResched(dest)` (`take_resched`) then
+//!   consumes `dest`'s own flag and arms `dest`'s own reschedule SGI (#3420).
 //!
 //! **Composition with [`crate::soft_smp`] (#3420).** `soft_smp` owns S1's
 //! stage-2 borrow/exclusive/cache-invalidation rules (`exclusive-progress`,
@@ -597,7 +598,8 @@ impl SoftPool {
         Ok(())
     }
 
-    /// Queue `task` on its home slot, then send the reschedule.
+    /// Queue `task` on its `last_slot` (home slot when homed) and send the
+    /// reschedule SGI when `resched` is true.
     fn enqueue(
         &self,
         s: &mut World,
@@ -801,7 +803,11 @@ impl SoftPool {
                 Lane::NeedBorrow => out.push(Act::Acquire(who)),
                 Lane::Adopting => {
                     out.push(Act::Adopt(who));
-                    if s.busy_left > 0 {
+                    if s.busy_left > 0
+                        && s.seats[who]
+                            .task
+                            .is_some_and(|t| !s.tasks[t as usize].executor_bound)
+                    {
                         out.push(Act::AdoptBusy(who));
                     }
                 }
@@ -843,9 +849,13 @@ impl SoftPool {
                     match seat.task {
                         None if s.carrier != Carrier::Open => out.push(Act::Leave(who)),
                         None => {
-                            let head = self.find_pickable(s, who).map(|(_, _, task)| task);
+                            let head = self.find_pickable(s, who);
                             out.push(match head {
-                                Some(task) if s.tasks[task as usize].state == TaskState::Born => {
+                                Some((slot, _, task))
+                                    if s.tasks[task as usize].state == TaskState::Born
+                                        || (slot == who
+                                            && s.tasks[task as usize].executor_bound) =>
+                                {
                                     Act::PickAdopt(who)
                                 }
                                 Some(_) => Act::PickRun(who),
@@ -941,6 +951,16 @@ impl SoftPool {
                 }
                 let (slot, idx, _) = self.find_pickable(s, who).expect("a pickable task");
                 let task = Self::remove_at(s, slot, idx);
+                if slot != who && s.tasks[task as usize].executor_bound {
+                    // Production `steal_from` queues a rescued `needs_executor`
+                    // record onto the thief's queue and returns `None`; the
+                    // thief then exits to host service (`PickAdopt`) on its
+                    // next pick rather than installing it directly.
+                    s.tasks[task as usize].last_slot = who as u8;
+                    Self::push(s, who, task);
+                    s.seats[who].ran = true;
+                    return Ok(Class::Done);
+                }
                 s.tasks[task as usize].state = TaskState::Held;
                 s.seats[who].task = Some(task);
                 s.seats[who].ran = true;
@@ -972,6 +992,8 @@ impl SoftPool {
                 if s.tasks[task as usize].cancelled && !mutant::is(Mutant::AdoptAfterTerminal) {
                     s.tasks[task as usize].state = TaskState::Cancelled;
                     s.seats[who].task = None;
+                } else {
+                    s.tasks[task as usize].executor_bound = false;
                 }
                 Self::want_borrow(s, who);
                 Class::Done
@@ -982,20 +1004,25 @@ impl SoftPool {
                 if s.tasks[task as usize].cancelled {
                     s.tasks[task as usize].state = TaskState::Cancelled;
                 } else if !mutant::is(Mutant::AdoptionReleasesWithoutRequeue) {
-                    // Keep homed tasks on their home slot; otherwise requeue on `who`.
-                    if s.tasks[task as usize].homed.is_none() {
-                        s.tasks[task as usize].last_slot = who as u8;
-                    }
-                    // Two-step production path (#3420): host requeues and sets
-                    // `owe_resched`; EL1 / run loop takes it via `TakeResched`.
+                    // Two-step production path (#3420): unsuccessful adoption
+                    // releases custody (`release_first_entry_activation`),
+                    // `place_first_entry` selects one destination slot (home
+                    // if homed, else an idle peer if available, else `who`),
+                    // queues the birth there, and owes that single destination
+                    // `owe_resched(dest)` for `TakeResched(dest)` to consume.
+                    let dest = if let Some(home) = s.tasks[task as usize].homed {
+                        home as usize
+                    } else if let Some(idle) =
+                        (0..self.seats).find(|&other| other != who && s.seats[other].idle)
+                    {
+                        idle
+                    } else {
+                        who
+                    };
+                    s.tasks[task as usize].last_slot = dest as u8;
                     self.enqueue(s, who, task, TaskState::Born, false, ledger)?;
                     if !mutant::is(Mutant::AdoptBusyDropsResched) {
-                        s.seats[who].resched_owed = true;
-                        for other in 0..self.seats {
-                            if other != who && s.seats[other].idle {
-                                s.seats[other].resched_owed = true;
-                            }
-                        }
+                        s.seats[dest].resched_owed = true;
                     }
                 }
                 Self::want_borrow(s, who);
@@ -1337,6 +1364,7 @@ impl Protocol for SoftPool {
         }
         if self.name == "exec-bound"
             && seats[0].lane == Lane::Adopting
+            && seats[1].lane == Lane::Adopting
             && seats[1].task == Some(1)
             && s.tasks[1].executor_bound
         {
@@ -1401,7 +1429,7 @@ fn the_soft_pool_protocol_is_live_on_every_instance_and_covers_its_shapes() {
 
 /// The correct protocol's distinct states per instance (in [`INSTANCES`]
 /// order), closed. A pin: a change that moves it must say why.
-const STATES: [usize; 8] = [20_064, 644, 672, 2_057, 129, 151_011, 11_506, 44_225];
+const STATES: [usize; 8] = [19_710, 644, 672, 2_057, 129, 146_536, 5_933, 48_110];
 
 #[test]
 fn each_soft_pool_mutant_dies_on_its_invariant() {
