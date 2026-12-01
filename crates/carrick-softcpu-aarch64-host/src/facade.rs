@@ -935,6 +935,11 @@ impl SoftStage2 {
     }
 
     /// Allocate and map a demand-paged anonymous stage-2 window `[gpa, gpa + len)`.
+    pub(crate) fn has_mapped_frame(&self, frame: FrameGpa) -> bool {
+        self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)
+            .is_some()
+    }
+
     pub fn map_owned_anonymous(
         &mut self,
         gpa: u64,
