@@ -511,6 +511,52 @@ impl ExecFilesystem {
             None => {}
         }
 
+        if let Some(mount) = self.mounts.resolve(path) {
+            match mount.vfs.open(
+                &mount.full_path,
+                carrick_vfs::vfs::OpenFlags {
+                    read: true,
+                    ..Default::default()
+                },
+                &carrick_vfs::vfs::OpenContext::default(),
+            ) {
+                Ok(carrick_vfs::vfs::VfsHandle::HostFd { host_fd, .. }) => {
+                    let file =
+                        unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(host_fd) };
+                    return ExecSource::host(file, path.to_owned());
+                }
+                Ok(_) => {}
+                Err(err) if err != carrick_abi::LINUX_ENOSYS => {
+                    let code =
+                        if err == carrick_abi::LINUX_EACCES || err == carrick_abi::LINUX_EPERM {
+                            libc::EACCES
+                        } else {
+                            libc::ENOENT
+                        };
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                Err(_) => {}
+            }
+            if let (Ok(metadata), Ok(bytes)) = (
+                mount.vfs.lookup(&mount.full_path),
+                mount.vfs.read_file(&mount.full_path),
+            ) {
+                let mut source = ExecSource::shared(
+                    bytes.into(),
+                    carrick_vfs::fs_backend::fresh_file_object_id(),
+                    path.to_owned(),
+                    metadata.mode,
+                    carrick_abi::NsUid::new(metadata.uid),
+                    carrick_abi::NsGid::new(metadata.gid),
+                );
+                if let Some(real) = mount.vfs.real_stat(&mount.full_path, true) {
+                    source = source.with_stat_inode(real.ino);
+                }
+                return Ok(source);
+            }
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        }
+
         if let Some(rootfs) = self.rootfs.rootfs.as_ref() {
             if let Some(file) = rootfs.open_file_readonly(path) {
                 return ExecSource::host(file, path.to_owned());
@@ -528,26 +574,6 @@ impl ExecFilesystem {
                     carrick_abi::NsGid::ROOT,
                 ));
             }
-        }
-
-        if let Some((bytes, metadata, real_stat)) = self.mounts.resolve(path).and_then(|mount| {
-            let metadata = mount.vfs.lookup(&mount.full_path).ok()?;
-            let bytes = mount.vfs.read_file(&mount.full_path).ok()?;
-            let real_stat = mount.vfs.real_stat(&mount.full_path, true);
-            Some((bytes, metadata, real_stat))
-        }) {
-            let mut source = ExecSource::shared(
-                bytes.into(),
-                carrick_vfs::fs_backend::fresh_file_object_id(),
-                path.to_owned(),
-                metadata.mode,
-                carrick_abi::NsUid::new(metadata.uid),
-                carrick_abi::NsGid::new(metadata.gid),
-            );
-            if let Some(real) = real_stat {
-                source = source.with_stat_inode(real.ino);
-            }
-            return Ok(source);
         }
 
         Err(std::io::Error::from_raw_os_error(libc::ENOENT))

@@ -2030,7 +2030,7 @@ impl SyscallDispatcher {
     /// and carrick reported ENOENT. `None` when nothing moved, so the caller
     /// does not repeat an identical lookup.
     fn exec_symlink_resolved(&self, path: &str) -> Option<String> {
-        let resolved = self.canonicalize_following(path).ok()?;
+        let resolved = self.fs_view().canonicalize_full_path(path).ok()?;
         (resolved != path).then_some(resolved)
     }
 

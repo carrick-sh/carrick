@@ -581,7 +581,7 @@ where
                 // /proc/self/cmdline survives Rosetta's argv-skip.
                 needs_at_base = redirect.target_is_dynamic;
                 main_image_path = carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER;
-                main_image_identity = None;
+                main_image_identity = carrick_kernel::dispatch::rosetta::rosetta_file_identity();
                 dispatcher.enter_binfmt(&redirect.argv);
                 (redirect.interpreter_bytes, redirect.argv)
             }

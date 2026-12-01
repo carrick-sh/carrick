@@ -143,7 +143,14 @@ impl HostBackingCustody {
                 ..
             } => (
                 file.checked_add(identity.offset().checked_sub(*backing)?)?,
-                image_files.get(&record.label).copied(),
+                image_files.get(&record.label).copied().or_else(|| {
+                    (!record.label.is_empty() && !record.label.starts_with(91 as char)).then(|| {
+                        carrick_vfs::InodeIdentity::new(
+                            carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                            crate::dispatch::inode_for_path(std::path::Path::new(&record.label)),
+                        )
+                    })
+                }),
             ),
             PrivateFileBacking::Description(reference) => {
                 (identity.offset(), reference.description().file_identity())

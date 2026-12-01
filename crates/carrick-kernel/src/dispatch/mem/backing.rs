@@ -114,6 +114,7 @@ pub struct MremapMappingMetadata {
 pub struct DynamicMappingSemantics {
     pub(crate) file_page_offset: Option<u64>,
     pub(crate) droppable: bool,
+    pub(crate) file_identity: Option<carrick_vfs::InodeIdentity>,
     pub(crate) semantic_vmas: Option<Vec<SemanticVma>>,
 }
 
@@ -1515,6 +1516,7 @@ impl<'a> MemView<'a> {
             sharing,
             path,
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -1534,6 +1536,7 @@ impl<'a> MemView<'a> {
         let DynamicMappingSemantics {
             file_page_offset,
             droppable,
+            file_identity,
             semantic_vmas,
         } = semantics;
         let Some(end) = start.checked_add(len) else {
@@ -1551,7 +1554,7 @@ impl<'a> MemView<'a> {
                 end,
                 file_page_offset,
                 path: path.clone(),
-                file_identity: None,
+                file_identity,
             });
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
@@ -1620,6 +1623,7 @@ impl<'a> MemView<'a> {
             source.sharing,
             source.path.clone(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: source.file_page_offset,
                 droppable: source.droppable,
                 semantic_vmas: Some(semantic_vmas),

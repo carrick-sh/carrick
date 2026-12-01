@@ -1170,7 +1170,18 @@ pub(crate) fn semantic_vmas_from_boot_regions(
                 path: file_mapping
                     .map_or_else(|| region.path.clone(), |mapping| mapping.path.clone()),
                 file_page_offset,
-                file_identity: file_mapping.and_then(|mapping| mapping.file_identity),
+                file_identity: file_mapping
+                    .and_then(|mapping| mapping.file_identity)
+                    .or_else(|| {
+                        let row_path = file_mapping
+                            .map_or(region.path.as_str(), |mapping| mapping.path.as_str());
+                        (!row_path.is_empty() && !row_path.starts_with(91 as char)).then(|| {
+                            carrick_vfs::InodeIdentity::new(
+                                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                                crate::dispatch::inode_for_path(std::path::Path::new(row_path)),
+                            )
+                        })
+                    }),
             });
         }
     }

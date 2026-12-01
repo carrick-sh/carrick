@@ -1493,6 +1493,7 @@ impl<'a> MemView<'a> {
                         ProcMapSharing::Shared,
                         String::new(),
                         DynamicMappingSemantics {
+                            file_identity: None,
                             file_page_offset: None,
                             droppable: map_flags.contains(LinuxMmapFlags::DROPPABLE),
                             semantic_vmas: None,
@@ -1814,6 +1815,7 @@ impl<'a> MemView<'a> {
                     map_sharing.proc_map_sharing(),
                     String::new(),
                     DynamicMappingSemantics {
+                        file_identity: None,
                         file_page_offset: None,
                         droppable: map_flags.contains(LinuxMmapFlags::DROPPABLE),
                         semantic_vmas: None,
@@ -1950,6 +1952,7 @@ impl<'a> MemView<'a> {
                     map_sharing.proc_map_sharing(),
                     String::new(),
                     DynamicMappingSemantics {
+                        file_identity: None,
                         file_page_offset: None,
                         droppable: map_flags.contains(LinuxMmapFlags::DROPPABLE),
                         semantic_vmas: None,
@@ -2695,6 +2698,9 @@ impl<'a> MemView<'a> {
                 DynamicMappingSemantics {
                     file_page_offset,
                     droppable: map_flags.contains(LinuxMmapFlags::DROPPABLE),
+                    file_identity: file_mapping_reference
+                        .as_ref()
+                        .and_then(|desc| desc.description().file_identity()),
                     semantic_vmas: None,
                 },
             );
@@ -3280,6 +3286,7 @@ impl<'a> MemView<'a> {
                     source_metadata.sharing,
                     source_metadata.path.clone(),
                     DynamicMappingSemantics {
+                        file_identity: semantic_vmas.first().and_then(|v| v.file_identity),
                         file_page_offset,
                         droppable: source_metadata.droppable,
                         semantic_vmas: Some(semantic_vmas),

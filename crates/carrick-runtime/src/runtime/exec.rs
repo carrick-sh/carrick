@@ -941,7 +941,7 @@ pub(crate) fn load_execve_image<'a>(
                             redirect.interpreter_bytes,
                             redirect.argv,
                             carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER,
-                            None,
+                            carrick_kernel::dispatch::rosetta::rosetta_file_identity(),
                         )
                     }
                     Some(Err(errno)) => return Err(errno),

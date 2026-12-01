@@ -1408,7 +1408,7 @@ impl<'a> FsView<'a> {
     }
 
     fn exec_symlink_resolved(&self, path: &str) -> Option<String> {
-        let resolved = self.canonicalize_following(path).ok()?;
+        let resolved = self.canonicalize_full_path(path).ok()?;
         (resolved != path).then_some(resolved)
     }
 

@@ -11654,3 +11654,122 @@ fn delegated_host_mmap_fails_stale_when_its_carrier_generation_is_gone_at_map() 
     let table: &SharedReservations = &root.carrier.table;
     assert_eq!(table.storage_generation(), 0);
 }
+
+#[test]
+fn proc_maps_host_eager_mmap_publishes_file_identity() {
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    use std::os::unix::fs::MetadataExt;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const BUFFER: u64 = 0x10000;
+
+    let (mut dispatcher, _stack_row) = proc_maps_image_for_witness();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mapped_file = dir.path().join("eager.bin");
+    std::fs::write(&mapped_file, vec![0x33; PAGE as usize]).expect("write mapped_file");
+    let expected_ino = std::fs::metadata(&mapped_file).unwrap().ino();
+    dispatcher.register_mount(
+        "/eager",
+        Box::new(carrick_vfs::BindVfs::new("/eager", dir.path(), true)),
+    );
+
+    const SYS_MMAP: u64 = 222;
+    const LINUX_MAP_FIXED: u64 = 0x10;
+    let mut memory = CountingMmapMemory::new(BUFFER, (PAGE * 2) as usize);
+    let path = b"/eager/eager.bin\0";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    ));
+    assert!(fd >= 0, "openat failed: {fd}");
+    let target = BUFFER + PAGE;
+    let mapped = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_MMAP,
+        [
+            target,
+            PAGE,
+            LINUX_PROT_READ,
+            LINUX_MAP_PRIVATE | LINUX_MAP_FIXED,
+            fd as u64,
+            0,
+        ],
+    )) as u64;
+    assert_eq!(mapped, target);
+    assert_eq!(
+        returned(call(
+            &mut dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd as u64, 0, 0, 0, 0, 0],
+        )),
+        0
+    );
+
+    let rows = read_proc_maps_rows(&mut dispatcher);
+    let mmap_prefix = format!("{target:08x}-{:08x}", target + PAGE);
+    let mmap_row = rows
+        .iter()
+        .find(|row| row.starts_with(&mmap_prefix))
+        .expect("host-eager mmap row");
+    assert!(
+        mmap_row.contains(&format!(" {expected_ino} /eager/eager.bin")),
+        "host-eager mmap must publish file inode {expected_ino}: {mmap_row}"
+    );
+}
+
+#[test]
+fn proc_maps_named_image_row_without_explicit_identity_matches_host_backing() {
+    use crate::core_dump::FileMapping;
+    use crate::dispatch::mem::backing::PrivateFileBacking;
+    use crate::dispatch::mem::host_backing::HostBackingCustody;
+    use crate::dispatch::mem::vma::semantic_vmas_from_boot_regions;
+    use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
+    use std::collections::BTreeMap;
+
+    let path = "/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta";
+    let region = ProcMapsEntry {
+        start: 0x400000,
+        end: 0x401000,
+        read: true,
+        write: false,
+        execute: true,
+        sharing: ProcMapSharing::Private,
+        path: path.into(),
+    };
+    let mapping = FileMapping {
+        start: 0x400000,
+        end: 0x401000,
+        file_page_offset: 0,
+        path: path.into(),
+        file_identity: None,
+    };
+    let vmas = semantic_vmas_from_boot_regions(
+        &[region],
+        &[mapping],
+        carrick_mem::memory::MemoryLayout::hvf_default(),
+        0,
+    );
+    let vma_id = vmas.iter().next().unwrap().file_identity;
+
+    let custody = std::sync::Arc::new(HostBackingCustody::default());
+    let lease = custody
+        .retain_labeled_source(
+            PrivateFileBacking::LoadedImage {
+                bytes: std::sync::Arc::new(vec![0u8; 4096]),
+                file_position: (0, 0),
+                initialized_offset: 0,
+            },
+            path.into(),
+        )
+        .unwrap();
+    let (_label, _off, backing_id) = custody
+        .file_label_offset_and_identity(lease.identity(0), &BTreeMap::new())
+        .unwrap();
+    assert!(vma_id.is_some(), "named image row must not render 00:00 0");
+    assert_eq!(vma_id, backing_id);
+}

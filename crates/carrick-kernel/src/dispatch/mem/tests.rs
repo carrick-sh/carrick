@@ -4275,6 +4275,7 @@ fn adjacent_compatible_anonymous_dynamic_mappings_coalesce() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: true,
             semantic_vmas: None,
@@ -6454,6 +6455,7 @@ fn next_mmap_address_allocates_large_vmas_in_canonical_high_va_space() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
@@ -6505,6 +6507,7 @@ fn x86_mmap_crowded_lower_half_refuses_noncanonical_gap() {
             ProcMapSharing::Private,
             String::new(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -6588,6 +6591,7 @@ fn x86_mmap_last_lower_half_gap_and_invalid_hint() {
             ProcMapSharing::Private,
             String::new(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -6758,6 +6762,7 @@ fn next_mmap_address_canonical_high_va_hint_and_gap_search() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
@@ -6779,6 +6784,7 @@ fn next_mmap_address_canonical_high_va_hint_and_gap_search() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
