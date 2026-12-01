@@ -4,18 +4,21 @@
 #   M2: SoftMemory::fetch routes to read, bypassing stage-2 execute permission.
 #   M3: SoftMemory::map_zero drops the has_mapped_frame idempotency guard.
 #   M4: memory.rs constructs a second ExtentTable::new().
+#   M5: SoftStage2::inline_ram drops read-frame page alignment check.
+#   M6: SoftMemory::write routes to write_gpa_bytes, bypassing stage-2 write permission.
 set -uo pipefail
 repo=$(git rev-parse --show-toplevel) || exit 2
 base_sha=$(git -C "$repo" rev-parse HEAD) || exit 2
 mem=$repo/crates/carrick-softcpu-aarch64-host/src/memory.rs
+fac=$repo/crates/carrick-softcpu-aarch64-host/src/facade.rs
 out=${MUTANT_OUT:-$repo/target/mutants-2683}
 mkdir -p "$out"
-dirty=$(git -C "$repo" status --porcelain -- "$mem") || exit 2
+dirty=$(git -C "$repo" status --porcelain -- "$mem" "$fac") || exit 2
 if [ -n "$dirty" ]; then
     echo "refusing: uncommitted edits in mutated files; commit them first" >&2
     exit 2
 fi
-restore() { git -C "$repo" checkout "$base_sha" -- "$mem"; }
+restore() { git -C "$repo" checkout "$base_sha" -- "$mem" "$fac"; }
 cleanup() {
     local rc=$?
     if ! restore; then
@@ -25,6 +28,12 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+
+if ! (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests) > "$out/baseline.log" 2>&1; then
+    echo "baseline FAILED; refusing to score mutants" >&2
+    exit 2
+fi
+echo "baseline PASS"
 
 replace() {
     FROM=$1 TO=$2 perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$3"
@@ -47,16 +56,21 @@ mutate() {
             stage2: SoftStage2::new()?,
         })
     }' "$mem" ;;
+    M5) replace '        let read_ptr = read.and_then(|frame| {
+            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+                return None;
+            }' '        let read_ptr = read.and_then(|frame| {' "$fac" ;;
+    M6) replace '        self.stage2.write(address, bytes)' '        self.stage2.write_gpa_bytes(address.0, bytes).map_err(|_| MemoryFault { address })' "$mem" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
-    if git -C "$repo" diff --quiet -- "$mem"; then
+    if git -C "$repo" diff --quiet -- "$mem" "$fac"; then
         echo "mutant $1 did not apply" >&2
         return 2
     fi
 }
 
 status=0
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4); fi
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4 M5 M6); fi
 for m in "${mutants[@]}"; do
     if ! restore; then
         echo "error: restore before $m failed" >&2
@@ -66,7 +80,7 @@ for m in "${mutants[@]}"; do
     mutate "$m" || { status=1; continue; }
     log=$out/$m.log
     case $m in
-    M1 | M2 | M3) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_memory_shares_single_extent_table_domain_with_soft_stage2) > "$log" 2>&1 ;;
+    M1 | M2 | M3 | M5 | M6) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_memory_shares_single_extent_table_domain_with_soft_stage2) > "$log" 2>&1 ;;
     M4) (cd "$repo" && cargo test --locked -p carrick-softcpu-aarch64-host --lib memory::tests::soft_stage2_is_the_only_extent_table_owner_in_crate) > "$log" 2>&1 ;;
     esac
     rc=$?

@@ -52,6 +52,11 @@ impl SoftMemory {
     /// Back an aligned 4 KiB physical page with zeroes in `SoftStage2`. An
     /// existing mapping and its contents are preserved.
     pub fn map_zero(&mut self, frame: FrameGpa) -> Result<(), MemoryFault> {
+        if !frame.raw().is_multiple_of(PAGE_SIZE_4K) {
+            return Err(MemoryFault {
+                address: VirtualAddress(frame.raw()),
+            });
+        }
         if self.stage2.has_mapped_frame(frame) {
             return Ok(());
         }
@@ -75,6 +80,11 @@ impl SoftMemory {
     /// Retire one 4 KiB frame through `SoftStage2` before releasing its
     /// backing. Reinstalling the physical page gets a fresh code incarnation.
     pub fn unmap_frame(&mut self, frame: FrameGpa) -> Result<(), MemoryFault> {
+        if !frame.raw().is_multiple_of(PAGE_SIZE_4K) {
+            return Err(MemoryFault {
+                address: VirtualAddress(frame.raw()),
+            });
+        }
         if !self.stage2.has_mapped_frame(frame) {
             return Ok(());
         }
@@ -130,12 +140,16 @@ mod tests {
     use crate::facade::{SoftStage2, Stage2AbortAccess, Stage2AbortReason};
     use carrick_guest_arch::FrameGpa;
     use carrick_hal::MemPerms;
-    use carrick_softcpu_aarch64::handler::GuestMemory;
+    use carrick_softcpu_aarch64::handler::{GuestMemory, InlineRam};
     use carrick_softcpu_aarch64::state::VirtualAddress;
     use carrick_softmmu::PAGE_SIZE_4K;
 
     #[test]
     fn soft_memory_shares_single_extent_table_domain_with_soft_stage2() {
+        let fresh = SoftMemory::new().expect("allocate SoftMemory");
+        let fresh_domain = fresh.code_cache_domain().expect("SoftMemory::new domain");
+        assert_eq!(fresh.stage2().code_cache_domain(), Some(fresh_domain));
+
         let stage2 = SoftStage2::new().expect("allocate SoftStage2");
         let expected_domain = stage2.code_cache_domain().expect("stage2 domain");
         let mut memory = SoftMemory::from_stage2(stage2);
@@ -145,8 +159,9 @@ mod tests {
         let frame = FrameGpa::new(0x0040_0000);
         let addr = VirtualAddress(frame.raw());
         memory.map_zero(frame).expect("map zero page");
+        assert!(memory.map_zero(FrameGpa::new(frame.raw() + 16)).is_err());
+        assert!(memory.unmap_frame(FrameGpa::new(frame.raw() + 16)).is_err());
 
-        // Write through SoftMemory and verify map_zero is idempotent.
         let nop = 0xd503_201fu32.to_le_bytes();
         memory.write(addr, &nop).expect("write code bytes");
         memory
@@ -156,12 +171,17 @@ mod tests {
         memory.read(addr, &mut readback).expect("read back bytes");
         assert_eq!(readback, nop);
 
-        // Code-page generation is shared with SoftStage2.
         let gen1 = memory.mark_code_page(frame).expect("mark RWX code page");
         assert_eq!(memory.code_generation(frame), Some(gen1));
         assert_eq!(memory.stage2().code_generation(frame), Some(gen1));
+        assert!(matches!(
+            memory.inline_ram(Some(frame), Some(frame)),
+            InlineRam::Separate {
+                read: Some(_),
+                write: None
+            }
+        ));
 
-        // Stage-2 permission removal revokes fetch and code generation in SoftMemory.
         memory
             .stage2_mut()
             .protect_stage2(
@@ -173,15 +193,37 @@ mod tests {
                     exec: false,
                 },
             )
-            .expect("remove execute permission");
+            .expect("NX");
         assert_eq!(memory.code_generation(frame), None);
         assert!(memory.fetch(addr, &mut readback).is_err());
-        let abort = memory.stage2().last_abort().expect("stage2 abort recorded");
+        let abort = memory.stage2().last_abort().expect("fetch abort");
         assert_eq!(abort.access, Stage2AbortAccess::Fetch);
         assert_eq!(abort.reason, Stage2AbortReason::PermissionDenied);
 
-        // Re-enabling execute and mutating via guest write / host write_gpa_bytes
-        // both advance the same ExtentTable generation.
+        memory
+            .stage2_mut()
+            .protect_stage2(
+                frame.raw(),
+                PAGE_SIZE_4K,
+                MemPerms {
+                    read: true,
+                    write: false,
+                    exec: false,
+                },
+            )
+            .expect("RO");
+        assert!(memory.write(addr, &nop).is_err());
+        let abort = memory.stage2().last_abort().expect("write abort");
+        assert_eq!(abort.access, Stage2AbortAccess::Write);
+        assert_eq!(abort.reason, Stage2AbortReason::PermissionDenied);
+        assert!(matches!(
+            memory.inline_ram(Some(frame), Some(frame)),
+            InlineRam::Separate {
+                read: Some(_),
+                write: None
+            }
+        ));
+
         memory
             .stage2_mut()
             .protect_stage2(
@@ -193,51 +235,98 @@ mod tests {
                     exec: true,
                 },
             )
-            .expect("restore RWX");
-        let gen2 = memory.mark_code_page(frame).expect("re-mark code page");
+            .expect("RWX");
+        let gen2 = memory.mark_code_page(frame).expect("re-mark");
         assert!(gen2.0 > gen1.0);
-        memory.write(addr, &nop).expect("guest write bumps gen");
+        memory.write(addr, &nop).expect("guest write");
         let gen3 = memory
             .code_generation(frame)
-            .expect("code generation bumped after guest write");
+            .expect("gen after guest write");
         assert!(gen3.0 > gen2.0);
         assert_eq!(memory.stage2().code_generation(frame), Some(gen3));
         memory
             .stage2_mut()
             .write_gpa_bytes(frame.raw(), &nop)
-            .expect("host write_gpa_bytes bumps gen");
-        let gen_host = memory
-            .code_generation(frame)
-            .expect("code generation bumped after host write");
+            .expect("host write");
+        let gen_host = memory.code_generation(frame).expect("gen after host write");
         assert!(gen_host.0 > gen3.0);
         assert_eq!(memory.stage2().code_generation(frame), Some(gen_host));
 
-        // Unmapping retires the frame cleanly; repeated unmap is idempotent;
-        // re-mapping gets a fresh zeroed frame and fresh code incarnation.
-        memory.unmap_frame(frame).expect("unmap frame");
-        memory.unmap_frame(frame).expect("idempotent second unmap");
+        let multi_base = 0x0080_0000u64;
+        memory
+            .stage2_mut()
+            .map_owned_anonymous(
+                multi_base,
+                PAGE_SIZE_4K * 2,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: false,
+                },
+                false,
+            )
+            .expect("2-page window");
+        let f0 = FrameGpa::new(multi_base);
+        let f1 = FrameGpa::new(multi_base + PAGE_SIZE_4K);
+        assert!(matches!(
+            memory.inline_ram(Some(f0), Some(f1)),
+            InlineRam::Separate {
+                read: Some(_),
+                write: Some(_)
+            }
+        ));
+        assert!(matches!(
+            memory.inline_ram(Some(FrameGpa::new(multi_base + 16)), Some(f1)),
+            InlineRam::Separate {
+                read: None,
+                write: Some(_)
+            }
+        ));
+        assert!(matches!(
+            memory.inline_ram(Some(f0), Some(FrameGpa::new(multi_base + 16))),
+            InlineRam::Separate {
+                read: Some(_),
+                write: None
+            }
+        ));
+
+        memory.unmap_frame(frame).expect("unmap");
+        memory.unmap_frame(frame).expect("idempotent unmap");
         assert_eq!(memory.code_generation(frame), None);
         assert!(memory.read(addr, &mut readback).is_err());
 
-        memory.map_zero(frame).expect("remap zero frame");
-        memory
-            .read(addr, &mut readback)
-            .expect("read remapped zero");
+        memory.map_zero(frame).expect("remap");
+        memory.read(addr, &mut readback).expect("read remapped");
         assert_eq!(readback, [0u8; 4]);
         let gen4 = memory.mark_code_page(frame).expect("fresh incarnation");
         assert!(gen4.0 > gen_host.0);
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
     }
 
     #[test]
     fn soft_stage2_is_the_only_extent_table_owner_in_crate() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let src_dir = manifest_dir.join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
         let mut extent_table_owners = Vec::new();
-        for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_dir)
+                .expect("rel")
+                .to_string_lossy()
+                .into_owned();
             let content = std::fs::read_to_string(&path).expect("read src file");
             let prod = content
                 .split(
@@ -257,25 +346,20 @@ mod tests",
                 );
             let count = code.matches("ExtentTable::new(").count();
             if count > 0 {
-                extent_table_owners.push((
-                    path.file_name()
-                        .expect("file name")
-                        .to_string_lossy()
-                        .into_owned(),
-                    count,
-                ));
+                extent_table_owners.push((rel.clone(), count));
             }
-            if path.file_name().and_then(|n| n.to_str()) == Some("memory.rs") {
+            if rel != "facade.rs" {
+                let without_id = code.replace("ExtentTableId", "");
                 assert!(
-                    !code.contains("ExtentTable::"),
-                    "memory.rs must not construct or mirror ExtentTable; SoftStage2 is the sole owner"
+                    !without_id.contains("ExtentTable"),
+                    "{rel} must not reference or alias ExtentTable; SoftStage2 in facade.rs is the sole owner"
                 );
             }
         }
         assert_eq!(
             extent_table_owners,
             vec![("facade.rs".to_owned(), 1)],
-            "SoftStage2 in facade.rs must be the sole ExtentTable owner in carrick-softcpu-aarch64-host"
+            "SoftStage2 in facade.rs must be the sole ExtentTable owner"
         );
     }
 }

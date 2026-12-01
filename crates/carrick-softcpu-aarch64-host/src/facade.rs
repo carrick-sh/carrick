@@ -936,8 +936,10 @@ impl SoftStage2 {
 
     /// Allocate and map a demand-paged anonymous stage-2 window `[gpa, gpa + len)`.
     pub(crate) fn has_mapped_frame(&self, frame: FrameGpa) -> bool {
-        self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)
-            .is_some()
+        frame.raw().is_multiple_of(GUEST_PAGE_BYTES)
+            && self
+                .window_for_range(frame.raw(), PAGE_BYTES_USIZE)
+                .is_some()
     }
 
     pub fn map_owned_anonymous(
@@ -1684,6 +1686,9 @@ impl SoftGuestMemory for SoftStage2 {
             return InlineRam::None;
         }
         let read_ptr = read.and_then(|frame| {
+            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+                return None;
+            }
             let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
             if !self.perms_for_frame(win, frame.raw()).read {
                 return None;
@@ -1695,6 +1700,9 @@ impl SoftGuestMemory for SoftStage2 {
             }))
         });
         let write_ptr = write.and_then(|frame| {
+            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+                return None;
+            }
             let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
             if !self.perms_for_frame(win, frame.raw()).write {
                 return None;
