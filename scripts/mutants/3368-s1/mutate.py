@@ -334,7 +334,10 @@ MUTANTS = {
     "M34": [
         (
             FACADE,
-            "                        carrick_kernel::probes::soft_handoff_forced(self.seat.mpidr, deferred);\n",
+            "                        carrick_kernel::probes::soft_handoff_forced(\n"
+            "                            self.seat.mpidr,\n"
+            "                            u64::from(self.tenure.deferred()),\n"
+            "                        );\n",
             "",
         )
     ],
@@ -362,6 +365,24 @@ MUTANTS = {
             "    @forced = count();\n",
             "    @by_seat[arg0, arg1] = sum(0);\n"
             "    @forced = sum(0);\n",
+        )
+    ],
+    # #3409: USDT probe body replaced with a no-op in carrick-observability.
+    "M37": [
+        (
+            "crates/carrick-observability/src/probes.rs",
+            "    pub fn soft_handoff_forced(mpidr: u64, deferred: u64) {\n"
+            "        carrick_usdt::soft__handoff__forced!(|| (mpidr, deferred));\n"
+            "    }\n",
+            "    pub fn soft_handoff_forced(_mpidr: u64, _deferred: u64) {}\n",
+        )
+    ],
+    # #3409: DTrace script exits immediately in BEGIN.
+    "M38": [
+        (
+            "scripts/dtrace/soft-handoff-forced.d",
+            "BEGIN\n{\n    started = 1;\n}\n",
+            "BEGIN\n{\n    started = 1;\n    exit(0);\n}\n",
         )
     ],
 }
