@@ -59,9 +59,9 @@ pub(crate) use stage1_mm::{
     Stage1RootRetirementReceipt, Stage1RootRetirementTicket,
 };
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use mm_resources::OwnerSetEditHold;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use stage1_mm::PreparedStage1Mm;
 
 /// Installation permission kept private to the HVPatch bootstrap/lifecycle

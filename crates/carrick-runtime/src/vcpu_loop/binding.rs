@@ -4048,7 +4048,7 @@ where
                     }
                 }
             }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
             DispatchOutcome::Fork {
                 flags,
                 pidfd_out,
@@ -4069,27 +4069,46 @@ where
                         )
                     })?
                     .retain_exact();
+                let attempt = quiesce::ProcessForkAttempt {
+                    request: quiesce::ForkRequest {
+                        flags,
+                        pidfd_out,
+                        clone_parent,
+                        parent_tid_addr,
+                        child_tid_addr,
+                        exit_signal,
+                        child_stack,
+                        vfork,
+                    },
+                    coordinator: None,
+                    external_exec: None,
+                };
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 let prepared = self.state.prepare_in_process_fork(
                     &self.kernel,
                     &context,
                     engine,
                     control,
                     &mut ProductionHvpatchProcessBackendOps,
-                    quiesce::ProcessForkAttempt {
-                        request: quiesce::ForkRequest {
-                            flags,
-                            pidfd_out,
-                            clone_parent,
-                            parent_tid_addr,
-                            child_tid_addr,
-                            exit_signal,
-                            child_stack,
-                            vfork,
-                        },
-                        coordinator: None,
-                        external_exec: None,
-                    },
+                    attempt,
                 )?;
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let prepared = {
+                    let mut ops = lifecycle::tests::FakeBackendOps::default();
+                    if let Some(test_engine) = (engine as &mut dyn std::any::Any)
+                        .downcast_mut::<crate::vcpu_loop::tests::CrashCaptureTestEngine>(
+                    ) {
+                        ops.owner_fork_wait = test_engine.owner_fork_wait_once.take();
+                    }
+                    self.state.prepare_in_process_fork(
+                        &self.kernel,
+                        &context,
+                        engine,
+                        control,
+                        &mut ops,
+                        attempt,
+                    )?
+                };
                 return self.complete_persistent_process_fork(
                     engine,
                     control,
@@ -10542,18 +10561,22 @@ mod tests {
             });
             let reads = Arc::new(Mutex::new(Vec::new()));
             let mut engine = CrashCaptureTestEngine {
+                next_syscall: Some(frame),
                 exec_support: true,
+                in_process_fork: true,
+                owner_fork_wait_once: Some(wait),
                 read_tracker: Some(reads.clone()),
                 snapshot_cpu: Some(snapshot),
                 ..Default::default()
             };
-            engine.guest_memory.insert(frame.args[0], vec![0; 88]);
-            let first = state
-                .service_threaded_syscall(&kernel, &mut engine, frame, None)
-                .unwrap();
-            assert!(matches!(first, DispatchOutcome::Fork { flags: 0, .. }));
-            let initial_reads = reads.lock().clone();
-            assert!(!initial_reads.is_empty());
+            let pidfd_out = 0x411000_u64;
+            let mut clone_args = vec![0_u8; 88];
+            let clone_flags = carrick_abi::LinuxCloneFlags::PIDFD.bits();
+            clone_args[0..8].copy_from_slice(&clone_flags.to_le_bytes());
+            clone_args[8..16].copy_from_slice(&pidfd_out.to_le_bytes());
+            clone_args[32..40].copy_from_slice(&(carrick_abi::LINUX_SIGCHLD as u64).to_le_bytes());
+            engine.guest_memory.insert(frame.args[0], clone_args);
+            engine.guest_memory.insert(pidfd_out, vec![0_u8; 4]);
 
             let mut job =
                 suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
@@ -10571,50 +10594,17 @@ mod tests {
             let mut control =
                 executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
             control.binding = Some(&binding);
-            let reservation = process
-                .kernel_graph()
-                .reserve_fork(
-                    &root,
-                    carrick_kernel::kernel::ClonePlan::from_flags(
-                        carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::PIDFD,
-                    )
-                    .unwrap(),
-                    "owner-fork-wait-rollback-test".into(),
-                    None,
-                )
+
+            let parked = job
+                .poll_with_engine_typed(&mut engine, &mut control)
                 .unwrap();
-            let mut prepared_fork = reservation
-                .prepare_shared_mm(carrick_hal::ThreadId::from_guest_supplied_tid(42))
-                .unwrap();
-            let child_key = prepared_fork.child_key();
-            let installed_pidfd = kernel
-                .dispatcher
-                .install_reserved_hvpatch_child_pidfd(&root, &mut prepared_fork)
-                .unwrap();
-            assert_eq!(root.resources().files().slot_count(), 1);
-            let prepared = quiesce::rollback_and_settle_fork_prepare_error(
-                &kernel,
-                &root,
-                Some(installed_pidfd),
-                child_key,
-                RuntimeError::Trap(carrick_hal::TrapError::OwnerForkWait(wait)),
-            )
-            .unwrap();
+            let initial_reads = reads.lock().clone();
+            assert!(!initial_reads.is_empty());
             assert_eq!(
                 root.resources().files().slot_count(),
                 0,
                 "OwnerForkWait must roll back reserved pidfd"
             );
-            drop(prepared_fork);
-            let parked = job
-                .complete_persistent_process_fork(
-                    &mut engine,
-                    &mut control,
-                    Some(frame),
-                    None,
-                    prepared,
-                )
-                .unwrap();
             let executor::ExecutorExit::BlockedContinuation {
                 continuation,
                 vfork_activation: None,
@@ -10673,38 +10663,25 @@ mod tests {
                 .expect("selection release must wake fork");
             control.submission.authority =
                 executor::ExecutionLeaseAuthoritySlot::from(Some(resumed.take_lease()));
-            // The test engine has no hypervisor fork backend. Its real loop
-            // redispatches clone3 and stops at the unsupported Fork outcome.
-            let exit = job
-                .poll_with_engine_typed(&mut engine, &mut control)
-                .unwrap();
-            assert!(
-                matches!(exit, executor::ExecutorExit::InvalidState),
-                "{exit:?}"
-            );
-            assert_eq!(*reads.lock(), initial_reads.repeat(2));
-            assert!(zone.live(record).is_none());
-            assert!(
-                engine.completed_syscalls.is_empty(),
-                "retry must never return EAGAIN"
-            );
             let completed = job
-                .complete_persistent_process_fork(
-                    &mut engine,
-                    &mut control,
-                    Some(frame),
-                    None,
-                    quiesce::PreparedInProcessFork::Complete(Some(42)),
-                )
+                .poll_with_engine_typed(&mut engine, &mut control)
                 .unwrap();
             assert!(
                 matches!(completed, executor::ExecutorExit::Syscall),
                 "retried owner fork must complete syscall: {completed:?}"
             );
+            assert_eq!(*reads.lock(), initial_reads.repeat(2));
+            assert!(zone.live(record).is_none());
             assert_eq!(
-                engine.completed_syscalls.last().copied(),
-                Some(42),
-                "retried owner fork must publish child pid"
+                root.resources().files().slot_count(),
+                1,
+                "retried owner fork must commit its pidfd"
+            );
+            assert_eq!(engine.completed_syscalls.len(), 1);
+            let child_pid = engine.completed_syscalls[0];
+            assert!(
+                child_pid > 1,
+                "retried owner fork must publish real child pid: {child_pid}"
             );
             resumed
                 .restore_lease(control.submission.take_execution_lease().unwrap())

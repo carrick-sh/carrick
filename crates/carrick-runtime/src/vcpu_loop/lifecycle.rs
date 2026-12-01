@@ -11,25 +11,25 @@
 //! Owns process fork preparation and commit/rollback boundaries, clone thread
 //! request and retry lifecycle, failpoints, and child identity bootstrap.
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use std::sync::Arc;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use carrick_fatal::carrick_fatal;
 use carrick_guest_mem::CurrentMmMemory;
 use carrick_hal::TrapError;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use carrick_hal::threaded::ThreadedEngine;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 use carrick_hal::VcpuRegistry;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::terminal::CloneAdmissionChangeSubscription;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use super::{
-    HvfPersistentCarrier, Kernel, ThreadRuntimeState, executor, stamp_ns_visible_guest_tid,
-};
+use super::{HvfPersistentCarrier, executor};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::{Kernel, ThreadRuntimeState, stamp_ns_visible_guest_tid};
 use super::{RuntimeError, SyscallDispatcher};
 use carrick_kernel::kernel::identity_page::stamp_identity_values;
 
@@ -106,18 +106,20 @@ pub(super) trait HvpatchCloneBackendOps<M: crate::vcpu_loop::threads::CloneTidMe
     fn commit(
         &mut self,
         prepared: Self::Prepared,
-        directory: Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>,
+        directory: HvpatchCarrierDirectory,
     ) -> Result<Self::Backend, RuntimeError>;
     fn bind_child_kernel(
         &mut self,
         backend: &mut Self::Backend,
-        token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+        token: HvpatchChildToken,
     ) -> Result<(), RuntimeError>;
     fn frame_cow_owner_inventory(
         &self,
         backend: &Self::Backend,
     ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory>;
     fn activate_child(&mut self, backend: &mut Self::Backend) -> Result<(), RuntimeError>;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
@@ -140,13 +142,22 @@ pub(super) fn bind_activate_child<
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) type HvpatchCarrierDirectory =
+    Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>;
+#[cfg(all(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+pub(crate) type HvpatchCarrierDirectory = ();
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) type HvpatchChildToken = carrick_hal::HvpatchChildKernelToken;
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) type HvpatchProcessPreparation<P> = (
     P,
     carrick_hal::threaded::GuestCpuState,
     Arc<dyn VcpuRegistry>,
 );
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) enum HvpatchProcessInventoryPreparation<'a> {
     /// A plain fork owns a new MM and must publish its staged frame inventory.
     Copied(
@@ -225,7 +236,7 @@ pub(crate) fn cleanup_failed_hvpatch_initial_cpu<T>(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) trait HvpatchProcessBackendOps<E: ThreadedEngine, M: CurrentMmMemory> {
     type Prepared;
     type Backend;
@@ -318,7 +329,7 @@ pub(crate) trait HvpatchProcessBackendOps<E: ThreadedEngine, M: CurrentMmMemory>
     fn commit(
         &mut self,
         prepared: Self::Prepared,
-        directory: Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>,
+        directory: HvpatchCarrierDirectory,
     ) -> Result<Self::Backend, RuntimeError>;
     fn apply_inventory(
         &mut self,
@@ -329,13 +340,14 @@ pub(crate) trait HvpatchProcessBackendOps<E: ThreadedEngine, M: CurrentMmMemory>
     fn bind_child_kernel(
         &mut self,
         backend: &mut Self::Backend,
-        token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+        token: HvpatchChildToken,
     ) -> Result<(), RuntimeError>;
     fn frame_cow_owner_inventory(
         &self,
         backend: &Self::Backend,
     ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory>;
     fn activate_child(&mut self, backend: &mut Self::Backend) -> Result<(), RuntimeError>;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn make_binding_state(
         &mut self,
         backend: Self::Backend,
@@ -534,7 +546,7 @@ where
     fn commit(
         &mut self,
         prepared: Self::Prepared,
-        directory: Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>,
+        directory: HvpatchCarrierDirectory,
     ) -> Result<Self::Backend, RuntimeError> {
         prepared.commit(directory).map_err(RuntimeError::Trap)
     }
@@ -559,7 +571,7 @@ where
     fn bind_child_kernel(
         &mut self,
         backend: &mut Self::Backend,
-        token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+        token: HvpatchChildToken,
     ) -> Result<(), RuntimeError> {
         backend.bind_child_kernel(token).map_err(RuntimeError::Trap)
     }
@@ -638,7 +650,7 @@ impl<M: crate::vcpu_loop::threads::CloneTidMemory + 'static> HvpatchCloneBackend
     fn commit(
         &mut self,
         prepared: Self::Prepared,
-        directory: Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>,
+        directory: HvpatchCarrierDirectory,
     ) -> Result<Self::Backend, RuntimeError> {
         prepared.commit(directory).map_err(RuntimeError::Trap)
     }
@@ -646,7 +658,7 @@ impl<M: crate::vcpu_loop::threads::CloneTidMemory + 'static> HvpatchCloneBackend
     fn bind_child_kernel(
         &mut self,
         backend: &mut Self::Backend,
-        token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+        token: HvpatchChildToken,
     ) -> Result<(), RuntimeError> {
         backend.bind_child_kernel(token).map_err(RuntimeError::Trap)
     }
@@ -1376,7 +1388,7 @@ pub(crate) mod tests {
             fn bind_child_kernel(
                 &mut self,
                 _backend: &mut Self::Backend,
-                _token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+                _token: HvpatchChildToken,
             ) -> Result<(), RuntimeError> {
                 Ok(())
             }
@@ -1396,6 +1408,7 @@ pub(crate) mod tests {
                 Ok(())
             }
 
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             fn make_binding_state(
                 &mut self,
                 _backend: Self::Backend,
@@ -1628,10 +1641,10 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     #[derive(Default)]
     pub(crate) struct Memory(pub(crate) std::collections::BTreeMap<u64, Vec<u8>>);
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     impl carrick_guest_mem::GuestMemory for Memory {
         fn read_bytes_raw(
             &self,
@@ -1655,7 +1668,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     impl CurrentMmMemory for Memory {}
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1678,7 +1691,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Default)]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) struct FakeBackendOps {
         pub(crate) parent_commits: usize,
         pub(crate) parent_rollbacks: usize,
@@ -1694,38 +1707,34 @@ pub(crate) mod tests {
         pub(crate) on_prepare: Option<Arc<dyn Fn() + Send + Sync>>,
         pub(crate) request_parent_mm: Option<u64>,
         pub(crate) request_child_mm: Option<u64>,
+        pub(crate) owner_fork_wait: Option<carrick_el1_abi::PortalOwnerWait>,
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    impl<E: ThreadedEngine> HvpatchProcessBackendOps<E, Memory> for FakeBackendOps {
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    impl<E: ThreadedEngine, M: CurrentMmMemory> HvpatchProcessBackendOps<E, M> for FakeBackendOps {
         type Prepared = ();
         type Backend = ();
 
         fn prepare(
             &mut self,
-            _memory: &mut Memory,
+            _memory: &mut M,
             inventory: HvpatchProcessInventoryPreparation<'_>,
             request: carrick_hal::ProcessForkRequest,
             _identity: carrick_aarch64::task_only::CarrierTaskIdentity,
             mm_generation: u64,
             asid_generation: u64,
-        ) -> Result<
-            (
-                Self::Prepared,
-                carrick_hal::threaded::GuestCpuState,
-                Arc<dyn VcpuRegistry>,
-            ),
-            RuntimeError,
-        > {
+        ) -> Result<HvpatchProcessPreparation<Self::Prepared>, RuntimeError> {
             self.request_parent_mm = Some(request.plan.parent_mm());
             self.request_child_mm = Some(request.plan.child_mm());
+            if let Some(wait) = self.owner_fork_wait.take() {
+                self.backend_prepare_rollbacks += 1;
+                return Err(RuntimeError::Trap(TrapError::OwnerForkWait(wait)));
+            }
             if self.prepare_fails {
                 self.backend_prepare_rollbacks += 1;
-                return Err(RuntimeError::Trap(
-                    carrick_vmm_hvf::trap::TrapError::Hypervisor(
-                        "simulated backend prepare error".to_owned(),
-                    ),
-                ));
+                return Err(RuntimeError::Trap(TrapError::Hypervisor(
+                    "simulated backend prepare error".to_owned(),
+                )));
             }
             if let Some(hook) = &self.on_prepare {
                 hook();
@@ -1791,12 +1800,12 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn commit_parent(&mut self, _memory: &mut Memory) -> Result<(), RuntimeError> {
+        fn commit_parent(&mut self, _memory: &mut M) -> Result<(), RuntimeError> {
             self.parent_commits += 1;
             Ok(())
         }
 
-        fn rollback_parent(&mut self, _memory: &mut Memory) -> Result<(), RuntimeError> {
+        fn rollback_parent(&mut self, _memory: &mut M) -> Result<(), RuntimeError> {
             self.parent_rollbacks += 1;
             Ok(())
         }
@@ -1804,7 +1813,7 @@ pub(crate) mod tests {
         fn commit(
             &mut self,
             _prepared: Self::Prepared,
-            _directory: Arc<carrick_vmm_hvf::hvf_aarch64_engine::HvpatchCarrierTaskStateDirectory>,
+            _directory: HvpatchCarrierDirectory,
         ) -> Result<Self::Backend, RuntimeError> {
             Ok(())
         }
@@ -1826,7 +1835,7 @@ pub(crate) mod tests {
         fn bind_child_kernel(
             &mut self,
             _backend: &mut Self::Backend,
-            _token: carrick_vmm_hvf::hvf_aarch64_engine::HvpatchChildKernelBinding,
+            _token: HvpatchChildToken,
         ) -> Result<(), RuntimeError> {
             self.child_kernel_bound = true;
             Ok(())
@@ -1847,6 +1856,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn make_binding_state(
             &mut self,
             _backend: Self::Backend,
@@ -1854,7 +1864,7 @@ pub(crate) mod tests {
             executor::HvpatchTaskEngineBindingState::<HvfPersistentCarrier>::test_only()
         }
 
-        fn guest_sp(&self, _memory: &Memory) -> Option<u64> {
+        fn guest_sp(&self, _memory: &M) -> Option<u64> {
             Some(0x8000)
         }
 
