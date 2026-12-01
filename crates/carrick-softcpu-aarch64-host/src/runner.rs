@@ -1399,12 +1399,14 @@ where
     let mut syscall_turns = 0usize;
     // The frame inventory outlives the exiting task: hold the kernel so the
     // summary samples it after `exit_group` retires the task leader.
-    let kernel = Arc::clone(
-        dispatcher
-            .capture_one_task_context()
-            .map_err(|e| format!("capture KernelContext for frame inventory: {e}"))?
-            .kernel(),
-    );
+    let init_ctx = dispatcher
+        .capture_one_task_context()
+        .map_err(|e| format!("capture KernelContext for frame inventory: {e}"))?;
+    let kernel = Arc::clone(init_ctx.kernel());
+    engine
+        .vm_mut()
+        .bind_kernel_frame_inventory(&kernel, init_ctx.shared().mm().id());
+    drop(init_ctx);
 
     while syscall_turns < max_syscalls {
         let pre_ctx = dispatcher
