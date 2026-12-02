@@ -88,12 +88,28 @@ pub unsafe extern "C" fn carrick_el1_syscall(
     if let Some(slot) = carrick_el1_abi::SlotId::from_index(frame_ref.slot as usize) {
         let zone =
             unsafe { &*(carrick_el1_abi::EL1_ZONE_BASE as *const carrick_el1_abi::ZoneTables) };
-        if zone.counter_frequency().is_none()
-            && let Ok(freq) = carrick_guest_arch::InterruptBackend::frequency(
-                &mut carrick_el1::isa::signal_clock(),
+        let capabilities = zone.carrier_capabilities().unwrap_or_else(|| {
+            carrick_fatal::carrick_fatal!(
+                "el1::carrier_capabilities",
+                "carrier capabilities missing before EL1 entry"
             )
-        {
-            zone.publish_counter_frequency(freq);
+        });
+        let frequency =
+            carrick_guest_arch::InterruptBackend::frequency(&mut carrick_el1::isa::signal_clock())
+                .unwrap_or_else(|_| {
+                    carrick_fatal::carrick_fatal!(
+                        "el1::carrier_capabilities",
+                        "carrier counter frequency missing at EL1 entry"
+                    )
+                });
+        if frequency != capabilities.counter_frequency() {
+            carrick_fatal::carrick_fatal!(
+                "el1::carrier_capabilities",
+                "carrier counter frequency mismatch at EL1 entry"
+            );
+        }
+        if zone.counter_frequency().is_none() {
+            zone.publish_counter_frequency(frequency);
         }
         let now = carrick_el1::substrate::sched::ThreadCpu::now(
             &carrick_el1::substrate::sched::HardwareCpu,

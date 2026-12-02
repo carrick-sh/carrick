@@ -7,6 +7,8 @@
 //! This crate contains no Linux syscall policy, task allocator or memory ledger.
 #![no_std]
 
+pub mod carrier_capabilities;
+
 use core::num::NonZeroU64;
 
 /// An error indicating that user memory could not be accessed.

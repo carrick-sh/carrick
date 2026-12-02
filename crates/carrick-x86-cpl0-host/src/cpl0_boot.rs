@@ -2490,6 +2490,11 @@ mod forward_execution_tests {
             (Some(1), Some(1)),
             "bind_initial_task_identity publishes the namespace view"
         );
+        // SAFETY: the stopped fixture retains the initialized bootstrap page.
+        assert_eq!(
+            unsafe { custody.metadata::<ThreadLifecyclePage>(0) }.root_identity(),
+            Some(initial.visible),
+        );
         let fixture = ForwardVenueFixture::new();
         assert_eq!(
             (
@@ -9717,7 +9722,6 @@ pub fn prepare_boot(
             .ok_or_else(|| fail("lifecycle page backing"))?
             .cast::<ThreadLifecyclePage>();
         page.write(ThreadLifecyclePage::new());
-        (*page).publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
         // Retained empty control storage, shared by real native births.
         // Identity issuance and all live/runnable publication stay in ring.
         let controls = ram
@@ -10959,6 +10963,12 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             return Err(fail("initial root control slot identity"));
         }
         control.publish_host_birth_identity(birth);
+        // SAFETY: this custody owns the stopped bootstrap page until guest entry.
+        if !unsafe { self.metadata_mut::<ThreadLifecyclePage>(0) }
+            .publish_root_identity(identity.visible)
+        {
+            return Err(fail("initial root lifecycle identity already published"));
+        }
         let provisional = self
             .stopped_task(0)
             .linux
@@ -11085,6 +11095,14 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             Some(root) if index == 0 => root.visible.tid().get(),
             _ => tid as u32,
         };
+        let visible = VisibleRootIdentity::of_namespace(Some(visible_tid), Some(visible_tid))
+            .ok_or_else(|| fail("fixture process root identity"))?;
+        // SAFETY: this fixture owns the stopped page until it resumes the vCPU.
+        if !unsafe { self.metadata_mut::<ThreadLifecyclePage>(page_offset) }
+            .publish_root_identity(visible)
+        {
+            return Err(fail("fixture process root identity already published"));
+        }
         if !self.stopped_slot(index).publish_visible_tid(visible_tid) {
             return Err(fail("fixture visible task publication"));
         }

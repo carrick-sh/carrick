@@ -288,8 +288,6 @@ impl ProductionRunContext {
 pub struct Cpl0Carrier {
     pub(crate) cpus: [KvmVcpu; 2],
     pub(crate) custody: KvmBootstrapCustody,
-    /// One immutable carrier-lifetime record, acquired while both vCPUs are stopped.
-    capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
     /// The delta-free realtime calibration published at load, if any.
     realtime_host_off: Option<u64>,
 }
@@ -1277,9 +1275,25 @@ impl Cpl0Carrier {
             ),
             frequency,
         );
+        let zone = ram
+            .host_ptr(
+                META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                size_of::<X86Cpl0Zone>(),
+            )
+            .ok_or_else(|| fail("carrier capability zone backing"))?
+            .cast::<X86Cpl0Zone>();
+        // SAFETY: the stopped carrier owns initialized, retained zone storage.
+        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
+            return Err(fail("carrier capabilities already stamped before boot"));
+        }
+        let lifecycle = ram
+            .host_ptr(META_GPA, size_of::<ThreadLifecyclePage>())
+            .ok_or_else(|| fail("carrier lifecycle page backing"))?
+            .cast::<ThreadLifecyclePage>();
+        // SAFETY: this stopped bootstrap owns the initialized root page.
+        unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         Ok(Self {
             cpus: [a, b],
-            capabilities,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -1307,8 +1321,9 @@ impl Cpl0Carrier {
 
     pub fn carrier_capabilities(
         &self,
-    ) -> carrick_core_abi::carrier_capabilities::CarrierCapabilities {
-        self.capabilities
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        self.metadata::<X86Cpl0Zone>(carrick_core_abi::X86_CPL0_ZONE_OFFSET)
+            .carrier_capabilities()
     }
     pub(crate) fn binding(&self, index: usize) -> &CpuBinding {
         self.metadata(BINDING_OFFSET + index as u64 * STRIDE)

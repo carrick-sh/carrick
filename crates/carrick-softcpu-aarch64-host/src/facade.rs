@@ -3349,6 +3349,32 @@ where
     ) -> Result<SoftAarch64Engine<X>, TrapError> {
         let spawner = Mutex::new(executor.spawner());
         let stage2 = populate_stage2_for_image(image, el1_elf_override, ipc)?;
+        let zone = stage2
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "soft carrier capability zone unavailable before EL1 boot".into(),
+                )
+            })?
+            .cast::<carrick_el1_abi::ZoneTables>();
+        let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
+            TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
+        })?;
+        let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
+            carrick_el1_abi::ThreadExecutors::RootOnly,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        );
+        // SAFETY: the boot image owns this retained zone and no guest has run.
+        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
+            return Err(TrapError::Hypervisor(
+                "soft carrier capabilities already stamped".into(),
+            ));
+        }
         let mailbox_ptr = stage2
             .host_ptr(
                 LINUX_SYSCALL_MAILBOX_BASE,

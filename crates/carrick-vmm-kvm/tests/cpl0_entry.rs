@@ -185,7 +185,9 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
         carrier.initial_lifecycle_thread_executors(),
         carrick_el1_abi::ThreadExecutors::RingScheduled
     );
-    let capabilities = carrier.carrier_capabilities();
+    let capabilities = carrier
+        .carrier_capabilities()
+        .expect("one carrier-wide record stamped before boot");
     assert_eq!(
         capabilities.executors(),
         carrick_el1_abi::ThreadExecutors::RingScheduled

@@ -4771,6 +4771,27 @@ fn unhome_preserves_distinct_slot_host_record() {
 }
 
 #[test]
+fn carrier_capabilities_are_required_and_immutable_after_publication() {
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, CpuCount, ThreadExecutors, VcpuBudget,
+    };
+    let zone = zone();
+    assert_eq!(zone.carrier_capabilities(), None);
+    let value = CarrierCapabilities::new(
+        ThreadExecutors::RingScheduled,
+        CpuCount::new(core::num::NonZeroU8::new(2).expect("two CPUs")),
+        VcpuBudget::new(core::num::NonZeroU32::new(2).expect("two seats")),
+        carrick_guest_arch::CounterFrequency::new(
+            core::num::NonZeroU64::new(1_000_000_000).expect("frequency"),
+        ),
+    );
+    assert!(zone.publish_carrier_capabilities(value));
+    assert_eq!(zone.carrier_capabilities(), Some(value));
+    assert!(!zone.publish_carrier_capabilities(value));
+    assert_eq!(zone.carrier_capabilities(), Some(value));
+}
+
+#[test]
 fn carrier_cpu_policy_survives_slot_churn() {
     let zone = zone();
     zone.publish_carrier_cpu_count(4);
