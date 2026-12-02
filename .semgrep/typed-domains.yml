@@ -420,6 +420,18 @@ rules:
     message: |
       Store guest epoll_event.data as EpollUserData, never a raw u64 field.
 
+  - id: carrick-no-raw-epoll-record-data
+    languages: [rust]
+    severity: ERROR
+    patterns:
+      - pattern: |
+          struct $S { ..., data: u64, ... }
+      - metavariable-regex:
+          metavariable: $S
+          regex: '.*Epoll.*'
+    message: |
+      An epoll record's data field must use EpollUserData rather than u64.
+
   - id: carrick-no-raw-user-data-in-epoll
     languages: [rust]
     severity: ERROR

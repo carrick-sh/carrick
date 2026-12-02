@@ -1297,6 +1297,17 @@ epoll_waiters:
     jne epoll_cookie_fail       /* ADD's full-width packed guest data */
     test %r14, %r14
     jz epoll_waiter_exit
+    mov %r14, %rdi
+    lea status(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $SYS_WAIT4, %eax
+    syscall
+    mov $6, %r15d
+    cmp %r14, %rax
+    jne fail
+    mov status(%rip), %eax
+    EXPECT(14, 0)
     /* The child also checked ADD; the parent now replaces it and waits. */
     mov %r13, %rdi
     mov $3, %esi                 /* EPOLL_CTL_MOD */
@@ -1318,17 +1329,6 @@ epoll_waiters:
     movabs $0x923456789abcdef0, %rdx
     cmp %rdx, %rax
     jne epoll_cookie_fail       /* MOD's full-width packed guest data */
-    mov %r14, %rdi
-    lea status(%rip), %rsi
-    xor %edx, %edx
-    xor %r10d, %r10d
-    mov $SYS_WAIT4, %eax
-    syscall
-    mov $6, %r15d
-    cmp %r14, %rax
-    jne fail
-    mov status(%rip), %eax
-    EXPECT(14, 0)
 epoll_delete:
     mov %r13, %rdi
     mov $2, %esi                 /* EPOLL_CTL_DEL */
