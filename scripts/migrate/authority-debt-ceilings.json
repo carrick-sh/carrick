@@ -1565,29 +1565,29 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::host_alias",
-      "owner": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::bump_revision",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::AliasRegistry<O>::bump_revision",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::host_alias",
-      "owner": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::bump_scope_revision",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::AliasRegistry<O>::bump_scope_revision",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::host_alias",
-      "owner": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::replace_exact_keys_in_batch",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::AliasRegistry<O>::replace_exact_keys_in_batch",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::host_alias",
-      "owner": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::upsert_by_key",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::AliasRegistry<O>::upsert_by_key",
+      "lane": "shared",
       "ceiling": 4
     },
     {
@@ -1628,8 +1628,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::host_alias",
-      "owner": "carrick_vmm_hvf::trap::scoped_alias_epoch_update",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::versions::scoped_alias_epoch_update",
+      "lane": "shared",
       "ceiling": 2
     },
     {
@@ -4981,8 +4981,8 @@
     {
       "family": "global_carrier_infra",
       "operation": "global:thread_local",
-      "owner": "carrick_vmm_hvf::trap::memory_protection::ALIAS_ROWS_MOVED",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::ALIAS_ROWS_MOVED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
