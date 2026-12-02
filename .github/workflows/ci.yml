@@ -1742,7 +1742,8 @@ jobs:
         run: just ci-prebuild-xtask
       - name: Unit tests shard B (workspace + mm-owner + CLI + host + VFS + kernel + runtime + HVF + EL1)
         if: ${{ !cancelled() }}
-        run: just lease carrick just ci-macos-test test-shard-b
+        # Keep these groups in one macOS job under the hosted concurrency cap.
+        run: just lease carrick just ci-macos-test test-shard-b test-shard-c test-shard-d
 
       - name: Compiler cache statistics
         if: ${{ always() }}
@@ -1838,10 +1839,10 @@ jobs:
         run: scripts/ci/compiler-cache-start-local.sh
       - name: Prebuild cached xtask admission helpers
         run: just ci-prebuild-xtask
-      - name: List the compiled tests (arm, both unit shards and the signed lanes)
+      - name: List the compiled tests (arm, all unit shards and the signed lanes)
         env:
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: just lease carrick just xtask test-list --head "$HEAD" --isa arm --recipe test-shard-a --recipe test-shard-b --lane signed-hvf --lane signed-cli --out "target/test-list-arm-all.json"
+        run: just lease carrick just xtask test-list --head "$HEAD" --isa arm --recipe test-shard-a --recipe test-shard-b --recipe test-shard-c --recipe test-shard-d --lane signed-hvf --lane signed-cli --out "target/test-list-arm-all.json"
       - name: Upload the test list
         uses: actions/upload-artifact@v4
         with:
@@ -2103,8 +2104,7 @@ jobs:
   # shards' union equals `just test` on Linux. While the macOS jobs are off
   # (owner 2026-11-22, #231) this is the only job that runs the unit set, and
   # Linux arm64 is the ARM coverage for ISA-neutral host code.
-  # Ready pull requests and merge groups only (#2846): four jobs of 10 to 40
-  # minutes on a draft take hosted runners from the merge queue.
+  # Skip draft pull requests (#2846) to reserve hosted runners for the merge queue.
   # One job per runner, each with a literal runs-on (tests/ci_cache.rs).
   # Never export CARGO_BUILD_JOBS here: carrick-xtask's fixtures tests refuse
   # an ambient value.
@@ -2114,7 +2114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [a, b]
+        shard: [a, b, c, d]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
@@ -2183,7 +2183,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [a, b]
+        shard: [a, b, c, d]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

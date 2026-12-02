@@ -80,32 +80,67 @@ fn every_shard_is_required_in_hosted_ci_and_union_check_runs_on_linux() {
     let jobs = &documents[0]["jobs"];
     let needs = jobs["ci-ok"]["needs"].as_vec().unwrap();
     let shards = carrick_xtask::test_shards::shard_recipes(&root).unwrap();
-    for shard in &shards {
-        let job = format!("macos-unit-{}", shard.strip_prefix("test-shard-").unwrap());
+    let mut macos_shards = Vec::new();
+    let macos_jobs = ["macos-unit-a", "macos-unit-b"];
+    assert_eq!(
+        jobs.as_hash()
+            .unwrap()
+            .keys()
+            .filter(|key| key
+                .as_str()
+                .is_some_and(|job| job.starts_with("macos-unit-")))
+            .count(),
+        macos_jobs.len()
+    );
+    for job in macos_jobs {
         assert!(
-            needs.iter().any(|v| v.as_str() == Some(&job)),
+            needs.iter().any(|v| v.as_str() == Some(job)),
             "ci-ok must require {job}"
         );
         assert_eq!(
-            jobs[job.as_str()]["runs-on"].as_str(),
+            jobs[job]["runs-on"].as_str(),
             Some("${{ fromJSON(needs.changes.outputs.macos_runner) }}")
         );
-        let steps = jobs[job.as_str()]["steps"].as_vec().unwrap();
-        assert!(steps.iter().any(|s| s["run"].as_str()
-            == Some(&format!("just lease carrick just ci-macos-test {shard}"))));
+        let steps = jobs[job]["steps"].as_vec().unwrap();
+        let job_shards: Vec<_> = steps
+            .iter()
+            .filter_map(|step| step["run"].as_str())
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("just lease carrick just ci-macos-test ")
+            })
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect();
+        assert!(!job_shards.is_empty(), "{job} must run unit shards");
+        macos_shards.extend(job_shards);
         assert!(
             steps
                 .iter()
                 .any(|s| s["with"]["shared-key"].as_str() == Some("${{ github.job }}-debug-v2"))
         );
     }
+    macos_shards.sort();
     assert_eq!(
-        jobs.as_hash()
-            .unwrap()
-            .keys()
-            .filter(|k| k.as_str().is_some_and(|s| s.starts_with("macos-unit")))
-            .count(),
-        shards.len()
+        macos_shards, shards,
+        "macOS must run every shard exactly once"
+    );
+    let arm_inventory = jobs["arm-test-list"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .find(|run| run.starts_with("just lease carrick just xtask test-list "))
+        .expect("arm-test-list must produce the ARM inventory");
+    let mut inventory_shards: Vec<_> = arm_inventory
+        .split_whitespace()
+        .zip(arm_inventory.split_whitespace().skip(1))
+        .filter_map(|(flag, value)| (flag == "--recipe").then_some(value))
+        .collect();
+    inventory_shards.sort_unstable();
+    assert_eq!(
+        inventory_shards, shards,
+        "ARM inventory must list every unit shard exactly once"
     );
     // The Linux unit lane (#2809) runs every shard on hosted arm64 and x86_64
     // runners. With the macOS jobs off it is the only job running the unit set.
@@ -113,6 +148,10 @@ fn every_shard_is_required_in_hosted_ci_and_union_check_runs_on_linux() {
         ("linux-unit-arm", "ubuntu-24.04-arm", "linux-unit-x86"),
         ("linux-unit-x86", "ubuntu-latest", "el1-native-tests"),
     ] {
+        assert!(
+            needs.iter().any(|v| v.as_str() == Some(job)),
+            "ci-ok must require {job}"
+        );
         let body = &jobs[job];
         assert_eq!(
             body["strategy"]["matrix"]["shard"]
