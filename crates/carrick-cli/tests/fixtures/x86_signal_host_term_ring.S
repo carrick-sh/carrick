@@ -53,8 +53,18 @@ _start:
     jnz fail
 #endif
 
+    # write(1, "R\n", 2): the handler is installed.
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_r(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+
 #if defined(BLOCK_MASK_READ)
-    # rt_sigprocmask(SIG_BLOCK, {SIGTERM}, NULL, 8)
+    # Change the mask after the ready-marker crossing. The host's entry
+    # snapshot was unmasked; the next read's stopped boundary must refresh it.
     mov $14, %rax
     xor %rdi, %rdi
     lea sigterm_mask(%rip), %rsi
@@ -64,15 +74,6 @@ _start:
     test %rax, %rax
     jnz fail
 #endif
-
-    # write(1, "R\n", 2): the handler is installed.
-    mov $1, %rax
-    mov $1, %rdi
-    lea msg_r(%rip), %rsi
-    mov $2, %rdx
-    syscall
-    cmp $2, %rax
-    jne fail
 
 spin:
 #if defined(BLOCK_PAUSE)
