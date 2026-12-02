@@ -8384,7 +8384,7 @@ fn serial_host_native_projected_sigkill_wakes_killable_owner_wait() {
         observed
             .expect("native SIGKILL must wake the owner wait")
             .unwrap(),
-        ContinuationEvent::Signal
+        ContinuationEvent::OwnerCancelled(super::OwnerWaitCancellation::NativeFatal)
     );
 }
 
