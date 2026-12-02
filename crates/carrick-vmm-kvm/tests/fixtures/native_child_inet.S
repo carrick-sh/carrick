@@ -1268,13 +1268,6 @@ epoll_waiters:
     mov $SYS_EPOLL_CTL, %eax
     syscall
     EXPECT(4, 0)
-    mov %r13, %rdi
-    mov $3, %esi                 /* EPOLL_CTL_MOD */
-    mov %r12, %rdx
-    lea epoll_mod(%rip), %r10
-    mov $SYS_EPOLL_CTL, %eax
-    syscall
-    EXPECT(15, 0)
     mov %r12, %rdi
     lea epoll_ping(%rip), %rsi
     mov $1, %edx
@@ -1299,11 +1292,32 @@ epoll_waiters:
     mov epoll_wait_output(%rip), %eax
     EXPECT(12, 1)
     mov epoll_wait_output+4(%rip), %rax
-    movabs $0x923456789abcdef0, %rdx
+    movabs $0x800000017ffffffe, %rdx
     cmp %rdx, %rax
-    jne epoll_cookie_fail       /* full-width packed guest epoll_event.data */
+    jne epoll_cookie_fail       /* ADD's full-width packed guest data */
     test %r14, %r14
     jz epoll_waiter_exit
+    /* The child also checked ADD; the parent now replaces it and waits. */
+    mov %r13, %rdi
+    mov $3, %esi                 /* EPOLL_CTL_MOD */
+    mov %r12, %rdx
+    lea epoll_mod(%rip), %r10
+    mov $SYS_EPOLL_CTL, %eax
+    syscall
+    EXPECT(15, 0)
+    mov %r13, %rdi
+    lea epoll_wait_output(%rip), %rsi
+    mov $1, %edx
+    xor %r10d, %r10d            /* level-triggered datagram still ready */
+    mov $SYS_EPOLL_WAIT, %eax
+    syscall
+    EXPECT(16, 1)
+    mov epoll_wait_output(%rip), %eax
+    EXPECT(17, 1)
+    mov epoll_wait_output+4(%rip), %rax
+    movabs $0x923456789abcdef0, %rdx
+    cmp %rdx, %rax
+    jne epoll_cookie_fail       /* MOD's full-width packed guest data */
     mov %r14, %rdi
     lea status(%rip), %rsi
     xor %edx, %edx

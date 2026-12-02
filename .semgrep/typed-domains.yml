@@ -442,6 +442,21 @@ rules:
     message: |
       Do not narrow an EpollUserData token at a guest conversion boundary.
 
+  - id: carrick-no-narrow-epoll-field-data
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "crates/**/*epoll*.rs"
+    patterns:
+      - pattern-either:
+          - pattern: $X.data.raw() as u32
+          - pattern: $X.data.raw() as i32
+          - pattern: $X.data.raw() as u32 as u64
+          - pattern: $X.data.raw() as i32 as u64
+    message: |
+      An epoll data field cannot be narrowed before storage or copyout.
+
   - id: carrick-no-narrow-epoll-data-raw
     languages: [rust]
     severity: ERROR
