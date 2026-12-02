@@ -6775,7 +6775,7 @@ fn fork_inherits_private_and_shared_frames_before_any_write() {
     };
     let mut copied_armed = hvf_seal(CowArmedRanges::default());
     copied_armed.hvf_mut().arm(&[full_cow_range]);
-    disarm_projected_fork_omissions(&mut copied_armed.hvf_mut(), false, &mixed)
+    disarm_projected_fork_omissions(copied_armed.hvf_mut(), false, &mixed)
         .expect("copied-mm omitted COW subtraction");
     assert_eq!(
         copied_armed
@@ -6816,7 +6816,7 @@ fn fork_inherits_private_and_shared_frames_before_any_write() {
         process_mapping(coarse.start, leaf as usize, Some(frame)),
         process_mapping(coarse.start + 2 * leaf, (2 * leaf) as usize, None),
     ];
-    disarm_independent_fork_mappings(&mut copied_armed.hvf_mut(), false, &child_mappings);
+    disarm_independent_fork_mappings(copied_armed.hvf_mut(), false, &child_mappings);
     assert_eq!(
         copied_armed
             .ranges
@@ -6828,9 +6828,9 @@ fn fork_inherits_private_and_shared_frames_before_any_write() {
     );
     let mut shared_armed = hvf_seal(CowArmedRanges::default());
     shared_armed.hvf_mut().arm(&[full_cow_range]);
-    disarm_projected_fork_omissions(&mut shared_armed.hvf_mut(), true, &mixed)
+    disarm_projected_fork_omissions(shared_armed.hvf_mut(), true, &mixed)
         .expect("shared-mm COW projection bypass");
-    disarm_independent_fork_mappings(&mut shared_armed.hvf_mut(), true, &child_mappings);
+    disarm_independent_fork_mappings(shared_armed.hvf_mut(), true, &child_mappings);
     assert_eq!(shared_armed.ranges, vec![full_cow_range]);
 
     // A partial WIPEONFORK IS representable: the child's own frame is

@@ -12,7 +12,17 @@ pub(crate) use carrick_aarch64::frame_inventory::*;
 /// This carrier's inventory brand (#3488). Crate-private, so no other crate
 /// can name an inventory value of this carrier, and the neutral sealed
 /// inventory types instantiated with it are this carrier's alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::default::Default,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialOrd,
+    ::core::cmp::Ord,
+    ::core::hash::Hash,
+)]
 pub(crate) struct HvfInventoryBrand;
 
 /// This carrier's construction and mutation authority for its inventory
@@ -1171,7 +1181,7 @@ impl HvfVmState {
             ));
         }
         reconcile_carrier_stage2_authority_retention(
-            &mut frames.hvf_mut(),
+            frames.hvf_mut(),
             (split.old.stage2_base, split.old.stage2_length),
             split.retirement.backend_frame_references_complete,
         );
@@ -1642,7 +1652,7 @@ impl HvfVmState {
         }
         for (&lease, &population_complete) in &stage2_population_complete {
             reconcile_carrier_stage2_authority_retention(
-                &mut frames.hvf_mut(),
+                frames.hvf_mut(),
                 lease,
                 population_complete,
             );
