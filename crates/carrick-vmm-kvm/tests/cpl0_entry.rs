@@ -179,12 +179,10 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
 
 #[test]
 fn production_kvm_boot_publishes_ring_scheduled_capability() {
-    let stop = [0x0f, 0x0b];
-    let carrier = Cpl0Carrier::boot_lifecycle(physical_inventory(), &image(), [&stop, &stop])
-        .expect("real KVM lifecycle boot");
-    let observed = carrier.lifecycle_state(0).expect("stopped lifecycle page");
+    let carrier = Cpl0Carrier::boot_production(physical_inventory(), 0x20_000, None)
+        .expect("production KVM boot");
     assert_eq!(
-        observed.thread_executors,
+        carrier.initial_lifecycle_thread_executors(),
         carrick_el1_abi::ThreadExecutors::RingScheduled
     );
 }
