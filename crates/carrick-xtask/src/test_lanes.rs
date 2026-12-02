@@ -2249,6 +2249,16 @@ docker = "pending oracle"
                 "#[cfg_attr(not(miri), test)]\nfn unit_case() {}\n",
             ),
             (
+                "uncovered-heredoc",
+                "src/lib.rs",
+                "#[test] fn unit_case() {}\n",
+            ),
+            (
+                "uncovered-list",
+                "src/lib.rs",
+                "#[test] fn unit_case() {}\n",
+            ),
+            (
                 "uncovered-bin",
                 "src/main.rs",
                 "#[test]\nfn unit_case() {}\nfn main() {}\n",
@@ -2265,7 +2275,7 @@ docker = "pending oracle"
         }
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2276,7 +2286,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
-            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n",
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n      - run: |\n          : <<'NOTE'\n          cargo test -p uncovered-heredoc --lib\n          NOTE\n      - run: cargo test -p uncovered-list --lib -- --list\n",
         )
         .unwrap();
 
@@ -2296,6 +2306,8 @@ docker = "pending oracle"
         for expected in [
             "uncovered-tokio: has lib/bin unit tests",
             "uncovered-cfg: has lib/bin unit tests",
+            "uncovered-heredoc: has lib/bin unit tests",
+            "uncovered-list: has lib/bin unit tests",
             "uncovered-bin: has bin `uncovered-bin` unit tests",
         ] {
             assert!(msg.contains(expected), "missing {expected} in:\n{msg}");
@@ -2491,9 +2503,12 @@ _test-unit-workspace:
         }
         std::fs::write(
             root.join("justfile"),
-            justfile.replace(
-                "    just _test-unit-workspace",
-                "    # just _test-unit-workspace",
+            format!(
+                "{}\n    cargo test --locked -p carrick-linux-arm -p carrick-linux-x86 --lib --bins\n",
+                justfile.replace(
+                    "    just _test-unit-workspace",
+                    "    # just _test-unit-workspace",
+                ),
             ),
         )
         .unwrap();
