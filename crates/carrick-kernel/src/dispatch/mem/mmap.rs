@@ -2869,10 +2869,10 @@ impl<'a> MemView<'a> {
                 return Ok(DispatchOutcome::Returned { value: 0 });
             }
             if !owner_proposal
-                && !address
+                && address
                     .0
                     .checked_add(aligned_len)
-                    .is_some_and(|end| end <= user_ceiling.exclusive_end())
+                    .is_none_or(|end| end > user_ceiling.exclusive_end())
             {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             }
