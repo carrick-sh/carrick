@@ -2423,7 +2423,7 @@ fn handoff_open_reference(
 ) -> Option<OpenReleaseAfterAperture> {
     // Revalidate after taking the aperture gate: teardown may have won first.
     let Some(key) = lease.description().open_reference() else {
-        return Some(owned_recall::handoff_or_return(lease, false));
+        return Some(owned_recall::handoff(lease, false));
     };
     let region = get_el1_region_host_ptr();
     assert_ne!(region, 0, "shared open lifetime retains its aperture");
@@ -2487,7 +2487,7 @@ fn settle_open_release(region: usize, handle: u32) -> Option<OpenReleaseAfterApe
     );
     lease.description().retire_open_reference(key);
     let retired = if lease.description().delegation_handle() != 0 {
-        owned_recall::handoff_or_return(lease, false)
+        owned_recall::handoff(lease, false)
     } else {
         Err(lease)
     };

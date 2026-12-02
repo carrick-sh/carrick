@@ -468,19 +468,15 @@ impl std::fmt::Debug for OwnedRecallRequest {
 /// The cursor reservation excludes the one initial delegation publication.
 pub fn begin(cursor: FileCursorReservation) -> Result<OwnedRecallRequest, LinuxErrno> {
     let lease = cursor.description().retain_fd_lease().ok_or(LINUX_EBADF)?;
-    let job = handoff(lease.clone(), true);
+    let job = handoff(lease.clone(), true).ok();
     Ok(OwnedRecallRequest { job, cursor, lease })
 }
 
 /// Called only after lifecycle admission retained the last functional reference.
-pub(crate) fn handoff(lease: FileDescriptionFdLease, full: bool) -> Option<Arc<RecallJob>> {
-    handoff_or_return(lease, full).ok()
-}
-
 /// Keep an unclaimed lease owned by the caller. Aperture callers must release
 /// it only after dropping APERTURE_DRAIN: its destructor can hand off another
 /// open reference and enter the same gate.
-pub(super) fn handoff_or_return(
+pub(crate) fn handoff(
     lease: FileDescriptionFdLease,
     full: bool,
 ) -> Result<Arc<RecallJob>, FileDescriptionFdLease> {
