@@ -51,8 +51,8 @@ mutant HostClaimTakesServicePark-Parked $F "                    // \`Cancelled\`
                     if rec.service_parked() && kind != Handback::Cancelled {" "                    // \`Cancelled\` transfers it (\`HostCancel\`).
                     if false && kind != Handback::Cancelled {" \
   $W::host_signal_on_a_woken_service_park_waits_for_its_owner "left: Claimed"
-mutant ExecutorWritesOwnerHandback $F "if self.service_parked() && raw_handback != Handback::Cancelled as u32 {" "if false && raw_handback != Handback::Cancelled as u32 {" \
-  $W::service_parked_owner_signal_survives_vacate_handback "left: Some\(Woken\)"
+mutant ExecutorCancelsOwnerHandback $F "let _ = self.store_owner_wake(Handback::Woken, None);" "let _ = self.store_owner_wake(Handback::Cancelled, None);" \
+  $W::service_parked_owner_signal_survives_vacate_handback "left: Some\(Cancelled\)"
 mutant CancelReaderMissesService $F "            if !rec.is_cancelled() || rec.needs_native_checkpoint() {
                 continue;" "            if !rec.is_cancelled() || rec.has_adapter_operation() {
                 continue;" \
