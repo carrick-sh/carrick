@@ -2116,6 +2116,182 @@ docker = "pending oracle"
     }
 
     #[test]
+    fn check_run_rejects_uncovered_bin_in_lib_plus_bin_and_multi_bin_crates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        // 1. Package with unit tests in BOTH lib and a bin target.
+        let both_dir = root.join("crates/both-targets");
+        std::fs::create_dir_all(both_dir.join("src")).unwrap();
+        std::fs::write(
+            both_dir.join("Cargo.toml"),
+            "[package]\nname = \"both-targets\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(both_dir.join("src/lib.rs"), "#[test]\nfn lib_unit() {}\n").unwrap();
+        std::fs::write(
+            both_dir.join("src/main.rs"),
+            "#[test]\nfn bin_unit() {}\nfn main() {}\n",
+        )
+        .unwrap();
+
+        // 2. Bin-only package with two binaries where only `alpha` has unit tests.
+        let multi_dir = root.join("crates/multi-bin");
+        std::fs::create_dir_all(multi_dir.join("src/bin")).unwrap();
+        std::fs::write(
+            multi_dir.join("Cargo.toml"),
+            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join("src/bin/alpha.rs"),
+            "#[test]\nfn alpha_unit() {}\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(multi_dir.join("src/bin/beta.rs"), "fn main() {}\n").unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/both-targets\", \"crates/multi-bin\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          true\n",
+        )
+        .unwrap();
+
+        // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect_err("run(Check) must reject uncovered bin targets in lib+bin and multi-bin crates");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("both-targets: has bin `both-targets` unit tests"),
+            "expected uncovered bin error for both-targets in:\n{msg}"
+        );
+        assert!(
+            msg.contains("multi-bin: has bin `alpha` unit tests"),
+            "expected uncovered bin error for multi-bin alpha in:\n{msg}"
+        );
+
+        // Complete coverage: add `--bin both-targets` and `--bin alpha` -> check passes.
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        check_fixture(root).expect("all lib and named bin units have a lane");
+    }
+
+    fn check_fixture(root: &Path) -> Result<(), TestLanesError> {
+        run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: "justfile".into(),
+                },
+            },
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn check_run_uses_linux_closure_even_when_local_selection_is_macos() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for name in ["carrick-cli", "carrick-linux-unit"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.join("src")).unwrap();
+            let mut manifest =
+                format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n");
+            let mut lib = "";
+            if name == "carrick-cli" {
+                manifest.push_str(
+                    r#"
+[features]
+syscall-shim = []
+platform-linux = []
+[target.'cfg(target_os = "linux")'.dependencies]
+carrick-linux-unit = { path = "../carrick-linux-unit" }
+"#,
+                );
+            } else {
+                lib = "#[test] fn unit() {}";
+            }
+            std::fs::write(path.join("Cargo.toml"), manifest).unwrap();
+            std::fs::write(path.join("src/lib.rs"), lib).unwrap();
+        }
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"carrick-cli\", \"carrick-linux-unit\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "jobs: {}\n").unwrap();
+        let lock = Command::new("cargo")
+            .arg("generate-lockfile")
+            .arg("--offline")
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            lock.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let justfile = r#"
+_platform_target := "--target=aarch64-apple-darwin"
+_platform_features := ""
+_platform_crates:
+    @cargo tree --locked -p carrick-cli {{_platform_target}} {{_platform_features}} --prefix none | sed -E 's/^([^ ]+).*/-p \1/'
+
+test:
+    x test-lanes args --lane host
+    just _test-unit-workspace
+
+test-kvm:
+    x test-lanes args --lane kvm
+
+_test-unit-workspace:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pkgs="$(just _platform_crates)"
+    cargo test --locked $pkgs --lib --bins -- --skip serial_host
+    cargo test --locked $pkgs --lib --bins serial_host
+"#;
+        std::fs::write(root.join("justfile"), justfile).unwrap();
+        check_fixture(root).expect("the Linux Cargo tree selects carrick-linux-unit");
+        std::fs::write(
+            root.join("justfile"),
+            justfile.replace(
+                "--lib --bins serial_host",
+                "--lib --bins --no-run serial_host",
+            ),
+        )
+        .unwrap();
+        let err =
+            check_fixture(root).expect_err("one half of a split shard cannot cover the target");
+        assert!(err.to_string().contains("carrick-linux-unit: has"), "{err}");
+    }
+
+    #[test]
     fn lib_exemption_needs_manual_and_a_reason() {
         let expected =
             "demo: lib-lane must be { lane = \"manual\", reason } with a non-empty reason";
