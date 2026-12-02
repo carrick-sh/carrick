@@ -4,6 +4,7 @@
 .global _start
 .text
 _start:
+    mov $1, %r12d                 /* run_to_marker's positive root witness */
     mov $1, %eax
     mov $1, %edi
     lea marker(%rip), %rsi
