@@ -1776,7 +1776,7 @@ mod tests {
 
         let fork_prepare = executor_stack(
             &[
-                "carrick_vmm_hvf::trap::frame_inventory::CowArmedRanges::arm+0x108 (in carrick)",
+                "carrick_aarch64::frame_inventory::CowArmedRanges::arm+0x108 (in carrick)",
                 "carrick_vmm_hvf::trap::process_plan::<impl carrick_vmm_hvf::trap::HvfTaskState>::build_process_plan+0x408c (in carrick)",
                 "carrick_vmm_hvf::trap::persistent_executor::<impl carrick_vmm_hvf::trap::HvfVmState>::build_process_spec+0x21c (in carrick)",
                 "<carrick_aarch64::engine::Aarch64EngineCore<V> as carrick_hal::threaded::ThreadedEngine>::build_process_spec+0xeec (in carrick)",
