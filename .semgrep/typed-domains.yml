@@ -439,7 +439,18 @@ rules:
           - pattern: EpollUserData::from_guest($X as i32 as u64)
           - pattern: EpollUserData::from_guest($X as u32)
           - pattern: EpollUserData::from_guest($X as i32)
-          - pattern: $X.raw() as u32
-          - pattern: $X.raw() as i32
     message: |
       Do not narrow an EpollUserData token at a guest conversion boundary.
+
+  - id: carrick-no-narrow-epoll-data-raw
+    languages: [rust]
+    severity: ERROR
+    patterns:
+      - pattern-either:
+          - pattern: $X.raw() as u32
+          - pattern: $X.raw() as i32
+      - metavariable-regex:
+          metavariable: $X
+          regex: '.*(?:epoll|udata|user_data).*'
+    message: |
+      Do not narrow an EpollUserData token after reading its raw value.
