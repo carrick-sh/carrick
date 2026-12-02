@@ -995,13 +995,13 @@ mod record {
         /// Write the owner's wake reason (`handback`) and optional syscall
         /// `result`. Under `SERVICE_PARK`, refuses every kind except
         /// [`Handback::Cancelled`] without storing.
-        pub fn store_owner_wake(&self, kind: Handback, result: Option<u64>) -> OwnerWake {
+        pub(super) fn store_owner_wake(&self, kind: Handback, result: Option<u64>) -> OwnerWake {
             self.write_owner_wake_raw(kind as u32, result)
         }
 
         /// Write the owner's park `deadline` (0: untimed). Refuses without
         /// storing while `SERVICE_PARK` is set.
-        pub fn set_owner_deadline(&self, deadline: u64) -> OwnerWake {
+        pub(super) fn set_owner_deadline(&self, deadline: u64) -> OwnerWake {
             if self.service_parked() {
                 return OwnerWake::ServiceParked;
             }
