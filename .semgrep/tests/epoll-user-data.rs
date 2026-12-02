@@ -23,3 +23,12 @@ fn bad_field(report: EpollReport) -> u64 {
     // ruleid: carrick-no-narrow-epoll-field-data
     report.data.raw() as u32 as u64
 }
+
+// ruleid: carrick-no-raw-epoll-record-data
+struct EpollReport {
+    data: u64,
+}
+// ruleid: carrick-no-raw-epoll-record-data
+pub struct LinuxEpollEvent {
+    pub data: u64,
+}
