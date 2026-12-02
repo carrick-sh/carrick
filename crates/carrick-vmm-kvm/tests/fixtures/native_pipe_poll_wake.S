@@ -303,7 +303,8 @@ poller:
 #ifdef USE_EPOLL
     cmpl $1, epoll_event(%rip)
     jne fail_revents
-    cmpq $0x1671, epoll_event+4(%rip)
+    movabs $0xffffffffffffffff, %rdx
+    cmpq %rdx, epoll_event+4(%rip)
     jne fail_revents
 #else
     movzwl pfd+6(%rip), %eax
@@ -656,7 +657,7 @@ usr1_restorer:
 .data
 .balign 16
 interest: .long 1
-          .quad 0x1671
+          .quad 0xffffffffffffffff
 delay: .quad 0, 50000000
 zero_ts: .quad 0, 0
 short_ts: .quad 0, 1000000
