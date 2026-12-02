@@ -95,8 +95,8 @@ pub(crate) const fn hvf_seal<T>(value: T) -> Sealed<HvfInventoryBrand, T> {
 /// This carrier's edit and unwrap of its own sealed inventory values.
 pub(crate) trait HvfSealed<T> {
     fn hvf_mut(&mut self) -> &mut T;
-    // Only tests take a sealed value apart.
-    #[cfg(test)]
+    // Only tests and the foreign-COW test support take a sealed value apart.
+    #[cfg(any(test, feature = "foreign-cow-test-support"))]
     fn hvf_into(self) -> T;
 }
 
@@ -105,8 +105,8 @@ impl<T> HvfSealed<T> for Sealed<HvfInventoryBrand, T> {
         self.edit(&HVF_INVENTORY_SEAL)
     }
 
-    // Only tests take a sealed value apart.
-    #[cfg(test)]
+    // Only tests and the foreign-COW test support take a sealed value apart.
+    #[cfg(any(test, feature = "foreign-cow-test-support"))]
     fn hvf_into(self) -> T {
         self.into_inner(&HVF_INVENTORY_SEAL)
     }
