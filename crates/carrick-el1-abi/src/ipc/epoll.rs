@@ -56,6 +56,7 @@
 //! is an object lock of this region; no lock is held across a park.
 
 use super::*;
+use carrick_abi::EpollUserData;
 
 /// Zone epoll items in one region (all epolls together). Exhaustion is not
 /// guest-visible: the host places the item in its own half instead.
@@ -222,6 +223,7 @@ pub struct IpcEpollItem {
     member: AtomicU64,
     file_key: AtomicU64,
     data: AtomicU64,
+    set_word: AtomicU64,
     events: AtomicU32,
     fd: AtomicU32,
     member_kind: AtomicU32,
@@ -250,7 +252,8 @@ impl IpcEpollItem {
         }
         Some(EpollReport {
             events: report,
-            data: self.data.load(Ordering::Relaxed),
+            data: EpollUserData::from_guest(self.data.load(Ordering::Relaxed)),
+            set_word: self.set_word.load(Ordering::Relaxed),
         })
     }
 
@@ -294,7 +297,30 @@ pub struct EpollItemRef {
 )]
 pub struct EpollReport {
     pub events: u32,
-    pub data: u64,
+    pub data: EpollUserData,
+    pub set_word: u64,
+}
+
+/// Handle to a transient readiness-set epoll created for `select`/`poll`.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+pub struct TransientEpollHandle(IpcObjectHandle);
+
+const EPOLL_TRANSIENT: u32 = 1 << 31;
+
+impl TransientEpollHandle {
+    const fn new(handle: IpcObjectHandle) -> Self {
+        Self(handle)
+    }
+
+    pub const fn object(self) -> IpcObjectHandle {
+        self.0
+    }
 }
 
 /// Why a zone `EPOLL_CTL_ADD` did not take the item. `Exists`/`NotFound`
@@ -462,6 +488,34 @@ impl<'a> IpcRegion<'a> {
     }
 
     /// Create an epoll object with an empty interest list. Host venue.
+    /// Create a transient readiness-set epoll (`select`/`poll`), marked so
+    /// [`Self::transient_epoll`] and [`Self::epoll_update_data`] reject guest epolls.
+    pub fn create_transient_epoll<W: LockWait>(
+        &self,
+        wait: &W,
+    ) -> Result<TransientEpollHandle, IpcError> {
+        let handle = self.create_epoll(wait)?;
+        if let Some(record) = self.record(handle.index()) {
+            record
+                .host_flags
+                .fetch_or(EPOLL_TRANSIENT, Ordering::Release);
+        }
+        Ok(TransientEpollHandle::new(handle))
+    }
+
+    /// Validate that `handle` is a transient readiness-set epoll created by
+    /// [`Self::create_transient_epoll`].
+    pub fn transient_epoll(&self, handle: IpcObjectHandle) -> Option<TransientEpollHandle> {
+        let record = self.record(handle.index())?;
+        if record.generation.load(Ordering::Acquire) != u64::from(handle.generation())
+            || record.kind.load(Ordering::Acquire) != KIND_EPOLL
+            || record.host_flags.load(Ordering::Acquire) & EPOLL_TRANSIENT == 0
+        {
+            return None;
+        }
+        Some(TransientEpollHandle::new(handle))
+    }
+
     pub fn create_epoll<W: LockWait>(&self, wait: &W) -> Result<IpcObjectHandle, IpcError> {
         let (index, record) = self.pop_object()?;
         let guard = self.lock_fresh(index, record, wait)?;
@@ -498,7 +552,49 @@ impl<'a> IpcRegion<'a> {
         fd: i32,
         file_key: u64,
         events: u32,
-        data: u64,
+        data: EpollUserData,
+        wait: &W,
+    ) -> Result<Option<IpcWake>, EpollCtlError> {
+        self.epoll_add_inner(epoll, member, kind, fd, file_key, events, data, 0, wait)
+    }
+
+    /// Add a transient readiness-set item (`SetWord` payload, never guest `EpollUserData`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn epoll_add_set_item<W: LockWait>(
+        &self,
+        epoll: TransientEpollHandle,
+        member: IpcObjectHandle,
+        kind: EpollMember,
+        fd: i32,
+        file_key: u64,
+        events: u32,
+        set_word: u64,
+        wait: &W,
+    ) -> Result<Option<IpcWake>, EpollCtlError> {
+        self.epoll_add_inner(
+            epoll.object(),
+            member,
+            kind,
+            fd,
+            file_key,
+            events,
+            EpollUserData::ZERO,
+            set_word,
+            wait,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn epoll_add_inner<W: LockWait>(
+        &self,
+        epoll: IpcObjectHandle,
+        member: IpcObjectHandle,
+        kind: EpollMember,
+        fd: i32,
+        file_key: u64,
+        events: u32,
+        data: EpollUserData,
+        set_word: u64,
         wait: &W,
     ) -> Result<Option<IpcWake>, EpollCtlError> {
         if kind == EpollMember::HostSocket {
@@ -522,7 +618,8 @@ impl<'a> IpcRegion<'a> {
         if epoll_guard.find_item(fd, file_key).is_some() {
             return Err(EpollCtlError::Exists);
         }
-        let (number, item) = epoll_guard.link_item(member, kind, fd, file_key, events, data)?;
+        let (number, item) =
+            epoll_guard.link_item(member, kind, fd, file_key, events, data, set_word)?;
         let member_head = member_guard.record.epoll_link.load(Ordering::Relaxed) as u32;
         item.member_prev.store(0, Ordering::Relaxed);
         item.member_next.store(member_head, Ordering::Relaxed);
@@ -578,6 +675,7 @@ impl<'a> IpcRegion<'a> {
             file_key,
             report.events,
             report.data,
+            report.set_word,
         )?;
         guard
             .record
@@ -607,7 +705,8 @@ impl<'a> IpcRegion<'a> {
             .ok_or(IpcError::ZoneLimit)?;
         item.generation.store(generation, Ordering::Release);
         item.events.store(report.events, Ordering::Relaxed);
-        item.data.store(report.data, Ordering::Relaxed);
+        item.data.store(report.data.raw(), Ordering::Relaxed);
+        item.set_word.store(report.set_word, Ordering::Relaxed);
         item.flags.fetch_and(!DISABLED, Ordering::Relaxed);
         let wake = guard.publish_host_socket(target.number, item, level, true);
         Ok((
@@ -671,7 +770,7 @@ impl<'a> IpcRegion<'a> {
         fd: i32,
         file_key: u64,
         events: u32,
-        data: u64,
+        data: EpollUserData,
         wait: &W,
     ) -> Result<Option<IpcWake>, EpollCtlError> {
         let (member, kind, target) = {
@@ -697,7 +796,8 @@ impl<'a> IpcRegion<'a> {
         let mut epoll_guard = self.lock_epoll(epoll, wait)?;
         let item = self.live_item(target).ok_or(EpollCtlError::NotFound)?;
         item.events.store(events, Ordering::Relaxed);
-        item.data.store(data, Ordering::Relaxed);
+        item.data.store(data.raw(), Ordering::Relaxed);
+        item.set_word.store(0, Ordering::Relaxed);
         item.flags.fetch_and(!DISABLED, Ordering::AcqRel);
         let wake = (level & (events | events::ALWAYS) != 0
             && item.flags.fetch_or(QUEUED, Ordering::AcqRel) & QUEUED == 0)
@@ -881,15 +981,15 @@ impl<'a> IpcRegion<'a> {
     /// readiness publication.
     pub fn epoll_update_data<W: LockWait>(
         &self,
-        epoll: IpcObjectHandle,
+        epoll: TransientEpollHandle,
         wait: &W,
         mut update: impl FnMut(u64) -> u64,
     ) -> Result<(), IpcError> {
-        let mut guard = self.lock(epoll, wait)?;
+        let mut guard = self.lock(epoll.object(), wait)?;
         let mut cursor = guard.epoll_state()?.interest_head;
         while let Some(item) = self.item(cursor) {
-            let data = item.data.load(Ordering::Relaxed);
-            item.data.store(update(data), Ordering::Relaxed);
+            let word = item.set_word.load(Ordering::Relaxed);
+            item.set_word.store(update(word), Ordering::Relaxed);
             cursor = item.interest_next.load(Ordering::Relaxed);
         }
         Ok(())
@@ -1390,6 +1490,7 @@ impl<'a> IpcObjectGuard<'a> {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn link_item(
         &mut self,
         member: IpcObjectHandle,
@@ -1397,7 +1498,8 @@ impl<'a> IpcObjectGuard<'a> {
         fd: i32,
         file_key: u64,
         events: u32,
-        data: u64,
+        data: EpollUserData,
+        set_word: u64,
     ) -> Result<(u32, &'a IpcEpollItem), EpollCtlError> {
         let region = self.region;
         let epoll = self.handle();
@@ -1411,7 +1513,8 @@ impl<'a> IpcObjectGuard<'a> {
         item.file_key.store(file_key, Ordering::Relaxed);
         item.fd.store(fd as u32, Ordering::Relaxed);
         item.events.store(events, Ordering::Relaxed);
-        item.data.store(data, Ordering::Relaxed);
+        item.data.store(data.raw(), Ordering::Relaxed);
+        item.set_word.store(set_word, Ordering::Relaxed);
         item.flags.store(0, Ordering::Relaxed);
         item.ready_next.store(0, Ordering::Relaxed);
         item.reported_epoch.store(0, Ordering::Relaxed);

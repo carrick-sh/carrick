@@ -71,7 +71,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use carrick_core_abi::host_file::ReadinessSetEntry;
 use carrick_el1_abi::ipc::epoll::{
-    EpollHarvest, EpollItemRef, EpollMember, EpollReport, IPC_EPOLL_ITEMS, events,
+    EpollHarvest, EpollItemRef, EpollMember, EpollReport, IPC_EPOLL_ITEMS, TransientEpollHandle,
+    events,
 };
 use carrick_el1_abi::ipc::fd::{
     AccessMode, Description, Error as FdError, Fd, StatusFlags, TableId,
@@ -199,7 +200,7 @@ pub(super) fn collect_ready<R: From<IpcError>>(
             Err(refused) => return Err(refused),
         };
         for report in &reports[..harvest.reported] {
-            let word = SetWord::from_raw(report.data);
+            let word = SetWord::from_raw(report.set_word);
             let classes = select_ready(word.interest, report.events);
             if classes == 0 {
                 continue;
@@ -270,7 +271,8 @@ pub fn record_answer(
     ready: &[SelectReady],
     wait: &impl LockWait,
 ) -> Result<(), IpcError> {
-    region.epoll_update_data(epoll, wait, |raw| {
+    let transient = region.transient_epoll(epoll).ok_or(IpcError::Corrupt)?;
+    region.epoll_update_data(transient, wait, |raw| {
         let word = SetWord::from_raw(raw);
         let classes = ready
             .iter()
@@ -292,7 +294,8 @@ pub fn recorded_answer(
 ) -> Result<Vec<SelectReady>, IpcError> {
     let mut ready = Vec::new();
     let mut refused = false;
-    region.epoll_update_data(epoll, wait, |raw| {
+    let transient = region.transient_epoll(epoll).ok_or(IpcError::Corrupt)?;
+    region.epoll_update_data(transient, wait, |raw| {
         let word = SetWord::from_raw(raw);
         if word.ready != 0 {
             refused |= ready.try_reserve(1).is_err();
@@ -529,8 +532,8 @@ fn build<E: IpcExecution>(
 ) -> Result<(OfdPin, IpcObjectHandle, Vec<ReadinessSetEntry>), Build> {
     let epoll = loop {
         let seen = region.object_count();
-        match region.create_epoll(&EL1_WAIT) {
-            Ok(object) => break object,
+        match region.create_transient_epoll(&EL1_WAIT) {
+            Ok(transient) => break transient,
             Err(IpcError::NoObjects) => {
                 if region.grow_objects(seen).is_err() {
                     return Err(Build::Errno(carrick_abi::LINUX_ENOMEM));
@@ -539,7 +542,10 @@ fn build<E: IpcExecution>(
             Err(_) => return Err(Build::Unrouted),
         }
     };
-    let backing = IpcBacking::Epoll { object: epoll }.encode();
+    let backing = IpcBacking::Epoll {
+        object: epoll.object(),
+    }
+    .encode();
     let authority = region.fd(EL1_WAIT);
     let pin = match authority.create_pinned(Description::new(
         backing,
@@ -553,7 +559,7 @@ fn build<E: IpcExecution>(
         }
     };
     match enrol(sched, region, table, call, epoll, carrier) {
-        Ok(hosts) => Ok((pin, epoll, hosts)),
+        Ok(hosts) => Ok((pin, epoll.object(), hosts)),
         Err(refused) => {
             // The description's final release destroys the epoll and
             // unlinks every item enrolled so far.
@@ -568,7 +574,7 @@ fn enrol<E: IpcExecution>(
     region: &IpcRegion<'_>,
     table: TableId,
     call: &SetCall,
-    epoll: IpcObjectHandle,
+    epoll: TransientEpollHandle,
     carrier: bool,
 ) -> Result<Vec<ReadinessSetEntry>, Build> {
     let mut hosts = Vec::new();
@@ -627,7 +633,7 @@ fn enrol<E: IpcExecution>(
             let added = IpcBacking::decode(description.backing)
                 .and_then(EpollMember::of_backing)
                 .map(|(member, kind)| {
-                    region.epoll_add(
+                    region.epoll_add_set_item(
                         epoll,
                         member,
                         kind,

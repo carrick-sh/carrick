@@ -99,17 +99,12 @@ pub(super) fn read_epoll_event(
         return Err(MemoryError::OutOfBounds { address, length: 1 });
     }
     match guest_abi {
-        LinuxGuestAbi::Aarch64 => memory.read_struct(address),
-        LinuxGuestAbi::X86_64 => {
-            let event: LinuxX8664EpollEvent = memory.read_struct(address)?;
-            let events = event.events;
-            let data = event.data;
-            Ok(LinuxEpollEvent {
-                events,
-                _pad: 0,
-                data,
-            })
-        }
+        LinuxGuestAbi::Aarch64 => Ok(LinuxEpollEvent::decode_aarch64(
+            memory.read_struct(address)?,
+        )),
+        LinuxGuestAbi::X86_64 => Ok(LinuxX8664EpollEvent::decode_event(
+            memory.read_struct(address)?,
+        )),
     }
 }
 
@@ -199,13 +194,33 @@ pub(super) fn next_epoll_reg_gen() -> u32 {
 /// kernel's stable key, auto-removed on close); the udata carries the routing
 /// identity so a drained event resolves to its CURRENT owner directly
 /// (`interest[guest_fd]`) without re-deriving it from the racy host-fd map.
-pub(super) fn pack_epoll_udata(guest_fd: i32, generation: u32) -> u64 {
-    ((generation as u64) << 32) | (guest_fd as u32 as u64)
-}
+/// Typed host multiplexer `udata` token: low 32 bits = guest fd, high 32 = registration generation.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+#[repr(transparent)]
+pub(super) struct HostEpollUdata(u64);
 
-/// Inverse of [`pack_epoll_udata`]: `(guest_fd, generation)`.
-pub(super) fn unpack_epoll_udata(udata: u64) -> (i32, u32) {
-    ((udata & 0xFFFF_FFFF) as u32 as i32, (udata >> 32) as u32)
+impl HostEpollUdata {
+    pub(super) const fn pack(guest_fd: i32, generation: u32) -> Self {
+        Self(((generation as u64) << 32) | (guest_fd as u32 as u64))
+    }
+
+    pub(super) const fn unpack(self) -> (i32, u32) {
+        ((self.0 & 0xFFFF_FFFF) as u32 as i32, (self.0 >> 32) as u32)
+    }
+
+    pub(super) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub(super) const fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 pub(super) fn clear_pending_epoll_ready(
