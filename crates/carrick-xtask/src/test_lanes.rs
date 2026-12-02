@@ -324,7 +324,84 @@ fn file_has_test_attr(path: &Path) -> bool {
     let Ok(content) = std::fs::read_to_string(path) else {
         return false;
     };
-    content.contains("#[test]") || content.contains("#[ test")
+    source_has_test_attr(&content)
+}
+
+/// Detect Rust unit-test attributes in source text while ignoring `//` line
+/// comments: `#[test]`, `#[tokio::test]`, `#[core::prelude::v1::test]`,
+/// `#[std::prelude::v1::test]`, and `#[cfg_attr(..., test)]` /
+/// `#[cfg_attr(..., tokio::test...)]` (#3383).
+fn source_has_test_attr(content: &str) -> bool {
+    let mut stripped = String::with_capacity(content.len());
+    for line in content.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        stripped.push_str(code);
+        stripped.push('\n');
+    }
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let mut depth = 1_usize;
+            let mut j = i + 2;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner = stripped[i + 2..j - 1].trim();
+                if attr_is_test(inner) {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn attr_is_test(inner: &str) -> bool {
+    let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    if matches!(
+        compact.as_str(),
+        "test" | "core::prelude::v1::test" | "std::prelude::v1::test"
+    ) || compact == "tokio::test"
+        || compact.starts_with("tokio::test(")
+    {
+        return true;
+    }
+    if let Some(rest) = compact
+        .strip_prefix("cfg_attr(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let mut depth = 0_usize;
+        let mut start = 0_usize;
+        let mut arg_index = 0_usize;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    if arg_index > 0 && attr_is_test(&rest[start..idx]) {
+                        return true;
+                    }
+                    arg_index += 1;
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if arg_index > 0 && attr_is_test(&rest[start..]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn dir_has_test_attr(dir: &Path) -> bool {
@@ -575,13 +652,9 @@ pub fn linux_lib_errors(
     let kvm = recipe_text(root, justfile, "test-kvm").unwrap_or_default();
     let mut errors = Vec::new();
     for (package, src) in libs {
-        let in_kvm = kvm.lines().any(|line| {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            tokens
-                .windows(2)
-                .any(|w| w[0] == "-p" && w[1] == package.as_str())
-                && tokens.contains(&"--lib")
-        });
+        let in_kvm = kvm
+            .lines()
+            .any(|line| cargo_test_covers_unit(line, package, false));
         let in_portable = linux_portable.iter().any(|step| {
             step.program == "cargo"
                 && step.args.first() == Some(&"test")
@@ -607,9 +680,42 @@ pub fn linux_lib_errors(
 /// - `test-kernel-semantics`: `portable` (`ubuntu-latest`) and `kernel-linux-native` (`ubuntu-24.04-arm`)
 pub const UNIT_TEST_RECIPES: &[&str] = &["test", "test-kvm", "test-kernel-semantics"];
 
-/// Workspace packages that have a `lib` or `bin` target whose source directory
-/// contains `#[test]`, sorted by package name.
-pub fn unit_test_packages(metadata: &Value) -> Vec<(String, PathBuf)> {
+/// One workspace package whose `lib` or `bin` targets contain unit tests.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnitTestPackage {
+    pub package: String,
+    pub src_path: PathBuf,
+    /// True when the package's unit tests live only in `bin` target(s), so
+    /// `cargo test -p <pkg> --lib` does not execute them (#3383).
+    pub bin_only: bool,
+}
+
+fn dir_has_test_attr_excluding(dir: &Path, excluded: &BTreeSet<PathBuf>) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if excluded.contains(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "bin") {
+                continue;
+            }
+            if dir_has_test_attr_excluding(&path, excluded) {
+                return true;
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") && file_has_test_attr(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Workspace packages that have a `lib` or `bin` target containing unit tests,
+/// sorted by package name.
+pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
     let packages = metadata
         .get("packages")
         .and_then(Value::as_array)
@@ -623,26 +729,60 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<(String, PathBuf)> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let target_has_tests = |kind: &str| {
-            targets.iter().find_map(|target| {
-                let is_kind = target
+        let bin_paths: BTreeSet<PathBuf> = targets
+            .iter()
+            .filter(|target| {
+                target
                     .get("kind")
                     .and_then(Value::as_array)
-                    .is_some_and(|kinds| kinds.iter().any(|k| k == kind));
-                if !is_kind {
-                    return None;
-                }
-                let src = target.get("src_path").and_then(Value::as_str)?;
-                let src_path = PathBuf::from(src);
-                let dir = match src_path.parent() {
-                    Some(dir) if !dir.as_os_str().is_empty() => dir,
-                    _ => Path::new("."),
-                };
-                dir_has_test_attr(dir).then_some(src_path)
+                    .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
             })
-        };
-        if let Some(src_path) = target_has_tests("lib").or_else(|| target_has_tests("bin")) {
-            found.push((name.to_owned(), src_path));
+            .filter_map(|target| target.get("src_path").and_then(Value::as_str))
+            .map(PathBuf::from)
+            .collect();
+        let lib_src = targets.iter().find_map(|target| {
+            let is_lib = target
+                .get("kind")
+                .and_then(Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|k| k == "lib"));
+            is_lib
+                .then(|| target.get("src_path").and_then(Value::as_str))
+                .flatten()
+                .map(PathBuf::from)
+        });
+        let lib_has_tests = lib_src.as_ref().is_some_and(|src_path| {
+            let dir = match src_path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            file_has_test_attr(src_path) || dir_has_test_attr_excluding(dir, &bin_paths)
+        });
+        if lib_has_tests {
+            if let Some(src_path) = lib_src {
+                found.push(UnitTestPackage {
+                    package: name.to_owned(),
+                    src_path,
+                    bin_only: false,
+                });
+            }
+            continue;
+        }
+        let bin_with_tests = bin_paths.iter().find(|src_path| {
+            if bin_target_has_tests(src_path) {
+                return true;
+            }
+            lib_src.is_none()
+                && src_path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .is_some_and(dir_has_test_attr)
+        });
+        if let Some(src_path) = bin_with_tests {
+            found.push(UnitTestPackage {
+                package: name.to_owned(),
+                src_path: src_path.clone(),
+                bin_only: true,
+            });
         }
     }
     found.sort();
@@ -664,12 +804,225 @@ fn justfile_unit_subrecipes(justfile: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// True iff a shell command line actually executes `cargo test` for `package`'s
+/// unit tests (rejecting comments, non-test verbs like `cargo build`,
+/// `--no-run`, `--doc`, `--test`/`--tests`, `--example`, `--bench`, and
+/// `--lib` on a bin-only crate) (#3383).
+/// Locate a `cargo test` invocation at command position (after optional
+/// `env`, `VAR=val`, `{{_admit}}`, or `exec` prefixes — never after `echo` or
+/// inside a `#` comment) and return the arguments following `test`.
+fn cargo_test_args_in_segment<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "cargo" || tok == "{{_cargo}}" || tok.ends_with("/cargo") {
+            idx += 1;
+            break;
+        }
+        if tok == "env" || tok == "exec" || tok == "{{_admit}}" || tok.contains('=') {
+            idx += 1;
+            continue;
+        }
+        return None;
+    }
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if matches!(
+            tok,
+            "--locked" | "--offline" | "--frozen" | "-q" | "--quiet" | "-v" | "--verbose"
+        ) {
+            idx += 1;
+        } else if matches!(tok, "--config" | "--color" | "--manifest-path" | "-Z") {
+            idx += 2;
+        } else if tok.starts_with("--config=")
+            || tok.starts_with("--color=")
+            || tok.starts_with("--manifest-path=")
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if tokens.get(idx) == Some(&"test") {
+        Some(&tokens[idx + 1..])
+    } else {
+        None
+    }
+}
+
+fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
+    if is_lib {
+        return cargo_test_covers_unit(line, package, false);
+    }
+    let uncommented = line.split('#').next().unwrap_or("").trim();
+    if uncommented.is_empty() {
+        return false;
+    }
+    for segment in uncommented.split([';', '&', '|']) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(args) = cargo_test_args_in_segment(&tokens) else {
+            continue;
+        };
+        let mut has_pkg = false;
+        let mut has_matching_test = false;
+        let mut has_tests = false;
+        let mut has_all_targets = false;
+        let mut has_other_target = false;
+        let mut disqualified = false;
+        let mut i = 0;
+        while i < args.len() {
+            let tok = args[i];
+            if tok == "--" {
+                break;
+            }
+            match tok {
+                "-p" | "--package" => {
+                    if args.get(i + 1) == Some(&package) {
+                        has_pkg = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                t if t.starts_with("--package=") => {
+                    if t.strip_prefix("--package=") == Some(package) {
+                        has_pkg = true;
+                    }
+                }
+                "--no-run" | "--doc" => {
+                    disqualified = true;
+                    break;
+                }
+                "--test" => {
+                    if args.get(i + 1) == Some(&target) {
+                        has_matching_test = true;
+                    } else {
+                        has_other_target = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                t if t.starts_with("--test=") => {
+                    if t.strip_prefix("--test=") == Some(target) {
+                        has_matching_test = true;
+                    } else {
+                        has_other_target = true;
+                    }
+                }
+                "--tests" => has_tests = true,
+                "--all-targets" => has_all_targets = true,
+                "--lib" | "--bins" | "--examples" | "--benches" => has_other_target = true,
+                "--bin" | "--example" | "--bench" => {
+                    has_other_target = true;
+                    i += 2;
+                    continue;
+                }
+                t if t.starts_with("--bin=")
+                    || t.starts_with("--example=")
+                    || t.starts_with("--bench=") =>
+                {
+                    has_other_target = true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if disqualified || !has_pkg {
+            continue;
+        }
+        if has_matching_test || has_tests || has_all_targets || !has_other_target {
+            return true;
+        }
+    }
+    false
+}
+
+fn cargo_test_covers_unit(line: &str, package: &str, bin_only: bool) -> bool {
+    let uncommented = line.split('#').next().unwrap_or("").trim();
+    if uncommented.is_empty() {
+        return false;
+    }
+    for segment in uncommented.split([';', '&', '|']) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(args) = cargo_test_args_in_segment(&tokens) else {
+            continue;
+        };
+        let mut has_pkg = false;
+        let mut has_lib = false;
+        let mut has_bin = false;
+        let mut has_other_target = false;
+        let mut has_all_targets = false;
+        let mut disqualified = false;
+        let mut i = 0;
+        while i < args.len() {
+            let tok = args[i];
+            if tok == "--" {
+                break;
+            }
+            match tok {
+                "-p" | "--package" => {
+                    if args.get(i + 1) == Some(&package) {
+                        has_pkg = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                t if t.starts_with("--package=") => {
+                    if t.strip_prefix("--package=") == Some(package) {
+                        has_pkg = true;
+                    }
+                }
+                "--no-run" | "--doc" => {
+                    disqualified = true;
+                    break;
+                }
+                "--test" | "--example" | "--bench" => {
+                    has_other_target = true;
+                    i += 2;
+                    continue;
+                }
+                "--tests" | "--examples" | "--benches" => {
+                    has_other_target = true;
+                }
+                t if t.starts_with("--test=")
+                    || t.starts_with("--example=")
+                    || t.starts_with("--bench=") =>
+                {
+                    has_other_target = true;
+                }
+                "--lib" => has_lib = true,
+                "--bins" => has_bin = true,
+                "--bin" => {
+                    has_bin = true;
+                    i += 2;
+                    continue;
+                }
+                t if t.starts_with("--bin=") => has_bin = true,
+                "--all-targets" => has_all_targets = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        if disqualified || !has_pkg {
+            continue;
+        }
+        let target_matches = if bin_only {
+            has_bin || has_all_targets || (!has_lib && !has_other_target)
+        } else {
+            has_lib || has_all_targets || (!has_bin && !has_other_target)
+        };
+        if target_matches {
+            return true;
+        }
+    }
+    false
+}
+
 /// Every package in `packages` whose lib/bin unit tests no lane runs.
 pub fn unit_test_errors(
     root: &Path,
     justfile: &str,
     workflow: &str,
-    packages: &[(String, PathBuf)],
+    packages: &[UnitTestPackage],
     platform_closure: &BTreeSet<String>,
     exempt: &BTreeSet<String>,
 ) -> Vec<String> {
@@ -681,28 +1034,21 @@ pub fn unit_test_errors(
         .collect();
     let x86_commands = x86_job_commands(workflow).unwrap_or_default();
     let mut errors = Vec::new();
-    for (package, src) in packages {
+    for unit in packages {
+        let package = &unit.package;
         let in_closure = platform_closure.contains(package);
         let in_recipe = recipe_bodies.iter().any(|text| {
-            text.lines().any(|line| {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                tokens
-                    .windows(2)
-                    .any(|w| w[0] == "-p" && w[1] == package.as_str())
-                    && tokens.contains(&"--lib")
-            })
+            text.lines()
+                .any(|line| cargo_test_covers_unit(line, package, unit.bin_only))
         });
-        let in_x86 = x86_commands.iter().any(|line| {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            tokens
-                .windows(2)
-                .any(|w| w[0] == "-p" && w[1] == package.as_str())
-        });
+        let in_x86 = x86_commands
+            .iter()
+            .any(|line| cargo_test_covers_unit(line, package, unit.bin_only));
         let is_exempt = exempt.contains(package);
         if !in_closure && !in_recipe && !in_x86 && !is_exempt {
             errors.push(format!(
                 "{package}: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `lib-lane` manual exemption",
-                src.display()
+                unit.src_path.display()
             ));
         }
     }
@@ -848,7 +1194,10 @@ fn x86_job_commands(workflow: &str) -> Result<Vec<String>, String> {
         .flatten()
         .filter_map(|step| step["run"].as_str())
         .flat_map(str::lines)
-        .filter(|line| line.contains("cargo test"))
+        .filter(|line| {
+            let uncommented = line.split('#').next().unwrap_or("").trim();
+            uncommented.contains("cargo") && uncommented.contains("test")
+        })
         .map(str::to_owned)
         .collect())
 }
@@ -876,13 +1225,11 @@ pub fn x86_root_errors(workflow: &str, roots: &[(String, String, PathBuf)]) -> V
     };
     roots
         .iter()
-        .filter(|(package, _, _)| {
-            !commands.iter().any(|line| {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                tokens
-                    .windows(2)
-                    .any(|w| w[0] == "-p" && w[1] == package.as_str())
-            })
+        .filter(|(package, target, src)| {
+            let is_lib = src.file_name().is_some_and(|n| n == "lib.rs");
+            !commands
+                .iter()
+                .any(|line| cargo_test_covers_x86_root(line, package, target, is_lib))
         })
         .map(|(package, target, src)| {
             format!(
@@ -1438,7 +1785,14 @@ docker = "pending oracle"
         }]);
         let metadata = json!({"packages": [demo]});
         let packages = unit_test_packages(&metadata);
-        assert_eq!(packages, vec![("demo".to_owned(), lib_path.clone())]);
+        assert_eq!(
+            packages,
+            vec![UnitTestPackage {
+                package: "demo".to_owned(),
+                src_path: lib_path.clone(),
+                bin_only: false,
+            }]
+        );
 
         let expected = format!(
             "demo: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p demo --lib`, not in ci.yml `x86-host-tests`, and no `lib-lane` manual exemption",
@@ -1537,8 +1891,228 @@ docker = "pending oracle"
         let metadata = json!({"packages": [plain, tested]});
         assert_eq!(
             unit_test_packages(&metadata),
-            vec![("tested".to_owned(), tested_path)]
+            vec![UnitTestPackage {
+                package: "tested".to_owned(),
+                src_path: tested_path,
+                bin_only: false,
+            }]
         );
+    }
+
+    #[test]
+    fn unit_test_coverage_rejects_comments_non_test_verbs_disqualified_flags_and_bin_only_lib() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lib_dir = temp_dir.path().join("demo/src");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_path = lib_dir.join("lib.rs");
+        std::fs::write(&lib_path, "#[test]\nfn unit_case() {}\n").unwrap();
+
+        let bin_dir = temp_dir.path().join("binonly/src");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("main.rs");
+        std::fs::write(&bin_path, "#[test]\nfn bin_unit_case() {}\n").unwrap();
+
+        let mut demo = package("demo", &[], json!({}));
+        demo["targets"] = json!([{
+            "name": "demo",
+            "kind": ["lib"],
+            "src_path": lib_path.to_str().unwrap(),
+        }]);
+        let mut binonly = package("binonly", &[], json!({}));
+        binonly["targets"] = json!([{
+            "name": "binonly",
+            "kind": ["bin"],
+            "src_path": bin_path.to_str().unwrap(),
+        }]);
+        let metadata = json!({"packages": [demo, binonly]});
+        let packages = unit_test_packages(&metadata);
+        assert_eq!(
+            packages,
+            vec![
+                UnitTestPackage {
+                    package: "binonly".to_owned(),
+                    src_path: bin_path,
+                    bin_only: true,
+                },
+                UnitTestPackage {
+                    package: "demo".to_owned(),
+                    src_path: lib_path,
+                    bin_only: false,
+                },
+            ]
+        );
+
+        let demo_only = &packages[1..2];
+        let bin_only = &packages[0..1];
+        let wf = |cmd: &str| {
+            format!(
+                "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          {cmd}\n"
+            )
+        };
+
+        for bad_just in [
+            "test-kvm:\n    # cargo test -p demo --lib\n",
+            "test-kvm:\n    cargo build -p demo --lib\n",
+            "test-kvm:\n    cargo test -p demo --lib --no-run\n",
+            "test-kvm:\n    cargo test -p demo --doc\n",
+            "test-kvm:\n    cargo test -p demo --test integration\n",
+            "test-kvm:\n    cargo test -p demo --tests\n",
+        ] {
+            let errs = unit_test_errors(
+                temp_dir.path(),
+                bad_just,
+                "",
+                demo_only,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            );
+            assert_eq!(errs.len(), 1, "justfile `{bad_just}` must not cover demo");
+        }
+        for bad_wf in [
+            "# cargo test -p demo --lib",
+            "cargo build -p demo --lib",
+            "cargo test -p demo --no-run",
+            "cargo test -p demo --doc",
+            "cargo test -p demo --test integration",
+        ] {
+            let errs = unit_test_errors(
+                temp_dir.path(),
+                "",
+                &wf(bad_wf),
+                demo_only,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            );
+            assert_eq!(errs.len(), 1, "workflow `{bad_wf}` must not cover demo");
+        }
+
+        assert!(
+            unit_test_errors(
+                temp_dir.path(),
+                "test:\n    cargo test -p demo --lib --tests\n",
+                "",
+                demo_only,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+            .is_empty()
+        );
+
+        assert_eq!(
+            unit_test_errors(
+                temp_dir.path(),
+                "test:\n    cargo test -p binonly --lib\n",
+                &wf("cargo test -p binonly --lib"),
+                bin_only,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+            .len(),
+            1
+        );
+        for good in [
+            "cargo test -p binonly --bin binonly",
+            "cargo test -p binonly --bins",
+            "cargo test -p binonly",
+        ] {
+            assert!(
+                unit_test_errors(
+                    temp_dir.path(),
+                    &format!("test:\n    {good}\n"),
+                    "",
+                    bin_only,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )
+                .is_empty(),
+                "expected `{good}` to cover bin-only crate"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_test_packages_detects_tokio_and_cfg_attr_tests_and_ignores_comments() {
+        assert!(source_has_test_attr("#[test]\nfn a() {}\n"));
+        assert!(source_has_test_attr("#[tokio::test]\nasync fn a() {}\n"));
+        assert!(source_has_test_attr(
+            "#[tokio::test(flavor = \"multi_thread\")]\nasync fn a() {}\n"
+        ));
+        assert!(source_has_test_attr(
+            "#[cfg_attr(not(miri), test)]\nfn a() {}\n"
+        ));
+        assert!(source_has_test_attr(
+            "#[cfg_attr(\n    target_os = \"linux\",\n    tokio::test\n)]\nasync fn a() {}\n"
+        ));
+        assert!(!source_has_test_attr("// #[test]\nfn a() {}\n"));
+        assert!(!source_has_test_attr("pub fn answer() -> u32 { 42 }\n"));
+    }
+
+    #[test]
+    fn check_run_rejects_uncovered_unit_package() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        for (pkg, file, src) in [
+            (
+                "uncovered-tokio",
+                "src/lib.rs",
+                "#[tokio::test]\nasync fn unit_case() {}\n",
+            ),
+            (
+                "uncovered-cfg",
+                "src/lib.rs",
+                "#[cfg_attr(not(miri), test)]\nfn unit_case() {}\n",
+            ),
+            (
+                "uncovered-bin",
+                "src/main.rs",
+                "#[test]\nfn unit_case() {}\nfn main() {}\n",
+            ),
+        ] {
+            let dir = root.join("crates").join(pkg);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join(file), src).unwrap();
+        }
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect_err("run(Check) must reject every false-negative coverage case");
+        let msg = err.to_string();
+        for pkg in ["uncovered-tokio", "uncovered-cfg", "uncovered-bin"] {
+            assert!(
+                msg.contains(&format!("{pkg}: has lib/bin unit tests")),
+                "missing expected error for {pkg} in:\n{msg}"
+            );
+        }
     }
 
     #[test]
