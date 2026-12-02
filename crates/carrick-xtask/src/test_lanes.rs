@@ -935,22 +935,21 @@ fn shell_tokens(segment: &str) -> Vec<&str> {
     tokens
 }
 
+/// A shell-encoded argument can change meaning after the audit tokenizes it.
+fn cargo_test_arg_is_literal(arg: &str) -> bool {
+    arg.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '=' | '.' | ',' | ':' | '/')
+    }) || matches!(
+        arg,
+        "{{ARGS}}" | "{{_platform_features}}" | "$pkgs" | "\"$@\""
+    )
+}
+
 fn cargo_test_does_not_run_all(args: &[&str]) -> bool {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
-        // Shell quoting, escapes and substitutions can change an option
-        // after this audit has tokenized it (e.g. `--no-'run'`). Credit only
-        // literal Cargo arguments and the gate's known passthrough tokens.
-        let literal = arg.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '=' | '.' | ',' | ':' | '/')
-        });
-        if !literal
-            && !matches!(
-                arg,
-                "{{ARGS}}" | "{{_platform_features}}" | "$pkgs" | "\"$@\""
-            )
-        {
+        if !cargo_test_arg_is_literal(arg) {
             return true;
         }
         if matches!(
@@ -1423,7 +1422,8 @@ fn load_platform_closure(
                 let Some(args) = cargo_test_args_in_segment(&tokens) else {
                     continue;
                 };
-                if args.contains(&"--no-run")
+                if !args.iter().all(|arg| cargo_test_arg_is_literal(arg))
+                    || args.contains(&"--no-run")
                     || args.contains(&"--doc")
                     || !args.contains(&"--lib")
                     || !args.contains(&"--bins")
@@ -2853,6 +2853,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("a build-only Linux command runs no unit tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --no-'run' --lib --bins",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a shell-quoted build-only option runs no Linux tests");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
