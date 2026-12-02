@@ -416,8 +416,16 @@ fn the_claim_names_its_exact_predecessor_execution() {
         .unwrap();
     assert!(claim.names_execution(CARRIER, execution(2, PREDECESSOR, INCARNATION)));
     assert!(claim.predecessor_is(CARRIER, execution(2, PREDECESSOR, INCARNATION)));
-    assert!(!claim.names_execution(CARRIER, execution(3, PREDECESSOR, INCARNATION)));
+    // A non-leader thread carries its own task key (3 != leader 2) with the
+    // same thread_generation (9) and execution generation (11) (#3435).
+    assert!(claim.names_execution(CARRIER, execution(3, PREDECESSOR, INCARNATION)));
     assert!(claim.predecessor_is(CARRIER, execution(3, PREDECESSOR, INCARNATION)));
+    let mut other_thread = execution(2, PREDECESSOR, INCARNATION);
+    other_thread.binding.thread_generation = EntryThreadGeneration::from_raw(10);
+    assert!(!claim.names_execution(CARRIER, other_thread));
+    let mut other_gen = execution(2, PREDECESSOR, INCARNATION);
+    other_gen.binding.generation = SnapshotGeneration::from_raw(12);
+    assert!(!claim.names_execution(CARRIER, other_gen));
     assert!(!claim.predecessor_is(CARRIER, execution(2, PREDECESSOR + 1, INCARNATION)));
     assert!(!claim.predecessor_is(CARRIER, execution(2, PREDECESSOR, INCARNATION + 1)));
     assert!(!claim.predecessor_is(

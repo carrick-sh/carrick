@@ -65,6 +65,16 @@ child:
     pause
     cmpl $2, ready(%rip)
     jne 2b
+#ifdef NON_LEADER_ONLY
+    /* Keep the thread-group leader spinning so the cloned non-leader always
+     * owns execve and must drain the leader (#3435). */
+    test %rax, %rax
+    jz 3f
+4:
+    pause
+    jmp 4b
+3:
+#endif
 
     pushq $0
     mov %rsp, %rdx                /* envp */
