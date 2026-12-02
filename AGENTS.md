@@ -156,6 +156,8 @@ Docker oracle. The scoreboard is the fast smoke check.
 - **Pre-existing means it fails on current GitHub main**, not on the PR's base.
 - **Gate and test tooling passes a known-answer run** before anything relies
   on it. A workflow change records `Known-answer run: <id>` on its PR.
+- **A change that makes a job required records its recent durations** against
+  its timeout, and fixes headroom under 25% first.
 - **Correctness holds under load.** Never wait for a quiet box to get a
   verdict. Quietness is only for performance measurement. Perf claims need a
   paired, interleaved A/B on one host; otherwise write "suggests".
