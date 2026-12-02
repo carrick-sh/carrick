@@ -4683,8 +4683,9 @@ mod nested_epoll_readiness_tests {
     #[test]
     fn epoll_user_data_roundtrip_arbitrary_u64_both_layouts_zone() {
         let mut tokens = vec![
-            0u64,
+            0x8000_0001_7fff_fffeu64,
             1u64,
+            0u64,
             (0x0000_7fff_1234_5678u64 << 16) | 0xbeef,
             0x8000_0000_0000_0001u64,
             u64::MAX,
