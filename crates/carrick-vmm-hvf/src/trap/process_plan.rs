@@ -1570,7 +1570,7 @@ impl HvfTaskState {
             let reservation = parent_inventory.hvf_mut().process_reservation.take();
             let mut child = HvpatchFrameInventory::with_frames(
                 &HVF_INVENTORY_SEAL,
-                std::sync::Arc::clone(&parent_inventory.frames),
+                parent_inventory.frames.clone(),
             );
             child.hvf_mut().process_reservation = reservation;
             std::sync::Arc::new(parking_lot::Mutex::new(child))
@@ -1582,11 +1582,7 @@ impl HvfTaskState {
             request.shares_mm(),
             &projection_ranges,
         )?;
-        disarm_independent_fork_mappings(
-            child_cow_armed.hvf_mut(),
-            request.shares_mm(),
-            &mappings,
-        );
+        disarm_independent_fork_mappings(child_cow_armed.hvf_mut(), request.shares_mm(), &mappings);
         if let Some(debug_va) = fork_debug_va() {
             let covered = child_cow_armed
                 .ranges

@@ -1766,7 +1766,7 @@ impl HvfVmState {
                 "EL1 frame-grant retirement has no inventory authority".to_owned(),
             )
         })?;
-        let lease = AuthenticatedLease::of_alias(&alias);
+        let lease = AuthenticatedLease::of_alias(&HVF_INVENTORY_SEAL, &alias);
         let leases = std::collections::BTreeSet::from([lease.lease()]);
         let inventory = {
             let inventory = self.frame_inventory.lock();
@@ -6033,8 +6033,11 @@ impl HvfVmState {
                 // published under: a row that outlived its lease names a
                 // recycled IPA, and the address alone would retire its
                 // successor.
-                let authenticated =
-                    AuthenticatedLease::from_rows(&planned_leases, &registry_before);
+                let authenticated = AuthenticatedLease::from_rows(
+                    &HVF_INVENTORY_SEAL,
+                    &planned_leases,
+                    &registry_before,
+                );
                 Self::inventory_lease_retirement_shape(&inventory, &authenticated, &|frame| {
                     authority.frame_mapping_count(frame).map_err(|error| {
                         TrapError::Hypervisor(format!(
@@ -6428,7 +6431,7 @@ impl HvfVmState {
         // This retirement's Kernel commit is applied. If its unmap was a
         // frame's last, the Kernel retired the frame in it; the owner follows.
         if let (Some(registry), Some(authority)) = (registry, self.cow_authority.clone()) {
-            let frames = std::sync::Arc::clone(&self.frame_inventory.lock().frames);
+            let frames = self.frame_inventory.lock().frames.clone();
             Self::settle_declined_lease_remainders(
                 &custody,
                 &frames,

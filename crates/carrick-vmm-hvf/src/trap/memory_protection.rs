@@ -1125,7 +1125,7 @@ pub(crate) fn unregister_alias_entries(
     let mut candidates = std::collections::BTreeSet::new();
     let mut touched_scopes = std::collections::BTreeSet::new();
     for (_, entry) in &overlapping {
-        candidates.insert(AuthenticatedLease::of_alias(entry));
+        candidates.insert(AuthenticatedLease::of_alias(&HVF_INVENTORY_SEAL, entry));
         touched_scopes.insert(entry.ownership_scope);
     }
 
@@ -1269,7 +1269,7 @@ pub(crate) fn unregister_alias_entries(
                 .is_some_and(|rows| {
                     note_alias_state_rows_scanned(rows.len());
                     rows.iter().any(|(_, alias)| {
-                        let lease = AuthenticatedLease::of_alias(alias);
+                        let lease = AuthenticatedLease::of_alias(&HVF_INVENTORY_SEAL, alias);
                         other_incarnation |=
                             lease.lease() == candidate.lease() && lease != *candidate;
                         lease == *candidate

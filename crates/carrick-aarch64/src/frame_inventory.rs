@@ -263,9 +263,117 @@ impl<O: InventoryOwner, T: Eq> Eq for Sealed<O, T> {}
 pub type Stage2Owner<O> = Sealed<O, InventoryStage2OwnerIdentity>;
 /// A carrier's frame registry under brand `O`.
 pub type SealedFrameRegistry<O> = Sealed<O, InventoryFrameRegistry>;
-/// The process-shared frame registry: sealed inside its lock, so a clone of
-/// the `Arc` grants no edit.
-pub type SharedFrameRegistry<O> = std::sync::Arc<parking_lot::Mutex<SealedFrameRegistry<O>>>;
+
+/// The process-shared frame registry of brand `O` (was
+/// `Arc<Mutex<InventoryFrameRegistry>>`).
+///
+/// A clone shares the same registry, exactly like the `Arc` it wraps, but
+/// grants no edit: [`Self::lock`] hands out a guard that reads the registry
+/// and yields `&mut` only under `O`'s seal, so code holding borrowed
+/// inventories can neither edit a registry nor swap two of them.
+///
+/// ```compile_fail,E0596
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// fn wipe<O: InventoryOwner>(inventory: &SealedFrameInventory<O>) {
+///     let frames = inventory.frames.clone();
+///     frames.lock().references.clear();
+/// }
+/// ```
+///
+/// ```compile_fail,E0596
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// // No whole-value replacement either: two locked registries cannot be
+/// // swapped without the seal.
+/// fn swap<O: InventoryOwner>(a: &SealedFrameInventory<O>, b: &SealedFrameInventory<O>) {
+///     let (left, right) = (a.frames.clone(), b.frames.clone());
+///     core::mem::swap(&mut *left.lock(), &mut *right.lock());
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// // The `Arc<Mutex<..>>` inside is not reachable.
+/// fn take<O: InventoryOwner>(inventory: &SealedFrameInventory<O>) {
+///     let _ = inventory.frames.shared.clone();
+/// }
+/// ```
+pub struct SharedFrameRegistry<O: InventoryOwner> {
+    shared: std::sync::Arc<parking_lot::Mutex<SealedFrameRegistry<O>>>,
+}
+
+impl<O: InventoryOwner> SharedFrameRegistry<O> {
+    /// A fresh shared registry holding `registry`. The seal is the
+    /// construction authority.
+    pub fn new(seal: &O::Seal, registry: InventoryFrameRegistry) -> Self {
+        Self {
+            shared: std::sync::Arc::new(parking_lot::Mutex::new(Sealed::new(seal, registry))),
+        }
+    }
+
+    /// Lock the registry. The guard reads it; an edit needs the seal.
+    pub fn lock(&self) -> FrameRegistryGuard<'_, O> {
+        FrameRegistryGuard {
+            guard: self.shared.lock(),
+        }
+    }
+
+    /// Lock the registry if no one holds it. The guard reads it; an edit
+    /// needs the seal.
+    pub fn try_lock(&self) -> Option<FrameRegistryGuard<'_, O>> {
+        self.shared
+            .try_lock()
+            .map(|guard| FrameRegistryGuard { guard })
+    }
+
+    /// Whether `self` and `other` are one registry (was `Arc::ptr_eq`).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+// Not derived: a derive would bound the impl on `O: Clone`, and print the
+// `Arc`. Each forwards exactly as the former `Arc<Mutex<..>>` did.
+impl<O: InventoryOwner> Clone for SharedFrameRegistry<O> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: std::sync::Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<O: InventoryOwner> core::fmt::Debug for SharedFrameRegistry<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.shared.fmt(f)
+    }
+}
+
+/// A held lock on a [`SharedFrameRegistry`]. Reads go through `Deref`; there
+/// is no `DerefMut`, so `&mut` to the registry exists only under the seal.
+pub struct FrameRegistryGuard<'a, O: InventoryOwner> {
+    guard: parking_lot::MutexGuard<'a, SealedFrameRegistry<O>>,
+}
+
+impl<O: InventoryOwner> FrameRegistryGuard<'_, O> {
+    /// Edit the locked registry. The seal is the mutation authority.
+    pub fn edit(&mut self, seal: &O::Seal) -> &mut InventoryFrameRegistry {
+        self.guard.edit(seal)
+    }
+
+    /// The locked registry as a sealed value, for a carrier function that
+    /// takes `&mut SealedFrameRegistry<O>`. The seal is the mutation
+    /// authority.
+    pub fn sealed_mut(&mut self, _seal: &O::Seal) -> &mut SealedFrameRegistry<O> {
+        &mut self.guard
+    }
+}
+
+impl<O: InventoryOwner> core::ops::Deref for FrameRegistryGuard<'_, O> {
+    type Target = SealedFrameRegistry<O>;
+
+    fn deref(&self) -> &SealedFrameRegistry<O> {
+        &self.guard
+    }
+}
 /// One mm's frame inventory under brand `O`.
 pub type SealedFrameInventory<O> = Sealed<O, HvpatchFrameInventory<O>>;
 /// One mm's fork-armed COW ranges under brand `O`.
@@ -273,17 +381,20 @@ pub type SealedCowArmedRanges<O> = Sealed<O, CowArmedRanges>;
 
 /// A fresh, empty shared frame registry of brand `O`.
 pub fn new_shared_frame_registry<O: InventoryOwner>(seal: &O::Seal) -> SharedFrameRegistry<O> {
-    std::sync::Arc::new(parking_lot::Mutex::new(Sealed::new(
-        seal,
-        InventoryFrameRegistry::default(),
-    )))
+    SharedFrameRegistry::new(seal, InventoryFrameRegistry::default())
 }
 
 impl<O: InventoryOwner> Sealed<O, CowArmedRanges> {
     /// The armed span containing `va`, under the seal (was the unsealed
     /// `CowArmedRanges::span_for`, which is now crate-private).
-    pub fn span_for(&self, _seal: &O::Seal, va: u64) -> Option<ArmedSpanCandidate> {
-        self.value.span_for(va)
+    ///
+    /// The candidate carries `O`: only a lookup in `O`'s sealed ranges mints
+    /// one, and only a consumer of brand `O` (its carrier) accepts it.
+    pub fn span_for(&self, _seal: &O::Seal, va: u64) -> Option<ArmedSpanCandidate<O>> {
+        self.value.span_for(va).map(|span| ArmedSpanCandidate {
+            span,
+            owner: core::marker::PhantomData,
+        })
     }
 }
 
@@ -516,30 +627,31 @@ pub struct CowInventorySplit<O: InventoryOwner> {
     ::core::cmp::Ord,
     ::core::cmp::PartialOrd,
 )]
-pub struct AuthenticatedLease {
+pub struct AuthenticatedLease<O: InventoryOwner> {
     lease: (u64, u64),
     owner_generation: u64,
+    owner: core::marker::PhantomData<fn() -> O>,
 }
 
-impl AuthenticatedLease {
+impl<O: InventoryOwner> AuthenticatedLease<O> {
     /// The lease `alias` holds, under the incarnation it was published with.
-    pub fn of_alias(alias: &AliasBacking) -> Self {
+    /// Authenticating a row is `O`'s carrier's act, so it takes `O`'s seal,
+    /// and the lease is branded `O`: it selects only `O`'s extents.
+    pub fn of_alias(_seal: &O::Seal, alias: &AliasBacking) -> Self {
         Self {
             lease: (alias.physical_ipa, alias.physical_size as u64),
             owner_generation: alias.owner_generation,
+            owner: core::marker::PhantomData,
         }
     }
 
     /// A lease named directly by its owner incarnation.
     #[cfg(any(test, feature = "test-support"))]
-    pub const fn new<O: InventoryOwner>(
-        _seal: &O::Seal,
-        lease: (u64, u64),
-        owner_generation: u64,
-    ) -> Self {
+    pub const fn new(_seal: &O::Seal, lease: (u64, u64), owner_generation: u64) -> Self {
         Self {
             lease,
             owner_generation,
+            owner: core::marker::PhantomData,
         }
     }
 
@@ -549,7 +661,7 @@ impl AuthenticatedLease {
     }
 
     /// Whether `extent` is the incarnation this lease names.
-    pub fn admits<O: InventoryOwner>(&self, extent: &InventoryExtent<O>) -> bool {
+    pub fn admits(&self, extent: &InventoryExtent<O>) -> bool {
         (extent.stage2_base, extent.stage2_length) == self.lease
             && extent.stage2_owner.generation == self.owner_generation
     }
@@ -557,11 +669,12 @@ impl AuthenticatedLease {
     /// The leases in `planned` that `rows` hold, each under every incarnation
     /// a row names. A planned lease no row names retires nothing.
     pub fn from_rows(
+        seal: &O::Seal,
         planned: &std::collections::BTreeSet<(u64, u64)>,
         rows: &[AliasBacking],
     ) -> std::collections::BTreeSet<Self> {
         rows.iter()
-            .map(Self::of_alias)
+            .map(|row| Self::of_alias(seal, row))
             .filter(|lease| planned.contains(&lease.lease))
             .collect()
     }
@@ -855,7 +968,7 @@ impl<O: InventoryOwner> InventoryExtentMap<O> {
     /// The extents each lease holds under exactly the incarnation it names.
     pub fn for_leases(
         &self,
-        leases: &std::collections::BTreeSet<AuthenticatedLease>,
+        leases: &std::collections::BTreeSet<AuthenticatedLease<O>>,
     ) -> Vec<((u64, u64), InventoryExtent<O>)> {
         let mut mappings = Vec::new();
         for lease in leases {
@@ -1007,6 +1120,10 @@ pub struct CowArmedSpan {
 /// leaves. It cannot be repointed or disarmed: the one way to a
 /// [`CowArmedSpan`] is [`Self::live`], which drops every page whose leaf
 /// names a frame other than the faulting page's.
+///
+/// The candidate is branded with the carrier `O` whose sealed ranges found
+/// it, so a candidate minted from another brand's ranges cannot stand in for
+/// one of `O`'s.
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -1014,9 +1131,12 @@ pub struct CowArmedSpan {
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub struct ArmedSpanCandidate(CowArmedSpan);
+pub struct ArmedSpanCandidate<O: InventoryOwner> {
+    span: CowArmedSpan,
+    owner: core::marker::PhantomData<fn() -> O>,
+}
 
-impl ArmedSpanCandidate {
+impl<O: InventoryOwner> ArmedSpanCandidate<O> {
     /// The span one COW at `va` may repoint: the largest run of 4 KiB pages
     /// of the candidate, containing `va`, whose retained stage-1 output keeps
     /// the exact affine relation to `va`'s output. A page with no leaf at all
@@ -1037,7 +1157,7 @@ impl ArmedSpanCandidate {
         mut retained_output: impl FnMut(u64) -> Option<u64>,
     ) -> CowArmedSpan {
         const PAGE: u64 = CowArmedRanges::PAGE_SIZE;
-        let span = self.0;
+        let span = self.span;
         let span_end = span.va.saturating_add(span.len as u64);
         let page = va & !(PAGE - 1);
         let Some(anchor) = retained_output(page) else {
@@ -1124,7 +1244,7 @@ impl CowArmedRanges {
     /// different frame under part of the granule (a `MAP_FIXED` that ends
     /// mid-compound keeps the compound's arm for its surviving pages). Only
     /// [`ArmedSpanCandidate::live`] turns it into the span a COW may repoint.
-    pub(crate) fn span_for(&self, va: u64) -> Option<ArmedSpanCandidate> {
+    pub(crate) fn span_for(&self, va: u64) -> Option<CowArmedSpan> {
         // A boot arena row can remain as a broad structural mapping while
         // exact post-COW/post-unmap alias fragments overlap it. The live
         // stage-1 leaf belongs to the most-specific fragment: greatest start,
@@ -1166,12 +1286,12 @@ impl CowArmedRanges {
         let granule_end = granule_start.checked_add(granule)?;
         let start = range.va.max(granule_start);
         let end = range_end.min(granule_end);
-        Some(ArmedSpanCandidate(CowArmedSpan {
+        Some(CowArmedSpan {
             va: start,
             len: usize::try_from(end.checked_sub(start)?).ok()?,
             executable: range.executable,
             kernel_only: range.kernel_only,
-        }))
+        })
     }
 
     /// The lowest armed range start strictly above `va`, so an unarmed write

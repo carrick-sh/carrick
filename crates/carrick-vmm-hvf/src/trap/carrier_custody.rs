@@ -3979,9 +3979,9 @@ mod carrier_vm_custody_tests {
         let new_identity = custody.carrier_stage2_records.lock()[&key];
         assert_ne!(old_identity.record_id, new_identity.record_id);
 
-        let frames = std::sync::Arc::new(parking_lot::Mutex::new(crate::trap::hvf_seal(
+        let frames = crate::trap::hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        )));
+        );
         super::request_carrier_stage2_record_retirements(
             &mut authority,
             &std::sync::Arc::downgrade(&custody),
