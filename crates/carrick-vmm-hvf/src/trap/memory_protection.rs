@@ -1458,7 +1458,7 @@ pub(crate) fn unregister_alias_in(
                     "replay epoch counter exhausted while unregistering alias: physical_ipa=0x{physical_ipa:x}"
                 );
             });
-            let base = replay_rows_for_ipa(&bucket.replay, physical_ipa);
+            let base = replay_rows_for_ipa(bucket.replay, physical_ipa);
             for id in reset_replay_chain(&mut bucket.versions.replays, physical_ipa, base) {
                 bucket.versions.replay_version_owner.remove(&id);
             }
