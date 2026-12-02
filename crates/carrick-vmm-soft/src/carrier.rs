@@ -128,6 +128,10 @@ pub const RECENT_BLOCKS: usize = 512;
 /// across one interrupt without modifying the production CPL0 image.
 pub type SoftStepObserver = Box<dyn FnMut(u8, u8, Option<u8>) + Send>;
 
+/// Like [`SoftStepObserver`], but may return a LAPIC vector to inject before
+/// the next soft block executes (for deterministic IRQ-boundary witnesses).
+pub type SoftStepIrqInjector = Box<dyn FnMut(u8, u8, Option<u8>) -> Option<u8> + Send>;
+
 /// One soft CPU's block loop: runs its [`SoftMachine`] to the next carrier
 /// exit under a block budget and an optional kick, and records the
 /// [`SoftRunTrace`]. The stopped carrier and the worker backend share it.
@@ -136,6 +140,7 @@ pub struct SoftRunner {
     max_blocks: u64,
     trace: SoftRunTrace,
     step_observer: Option<SoftStepObserver>,
+    step_irq_injector: Option<SoftStepIrqInjector>,
 }
 
 impl SoftRunner {
@@ -147,6 +152,7 @@ impl SoftRunner {
             max_blocks,
             trace: SoftRunTrace::default(),
             step_observer: None,
+            step_irq_injector: None,
         }
     }
 
@@ -243,6 +249,14 @@ impl SoftRunner {
                     if let Some(observer) = self.step_observer.as_mut() {
                         let ctx = self.machine.context();
                         observer(before_cpl, ctx.cpl, ctx.lapic().highest_isr_vector());
+                    }
+                    if let Some(injector) = self.step_irq_injector.as_mut() {
+                        let ctx = self.machine.context();
+                        if let Some(vector) =
+                            injector(before_cpl, ctx.cpl, ctx.lapic().highest_isr_vector())
+                        {
+                            self.machine.inject_interrupt(vector);
+                        }
                     }
                     continue;
                 }
@@ -459,6 +473,12 @@ impl SoftCarrier {
     /// block retired on slot 0.
     pub fn set_step_observer(&mut self, observer: SoftStepObserver) {
         self.runner.step_observer = Some(observer);
+    }
+
+    /// Install a per-block callback on slot 0 that may inject a LAPIC interrupt
+    /// vector before the next block executes.
+    pub fn set_step_irq_injector(&mut self, injector: SoftStepIrqInjector) {
+        self.runner.step_irq_injector = Some(injector);
     }
 
     /// Read `dst.len()` bytes at guest `va` through slot 0's translation in
