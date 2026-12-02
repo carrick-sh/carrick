@@ -2935,6 +2935,27 @@ where
         Ok(())
     }
 
+    /// The kick SGI [`Self::set_pending_irq`] makes pending is taken at the
+    /// first EL0 instruction with `PSTATE.I` clear, through EL1's lower-EL
+    /// IRQ vector into its `hvc #4` kick boundary
+    /// ([`Self::take_el0_kick_boundary`]), as on HVF's GIC. A kick absorbed
+    /// inside EL1 may therefore unmask the EL0 return state: left masked
+    /// (Carrick's EL0 runs `DAIF` masked), a spinning EL0 never takes it and
+    /// the owed kick is lost (#3368).
+    fn injects_kick_irq(&self) -> bool {
+        true
+    }
+
+    /// The EL1 hook's pending-host-work check sees an owed kick, as on HVF:
+    /// a served syscall still inside the hook leaves through the host on it,
+    /// and one past its last `SPSR_EL1` write keeps the owed unmask.
+    fn publish_owed_kick(&mut self) -> Result<(), TrapError> {
+        if let Some(slot) = <Self as Aarch64Vcpu>::mailbox_slot(self) {
+            carrick_el1_abi::mark_pending_host_work(slot);
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<Aarch64Exit, TrapError> {
         let exit = self.run_seated();
         // Every return gives the stage-2 borrow up, and another seat may run
