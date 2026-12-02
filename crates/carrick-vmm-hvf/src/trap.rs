@@ -6781,27 +6781,30 @@ impl HvfVmState {
                     }
                 };
             if needs_child_alias_authority {
-                let alias = AliasBacking::from_parts(AliasBackingParts {
-                    start: mapping.start,
-                    ipa: mapping.ipa,
-                    host_addr: host_addr as usize,
-                    size: mapping.size,
-                    physical_ipa: mapping.physical_ipa,
-                    physical_host_addr: mapping.physical_host_addr as usize,
-                    physical_size: mapping.physical_size,
-                    perms: carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                    guest_writable: mapping.guest_writable,
-                    sharing: mapping.sharing,
-                    ownership_scope: alias_ownership_scope(
-                        mapping.sharing,
-                        None,
-                        plan.container_root,
-                    ),
-                    inventory_backing: mapping.inventory_backing,
-                    shared_key_base: mapping.shared_key_base,
-                    shared_key_offset: mapping.shared_key_offset,
-                    owner_generation,
-                });
+                let alias = AliasBacking::from_parts(
+                    &HVF_ALIAS_ROW_SEAL,
+                    AliasBackingParts {
+                        start: mapping.start,
+                        ipa: mapping.ipa,
+                        host_addr: host_addr as usize,
+                        size: mapping.size,
+                        physical_ipa: mapping.physical_ipa,
+                        physical_host_addr: mapping.physical_host_addr as usize,
+                        physical_size: mapping.physical_size,
+                        perms: carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                        guest_writable: mapping.guest_writable,
+                        sharing: mapping.sharing,
+                        ownership_scope: alias_ownership_scope(
+                            mapping.sharing,
+                            None,
+                            plan.container_root,
+                        ),
+                        inventory_backing: mapping.inventory_backing,
+                        shared_key_base: mapping.shared_key_base,
+                        shared_key_offset: mapping.shared_key_offset,
+                        owner_generation,
+                    },
+                );
                 pending_aliases.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {
@@ -7231,27 +7234,30 @@ impl HvfVmState {
                     }
                 };
             if needs_child_alias_authority {
-                let alias = AliasBacking::from_parts(AliasBackingParts {
-                    start: mapping.start,
-                    ipa: mapping.ipa,
-                    host_addr: host_addr as usize,
-                    size: mapping.size,
-                    physical_ipa: mapping.physical_ipa,
-                    physical_host_addr: mapping.physical_host_addr as usize,
-                    physical_size: mapping.physical_size,
-                    perms: carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                    guest_writable: mapping.guest_writable,
-                    sharing: mapping.sharing,
-                    ownership_scope: alias_ownership_scope(
-                        mapping.sharing,
-                        None,
-                        plan.container_root,
-                    ),
-                    inventory_backing: mapping.inventory_backing,
-                    shared_key_base: mapping.shared_key_base,
-                    shared_key_offset: mapping.shared_key_offset,
-                    owner_generation,
-                });
+                let alias = AliasBacking::from_parts(
+                    &HVF_ALIAS_ROW_SEAL,
+                    AliasBackingParts {
+                        start: mapping.start,
+                        ipa: mapping.ipa,
+                        host_addr: host_addr as usize,
+                        size: mapping.size,
+                        physical_ipa: mapping.physical_ipa,
+                        physical_host_addr: mapping.physical_host_addr as usize,
+                        physical_size: mapping.physical_size,
+                        perms: carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                        guest_writable: mapping.guest_writable,
+                        sharing: mapping.sharing,
+                        ownership_scope: alias_ownership_scope(
+                            mapping.sharing,
+                            None,
+                            plan.container_root,
+                        ),
+                        inventory_backing: mapping.inventory_backing,
+                        shared_key_base: mapping.shared_key_base,
+                        shared_key_offset: mapping.shared_key_offset,
+                        owner_generation,
+                    },
+                );
                 aliases_to_publish.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {

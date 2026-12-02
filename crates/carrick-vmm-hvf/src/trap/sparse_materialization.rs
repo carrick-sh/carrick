@@ -474,27 +474,30 @@ fn publish_frame_grant_backing(
     }
 
     let sharing = GuestMappingSharing::Private;
-    let alias = AliasBacking::from_parts(AliasBackingParts {
-        start: request.semantic_base,
-        ipa: semantic_ipa,
-        host_addr: semantic_host as usize,
-        size: semantic_len,
-        physical_ipa,
-        physical_host_addr: physical_host as usize,
-        physical_size,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
-        guest_writable: true,
-        sharing,
-        ownership_scope: alias_ownership_scope(
+    let alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: request.semantic_base,
+            ipa: semantic_ipa,
+            host_addr: semantic_host as usize,
+            size: semantic_len,
+            physical_ipa,
+            physical_host_addr: physical_host as usize,
+            physical_size,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
+            guest_writable: true,
             sharing,
-            context.mm_root_slot,
-            context.container_root,
-        ),
-        inventory_backing,
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation,
-    });
+            ownership_scope: alias_ownership_scope(
+                sharing,
+                context.mm_root_slot,
+                context.container_root,
+            ),
+            inventory_backing,
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation,
+        },
+    );
     let region = HvfMappedRegion {
         start: request.semantic_base,
         ipa: semantic_ipa,
@@ -1516,27 +1519,30 @@ pub(super) fn publish_replacing(
     retire_previous();
 
     let sharing = GuestMappingSharing::Private;
-    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-        start,
-        ipa: semantic_ipa,
-        host_addr: semantic_host as usize,
-        size: semantic_len,
-        physical_ipa,
-        physical_host_addr: physical_host as usize,
-        physical_size,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
-        guest_writable: true,
-        sharing,
-        ownership_scope: alias_ownership_scope(
+    register_shared_alias(AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start,
+            ipa: semantic_ipa,
+            host_addr: semantic_host as usize,
+            size: semantic_len,
+            physical_ipa,
+            physical_host_addr: physical_host as usize,
+            physical_size,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
+            guest_writable: true,
             sharing,
-            context.mm_root_slot,
-            context.container_root,
-        ),
-        inventory_backing,
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation,
-    }));
+            ownership_scope: alias_ownership_scope(
+                sharing,
+                context.mm_root_slot,
+                context.container_root,
+            ),
+            inventory_backing,
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation,
+        },
+    ));
     let region = HvfMappedRegion {
         start,
         ipa: semantic_ipa,

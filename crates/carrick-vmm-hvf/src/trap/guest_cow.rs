@@ -668,27 +668,30 @@ pub(crate) fn settle_one(
             |aliases| remove_rows_for_retired_stage2_projections(aliases, &retired),
         );
     }
-    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-        start: span.va,
-        ipa: completion.new_ipa,
-        host_addr: new_host_addr + old_offset as usize,
-        size: span_len,
-        physical_ipa: new_physical_ipa,
-        physical_host_addr: new_host_addr,
-        physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
-        guest_writable: source_guest_writable,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: alias_ownership_scope(
-            GuestMappingSharing::Private,
-            runtime.mm_root_slot,
-            runtime.container_root,
-        ),
-        inventory_backing: grant_extent.backing,
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation,
-    }));
+    register_shared_alias(AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: span.va,
+            ipa: completion.new_ipa,
+            host_addr: new_host_addr + old_offset as usize,
+            size: span_len,
+            physical_ipa: new_physical_ipa,
+            physical_host_addr: new_host_addr,
+            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
+            guest_writable: source_guest_writable,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: alias_ownership_scope(
+                GuestMappingSharing::Private,
+                runtime.mm_root_slot,
+                runtime.container_root,
+            ),
+            inventory_backing: grant_extent.backing,
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation,
+        },
+    ));
     let cow_length = carrick_hal::FrameLength::from_mapping_extent(
         std::num::NonZeroU64::new(CowArmedRanges::COMPOUND_SIZE)
             .ok_or_else(|| TrapError::Hypervisor("zero compound".to_owned()))?,

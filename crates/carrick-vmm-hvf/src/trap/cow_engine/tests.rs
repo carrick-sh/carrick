@@ -713,27 +713,30 @@ fn replacement(base: u64, generation: u64) -> super::PendingEl1GrantPublication 
             ready,
         },
         predecessor_leases: std::collections::BTreeSet::from([(0x90_0000_0000, 0x4000)]),
-        alias: AliasBacking::from_parts(AliasBackingParts {
-            start: base,
-            ipa: ready.physical_ipa,
-            host_addr: 0x1000,
-            size: 0x4000,
-            physical_ipa: ready.physical_ipa,
-            physical_host_addr: 0x1000,
-            physical_size: 0x4000,
-            perms: 7,
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: alias_ownership_scope(
-                GuestMappingSharing::Private,
-                None,
-                ContainerRootToken::ROOT,
-            ),
-            inventory_backing: HvfVmState::private_backing_identity(),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: generation,
-        }),
+        alias: AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: base,
+                ipa: ready.physical_ipa,
+                host_addr: 0x1000,
+                size: 0x4000,
+                physical_ipa: ready.physical_ipa,
+                physical_host_addr: 0x1000,
+                physical_size: 0x4000,
+                perms: 7,
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: alias_ownership_scope(
+                    GuestMappingSharing::Private,
+                    None,
+                    ContainerRootToken::ROOT,
+                ),
+                inventory_backing: HvfVmState::private_backing_identity(),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: generation,
+            },
+        ),
     }
 }
 
@@ -932,43 +935,55 @@ fn el1_frame_grant_rollback_matches_only_the_grants_own_alias() {
             inventory_revision: 4,
         },
     };
-    let alias = AliasBacking::from_parts(AliasBackingParts {
-        start: grant.semantic_base,
-        ipa: grant.ready.physical_ipa,
-        host_addr: 0x1_0000_0000,
-        size: grant.len as usize,
-        physical_ipa: grant.ready.physical_ipa,
-        physical_host_addr: 0x1_0000_0000,
-        physical_size: grant.len as usize,
-        perms: 7,
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: alias_ownership_scope(
-            GuestMappingSharing::Private,
-            None,
-            ContainerRootToken::ROOT,
-        ),
-        inventory_backing: HvfVmState::private_backing_identity(),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 17,
-    });
+    let alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: grant.semantic_base,
+            ipa: grant.ready.physical_ipa,
+            host_addr: 0x1_0000_0000,
+            size: grant.len as usize,
+            physical_ipa: grant.ready.physical_ipa,
+            physical_host_addr: 0x1_0000_0000,
+            physical_size: grant.len as usize,
+            perms: 7,
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: alias_ownership_scope(
+                GuestMappingSharing::Private,
+                None,
+                ContainerRootToken::ROOT,
+            ),
+            inventory_backing: HvfVmState::private_backing_identity(),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 17,
+        },
+    );
     assert!(is_exactly_el1_frame_grant(&[(1, alias)], grant));
     assert!(!is_exactly_el1_frame_grant(&[], grant), "already retired");
-    let successor = AliasBacking::from_parts(AliasBackingParts {
-        owner_generation: 18,
-        ..alias.parts()
-    });
+    let successor = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            owner_generation: 18,
+            ..alias.parts()
+        },
+    );
     assert!(!is_exactly_el1_frame_grant(&[(1, successor)], grant));
-    let fragment = AliasBacking::from_parts(AliasBackingParts {
-        size: 0x1000,
-        ..alias.parts()
-    });
+    let fragment = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            size: 0x1000,
+            ..alias.parts()
+        },
+    );
     assert!(!is_exactly_el1_frame_grant(&[(1, fragment)], grant));
-    let moved = AliasBacking::from_parts(AliasBackingParts {
-        ipa: alias.ipa() + 0x4000,
-        ..alias.parts()
-    });
+    let moved = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            ipa: alias.ipa() + 0x4000,
+            ..alias.parts()
+        },
+    );
     assert!(!is_exactly_el1_frame_grant(&[(1, moved)], grant));
     assert!(!is_exactly_el1_frame_grant(
         &[(1, alias), (2, fragment)],

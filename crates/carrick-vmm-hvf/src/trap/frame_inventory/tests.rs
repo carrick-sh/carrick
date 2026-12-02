@@ -1619,23 +1619,26 @@ fn exec_predecessor_cleanup_rechecks_a_republished_stage2_reference() {
     let predecessor_ipa = 0x2238_0000_u64;
     let sibling_ipa = 0x3238_0000_u64;
     let alias = |ipa, ownership_scope| {
-        AliasBacking::from_parts(AliasBackingParts {
-            start: ipa,
-            ipa,
-            host_addr: host_addr as usize,
-            size: lease_key.1,
-            physical_ipa: lease_key.0,
-            physical_host_addr: host_addr as usize,
-            physical_size: lease_key.1,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope,
-            inventory_backing: InventoryBackingIdentity::Private(lease_key.0),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: 0,
-        })
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: ipa,
+                ipa,
+                host_addr: host_addr as usize,
+                size: lease_key.1,
+                physical_ipa: lease_key.0,
+                physical_host_addr: host_addr as usize,
+                physical_size: lease_key.1,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope,
+                inventory_backing: InventoryBackingIdentity::Private(lease_key.0),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            },
+        )
     };
     register_shared_alias(alias(
         predecessor_ipa,
@@ -1823,23 +1826,26 @@ fn exec_cleanup_after_owner_release_keeps_same_scope_reused_successor() {
         base: task.mm_root_slot.unwrap().0,
         size: task.mm_root_slot.unwrap().1,
     };
-    let old_alias = AliasBacking::from_parts(AliasBackingParts {
-        start: 0x6002_3400_0000,
-        ipa: lease_key.0,
-        host_addr: old_host_addr,
-        size: lease_key.1,
-        physical_ipa: lease_key.0,
-        physical_host_addr: old_host_addr,
-        physical_size: lease_key.1,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: scope,
-        inventory_backing: InventoryBackingIdentity::Private(0x2340),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: old_generation,
-    });
+    let old_alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: 0x6002_3400_0000,
+            ipa: lease_key.0,
+            host_addr: old_host_addr,
+            size: lease_key.1,
+            physical_ipa: lease_key.0,
+            physical_host_addr: old_host_addr,
+            physical_size: lease_key.1,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: scope,
+            inventory_backing: InventoryBackingIdentity::Private(0x2340),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: old_generation,
+        },
+    );
     register_shared_alias(old_alias);
     let mut old_mapping = thread_sibling_tests::mapped_region(
         old_alias.start(),
@@ -1907,12 +1913,15 @@ fn exec_cleanup_after_owner_release_keeps_same_scope_reused_successor() {
                     .is_none(),
                 "old exec owner must be absent before the same IPA is reused",
             );
-            let alias = AliasBacking::from_parts(AliasBackingParts {
-                physical_host_addr: host_addr,
-                host_addr,
-                owner_generation: generation,
-                ..old_alias.parts()
-            });
+            let alias = AliasBacking::from_parts(
+                &HVF_ALIAS_ROW_SEAL,
+                AliasBackingParts {
+                    physical_host_addr: host_addr,
+                    host_addr,
+                    owner_generation: generation,
+                    ..old_alias.parts()
+                },
+            );
             register_shared_alias(alias);
             publisher_done.wait();
             alias
@@ -2669,23 +2678,28 @@ fn a_stale_alias_row_never_retires_the_recycled_lease_successor() {
         frames.hvf_mut().stage2_references.insert(lease, 1);
     }
     let row = |owner_generation| {
-        AliasBacking::from_parts(AliasBackingParts {
-            start: 0x0060_0126_c000,
-            ipa: lease.0,
-            host_addr: 0x7000_0000,
-            size: 0x4000,
-            physical_ipa: lease.0,
-            physical_host_addr: 0x7000_0000,
-            physical_size: 0x4000,
-            perms: 3,
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::from_raw(2)),
-            inventory_backing: InventoryBackingIdentity::Private(5190),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation,
-        })
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: 0x0060_0126_c000,
+                ipa: lease.0,
+                host_addr: 0x7000_0000,
+                size: 0x4000,
+                physical_ipa: lease.0,
+                physical_host_addr: 0x7000_0000,
+                physical_size: 0x4000,
+                perms: 3,
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::from_raw(
+                    2,
+                )),
+                inventory_backing: InventoryBackingIdentity::Private(5190),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation,
+            },
+        )
     };
     let planned = std::collections::BTreeSet::from([lease]);
     let only_owner = |_frame| Ok(Some(1usize));
@@ -3595,23 +3609,28 @@ fn process_retirement_rejects_a_recycled_owner_generation() {
     );
 
     let alias = |start, host_addr, owner_generation| {
-        AliasBacking::from_parts(AliasBackingParts {
-            start,
-            ipa: key.0,
-            host_addr,
-            size: key.1 as usize,
-            physical_ipa: key.0,
-            physical_host_addr: host_addr,
-            physical_size: key.1 as usize,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
-            guest_writable: true,
-            sharing: GuestMappingSharing::GlobalShared,
-            ownership_scope: AliasOwnershipScope::Global,
-            inventory_backing: InventoryBackingIdentity::SharedAnon(owner_generation),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation,
-        })
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start,
+                ipa: key.0,
+                host_addr,
+                size: key.1 as usize,
+                physical_ipa: key.0,
+                physical_host_addr: host_addr,
+                physical_size: key.1 as usize,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(
+                    carrick_hal::MemPerms::ReadWriteExec,
+                ),
+                guest_writable: true,
+                sharing: GuestMappingSharing::GlobalShared,
+                ownership_scope: AliasOwnershipScope::Global,
+                inventory_backing: InventoryBackingIdentity::SharedAnon(owner_generation),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation,
+            },
+        )
     };
     let stale_alias = alias(key.0 + 0x1000_0000, stale_host, stale_generation);
     let successor_alias = alias(
@@ -3913,23 +3932,26 @@ fn retained_private_reuse_requires_and_preserves_exact_owner_generation() {
             .is_none()
     );
 
-    let source = AliasBacking::from_parts(AliasBackingParts {
-        start: 0x5000_0000,
-        ipa: key.0,
-        host_addr,
-        size: 0x1000,
-        physical_ipa: key.0,
-        physical_host_addr: host_addr,
-        physical_size: key.1 as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT),
-        inventory_backing: InventoryBackingIdentity::Private(401),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: generation.saturating_sub(1),
-    });
+    let source = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: 0x5000_0000,
+            ipa: key.0,
+            host_addr,
+            size: 0x1000,
+            physical_ipa: key.0,
+            physical_host_addr: host_addr,
+            physical_size: key.1 as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT),
+            inventory_backing: InventoryBackingIdentity::Private(401),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: generation.saturating_sub(1),
+        },
+    );
     let mut stale_registry = AliasRegistry::default();
     stale_registry.push(source);
     assert!(
@@ -3945,10 +3967,13 @@ fn retained_private_reuse_requires_and_preserves_exact_owner_generation() {
         "a stale source must not launder itself through the live successor owner"
     );
 
-    let exact = AliasBacking::from_parts(AliasBackingParts {
-        owner_generation: generation,
-        ..source.parts()
-    });
+    let exact = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            owner_generation: generation,
+            ..source.parts()
+        },
+    );
     let mut exact_registry = AliasRegistry::default();
     exact_registry.push(exact);
     let reused = retained_private_reuse_alias_fragment(
@@ -5721,23 +5746,26 @@ fn cow_lane_reuse_requires_an_unpublished_exact_owner_lane() {
             generation: 9,
         }),
     };
-    let alias = AliasBacking::from_parts(AliasBackingParts {
-        start: 0x6000_040000,
-        ipa: key.0,
-        host_addr: extent.stage2_owner.host_addr,
-        size: 0x1000,
-        physical_ipa: key.0,
-        physical_host_addr: extent.stage2_owner.host_addr,
-        physical_size: key.1 as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: scope,
-        inventory_backing: extent.backing,
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: extent.stage2_owner.generation,
-    });
+    let alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: 0x6000_040000,
+            ipa: key.0,
+            host_addr: extent.stage2_owner.host_addr,
+            size: 0x1000,
+            physical_ipa: key.0,
+            physical_host_addr: extent.stage2_owner.host_addr,
+            physical_size: key.1 as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: scope,
+            inventory_backing: extent.backing,
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: extent.stage2_owner.generation,
+        },
+    );
     assert!(cow_lane_is_unpublished(
         key,
         extent,
@@ -5762,45 +5790,66 @@ fn cow_lane_reuse_requires_an_unpublished_exact_owner_lane() {
         "missing alias census"
     );
     for changed in [
-        AliasBacking::from_parts(AliasBackingParts {
-            owner_generation: 8,
-            ..alias.parts()
-        }),
-        AliasBacking::from_parts(AliasBackingParts {
-            ownership_scope: AliasOwnershipScope::MmRootSlot {
-                base: 0x3200_0000,
-                size: 0x4000,
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                owner_generation: 8,
+                ..alias.parts()
             },
-            ..alias.parts()
-        }),
-        AliasBacking::from_parts(AliasBackingParts {
-            size: 0x2000,
-            ..alias.parts()
-        }),
-        AliasBacking::from_parts(AliasBackingParts {
-            host_addr: alias.host_addr() + 0x1000,
-            ..alias.parts()
-        }),
-        AliasBacking::from_parts(AliasBackingParts {
-            physical_size: 0x8000,
-            ..alias.parts()
-        }),
-        AliasBacking::from_parts(AliasBackingParts {
-            ipa: u64::MAX - 0x100,
-            ..alias.parts()
-        }),
+        ),
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                ownership_scope: AliasOwnershipScope::MmRootSlot {
+                    base: 0x3200_0000,
+                    size: 0x4000,
+                },
+                ..alias.parts()
+            },
+        ),
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                size: 0x2000,
+                ..alias.parts()
+            },
+        ),
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                host_addr: alias.host_addr() + 0x1000,
+                ..alias.parts()
+            },
+        ),
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                physical_size: 0x8000,
+                ..alias.parts()
+            },
+        ),
+        AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                ipa: u64::MAX - 0x100,
+                ..alias.parts()
+            },
+        ),
     ] {
         assert!(
             !cow_lane_is_unpublished(key, extent, scope, 0x1000, &[alias, changed]),
             "every registered alias participates, including foreign/stale/malformed rows"
         );
     }
-    let second = AliasBacking::from_parts(AliasBackingParts {
-        start: alias.start() + 0x2000,
-        ipa: key.0 + 0x2000,
-        host_addr: alias.host_addr() + 0x2000,
-        ..alias.parts()
-    });
+    let second = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: alias.start() + 0x2000,
+            ipa: key.0 + 0x2000,
+            host_addr: alias.host_addr() + 0x2000,
+            ..alias.parts()
+        },
+    );
     assert!(cow_lane_is_unpublished(
         key,
         extent,
@@ -5909,26 +5958,29 @@ fn distant_live_alias_retains_the_shared_physical_cow_inventory() {
         kernel_only: false,
     };
 
-    let distant_alias = AliasBacking::from_parts(AliasBackingParts {
-        start: distant_va,
-        ipa: physical_ipa,
-        host_addr: 0x7200_0000,
-        size: CowArmedRanges::COMPOUND_SIZE as usize,
-        physical_ipa,
-        physical_host_addr: 0x7200_0000,
-        physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::MmRootSlot {
-            base: 0x3100_0000,
-            size: 0x4000,
+    let distant_alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: distant_va,
+            ipa: physical_ipa,
+            host_addr: 0x7200_0000,
+            size: CowArmedRanges::COMPOUND_SIZE as usize,
+            physical_ipa,
+            physical_host_addr: 0x7200_0000,
+            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: AliasOwnershipScope::MmRootSlot {
+                base: 0x3100_0000,
+                size: 0x4000,
+            },
+            inventory_backing: InventoryBackingIdentity::Private(0x71),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 9,
         },
-        inventory_backing: InventoryBackingIdentity::Private(0x71),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 9,
-    });
+    );
 
     let retain = cow_source_has_retained_projection(
         span,
@@ -5964,26 +6016,29 @@ fn cow_then_fork_distant_alias_keeps_inventory_for_live_owner() {
         executable: false,
         kernel_only: false,
     };
-    let alias = AliasBacking::from_parts(AliasBackingParts {
-        start: distant_va,
-        ipa: physical_ipa,
-        host_addr: 0x7300_0000,
-        size: CowArmedRanges::COMPOUND_SIZE as usize,
-        physical_ipa,
-        physical_host_addr: 0x7300_0000,
-        physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::MmRootSlot {
-            base: 0x3200_0000,
-            size: 0x4000,
+    let alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: distant_va,
+            ipa: physical_ipa,
+            host_addr: 0x7300_0000,
+            size: CowArmedRanges::COMPOUND_SIZE as usize,
+            physical_ipa,
+            physical_host_addr: 0x7300_0000,
+            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: AliasOwnershipScope::MmRootSlot {
+                base: 0x3200_0000,
+                size: 0x4000,
+            },
+            inventory_backing: InventoryBackingIdentity::Private(0x72),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 19,
         },
-        inventory_backing: InventoryBackingIdentity::Private(0x72),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 19,
-    });
+    );
     let mut stale_alias = alias;
     stale_alias.set_start(stale_alias.start() + 0x20_0000);
     stale_alias.set_owner_generation(stale_alias.owner_generation() - 1);

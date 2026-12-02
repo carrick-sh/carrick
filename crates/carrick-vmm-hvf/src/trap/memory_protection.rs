@@ -30,6 +30,82 @@ pub(crate) type AliasRegistry =
 // accepts its own rows only, and no other crate can name the brand.
 pub(crate) type AliasBacking =
     carrick_aarch64::alias_registry::AliasBacking<HvpatchCarrierTaskStateKey>;
+
+/// This carrier's construction and mutation authority for its alias rows
+/// (#3488). The field is private, so this module mints the only value, and
+/// the type is crate-private, so no other crate can hold one: the neutral
+/// registry's `from_parts` and `update_newest_matching` demand it.
+pub(crate) struct HvfAliasRowSeal(());
+
+/// The one seal value; every row this carrier builds is built under it.
+pub(crate) const HVF_ALIAS_ROW_SEAL: HvfAliasRowSeal = HvfAliasRowSeal(());
+
+impl AliasRowBrand for HvpatchCarrierTaskStateKey {
+    type Seal = HvfAliasRowSeal;
+}
+
+// The seal must have no zero-argument public constructor, or a caller generic
+// over the brand could conjure one (`O::Seal: Default`). This fails to compile
+// (E0283, ambiguous impl) if `HvfAliasRowSeal` ever implements `Default`.
+const _: fn() = || {
+    trait NotDefault<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> NotDefault<()> for T {}
+    impl<T: ?Sized + Default> NotDefault<u8> for T {}
+    <HvfAliasRowSeal as NotDefault<_>>::check();
+};
+
+/// The carrier-owned mutation path for its rows (#3488). The neutral crate
+/// exposes no setters; this carrier rewrites a row of its own brand by
+/// rebuilding it under its seal. Each edit changes one field of a value the
+/// caller already holds by `&mut`; a row inside a registry is reached only
+/// through the sealed `update_newest_matching`. Production code builds
+/// rows whole; only tests edit them field by field.
+#[cfg(test)]
+pub(crate) trait HvfAliasRowEdit {
+    fn set_start(&mut self, start: u64);
+    fn set_ipa(&mut self, ipa: u64);
+    fn set_host_addr(&mut self, host_addr: usize);
+    fn set_size(&mut self, size: usize);
+    fn set_physical_ipa(&mut self, physical_ipa: u64);
+    fn set_physical_host_addr(&mut self, physical_host_addr: usize);
+    fn set_physical_size(&mut self, physical_size: usize);
+    fn set_perms(&mut self, perms: u64);
+    fn set_sharing(&mut self, sharing: GuestMappingSharing);
+    fn set_ownership_scope(&mut self, ownership_scope: AliasOwnershipScope);
+    fn set_owner_generation(&mut self, owner_generation: u64);
+}
+
+#[cfg(test)]
+macro_rules! hvf_alias_row_setter {
+    ($name:ident, $field:ident: $ty:ty) => {
+        fn $name(&mut self, $field: $ty) {
+            *self = AliasBacking::from_parts(
+                &HVF_ALIAS_ROW_SEAL,
+                AliasBackingParts {
+                    $field,
+                    ..self.parts()
+                },
+            );
+        }
+    };
+}
+
+#[cfg(test)]
+impl HvfAliasRowEdit for AliasBacking {
+    hvf_alias_row_setter!(set_start, start: u64);
+    hvf_alias_row_setter!(set_ipa, ipa: u64);
+    hvf_alias_row_setter!(set_host_addr, host_addr: usize);
+    hvf_alias_row_setter!(set_size, size: usize);
+    hvf_alias_row_setter!(set_physical_ipa, physical_ipa: u64);
+    hvf_alias_row_setter!(set_physical_host_addr, physical_host_addr: usize);
+    hvf_alias_row_setter!(set_physical_size, physical_size: usize);
+    hvf_alias_row_setter!(set_perms, perms: u64);
+    hvf_alias_row_setter!(set_sharing, sharing: GuestMappingSharing);
+    hvf_alias_row_setter!(set_ownership_scope, ownership_scope: AliasOwnershipScope);
+    hvf_alias_row_setter!(set_owner_generation, owner_generation: u64);
+}
 pub(crate) type RetiredRows =
     carrick_aarch64::alias_registry::RetiredRows<HvpatchCarrierTaskStateKey>;
 
@@ -1273,27 +1349,30 @@ pub(crate) fn retained_private_reuse_alias_fragment_in(
             }
         })?;
     let physical_offset = usize::try_from(ipa.checked_sub(source.physical_ipa())?).ok()?;
-    Some(AliasBacking::from_parts(AliasBackingParts {
-        start: va,
-        ipa,
-        host_addr: source.physical_host_addr().checked_add(physical_offset)?,
-        size: len,
-        physical_ipa: source.physical_ipa(),
-        physical_host_addr: source.physical_host_addr(),
-        physical_size: source.physical_size(),
-        perms: source.perms(),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: alias_ownership_scope(
-            GuestMappingSharing::Private,
-            mm_root_slot,
-            container_root,
-        ),
-        inventory_backing: source.inventory_backing(),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: source.owner_generation(),
-    }))
+    Some(AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: va,
+            ipa,
+            host_addr: source.physical_host_addr().checked_add(physical_offset)?,
+            size: len,
+            physical_ipa: source.physical_ipa(),
+            physical_host_addr: source.physical_host_addr(),
+            physical_size: source.physical_size(),
+            perms: source.perms(),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: alias_ownership_scope(
+                GuestMappingSharing::Private,
+                mm_root_slot,
+                container_root,
+            ),
+            inventory_backing: source.inventory_backing(),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: source.owner_generation(),
+        },
+    ))
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

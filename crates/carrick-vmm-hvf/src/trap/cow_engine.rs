@@ -881,23 +881,30 @@ impl HvfVmState {
         // so the protection commit authenticates only the replacement state.
         self.supersede_cow_receipts("private-repoint", va, len as u64);
         let sharing = GuestMappingSharing::Private;
-        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-            start: va,
-            ipa: overlay_ipa,
-            host_addr,
-            size: len,
-            physical_ipa,
-            physical_host_addr,
-            physical_size,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
-            guest_writable: true,
-            sharing,
-            ownership_scope: alias_ownership_scope(sharing, self.mm_root_slot, self.container_root),
-            inventory_backing,
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation,
-        }));
+        register_shared_alias(AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: va,
+                ipa: overlay_ipa,
+                host_addr,
+                size: len,
+                physical_ipa,
+                physical_host_addr,
+                physical_size,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
+                guest_writable: true,
+                sharing,
+                ownership_scope: alias_ownership_scope(
+                    sharing,
+                    self.mm_root_slot,
+                    self.container_root,
+                ),
+                inventory_backing,
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation,
+            },
+        ));
         Ok(())
     }
 
@@ -2634,23 +2641,30 @@ impl HvfTaskState {
 
         let semantic_host = unsafe { new_host_ptr.add(physical_offset as usize) };
         let sharing = GuestMappingSharing::Private;
-        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-            start: page_va,
-            ipa: new_ipa,
-            host_addr: semantic_host as usize,
-            size: span_len,
-            physical_ipa: new_physical_ipa,
-            physical_host_addr: new_host_ptr as usize,
-            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
-            guest_writable: true,
-            sharing,
-            ownership_scope: alias_ownership_scope(sharing, self.mm_root_slot, self.container_root),
-            inventory_backing: backing,
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation,
-        }));
+        register_shared_alias(AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: page_va,
+                ipa: new_ipa,
+                host_addr: semantic_host as usize,
+                size: span_len,
+                physical_ipa: new_physical_ipa,
+                physical_host_addr: new_host_ptr as usize,
+                physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
+                guest_writable: true,
+                sharing,
+                ownership_scope: alias_ownership_scope(
+                    sharing,
+                    self.mm_root_slot,
+                    self.container_root,
+                ),
+                inventory_backing: backing,
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation,
+            },
+        ));
         self.mappings.insert(HvfMappedRegion {
             start: page_va,
             ipa: new_ipa,
@@ -2893,23 +2907,30 @@ impl HvfTaskState {
         let (shared_key_base, shared_key_offset) =
             advance_shared_key(shared_key_base, shared_key_offset, semantic_offset);
         let sharing = GuestMappingSharing::GlobalShared;
-        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-            start: va,
-            ipa: target_ipa,
-            host_addr,
-            size: len,
-            physical_ipa,
-            physical_host_addr,
-            physical_size,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
-            guest_writable: true,
-            sharing,
-            ownership_scope: alias_ownership_scope(sharing, self.mm_root_slot, self.container_root),
-            inventory_backing,
-            shared_key_base,
-            shared_key_offset,
-            owner_generation,
-        }));
+        register_shared_alias(AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: va,
+                ipa: target_ipa,
+                host_addr,
+                size: len,
+                physical_ipa,
+                physical_host_addr,
+                physical_size,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
+                guest_writable: true,
+                sharing,
+                ownership_scope: alias_ownership_scope(
+                    sharing,
+                    self.mm_root_slot,
+                    self.container_root,
+                ),
+                inventory_backing,
+                shared_key_base,
+                shared_key_offset,
+                owner_generation,
+            },
+        ));
         self.mappings.insert(HvfMappedRegion {
             start: va,
             ipa: target_ipa,
@@ -4439,27 +4460,30 @@ impl HvfTaskState {
         }
 
         let semantic_host = unsafe { new_host_ptr.add(old_offset as usize) };
-        let alias = AliasBacking::from_parts(AliasBackingParts {
-            start: span.va,
-            ipa: new_ipa,
-            host_addr: semantic_host as usize,
-            size: span.len,
-            physical_ipa: new_physical_ipa,
-            physical_host_addr: new_host_ptr as usize,
-            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
-            guest_writable: source_guest_writable,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: alias_ownership_scope(
-                GuestMappingSharing::Private,
-                self.mm_root_slot,
-                self.container_root,
-            ),
-            inventory_backing: backing,
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation,
-        });
+        let alias = AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: span.va,
+                ipa: new_ipa,
+                host_addr: semantic_host as usize,
+                size: span.len,
+                physical_ipa: new_physical_ipa,
+                physical_host_addr: new_host_ptr as usize,
+                physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
+                guest_writable: source_guest_writable,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: alias_ownership_scope(
+                    GuestMappingSharing::Private,
+                    self.mm_root_slot,
+                    self.container_root,
+                ),
+                inventory_backing: backing,
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation,
+            },
+        );
         register_shared_alias(alias);
         record_cow_alias_lifecycle(
             CowDiagnosticLifecycleKind::AliasPublished,
@@ -5654,23 +5678,30 @@ impl HvfVmState {
         // host_addr) and removed on munmap. guest_writable is carried so a
         // PROT_READ file alias still EFAULTs a syscall write via the fallback
         // instead of SIGBUS-ing the host.
-        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-            start: va,
-            ipa,
-            host_addr: host as usize,
-            size: guest_size,
-            physical_ipa: ipa,
-            physical_host_addr: host as usize,
-            physical_size,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
-            guest_writable: alias_guest_writable,
-            sharing,
-            ownership_scope: alias_ownership_scope(sharing, self.mm_root_slot, self.container_root),
-            inventory_backing,
-            shared_key_base,
-            shared_key_offset,
-            owner_generation,
-        }));
+        register_shared_alias(AliasBacking::from_parts(
+            &HVF_ALIAS_ROW_SEAL,
+            AliasBackingParts {
+                start: va,
+                ipa,
+                host_addr: host as usize,
+                size: guest_size,
+                physical_ipa: ipa,
+                physical_host_addr: host as usize,
+                physical_size,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(perms),
+                guest_writable: alias_guest_writable,
+                sharing,
+                ownership_scope: alias_ownership_scope(
+                    sharing,
+                    self.mm_root_slot,
+                    self.container_root,
+                ),
+                inventory_backing,
+                shared_key_base,
+                shared_key_offset,
+                owner_generation,
+            },
+        ));
         self.mappings.insert(HvfMappedRegion {
             start: va,
             ipa,
