@@ -38,8 +38,6 @@ __attribute__((used)) static void start_c(long *stack) {
     action.handler = on_start;
     action.flags = 0x04000000UL;
     if (sc(13, 10, (long)&action, 0, 8) != 0) goto fail;
-    long created = sc(259, -100, (long)path, 010600, 0);
-    if (created != 0) sc(231, -created, 0, 0, 0);
     if (sc(1, 1, (long)"C\n", 2, 0) != 2) goto fail;
     while (!start_write) sc(34, 0, 0, 0, 0);
     long fifo = sc(257, -100, (long)path, 1, 0);
