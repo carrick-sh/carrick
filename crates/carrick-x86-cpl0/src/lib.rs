@@ -1753,9 +1753,11 @@ mod test_support {
             }
             let waiter = *BANK_HOLD_WAITER.lock();
             if let Some(record) = waiter
-                && source.zone.live(record).is_some_and(|rec| {
-                    matches!(rec.claim(), carrick_sched_core::Claim::Parked { .. })
-                })
+                && {
+                    let rec = source.zone.record(record.id);
+                    rec.incarnation() == record.incarnation
+                        && matches!(rec.claim(), carrick_sched_core::Claim::Parked { .. })
+                }
             {
                 break BANK_CLOSED_AFTER_PARK;
             }
