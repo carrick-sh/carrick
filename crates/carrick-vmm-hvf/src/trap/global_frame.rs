@@ -4560,24 +4560,6 @@ pub(crate) fn global_frame_region_owner_matches(mapping: &HvfMappedRegion) -> bo
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-/// Exact installed stage-2 replay identity: physical IPA, size, host address,
-/// permissions and reusable-owner generation. The generation is load-bearing:
-/// after an old COW releases an IPA, delayed semantic cleanup must not erase a
-/// successor incarnation that reused the same extent (or even the same host VA).
-pub(crate) type ReplayMappingKey = (u64, usize, usize, u64, u64);
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn replay_mapping_key(backing: AliasBacking) -> ReplayMappingKey {
-    (
-        backing.physical_ipa,
-        backing.physical_size,
-        backing.physical_host_addr,
-        backing.perms,
-        backing.owner_generation,
-    )
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
     let mut registry = alias_registry().lock();
     let mut candidate_scopes: std::collections::BTreeSet<AliasOwnershipScope> = registry

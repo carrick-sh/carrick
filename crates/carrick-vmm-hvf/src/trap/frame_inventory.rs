@@ -7,37 +7,6 @@
 
 use super::*;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::Ord,
-    ::core::cmp::PartialEq,
-    ::core::cmp::PartialOrd,
-)]
-pub(crate) enum InventoryBackingIdentity {
-    Private(u64),
-    /// One unique anonymous object whose host mapping is inherited through an
-    /// explicit fork-child descriptor. Unlike `SharedFile`, this identity is
-    /// never looked up globally or deduplicated across independently-created
-    /// mappings.
-    SharedAnon(u64),
-    /// One guest `MAP_PRIVATE` file mapping. Mutable files use a writable host
-    /// `MAP_SHARED` page-cache view; immutable lowers use host `MAP_PRIVATE`.
-    /// A maintenance write must still materialize a private replacement rather
-    /// than write through either view, and every guest page starts fork-COW
-    /// armed at 4 KiB granularity. Like `SharedAnon` it is never deduplicated.
-    PrivateFileView(u64),
-    SharedFile {
-        device: u64,
-        inode: u64,
-        offset: u64,
-        length: u64,
-    },
-}
-
 /// What backs a freshly materialized sparse-arena extent.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(::core::clone::Clone, ::core::marker::Copy)]
