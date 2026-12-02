@@ -1254,15 +1254,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .binding
             .as_ref()
             .ok_or_else(|| TrapError::Hypervisor("KVM forward lost task binding".into()))?;
+        let loaded_generation = self.loaded_generation.ok_or_else(|| {
+            TrapError::Hypervisor("KVM forward has no loaded lease generation".into())
+        })?;
         let lease = submission.execution_lease_mut()?;
-        ForwardOwner::new(
-            binding.thread,
-            self.loaded_generation.ok_or_else(|| {
-                TrapError::Hypervisor("KVM forward has no loaded lease generation".into())
-            })?,
-            binding.arch().task(),
-        )
-        .admit(lease.thread_key(), lease.generation(), self.task)?;
+        ForwardOwner::new(binding.thread, loaded_generation, binding.arch().task()).admit(
+            lease.thread_key(),
+            lease.generation(),
+            self.task,
+        )?;
         let context = binding.fresh_context()?;
         // The ring owner's control is retained supervisor metadata here, not
         // the host thread's arena slot (#3258).
@@ -1272,9 +1272,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .and_then(|owner| {
                 HostIngressTarget::for_ring_owner(
                     &context,
-                    super::super::signal_ingress_producer::retained_ring_owner_control(owner),
+                    super::super::signal_ingress_producer::retained_ring_owner_control(
+                        owner,
+                        loaded_generation,
+                    ),
                 )
             });
+        if target.is_some()
+            && !context.thread().control_slot().native_signal_owner()
+            && let Ok(custody) = carrick_core::lifecycle::MemberControlCustody::retain(
+                context.thread().control_slot(),
+            )
+        {
+            custody.commit_native_signal_owner();
+        }
         let host_signal = Arc::clone(
             &self
                 .dispatcher
