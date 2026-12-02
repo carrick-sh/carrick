@@ -138,7 +138,7 @@ pub(crate) struct EpollInterest {
     /// including one whose state was already advanced by a concurrent sample.
     pub(super) io_gen: u64,
     /// Per-registration generation, the high half of this fd's multiplexer
-    /// `udata` handle (`pack_epoll_udata`). Guest fd numbers AND host fd numbers
+    /// `udata` handle (`HostEpollUdata`). Guest fd numbers AND host fd numbers
     /// are recycled rapidly under churn, so a drained kqueue/epoll event keyed by
     /// a bare fd is an ABA hazard: the fd it names may already belong to a
     /// different registration by delivery time. The udata carries
