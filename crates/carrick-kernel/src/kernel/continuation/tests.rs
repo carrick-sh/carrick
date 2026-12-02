@@ -7303,7 +7303,7 @@ fn controller_nested_epoll_5_levels_deep_real_service_wake() {
         events & carrick_abi::LINUX_EPOLLIN,
         carrick_abi::LINUX_EPOLLIN
     );
-    assert_eq!(data, 505);
+    assert_eq!(data.raw(), 505);
 }
 
 /// The enrollment gap: the window between a wait-shaped syscall's own

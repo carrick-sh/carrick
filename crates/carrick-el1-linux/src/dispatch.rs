@@ -1468,7 +1468,7 @@ pub fn stage_native_socket_epoll<V: file::MemoryValidator>(
     let [epoll, op, target, address, ..] = args;
     let op = op as u32 as u64;
     let mut event = [0u8; 16];
-    if op != carrick_abi::LINUX_EPOLL_CTL_DEL {
+    let decoded = if op != carrick_abi::LINUX_EPOLL_CTL_DEL {
         let mut copy = file::ValidatedCopy { task, validator };
         if !copy.copy_in(&mut event[..event_bytes], address) {
             let prefix = validator
@@ -1479,22 +1479,23 @@ pub fn stage_native_socket_epoll<V: file::MemoryValidator>(
                 access: carrick_guest_arch::Access::Read,
             };
         }
-    }
+        match abi {
+            carrick_abi::LinuxGuestAbi::Aarch64 => {
+                carrick_abi::LinuxEpollEvent::decode_aarch64(event)
+            }
+            carrick_abi::LinuxGuestAbi::X86_64 => carrick_abi::LinuxX8664EpollEvent::decode_event(
+                event[..12].try_into().unwrap_or_default(),
+            ),
+        }
+    } else {
+        carrick_abi::LinuxEpollEvent::new(0, carrick_abi::EpollUserData::ZERO)
+    };
     let header = HostFileHeader {
         op: HostFileOp::EpollSocketCtl,
         table,
         fd: epoll as i32,
-        flags: u32::from_ne_bytes(event[..4].try_into().unwrap_or_default()),
-        args: [
-            op,
-            target as u32 as u64,
-            u64::from_ne_bytes(
-                event[event_bytes - 8..event_bytes]
-                    .try_into()
-                    .unwrap_or_default(),
-            ),
-            0,
-        ],
+        flags: decoded.events,
+        args: [op, target as u32 as u64, decoded.data.raw(), 0],
     };
     let mut record = alloc::vec![0; HOST_FILE_HEADER_BYTES].into_boxed_slice();
     carrick_core_abi::host_file::encode(&mut record, header, &[], 0)
@@ -5207,12 +5208,15 @@ fn serve_ring_epoll_ctl<Z: carrick_el1_abi::EntryContext>(
                     );
                 }
             }
-            let events = u32::from_ne_bytes(bytes[..4].try_into().unwrap_or_default());
-            let data = u64::from_ne_bytes(
-                bytes[data_offset..event_bytes]
-                    .try_into()
-                    .unwrap_or_default(),
-            );
+            let decoded = if data_offset == 8 {
+                carrick_abi::LinuxEpollEvent::decode_aarch64(bytes)
+            } else {
+                carrick_abi::LinuxX8664EpollEvent::decode_event(
+                    bytes[..12].try_into().unwrap_or_default(),
+                )
+            };
+            let events = decoded.events;
+            let data = decoded.data;
             let Some((member, kind)) = member else {
                 return match carrick_abi::LinuxEpollEvents::from_bits_retain(events)
                     .validate_add(true)

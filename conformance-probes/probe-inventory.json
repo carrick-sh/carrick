@@ -446,6 +446,11 @@
       "kernel.signal.job-control-wait-interruption"
     ]
   },
+  "epolluserdata": {
+    "class": "conformance",
+    "excluded": true,
+    "runner": "generic"
+  },
   "epollzoneclose": {
     "class": "conformance",
     "excluded": false,

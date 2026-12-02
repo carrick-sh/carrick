@@ -1326,7 +1326,7 @@ mod netlink_readiness_tests {
                 host_poll_source: false,
                 event: LinuxEpollEvent {
                     events: LINUX_EPOLLIN,
-                    data: 1234,
+                    data: carrick_abi::EpollUserData::from_guest(1234),
                     _pad: 0,
                 },
                 last_ready: 0,
@@ -1587,7 +1587,7 @@ mod netlink_readiness_tests {
                 host_poll_source: false,
                 event: LinuxEpollEvent {
                     events: LINUX_EPOLLIN,
-                    data: 999,
+                    data: carrick_abi::EpollUserData::from_guest(999),
                     _pad: 0,
                 },
                 last_ready: 0,
@@ -1745,7 +1745,7 @@ mod netlink_readiness_tests {
                 host_poll_source: false,
                 event: LinuxEpollEvent {
                     events: LINUX_EPOLLIN,
-                    data: 42,
+                    data: carrick_abi::EpollUserData::from_guest(42),
                     _pad: 0,
                 },
                 last_ready: 0,
@@ -1850,7 +1850,7 @@ mod netlink_readiness_tests {
                 host_poll_source: true,
                 event: LinuxEpollEvent {
                     events: LINUX_EPOLLIN,
-                    data: 777,
+                    data: carrick_abi::EpollUserData::from_guest(777),
                     _pad: 0,
                 },
                 last_ready: 0,

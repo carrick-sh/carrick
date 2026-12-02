@@ -199,13 +199,9 @@ fn write_epoll_events<M: CurrentMmMemory>(
     let mut bytes = Vec::new();
     for event in ready {
         match guest_abi {
-            LinuxGuestAbi::Aarch64 => bytes.extend_from_slice(event.abi_bytes()),
+            LinuxGuestAbi::Aarch64 => bytes.extend_from_slice(&event.encode_aarch64()),
             LinuxGuestAbi::X86_64 => {
-                let wire = LinuxX8664EpollEvent {
-                    events: event.events,
-                    data: event.data,
-                };
-                bytes.extend_from_slice(wire.abi_bytes());
+                bytes.extend_from_slice(&LinuxX8664EpollEvent::encode_event(*event));
             }
         }
     }
@@ -891,7 +887,7 @@ impl<'a> NetView<'a> {
             Some((sfd, sgen)) => {
                 let _ = mux.register_io(
                     host_fd.get(),
-                    pack_epoll_udata(sfd, sgen),
+                    HostEpollUdata::pack(sfd, sgen).raw(),
                     union_interest,
                     union_interest.mode,
                 );
@@ -1552,7 +1548,7 @@ impl<'a> NetView<'a> {
                                 let union_events = LinuxEpollEvents::from_bits_retain(union_events);
                                 let _ = mux.register_io(
                                     host_fd.get(),
-                                    pack_epoll_udata(sfd, sgen),
+                                    HostEpollUdata::pack(sfd, sgen).raw(),
                                     epoll_interest_for(union_events),
                                     epoll_host_trigger_mode(union_events),
                                 );
@@ -1798,7 +1794,7 @@ impl<'a> NetView<'a> {
 
             // guest_fd -> (accumulated epoll events, epoll_data); read+write filters
             // for the same fd merge into one returned event.
-            let mut acc: HashMap<i32, (u32, u64)> = HashMap::new();
+            let mut acc: HashMap<i32, (u32, carrick_abi::EpollUserData)> = HashMap::new();
             type ReadyUpdate = (
                 i32,
                 u32,
@@ -1877,7 +1873,7 @@ impl<'a> NetView<'a> {
                             type GfdInterest = (
                                 i32,
                                 u32,
-                                u64,
+                                carrick_abi::EpollUserData,
                                 u32,
                                 u64,
                                 u32,
@@ -1932,7 +1928,8 @@ impl<'a> NetView<'a> {
                             } else {
                                 0
                             };
-                            let (guest_fd, generation) = unpack_epoll_udata(ev.token);
+                            let (guest_fd, generation) =
+                                HostEpollUdata::from_raw(ev.token).unpack();
                             crate::event_ring::rec(
                                 crate::event_ring::EPEDGE,
                                 guest_fd,
@@ -3031,7 +3028,7 @@ mod nested_epoll_readiness_tests {
         let ev = LinuxEpollEvent {
             events,
             _pad: 0,
-            data,
+            data: carrick_abi::EpollUserData::from_guest(data),
         };
         mem.write_bytes(address, zerocopy::IntoBytes::as_bytes(&ev))
             .unwrap();
@@ -3552,7 +3549,7 @@ mod nested_epoll_readiness_tests {
             let event = LinuxEpollEvent {
                 events: LINUX_EPOLLIN,
                 _pad: 0,
-                data: 711,
+                data: carrick_abi::EpollUserData::from_guest(711),
             };
             assert_eq!(
                 write_epoll_events(out, &[event], abi).unwrap(),
@@ -3644,7 +3641,7 @@ mod nested_epoll_readiness_tests {
             let event: LinuxEpollEvent = read_kernel_struct(&memory, 0x1100).unwrap();
             assert_ne!(event.events & LINUX_EPOLLOUT, 0);
             let data = event.data;
-            assert_eq!(data, 711);
+            assert_eq!(data.raw(), 711);
             assert_eq!(
                 dispatcher
                     .dispatch(&kernel, request, &mut memory, &reporter)
@@ -4049,7 +4046,7 @@ mod nested_epoll_readiness_tests {
                 let event: LinuxEpollEvent = read_kernel_struct(&memory, 0x1100).unwrap();
                 assert_eq!(event.events & LINUX_EPOLLIN, LINUX_EPOLLIN);
                 let data = event.data;
-                assert_eq!(data, 711);
+                assert_eq!(data.raw(), 711);
                 assert_eq!(
                     dispatcher
                         .dispatch(&kernel, request, &mut memory, &reporter)
@@ -4140,7 +4137,7 @@ mod nested_epoll_readiness_tests {
             "delivered event mask must include EPOLLIN"
         );
         assert_eq!(
-            { delivered_event.data },
+            delivered_event.data.raw(),
             2,
             "delivered event data must match registered payload"
         );
@@ -4188,7 +4185,7 @@ mod nested_epoll_readiness_tests {
         ));
 
         let delivered_event2 = read_guest_epoll_event(&guest_mem, events_out);
-        assert_eq!({ delivered_event2.data }, 3);
+        assert_eq!(delivered_event2.data.raw(), 3);
 
         // Outer2 is now not ready (disarmed by delivery)
         assert_eq!(
@@ -4682,6 +4679,349 @@ mod nested_epoll_readiness_tests {
             .unwrap();
         assert_eq!(wait_outcome, DispatchOutcome::Returned { value: 0 });
     }
+
+    #[test]
+    fn epoll_user_data_roundtrip_arbitrary_u64_both_layouts_host_venue() {
+        let mut tokens = vec![
+            0u64,
+            1u64,
+            (0x0000_7fff_1234_5678u64 << 16) | 0xbeef,
+            0x8000_0000_0000_0001u64,
+            u64::MAX,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..32 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            tokens.push(z ^ (z >> 31));
+        }
+
+        let (ctl_nr, pwait_nr) = (21u64, 22u64);
+        for abi in [
+            carrick_abi::LinuxGuestAbi::Aarch64,
+            carrick_abi::LinuxGuestAbi::X86_64,
+        ] {
+            let mut dispatcher = SyscallDispatcher::new();
+            let mut guest_mem = LinearMemory::new(0x1000, vec![0; 0x2000]);
+            let kernel = dispatcher.capture_one_task_context().unwrap();
+            let reporter = CompatReporter::default();
+
+            let epfd = create_epoll(&mut dispatcher, &kernel, &mut guest_mem, &reporter);
+            let efd = create_eventfd(&mut dispatcher, &kernel, &mut guest_mem, &reporter, 1);
+            let ev_in = 0x1000u64;
+            let ev_out = 0x1100u64;
+
+            for (idx, &token) in tokens.iter().enumerate() {
+                let canonical = LinuxEpollEvent::new(
+                    LINUX_EPOLLIN,
+                    carrick_abi::EpollUserData::from_guest(token),
+                );
+                let encoded: Vec<u8> = match abi {
+                    carrick_abi::LinuxGuestAbi::Aarch64 => canonical.encode_aarch64().to_vec(),
+                    carrick_abi::LinuxGuestAbi::X86_64 => {
+                        LinuxX8664EpollEvent::encode_event(canonical).to_vec()
+                    }
+                };
+                guest_mem.write_bytes(ev_in, &encoded).unwrap();
+                let op = if idx == 0 {
+                    LINUX_EPOLL_CTL_ADD
+                } else {
+                    LINUX_EPOLL_CTL_MOD
+                };
+                let ctl_req = SyscallRequest::new(
+                    ctl_nr,
+                    SyscallArgs::from([epfd as u64, op as u64, efd as u64, ev_in, 0, 0]),
+                )
+                .with_guest_abi(abi);
+                assert_eq!(
+                    dispatcher
+                        .dispatch(&kernel, ctl_req, &mut guest_mem, &reporter)
+                        .unwrap(),
+                    DispatchOutcome::Returned { value: 0 }
+                );
+
+                let wait_req = SyscallRequest::new(
+                    pwait_nr,
+                    SyscallArgs::from([epfd as u64, ev_out, 1, 0, 0, 0]),
+                )
+                .with_guest_abi(abi);
+                assert_eq!(
+                    dispatcher
+                        .dispatch(&kernel, wait_req, &mut guest_mem, &reporter)
+                        .unwrap(),
+                    DispatchOutcome::Returned { value: 1 }
+                );
+
+                let decoded = match abi {
+                    carrick_abi::LinuxGuestAbi::Aarch64 => {
+                        let b = guest_mem.read_bytes(ev_out, 16).unwrap();
+                        LinuxEpollEvent::decode_aarch64(b.try_into().unwrap())
+                    }
+                    carrick_abi::LinuxGuestAbi::X86_64 => {
+                        let b = guest_mem.read_bytes(ev_out, 12).unwrap();
+                        LinuxX8664EpollEvent::decode_event(b.try_into().unwrap())
+                    }
+                };
+                assert_eq!(decoded.data.raw(), token, "abi={abi:?} idx={idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn epoll_pwait_maxevents_one_purges_closed_and_reused_fd_before_next_harvest() {
+        let mut dispatcher = SyscallDispatcher::new();
+        let mut guest_mem = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        let kernel = dispatcher.capture_one_task_context().unwrap();
+        let reporter = CompatReporter::default();
+
+        let epfd = create_epoll(&mut dispatcher, &kernel, &mut guest_mem, &reporter);
+        let efd_a = create_eventfd(&mut dispatcher, &kernel, &mut guest_mem, &reporter, 1);
+        let efd_b = create_eventfd(&mut dispatcher, &kernel, &mut guest_mem, &reporter, 1);
+        let tok_a = 0xdead_0001_0000_0001u64;
+        let tok_b = 0xdead_0002_0000_0002u64;
+        let tok_c = 0xbeef_0003_0000_0003u64;
+
+        write_guest_epoll_event(
+            &mut guest_mem,
+            0x1000,
+            LINUX_EPOLLIN | carrick_abi::LINUX_EPOLLEXCLUSIVE,
+            tok_a,
+        );
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(
+                        21,
+                        SyscallArgs::from([
+                            epfd as u64,
+                            LINUX_EPOLL_CTL_ADD as u64,
+                            efd_a as u64,
+                            0x1000,
+                            0,
+                            0
+                        ])
+                    ),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        write_guest_epoll_event(
+            &mut guest_mem,
+            0x1020,
+            LINUX_EPOLLIN | carrick_abi::LINUX_EPOLLEXCLUSIVE,
+            tok_b,
+        );
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(
+                        21,
+                        SyscallArgs::from([
+                            epfd as u64,
+                            LINUX_EPOLL_CTL_ADD as u64,
+                            efd_b as u64,
+                            0x1020,
+                            0,
+                            0
+                        ])
+                    ),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+
+        // Harvest 1 event: leaves the second event queued in pending_ready.
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(22, SyscallArgs::from([epfd as u64, 0x1100, 1, 0, 0, 0])),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 1 }
+        );
+        let first = read_guest_epoll_event(&guest_mem, 0x1100).data.raw();
+        assert!(first == tok_a || first == tok_b);
+        let (kept_fd, stale_fd, stale_tok) = if first == tok_a {
+            (efd_a, efd_b, tok_b)
+        } else {
+            (efd_b, efd_a, tok_a)
+        };
+
+        // Close the queued fd and reuse its exact numeric fd for a fresh ready eventfd.
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(57, SyscallArgs::from([stale_fd as u64, 0, 0, 0, 0, 0])),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        let reused_fd = create_eventfd(&mut dispatcher, &kernel, &mut guest_mem, &reporter, 1);
+        assert_eq!(
+            reused_fd, stale_fd,
+            "allocator should reuse the closed fd slot"
+        );
+        // Also close kept_fd so the next harvest can only see reused_fd (if registered) or nothing.
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(57, SyscallArgs::from([kept_fd as u64, 0, 0, 0, 0, 0])),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+
+        write_guest_epoll_event(&mut guest_mem, 0x1040, LINUX_EPOLLIN, tok_c);
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(
+                        21,
+                        SyscallArgs::from([
+                            epfd as u64,
+                            LINUX_EPOLL_CTL_ADD as u64,
+                            reused_fd as u64,
+                            0x1040,
+                            0,
+                            0
+                        ])
+                    ),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(22, SyscallArgs::from([epfd as u64, 0x1100, 1, 0, 0, 0])),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 1 }
+        );
+        let second = read_guest_epoll_event(&guest_mem, 0x1100).data.raw();
+        assert_ne!(
+            second, stale_tok,
+            "closed fd token must be purged from pending_ready"
+        );
+        assert_eq!(second, tok_c);
+    }
+
+    #[test]
+    fn epoll_fork_shared_preserves_opaque_user_data_tokens() {
+        let mut parent = SyscallDispatcher::new();
+        let mut parent_mem = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        let parent_kernel = parent.capture_one_task_context().unwrap();
+        let reporter = CompatReporter::default();
+
+        let epfd = create_epoll(&mut parent, &parent_kernel, &mut parent_mem, &reporter);
+        let shared_epoll = parent.open_file(epfd).unwrap();
+
+        let mut child = SyscallDispatcher::new();
+        let mut child_mem = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        let child_kernel = child.capture_one_task_context().unwrap();
+        let child_epfd = child
+            .install_fd_at_or_above(3, shared_epoll)
+            .expect("install shared epoll");
+        let efd = create_eventfd(&mut child, &child_kernel, &mut child_mem, &reporter, 1);
+        let tok1 = (0x1234_5678_9abcu64 << 16) | 0xcafe;
+        write_guest_epoll_event(&mut child_mem, 0x1000, LINUX_EPOLLIN, tok1);
+        assert_eq!(
+            child
+                .dispatch(
+                    &child_kernel,
+                    SyscallRequest::new(
+                        21,
+                        SyscallArgs::from([
+                            child_epfd as u64,
+                            LINUX_EPOLL_CTL_ADD as u64,
+                            efd as u64,
+                            0x1000,
+                            0,
+                            0
+                        ])
+                    ),
+                    &mut child_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+
+        assert_eq!(
+            parent
+                .dispatch(
+                    &parent_kernel,
+                    SyscallRequest::new(22, SyscallArgs::from([epfd as u64, 0x1100, 1, 0, 0, 0])),
+                    &mut parent_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 1 }
+        );
+        assert_eq!(read_guest_epoll_event(&parent_mem, 0x1100).data.raw(), tok1);
+
+        write_guest_epoll_event(&mut child_mem, 0x1000, LINUX_EPOLLIN, u64::MAX);
+        assert_eq!(
+            child
+                .dispatch(
+                    &child_kernel,
+                    SyscallRequest::new(
+                        21,
+                        SyscallArgs::from([
+                            child_epfd as u64,
+                            LINUX_EPOLL_CTL_MOD as u64,
+                            efd as u64,
+                            0x1000,
+                            0,
+                            0
+                        ])
+                    ),
+                    &mut child_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        assert_eq!(
+            parent
+                .dispatch(
+                    &parent_kernel,
+                    SyscallRequest::new(22, SyscallArgs::from([epfd as u64, 0x1100, 1, 0, 0, 0])),
+                    &mut parent_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 1 }
+        );
+        assert_eq!(
+            read_guest_epoll_event(&parent_mem, 0x1100).data.raw(),
+            u64::MAX
+        );
+    }
 }
 
 impl<'a> NetView<'a> {
@@ -4922,7 +5262,7 @@ impl<'a> NetView<'a> {
                         let register = kqueue.with_mux(|mux| {
                             mux.register_io(
                                 host_fd.get(),
-                                pack_epoll_udata(fd, reg_gen),
+                                HostEpollUdata::pack(fd, reg_gen).raw(),
                                 effective,
                                 epoll_host_trigger_mode(LinuxEpollEvents::from_bits_retain(
                                     ev_events,
@@ -4940,7 +5280,7 @@ impl<'a> NetView<'a> {
                             let _ = kqueue.with_mux(|mux| {
                                 mux.register_io(
                                     shadow,
-                                    pack_epoll_udata(fd, reg_gen),
+                                    HostEpollUdata::pack(fd, reg_gen).raw(),
                                     effective,
                                     epoll_host_trigger_mode(LinuxEpollEvents::from_bits_retain(
                                         ev_events,
@@ -5025,7 +5365,7 @@ impl<'a> NetView<'a> {
                     } else {
                         drop(open);
                     }
-                    crate::probes::epoll_ctl(epfd, operation, fd, event.events, event.data, 0);
+                    crate::probes::epoll_ctl(epfd, operation, fd, event.events, event.data.raw(), 0);
                     Ok(DispatchOutcome::Returned { value: 0 })
                 }
                 LINUX_EPOLL_CTL_MOD => {
@@ -5063,7 +5403,7 @@ impl<'a> NetView<'a> {
                         let register = kqueue.with_mux(|mux| {
                             mux.register_io(
                                 host_fd.get(),
-                                pack_epoll_udata(fd, reg_gen),
+                                HostEpollUdata::pack(fd, reg_gen).raw(),
                                 effective,
                                 epoll_host_trigger_mode(LinuxEpollEvents::from_bits_retain(
                                     event.events,
@@ -5099,7 +5439,7 @@ impl<'a> NetView<'a> {
                     } else {
                         drop(open);
                     }
-                    crate::probes::epoll_ctl(epfd, operation, fd, event.events, event.data, 0);
+                    crate::probes::epoll_ctl(epfd, operation, fd, event.events, event.data.raw(), 0);
                     Ok(DispatchOutcome::Returned { value: 0 })
                 }
                 LINUX_EPOLL_CTL_DEL => {
@@ -5180,7 +5520,7 @@ impl<'a> NetView<'a> {
                                         LinuxEpollEvents::from_bits_retain(union_events);
                                     let _ = mux.register_io(
                                         host_fd.get(),
-                                        pack_epoll_udata(sfd, sgen),
+                                        HostEpollUdata::pack(sfd, sgen).raw(),
                                         epoll_interest_for(union_events),
                                         epoll_host_trigger_mode(union_events),
                                     );

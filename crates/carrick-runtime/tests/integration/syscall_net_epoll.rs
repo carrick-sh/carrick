@@ -54,7 +54,7 @@ fn epoll_event_matches_aarch64_c_abi_layout() {
     let event = LinuxEpollEvent {
         events: 0xaabb_ccdd,
         _pad: 0,
-        data: 0x1122_3344_5566_7788,
+        data: carrick_abi::EpollUserData::from_guest(0x1122_3344_5566_7788),
     };
     let bytes = event.as_bytes();
     assert_eq!(&bytes[0..4], &0xaabb_ccdd_u32.to_le_bytes());
@@ -848,7 +848,7 @@ fn epoll_reports_timerfd_readiness_with_packed_event() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: 0x544d,
+        data: carrick_abi::EpollUserData::from_guest(0x544d),
     };
     memory.write_bytes(0x4000, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -893,7 +893,7 @@ fn epoll_reports_timerfd_readiness_with_packed_event() {
         DispatchOutcome::Returned { value: 1 }
     );
     let ready = read_epoll_event(&memory, 0x4100);
-    let data = ready.data;
+    let data = ready.data.raw();
     assert_eq!(data, 0x544d);
     assert_eq!(
         dispatcher
@@ -1041,7 +1041,7 @@ fn epoll_reports_eventfd_readiness_with_packed_events() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: 0xabc,
+        data: carrick_abi::EpollUserData::from_guest(0xabc),
     };
     memory.write_bytes(0x4000, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1072,7 +1072,7 @@ fn epoll_reports_eventfd_readiness_with_packed_events() {
     );
     let ready = read_epoll_event(&memory, 0x4100);
     let events = ready.events;
-    let data = ready.data;
+    let data = ready.data.raw();
     assert_eq!(events & LINUX_EPOLLIN, LINUX_EPOLLIN);
     assert_eq!(data, 0xabc);
 
@@ -1132,7 +1132,7 @@ fn epoll_edge_triggered_eventfd_reports_only_new_readiness() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: 0xfeed,
+        data: carrick_abi::EpollUserData::from_guest(0xfeed),
     };
     memory.write_bytes(0x4000, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1162,7 +1162,7 @@ fn epoll_edge_triggered_eventfd_reports_only_new_readiness() {
         DispatchOutcome::Returned { value: 1 }
     );
     let first = read_epoll_event(&memory, 0x4100);
-    let first_data = first.data;
+    let first_data = first.data.raw();
     assert_eq!(first.events & LINUX_EPOLLIN, LINUX_EPOLLIN);
     assert_eq!(first_data, 0xfeed);
 
@@ -1269,7 +1269,7 @@ fn epoll_edge_triggered_ready_overflow_is_returned_on_next_wait() {
         let wanted = LinuxEpollEvent {
             events: LINUX_EPOLLIN | LINUX_EPOLLET,
             _pad: 0,
-            data,
+            data: carrick_abi::EpollUserData::from_guest(data),
         };
         memory.write_bytes(addr, wanted.as_bytes()).unwrap();
         assert_eq!(
@@ -1303,7 +1303,7 @@ fn epoll_edge_triggered_ready_overflow_is_returned_on_next_wait() {
     for index in 0..2_u64 {
         let event = read_epoll_event(&memory, 0x4100 + index * 16);
         assert_eq!(event.events & LINUX_EPOLLIN, LINUX_EPOLLIN);
-        seen.insert(event.data);
+        seen.insert(event.data.raw());
     }
 
     assert_eq!(
@@ -1319,7 +1319,7 @@ fn epoll_edge_triggered_ready_overflow_is_returned_on_next_wait() {
     );
     let leftover = read_epoll_event(&memory, 0x4100);
     assert_eq!(leftover.events & LINUX_EPOLLIN, LINUX_EPOLLIN);
-    seen.insert(leftover.data);
+    seen.insert(leftover.data.raw());
     assert_eq!(
         seen,
         std::collections::BTreeSet::from([0x301_u64, 0x401, 0x501])
@@ -1359,7 +1359,7 @@ fn epoll_timed_wait_blocks_after_edge_event_was_already_reported() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: 0xfeed,
+        data: carrick_abi::EpollUserData::from_guest(0xfeed),
     };
     memory.write_bytes(0x4000, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1453,7 +1453,7 @@ fn epoll_waits_on_host_backed_edge_interests_when_no_event_is_ready() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: 0xbeef,
+        data: carrick_abi::EpollUserData::from_guest(0xbeef),
     };
     memory.write_bytes(0x4040, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1547,7 +1547,7 @@ fn epoll_latched_host_edge_parks_on_kqueue_edge_not_timeout_backstop() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: read_fd,
+        data: carrick_abi::EpollUserData::from_guest(read_fd),
     };
     memory.write_bytes(0x4040, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1590,7 +1590,7 @@ fn epoll_latched_host_edge_parks_on_kqueue_edge_not_timeout_backstop() {
         DispatchOutcome::Returned { value: 1 }
     );
     let first = read_epoll_event(&memory, 0x4100);
-    let first_data = first.data;
+    let first_data = first.data.raw();
     let first_events = first.events;
     assert_eq!(first_data, read_fd);
     assert_eq!(first_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -1661,7 +1661,7 @@ fn epoll_et_read_growth_does_not_rearm_latched_read_level() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: read_fd,
+        data: carrick_abi::EpollUserData::from_guest(read_fd),
     };
     memory.write_bytes(0x4040, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -1703,7 +1703,7 @@ fn epoll_et_read_growth_does_not_rearm_latched_read_level() {
         DispatchOutcome::Returned { value: 1 }
     );
     let first = read_epoll_event(&memory, 0x4100);
-    let first_data = first.data;
+    let first_data = first.data.raw();
     let first_events = first.events;
     assert_eq!(first_data, read_fd);
     assert_eq!(first_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -1732,7 +1732,7 @@ fn epoll_et_read_growth_does_not_rearm_latched_read_level() {
         DispatchOutcome::Returned { value: 1 }
     );
     let growth = read_epoll_event(&memory, 0x4100);
-    let growth_data = growth.data;
+    let growth_data = growth.data.raw();
     let growth_events = growth.events;
     assert_eq!(growth_data, read_fd);
     assert_eq!(growth_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -1948,7 +1948,7 @@ fn epoll_wakes_accepted_socket_after_peer_write() {
     let mut saw_accepted_out = false;
     for index in 0..initial_count as u64 {
         let initial_event = read_epoll_event(&memory, 0x5100 + index * 16);
-        let initial_event_data = initial_event.data;
+        let initial_event_data = initial_event.data.raw();
         let initial_event_events = initial_event.events;
         if initial_event_data == accepted_fd {
             assert_eq!(initial_event_events & LINUX_EPOLLOUT, LINUX_EPOLLOUT);
@@ -2037,7 +2037,7 @@ fn epoll_wakes_accepted_socket_after_peer_write() {
     let mut saw_accepted_in = false;
     for index in 0..ready_count as u64 {
         let event = read_epoll_event(&memory, 0x5100 + index * 16);
-        let event_data = event.data;
+        let event_data = event.data.raw();
         let event_events = event.events;
         if event_data == accepted_fd && event_events & LINUX_EPOLLIN != 0 {
             saw_accepted_in = true;
@@ -2175,7 +2175,7 @@ fn epoll_et_unread_data_does_not_spin_and_waits_for_next_edge() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: listen_fd,
+        data: carrick_abi::EpollUserData::from_guest(listen_fd),
     };
     memory.write_bytes(0x4040, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -2240,7 +2240,7 @@ fn epoll_et_unread_data_does_not_spin_and_waits_for_next_edge() {
         DispatchOutcome::Returned { value: 1 }
     );
     let first = read_epoll_event(&memory, 0x4100);
-    let first_data = first.data;
+    let first_data = first.data.raw();
     let first_events = first.events;
     assert_eq!(first_data, listen_fd);
     assert_eq!(first_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -2360,7 +2360,7 @@ fn epoll_et_unread_data_does_not_spin_and_waits_for_next_edge() {
         DispatchOutcome::Returned { value: 1 }
     );
     let second = read_epoll_event(&memory, 0x4100);
-    let second_data = second.data;
+    let second_data = second.data.raw();
     let second_events = second.events;
     assert_eq!(second_data, listen_fd);
     assert_eq!(second_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -2379,7 +2379,7 @@ fn epoll_et_unread_data_does_not_spin_and_waits_for_next_edge() {
     let level_wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: listen_fd,
+        data: carrick_abi::EpollUserData::from_guest(listen_fd),
     };
     memory.write_bytes(0x4040, level_wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -2416,7 +2416,7 @@ fn epoll_et_unread_data_does_not_spin_and_waits_for_next_edge() {
         DispatchOutcome::Returned { value: 1 }
     );
     let level_event = read_epoll_event(&memory, 0x4100);
-    let level_data = level_event.data;
+    let level_data = level_event.data.raw();
     let level_events = level_event.events;
     assert_eq!(level_data, listen_fd);
     assert_eq!(level_events & LINUX_EPOLLIN, LINUX_EPOLLIN);
@@ -2467,7 +2467,7 @@ fn epoll_latched_eof_hup_disarms_kqueue_and_leaves_fd_not_readable() {
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLET,
         _pad: 0,
-        data: 0xcafe,
+        data: carrick_abi::EpollUserData::from_guest(0xcafe),
     };
     memory.write_bytes(0x4040, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -2511,7 +2511,7 @@ fn epoll_latched_eof_hup_disarms_kqueue_and_leaves_fd_not_readable() {
         DispatchOutcome::Returned { value: 1 }
     );
     let event = read_epoll_event(&memory, 0x4100);
-    let event_data = event.data;
+    let event_data = event.data.raw();
     let event_events = event.events;
     assert_eq!(event_data, 0xcafe);
     assert_ne!(event_events & (LINUX_EPOLLIN | LINUX_EPOLLHUP), 0);
@@ -2763,7 +2763,7 @@ fn threaded_epoll_wait_wakes_when_peer_thread_writes_to_accepted_socket() {
     let mut saw_accepted_read = false;
     for index in 0..ready_count as u64 {
         let event = read_epoll_event(&*memory, 0x5100 + index * 16);
-        let event_data = event.data;
+        let event_data = event.data.raw();
         let event_events = event.events;
         if event_data == accepted_fd && event_events & LINUX_EPOLLIN != 0 {
             saw_accepted_read = true;
@@ -2806,7 +2806,7 @@ fn add_epoll_interest(
     let wanted = LinuxEpollEvent {
         events: LINUX_EPOLLIN | LINUX_EPOLLOUT | LINUX_EPOLLET | 0x2000,
         _pad: 0,
-        data: fd,
+        data: carrick_abi::EpollUserData::from_guest(fd),
     };
     memory.write_bytes(event_addr, wanted.as_bytes()).unwrap();
     assert_eq!(
@@ -3049,7 +3049,7 @@ fn add_epoll_interest_threaded(
         let wanted = LinuxEpollEvent {
             events: LINUX_EPOLLIN | LINUX_EPOLLOUT | LINUX_EPOLLET | 0x2000,
             _pad: 0,
-            data: fd,
+            data: carrick_abi::EpollUserData::from_guest(fd),
         };
         memory.write_bytes(event_addr, wanted.as_bytes()).unwrap();
     }
@@ -3262,7 +3262,7 @@ fn ppoll_reports_epoll_fd_readiness_when_registered_fd_is_ready() {
     let event = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: pair.read_fd as u64,
+        data: carrick_abi::EpollUserData::from_guest(pair.read_fd as u64),
     };
     memory.write_bytes(0x4100, event.as_bytes()).unwrap();
     assert_eq!(
@@ -3475,7 +3475,7 @@ fn close_of_added_fd_auto_removes_it_from_epoll_interest() {
     let ev = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: 0xC0FFEE,
+        data: carrick_abi::EpollUserData::from_guest(0xC0FFEE),
     };
     memory.write_bytes(0x4040, ev.as_bytes()).unwrap();
     assert_eq!(
@@ -3553,7 +3553,7 @@ fn x86_64_epoll_uses_packed_event_layout() {
 
     let wanted = LinuxX8664EpollEvent {
         events: LINUX_EPOLLIN,
-        data: 0x1122_3344_5566_7788,
+        data: carrick_abi::EpollUserData::from_guest(0x1122_3344_5566_7788),
     };
     memory.write_bytes(0x4000, wanted.as_bytes()).unwrap();
     assert_eq!(

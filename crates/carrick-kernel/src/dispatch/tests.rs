@@ -3037,7 +3037,7 @@ mod overlay_dispatch_tests {
             slot.write_backpressured,
             slot.last_read_avail,
             slot.event.events,
-            slot.event.data,
+            slot.event.data.raw(),
         )
     }
 

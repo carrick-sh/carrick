@@ -746,7 +746,70 @@ pub struct LinuxEventfdValue {
 pub struct LinuxEpollEvent {
     pub events: u32,
     pub _pad: u32,
-    pub data: u64,
+    pub data: EpollUserData,
+}
+
+/// Opaque 64-bit guest `epoll_event.data` token.
+///
+/// Carrick carries this value verbatim between guest `epoll_ctl` and
+/// `epoll_wait` without interpreting, packing, or mutating its bits.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::default::Default,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+    ::core::hash::Hash,
+    ::zerocopy::FromBytes,
+    ::zerocopy::IntoBytes,
+    ::zerocopy::KnownLayout,
+    ::zerocopy::Immutable,
+    ::zerocopy::Unaligned,
+)]
+#[repr(transparent)]
+pub struct EpollUserData([u8; 8]);
+
+impl EpollUserData {
+    pub const ZERO: Self = Self([0; 8]);
+
+    pub const fn from_guest(raw: u64) -> Self {
+        Self(raw.to_le_bytes())
+    }
+
+    pub const fn raw(self) -> u64 {
+        u64::from_le_bytes(self.0)
+    }
+}
+
+impl LinuxEpollEvent {
+    pub const fn new(events: u32, data: EpollUserData) -> Self {
+        Self {
+            events,
+            _pad: 0,
+            data,
+        }
+    }
+
+    pub fn decode_aarch64(bytes: [u8; 16]) -> Self {
+        Self {
+            events: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            _pad: 0,
+            data: EpollUserData::from_guest(u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ])),
+        }
+    }
+
+    pub const fn encode_aarch64(self) -> [u8; 16] {
+        let ev = self.events.to_le_bytes();
+        let data = self.data.raw().to_le_bytes();
+        [
+            ev[0], ev[1], ev[2], ev[3], 0, 0, 0, 0, data[0], data[1], data[2], data[3], data[4],
+            data[5], data[6], data[7],
+        ]
+    }
 }
 
 /// Linux/x86_64 `struct epoll_event`.
@@ -770,7 +833,27 @@ pub struct LinuxEpollEvent {
 )]
 pub struct LinuxX8664EpollEvent {
     pub events: u32,
-    pub data: u64,
+    pub data: EpollUserData,
+}
+
+impl LinuxX8664EpollEvent {
+    pub fn decode_event(bytes: [u8; 12]) -> LinuxEpollEvent {
+        LinuxEpollEvent::new(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            EpollUserData::from_guest(u64::from_le_bytes([
+                bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+            ])),
+        )
+    }
+
+    pub const fn encode_event(event: LinuxEpollEvent) -> [u8; 12] {
+        let ev = event.events.to_le_bytes();
+        let data = event.data.raw().to_le_bytes();
+        [
+            ev[0], ev[1], ev[2], ev[3], data[0], data[1], data[2], data[3], data[4], data[5],
+            data[6], data[7],
+        ]
+    }
 }
 
 #[repr(C, packed)]

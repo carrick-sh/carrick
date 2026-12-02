@@ -101,7 +101,7 @@ fn add(
         fd,
         0x1000 + fd as u64,
         events,
-        fd as u64,
+        carrick_abi::EpollUserData::from_guest(fd as u64),
         &Spin,
     )
     .unwrap()
@@ -124,7 +124,8 @@ fn level_triggered_eventfd_reports_until_drained() {
         first,
         std::vec![EpollReport {
             events: IN,
-            data: 5
+            data: carrick_abi::EpollUserData::from_guest(5),
+            set_word: 0
         }]
     );
     assert_eq!(harvest(r, ep, 4), first, "LT stays ready");
@@ -175,14 +176,22 @@ fn oneshot_disarms_until_modified() {
     eventfd_write(r, efd, 1);
     assert!(harvest(r, ep, 4).is_empty(), "stays disarmed");
     let wake = r
-        .epoll_modify(ep, 7, 0x1007, IN | ONESHOT, 70, &Spin)
+        .epoll_modify(
+            ep,
+            7,
+            0x1007,
+            IN | ONESHOT,
+            carrick_abi::EpollUserData::from_guest(70),
+            &Spin,
+        )
         .unwrap();
     assert!(wake.is_some(), "a modified ready item is queued and wakes");
     assert_eq!(
         harvest(r, ep, 4),
         std::vec![EpollReport {
             events: IN,
-            data: 70
+            data: carrick_abi::EpollUserData::from_guest(70),
+            set_word: 0
         }]
     );
     assert!(harvest(r, ep, 4).is_empty());
@@ -209,7 +218,8 @@ fn pipe_close_masks_follow_linux() {
     let reports = harvest(r, ep, 4);
     assert!(reports.contains(&EpollReport {
         events: IN | HUP,
-        data: 1
+        data: carrick_abi::EpollUserData::from_guest(1),
+        set_word: 0
     }));
 }
 
@@ -227,7 +237,7 @@ fn harvest_honours_maxevents_order_and_requeues_level_items_after_the_scan() {
     eventfd_write(r, b, 1);
     eventfd_write(r, a, 1);
     eventfd_write(r, c, 1);
-    let data = |v: &[EpollReport]| v.iter().map(|e| e.data).collect::<Vec<_>>();
+    let data = |v: &[EpollReport]| v.iter().map(|e| e.data.raw()).collect::<Vec<_>>();
     // Arrival order, two at a time; the third waits for the next harvest.
     assert_eq!(data(&harvest(r, ep, 2)), std::vec![11, 10]);
     assert_eq!(data(&harvest(r, ep, 2)), std::vec![12, 11]);
@@ -240,20 +250,54 @@ fn items_are_keyed_on_file_and_fd_number() {
     let r = backing.region;
     let ep = r.create_epoll(&Spin).unwrap();
     let efd = r.create_eventfd(0, EventMode::Counter, &Spin).unwrap();
-    r.epoll_add(ep, efd, EpollMember::EventFd, 4, 1, IN, 1, &Spin)
-        .unwrap();
+    r.epoll_add(
+        ep,
+        efd,
+        EpollMember::EventFd,
+        4,
+        1,
+        IN,
+        carrick_abi::EpollUserData::from_guest(1),
+        &Spin,
+    )
+    .unwrap();
     assert_eq!(
-        r.epoll_add(ep, efd, EpollMember::EventFd, 4, 1, IN, 1, &Spin),
+        r.epoll_add(
+            ep,
+            efd,
+            EpollMember::EventFd,
+            4,
+            1,
+            IN,
+            carrick_abi::EpollUserData::from_guest(1),
+            &Spin
+        ),
         Err(EpollCtlError::Exists)
     );
     // The same number naming another open file is another item.
     let other = r.create_eventfd(0, EventMode::Counter, &Spin).unwrap();
     assert!(
-        r.epoll_add(ep, other, EpollMember::EventFd, 4, 2, IN, 2, &Spin)
-            .is_ok()
+        r.epoll_add(
+            ep,
+            other,
+            EpollMember::EventFd,
+            4,
+            2,
+            IN,
+            carrick_abi::EpollUserData::from_guest(2),
+            &Spin
+        )
+        .is_ok()
     );
     assert_eq!(
-        r.epoll_modify(ep, 4, 3, IN, 0, &Spin),
+        r.epoll_modify(
+            ep,
+            4,
+            3,
+            IN,
+            carrick_abi::EpollUserData::from_guest(0),
+            &Spin
+        ),
         Err(EpollCtlError::NotFound)
     );
     assert_eq!(
@@ -267,7 +311,8 @@ fn items_are_keyed_on_file_and_fd_number() {
         harvest(r, ep, 4),
         std::vec![EpollReport {
             events: IN,
-            data: 2
+            data: carrick_abi::EpollUserData::from_guest(2),
+            set_word: 0
         }]
     );
 }
@@ -279,10 +324,28 @@ fn closing_the_last_descriptor_of_a_file_removes_its_items() {
     let ep1 = r.create_epoll(&Spin).unwrap();
     let ep2 = r.create_epoll(&Spin).unwrap();
     let efd = r.create_eventfd(0, EventMode::Counter, &Spin).unwrap();
-    r.epoll_add(ep1, efd, EpollMember::EventFd, 4, 9, IN, 1, &Spin)
-        .unwrap();
-    r.epoll_add(ep2, efd, EpollMember::EventFd, 6, 9, IN, 2, &Spin)
-        .unwrap();
+    r.epoll_add(
+        ep1,
+        efd,
+        EpollMember::EventFd,
+        4,
+        9,
+        IN,
+        carrick_abi::EpollUserData::from_guest(1),
+        &Spin,
+    )
+    .unwrap();
+    r.epoll_add(
+        ep2,
+        efd,
+        EpollMember::EventFd,
+        6,
+        9,
+        IN,
+        carrick_abi::EpollUserData::from_guest(2),
+        &Spin,
+    )
+    .unwrap();
     eventfd_write(r, efd, 1);
     assert_eq!(r.epoll_detach_file(efd, 9, &Spin).unwrap(), 2);
     assert!(harvest(r, ep1, 4).is_empty());
@@ -290,8 +353,17 @@ fn closing_the_last_descriptor_of_a_file_removes_its_items() {
     assert!(eventfd_write(r, efd, 1).epolls.is_empty());
     // The fd number is free for a new item.
     assert!(
-        r.epoll_add(ep1, efd, EpollMember::EventFd, 4, 10, IN, 3, &Spin)
-            .is_ok()
+        r.epoll_add(
+            ep1,
+            efd,
+            EpollMember::EventFd,
+            4,
+            10,
+            IN,
+            carrick_abi::EpollUserData::from_guest(3),
+            &Spin
+        )
+        .is_ok()
     );
 }
 
@@ -351,7 +423,16 @@ fn a_member_carries_a_bounded_number_of_zone_items() {
     }
     let ep = r.create_epoll(&Spin).unwrap();
     assert_eq!(
-        r.epoll_add(ep, efd, EpollMember::EventFd, 9, 9, IN, 0, &Spin),
+        r.epoll_add(
+            ep,
+            efd,
+            EpollMember::EventFd,
+            9,
+            9,
+            IN,
+            carrick_abi::EpollUserData::from_guest(0),
+            &Spin
+        ),
         Err(EpollCtlError::HostHalf(HostHalfReason::MemberFanOut))
     );
     assert_eq!(
@@ -362,7 +443,7 @@ fn a_member_carries_a_bounded_number_of_zone_items() {
             9,
             9,
             IN | events::EXCLUSIVE,
-            0,
+            carrick_abi::EpollUserData::ZERO,
             &Spin
         ),
         Err(EpollCtlError::HostHalf(HostHalfReason::Exclusive))
@@ -468,7 +549,7 @@ fn bounded_ready_count_preserves_edges_and_oneshots() {
         assert_eq!(
             delivered
                 .iter()
-                .map(|report| report.data)
+                .map(|report| report.data.raw())
                 .collect::<Vec<_>>(),
             (4..39).collect::<Vec<_>>()
         );
@@ -550,7 +631,7 @@ fn ready_count_survives_cursor_replacement_between_batches() {
         let count = scan.join().unwrap();
         let reports = harvest(r, ep, 33);
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].data, 33);
+        assert_eq!(reports[0].data.raw(), 33);
         assert_eq!(count, 1, "the continuously ready tail must be counted");
         assert!(
             harvest(r, ep, 33).is_empty(),
@@ -641,4 +722,65 @@ fn a_refused_member_lock_releases_the_epoll_and_keeps_the_item() {
     assert_eq!(r.lock_holder(ep), None, "the epoll lock is free");
     drop(held);
     assert_eq!(harvest(r, ep, 2).len(), 1, "the edge survived the refusal");
+}
+
+#[test]
+fn epoll_user_data_and_transient_set_word_are_isolated_across_arbitrary_u64_tokens() {
+    let mut tokens = std::vec![
+        0u64,
+        1u64,
+        (0x0000_7fff_1234_5678u64 << 16) | 0xbeef,
+        0x8000_0000_0000_0001u64,
+        u64::MAX,
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..32 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        tokens.push(z ^ (z >> 31));
+    }
+    let backing = region();
+    let r = backing.region;
+    let ep = r.create_epoll(&Spin).unwrap();
+    let efd = r.create_eventfd(1, EventMode::Counter, &Spin).unwrap();
+    for (idx, &token) in tokens.iter().enumerate() {
+        let data = carrick_abi::EpollUserData::from_guest(token);
+        if idx == 0 {
+            r.epoll_add(ep, efd, EpollMember::EventFd, 4, 0x10, IN, data, &Spin)
+                .unwrap();
+        } else {
+            r.epoll_modify(ep, 4, 0x10, IN, data, &Spin).unwrap();
+        }
+        let reports = harvest(r, ep, 2);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].data.raw(), token);
+        assert_eq!(reports[0].set_word, 0);
+    }
+
+    // Transient readiness-set epoll uses set_word and keeps data == ZERO.
+    let transient = r.create_transient_epoll(&Spin).unwrap();
+    assert_eq!(
+        r.transient_epoll(ep),
+        None,
+        "guest epoll must not be accepted as transient"
+    );
+    r.epoll_add_set_item(
+        transient,
+        efd,
+        EpollMember::EventFd,
+        5,
+        0x11,
+        IN,
+        0x0001_0000_0005,
+        &Spin,
+    )
+    .unwrap();
+    r.epoll_update_data(transient, &Spin, |word| word | (1u64 << 48))
+        .unwrap();
+    let set_reports = harvest(r, transient.object(), 2);
+    assert_eq!(set_reports.len(), 1);
+    assert_eq!(set_reports[0].data, carrick_abi::EpollUserData::ZERO);
+    assert_eq!(set_reports[0].set_word, (1u64 << 48) | 0x0001_0000_0005);
 }

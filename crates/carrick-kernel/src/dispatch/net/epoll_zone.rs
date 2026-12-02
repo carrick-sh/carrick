@@ -267,7 +267,13 @@ impl ZoneEpoll {
     }
 
     /// `EPOLL_CTL_ADD` of a zone member.
-    pub(crate) fn add(&self, member: &ZoneMember, fd: i32, events: u32, data: u64) -> ZoneCtl {
+    pub(crate) fn add(
+        &self,
+        member: &ZoneMember,
+        fd: i32,
+        events: u32,
+        data: carrick_abi::EpollUserData,
+    ) -> ZoneCtl {
         if !Arc::ptr_eq(&member.owner, &self.owner) {
             return ZoneCtl::HostHalf(HostHalfReason::ItemsExhausted);
         }
@@ -285,7 +291,13 @@ impl ZoneEpoll {
     }
 
     /// `EPOLL_CTL_MOD` of the zone item `(fd, file_key)`.
-    pub(crate) fn modify(&self, fd: i32, file_key: u64, events: u32, data: u64) -> ZoneCtl {
+    pub(crate) fn modify(
+        &self,
+        fd: i32,
+        file_key: u64,
+        events: u32,
+        data: carrick_abi::EpollUserData,
+    ) -> ZoneCtl {
         let result = self.owner.region().epoll_modify(
             self.object,
             fd,

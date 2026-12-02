@@ -350,21 +350,7 @@ pub(crate) struct EpollInterestKey {
     pub(crate) target_description: FileDescriptionId,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(transparent)]
-pub(crate) struct EpollUserData(u64);
-
-impl EpollUserData {
-    #[cfg(test)]
-    pub(crate) const fn from_guest(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn raw(self) -> u64 {
-        self.0
-    }
-}
+pub(crate) use carrick_abi::EpollUserData;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EpollRegistration {

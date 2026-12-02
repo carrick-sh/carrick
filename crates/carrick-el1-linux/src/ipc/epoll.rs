@@ -309,8 +309,14 @@ fn serve_with<E: IpcExecution, M: UserCopy>(
                 .chunks_exact_mut(event_bytes)
                 .zip(&reports[..harvest.reported])
             {
-                event[..4].copy_from_slice(&report.events.to_ne_bytes());
-                event[data_offset..].copy_from_slice(&report.data.to_ne_bytes());
+                let canonical = carrick_abi::LinuxEpollEvent::new(report.events, report.data);
+                if data_offset == 8 {
+                    event.copy_from_slice(&canonical.encode_aarch64());
+                } else {
+                    event.copy_from_slice(&carrick_abi::LinuxX8664EpollEvent::encode_event(
+                        canonical,
+                    ));
+                }
             }
             if !user.copy_out(buf, &bytes[..harvest.reported * event_bytes]) {
                 // Not delivered: queue the items again, so a later harvest
