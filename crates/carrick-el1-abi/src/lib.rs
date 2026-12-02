@@ -1650,7 +1650,9 @@ pub struct CurrentTask {
     /// live `visible_pid` and `root_generation`; switching the host-loaded
     /// thread's home record back in restores them from here (#1958).
     host_loaded: HostLoadedBinding,
-    _reserved: [u64; 14],
+    /// One interrupted forwarded syscall, for native signal restart policy.
+    forwarded_interrupted_ordinal: AtomicU64,
+    _reserved: [u64; 13],
 }
 
 /// The host-loaded thread's namespace PID and translation-root incarnation,
@@ -1700,8 +1702,29 @@ impl CurrentTask {
                 visible_pid: AtomicU32::new(0),
                 root_generation: AtomicU64::new(0),
             },
-            _reserved: [0; 14],
+            forwarded_interrupted_ordinal: AtomicU64::new(0),
+            _reserved: [0; 13],
         }
+    }
+
+    /// A stopped host forward owns the original syscall number until the
+    /// native signal checkpoint decides whether its handler restarts it.
+    pub fn publish_forwarded_interrupted_ordinal(
+        &self,
+        ordinal: Option<carrick_guest_arch::NativeOrdinal>,
+    ) {
+        let encoded = ordinal.and_then(|ordinal| ordinal.raw().checked_add(1)).unwrap_or(0);
+        self.forwarded_interrupted_ordinal
+            .store(encoded, Ordering::Release);
+    }
+
+    pub fn take_forwarded_interrupted_ordinal(
+        &self,
+    ) -> Option<carrick_guest_arch::NativeOrdinal> {
+        self.forwarded_interrupted_ordinal
+            .swap(0, Ordering::AcqRel)
+            .checked_sub(1)
+            .map(carrick_guest_arch::NativeOrdinal::new)
     }
 
     /// The lifecycle page and control slot published for the running task.
@@ -1859,6 +1882,8 @@ impl CurrentTask {
         self.execution.task.store(0, Ordering::Release);
         self.linux.fixup_pc.store(0, Ordering::Relaxed);
         self.linux.orig_arg0.store(0, Ordering::Relaxed);
+        self.forwarded_interrupted_ordinal
+            .store(0, Ordering::Release);
         // The host-work doorbell survives: only a settling boundary takes it.
         self.linux.retire_served_boundary();
         self.mm.key.store(0, Ordering::Release);
@@ -1873,6 +1898,8 @@ impl CurrentTask {
 
     #[inline]
     pub fn set(&self, task_id: El1TaskId, generation: SnapshotGeneration, file_table: u64) {
+        self.forwarded_interrupted_ordinal
+            .store(0, Ordering::Release);
         self.execution.task.store(task_id.raw(), Ordering::Relaxed);
         self.execution
             .generation
@@ -7466,6 +7493,7 @@ mod layout_manifest {
                      root_generation: _,
                      service_notice: _,
                      host_loaded: _,
+                     forwarded_interrupted_ordinal: _,
                      _reserved: _,
                  }: CurrentTask| {};
         field!(CurrentTask, execution, ExecutionIdentity, 0, 16, 8);
@@ -7482,7 +7510,8 @@ mod layout_manifest {
             8
         );
         field!(CurrentTask, host_loaded, HostLoadedBinding, 128, 16, 8);
-        field!(CurrentTask, _reserved, [u64; 14], 144, 112, 8);
+        field!(CurrentTask, forwarded_interrupted_ordinal, AtomicU64, 144, 8, 8);
+        field!(CurrentTask, _reserved, [u64; 13], 152, 104, 8);
     }
 
     #[test]

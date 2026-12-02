@@ -6199,9 +6199,36 @@ fn wait_for_kvm_host_wait(run_id: &str) {
             .output()
             .expect("capture KVM wait state");
         if capture.status.success() {
-            let snapshot = std::fs::read_to_string(capture_dir.path().join("post-mortem.json"))
-                .expect("read KVM wait capture");
-            if snapshot.contains("reason: HostWait, continuation: Some(") {
+            let snapshot: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(capture_dir.path().join("post-mortem.json"))
+                    .expect("read KVM wait capture"),
+            )
+            .expect("parse KVM wait capture");
+            let tasks = snapshot["degraded_kernel"]["tasks"].as_array();
+            let root = tasks.and_then(|tasks| tasks.iter().find(|task| {
+                task["diagnostic_name"] == "cpl0-prepared-launch"
+                    && task["lifecycle"] == "live"
+            }));
+            let thread = root.and_then(|task| {
+                task["threads"].as_array().and_then(|threads| {
+                    threads.iter().find(|thread| {
+                        thread["key"]["tid"] == task["key"]["id"]
+                            && thread["execution"].as_str().is_some_and(|state| {
+                                state.contains("reason: HostWait, continuation: Some(")
+                                    && state.contains("task_state=true continuation=true")
+                            })
+                    })
+                })
+            });
+            let settled = thread.is_some_and(|thread| {
+                snapshot["scheduler_aux"]["executor_receipts"]
+                    .as_array()
+                    .is_some_and(|receipts| receipts.iter().any(|receipt| {
+                        receipt["event"] == "SettledBlocked"
+                            && receipt["thread"] == thread["key"]
+                    }))
+            });
+            if settled && snapshot["scheduler_aux"]["scheduler"][0]["waiters"] == 1 {
                 return;
             }
         }
@@ -6213,9 +6240,10 @@ fn wait_for_kvm_host_wait(run_id: &str) {
     }
 }
 
-fn masked_signal_stays_pending_until_read_completes(
+fn signal_read_then_complete(
     mut command: std::process::Command,
     run_id: Option<&str>,
+    handler_before_byte: bool,
 ) {
     struct RunReaper(Option<String>);
     impl Drop for RunReaper {
@@ -6246,10 +6274,17 @@ fn masked_signal_stays_pending_until_read_completes(
     }
     // SAFETY: this test owns the live unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert!(
-        !poll_readable(stdout.as_raw_fd(), 200),
-        "masked SIGTERM must leave read and stdout parked"
-    );
+    if handler_before_byte {
+        assert!(poll_readable(stdout.as_raw_fd(), 5_000), "restart handler marker");
+        let mut handler = [0; 2];
+        stdout.read_exact(&mut handler).expect("read handler marker");
+        assert_eq!(&handler, b"T\n");
+    } else {
+        assert!(
+            !poll_readable(stdout.as_raw_fd(), 200),
+            "masked SIGTERM must leave read and stdout parked"
+        );
+    }
     assert!(child.try_wait().expect("check masked reader").is_none());
     let mut writer = child.stdin.take().expect("held read pipe");
     writer.write_all(b"X").expect("complete read");
@@ -6270,11 +6305,12 @@ fn masked_signal_stays_pending_until_read_completes(
         .expect("piped stderr")
         .read_to_string(&mut stderr)
         .expect("read carrier stderr");
-    assert_eq!(
-        (status.code(), rest.as_slice()),
-        (Some(0), &b"T\n"[..]),
-        "masked signal must run only after read completes; stderr: {stderr}"
-    );
+    let expected = if handler_before_byte {
+        &b"D\n"[..]
+    } else {
+        &b"T\n"[..]
+    };
+    assert_eq!((status.code(), rest.as_slice()), (Some(0), expected), "read signal completion run_id={run_id:?}; stderr: {stderr}");
 }
 
 #[test]
@@ -6287,7 +6323,7 @@ fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
     compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_MASK_READ"]);
     let mut native = std::process::Command::new(&elf);
     native.process_group(0);
-    masked_signal_stays_pending_until_read_completes(native, None);
+    signal_read_then_complete(native, None, false);
 
     let run_dir = tempfile::tempdir().unwrap();
     let (mut command, run_id) = mounted_run_command(
@@ -6300,7 +6336,33 @@ fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
         run_dir.path(),
     );
     command.process_group(0);
-    masked_signal_stays_pending_until_read_completes(command, Some(&run_id));
+    signal_read_then_complete(command, Some(&run_id), false);
+}
+
+#[test]
+fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("restart-host-term-read");
+    compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_RESTART_READ"]);
+    let mut native = std::process::Command::new(&elf);
+    native.process_group(0);
+    signal_read_then_complete(native, None, true);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "restart-host-term-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command.process_group(0);
+    signal_read_then_complete(command, Some(&run_id), true);
 }
 
 /// #3258: a signal the host sends a process whose thread stays in system

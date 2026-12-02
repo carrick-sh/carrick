@@ -8,6 +8,8 @@
 # the signal arrives.
 # -DBLOCK_MASK_READ blocks SIGTERM before read, then unblocks it after the
 # parent supplies a byte: read must not return EINTR for the masked signal.
+# -DBLOCK_RESTART_READ installs SA_RESTART. Its handler returns, so a signal
+# after enrollment must run the handler and then resume the same read.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -15,7 +17,11 @@ _start:
     # struct sigaction: handler, SA_RESTORER (0x04000000), restorer, mask 0.
     lea handler(%rip), %rax
     mov %rax, sa_act(%rip)
+#if defined(BLOCK_RESTART_READ)
+    movq $0x14000000, sa_act+8(%rip)
+#else
     movq $0x04000000, sa_act+8(%rip)
+#endif
     lea restorer(%rip), %rax
     mov %rax, sa_act+16(%rip)
     movq $0, sa_act+24(%rip)
@@ -55,6 +61,23 @@ spin:
 #if defined(BLOCK_PAUSE)
     mov $34, %rax                         # pause()
     syscall
+#elif defined(BLOCK_RESTART_READ)
+    xor %rax, %rax                        # read(0, byte, 1)
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    cmp $1, %rax                          # EINTR is a failed restart
+    jne fail
+    mov $1, %rax                          # write(1, "D\n", 2)
+    mov $1, %rdi
+    lea msg_d(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+    xor %rdi, %rdi
+    jmp exit
 #elif defined(BLOCK_READ)
     xor %rax, %rax                        # read(0, byte, 1)
     xor %rdi, %rdi
@@ -92,8 +115,12 @@ handler:
     lea msg_t(%rip), %rsi
     mov $2, %rdx
     syscall
+#if defined(BLOCK_RESTART_READ)
+    ret
+#else
     xor %rdi, %rdi
     jmp exit
+#endif
 
 restorer:
     mov $15, %rax
@@ -109,6 +136,7 @@ exit:
 .data
 msg_r: .ascii "R\n"
 msg_t: .ascii "T\n"
+msg_d: .ascii "D\n"
 sigterm_mask: .quad 0x4000
 .bss
 .align 8
