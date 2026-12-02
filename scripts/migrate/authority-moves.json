@@ -385,6 +385,46 @@
     {
       "owner": "carrick_vmm_hvf::metadata_grant::broken_release_ends_the_carrier",
       "issue": 3061
+    },
+    {
+      "owner": "carrick_aarch64::engine::maint_debug::CELL",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::engine::maint_debug::CARRICK_MAINT_DEBUG",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::engine::fork_debug_va::CELL",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::engine::fork_debug_va::CARRICK_FORK_DEBUG_VA",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::enabled::ENABLED",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::enabled::CARRICK_EL1_RESUME_TLBI",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::GLOBAL",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::OWED",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::ISSUED_ON_RETURN",
+      "issue": 3481
+    },
+    {
+      "owner": "carrick_aarch64::resume_invalidation::ISSUED_BY_HOST",
+      "issue": 3481
     }
   ],
   "terminal_custody": []

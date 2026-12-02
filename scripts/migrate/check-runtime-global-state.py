@@ -38,6 +38,9 @@ DEFAULT_SCAN_ROOTS = (
     "crates/carrick-kernel/src",
     "crates/carrick-kernel-arena/src",
     "crates/carrick-vmm-hvf/src",
+    # HVF trap modules move into carrick-aarch64 (S3-P2a, #3352); their
+    # globals stay in the census under the new owners (#3481).
+    "crates/carrick-aarch64/src",
     "crates/carrick-thread/src",
     "crates/carrick-embed/src",
     "crates/carrick-observability/src",
