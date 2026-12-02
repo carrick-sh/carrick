@@ -2550,32 +2550,162 @@ mod intake_tests {
         );
     }
 
+    /// Production-entry witness (#3424): `<NativeService as Aarch64NativeService>::supply`
+    /// must fail the host run with `FaultSupplyUnselected` when an unselected
+    /// translation fault arrives, and must settle a policy-declined fault as
+    /// `ServiceResult::Refused`.
     #[test]
-    fn unselected_translation_fault_is_hypervisor_error_not_guest_sigsegv() {
+    fn supply_rejects_unselected_translation_fault_and_refuses_declined_fault() {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        use carrick_core_abi::service::{ServiceError, ServiceOperation, ServiceResult};
         use carrick_guest_arch::{Access, FaultCause, FaultInfo, SegvCause, UserVa};
-        let translation = FaultInfo {
-            address: UserVa::new(0x4000),
-            access: Access::Read,
-            cause: FaultCause::Translation,
-        };
-        let err = resolve_unselected_fault_supply(translation, || -> Result<(), TrapError> {
-            panic!("unselected translation fault must not call refuse() / SIGSEGV")
-        })
-        .expect_err("unselected translation fault must return a broken-invariant error");
-        assert!(err.to_string().contains("FaultSupplyUnselected"), "{err}");
 
-        let declined = FaultInfo {
-            address: UserVa::new(0x4000),
-            access: Access::Write,
-            cause: FaultCause::Declined(SegvCause::Access),
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+
+        fn noop_deliver(
+            _: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            _: carrick_sched_core::Waker,
+            _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ) {
+        }
+
+        let _guard = crate::trap::foreign_mm_tests::global_state_test_lock();
+        let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let region_ptr = region.as_mut_ptr();
+        carrick_el1_abi::record_el1_region_host_ptr(region_ptr as usize);
+        let _restore = RestoreRegion(previous_region);
+
+        // SAFETY: aligned zero-valid ABI records in owned TestEl1Region storage.
+        let zone = unsafe {
+            &*region_ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
         };
-        let mut refused = false;
-        let outcome = resolve_unselected_fault_supply(declined, || {
-            refused = true;
-            Ok(42usize)
-        })
-        .expect("declined non-supply fault refuses to the guest");
-        assert!(refused);
-        assert_eq!(outcome, 42);
+        let thread_identity = carrick_sched_core::ThreadIdentity {
+            tid: 1,
+            serial: 1,
+            mm: 1,
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let record_id = zone.alloc_record(thread_identity).unwrap();
+        let record = zone.record_ref(record_id);
+        let service_key =
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap();
+        zone.bind_object_wait(service_key, &carrick_sched_core::ShortLockSpin, &|_| {})
+            .unwrap();
+
+        let mut birth = birth();
+        birth.record = record;
+        let custody = Arc::new(crate::trap::CarrierVmCustody::new_live_fixture());
+        let counters = Box::new(carrick_el1_abi::Counters::new());
+        let cell = Box::new(ServiceCell::new());
+        cell.bind(birth).unwrap();
+
+        // 1. Policy-declined fault without selection settles as Refused.
+        let declined_req = cell
+            .publish_with_reply(
+                birth,
+                SnapshotGeneration::from_raw(1),
+                ServiceOperation::Fault(FaultInfo {
+                    address: UserVa::new(0x4000),
+                    access: Access::Write,
+                    cause: FaultCause::Declined(SegvCause::Access),
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        // SAFETY: `cell` outlives the ticket and `thread_identity` matches `birth`.
+        let declined_ticket = unsafe {
+            ServiceCell::claim_notice(
+                ServicePin {
+                    cell: core::ptr::NonNull::from(cell.as_ref()),
+                    _mapping: None,
+                    _carrier: Arc::clone(&custody),
+                },
+                ServiceSelector::from(declined_req.identity),
+                NonZeroU64::MIN,
+                thread_identity,
+            )
+        }
+        .unwrap();
+        let declined_service = NativeService {
+            census: core::ptr::NonNull::from(counters.as_ref()),
+            ticket: declined_ticket,
+            custody: Arc::clone(&custody),
+            slot: carrick_sched_core::SlotId::new(0),
+            cow: None,
+            reply: None,
+            _reply_pin: None,
+            exec_payload: None,
+        };
+        declined_service
+            .supply(noop_deliver)
+            .expect("policy-declined fault must settle cleanly as Refused");
+        assert_eq!(
+            cell.consume(declined_req.identity),
+            Ok(ServiceResult::Refused)
+        );
+
+        // 2. Unselected Translation fault must fail with FaultSupplyUnselected, never Refused.
+        let translation_req = cell
+            .publish_with_reply(
+                birth,
+                SnapshotGeneration::from_raw(2),
+                ServiceOperation::Fault(FaultInfo {
+                    address: UserVa::new(0x4000),
+                    access: Access::Read,
+                    cause: FaultCause::Translation,
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        // SAFETY: `cell` outlives the ticket and `thread_identity` matches `birth`.
+        let translation_ticket = unsafe {
+            ServiceCell::claim_notice(
+                ServicePin {
+                    cell: core::ptr::NonNull::from(cell.as_ref()),
+                    _mapping: None,
+                    _carrier: Arc::clone(&custody),
+                },
+                ServiceSelector::from(translation_req.identity),
+                NonZeroU64::MIN,
+                thread_identity,
+            )
+        }
+        .unwrap();
+        let translation_service = NativeService {
+            census: core::ptr::NonNull::from(counters.as_ref()),
+            ticket: translation_ticket,
+            custody: Arc::clone(&custody),
+            slot: carrick_sched_core::SlotId::new(0),
+            cow: None,
+            reply: None,
+            _reply_pin: None,
+            exec_payload: None,
+        };
+        let err = translation_service
+            .supply(noop_deliver)
+            .expect_err("unselected translation fault must fail the host run, never SIGSEGV");
+        assert!(err.to_string().contains("FaultSupplyUnselected"), "{err}");
+        assert_eq!(
+            cell.consume(translation_req.identity),
+            Err(ServiceError::Busy)
+        );
     }
 }
