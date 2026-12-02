@@ -9671,6 +9671,7 @@ pub fn prepare_boot(
             .ok_or_else(|| fail("lifecycle page backing"))?
             .cast::<ThreadLifecyclePage>();
         page.write(ThreadLifecyclePage::new());
+        (*page).publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
         // Retained empty control storage, shared by real native births.
         // Identity issuance and all live/runnable publication stay in ring.
         let controls = ram
@@ -11029,6 +11030,8 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         // each task's fresh page and control slot occupy disjoint metadata.
         unsafe {
             *self.metadata_mut(page_offset) = ThreadLifecyclePage::new();
+            self.metadata_mut::<ThreadLifecyclePage>(page_offset)
+                .publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
             *self.metadata_mut(slot_offset) = ThreadControlSlot::new();
         }
         // The run root keeps its namespace TID; a fixture task's is its key.

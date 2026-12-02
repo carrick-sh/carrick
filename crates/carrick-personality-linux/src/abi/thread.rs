@@ -50,7 +50,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Protocol revision, folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 23;
+pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 24;
 
 pub use carrick_core::lifecycle::{ClaimedEntry, ExitAdmission, Lifecycle, MemberControlCustody};
 pub use carrick_core_abi::lifecycle::*;
@@ -1642,9 +1642,18 @@ pub struct LifecycleHatches {
 
 const SERVING_THREADS: u32 = 1;
 const SERVING_SIGMASK: u32 = 2;
-/// The carrier publishing this page runs only its root's executor
-/// ([`ThreadExecutors::RootOnly`]). Never a hatch: the carrier sets it.
-const SERVING_ROOT_EXECUTOR_ONLY: u32 = 4;
+/// A carrier must explicitly select an execution lane. An absent, conflicting,
+/// or unknown stamp refuses clone before any birth is claimed.
+const SERVING_EXECUTOR_STAMPED: u32 = 4;
+const SERVING_EXECUTOR_SIBLINGS: u32 = 8;
+const SERVING_EXECUTOR_RING_SCHEDULED: u32 = 16;
+const SERVING_EXECUTOR_SIBLINGS_STAMP: u32 =
+    SERVING_EXECUTOR_STAMPED | SERVING_EXECUTOR_SIBLINGS;
+const SERVING_EXECUTOR_RING_STAMP: u32 =
+    SERVING_EXECUTOR_STAMPED | SERVING_EXECUTOR_RING_SCHEDULED;
+const SERVING_EXECUTOR_MASK: u32 = SERVING_EXECUTOR_STAMPED
+    | SERVING_EXECUTOR_SIBLINGS
+    | SERVING_EXECUTOR_RING_SCHEDULED;
 
 /// Whether the carrier that runs a process can execute a second thread of it.
 ///
@@ -1653,8 +1662,7 @@ const SERVING_ROOT_EXECUTOR_ONLY: u32 = 4;
 /// `clone(CLONE_THREAD)` in ring only on a page whose carrier has sibling
 /// executors; on a root-only carrier the clone is a counted `EAGAIN`
 /// ([`LifecycleDecline::CloneNoExecutor`]), never a born thread that nothing
-/// runs (#3352). A page no carrier has stamped reads `Siblings`, as every
-/// HVF and KVM carrier publishes.
+/// runs (#3352). A page no carrier has stamped reads `RootOnly`.
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -1665,6 +1673,8 @@ const SERVING_ROOT_EXECUTOR_ONLY: u32 = 4;
 pub enum ThreadExecutors {
     /// The carrier starts a sibling executor for every born thread.
     Siblings,
+    /// Guest threads are ring tasks scheduled onto a fixed carrier seat pool.
+    RingScheduled,
     /// The carrier has one executor, the root's (the soft CPU facade until
     /// #1236 M2).
     RootOnly,
@@ -2177,22 +2187,24 @@ impl ThreadLifecyclePage {
     /// stamps before it publishes the page to EL1 (whose acquire of the page
     /// address orders this store), and a fork child inherits its parent's.
     pub fn publish_thread_executors(&self, executors: ThreadExecutors) {
-        match executors {
-            ThreadExecutors::Siblings => self
-                .serving
-                .fetch_and(!SERVING_ROOT_EXECUTOR_ONLY, Ordering::Release),
-            ThreadExecutors::RootOnly => self
-                .serving
-                .fetch_or(SERVING_ROOT_EXECUTOR_ONLY, Ordering::Release),
+        let stamp = match executors {
+            ThreadExecutors::RootOnly => SERVING_EXECUTOR_STAMPED,
+            ThreadExecutors::Siblings => SERVING_EXECUTOR_SIBLINGS_STAMP,
+            ThreadExecutors::RingScheduled => SERVING_EXECUTOR_RING_STAMP,
         };
+        let _ = self
+            .serving
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |bits| {
+                Some((bits & !SERVING_EXECUTOR_MASK) | stamp)
+            });
     }
 
-    /// The executors the mapping carrier published; `Siblings` when none did.
+    /// The executors the mapping carrier published; unknown means refusal.
     pub fn thread_executors(&self) -> ThreadExecutors {
-        if self.serving.load(Ordering::Acquire) & SERVING_ROOT_EXECUTOR_ONLY != 0 {
-            ThreadExecutors::RootOnly
-        } else {
-            ThreadExecutors::Siblings
+        match self.serving.load(Ordering::Acquire) & SERVING_EXECUTOR_MASK {
+            SERVING_EXECUTOR_SIBLINGS_STAMP => ThreadExecutors::Siblings,
+            SERVING_EXECUTOR_RING_STAMP => ThreadExecutors::RingScheduled,
+            _ => ThreadExecutors::RootOnly,
         }
     }
 
