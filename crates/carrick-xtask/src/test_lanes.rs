@@ -972,7 +972,10 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if args.contains(&"--list") {
+        if args
+            .iter()
+            .any(|arg| *arg == "--list" || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#))
+        {
             continue;
         }
         let mut has_pkg = false;
@@ -1054,7 +1057,10 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool 
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if args.contains(&"--list") {
+        if args
+            .iter()
+            .any(|arg| *arg == "--list" || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#))
+        {
             continue;
         }
         let mut has_pkg = false;
@@ -1092,7 +1098,8 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool 
                     i += 2;
                     continue;
                 }
-                "--tests" | "--examples" | "--benches" => {
+                "--tests" => has_all_targets = true,
+                "--examples" | "--benches" => {
                     has_other_target = true;
                 }
                 t if t.starts_with("--test=")
@@ -2135,7 +2142,6 @@ docker = "pending oracle"
             "test-kvm:\n    cargo test -p demo --lib --no-run\n",
             "test-kvm:\n    cargo test -p demo --doc\n",
             "test-kvm:\n    cargo test -p demo --test integration\n",
-            "test-kvm:\n    cargo test -p demo --tests\n",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2192,6 +2198,7 @@ docker = "pending oracle"
         for good in [
             "cargo test -p binonly --bin binonly",
             "cargo test -p binonly --bins",
+            "cargo test -p binonly --tests",
             "cargo test -p binonly",
         ] {
             assert!(
@@ -2279,7 +2286,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
-            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n      - run: |\n          : <<'NOTE'\n          cargo test -p uncovered-heredoc --lib\n          NOTE\n      - run: cargo test -p uncovered-list --lib -- --list\n",
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n      - run: |\n          : <<'NOTE'\n          cargo test -p uncovered-heredoc --lib\n          NOTE\n      - run: |\n          cargo test -p uncovered-list --lib -- --list\n          cargo test -p uncovered-list --lib -- --li\"st\"\n",
         )
         .unwrap();
 
@@ -2391,6 +2398,13 @@ docker = "pending oracle"
         )
         .unwrap();
         check_fixture(root).expect("all lib and named bin units have a lane");
+        let text = std::fs::read_to_string(root.join("justfile")).unwrap();
+        std::fs::write(
+            root.join("justfile"),
+            text.replace("--lib --bin both-targets", "--tests"),
+        )
+        .unwrap();
+        check_fixture(root).expect("Cargo --tests selects lib and bin unit targets");
     }
 
     fn check_fixture(root: &Path) -> Result<(), TestLanesError> {
