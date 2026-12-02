@@ -1554,12 +1554,11 @@ impl Fixture {
         Self::with_file_table(root_gpa, asid, 5)
     }
     fn with_file_table(root_gpa: u64, asid: carrick_guest_arch::Asid, file_table: u64) -> Self {
-        Self::with_page(
-            root_gpa,
-            asid,
-            file_table,
-            Box::leak(Box::new(ThreadLifecyclePage::new())),
-        )
+        let page = Box::leak(Box::new(ThreadLifecyclePage::new()));
+        // Every ordinary host fixture models a carrier that explicitly
+        // publishes sibling executors before its first guest entry.
+        page.publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
+        Self::with_page(root_gpa, asid, file_table, page)
     }
     fn with_page(
         root_gpa: u64,
@@ -26368,9 +26367,6 @@ fn arm_root_shell_redirect_then_clone_serves_child_stdout_fstat_and_write() {
         asid(1),
         root_table_key,
     )));
-    fixture
-        .page
-        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
 
     let map = unsafe {
         &*fixture
