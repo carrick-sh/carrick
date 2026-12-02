@@ -1929,6 +1929,17 @@ struct CarrierCapabilitiesSlot {
     frequency: AtomicU64,
 }
 
+/// The mapped publication protocol is distinct from the decoded value's ABI
+/// row. Both layouts enter the ARM and x86 image hash.
+pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 6] = [
+    1,
+    core::mem::size_of::<CarrierCapabilitiesSlot>() as u64,
+    core::mem::align_of::<CarrierCapabilitiesSlot>() as u64,
+    core::mem::offset_of!(CarrierCapabilitiesSlot, state) as u64,
+    core::mem::offset_of!(CarrierCapabilitiesSlot, facts) as u64,
+    core::mem::offset_of!(CarrierCapabilitiesSlot, frequency) as u64,
+];
+
 impl CarrierCapabilitiesSlot {
     #[cfg(all(test, feature = "loom"))]
     const fn new() -> Self {
