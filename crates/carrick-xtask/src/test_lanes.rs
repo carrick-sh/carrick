@@ -939,6 +939,20 @@ fn cargo_test_does_not_run_all(args: &[&str]) -> bool {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
+        // Shell quoting, escapes and substitutions can change an option
+        // after this audit has tokenized it (e.g. `--no-'run'`). Credit only
+        // literal Cargo arguments and the gate's known passthrough tokens.
+        let literal = arg.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '=' | '.' | ',' | ':' | '/')
+        });
+        if !literal
+            && !matches!(
+                arg,
+                "{{ARGS}}" | "{{_platform_features}}" | "$pkgs" | "\"$@\""
+            )
+        {
+            return true;
+        }
         if matches!(
             arg,
             "--no-run" | "--doc" | "--help" | "-h" | "--version" | "-V"
@@ -2467,6 +2481,11 @@ docker = "pending oracle"
                 "src/lib.rs",
                 "#![cfg(target_arch = \"x86_64\")]\n#[test]\nfn unit_case() {}\n",
             ),
+            (
+                "quoted-x86",
+                "src/lib.rs",
+                "#![cfg(target_arch = \"x86_64\")]\n#[test]\nfn unit_case() {}\n",
+            ),
         ] {
             let dir = root.join("crates").join(pkg);
             std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -2482,7 +2501,7 @@ docker = "pending oracle"
         std::fs::write(nested.join("cases.rs"), "#[test]\nfn nested_unit() {}\n").unwrap();
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\", \"crates/uncovered-nested\", \"crates/unreachable-x86\", \"crates/skipped-x86\", \"crates/early-exit-x86\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\", \"crates/uncovered-nested\", \"crates/unreachable-x86\", \"crates/skipped-x86\", \"crates/early-exit-x86\", \"crates/quoted-x86\"]\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2493,7 +2512,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
-            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n      - run: cargo test -p unreachable-x86 --lib --help\n      - run: |\n          exit 0\n          cargo test -p early-exit-x86 --lib\n",
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n      - run: cargo test -p unreachable-x86 --lib --help\n      - run: cargo test -p quoted-x86 --lib --no-'run'\n      - run: |\n          exit 0\n          cargo test -p early-exit-x86 --lib\n",
         )
         .unwrap();
 
@@ -2518,6 +2537,7 @@ docker = "pending oracle"
             "unreachable-x86::unreachable_x86: root",
             "skipped-x86::skipped_x86: root",
             "early-exit-x86::early_exit_x86: root",
+            "quoted-x86::quoted_x86: root",
         ] {
             assert!(
                 msg.contains(expected),
