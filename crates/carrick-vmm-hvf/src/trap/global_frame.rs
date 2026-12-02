@@ -4473,7 +4473,7 @@ pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
         }
     }
     for scope in candidate_scopes {
-        if let Some(mut bucket) = registry.scope_bucket_mut(scope) {
+        if let Some(bucket) = registry.scope_bucket_mut(scope) {
             let doomed: Vec<ReplayMappingKey> = bucket
                 .replay
                 .range((ipa, 0, 0, 0, 0)..=(ipa, usize::MAX, usize::MAX, u64::MAX, u64::MAX))
@@ -4571,7 +4571,7 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
     {
         replay_ipas.push(old.physical_ipa());
     }
-    let mut bucket = registry.scope_bucket_entry(scope);
+    let bucket = registry.scope_bucket_entry(scope);
     scoped_alias_epoch_update(
         bucket.versions,
         entry_changed.then_some((alias_version_key(&b), Some(b))),
