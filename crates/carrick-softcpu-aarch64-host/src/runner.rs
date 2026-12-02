@@ -1570,6 +1570,10 @@ where
                 if let Some((signum, si_code, fault_addr)) =
                     carrick_aarch64::esr::lower_el0_fault(syndrome, elr, far)
                 {
+                    let si_code =
+                        carrick_kernel::kernel::objects::signal::upgrade_protection_si_code(
+                            engine, signum, si_code, fault_addr,
+                        );
                     return Ok(finish_single_process_summary(
                         engine,
                         dispatcher,
