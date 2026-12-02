@@ -1755,6 +1755,7 @@ surfaces = [
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_fork_exec_root_exits.S", contract = "process.exec.custody" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_fork_exec_stock.S", contract = "process.exec.custody" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_group_exit.S", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-vmm-kvm/tests/fixtures/native_host_object_write_restart.S", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_kill_wait.S", contract = "kernel.futex.contention" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_legacy_syscalls.S", contract = "kernel.el1.ipc-fd-authority" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_legacy_syscalls.S", contract = "kernel.native.host-file-venue" },
