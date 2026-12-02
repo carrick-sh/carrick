@@ -610,6 +610,7 @@ fn soft_high_va_rw_reserve_mprotect_and_stdout_write() {
 fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
     let _guard = lock_soft_carrier_test();
     const HINT: u64 = 0x6415_34d0_0000;
+    const HINT_DONTNEED: u64 = 0x6415_34d1_0000;
     const SENTINEL_1: u64 = 0x5a5a_5a5a_a5a5_a5a5;
     const SENTINEL_2: u64 = 0x7777_7777_8888_8888;
     const SENTINEL_3: u64 = 0x9999_9999_aaaa_aaaa;
@@ -667,6 +668,29 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
             expect: 0,
         },
         syscall(NR_MUNMAP, [HINT, 0x1000, 0, 0, 0, 0], Some(0)),
+        // Separate page discarded with MADV_DONTNEED (not munmapped): its
+        // stage-2 alias must still be reclaimed immediately, not leaked.
+        syscall(
+            NR_MMAP,
+            [
+                HINT_DONTNEED,
+                0x1000,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                !0,
+                0,
+            ],
+            Some(HINT_DONTNEED),
+        ),
+        GuestOp::Store {
+            va: HINT_DONTNEED,
+            val: SENTINEL_1,
+        },
+        syscall(
+            NR_MADVISE,
+            [HINT_DONTNEED, 0x1000, MADV_DONTNEED, 0, 0, 0],
+            Some(0),
+        ),
         syscall(NR_EXIT_GROUP, [0; 6], None),
     ];
 
