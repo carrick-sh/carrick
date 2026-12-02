@@ -143,6 +143,11 @@ fn x5_clone_on_a_root_only_carrier_is_eagain() {
 }
 
 #[test]
+fn x5_clone_on_an_unstamped_carrier_is_eagain() {
+    lifecycle::x5_clone_on_an_unstamped_carrier_is_eagain();
+}
+
+#[test]
 fn x5_exit_requeued_after_wake_wakes_once() {
     lifecycle::x5_exit_requeued_after_wake_wakes_once();
 }

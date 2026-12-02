@@ -826,6 +826,29 @@ fn clone_on_a_root_only_carrier_returns_counted_eagain_before_any_effect() {
 }
 
 #[test]
+fn clone_on_an_unstamped_carrier_returns_counted_eagain_before_any_effect() {
+    let mut w = World::new(LifecycleHatches::ON);
+    let entry = w.venue.stock(0, CHILD_TID, CHILD_VISIBLE);
+    let word = GuestUserValue::new(0xaaaa_u32);
+    let (action, frame) = w.syscall(SYS_CLONE, &clone_args(GLIBC_FLAGS, word.arg(), word.arg()));
+    assert_eq!(action, Action::Served);
+    assert_eq!(frame.x[0] as i64, -11, "unstamped carrier: EAGAIN");
+    assert_eq!(
+        w.counters.lifecycle_declines[carrick_el1_abi::LifecycleDecline::CloneNoExecutor as usize]
+            .load(Ordering::Relaxed),
+        1,
+    );
+    assert_eq!(word.get(), 0xaaaa);
+    assert_eq!(
+        w.page().state(0),
+        Some((entry.generation(), EntryState::Reserved))
+    );
+    assert_eq!(w.page().claimed_count(), 0);
+    assert_eq!(w.page().live(), 1);
+    assert_eq!(w.zone.slot(SLOT).queued(), 0);
+}
+
+#[test]
 fn clone_with_an_empty_pool_forwards() {
     let mut w = World::new(LifecycleHatches::ON);
     let (action, _) = w.syscall(SYS_CLONE, &clone_args(GO_FLAGS, 0, 0));
