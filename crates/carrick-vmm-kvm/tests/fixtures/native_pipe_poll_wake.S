@@ -163,6 +163,15 @@ single_pselect_poller:
     syscall
     test %eax, %eax
     jnz fail_pipe
+    /* The packed x86 event has its token at offset 4. MOD must replace ADD. */
+    mov %r13d, %edi
+    mov $3, %esi                   /* EPOLL_CTL_MOD */
+    mov fds(%rip), %edx
+    lea interest_mod(%rip), %r10
+    mov $233, %eax
+    syscall
+    test %eax, %eax
+    jnz fail_pipe
 #endif
 #ifdef USE_PSELECT
     /* First call sees an already readable pipe. */
@@ -303,7 +312,7 @@ poller:
 #ifdef USE_EPOLL
     cmpl $1, epoll_event(%rip)
     jne fail_revents
-    movabs $0xffffffffffffffff, %rdx
+    movabs $0x923456789abcdef0, %rdx
     cmpq %rdx, epoll_event+4(%rip)
     jne fail_revents
 #else
@@ -657,7 +666,9 @@ usr1_restorer:
 .data
 .balign 16
 interest: .long 1
-          .quad 0xffffffffffffffff
+          .quad 0x800000017ffffffe
+interest_mod: .long 1
+              .quad 0x923456789abcdef0
 delay: .quad 0, 50000000
 zero_ts: .quad 0, 0
 short_ts: .quad 0, 1000000
