@@ -526,9 +526,10 @@ pub fn carrier_initial_boot<P: Personality>(request_va: u64) -> ! {
             &*(carrick_el1::isa::x86_kernel_layout().zone.raw()
                 as *const carrick_el1::memory::reservations::X86Cpl0Zone)
         };
-        if let Ok(freq) = backend.frequency() {
-            zone.publish_counter_frequency(freq);
-        }
+        let freq = backend
+            .frequency()
+            .unwrap_or_else(|_| fatal_boot!("carrier counter frequency missing at CPL0 boot"));
+        zone.publish_counter_frequency(freq);
         // The carrier's CPU topology, before any guest instruction: the
         // affinity venue and the root's initial mask read it.
         zone.publish_carrier_cpu_count(carrick_el1::isa::x86::context::native::CPL0_CPU_COUNT);

@@ -1570,6 +1570,26 @@ impl Kernel {
             crate::namespace::pid::PreparedNamespaceIdentity::visible_id,
         );
         container.publish_pid_root(task_key, pid_identity)?;
+        let root_identity = carrick_core_abi::carrier_capabilities::RootIdentity::of_namespace(
+            Some(namespace_id),
+            Some(namespace_id),
+        )
+        .unwrap_or_else(|| {
+            carrick_fatal!(
+                "kernel::bootstrap_identity",
+                "root has no namespace identity"
+            )
+        });
+        if !leader
+            .control_lease()
+            .lifecycle()
+            .publish_root_identity(root_identity)
+        {
+            carrick_fatal!(
+                "kernel::bootstrap_identity",
+                "root identity already stamped"
+            );
+        }
 
         let task_record = TaskRecord {
             task: Arc::clone(&task),

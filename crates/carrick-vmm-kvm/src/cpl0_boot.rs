@@ -288,6 +288,8 @@ impl ProductionRunContext {
 pub struct Cpl0Carrier {
     pub(crate) cpus: [KvmVcpu; 2],
     pub(crate) custody: KvmBootstrapCustody,
+    /// One immutable carrier-lifetime record, acquired while both vCPUs are stopped.
+    capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
     /// The delta-free realtime calibration published at load, if any.
     realtime_host_off: Option<u64>,
 }
@@ -1248,8 +1250,36 @@ impl Cpl0Carrier {
                 }
             }
         }
+        let frequency = {
+            let first = ram
+                .host_ptr(META_GPA + BINDING_OFFSET, size_of::<CpuBinding>())
+                .ok_or_else(|| fail("carrier counter frequency backing"))?
+                .cast::<CpuBinding>();
+            let second = ram
+                .host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>())
+                .ok_or_else(|| fail("carrier peer counter frequency backing"))?
+                .cast::<CpuBinding>();
+            // SAFETY: both bindings were initialized in stopped retained RAM.
+            let first = unsafe { (*first).tsc_hz.load(Ordering::Acquire) };
+            let second = unsafe { (*second).tsc_hz.load(Ordering::Acquire) };
+            let hz = NonZeroU64::new(first)
+                .filter(|_| first == second)
+                .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
+            carrick_guest_arch::CounterFrequency::new(hz)
+        };
+        let capabilities = carrick_core_abi::carrier_capabilities::CarrierCapabilities::new(
+            carrick_el1_abi::ThreadExecutors::RingScheduled,
+            carrick_core_abi::carrier_capabilities::CpuCount::new(
+                std::num::NonZeroU8::new(2).expect("fixed nonzero CPU count"),
+            ),
+            carrick_core_abi::carrier_capabilities::VcpuBudget::new(
+                std::num::NonZeroU32::new(2).expect("fixed nonzero vCPU budget"),
+            ),
+            frequency,
+        );
         Ok(Self {
             cpus: [a, b],
+            capabilities,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -1273,6 +1303,12 @@ impl Cpl0Carrier {
     /// can replace a task's lifecycle page.
     pub fn initial_lifecycle_thread_executors(&self) -> carrick_el1_abi::ThreadExecutors {
         self.metadata::<ThreadLifecyclePage>(0).thread_executors()
+    }
+
+    pub fn carrier_capabilities(
+        &self,
+    ) -> carrick_core_abi::carrier_capabilities::CarrierCapabilities {
+        self.capabilities
     }
     pub(crate) fn binding(&self, index: usize) -> &CpuBinding {
         self.metadata(BINDING_OFFSET + index as u64 * STRIDE)
