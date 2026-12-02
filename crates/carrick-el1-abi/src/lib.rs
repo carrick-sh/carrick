@@ -1019,8 +1019,9 @@ pub const GIC_PRIORITY_MASK: u8 = 0xf0;
 pub const IMAGE_MAGIC: [u8; 4] = *b"CEL1";
 
 /// Current version of the EL1 image format. Version 2 adds the ABI layout
-/// hash ([`ImageHeader::abi_hash_offset`]).
-pub const IMAGE_VERSION: u32 = 2;
+/// hash ([`ImageHeader::abi_hash_offset`]). Version 3 admits the retained
+/// forwarded-interruption ordinal in `CurrentTask`.
+pub const IMAGE_VERSION: u32 = 3;
 
 /// Why an EL1 image cannot be used with this host.
 #[derive(
@@ -1186,6 +1187,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         core::mem::offset_of!(CurrentTask, metadata.control_slot) as u64,
         core::mem::offset_of!(CurrentTask, root_generation) as u64,
         core::mem::offset_of!(CurrentTask, service_notice) as u64,
+        core::mem::offset_of!(CurrentTask, forwarded_interrupted_ordinal) as u64,
         carrick_core_abi::service::NATIVE_SERVICE_PROTOCOL,
         core::mem::size_of::<carrick_core_abi::service::ServiceNotice>() as u64,
         core::mem::size_of::<carrick_core_abi::service::ServiceCell>() as u64,
@@ -1681,8 +1683,34 @@ pub struct CurrentTask {
     /// thread's home record back in restores them from here (#1958).
     host_loaded: HostLoadedBinding,
     /// One interrupted forwarded syscall, for native signal restart policy.
-    forwarded_interrupted_ordinal: AtomicU64,
+    forwarded_interrupted_ordinal: ForwardedInterruptedOrdinal,
     _reserved: [u64; 13],
+}
+
+/// Atomic, optional native syscall identity retained across a host forward.
+/// Zero means empty; every valid ordinal is stored one greater than its value.
+#[repr(transparent)]
+#[derive(Debug)]
+struct ForwardedInterruptedOrdinal(AtomicU64);
+
+impl ForwardedInterruptedOrdinal {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn publish(&self, ordinal: Option<carrick_guest_arch::NativeOrdinal>) {
+        let encoded = ordinal
+            .and_then(|ordinal| ordinal.raw().checked_add(1))
+            .unwrap_or(0);
+        self.0.store(encoded, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<carrick_guest_arch::NativeOrdinal> {
+        self.0
+            .swap(0, Ordering::AcqRel)
+            .checked_sub(1)
+            .map(carrick_guest_arch::NativeOrdinal::new)
+    }
 }
 
 /// The host-loaded thread's namespace PID and translation-root incarnation,
@@ -1717,6 +1745,7 @@ const _: () = {
     assert!(core::mem::offset_of!(CurrentTask, metadata.visible_pid) == 80);
     assert!(core::mem::offset_of!(CurrentTask, metadata.ptrace_traced) == 84);
     assert!(core::mem::offset_of!(CurrentTask, root_generation) == 88);
+    assert!(core::mem::offset_of!(CurrentTask, forwarded_interrupted_ordinal) == 144);
 };
 
 impl CurrentTask {
@@ -1732,7 +1761,7 @@ impl CurrentTask {
                 visible_pid: AtomicU32::new(0),
                 root_generation: AtomicU64::new(0),
             },
-            forwarded_interrupted_ordinal: AtomicU64::new(0),
+            forwarded_interrupted_ordinal: ForwardedInterruptedOrdinal::new(),
             _reserved: [0; 13],
         }
     }
@@ -1743,18 +1772,11 @@ impl CurrentTask {
         &self,
         ordinal: Option<carrick_guest_arch::NativeOrdinal>,
     ) {
-        let encoded = ordinal
-            .and_then(|ordinal| ordinal.raw().checked_add(1))
-            .unwrap_or(0);
-        self.forwarded_interrupted_ordinal
-            .store(encoded, Ordering::Release);
+        self.forwarded_interrupted_ordinal.publish(ordinal);
     }
 
     pub fn take_forwarded_interrupted_ordinal(&self) -> Option<carrick_guest_arch::NativeOrdinal> {
-        self.forwarded_interrupted_ordinal
-            .swap(0, Ordering::AcqRel)
-            .checked_sub(1)
-            .map(carrick_guest_arch::NativeOrdinal::new)
+        self.forwarded_interrupted_ordinal.take()
     }
 
     /// The lifecycle page and control slot published for the running task.
@@ -1912,8 +1934,7 @@ impl CurrentTask {
         self.execution.task.store(0, Ordering::Release);
         self.linux.fixup_pc.store(0, Ordering::Relaxed);
         self.linux.orig_arg0.store(0, Ordering::Relaxed);
-        self.forwarded_interrupted_ordinal
-            .store(0, Ordering::Release);
+        self.forwarded_interrupted_ordinal.publish(None);
         // The host-work doorbell survives: only a settling boundary takes it.
         self.linux.retire_served_boundary();
         self.mm.key.store(0, Ordering::Release);
@@ -1928,8 +1949,7 @@ impl CurrentTask {
 
     #[inline]
     pub fn set(&self, task_id: El1TaskId, generation: SnapshotGeneration, file_table: u64) {
-        self.forwarded_interrupted_ordinal
-            .store(0, Ordering::Release);
+        self.forwarded_interrupted_ordinal.publish(None);
         self.execution.task.store(task_id.raw(), Ordering::Relaxed);
         self.execution
             .generation
@@ -7543,7 +7563,7 @@ mod layout_manifest {
         field!(
             CurrentTask,
             forwarded_interrupted_ordinal,
-            AtomicU64,
+            ForwardedInterruptedOrdinal,
             144,
             8,
             8
