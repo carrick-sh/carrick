@@ -1196,39 +1196,19 @@ pub(crate) fn unregister_alias_entries(
     if end <= va {
         return std::collections::BTreeSet::new();
     }
-    let mut overlapping = Vec::new();
-    for &(seq, alias) in registry
-        .process_va_indexes(mm_root_slot, container_root)
-        .flat_map(|index| index.window_rows(va, end))
-    {
-        if alias.start().saturating_add(alias.size() as u64) > va {
-            overlapping.push((seq, alias));
-        }
-    }
-    if overlapping.is_empty() {
+    let Some(selection) = registry.unmap_selection(mm_root_slot, container_root, va, end) else {
         return std::collections::BTreeSet::new();
-    }
+    };
 
     // A lease is an incarnation, not an address: a row naming an older
     // incarnation of the same extent (a COW shadow that outlived the lease a
     // child borrowed) neither retires nor co-holds the live one.
     let mut candidates = std::collections::BTreeSet::new();
-    let mut touched_scopes = std::collections::BTreeSet::new();
-    for (_, entry) in &overlapping {
+    for (_, entry) in selection.rows() {
         candidates.insert(AuthenticatedLease::of_alias(&HVF_INVENTORY_SEAL, entry));
-        touched_scopes.insert(entry.ownership_scope());
     }
 
-    // Every selected row overlaps `[va, end)` by the window query and filter
-    // above, so a refusal here is this carrier's own broken invariant.
-    if let Err(refusal) =
-        registry.split_rows_around_unmap(&HVF_ALIAS_ROW_SEAL, &overlapping, touched_scopes, va, end)
-    {
-        carrick_fatal!(
-            "hvpatch::host_alias",
-            "unmap split refused the carrier's own selection: {refusal:?}"
-        );
-    }
+    registry.split_rows_around_unmap(&HVF_ALIAS_ROW_SEAL, &selection);
 
     let scopes = AliasRegistry::process_visible_scopes(mm_root_slot, container_root);
     candidates.retain(|candidate| {
