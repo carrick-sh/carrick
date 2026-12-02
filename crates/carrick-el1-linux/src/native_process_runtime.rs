@@ -13,14 +13,99 @@ use super::{
     native_process_signals::{NativeExitSignals, NativeProcessSignals},
     process_owner::{GuestProcessOwner, GuestTask, GuestTaskMetadata, NativeProcessCustody},
 };
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+
+/// Compact sorted-vector map for tiny per-process / per-wait tables in the
+/// ring image, avoiding per-`(K, V)` `BTreeMap` monomorphization bloat (#3405).
+struct SmallMap<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for SmallMap<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: Ord, V> SmallMap<K, V> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn get(&self, key: &K) -> Option<&V> {
+        let index = self.0.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+        Some(&self.0[index].1)
+    }
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let index = self.0.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+        Some(&mut self.0[index].1)
+    }
+    fn contains_key(&self, key: &K) -> bool {
+        self.0.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(index) => Some(core::mem::replace(&mut self.0[index].1, value)),
+            Err(index) => {
+                self.0.insert(index, (key, value));
+                None
+            }
+        }
+    }
+    fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(index) => &mut self.0[index].1,
+            Err(index) => {
+                self.0.insert(index, (key, f()));
+                &mut self.0[index].1
+            }
+        }
+    }
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let index = self.0.binary_search_by(|(k, _)| k.cmp(key)).ok()?;
+        Some(self.0.remove(index).1)
+    }
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
+/// Compact sorted-vector set for tiny wait-tracking sets in the ring image (#3405).
+struct SmallSet<K>(Vec<K>);
+
+impl<K: Ord> SmallSet<K> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn insert(&mut self, key: K) -> bool {
+        match self.0.binary_search(&key) {
+            Ok(_) => false,
+            Err(index) => {
+                self.0.insert(index, key);
+                true
+            }
+        }
+    }
+    fn remove(&mut self, key: &K) -> bool {
+        match self.0.binary_search(key) {
+            Ok(index) => {
+                self.0.remove(index);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
 use carrick_el1::lock::SpinLock;
 use carrick_el1_abi::{
     BornInZoneSource, CurrentTask, EntryHandoffReceipt, EntryIdentity, EntryRef, ExecutionBinding,
@@ -1547,11 +1632,11 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     thread_stock: Option<thread_stock::NativeThreadStock<'a, C>>,
     mm: M,
     address: AddressContext<RootGpa>,
-    interrupted_child_waits: BTreeMap<RecordRef, InterruptedChildWait<C>>,
-    pending_signal_deliveries: BTreeMap<RecordRef, Box<PendingSignalDelivery>>,
+    interrupted_child_waits: SmallMap<RecordRef, InterruptedChildWait<C>>,
+    pending_signal_deliveries: SmallMap<RecordRef, Box<PendingSignalDelivery>>,
     /// Private file byte sources the host-file venue retained for one
     /// record's `mmap`, consumed by that record's next delegated mmap.
-    map_stash: BTreeMap<RecordRef, MapStash>,
+    map_stash: SmallMap<RecordRef, MapStash>,
     /// Consumed on the child's first return to user mode, after its MM split.
     pending_child_tid: Option<UserVa>,
     signals: NativeProcessSignals<'a, carrick_personality_linux::abi::signal::LinuxSiginfo>,
@@ -2281,12 +2366,12 @@ struct Graph<'a, M: Clone, C: ProcessContext> {
     /// vfork children whose parent is still suspended, keyed by the exact
     /// child and naming the parent. The child's exec commit or exit removes
     /// its row before publishing the parent's channel.
-    vfork_parents: BTreeMap<TaskKey, TaskKey>,
+    vfork_parents: SmallMap<TaskKey, TaskKey>,
     /// Processes whose child wait found their own birth reservation held by
     /// a sibling's in-flight fork and parked on the process channel (#2095).
     /// The fork owner removes its row after releasing or rolling back the
     /// reservation and publishes that channel.
-    birth_waiters: BTreeSet<TaskKey>,
+    birth_waiters: SmallSet<TaskKey>,
 }
 impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
     fn take_relative_futex_wait(
@@ -5010,9 +5095,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             thread_stock: None,
             mm,
             address,
-            interrupted_child_waits: BTreeMap::new(),
-            pending_signal_deliveries: BTreeMap::new(),
-            map_stash: BTreeMap::new(),
+            interrupted_child_waits: SmallMap::new(),
+            pending_signal_deliveries: SmallMap::new(),
+            map_stash: SmallMap::new(),
             pending_child_tid: None,
             signals,
             _thread_claim: thread_claim,
@@ -5094,8 +5179,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 _root_roles: root_roles,
                 uts,
                 ipc,
-                vfork_parents: BTreeMap::new(),
-                birth_waiters: BTreeSet::new(),
+                vfork_parents: SmallMap::new(),
+                birth_waiters: SmallSet::new(),
             }),
             zone: source.zone,
             exec_capability,
@@ -10514,9 +10599,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             thread_stock: Some(thread_stock),
             mm: self.service.prepared_mm(&prepared),
             address,
-            interrupted_child_waits: BTreeMap::new(),
-            pending_signal_deliveries: BTreeMap::new(),
-            map_stash: BTreeMap::new(),
+            interrupted_child_waits: SmallMap::new(),
+            pending_signal_deliveries: SmallMap::new(),
+            map_stash: SmallMap::new(),
             pending_child_tid: child_tid.set.then_some(child_tid.address),
             signals,
             _thread_claim: thread_claim,

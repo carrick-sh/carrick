@@ -569,14 +569,14 @@ pub const fn initial_table_grant_count(data_pages: usize) -> Option<usize> {
     tables.checked_add(initial_carrier_table_credits())
 }
 
-/// Fixed physical base of the initial GDT (0x50_0000), immediately following the
-/// 1 MiB fixture process lane tables (0x30_0000..0x40_0000) and data (0x40_0000..0x50_0000).
+/// Fixed physical base of the initial GDT (0x70_0000), immediately following the
+/// 1 MiB fixture process lane tables (0x50_0000..0x60_0000) and data (0x60_0000..0x70_0000).
 pub const GDT_BASE: u64 = carrick_core_abi::X86_CPL0_BOOT_GDT_BASE;
-/// Fixed physical base of the shared PML4 page-table pool and initial boot root (0x60_0000).
+/// Fixed physical base of the shared PML4 page-table pool and initial boot root (0x80_0000).
 /// Fixed by contract across the hardware carrier, carrick-x86 bringup, and CPL0 supervisor:
-/// - Initial boot CR3 is 0x60_0000.
-/// - The pool occupies `carrick_x86::X86_PML4_CAPACITY` bytes (0x1c_0000 bytes, 0x60_0000..0x7c_0000),
-///   followed by fault structures (IDT, stubs, TSS, stack, records) spanning 0x7c_0000..0x81_0000.
+/// - Initial boot CR3 is 0x80_0000.
+/// - The pool occupies `carrick_x86::X86_PML4_CAPACITY` bytes (0x1c_0000 bytes, 0x80_0000..0x9c_0000),
+///   followed by fault structures (IDT, stubs, TSS, stack, records) spanning 0x9c_0000..0xa1_0000.
 /// - Compile-time assertion `LAYOUT.gdt_base < LAYOUT.pml4_base` strictly prevents any future
 ///   image extent expansion from silently overlapping this fixed root pool.
 pub const PML4_BASE: u64 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;

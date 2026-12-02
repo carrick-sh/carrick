@@ -11,7 +11,7 @@
 //! mask publication in one transaction. No graph, lock or scheduler is created
 //! here. Exact-generation keys are the caller's existing task/thread keys.
 
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::SignalSet;
 
@@ -163,16 +163,32 @@ pub enum ActionError {
     Uncatchable,
 }
 
-/// One sighand's actions. Missing entries are SIG_DFL. BTreeMap keys have a
-/// fixed maximum population of 62; operation cost does not grow with tasks.
+/// One sighand's actions. Missing entries are SIG_DFL. Keys have a fixed
+/// maximum population of 62 (`Signal` 1..=64 minus SIGKILL/SIGSTOP), so a
+/// sorted `Vec` keeps lookup O(log 62) with zero allocation when empty and
+/// avoids a `BTreeMap` monomorphization in the ring images (#3405).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionTable {
-    actions: BTreeMap<Signal, Action>,
+    actions: Vec<(Signal, Action)>,
 }
 
 impl ActionTable {
+    fn set_entry(&mut self, signal: Signal, action: Action) -> Option<Action> {
+        match self.actions.binary_search_by_key(&signal, |(s, _)| *s) {
+            Ok(index) => Some(core::mem::replace(&mut self.actions[index].1, action)),
+            Err(index) => {
+                self.actions.insert(index, (signal, action));
+                None
+            }
+        }
+    }
+
     pub fn action(&self, signal: Signal) -> Action {
-        self.actions.get(&signal).copied().unwrap_or_default()
+        self.actions
+            .binary_search_by_key(&signal, |(s, _)| *s)
+            .ok()
+            .map(|index| self.actions[index].1)
+            .unwrap_or_default()
     }
 
     /// Return the old action, or reject any installation on SIGKILL/SIGSTOP.
@@ -180,18 +196,18 @@ impl ActionTable {
         if signal.uncatchable() {
             return Err(ActionError::Uncatchable);
         }
-        Ok(self.actions.insert(signal, action).unwrap_or_default())
+        Ok(self.set_entry(signal, action).unwrap_or_default())
     }
 
     /// Exec makes a private table: caught handlers reset and ignored actions
     /// stay ignored. Reset default metadata as the existing kernel Sighand does.
     pub fn clone_for_exec(&self) -> Self {
-        let mut actions = BTreeMap::new();
-        for (&signal, &action) in &self.actions {
-            if action.disposition == Disposition::Ignore {
-                actions.insert(signal, action);
-            }
-        }
+        let actions = self
+            .actions
+            .iter()
+            .copied()
+            .filter(|(_, action)| action.disposition == Disposition::Ignore)
+            .collect();
         Self { actions }
     }
 
@@ -215,7 +231,7 @@ impl ActionTable {
             Disposition::Default => default_delivery(signal),
             Disposition::Handler(address) => {
                 if action.flags.reset_hand {
-                    self.actions.insert(
+                    self.set_entry(
                         signal,
                         Action {
                             disposition: Disposition::Default,

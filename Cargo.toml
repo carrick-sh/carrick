@@ -128,7 +128,7 @@ split-debuginfo = "packed"
 # The nested ring image builds: ARM EL1 (`carrick-el1-image/build.rs`) and
 # x86 CPL0 (`carrick-vmm-kvm/cpl0_build.rs`, #3005). One codegen unit
 # per crate stops LLVM emitting a private copy of every generic instance in
-# each of up to 16 partitions, about 110 KB of the 1.5 MiB loaded image
+# each of up to 16 partitions, about 110 KB of the 2 MiB image reservation
 # (#691). Speed settings, overflow checks and debuginfo stay release's;
 # `opt-level = "s"` was measured and rejected for speed (#801).
 [profile.el1-image]

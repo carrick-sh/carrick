@@ -145,7 +145,7 @@ fn spawn_wrapper_fixture(fixture_name: &str) -> (tempfile::TempDir, std::path::P
     executable(
         &fake_cargo,
         &format!(
-            "#!/bin/sh\nset -eu\n{{\n  printf 'ARGS=%s\\n' \"$*\"\n  printf 'RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_MAKEFLAGS=%s\\n' \"${{CARGO_MAKEFLAGS:-}}\"\n  printf 'CARGO_ENCODED_RUSTFLAGS=%s\\n' \"${{CARGO_ENCODED_RUSTFLAGS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\n",
+            "#!/bin/sh\nset -eu\n{{\n  printf 'ARGS=%s\\n' \"$*\"\n  printf 'RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_MAKEFLAGS=%s\\n' \"${{CARGO_MAKEFLAGS:-}}\"\n  printf 'CARGO_ENCODED_RUSTFLAGS=%s\\n' \"${{CARGO_ENCODED_RUSTFLAGS:-}}\"\n  printf 'RUSTFLAGS=%s\\n' \"${{RUSTFLAGS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\n",
             env_log.display()
         ),
     );
@@ -158,6 +158,7 @@ fn spawn_wrapper_fixture(fixture_name: &str) -> (tempfile::TempDir, std::path::P
         .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/fake/clippy-driver")
         .env("CARGO_MAKEFLAGS", "-j9")
         .env("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1fbad")
+        .env("RUSTFLAGS", "--cfg bad")
         .env("RUSTC_WRAPPER", "/keep/sccache");
     passes(&mut child);
     let recorded = std::fs::read_to_string(&env_log).unwrap();
@@ -180,6 +181,10 @@ fn assert_workspace_wrappers_stripped(recorded: &str) {
     assert!(
         recorded.contains("CARGO_ENCODED_RUSTFLAGS=\n"),
         "expected CARGO_ENCODED_RUSTFLAGS stripped, got:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("\nRUSTFLAGS=\n"),
+        "expected RUSTFLAGS stripped, got:\n{recorded}"
     );
     assert!(
         recorded.contains("RUSTC_WRAPPER=/keep/sccache\n"),
@@ -265,7 +270,7 @@ fn package_guest_image_wrapper_fixture() {
     executable(
         &fake_cargo,
         &format!(
-            "#!/bin/sh\nset -eu\n{{\n  printf 'ARGS=%s\\n' \"$*\"\n  printf 'RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_MAKEFLAGS=%s\\n' \"${{CARGO_MAKEFLAGS:-}}\"\n  printf 'CARGO_ENCODED_RUSTFLAGS=%s\\n' \"${{CARGO_ENCODED_RUSTFLAGS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\nmkdir -p {}\nprintf 'dummy-elf' > {}\n",
+            "#!/bin/sh\nset -eu\n{{\n  printf 'ARGS=%s\\n' \"$*\"\n  printf 'RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=%s\\n' \"${{CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}}\"\n  printf 'CARGO_MAKEFLAGS=%s\\n' \"${{CARGO_MAKEFLAGS:-}}\"\n  printf 'CARGO_ENCODED_RUSTFLAGS=%s\\n' \"${{CARGO_ENCODED_RUSTFLAGS:-}}\"\n  printf 'RUSTFLAGS=%s\\n' \"${{RUSTFLAGS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\nmkdir -p {}\nprintf 'dummy-elf' > {}\n",
             env_log.display(),
             elf_out.parent().unwrap().display(),
             elf_out.display()

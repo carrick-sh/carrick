@@ -89,10 +89,8 @@ use core::cell::UnsafeCell;
 pub mod ipc;
 pub mod ipc_tables;
 
-/// Guest VA/IPA base of the EL1 kernel region.
-/// Placed at 180 GiB + 64 MiB, cleanly within the 180..181 GiB L2 block table (L2_B)
-/// and disjoint from all other guest memory ranges.
-pub const EL1_REGION_BASE: u64 = 0x2D_0400_0000;
+/// Guest VA/IPA base of the EL1 kernel region, defined in `carrick-mmu-core`.
+pub use carrick_mmu_core::aarch64::EL1_REGION_BASE;
 
 /// Total size, rounded to the region mapping granule. Fixed tables precede
 /// the scheduler, whose readiness capacity follows the IPC object ceiling.

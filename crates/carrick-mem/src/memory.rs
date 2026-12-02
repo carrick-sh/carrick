@@ -4543,6 +4543,11 @@ fn write_el1_cur_el_sync_slot(bytes: &mut [u8], slot_offset: usize) {
         enc_movk_xn(17, ((el1_base >> 32) & 0xFFFF) as u16, 2),
     );
     emit(bytes, &mut cursor, 0xCB11_0210); // sub x16, x16, x17
+    const _: () = {
+        let size = carrick_el1_abi::EL1_IMAGE_SIZE.raw();
+        assert!(size.is_multiple_of(1 << 16));
+        assert!(size < (1u64 << 32));
+    };
     emit(
         bytes,
         &mut cursor,

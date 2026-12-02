@@ -498,6 +498,7 @@ pub fn package_guest_image(
 
     cmd.env_remove("CARGO_MAKEFLAGS");
     cmd.env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd.env_remove("RUSTFLAGS");
     // A guest image is an artifact built by rustc alone: an outer `cargo
     // clippy` would otherwise compile it through clippy-driver, with MIR
     // optimizations off and a larger image (#3013, #3005).

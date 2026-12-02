@@ -152,7 +152,7 @@ pub const RING_IMAGE_PROFILE: &str = "el1-image";
 /// crossed its 2 MiB supervisor extent while `cargo build` fit (#3005).
 /// The image is an artifact, so it is built by rustc alone; its sources
 /// are linted by `just clippy-linux`'s own `x86_64-unknown-none` pass.
-fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path::Path) -> Command {
+pub(crate) fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path::Path) -> Command {
     let mut command = Command::new(cargo);
     command
         .args([
@@ -169,9 +169,22 @@ fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path::Path) -> 
         .arg(target_dir)
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
     command
+}
+
+/// Production entry point for checking one linked CPL0 image against its
+/// supervisor extent and [`image_budget::RING_IMAGE_MARGIN`].
+pub(crate) fn check_budget(image: &str, elf: &[u8]) -> Result<image_budget::ImageFit, String> {
+    let budget = ImageBudget::of(elf).ok_or_else(|| format!("{image}: not a CPL0 ELF64 image"))?;
+    image_budget::fit(
+        budget.loaded,
+        budget.extent,
+        image_budget::RING_IMAGE_MARGIN,
+    )
+    .map_err(|error| format!("CPL0 image budget ({image}): {error}"))
 }
 
 /// Hold `image`'s loaded bytes to its supervisor extent less the ring image
@@ -179,13 +192,7 @@ fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path::Path) -> 
 /// them as the EL1 image does (`EL1 image budget: ...`). The link assert
 /// stays the enforcement of the extent itself.
 fn report_budget(image: &str, elf: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    let budget = ImageBudget::of(elf).ok_or_else(|| format!("{image}: not a CPL0 ELF64 image"))?;
-    let fit = image_budget::fit(
-        budget.loaded,
-        budget.extent,
-        image_budget::RING_IMAGE_MARGIN,
-    )
-    .map_err(|error| format!("CPL0 image budget ({image}): {error}"))?;
+    let fit = check_budget(image, elf)?;
     println!(
         "cargo:warning=CPL0 image budget ({image}): {} bytes loaded / {} bytes; {} bytes headroom (margin {})",
         fit.loaded,
