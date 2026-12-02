@@ -2500,6 +2500,11 @@ fn settle_open_release(region: usize, handle: u32) -> Option<OpenReleaseAfterApe
     if let Some(hook) = owned_recall::SETTLE_HOOK.lock().take() {
         hook();
     }
+    assert_eq!(
+        lease.description().open_reference(),
+        Some(key),
+        "terminal open release must retire its own admitted incarnation"
+    );
     lease.description().retire_open_reference(key);
     let retired = if lease.description().delegation_handle() != 0 {
         owned_recall::handoff_or_return(lease, false)
