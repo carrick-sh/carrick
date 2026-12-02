@@ -94,6 +94,40 @@ const DEFAULT_MAX_QUANTA_PER_EXIT: u64 = 400;
 /// The virtual counter counts nanoseconds since the vCPU's boot, so a
 /// counter value is directly a host duration from it.
 const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
+
+/// Build the immutable carrier-wide `CarrierCapabilities` published by the
+/// soft AArch64 carrier before any EL1 boot instruction runs.
+pub fn soft_carrier_capabilities()
+-> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
+        TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
+    })?;
+    Ok(
+        carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
+            carrick_el1_abi::ThreadExecutors::RootOnly,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        ),
+    )
+}
+
+/// Stamp the soft carrier's `CarrierCapabilities` and matching `CNTFRQ_EL0`
+/// into a bare-image boot harness before EL1 boot code runs, using the same
+/// production capabilities and `ZoneTables` wire encoding as
+/// [`SoftAarch64Vmm::bring_up_with_executor`].
+pub fn stamp_soft_boot_carrier_capabilities(
+    cpu: &mut CpuState,
+    write_gpa: impl FnOnce(u64, &[u8]) -> Result<(), TrapError>,
+) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let capabilities = soft_carrier_capabilities()?;
+    cpu.named.cntfrq = SystemValue(capabilities.counter_frequency().raw().get());
+    let slot_gpa = carrick_el1_abi::EL1_ZONE_BASE
+        + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
+    let slot_bytes = carrick_el1_abi::ZoneTables::encode_carrier_capabilities_slot(capabilities);
+    write_gpa(slot_gpa, &slot_bytes)?;
+    Ok(capabilities)
+}
 const _: () = assert!(
     carrick_softcpu_aarch64::gic::VIRTUAL_TIMER_INTID == carrick_el1_abi::GIC_VTIMER_INTID,
     "the soft CPU's timer PPI is the one Carrick's EL1 acknowledges"
@@ -3366,20 +3400,10 @@ where
                 "soft carrier capability zone unavailable before EL1 boot".into(),
             ));
         }
-        let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
-            TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
-        })?;
-        let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
-            carrick_el1_abi::ThreadExecutors::RootOnly,
-            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
-            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
-            carrick_guest_arch::CounterFrequency::new(frequency),
-        );
-        // SAFETY: the boot image owns this retained zone and no guest has run.
-        if zone.is_some_and(|zone| !unsafe { &*zone }.publish_carrier_capabilities(capabilities)) {
-            return Err(TrapError::Hypervisor(
-                "soft carrier capabilities already stamped".into(),
-            ));
+        let capabilities = soft_carrier_capabilities()?;
+        if let Some(zone) = zone {
+            // SAFETY: the boot image owns this retained zone and no guest has run.
+            carrick_aarch64::stamp_el1_carrier_capabilities(unsafe { &*zone }, capabilities)?;
         }
         let mailbox_ptr = stage2
             .host_ptr(

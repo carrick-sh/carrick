@@ -100,15 +100,7 @@ fn publish_carrier_facts(
             })?;
         // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
         let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
-        match zone.carrier_capabilities() {
-            None if zone.publish_carrier_capabilities(capabilities) => {}
-            Some(existing) if existing == capabilities => {}
-            _ => {
-                return Err(TrapError::Hypervisor(
-                    "KVM ARM carrier capabilities conflict before boot".into(),
-                ));
-            }
-        }
+        carrick_aarch64::stamp_el1_carrier_capabilities(zone, capabilities)?;
     }
     Ok(())
 }

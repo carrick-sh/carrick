@@ -2041,6 +2041,38 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
 }
 
 #[test]
+fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
+    use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
+    let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    engine
+        .backend()
+        .write_gpa(
+            carrick_el1_abi::EL1_ZONE_BASE
+                + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64,
+            &[0u8; 24],
+        )
+        .expect("clear carrier capability slot before first entry");
+    let pointer = engine
+        .backend()
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .expect("retained carrier zone");
+    // SAFETY: this test owns the stopped engine and its retained zone mapping.
+    let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
+    assert_eq!(zone.carrier_capabilities(), None);
+    let err = engine
+        .next_syscall()
+        .expect_err("unstamped soft carrier must fail closed before guest entry");
+    assert!(
+        matches!(&err, TrapError::Hypervisor(reason)
+            if reason.contains("carrier capabilities missing before ARM guest entry")),
+        "expected fail-closed missing-capabilities error, got {err:?}"
+    );
+}
+
+#[test]
 fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
     use carrick_hal::retained_metadata::{
         RetainedMetadataBacking, RetainedMetadataExtent as _, RetainedMetadataMapper as _,

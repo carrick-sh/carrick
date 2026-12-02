@@ -76,6 +76,26 @@ pub enum ExecStage1Replacement {
 /// existing `crate::vmm::ForkRamStrategy` references keep resolving.
 pub use carrick_hal::ForkRamStrategy;
 
+/// Stamp the one immutable carrier-wide `CarrierCapabilities` record into a
+/// stopped carrier's retained EL1 zone before any guest boot instruction runs.
+/// Shared by HVF, KVM ARM, and the soft AArch64 carrier so every ARM backend
+/// enforces the same once-only, conflict-refusing protocol.
+pub fn stamp_el1_carrier_capabilities(
+    zone: &carrick_el1_abi::ZoneTables,
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+) -> Result<(), TrapError> {
+    match zone.carrier_capabilities() {
+        None if zone.publish_carrier_capabilities(capabilities) => Ok(()),
+        Some(existing) if existing == capabilities => Ok(()),
+        Some(_) => Err(TrapError::Hypervisor(
+            "carrier capabilities conflict at EL1 boot".into(),
+        )),
+        None => Err(TrapError::Hypervisor(
+            "carrier capabilities publication raced at EL1 boot".into(),
+        )),
+    }
+}
+
 /// The shared exit shape. Lifted from HVF's `applevisor` `ExitReason`+`ESR.EC`
 /// decode ∪ KVM's `VcpuExit::MmioWrite{gpa}`/`Kicked`/`Halt`. Backends decode
 /// their native exit into THIS.
