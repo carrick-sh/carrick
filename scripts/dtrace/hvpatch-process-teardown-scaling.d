@@ -74,7 +74,7 @@ pid$target:carrick:*FrameInventoryRetirementReceipt??authorizes??h*:entry
     self->auth++;
 }
 
-pid$target:carrick:*AliasRegistry??index_remove??h*:entry
+pid$target:carrick:*AliasRegistry?LT?O?GT???index_remove??h*:entry
 /self->rd/
 {
     self->rows++;
@@ -99,13 +99,13 @@ pid$target:carrick:*retire_task_state_process_mappings_inner??h*:return
     self->inner_t = 0;
 }
 
-pid$target:carrick:*AliasRegistry??retire_scope??h*:entry
+pid$target:carrick:*AliasRegistry?LT?O?GT???retire_scope??h*:entry
 /self->rd/
 {
     self->scope_t = vtimestamp;
 }
 
-pid$target:carrick:*AliasRegistry??retire_scope??h*:return
+pid$target:carrick:*AliasRegistry?LT?O?GT???retire_scope??h*:return
 /self->rd && self->scope_t/
 {
     self->scope += vtimestamp - self->scope_t;

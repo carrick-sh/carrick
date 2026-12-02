@@ -265,6 +265,31 @@
       "from": "carrick_vmm_hvf::trap::memory_protection::ALIAS_ROWS_MOVED",
       "to": "carrick_aarch64::alias_registry::ALIAS_ROWS_MOVED",
       "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::ALIAS_STATE_ROWS_SCANNED",
+      "to": "carrick_aarch64::alias_registry::versions::ALIAS_STATE_ROWS_SCANNED",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::FORK_MAPPING_ROWS_SCANNED",
+      "to": "carrick_aarch64::alias_registry::versions::FORK_MAPPING_ROWS_SCANNED",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::FRAME_EXTENTS_SCANNED",
+      "to": "carrick_aarch64::alias_registry::versions::FRAME_EXTENTS_SCANNED",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::TASK_MAPPING_ROWS_SCANNED",
+      "to": "carrick_aarch64::alias_registry::versions::TASK_MAPPING_ROWS_SCANNED",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::ContainerRootToken::next::NEXT_ID",
+      "to": "carrick_aarch64::alias_registry::identity::ContainerRootToken::next::NEXT_ID",
+      "issue": 3352
     }
   ],
   "authority_debt_admissions": [

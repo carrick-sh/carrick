@@ -4946,29 +4946,29 @@
     {
       "family": "global_carrier_infra",
       "operation": "global:thread_local",
-      "owner": "carrick_vmm_hvf::trap::ALIAS_STATE_ROWS_SCANNED",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::versions::ALIAS_STATE_ROWS_SCANNED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "global_carrier_infra",
       "operation": "global:thread_local",
-      "owner": "carrick_vmm_hvf::trap::FORK_MAPPING_ROWS_SCANNED",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::versions::FORK_MAPPING_ROWS_SCANNED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "global_carrier_infra",
       "operation": "global:thread_local",
-      "owner": "carrick_vmm_hvf::trap::FRAME_EXTENTS_SCANNED",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::versions::FRAME_EXTENTS_SCANNED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "global_carrier_infra",
       "operation": "global:thread_local",
-      "owner": "carrick_vmm_hvf::trap::TASK_MAPPING_ROWS_SCANNED",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::versions::TASK_MAPPING_ROWS_SCANNED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
@@ -6402,8 +6402,8 @@
     {
       "family": "global_monotonic_allocator",
       "operation": "global:static",
-      "owner": "carrick_vmm_hvf::trap::ContainerRootToken::next::NEXT_ID",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::alias_registry::identity::ContainerRootToken::next::NEXT_ID",
+      "lane": "shared",
       "ceiling": 1
     },
     {

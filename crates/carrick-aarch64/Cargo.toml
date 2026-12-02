@@ -13,7 +13,8 @@ workspace = true
 
 [features]
 # Test-only accessors on `code_content` (publication and visit counts,
-# writer counts) for dependent crates' tests; never a product feature.
+# writer counts) and `alias_registry` (row-scan counters, registry
+# inspection) for dependent crates' tests; never a product feature.
 test-support = []
 
 [dependencies]
