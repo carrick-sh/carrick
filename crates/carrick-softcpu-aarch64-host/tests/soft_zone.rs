@@ -1292,6 +1292,8 @@ fn soft_root_ring_syscall_enters_the_process_once() {
             dispatch_delta + return_delta
         );
     }
+}
+
 /// Host `SIGTERM` delivered through `kill(getpid(), SIGTERM)` interrupts a
 /// guest spinning in EL0, enters EL1 via `enter_native_signal_checkpoint_el0`,
 /// runs the guest's `SIGTERM` handler (printing `T` to stdout), and lets the
