@@ -361,23 +361,24 @@ fn module_items_have_tests(
             let nested_dir = module_dir.join(&module_name);
             return module_items_have_tests(nested, &nested_dir, &nested_dir, source_dir, seen);
         }
-        let explicit = module.attrs.iter().find_map(|attr| {
-            if !attr.path().is_ident("path") {
-                return None;
+        let paths = module.attrs.iter().map(|attr| &attr.meta);
+        for meta in paths {
+            if let Some(path) = module_path(meta) {
+                return target_tree_has_tests(&explicit_base.join(path), seen, false);
             }
-            let syn::Meta::NameValue(value) = &attr.meta else {
-                return None;
-            };
-            let syn::Expr::Lit(value) = &value.value else {
-                return None;
-            };
-            let syn::Lit::Str(path) = &value.lit else {
-                return None;
-            };
-            Some(explicit_base.join(path.value()))
-        });
-        if let Some(path) = explicit {
-            return target_tree_has_tests(&path, seen, false);
+            if let syn::Meta::List(list) = meta
+                && list.path.is_ident("cfg_attr")
+                && let Ok(args) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                && args
+                    .iter()
+                    .skip(1)
+                    .filter_map(module_path)
+                    .any(|path| target_tree_has_tests(&explicit_base.join(path), seen, false))
+            {
+                return true;
+            }
         }
         [
             module_dir.join(format!("{module_name}.rs")),
@@ -386,6 +387,22 @@ fn module_items_have_tests(
         .iter()
         .any(|path| target_tree_has_tests(path, seen, false))
     })
+}
+
+fn module_path(meta: &syn::Meta) -> Option<String> {
+    let syn::Meta::NameValue(value) = meta else {
+        return None;
+    };
+    if !value.path.is_ident("path") {
+        return None;
+    }
+    let syn::Expr::Lit(expr) = &value.value else {
+        return None;
+    };
+    match &expr.lit {
+        syn::Lit::Str(path) => Some(path.value()),
+        _ => None,
+    }
 }
 
 /// Detect Rust unit-test attributes in source text while ignoring `//` line
@@ -909,10 +926,10 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if args
-            .iter()
-            .any(|arg| *arg == "--list" || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#))
-        {
+        if args.iter().any(|arg| {
+            matches!(*arg, "--list" | "--ignored")
+                || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#)
+        }) {
             continue;
         }
         let mut has_pkg = false;
@@ -994,10 +1011,10 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool 
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if args
-            .iter()
-            .any(|arg| *arg == "--list" || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#))
-        {
+        if args.iter().any(|arg| {
+            matches!(*arg, "--list" | "--ignored")
+                || (arg.contains(['\'', '"', '\\']) && *arg != r#""$@""#)
+        }) {
             continue;
         }
         let mut has_pkg = false;
@@ -2281,7 +2298,12 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             multi_dir.join("src/alpha.rs"),
-            "include!(\"alpha_test.rs\");\nfn main() {}\n",
+            "#[cfg(test)]\n#[cfg_attr(test, path = \"alpha_module.rs\")]\nmod checks;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join("src/alpha_module.rs"),
+            "include!(\"alpha_test.rs\");\n",
         )
         .unwrap();
         std::fs::write(
@@ -2313,7 +2335,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    cargo test -p multi-bin --bin alpha -- --ignored\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let err = check_fixture(root).expect_err(
