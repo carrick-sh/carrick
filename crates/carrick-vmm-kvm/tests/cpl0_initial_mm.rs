@@ -4370,10 +4370,16 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
     let live = lease
         .loaded_ring_owner_control(task)
         .expect("authenticate stopped live owner");
-    assert!(live.is_some(), "live root has an authenticated native owner");
+    assert!(
+        live.is_some(),
+        "live root has an authenticated native owner"
+    );
 
     let terminal = (0..32).find_map(|_| {
-        let exit = lease.fixture_run_loaded(task).expect("root retirement").exit;
+        let exit = lease
+            .fixture_run_loaded(task)
+            .expect("root retirement")
+            .exit;
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => lease
                 .service_physical_doorbell(task, &exit, |_, _| {})
@@ -4382,7 +4388,10 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
             other => panic!("unexpected exit during root retirement: {other:?}"),
         }
     });
-    assert!(terminal.is_some(), "root must retire through the real boundary");
+    assert!(
+        terminal.is_some(),
+        "root must retire through the real boundary"
+    );
     assert!(
         lease
             .loaded_ring_owner_control(task)
