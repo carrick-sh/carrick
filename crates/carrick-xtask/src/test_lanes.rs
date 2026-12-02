@@ -1409,6 +1409,20 @@ fn load_platform_closure(
                     .into(),
             ));
         }
+        // A shell terminal command before the second pass can make one half
+        // of the split shard unreachable even when both Cargo lines exist.
+        if unit_workspace.lines().any(|line| {
+            line.split('#')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|token| matches!(token, "exec" | "exit" | "return" | "break" | "continue"))
+        }) {
+            return Err(TestLanesError::Check(
+                "_test-unit-workspace contains a shell terminal command before both unit passes"
+                    .into(),
+            ));
+        }
         let mut macos_excluded = BTreeSet::new();
         let mut linux_full = false;
         let mut linux_skip_serial = false;
@@ -2947,6 +2961,27 @@ docker = "pending oracle"
         )
         .expect_err("a filtered nonserial half cannot complete the split shard");
         assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "exec cargo test $pkgs --lib --bins -- --skip serial_host\n    cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("an exec nonserial pass prevents the serial pass from running");
+        assert!(err.to_string().contains("shell terminal command"), "{err}");
 
         std::fs::write(
             root.join("justfile"),
