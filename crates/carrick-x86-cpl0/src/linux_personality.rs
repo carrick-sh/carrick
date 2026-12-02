@@ -505,7 +505,7 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
             carrick_syscall_abi::NativeNr(ordinal.raw()),
         )?;
         if frame.rax != carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
-            || !carrick_signal_core::is_native_restartable_syscall(canonical.raw())
+            || !carrick_signal_core::is_native_restartable_syscall(canonical)
         {
             return None;
         }

@@ -6250,10 +6250,11 @@ fn wait_for_kvm_host_wait(run_id: &str) {
             )
             .expect("parse KVM wait capture");
             let tasks = snapshot["degraded_kernel"]["tasks"].as_array();
-            let root = tasks.and_then(|tasks| tasks.iter().find(|task| {
-                task["diagnostic_name"] == "cpl0-prepared-launch"
-                    && task["lifecycle"] == "live"
-            }));
+            let root = tasks.and_then(|tasks| {
+                tasks.iter().find(|task| {
+                    task["diagnostic_name"] == "cpl0-prepared-launch" && task["lifecycle"] == "live"
+                })
+            });
             let thread = root.and_then(|task| {
                 task["threads"].as_array().and_then(|threads| {
                     threads.iter().find(|thread| {
@@ -6268,10 +6269,12 @@ fn wait_for_kvm_host_wait(run_id: &str) {
             let settled = thread.is_some_and(|thread| {
                 snapshot["scheduler_aux"]["executor_receipts"]
                     .as_array()
-                    .is_some_and(|receipts| receipts.iter().any(|receipt| {
-                        receipt["event"] == "SettledBlocked"
-                            && receipt["thread"] == thread["key"]
-                    }))
+                    .is_some_and(|receipts| {
+                        receipts.iter().any(|receipt| {
+                            receipt["event"] == "SettledBlocked"
+                                && receipt["thread"] == thread["key"]
+                        })
+                    })
             });
             if settled && snapshot["scheduler_aux"]["scheduler"][0]["waiters"] == 1 {
                 return;
@@ -6320,9 +6323,14 @@ fn signal_read_then_complete(
     // SAFETY: this test owns the live unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     if handler_before_byte {
-        assert!(poll_readable(stdout.as_raw_fd(), 5_000), "restart handler marker");
+        assert!(
+            poll_readable(stdout.as_raw_fd(), 5_000),
+            "restart handler marker"
+        );
         let mut handler = [0; 2];
-        stdout.read_exact(&mut handler).expect("read handler marker");
+        stdout
+            .read_exact(&mut handler)
+            .expect("read handler marker");
         assert_eq!(&handler, b"T\n");
     } else {
         assert!(
@@ -6355,7 +6363,11 @@ fn signal_read_then_complete(
     } else {
         &b"T\n"[..]
     };
-    assert_eq!((status.code(), rest.as_slice()), (Some(0), expected), "read signal completion run_id={run_id:?}; stderr: {stderr}");
+    assert_eq!(
+        (status.code(), rest.as_slice()),
+        (Some(0), expected),
+        "read signal completion run_id={run_id:?}; stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -6391,7 +6403,11 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     }
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("restart-host-term-read");
-    compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_RESTART_READ"]);
+    compile_assembly_with_flags(
+        "x86_signal_host_term_ring.S",
+        &elf,
+        &["-DBLOCK_RESTART_READ"],
+    );
     let mut native = std::process::Command::new(&elf);
     native.process_group(0);
     signal_read_then_complete(native, None, true);

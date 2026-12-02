@@ -1743,14 +1743,14 @@ impl CurrentTask {
         &self,
         ordinal: Option<carrick_guest_arch::NativeOrdinal>,
     ) {
-        let encoded = ordinal.and_then(|ordinal| ordinal.raw().checked_add(1)).unwrap_or(0);
+        let encoded = ordinal
+            .and_then(|ordinal| ordinal.raw().checked_add(1))
+            .unwrap_or(0);
         self.forwarded_interrupted_ordinal
             .store(encoded, Ordering::Release);
     }
 
-    pub fn take_forwarded_interrupted_ordinal(
-        &self,
-    ) -> Option<carrick_guest_arch::NativeOrdinal> {
+    pub fn take_forwarded_interrupted_ordinal(&self) -> Option<carrick_guest_arch::NativeOrdinal> {
         self.forwarded_interrupted_ordinal
             .swap(0, Ordering::AcqRel)
             .checked_sub(1)
@@ -7540,7 +7540,14 @@ mod layout_manifest {
             8
         );
         field!(CurrentTask, host_loaded, HostLoadedBinding, 128, 16, 8);
-        field!(CurrentTask, forwarded_interrupted_ordinal, AtomicU64, 144, 8, 8);
+        field!(
+            CurrentTask,
+            forwarded_interrupted_ordinal,
+            AtomicU64,
+            144,
+            8,
+            8
+        );
         field!(CurrentTask, _reserved, [u64; 13], 152, 104, 8);
     }
 

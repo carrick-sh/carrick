@@ -166,7 +166,9 @@ impl super::signal_delivery::SignalMachine<carrick_sched_core::Aarch64ParkedCont
 pub(crate) fn restart_forwarded_frame(frame: &mut TrapFrame) -> Option<bool> {
     if frame.esr != 0xfffe
         || frame.x[0] != carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
-        || !carrick_signal_core::is_native_restartable_syscall(frame.x[8])
+        || !carrick_signal_core::is_native_restartable_syscall(
+            carrick_syscall_abi::CanonicalNr::new(frame.x[8]),
+        )
     {
         return None;
     }
