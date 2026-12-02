@@ -67,6 +67,7 @@ vm_free = [
   "carrick-el1-abi::mm_portal::layout_manifest::mm_portal_slots (neutral executable-publication ownership move only: retained wire sizes, offsets, bounded single-flight acknowledgment and cancellation/reuse; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
   "carrick-el1-abi::image_layout_tests::enlarged_image_and_shared_arm_x86_regions_do_not_overlap",
   "carrick-mem::memory::stage1_tests::enlarged_el1_image_and_metadata_are_disjoint_from_guest_ram (owner-approved 2 MiB image reservation: shared ARM/CPL0 control, stack and metadata non-overlap plus ARM guest-RAM boundary permissions; existing semantic and runtime bindings remain required)",
+  "carrick-aarch64::sparse_materialization::tests::{anonymous_first_touch_never_allocates_a_block_of_padding,file_view_layout_is_one_host_mapping_with_semantic_delta}",
 ]
 embed = [
   "carrick-conformance-next::probes_shard_1::generic_probe_shard_1",
