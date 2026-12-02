@@ -487,7 +487,6 @@ impl<'a> IpcRegion<'a> {
         }
     }
 
-    /// Create an epoll object with an empty interest list. Host venue.
     /// Create a transient readiness-set epoll (`select`/`poll`), marked so
     /// [`Self::transient_epoll`] and [`Self::epoll_update_data`] reject guest epolls.
     pub fn create_transient_epoll<W: LockWait>(
@@ -516,6 +515,7 @@ impl<'a> IpcRegion<'a> {
         Some(TransientEpollHandle::new(handle))
     }
 
+    /// Create an epoll object with an empty interest list. Host venue.
     pub fn create_epoll<W: LockWait>(&self, wait: &W) -> Result<IpcObjectHandle, IpcError> {
         let (index, record) = self.pop_object()?;
         let guard = self.lock_fresh(index, record, wait)?;
