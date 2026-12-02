@@ -82,10 +82,10 @@ impl MappingSource<'_> {
                 )
             }
             Self::Alias(alias) => (
-                alias.physical_ipa,
-                alias.physical_size,
-                alias.physical_host_addr,
-                alias.owner_generation,
+                alias.physical_ipa(),
+                alias.physical_size(),
+                alias.physical_host_addr(),
+                alias.owner_generation(),
                 None,
             ),
         };

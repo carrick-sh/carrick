@@ -668,7 +668,7 @@ pub(crate) fn settle_one(
             |aliases| remove_rows_for_retired_stage2_projections(aliases, &retired),
         );
     }
-    register_shared_alias(AliasBacking {
+    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
         start: span.va,
         ipa: completion.new_ipa,
         host_addr: new_host_addr + old_offset as usize,
@@ -688,7 +688,7 @@ pub(crate) fn settle_one(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation,
-    });
+    }));
     let cow_length = carrick_hal::FrameLength::from_mapping_extent(
         std::num::NonZeroU64::new(CowArmedRanges::COMPOUND_SIZE)
             .ok_or_else(|| TrapError::Hypervisor("zero compound".to_owned()))?,

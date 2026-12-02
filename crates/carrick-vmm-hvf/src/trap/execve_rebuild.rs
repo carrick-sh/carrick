@@ -222,9 +222,11 @@ impl PendingExecStage2Cleanup {
                 let mut removed = cleanup.removed_aliases;
                 let mut preserved = cleanup.preserved_reused_aliases;
                 for expected in &self.predecessor_aliases {
-                    if let Some(current) =
-                        registry.find_by_key(expected.start, expected.ipa, expected.ownership_scope)
-                        && current != *expected
+                    if let Some(current) = registry.find_by_key(
+                        expected.start(),
+                        expected.ipa(),
+                        expected.ownership_scope(),
+                    ) && current != *expected
                     {
                         preserved.push(current);
                     }
@@ -886,10 +888,7 @@ fn install_prepared_exec_backing(
                 && let Some(replay_key) = extent.replay_key()
             {
                 mutate_external_alias_state(|registry| {
-                    let bucket = registry
-                        .by_scope
-                        .entry(AliasOwnershipScope::Global)
-                        .or_default();
+                    let bucket = registry.scope_bucket_entry(AliasOwnershipScope::Global);
                     bucket.replay.insert(replay_key);
                 });
             }
@@ -2109,7 +2108,7 @@ impl HvfVmState {
                 .into_iter()
                 .filter(|alias| {
                     alias_is_owned_by_process(
-                        alias.ownership_scope,
+                        alias.ownership_scope(),
                         predecessor_mm_root_slot,
                         self.container_root,
                     )

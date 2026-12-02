@@ -92,23 +92,23 @@ impl ThreadMappingDesc {
     }
 
     pub(crate) fn from_alias(alias: AliasBacking) -> Option<Self> {
-        let perms = carrick_aarch64::stage2::stage2_perms_from_bits(alias.perms)?;
+        let perms = carrick_aarch64::stage2::stage2_perms_from_bits(alias.perms())?;
         Some(Self {
-            start: alias.start,
-            ipa: alias.ipa,
-            end: alias.start.saturating_add(alias.size as u64),
-            host_addr: alias.host_addr as *mut u8,
-            size: alias.size,
-            physical_ipa: alias.physical_ipa,
-            physical_host_addr: alias.physical_host_addr as *mut u8,
-            physical_size: alias.physical_size,
+            start: alias.start(),
+            ipa: alias.ipa(),
+            end: alias.start().saturating_add(alias.size() as u64),
+            host_addr: alias.host_addr() as *mut u8,
+            size: alias.size(),
+            physical_ipa: alias.physical_ipa(),
+            physical_host_addr: alias.physical_host_addr() as *mut u8,
+            physical_size: alias.physical_size(),
             perms,
             is_dynamic_alias: true,
-            sharing: alias.sharing,
-            guest_writable: alias.guest_writable,
-            shared_key_base: alias.shared_key_base,
-            shared_key_offset: alias.shared_key_offset,
-            owner_generation: alias.owner_generation,
+            sharing: alias.sharing(),
+            guest_writable: alias.guest_writable(),
+            shared_key_base: alias.shared_key_base(),
+            shared_key_offset: alias.shared_key_offset(),
+            owner_generation: alias.owner_generation(),
             structural_owner: None,
         })
     }
@@ -118,17 +118,17 @@ impl ThreadMappingDesc {
         sources: &[Self],
     ) -> Option<Self> {
         let semantic_projection_is_exact = alias
-            .ipa
-            .checked_sub(alias.physical_ipa)
+            .ipa()
+            .checked_sub(alias.physical_ipa())
             .and_then(|offset| usize::try_from(offset).ok())
             .filter(|offset| {
                 offset
-                    .checked_add(alias.size)
-                    .is_some_and(|end| end <= alias.physical_size)
+                    .checked_add(alias.size())
+                    .is_some_and(|end| end <= alias.physical_size())
                     && alias
-                        .physical_host_addr
+                        .physical_host_addr()
                         .checked_add(*offset)
-                        .is_some_and(|host_addr| host_addr == alias.host_addr)
+                        .is_some_and(|host_addr| host_addr == alias.host_addr())
             })
             .is_some();
         let structural_owner = if semantic_projection_is_exact {
@@ -136,10 +136,10 @@ impl ThreadMappingDesc {
                 .iter()
                 .filter_map(|source| source.structural_owner.as_ref())
                 .find(|owner| {
-                    owner.ptr() as usize == alias.physical_host_addr
-                        && owner.physical_ipa == alias.physical_ipa
-                        && owner.physical_size == alias.physical_size
-                        && owner.epoch().raw() == alias.owner_generation
+                    owner.ptr() as usize == alias.physical_host_addr()
+                        && owner.physical_ipa == alias.physical_ipa()
+                        && owner.physical_size == alias.physical_size()
+                        && owner.epoch().raw() == alias.owner_generation()
                 })
                 .cloned()
         } else {

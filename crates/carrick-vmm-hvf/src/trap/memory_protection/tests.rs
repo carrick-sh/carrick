@@ -12,7 +12,7 @@ mod alias_remap_limiter_tests {
     #[test]
     fn exact_replay_marker_turns_a_sibling_race_into_success() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let backing = AliasBacking {
+        let backing = AliasBacking::from_parts(AliasBackingParts {
             start: 0x1000,
             ipa: crate::memory::LINUX_ALIAS_IPA_BASE + 0x7f00_0000,
             host_addr: 0x1234_0000,
@@ -28,13 +28,11 @@ mod alias_remap_limiter_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         let key = replay_mapping_key(backing);
         alias_registry()
             .lock()
-            .by_scope
-            .entry(backing.ownership_scope)
-            .or_default()
+            .scope_bucket_entry(backing.ownership_scope())
             .replay
             .insert(key);
 
@@ -43,7 +41,7 @@ mod alias_remap_limiter_tests {
         assert_eq!(result, 0);
         assert!(alias_registry().lock().contains_replay(&key));
 
-        forget_replay_extent(backing.ipa, backing.size);
+        forget_replay_extent(backing.ipa(), backing.size());
         assert!(!alias_registry().lock().contains_replay(&key));
     }
 
@@ -62,7 +60,7 @@ mod alias_remap_limiter_tests {
     #[test]
     fn alias_replacement_keeps_one_replay_identity_per_ipa() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let original = AliasBacking {
+        let original = AliasBacking::from_parts(AliasBackingParts {
             start: 0x1000,
             ipa: crate::memory::LINUX_ALIAS_IPA_BASE + 0x7e00_0000,
             host_addr: 0x1234_0000,
@@ -78,12 +76,12 @@ mod alias_remap_limiter_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
-        let replacement = AliasBacking {
+        });
+        let replacement = AliasBacking::from_parts(AliasBackingParts {
             host_addr: 0x5678_0000,
             physical_host_addr: 0x5678_0000,
-            ..original
-        };
+            ..original.parts()
+        });
         register_shared_alias(original);
         register_shared_alias(replacement);
 
@@ -94,15 +92,15 @@ mod alias_remap_limiter_tests {
             registry
                 .all_replay_mappings()
                 .iter()
-                .filter(|(ipa, _, _, _, _)| *ipa == original.ipa)
+                .filter(|(ipa, _, _, _, _)| *ipa == original.ipa())
                 .count(),
             1
         );
         drop(registry);
-        forget_replay_extent(original.ipa, original.size);
+        forget_replay_extent(original.ipa(), original.size());
         alias_registry()
             .lock()
-            .retain(|alias| alias.ipa != original.ipa);
+            .retain(|alias| alias.ipa() != original.ipa());
     }
 
     #[test]
@@ -507,7 +505,7 @@ mod alias_registry_tests {
         let ipa = requested;
         assert_eq!(ipa, requested);
 
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: 0x1400_0000_0000,
             ipa,
             host_addr: 0x1000,
@@ -526,7 +524,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         assert_eq!(
             missing_process_aliases(
                 &std::collections::HashSet::new(),
@@ -561,22 +559,24 @@ mod alias_registry_tests {
             base: 0x9000_0000 + index * 0x20_0000,
             size: 0x20_0000,
         };
-        let row = |owner: u64, page: u64, wide: bool| AliasBacking {
-            start: 0x4000_0000 + page * 0x4000,
-            ipa: crate::memory::LINUX_ALIAS_IPA_BASE + page * 0x4000,
-            host_addr: 0x1000_0000 + (page as usize) * 0x4000,
-            size: if wide { 0x8000 } else { HVF_PAGE_SIZE as usize },
-            physical_ipa: crate::memory::LINUX_ALIAS_IPA_BASE + (page / 4) * 0x10000,
-            physical_host_addr: 0x1000_0000 + (page as usize / 4) * 0x10000,
-            physical_size: 0x10000,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: scope(owner),
-            inventory_backing: InventoryBackingIdentity::Private(owner),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: 0,
+        let row = |owner: u64, page: u64, wide: bool| {
+            AliasBacking::from_parts(AliasBackingParts {
+                start: 0x4000_0000 + page * 0x4000,
+                ipa: crate::memory::LINUX_ALIAS_IPA_BASE + page * 0x4000,
+                host_addr: 0x1000_0000 + (page as usize) * 0x4000,
+                size: if wide { 0x8000 } else { HVF_PAGE_SIZE as usize },
+                physical_ipa: crate::memory::LINUX_ALIAS_IPA_BASE + (page / 4) * 0x10000,
+                physical_host_addr: 0x1000_0000 + (page as usize / 4) * 0x10000,
+                physical_size: 0x10000,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: scope(owner),
+                inventory_backing: InventoryBackingIdentity::Private(owner),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            })
         };
         let mut registry = AliasRegistry::default();
         for owner in 0..12 {
@@ -586,26 +586,29 @@ mod alias_registry_tests {
         }
         let retired = registry.retire_scope(scope(5));
         assert_eq!(retired.len(), 64);
-        assert_eq!(registry.rows, 11 * 64);
+        assert_eq!(registry.len(), 11 * 64);
         let mut rebuilt = registry.clone();
         rebuilt.reindex();
-        assert_eq!(registry.va_classes, rebuilt.va_classes);
-        assert_eq!(registry.ipa_classes, rebuilt.ipa_classes);
-        assert_eq!(registry.va_classes_by_scope, rebuilt.va_classes_by_scope);
+        assert_eq!(registry.va_classes(), rebuilt.va_classes());
+        assert_eq!(registry.ipa_classes(), rebuilt.ipa_classes());
         assert_eq!(
-            registry.physical_classes_by_scope,
-            rebuilt.physical_classes_by_scope
-        );
-        assert_eq!(registry.by_physical_start, rebuilt.by_physical_start);
-        assert_eq!(
-            registry.by_scope_physical_start,
-            rebuilt.by_scope_physical_start
+            registry.va_classes_by_scope(),
+            rebuilt.va_classes_by_scope()
         );
         assert_eq!(
-            registry.physical_size_counts_by_scope,
-            rebuilt.physical_size_counts_by_scope
+            registry.physical_classes_by_scope(),
+            rebuilt.physical_classes_by_scope()
         );
-        assert!(!registry.va_classes_by_scope.contains_key(&scope(5)));
+        assert_eq!(registry.by_physical_start(), rebuilt.by_physical_start());
+        assert_eq!(
+            registry.by_scope_physical_start(),
+            rebuilt.by_scope_physical_start()
+        );
+        assert_eq!(
+            registry.physical_size_counts_by_scope(),
+            rebuilt.physical_size_counts_by_scope()
+        );
+        assert!(!registry.va_classes_by_scope().contains_key(&scope(5)));
     }
 
     #[test]
@@ -667,7 +670,7 @@ mod alias_registry_tests {
         );
         let frame_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x20_0000;
         let alias = rebind_inherited_alias_to_process(
-            AliasBacking {
+            AliasBacking::from_parts(AliasBackingParts {
                 start: 0x1382_8ed0_0000,
                 ipa: frame_ipa,
                 host_addr: 0x1000,
@@ -686,7 +689,7 @@ mod alias_registry_tests {
                 shared_key_base: None,
                 shared_key_offset: 0,
                 owner_generation: 0,
-            },
+            }),
             child_root_slot,
         );
 
@@ -708,22 +711,22 @@ mod alias_registry_tests {
                 Some(child_root_slot),
                 ContainerRootToken::ROOT,
             )[0]
-            .inventory_backing,
+            .inventory_backing(),
             InventoryBackingIdentity::SharedAnon(42),
             "scope rebinding must not mint a new backing identity",
         );
         let frame =
             carrick_hal::FrameId::from_kernel_allocation(std::num::NonZeroU64::new(9101).unwrap());
         let inventory = std::collections::BTreeMap::from([(
-            (alias.physical_ipa, alias.physical_size as u64),
+            (alias.physical_ipa(), alias.physical_size() as u64),
             super::InventoryExtent {
                 frame,
                 mapping: carrick_hal::MappingId::from_kernel_allocation(
                     std::num::NonZeroU64::new(9102).unwrap(),
                 ),
-                backing: alias.inventory_backing,
-                stage2_base: alias.physical_ipa,
-                stage2_length: alias.physical_size as u64,
+                backing: alias.inventory_backing(),
+                stage2_base: alias.physical_ipa(),
+                stage2_length: alias.physical_size() as u64,
                 stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
@@ -733,7 +736,7 @@ mod alias_registry_tests {
             .expect("grandchild retains exact inherited mapping")
             .1;
         assert_eq!(grandchild_extent.frame, frame);
-        assert_eq!(grandchild_extent.backing, alias.inventory_backing);
+        assert_eq!(grandchild_extent.backing, alias.inventory_backing());
 
         let grandchild_alias = rebind_inherited_alias_to_process(alias, grandchild_root_slot);
         assert_eq!(
@@ -743,8 +746,8 @@ mod alias_registry_tests {
                 Some(grandchild_root_slot),
                 ContainerRootToken::ROOT,
             )[0]
-            .inventory_backing,
-            alias.inventory_backing,
+            .inventory_backing(),
+            alias.inventory_backing(),
             "grandchild publication must retain the inherited frame identity",
         );
         assert!(
@@ -764,7 +767,7 @@ mod alias_registry_tests {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let va = 0x1383_0000_0000;
         let ipa = carrick_mem::memory::LINUX_ALIAS_IPA_BASE + 0x7d00_0000;
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa,
             host_addr: 0x1234_0000,
@@ -788,7 +791,7 @@ mod alias_registry_tests {
             }),
             shared_key_offset: 0x8000,
             owner_generation: 0,
-        };
+        });
         let retained = std::collections::BTreeSet::new();
         assert!(
             retired_alias_disarm_spans(
@@ -829,24 +832,32 @@ mod alias_registry_tests {
         let mut fragments: Vec<AliasBacking> = alias_registry()
             .lock()
             .iter()
-            .filter(|entry| entry.start >= va && entry.start < va + 0xc000)
+            .filter(|entry| entry.start() >= va && entry.start() < va + 0xc000)
             .copied()
             .collect();
-        fragments.sort_by_key(|entry| entry.start);
+        fragments.sort_by_key(|entry| entry.start());
 
         assert_eq!(fragments.len(), 2);
         assert_eq!(
-            (fragments[0].start, fragments[0].ipa, fragments[0].size),
+            (
+                fragments[0].start(),
+                fragments[0].ipa(),
+                fragments[0].size()
+            ),
             (va, ipa, 0x4000)
         );
         assert_eq!(
-            (fragments[1].start, fragments[1].ipa, fragments[1].size),
+            (
+                fragments[1].start(),
+                fragments[1].ipa(),
+                fragments[1].size()
+            ),
             (va + 0x8000, ipa + 0x8000, 0x4000),
         );
-        assert_eq!(fragments[1].host_addr, alias.host_addr + 0x8000);
+        assert_eq!(fragments[1].host_addr(), alias.host_addr() + 0x8000);
         assert_eq!(
-            fragments[1].shared_key_offset,
-            alias.shared_key_offset + 0x8000
+            fragments[1].shared_key_offset(),
+            alias.shared_key_offset() + 0x8000
         );
 
         let physical_extent = super::InventoryExtent {
@@ -856,13 +867,13 @@ mod alias_registry_tests {
             mapping: carrick_hal::MappingId::from_kernel_allocation(
                 std::num::NonZeroU64::new(9002).unwrap(),
             ),
-            backing: alias.inventory_backing,
-            stage2_base: alias.physical_ipa,
-            stage2_length: alias.physical_size as u64,
+            backing: alias.inventory_backing(),
+            stage2_base: alias.physical_ipa(),
+            stage2_length: alias.physical_size() as u64,
             stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
         };
         let inventory = std::collections::BTreeMap::from([(
-            (alias.physical_ipa, alias.physical_size as u64),
+            (alias.physical_ipa(), alias.physical_size() as u64),
             physical_extent,
         )]);
         for fragment in fragments {
@@ -902,7 +913,7 @@ mod alias_registry_tests {
         // still-live 16 KiB private frame. The first page is the remaining
         // semantic owner; the invalid second leaf retains its output IPA for
         // low-arena same-VA reuse.
-        let prefix = AliasBacking {
+        let prefix = AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa: physical_ipa,
             host_addr: 0x4234_0000,
@@ -918,7 +929,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         let mut registry = AliasRegistry::default();
         registry.extend([prefix]);
 
@@ -931,11 +942,11 @@ mod alias_registry_tests {
             ContainerRootToken::ROOT,
         )
         .expect("reused Linux page must regain semantic lifetime ownership");
-        assert_eq!(reused.start, va + 0x1000);
-        assert_eq!(reused.ipa, physical_ipa + 0x1000);
-        assert_eq!(reused.host_addr, prefix.physical_host_addr + 0x1000);
-        assert_eq!(reused.size, 0x1000);
-        assert_eq!(reused.physical_ipa, physical_ipa);
+        assert_eq!(reused.start(), va + 0x1000);
+        assert_eq!(reused.ipa(), physical_ipa + 0x1000);
+        assert_eq!(reused.host_addr(), prefix.physical_host_addr() + 0x1000);
+        assert_eq!(reused.size(), 0x1000);
+        assert_eq!(reused.physical_ipa(), physical_ipa);
         registry.push(reused);
 
         assert!(
@@ -968,7 +979,7 @@ mod alias_registry_tests {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let va = 0x1383_1000_0000;
         let ipa = carrick_mem::memory::LINUX_ALIAS_IPA_BASE + 0x7c00_0000;
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa,
             host_addr: 0x2234_0000,
@@ -984,35 +995,35 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         register_shared_alias(alias);
         unregister_alias(va, 0x4000, None, ContainerRootToken::ROOT);
         let fragment = alias_registry()
             .lock()
             .iter()
-            .find(|entry| entry.start == va + 0x4000)
+            .find(|entry| entry.start() == va + 0x4000)
             .copied()
             .expect("suffix fragment");
         assert_eq!(
-            (fragment.ipa, fragment.host_addr, fragment.size),
-            (ipa + 0x4000, alias.host_addr + 0x4000, 0x8000)
+            (fragment.ipa(), fragment.host_addr(), fragment.size()),
+            (ipa + 0x4000, alias.host_addr() + 0x4000, 0x8000)
         );
         assert_eq!(
-            (fragment.physical_ipa, fragment.physical_size),
+            (fragment.physical_ipa(), fragment.physical_size()),
             (ipa, 0xc000)
         );
         let frame =
             carrick_hal::FrameId::from_kernel_allocation(std::num::NonZeroU64::new(9011).unwrap());
         let inventory = std::collections::BTreeMap::from([(
-            (alias.physical_ipa, alias.physical_size as u64),
+            (alias.physical_ipa(), alias.physical_size() as u64),
             super::InventoryExtent {
                 frame,
                 mapping: carrick_hal::MappingId::from_kernel_allocation(
                     std::num::NonZeroU64::new(9012).unwrap(),
                 ),
-                backing: alias.inventory_backing,
-                stage2_base: alias.physical_ipa,
-                stage2_length: alias.physical_size as u64,
+                backing: alias.inventory_backing(),
+                stage2_base: alias.physical_ipa(),
+                stage2_length: alias.physical_size() as u64,
                 stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
@@ -1036,7 +1047,7 @@ mod alias_registry_tests {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let va = 0x1383_2000_0000;
         let ipa = carrick_mem::memory::LINUX_ALIAS_IPA_BASE + 0x7b00_0000;
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa,
             host_addr: 0x3234_0000,
@@ -1052,35 +1063,35 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         register_shared_alias(alias);
         unregister_alias(va + 0x8000, 0x4000, None, ContainerRootToken::ROOT);
         let fragment = alias_registry()
             .lock()
             .iter()
-            .find(|entry| entry.start == va)
+            .find(|entry| entry.start() == va)
             .copied()
             .expect("prefix fragment");
         assert_eq!(
-            (fragment.ipa, fragment.host_addr, fragment.size),
-            (ipa, alias.host_addr, 0x8000)
+            (fragment.ipa(), fragment.host_addr(), fragment.size()),
+            (ipa, alias.host_addr(), 0x8000)
         );
         assert_eq!(
-            (fragment.physical_ipa, fragment.physical_size),
+            (fragment.physical_ipa(), fragment.physical_size()),
             (ipa, 0xc000)
         );
         let frame =
             carrick_hal::FrameId::from_kernel_allocation(std::num::NonZeroU64::new(9021).unwrap());
         let inventory = std::collections::BTreeMap::from([(
-            (alias.physical_ipa, alias.physical_size as u64),
+            (alias.physical_ipa(), alias.physical_size() as u64),
             super::InventoryExtent {
                 frame,
                 mapping: carrick_hal::MappingId::from_kernel_allocation(
                     std::num::NonZeroU64::new(9022).unwrap(),
                 ),
-                backing: alias.inventory_backing,
-                stage2_base: alias.physical_ipa,
-                stage2_length: alias.physical_size as u64,
+                backing: alias.inventory_backing(),
+                stage2_base: alias.physical_ipa(),
+                stage2_length: alias.physical_size() as u64,
                 stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
@@ -1137,7 +1148,7 @@ mod alias_registry_tests {
             desc.physical_size, physical_size,
             "the whole HVF granule remains the replay/lifetime extent"
         );
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: desc.start,
             ipa: desc.ipa,
             host_addr: desc.host_addr as usize,
@@ -1153,14 +1164,14 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         register_shared_alias(alias);
 
         unregister_alias(va, guest_size, None, ContainerRootToken::ROOT);
         let fragments: Vec<AliasBacking> = alias_registry()
             .lock()
             .iter()
-            .filter(|entry| entry.physical_ipa == ipa)
+            .filter(|entry| entry.physical_ipa() == ipa)
             .copied()
             .collect();
         let padding_replay_candidate = lookup_shared_alias(ipa + guest_size as u64);
@@ -1173,7 +1184,7 @@ mod alias_registry_tests {
 
         alias_registry()
             .lock()
-            .retain(|entry| entry.physical_ipa != ipa);
+            .retain(|entry| entry.physical_ipa() != ipa);
         forget_replay_extent(ipa, physical_size);
 
         assert!(
@@ -1220,7 +1231,7 @@ mod alias_registry_tests {
             shared_key_offset: 0,
             owner_generation,
         };
-        let live_alias = AliasBacking {
+        let live_alias = AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa: live_ipa,
             host_addr: 0x3000,
@@ -1239,7 +1250,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 7,
-        };
+        });
 
         assert!(
             !mapping_is_current_for_process_fork_test(
@@ -1320,7 +1331,7 @@ mod alias_registry_tests {
             shared_key_offset: 0,
             owner_generation: generation,
         };
-        let exact = AliasBacking {
+        let exact = AliasBacking::from_parts(AliasBackingParts {
             start,
             ipa,
             host_addr: host,
@@ -1339,13 +1350,13 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: generation,
-        };
-        let overlay = AliasBacking {
+        });
+        let overlay = AliasBacking::from_parts(AliasBackingParts {
             start: start + 0x1000,
             host_addr: host + 0x1000,
             size: 0x1000,
-            ..exact
-        };
+            ..exact.parts()
+        });
         let aliases = [exact, overlay];
         let current = current_process_alias_keys(
             &[local],
@@ -1376,22 +1387,24 @@ mod alias_registry_tests {
         let local_ipa = root_slot.0 + 0x20_0000;
         let sibling_ipa = root_slot.0 + 0x40_0000;
         let foreign_ipa = root_slot.0 + root_slot.1 + 0x20_0000;
-        let alias = |ipa, ownership_scope| AliasBacking {
-            start: 0x1400_0000_0000 + ipa,
-            ipa,
-            host_addr: 0x1000,
-            size: 0x4000,
-            physical_ipa: ipa,
-            physical_host_addr: 0x1000,
-            physical_size: 0x4000,
-            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope,
-            inventory_backing: InventoryBackingIdentity::Private(ipa),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: 0,
+        let alias = |ipa, ownership_scope| {
+            AliasBacking::from_parts(AliasBackingParts {
+                start: 0x1400_0000_0000 + ipa,
+                ipa,
+                host_addr: 0x1000,
+                size: 0x4000,
+                physical_ipa: ipa,
+                physical_host_addr: 0x1000,
+                physical_size: 0x4000,
+                perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope,
+                inventory_backing: InventoryBackingIdentity::Private(ipa),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            })
         };
         let local_scope = AliasOwnershipScope::MmRootSlot {
             base: root_slot.0,
@@ -1418,7 +1431,7 @@ mod alias_registry_tests {
         );
 
         assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].ipa, sibling_ipa);
+        assert_eq!(missing[0].ipa(), sibling_ipa);
     }
 
     #[test]
@@ -1447,7 +1460,7 @@ mod alias_registry_tests {
             shared_key_offset: 0,
             owner_generation: 0,
         };
-        let live_fragment = AliasBacking {
+        let live_fragment = AliasBacking::from_parts(AliasBackingParts {
             start: va + 0x2000,
             ipa: ipa + 0x2000,
             host_addr: 0x4000,
@@ -1466,7 +1479,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
         let aliases = [live_fragment];
 
         let current = current_process_alias_keys(
@@ -1502,7 +1515,7 @@ mod alias_registry_tests {
             2 * 1024 * 1024,
         );
 
-        let alias_c1_root = AliasBacking {
+        let alias_c1_root = AliasBacking::from_parts(AliasBackingParts {
             start: 0x1000_0000,
             ipa: 0x2000_0000,
             host_addr: 0x3000_0000,
@@ -1518,9 +1531,9 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
 
-        let alias_c2_root = AliasBacking {
+        let alias_c2_root = AliasBacking::from_parts(AliasBackingParts {
             start: 0x1000_0000,
             ipa: 0x2000_4000,
             host_addr: 0x3000_4000,
@@ -1536,7 +1549,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
 
         let aliases = [alias_c1_root, alias_c2_root];
 
@@ -1548,7 +1561,7 @@ mod alias_registry_tests {
             container_1,
         );
         assert_eq!(c1_root_missing.len(), 1);
-        assert_eq!(c1_root_missing[0].ipa, alias_c1_root.ipa);
+        assert_eq!(c1_root_missing[0].ipa(), alias_c1_root.ipa());
 
         // Container 2 root process looking for aliases (None root_slot)
         let c2_root_missing = missing_process_aliases(
@@ -1558,7 +1571,7 @@ mod alias_registry_tests {
             container_2,
         );
         assert_eq!(c2_root_missing.len(), 1);
-        assert_eq!(c2_root_missing[0].ipa, alias_c2_root.ipa);
+        assert_eq!(c2_root_missing[0].ipa(), alias_c2_root.ipa());
 
         // Neither container sees the other's root alias when acting as child process
         assert!(
@@ -1588,8 +1601,8 @@ mod alias_registry_tests {
         assert_eq!(
             retired,
             std::collections::BTreeSet::from([(
-                alias_c1_root.physical_ipa,
-                alias_c1_root.physical_size as u64
+                alias_c1_root.physical_ipa(),
+                alias_c1_root.physical_size() as u64
             )])
         );
         assert_eq!(
@@ -1612,7 +1625,7 @@ mod alias_registry_tests {
         let host_buf = vec![0u8; 0x4000];
         let host_ptr = host_buf.as_ptr() as usize;
 
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: mmap_va,
             ipa: mmap_ipa,
             host_addr: host_ptr,
@@ -1631,7 +1644,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 0,
-        };
+        });
 
         alias_registry().lock().push(alias);
 
@@ -1649,7 +1662,7 @@ mod alias_registry_tests {
             "child task must find physical COW source for rebound alias"
         );
 
-        alias_registry().lock().retain(|a| a.start != mmap_va);
+        alias_registry().lock().retain(|a| a.start() != mmap_va);
     }
 
     #[test]
@@ -1885,33 +1898,33 @@ mod alias_registry_tests {
             registry.rebuild_scope_rows(scope, |rows| {
                 let mut replacement = Vec::with_capacity(rows.len().saturating_add(1));
                 for (seq, entry) in rows {
-                    let entry_end = entry.start.saturating_add(entry.size as u64);
-                    if entry_end <= va || entry.start >= end {
+                    let entry_end = entry.start().saturating_add(entry.size() as u64);
+                    if entry_end <= va || entry.start() >= end {
                         replacement.push((seq, entry));
                         continue;
                     }
-                    candidates.insert((entry.physical_ipa, entry.physical_size as u64));
-                    if entry.start < va {
+                    candidates.insert((entry.physical_ipa(), entry.physical_size() as u64));
+                    if entry.start() < va {
                         replacement.push((
                             seq,
-                            AliasBacking {
-                                size: usize::try_from(va - entry.start).unwrap_or_default(),
-                                ..entry
-                            },
+                            AliasBacking::from_parts(AliasBackingParts {
+                                size: usize::try_from(va - entry.start()).unwrap_or_default(),
+                                ..entry.parts()
+                            }),
                         ));
                     }
                     if entry_end > end {
-                        let delta = end.saturating_sub(entry.start);
+                        let delta = end.saturating_sub(entry.start());
                         replacement.push((
                             seq,
-                            AliasBacking {
+                            AliasBacking::from_parts(AliasBackingParts {
                                 start: end,
-                                ipa: entry.ipa.saturating_add(delta),
-                                host_addr: entry.host_addr.saturating_add(delta as usize),
+                                ipa: entry.ipa().saturating_add(delta),
+                                host_addr: entry.host_addr().saturating_add(delta as usize),
                                 size: usize::try_from(entry_end - end).unwrap_or_default(),
-                                shared_key_offset: entry.shared_key_offset.saturating_add(delta),
-                                ..entry
-                            },
+                                shared_key_offset: entry.shared_key_offset().saturating_add(delta),
+                                ..entry.parts()
+                            }),
                         ));
                     }
                 }
@@ -1922,7 +1935,7 @@ mod alias_registry_tests {
         for scope in scopes {
             let rows = registry.scope_rows(scope);
             for (_, entry) in rows {
-                retained_extents.insert((entry.physical_ipa, entry.physical_size as u64));
+                retained_extents.insert((entry.physical_ipa(), entry.physical_size() as u64));
             }
         }
         candidates.retain(|extent| !retained_extents.contains(extent));
@@ -1936,17 +1949,17 @@ mod alias_registry_tests {
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
     ) -> (std::collections::BTreeSet<(u64, u64)>, Vec<CowArmedSpan>) {
-        let mut visible = AliasRegistry {
-            next_seq: registry.next_seq,
-            ..AliasRegistry::default()
-        };
-        for scope in AliasRegistry::process_visible_scopes(mm_root_slot, container_root) {
-            if let Some(bucket) = registry.by_scope.get(&scope) {
-                visible.rows = visible.rows.saturating_add(bucket.rows.len());
-                visible.by_scope.insert(scope, bucket.clone());
-            }
-        }
-        visible.reindex();
+        let visible = AliasRegistry::from_scope_buckets(
+            registry.next_seq(),
+            AliasRegistry::process_visible_scopes(mm_root_slot, container_root)
+                .into_iter()
+                .filter_map(|scope| {
+                    registry
+                        .by_scope()
+                        .get(&scope)
+                        .map(|bucket| (scope, bucket.clone()))
+                }),
+        );
         let registry_before = visible.ordered();
         let mut planned = visible.clone();
         let planned_leases =
@@ -1969,7 +1982,7 @@ mod alias_registry_tests {
         physical_size: usize,
         scope: AliasOwnershipScope,
     ) -> AliasBacking {
-        AliasBacking {
+        AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa: physical_ipa,
             host_addr: 0x4000_0000 + va as usize,
@@ -1985,7 +1998,7 @@ mod alias_registry_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 1,
-        }
+        })
     }
 
     /// The 2026-09-30 `hvpatch::host_alias` carrier fatal's transaction
@@ -2006,9 +2019,9 @@ mod alias_registry_tests {
         let (x, y) = (0x9000_0000_u64, 0x9001_0000_u64);
         let planned_row = make_test_alias(0x1000_4000, 0x4000, y, 0x4000, scope);
         let mut live_row = make_test_alias(0x1000_8000, 0x4000, x, 0x4000, scope);
-        live_row.owner_generation = 2125;
+        live_row.set_owner_generation(2125);
         let mut co_holder = make_test_alias(0x2000_0000, 0x2000, x, 0x4000, scope);
-        co_holder.owner_generation = 2125;
+        co_holder.set_owner_generation(2125);
         let mut registry = AliasRegistry::default();
         for alias in [planned_row, live_row, co_holder] {
             registry.push(alias);
@@ -2093,11 +2106,11 @@ mod alias_registry_tests {
         let scope = AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT);
         let x = 0x9000_0000_u64;
         let mut live_row = make_test_alias(0x1000_8000, 0x4000, x, 0x4000, scope);
-        live_row.owner_generation = 2125;
+        live_row.set_owner_generation(2125);
         let mut stale_row = make_test_alias(0x2000_0000, 0x2000, x, 0x4000, scope);
-        stale_row.owner_generation = 1788;
+        stale_row.set_owner_generation(1788);
         let mut same_incarnation = make_test_alias(0x3000_0000, 0x1000, x, 0x4000, scope);
-        same_incarnation.owner_generation = 2125;
+        same_incarnation.set_owner_generation(2125);
         let mut registry = AliasRegistry::default();
         registry.push(live_row);
         registry.push(stale_row);
@@ -2155,13 +2168,13 @@ mod alias_registry_tests {
         };
         let x = 0x9000_0000_u64;
         let mut child_row = make_test_alias(0x6000_8000, 0x4000, x, 0x4000, child);
-        child_row.owner_generation = 1788;
+        child_row.set_owner_generation(1788);
         let mut parent_shadow = make_test_alias(0x6000_8000, 0x2000, x, 0x4000, parent);
-        parent_shadow.owner_generation = 1788;
+        parent_shadow.set_owner_generation(1788);
         // The parent's live successor incarnation of the same IPA, and an
         // unrelated live row: neither may be touched.
         let mut parent_successor = make_test_alias(0x7000_0000, 0x4000, x, 0x4000, parent);
-        parent_successor.owner_generation = 2125;
+        parent_successor.set_owner_generation(2125);
         let parent_other = make_test_alias(0x6000_c000, 0x4000, 0x9001_0000, 0x4000, parent);
         let mut registry = AliasRegistry::default();
         for alias in [child_row, parent_shadow, parent_successor, parent_other] {
@@ -2176,14 +2189,14 @@ mod alias_registry_tests {
                 physical_ipa: x,
                 physical_length: 0x4000,
                 owner: hvf_seal(InventoryStage2OwnerIdentity {
-                    host_addr: child_row.physical_host_addr,
+                    host_addr: child_row.physical_host_addr(),
                     generation: 1788,
                 }),
             }],
             |_| true,
         );
         let mut left: Vec<_> = registry.iter().copied().collect();
-        left.sort_by_key(|alias| alias.start);
+        left.sort_by_key(|alias| alias.start());
         assert_eq!(left, vec![parent_other, parent_successor]);
         assert_eq!(cleanup.removed_aliases, vec![parent_shadow]);
     }
@@ -2273,7 +2286,7 @@ mod alias_registry_tests {
                         |_| true
                     )
                     .iter()
-                    .any(|alias| alias.physical_ipa == ipa)
+                    .any(|alias| alias.physical_ipa() == ipa)
             );
             assert!(
                 registry
@@ -2284,7 +2297,7 @@ mod alias_registry_tests {
                         |_| true
                     )
                     .iter()
-                    .any(|alias| alias.physical_ipa == ipa)
+                    .any(|alias| alias.physical_ipa() == ipa)
             );
         }
     }
@@ -2471,24 +2484,24 @@ mod alias_registry_tests {
             registry.overlapping_process_aliases(va, len, mm_root_slot, container_root);
         let touched: std::collections::BTreeSet<AliasOwnershipScope> = overlapping
             .iter()
-            .map(|(_, entry)| entry.ownership_scope)
+            .map(|(_, entry)| entry.ownership_scope())
             .collect();
         let mut out = Vec::new();
         for scope in touched {
-            let Some(bucket) = registry.by_scope.get(&scope) else {
+            let Some(bucket) = registry.by_scope().get(&scope) else {
                 continue;
             };
-            let rows = &bucket.rows;
+            let rows = &bucket.rows();
             let mut scan = Vec::new();
             for (pos, &(seq, alias)) in rows.iter().enumerate() {
-                let entry_end = alias.start.saturating_add(alias.size as u64);
-                if entry_end > va && alias.start < end {
+                let entry_end = alias.start().saturating_add(alias.size() as u64);
+                if entry_end > va && alias.start() < end {
                     scan.push((pos, seq, alias));
                 }
             }
             let mut window = Vec::new();
             for &(seq, alias) in &overlapping {
-                if alias.ownership_scope != scope {
+                if alias.ownership_scope() != scope {
                     continue;
                 }
                 if let Some(pos) = AliasRegistry::bucket_position_in(rows, seq, &alias, None) {
@@ -2503,15 +2516,15 @@ mod alias_registry_tests {
 
     fn describe_registry(registry: &AliasRegistry) -> String {
         let mut out = String::new();
-        for (scope, bucket) in &registry.by_scope {
+        for (scope, bucket) in registry.by_scope() {
             out.push_str(&format!("  scope {scope:?}\n"));
-            for (pos, (seq, alias)) in bucket.rows.iter().enumerate() {
+            for (pos, (seq, alias)) in bucket.rows().iter().enumerate() {
                 out.push_str(&format!(
                     "    [{pos}] seq={seq} va={:#x}..{:#x} phys={:#x}+{:#x}\n",
-                    alias.start,
-                    alias.start + alias.size as u64,
-                    alias.physical_ipa,
-                    alias.physical_size,
+                    alias.start(),
+                    alias.start() + alias.size() as u64,
+                    alias.physical_ipa(),
+                    alias.physical_size(),
                 ));
             }
         }
@@ -2611,8 +2624,8 @@ mod alias_registry_tests {
                     // directly: an unsorted bucket does not make
                     // `bucket_position_in` slower, it makes it answer "absent"
                     // for a row that is present.
-                    for (scope, bucket) in &subject.by_scope {
-                        let rows = &bucket.rows;
+                    for (scope, bucket) in subject.by_scope() {
+                        let rows = &bucket.rows();
                         if !rows.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
                             failures.push((
                                 rows.len(),
@@ -2983,7 +2996,7 @@ mod alias_registry_tests {
 #[test]
 fn retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let template = AliasBacking {
+    let template = AliasBacking::from_parts(AliasBackingParts {
         start: 0x1000_0000,
         ipa: 0x2000_0000,
         host_addr: 0x3000_0000,
@@ -2999,27 +3012,27 @@ fn retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows() {
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: 0,
-    };
+    });
     for scale in [1, 8, 32, 128] {
         let mut registry = AliasRegistry::default();
         for index in 0..scale {
             let mut unrelated = template;
-            unrelated.size = 0x1000 << (index % 8);
-            unrelated.ipa += 0x1000 * (index as u64 + 1);
+            unrelated.set_size(0x1000 << (index % 8));
+            unrelated.set_ipa(unrelated.ipa() + 0x1000 * (index as u64 + 1));
             registry.push(unrelated);
         }
         let mut owner = template;
-        owner.size = 0x100_0000;
+        owner.set_size(0x100_0000);
         registry.push(owner);
         let mut examined = 0;
         assert!(registry.any_process_va_window_row(
-            template.start,
-            template.start + 1,
+            template.start(),
+            template.start() + 1,
             None,
             ContainerRootToken::ROOT,
             |alias| {
                 examined += 1;
-                alias.ipa == owner.ipa && alias.size == owner.size
+                alias.ipa() == owner.ipa() && alias.size() == owner.size()
             }
         ));
         assert_eq!(
@@ -3029,18 +3042,18 @@ fn retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows() {
         // Existence semantics remain identical to the original candidate query,
         // including rejected broad candidates, absent matches and empty windows.
         for offset in [0, 1, 0x1000, 0x10_0000, 0x100_0000] {
-            for wanted in [template.ipa, template.ipa + 0x1000, u64::MAX] {
-                let start = template.start + offset;
-                let expected = registry
-                    .va_window_rows(start, start + 1)
-                    .any(|(_, a)| a.ipa == wanted && start < a.start.saturating_add(a.size as u64));
+            for wanted in [template.ipa(), template.ipa() + 0x1000, u64::MAX] {
+                let start = template.start() + offset;
+                let expected = registry.va_window_rows(start, start + 1).any(|(_, a)| {
+                    a.ipa() == wanted && start < a.start().saturating_add(a.size() as u64)
+                });
                 assert_eq!(
                     registry.any_process_va_window_row(
                         start,
                         start + 1,
                         None,
                         ContainerRootToken::ROOT,
-                        |a| a.ipa == wanted && start < a.start.saturating_add(a.size as u64)
+                        |a| a.ipa() == wanted && start < a.start().saturating_add(a.size() as u64)
                     ),
                     expected
                 );

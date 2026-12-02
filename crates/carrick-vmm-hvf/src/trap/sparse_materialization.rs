@@ -474,7 +474,7 @@ fn publish_frame_grant_backing(
     }
 
     let sharing = GuestMappingSharing::Private;
-    let alias = AliasBacking {
+    let alias = AliasBacking::from_parts(AliasBackingParts {
         start: request.semantic_base,
         ipa: semantic_ipa,
         host_addr: semantic_host as usize,
@@ -494,7 +494,7 @@ fn publish_frame_grant_backing(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation,
-    };
+    });
     let region = HvfMappedRegion {
         start: request.semantic_base,
         ipa: semantic_ipa,
@@ -1516,7 +1516,7 @@ pub(super) fn publish_replacing(
     retire_previous();
 
     let sharing = GuestMappingSharing::Private;
-    register_shared_alias(AliasBacking {
+    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
         start,
         ipa: semantic_ipa,
         host_addr: semantic_host as usize,
@@ -1536,7 +1536,7 @@ pub(super) fn publish_replacing(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation,
-    });
+    }));
     let region = HvfMappedRegion {
         start,
         ipa: semantic_ipa,
@@ -2330,17 +2330,17 @@ impl PublicationContext<'static> {
             .iter()
             .map(|(_, alias)| alias)
             .find(|alias| {
-                window.fault_page >= alias.start
+                window.fault_page >= alias.start()
                     && window
                         .fault_page
                         .checked_add(4096)
-                        .is_some_and(|end| end <= alias.start.saturating_add(alias.size as u64))
-                    && alias.ipa.checked_add(window.fault_page - alias.start)
+                        .is_some_and(|end| end <= alias.start().saturating_add(alias.size() as u64))
+                    && alias.ipa().checked_add(window.fault_page - alias.start())
                         == Some(page.expected_ipa)
-                    && alias.owner_generation == identity.owner_generation
+                    && alias.owner_generation() == identity.owner_generation
             })
             .ok_or_else(invalid)?;
-        let key = (alias.physical_ipa, alias.physical_size as u64);
+        let key = (alias.physical_ipa(), alias.physical_size() as u64);
         let owner = self
             .custody
             .global_frame_host_owners
@@ -2350,7 +2350,7 @@ impl PublicationContext<'static> {
             .cloned()
             .ok_or_else(invalid)?;
         if owner.generation() != identity.owner_generation
-            || owner.host_addr() != alias.physical_host_addr
+            || owner.host_addr() != alias.physical_host_addr()
         {
             return Err(invalid());
         }
@@ -2476,11 +2476,11 @@ impl PublicationContext<'static> {
                     .custody
                     .global_frame_host_owners
                     .lock()
-                    .get(&(alias.physical_ipa, alias.physical_size as u64))
+                    .get(&(alias.physical_ipa(), alias.physical_size() as u64))
                     .and_then(GlobalFrameOwnerEntry::live_owner)
                     .filter(|owner| {
-                        owner.generation() == alias.owner_generation
-                            && owner.host_addr() == alias.physical_host_addr
+                        owner.generation() == alias.owner_generation()
+                            && owner.host_addr() == alias.physical_host_addr()
                     })
                     .and_then(|owner| owner.pending_grant());
                 if let Some(wait) = pending {
@@ -2513,16 +2513,16 @@ impl PublicationContext<'static> {
             );
             for (_, alias) in &overlapping {
                 carrick_observability::probes::hvpatch_el1_owner_grant_supply(
-                    alias.start,
-                    alias.size as u64,
+                    alias.start(),
+                    alias.size() as u64,
                     8,
-                    alias.owner_generation,
+                    alias.owner_generation(),
                 );
                 carrick_observability::probes::hvpatch_el1_owner_grant_supply(
-                    alias.ipa,
-                    alias.physical_size as u64,
+                    alias.ipa(),
+                    alias.physical_size() as u64,
                     9,
-                    match alias.ownership_scope {
+                    match alias.ownership_scope() {
                         AliasOwnershipScope::MmRootSlot { .. } => 1,
                         AliasOwnershipScope::ContainerRoot(_) => 2,
                         AliasOwnershipScope::Global => 3,
@@ -2538,11 +2538,11 @@ impl PublicationContext<'static> {
                 })
                 .unwrap_or(false)
                     && overlapping.iter().any(|(_, alias)| {
-                        window.fault_page >= alias.start
-                            && window.fault_page < alias.start.saturating_add(alias.size as u64)
-                            && alias.ipa.checked_add(window.fault_page - alias.start)
+                        window.fault_page >= alias.start()
+                            && window.fault_page < alias.start().saturating_add(alias.size() as u64)
+                            && alias.ipa().checked_add(window.fault_page - alias.start())
                                 == Some(page.expected_ipa)
-                            && alias.owner_generation == page.identity.owner_generation
+                            && alias.owner_generation() == page.identity.owner_generation
                     })
             });
             return Ok(if peer_resident {
@@ -2661,8 +2661,8 @@ impl PublicationContext<'static> {
                 .context
                 .custody
                 .publish_user_executable(
-                    publication.alias.physical_ipa,
-                    publication.alias.physical_size as u64,
+                    publication.alias.physical_ipa(),
+                    publication.alias.physical_size() as u64,
                     |_, _| None,
                     |_, _| None,
                 )
@@ -3320,8 +3320,8 @@ impl PublicationContext<'static> {
                 .context
                 .custody
                 .publish_user_executable(
-                    publication.alias.physical_ipa,
-                    publication.alias.physical_size as u64,
+                    publication.alias.physical_ipa(),
+                    publication.alias.physical_size() as u64,
                     |_, _| None,
                     |_, _| None,
                 )

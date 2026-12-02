@@ -26,6 +26,12 @@ pub(crate) type ReplayVersionChain =
     carrick_aarch64::alias_registry::ReplayVersionChain<HvpatchCarrierTaskStateKey>;
 pub(crate) type AliasRegistry =
     carrick_aarch64::alias_registry::AliasRegistry<HvpatchCarrierTaskStateKey>;
+// Rows are branded with the same key (#3488): this carrier's registry
+// accepts its own rows only, and no other crate can name the brand.
+pub(crate) type AliasBacking =
+    carrick_aarch64::alias_registry::AliasBacking<HvpatchCarrierTaskStateKey>;
+pub(crate) type RetiredRows =
+    carrick_aarch64::alias_registry::RetiredRows<HvpatchCarrierTaskStateKey>;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -189,9 +195,9 @@ impl HvfAliasRegistryExt for AliasRegistry {
         self.process_va_indexes(mm_root_slot, container_root)
             .any(|index| {
                 index.window_rows(va, end).any(|&(_, alias)| {
-                    alias.start < end
-                        && alias.start.saturating_add(alias.size as u64) > va
-                        && alias_backing_is_live(alias.physical_host_addr)
+                    alias.start() < end
+                        && alias.start().saturating_add(alias.size() as u64) > va
+                        && alias_backing_is_live(alias.physical_host_addr())
                 })
             })
     }
@@ -642,14 +648,14 @@ pub(crate) fn record_cow_alias_lifecycle(
         linux_pid: identity.map_or(0, |identity| identity.linux_pid),
         mm: identity.map_or(0, |identity| identity.mm),
         mm_root_slot_base: mm_root_slot.map_or(0, |slot| slot.0),
-        semantic_va: alias.start,
-        semantic_length: alias.size as u64,
-        logical_gpa: alias.ipa,
-        logical_length: alias.size as u64,
-        physical_ipa: alias.physical_ipa,
-        physical_length: alias.physical_size as u64,
-        owner_host_addr: alias.physical_host_addr,
-        owner_generation: alias.owner_generation,
+        semantic_va: alias.start(),
+        semantic_length: alias.size() as u64,
+        logical_gpa: alias.ipa(),
+        logical_length: alias.size() as u64,
+        physical_ipa: alias.physical_ipa(),
+        physical_length: alias.physical_size() as u64,
+        owner_host_addr: alias.physical_host_addr(),
+        owner_generation: alias.owner_generation(),
         frame: 0,
         mapping: 0,
     });
@@ -826,9 +832,9 @@ pub(crate) fn alias_backing_is_live(host_addr: usize) -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn lookup_shared_alias(ipa: u64) -> Option<AliasBacking> {
     alias_registry().lock().oldest_containing_ipa(ipa, |e| {
-        ipa >= e.ipa
-            && ipa < e.ipa.saturating_add(e.size as u64)
-            && alias_backing_is_live(e.host_addr)
+        ipa >= e.ipa()
+            && ipa < e.ipa().saturating_add(e.size() as u64)
+            && alias_backing_is_live(e.host_addr())
     })
 }
 
@@ -900,7 +906,11 @@ pub(crate) fn missing_process_aliases<S: core::hash::BuildHasher>(
         .copied()
         .filter(|alias| {
             !local_aliases.contains(&process_alias_key(*alias))
-                && alias_matches_process_scope(alias.ownership_scope, mm_root_slot, container_root)
+                && alias_matches_process_scope(
+                    alias.ownership_scope(),
+                    mm_root_slot,
+                    container_root,
+                )
         })
         .collect()
 }
@@ -959,11 +969,11 @@ pub(crate) type ProcessAliasSet = std::collections::HashSet<ProcessAliasKey, Fas
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn process_alias_key(alias: AliasBacking) -> ProcessAliasKey {
     (
-        alias.start,
-        alias.ipa,
-        alias.host_addr,
-        alias.size,
-        alias.owner_generation,
+        alias.start(),
+        alias.ipa(),
+        alias.host_addr(),
+        alias.size(),
+        alias.owner_generation(),
     )
 }
 
@@ -1001,14 +1011,14 @@ pub(crate) fn process_alias_index(
     let mut index =
         ProcessAliasMap::with_capacity_and_hasher(aliases.len(), FastKeyBuildHasher::default());
     for alias in aliases {
-        if alias_matches_process_scope(alias.ownership_scope, mm_root_slot, container_root) {
+        if alias_matches_process_scope(alias.ownership_scope(), mm_root_slot, container_root) {
             index
                 .entry((
-                    alias.start,
-                    alias.ipa,
-                    alias.host_addr,
-                    alias.size,
-                    alias.owner_generation,
+                    alias.start(),
+                    alias.ipa(),
+                    alias.host_addr(),
+                    alias.size(),
+                    alias.owner_generation(),
                 ))
                 .or_insert(*alias);
         }
@@ -1061,12 +1071,12 @@ pub(crate) fn lookup_shared_alias_by_va(
         mm_root_slot,
         container_root,
         |e| {
-            end <= e.start.saturating_add(e.size as u64)
+            end <= e.start().saturating_add(e.size() as u64)
                 // Reject an entry whose backing is not mapped in THIS process
                 // (a parent's host_addr COW-inherited into a forked child) —
                 // dereferencing it would HOST-SIGSEGV the child. See
                 // `alias_backing_is_live`.
-                && alias_backing_is_live(e.host_addr.saturating_add((va - e.start) as usize))
+                && alias_backing_is_live(e.host_addr().saturating_add((va - e.start()) as usize))
         },
     )
 }
@@ -1075,9 +1085,13 @@ pub(crate) fn lookup_shared_alias_by_va(
 pub(crate) fn lookup_live_alias_by_va_any_scope(va: u64, len: usize) -> Option<AliasBacking> {
     let end = va.saturating_add(len as u64);
     alias_registry().lock().newest_containing_va(va, |entry| {
-        va >= entry.start
-            && end <= entry.start.saturating_add(entry.size as u64)
-            && alias_backing_is_live(entry.host_addr.saturating_add((va - entry.start) as usize))
+        va >= entry.start()
+            && end <= entry.start().saturating_add(entry.size() as u64)
+            && alias_backing_is_live(
+                entry
+                    .host_addr()
+                    .saturating_add((va - entry.start()) as usize),
+            )
     })
 }
 
@@ -1111,7 +1125,7 @@ pub(crate) fn unregister_alias_entries(
         .process_va_indexes(mm_root_slot, container_root)
         .flat_map(|index| index.window_rows(va, end))
     {
-        if alias.start.saturating_add(alias.size as u64) > va {
+        if alias.start().saturating_add(alias.size() as u64) > va {
             overlapping.push((seq, alias));
         }
     }
@@ -1126,137 +1140,10 @@ pub(crate) fn unregister_alias_entries(
     let mut touched_scopes = std::collections::BTreeSet::new();
     for (_, entry) in &overlapping {
         candidates.insert(AuthenticatedLease::of_alias(&HVF_INVENTORY_SEAL, entry));
-        touched_scopes.insert(entry.ownership_scope);
+        touched_scopes.insert(entry.ownership_scope());
     }
 
-    for scope in touched_scopes {
-        let mut mutations = Vec::new();
-        let mut removed_count = 0usize;
-        let mut inserted_count = 0usize;
-        let mut touched_keys: std::collections::BTreeSet<(u64, u64)> =
-            std::collections::BTreeSet::new();
-        {
-            let Some(bucket) = registry.by_scope.get_mut(&scope) else {
-                continue;
-            };
-            let rows = &mut bucket.rows;
-            // The rows this unmap splits are already known: `overlapping` is
-            // the bounded guest-VA window query above, and it is exact for
-            // this predicate (`va_window_rows` visits, per live size class,
-            // every start in `[va - (class radius - 1), end)`, and a row of
-            // that class beginning below that bound ends at or before `va`).
-            // Walking the scope's whole row vector to rediscover them made
-            // every `munmap` cost O(rows in the mm); with the retired suffix
-            // rebuild it was 60% of the carrier's user CPU on
-            // `cpython-compile`
-            // (docs/perf-results/2026-09-08-cpython-compile-per-fault-cost.md).
-            //
-            // A row's position is a binary search on its sequence, because a
-            // scope bucket is ordered by sequence — `place_in_scope_bucket` is
-            // what makes that true of the planner's staged registry as well as
-            // this one, and `unmap_row_selection_agrees_between_the_scope_scan_
-            // and_the_window_query` is the differential test that holds the two
-            // selections equal. `claimed` keeps two rows that are equal in
-            // every field from resolving to one position.
-            let mut to_process = Vec::new();
-            let mut claimed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-            for &(seq, alias) in &overlapping {
-                if alias.ownership_scope != scope {
-                    continue;
-                }
-                if let Some(pos) =
-                    AliasRegistry::bucket_position_in(rows, seq, &alias, Some(&claimed))
-                {
-                    claimed.insert(pos);
-                    to_process.push((pos, seq, alias));
-                }
-            }
-            if to_process.is_empty() {
-                continue;
-            }
-            to_process.sort_unstable_by_key(|&(pos, _, _)| pos);
-
-            let inserted_count_est: usize = to_process
-                .iter()
-                .map(|&(_, _, entry)| {
-                    let has_head = entry.start < va;
-                    let has_tail = entry.start.saturating_add(entry.size as u64) > end;
-                    usize::from(has_head) + usize::from(has_tail)
-                })
-                .sum();
-            let exact_capacity = rows
-                .len()
-                .saturating_sub(to_process.len())
-                .saturating_add(inserted_count_est);
-            let mut new_rows = Vec::with_capacity(exact_capacity);
-            let mut last_copied = 0;
-
-            for (pos, seq, entry) in to_process {
-                let entry_end = entry.start.saturating_add(entry.size as u64);
-                let mut fragments = Vec::with_capacity(2);
-                if entry.start < va {
-                    let head = AliasBacking {
-                        size: usize::try_from(va - entry.start).unwrap_or_default(),
-                        ..entry
-                    };
-                    fragments.push((seq, head));
-                }
-                if entry_end > end {
-                    let delta = end.saturating_sub(entry.start);
-                    let (shared_key_base, shared_key_offset) =
-                        advance_shared_key(entry.shared_key_base, entry.shared_key_offset, delta);
-                    let tail = AliasBacking {
-                        start: end,
-                        ipa: entry.ipa.saturating_add(delta),
-                        host_addr: entry.host_addr.saturating_add(delta as usize),
-                        size: usize::try_from(entry_end - end).unwrap_or_default(),
-                        shared_key_base,
-                        shared_key_offset,
-                        ..entry
-                    };
-                    fragments.push((seq, tail));
-                }
-                removed_count = removed_count.saturating_add(1);
-                inserted_count = inserted_count.saturating_add(fragments.len());
-                bucket.replay.remove(&replay_mapping_key(entry));
-                for (_, frag) in &fragments {
-                    bucket.replay.insert(replay_mapping_key(*frag));
-                }
-                if pos > last_copied {
-                    new_rows.extend_from_slice(&rows[last_copied..pos]);
-                }
-                new_rows.extend(fragments.iter().copied());
-                last_copied = pos.saturating_add(1);
-                mutations.push((seq, entry, fragments));
-            }
-            if last_copied < rows.len() {
-                new_rows.extend_from_slice(&rows[last_copied..]);
-            }
-            note_alias_rows_moved(new_rows.len());
-            *rows = new_rows;
-        }
-        for (seq, entry, fragments) in mutations {
-            // Every exact key this mutation can disturb: the row's own key, and
-            // each fragment's. `refresh_exact_scope_suffix` used to answer this
-            // by rebuilding the whole `rows[first_changed..]` suffix — the
-            // `Vec::from_iter` that held 36% of the carrier's user CPU on
-            // `cpython-compile` (docs/perf-results/2026-09-08-cpython-compile-per-fault-cost.md).
-            touched_keys.insert((entry.start, entry.ipa));
-            registry.index_remove(seq, entry);
-            for (frag_seq, frag_entry) in fragments {
-                touched_keys.insert((frag_entry.start, frag_entry.ipa));
-                registry.index_insert(frag_seq, frag_entry);
-            }
-        }
-        registry.rows = registry
-            .rows
-            .saturating_sub(removed_count)
-            .saturating_add(inserted_count);
-        registry.bump_revision();
-        registry.bump_scope_revision(scope);
-        registry.promote_exact_first_keys(scope, &touched_keys);
-        registry.drop_empty_scope(scope);
-    }
+    registry.split_rows_around_unmap(&overlapping, touched_scopes, va, end);
 
     let scopes = AliasRegistry::process_visible_scopes(mm_root_slot, container_root);
     candidates.retain(|candidate| {
@@ -1264,7 +1151,7 @@ pub(crate) fn unregister_alias_entries(
         let mut other_incarnation = false;
         let retained = scopes.iter().any(|&scope| {
             registry
-                .by_scope_physical_start
+                .by_scope_physical_start()
                 .get(&(scope, physical_ipa))
                 .is_some_and(|rows| {
                     note_alias_state_rows_scanned(rows.len());
@@ -1354,9 +1241,9 @@ pub(crate) fn retained_private_reuse_alias_fragment_in(
         mm_root_slot,
         container_root,
         |entry| {
-            va >= entry.start
-                && end <= entry.start.saturating_add(entry.size as u64)
-                && entry.ipa.checked_add(va.saturating_sub(entry.start)) == Some(ipa)
+            va >= entry.start()
+                && end <= entry.start().saturating_add(entry.size() as u64)
+                && entry.ipa().checked_add(va.saturating_sub(entry.start())) == Some(ipa)
         },
     );
     if has_existing {
@@ -1374,27 +1261,27 @@ pub(crate) fn retained_private_reuse_alias_fragment_in(
         .find(|entry| {
             match global_frame_host_owner_identity_in(
                 custody,
-                entry.physical_ipa,
-                entry.physical_size as u64,
+                entry.physical_ipa(),
+                entry.physical_size() as u64,
             ) {
                 Some((host_addr, generation)) => {
-                    entry.owner_generation != 0
-                        && host_addr == entry.physical_host_addr
-                        && generation == entry.owner_generation
+                    entry.owner_generation() != 0
+                        && host_addr == entry.physical_host_addr()
+                        && generation == entry.owner_generation()
                 }
-                None => entry.owner_generation == 0,
+                None => entry.owner_generation() == 0,
             }
         })?;
-    let physical_offset = usize::try_from(ipa.checked_sub(source.physical_ipa)?).ok()?;
-    Some(AliasBacking {
+    let physical_offset = usize::try_from(ipa.checked_sub(source.physical_ipa())?).ok()?;
+    Some(AliasBacking::from_parts(AliasBackingParts {
         start: va,
         ipa,
-        host_addr: source.physical_host_addr.checked_add(physical_offset)?,
+        host_addr: source.physical_host_addr().checked_add(physical_offset)?,
         size: len,
-        physical_ipa: source.physical_ipa,
-        physical_host_addr: source.physical_host_addr,
-        physical_size: source.physical_size,
-        perms: source.perms,
+        physical_ipa: source.physical_ipa(),
+        physical_host_addr: source.physical_host_addr(),
+        physical_size: source.physical_size(),
+        perms: source.perms(),
         guest_writable: true,
         sharing: GuestMappingSharing::Private,
         ownership_scope: alias_ownership_scope(
@@ -1402,11 +1289,11 @@ pub(crate) fn retained_private_reuse_alias_fragment_in(
             mm_root_slot,
             container_root,
         ),
-        inventory_backing: source.inventory_backing,
+        inventory_backing: source.inventory_backing(),
         shared_key_base: None,
         shared_key_offset: 0,
-        owner_generation: source.owner_generation,
-    })
+        owner_generation: source.owner_generation(),
+    }))
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
@@ -1444,12 +1331,12 @@ pub(crate) fn retired_alias_disarm_spans(
     registry
         .iter()
         .filter(|entry| {
-            alias_matches_process_scope(entry.ownership_scope, mm_root_slot, container_root)
-                && retired_leases.contains(&(entry.physical_ipa, entry.physical_size as u64))
+            alias_matches_process_scope(entry.ownership_scope(), mm_root_slot, container_root)
+                && retired_leases.contains(&(entry.physical_ipa(), entry.physical_size() as u64))
         })
         .filter_map(|entry| {
-            let start = entry.start.max(va);
-            let entry_end = entry.start.saturating_add(entry.size as u64);
+            let start = entry.start().max(va);
+            let entry_end = entry.start().saturating_add(entry.size() as u64);
             let span_end = entry_end.min(end);
             (start < span_end).then(|| CowArmedSpan {
                 va: start,
@@ -1495,21 +1382,23 @@ pub(crate) fn unregister_alias_in(
         .process_va_indexes(mm_root_slot, container_root)
         .flat_map(|index| index.window_rows(va, end))
     {
-        let entry_end = entry.start.saturating_add(entry.size as u64);
+        let entry_end = entry.start().saturating_add(entry.size() as u64);
         if entry_end <= va {
             continue;
         }
-        if let Some(bucket) = registry.by_scope.get(&entry.ownership_scope) {
+        if let Some(bucket) = registry.by_scope().get(&entry.ownership_scope()) {
             replay_before
-                .entry((entry.ownership_scope, entry.physical_ipa))
-                .or_insert_with(|| replay_rows_for_ipa(&bucket.replay, entry.physical_ipa));
+                .entry((entry.ownership_scope(), entry.physical_ipa()))
+                .or_insert_with(|| replay_rows_for_ipa(&bucket.replay, entry.physical_ipa()));
         }
         keys.insert(alias_version_key(entry));
         if entry_end > end {
             keys.insert((
                 end,
-                entry.ipa.saturating_add(end.saturating_sub(entry.start)),
-                entry.ownership_scope,
+                entry
+                    .ipa()
+                    .saturating_add(end.saturating_sub(entry.start())),
+                entry.ownership_scope(),
             ));
         }
     }
@@ -1524,7 +1413,7 @@ pub(crate) fn unregister_alias_in(
         std::collections::BTreeMap::<AliasOwnershipScope, std::collections::BTreeSet<u64>>::new();
     for ((scope, physical_ipa), before_rows) in replay_before {
         let after_rows = registry
-            .by_scope
+            .by_scope()
             .get(&scope)
             .map(|b| replay_rows_for_ipa(&b.replay, physical_ipa))
             .unwrap_or_default();
@@ -1541,11 +1430,12 @@ pub(crate) fn unregister_alias_in(
             continue;
         }
         let scope = key.2;
-        physical_ipas_by_scope
-            .entry(scope)
-            .or_default()
-            .extend(old.into_iter().chain(after).map(|alias| alias.physical_ipa));
-        let bucket = registry.by_scope.entry(scope).or_default();
+        physical_ipas_by_scope.entry(scope).or_default().extend(
+            old.into_iter()
+                .chain(after)
+                .map(|alias| alias.physical_ipa()),
+        );
+        let bucket = registry.scope_bucket_entry(scope);
         bump_version_epoch(&mut bucket.versions.alias_epochs, key).unwrap_or_else(|| {
             carrick_fatal!(
                 "hvpatch::host_alias",
@@ -1560,7 +1450,7 @@ pub(crate) fn unregister_alias_in(
         }
     }
     for (scope, physical_ipas) in physical_ipas_by_scope {
-        let bucket = registry.by_scope.entry(scope).or_default();
+        let bucket = registry.scope_bucket_entry(scope);
         for physical_ipa in physical_ipas {
             bump_version_epoch(&mut bucket.versions.replay_epochs, physical_ipa).unwrap_or_else(|| {
                 carrick_fatal!(

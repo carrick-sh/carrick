@@ -468,10 +468,11 @@ impl HvfVmState {
         if let Some(alias) = alias_registry()
             .lock()
             .newest_containing_ipa(backing_gpa, |alias| {
-                alias.sharing.has_shared_futex_identity()
-                    && backing_gpa >= alias.ipa
-                    && backing_gpa.saturating_add(4) <= alias.ipa.saturating_add(alias.size as u64)
-                    && alias_backing_is_live(alias.host_addr)
+                alias.sharing().has_shared_futex_identity()
+                    && backing_gpa >= alias.ipa()
+                    && backing_gpa.saturating_add(4)
+                        <= alias.ipa().saturating_add(alias.size() as u64)
+                    && alias_backing_is_live(alias.host_addr())
             })
         {
             return MappingView::from_alias(&alias).shared_futex_location_for_ipa(backing_gpa);

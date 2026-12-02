@@ -106,7 +106,7 @@ fn alias(
     physical_size: u64,
     scope: AliasOwnershipScope,
 ) -> AliasBacking {
-    AliasBacking {
+    AliasBacking::from_parts(AliasBackingParts {
         start: va,
         ipa,
         host_addr: 0x1_0000_0000 + ipa as usize,
@@ -122,7 +122,7 @@ fn alias(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: 0,
-    }
+    })
 }
 
 /// The process's live compound, its four 4 KiB fragments (pushed later, so
@@ -181,11 +181,11 @@ fn adversarial_registry(n: u64) -> (AliasRegistry, Vec<AliasBacking>) {
 
 fn compound_source_predicate(alias: &AliasBacking) -> bool {
     let semantic_end = TARGET_VA + COMPOUND;
-    alias.start < semantic_end
-        && TARGET_VA < alias.start + alias.size as u64
-        && alias.ipa.wrapping_sub(alias.start) == TARGET_PHYS.wrapping_sub(TARGET_VA)
-        && TARGET_PHYS >= alias.physical_ipa
-        && TARGET_PHYS + COMPOUND <= alias.physical_ipa + alias.physical_size as u64
+    alias.start() < semantic_end
+        && TARGET_VA < alias.start() + alias.size() as u64
+        && alias.ipa().wrapping_sub(alias.start()) == TARGET_PHYS.wrapping_sub(TARGET_VA)
+        && TARGET_PHYS >= alias.physical_ipa()
+        && TARGET_PHYS + COMPOUND <= alias.physical_ipa() + alias.physical_size() as u64
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn containing_va_candidates_ignore_fork_siblings_at_the_same_va() {
             .iter()
             .rev()
             .map(|(_, alias)| *alias)
-            .filter(|alias| alias.start <= probe && probe < alias.start + alias.size as u64)
+            .filter(|alias| alias.start() <= probe && probe < alias.start() + alias.size() as u64)
             .collect();
         assert_eq!(candidates, expected, "n={n}: containing candidates");
         assert_eq!(candidates.len(), 2, "n={n}: compound and one fragment");
@@ -303,10 +303,10 @@ fn retained_reuse_fragment_is_bounded_by_the_physical_extent() {
         let fragment = fragment.expect("the compound owns the retained page");
         assert_eq!(
             (
-                fragment.start,
-                fragment.ipa,
-                fragment.physical_ipa,
-                fragment.size
+                fragment.start(),
+                fragment.ipa(),
+                fragment.physical_ipa(),
+                fragment.size()
             ),
             (reused_va, reused_ipa, TARGET_PHYS, PAGE as usize),
             "n={n}"
@@ -479,7 +479,7 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
             let physical_size = COMPOUND << rng.below(3);
             let mut row = alias(va, size, physical, physical, physical_size, scope);
             if rng.below(4) == 0 {
-                row.sharing = GuestMappingSharing::ForkSharedAnonymous;
+                row.set_sharing(GuestMappingSharing::ForkSharedAnonymous);
             }
             registry.push(row);
         }
@@ -500,13 +500,13 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
         }
         for &(_, row) in own_rows.iter().take(3) {
             let mut rewritten = row;
-            rewritten.perms ^= 1;
+            rewritten.set_perms(rewritten.perms() ^ 1);
             registry.upsert_by_key(rewritten);
         }
 
         let visible = |alias: &AliasBacking| {
             alias_matches_process_scope(
-                alias.ownership_scope,
+                alias.ownership_scope(),
                 Some(OWN_SLOT),
                 ContainerRootToken::ROOT,
             )
@@ -521,7 +521,7 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                 AliasRegistry::process_visible_scopes(Some(OWN_SLOT), ContainerRootToken::ROOT)
                     .into_iter()
                     .flat_map(|scope| registry.scope_rows(scope).iter().copied())
-                    .filter(|(_, a)| a.start < end && va < a.start + a.size as u64)
+                    .filter(|(_, a)| a.start() < end && va < a.start() + a.size() as u64)
                     .collect();
             expected.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
             let expected: Vec<_> = expected.into_iter().map(|(_, a)| a).collect();
@@ -539,8 +539,8 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
 
             // Containing candidates / newest containing: the global index
             // filtered by scope.
-            let expected = registry.va_classes.containing_candidates(va, |a| {
-                visible(a) && va >= a.start && va < a.start + a.size as u64
+            let expected = registry.va_classes().containing_candidates(va, |a| {
+                visible(a) && va >= a.start() && va < a.start() + a.size() as u64
             });
             assert_eq!(
                 registry.process_alias_containing_va_candidates(
@@ -559,8 +559,8 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                     ContainerRootToken::ROOT,
                     |_| true
                 ),
-                registry.va_classes.newest_containing(va, |a| {
-                    visible(a) && va >= a.start && va < a.start + a.size as u64
+                registry.va_classes().newest_containing(va, |a| {
+                    visible(a) && va >= a.start() && va < a.start() + a.size() as u64
                 }),
                 "seed {seed} newest {va:#x}"
             );
@@ -568,7 +568,7 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
             // Overlapping rows, sequence-ordered.
             let mut expected: Vec<(u64, AliasBacking)> = registry
                 .va_window_rows(va, end)
-                .filter(|(_, a)| visible(a) && a.start + a.size as u64 > va)
+                .filter(|(_, a)| visible(a) && a.start() + a.size() as u64 > va)
                 .copied()
                 .collect();
             expected.sort_by_key(|(seq, _)| *seq);
@@ -590,15 +590,15 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                     ContainerRootToken::ROOT
                 ),
                 registry.va_window_rows(va, end).any(|(_, a)| visible(a)
-                    && a.start < end
-                    && a.start + a.size as u64 > va
-                    && alias_backing_is_live(a.physical_host_addr)),
+                    && a.start() < end
+                    && a.start() + a.size() as u64 > va
+                    && alias_backing_is_live(a.physical_host_addr())),
                 "seed {seed} live overlap {va:#x}"
             );
 
             // Starts strictly inside a window.
             let wide_end = va + 16 * PAGE;
-            let shared = |a: &AliasBacking| a.sharing == GuestMappingSharing::Private;
+            let shared = |a: &AliasBacking| a.sharing() == GuestMappingSharing::Private;
             assert_eq!(
                 registry.first_matching_process_alias_start_between(
                     va,
@@ -608,7 +608,7 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                     shared
                 ),
                 registry
-                    .va_classes
+                    .va_classes()
                     .first_matching_start_between(va, wide_end, |a| visible(a) && shared(a)),
                 "seed {seed} first start {va:#x}"
             );
@@ -621,7 +621,7 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                     shared
                 ),
                 registry
-                    .va_classes
+                    .va_classes()
                     .matching_starts_between_candidates(va, wide_end, |a| visible(a) && shared(a))
                     .into_iter()
                     .map(|(_, a)| a)
@@ -632,9 +632,9 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
             // Existence of an exact existing projection.
             let ipa = 0x20_0000_0000 + (probe_page % 32) * PAGE;
             let exact = |a: &AliasBacking| {
-                va >= a.start
-                    && va + PAGE <= a.start + a.size as u64
-                    && a.ipa.checked_add(va - a.start) == Some(ipa)
+                va >= a.start()
+                    && va + PAGE <= a.start() + a.size() as u64
+                    && a.ipa().checked_add(va - a.start()) == Some(ipa)
             };
             assert_eq!(
                 registry.any_process_va_window_row(
@@ -657,9 +657,9 @@ fn scoped_alias_queries_match_the_carrier_wide_oracle() {
                 .rev()
                 .map(|(_, a)| *a)
                 .filter(|a| {
-                    a.sharing == GuestMappingSharing::Private
-                        && ipa >= a.physical_ipa
-                        && ipa + PAGE <= a.physical_ipa + a.physical_size as u64
+                    a.sharing() == GuestMappingSharing::Private
+                        && ipa >= a.physical_ipa()
+                        && ipa + PAGE <= a.physical_ipa() + a.physical_size() as u64
                 })
                 .collect();
             assert_eq!(
