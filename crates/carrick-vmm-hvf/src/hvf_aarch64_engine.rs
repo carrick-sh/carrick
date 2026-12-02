@@ -496,7 +496,7 @@ pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
             TrapError::Hypervisor("carrier counter frequency absent or zero before EL1 boot".into())
         })?;
     let cpu_count = core::num::NonZeroU8::new(
-        u8::try_from(carrick_kernel::kernel::scheduler::guest_cpu_count())
+        u8::try_from(carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS))
             .map_err(|_| TrapError::Hypervisor("carrier CPU count exceeds ABI".into()))?,
     )
     .ok_or_else(|| TrapError::Hypervisor("carrier CPU count is zero".into()))?;

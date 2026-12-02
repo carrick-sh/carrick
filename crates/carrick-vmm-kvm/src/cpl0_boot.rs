@@ -17,9 +17,7 @@ use kvm_ioctls::VmFd;
 use carrick_core_abi::X86_CPL0_INITIAL_EXTENT_MAX_SIZE;
 #[cfg(test)]
 use carrick_core_abi::{X86_INITIAL_BOOT_HEADER_GPA, X86InitialBootHeader};
-use carrick_el1::memory::reservations::{
-    NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue,
-};
+use carrick_el1::memory::reservations::{NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue};
 use carrick_el1_abi::Lifecycle;
 use carrick_el1_abi::{
     BlockedMask, Counters, CurrentTask, ReservationMm, ThreadControlSlot, ThreadLifecyclePage,
@@ -1271,8 +1269,7 @@ impl Cpl0Carrier {
                 std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
             ),
             carrick_core_abi::carrier_capabilities::VcpuBudget::new(
-                std::num::NonZeroU32::new(2)
-                    .ok_or_else(|| fail("carrier vCPU budget is zero"))?,
+                std::num::NonZeroU32::new(2).ok_or_else(|| fail("carrier vCPU budget is zero"))?,
             ),
             frequency,
         );

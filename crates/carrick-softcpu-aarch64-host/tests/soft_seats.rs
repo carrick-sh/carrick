@@ -2009,7 +2009,10 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
     assert!(!zone.publish_carrier_capabilities(capabilities));
     assert!(
-        engine.next_syscall().expect("stamped carrier enters EL0").is_some(),
+        engine
+            .next_syscall()
+            .expect("stamped carrier enters EL0")
+            .is_some(),
         "the guest SVC must reach the production syscall dispatch"
     );
 }

@@ -3765,6 +3765,7 @@ mod layout_manifest {
                      extension_segments: _,
                      exit_reservation_wait_mm: _,
                      exit_reservation_wait_address: _,
+                     root_identity: _,
                  }: ThreadLifecyclePage| {};
         field!(ThreadLifecyclePage, gate, AtomicU32, 0, 4, 4);
         field!(ThreadLifecyclePage, live, AtomicU64, 8, 8, 8);
@@ -3778,23 +3779,24 @@ mod layout_manifest {
             16
         );
         field!(ThreadLifecyclePage, serving, AtomicU32, 672, 4, 4);
-        field!(ThreadLifecyclePage, ledger_host, AtomicU64, 680, 8, 8);
-        field!(ThreadLifecyclePage, ledger_guest, AtomicU64, 688, 8, 8);
+        field!(ThreadLifecyclePage, root_identity, AtomicU64, 680, 8, 8);
+        field!(ThreadLifecyclePage, ledger_host, AtomicU64, 688, 8, 8);
+        field!(ThreadLifecyclePage, ledger_guest, AtomicU64, 696, 8, 8);
         field!(
             ThreadLifecyclePage,
             controls,
             [AtomicU64; THREAD_POOL_ENTRIES],
-            696,
+            704,
             64,
             8
         );
-        field!(ThreadLifecyclePage, exit_wait_mm, AtomicU64, 760, 8, 8);
-        field!(ThreadLifecyclePage, exit_wait_address, AtomicU64, 768, 8, 8);
+        field!(ThreadLifecyclePage, exit_wait_mm, AtomicU64, 768, 8, 8);
+        field!(ThreadLifecyclePage, exit_wait_address, AtomicU64, 776, 8, 8);
         field!(
             ThreadLifecyclePage,
             host_born,
             [HostBornMember; THREAD_POOL_ENTRIES],
-            776,
+            784,
             256,
             8
         );
@@ -3802,7 +3804,7 @@ mod layout_manifest {
             ThreadLifecyclePage,
             host_birth_mutations,
             AtomicU32,
-            1032,
+            1040,
             4,
             4
         );
@@ -3810,7 +3812,7 @@ mod layout_manifest {
             ThreadLifecyclePage,
             terminal,
             carrick_core::terminal::ProcessExitCustody,
-            1036,
+            1044,
             12,
             4
         );
@@ -3818,17 +3820,17 @@ mod layout_manifest {
             ThreadLifecyclePage,
             closing_verdict,
             ClosingVerdictRecord,
-            1048,
+            1056,
             88,
             8
         );
-        field!(ThreadLifecyclePage, extension_host, AtomicU64, 1136, 8, 8);
-        field!(ThreadLifecyclePage, extension_guest, AtomicU64, 1144, 8, 8);
+        field!(ThreadLifecyclePage, extension_host, AtomicU64, 1144, 8, 8);
+        field!(ThreadLifecyclePage, extension_guest, AtomicU64, 1152, 8, 8);
         field!(
             ThreadLifecyclePage,
             extension_segments,
             AtomicU32,
-            1152,
+            1160,
             4,
             4
         );
@@ -3836,7 +3838,7 @@ mod layout_manifest {
             ThreadLifecyclePage,
             exit_reservation_wait_mm,
             AtomicU64,
-            1160,
+            1168,
             8,
             8
         );
@@ -3844,7 +3846,7 @@ mod layout_manifest {
             ThreadLifecyclePage,
             exit_reservation_wait_address,
             AtomicU64,
-            1168,
+            1176,
             8,
             8
         );
