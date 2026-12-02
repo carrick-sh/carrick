@@ -114,6 +114,30 @@ mod execve_tests {
             .expect("successor syscall");
     }
 
+    #[test]
+    fn kvm_bare_to_el1_exec_stamps_the_new_carrier_record() {
+        if !kvm_available() {
+            return;
+        }
+        let mut engine = engine_for(INITIAL_ELF);
+        let successor = AddressSpace::load_elf_bytes(TARGET_ELF)
+            .expect("load successor ELF")
+            .with_el1_region()
+            .expect("install successor EL1 image");
+        engine.execve_into(&successor).expect("bare-to-EL1 exec");
+        let ptr = engine
+            .backend()
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .expect("successor EL1 zone");
+        // SAFETY: this test owns the stopped VM's aligned EL1 zone.
+        assert!(unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+            .carrier_capabilities()
+            .is_some());
+    }
+
     /// Like `engine_for`, but gives the guest a real Linux initial stack (8 MiB at
     /// `LINUX_STACK_TOP`) so signal-frame pushes have writable headroom. The
     /// committed freestanding fixtures (e.g. fork-wait4) deliberately set up no

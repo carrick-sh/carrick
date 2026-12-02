@@ -290,6 +290,24 @@ where
     engine
 }
 
+#[test]
+fn soft_bare_image_bring_up_does_not_require_el1_carrier_zone() {
+    let image = AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
+        .expect("load the bare witness ELF")
+        .with_vdso_auxv(false)
+        .with_linux_initial_stack_execfn_page_size(
+            &[b"/bare".to_vec()],
+            &Vec::<Vec<u8>>::new(),
+            b"/bare",
+            GUEST_PAGE_BYTES,
+        )
+        .expect("initial stack")
+        .with_el0_trampoline()
+        .expect("bare image trampoline");
+    SoftAarch64Vmm::bring_up_with_executor(&image, None, None, TerminatorExecutor)
+        .expect("bare soft carrier bring-up");
+}
+
 fn program_idle_wait(vcpu: &mut impl Aarch64Vcpu, root: u64, cval: u64, ctl: u64) {
     vcpu.set_reg(Reg::X(1), cval).unwrap();
     vcpu.set_reg(Reg::X(2), ctl).unwrap();

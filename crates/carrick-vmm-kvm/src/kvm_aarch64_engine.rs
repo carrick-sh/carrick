@@ -524,18 +524,10 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         vcpu: &mut Self::Vcpu,
         new_image: &AddressSpace,
     ) -> Result<(), TrapError> {
-        if has_el1_zone(new_image) {
-            let ptr = self
-                .ram
-                .host_ptr(
-                    carrick_el1_abi::EL1_ZONE_BASE,
-                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-                )
-                .ok_or_else(|| {
-                    TrapError::Hypervisor(
-                        "KVM ARM predecessor carrier facts missing at exec".into(),
-                    )
-                })?;
+        if let Some(ptr) = self.ram.host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        ) {
             // SAFETY: the stopped predecessor owns its aligned retained zone.
             let prior = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
                 .carrier_capabilities()

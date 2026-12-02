@@ -10962,20 +10962,6 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             carrick_core_abi::EntryThreadGeneration::from_raw(identity.thread.serial),
         )
         .ok_or_else(|| fail("initial root birth identity"))?;
-        let control = self.stopped_slot(0);
-        control
-            .reset_for_host_birth(BlockedMask(0))
-            .map_err(|_| fail("control slot still owned by graph"))?;
-        if !control.publish_visible_tid(identity.visible.tid().get()) {
-            return Err(fail("initial root control slot identity"));
-        }
-        control.publish_host_birth_identity(birth);
-        // SAFETY: this custody owns the stopped bootstrap page until guest entry.
-        if !unsafe { self.metadata_mut::<ThreadLifecyclePage>(0) }
-            .publish_root_identity(identity.visible)
-        {
-            return Err(fail("initial root lifecycle identity already published"));
-        }
         let provisional = self
             .stopped_task(0)
             .linux
@@ -10992,6 +10978,20 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
                 )
             })?
             .map_err(|error| fail(format!("initial root stdio table: {error:?}")))?;
+        let control = self.stopped_slot(0);
+        control
+            .reset_for_host_birth(BlockedMask(0))
+            .map_err(|_| fail("control slot still owned by graph"))?;
+        if !control.publish_visible_tid(identity.visible.tid().get()) {
+            return Err(fail("initial root control slot identity"));
+        }
+        control.publish_host_birth_identity(birth);
+        // SAFETY: this custody owns the stopped bootstrap page until guest entry.
+        if !unsafe { self.metadata_mut::<ThreadLifecyclePage>(0) }
+            .publish_root_identity(identity.visible)
+        {
+            return Err(fail("initial root lifecycle identity already published"));
+        }
         let task = self.stopped_task(0);
         task.set(
             El1TaskId::from_linux_tid(identity.task.id.raw()),
