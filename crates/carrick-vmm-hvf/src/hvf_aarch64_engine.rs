@@ -2166,20 +2166,10 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         vcpu: &mut Self::Vcpu,
         new_image: &AddressSpace,
     ) -> Result<(), TrapError> {
-        let prior_capabilities = if new_image
-            .regions()
-            .iter()
-            .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
-        {
-            let zone = self
-                .state
-                .host_ptr(
-                    carrick_el1_abi::EL1_ZONE_BASE,
-                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-                )
-                .ok_or_else(|| {
-                    TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
-                })?;
+        let prior_capabilities = if let Some(zone) = self.state.host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        ) {
             // SAFETY: the predecessor's retained EL1 zone is mapped and aligned.
             Some(
                 unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() }

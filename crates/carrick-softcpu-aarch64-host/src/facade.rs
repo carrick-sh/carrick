@@ -3354,12 +3354,17 @@ where
                 carrick_el1_abi::EL1_ZONE_BASE,
                 core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
             )
-            .ok_or_else(|| {
-                TrapError::Hypervisor(
-                    "soft carrier capability zone unavailable before EL1 boot".into(),
-                )
-            })?
-            .cast::<carrick_el1_abi::ZoneTables>();
+            .map(|ptr| ptr.cast::<carrick_el1_abi::ZoneTables>());
+        if image
+            .regions()
+            .iter()
+            .any(|region| region.start == LINUX_EL1_KERNEL_BASE)
+            && zone.is_none()
+        {
+            return Err(TrapError::Hypervisor(
+                "soft carrier capability zone unavailable before EL1 boot".into(),
+            ));
+        }
         let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
             TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
         })?;
@@ -3370,10 +3375,12 @@ where
             carrick_guest_arch::CounterFrequency::new(frequency),
         );
         // SAFETY: the boot image owns this retained zone and no guest has run.
-        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
-            return Err(TrapError::Hypervisor(
-                "soft carrier capabilities already stamped".into(),
-            ));
+        if let Some(zone) = zone {
+            if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
+                return Err(TrapError::Hypervisor(
+                    "soft carrier capabilities already stamped".into(),
+                ));
+            }
         }
         let mailbox_ptr = stage2
             .host_ptr(
