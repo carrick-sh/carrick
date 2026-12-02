@@ -4423,13 +4423,7 @@ fn soft_carrier_refuses_execve_with_counted_enosys_from_capability_record() {
     let bin_dir = rootfs.path().join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create /bin");
     let next_path = bin_dir.join("next");
-    std::fs::write(&next_path, &elf).expect("write /bin/next");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&next_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x /bin/next");
-    }
+    carrick_test_support::executable::write_executable(&next_path, &elf);
 
     let mailbox = Arc::new(AtomicPtr::new(null_mut()));
     let returns = Arc::new(Mutex::new(Vec::new()));
