@@ -6474,7 +6474,9 @@ fn signal_full_fifo_write_then_complete(
     let mut marker = [0; 2];
     assert!(
         poll_readable(stdout.as_raw_fd(), 5_000),
-        "write ready marker"
+        "write ready marker for {}: child={:?}",
+        if run_id.is_some() { "KVM" } else { "native" },
+        child.try_wait().unwrap()
     );
     stdout.read_exact(&mut marker).unwrap();
     assert_eq!(&marker, b"R\n");
