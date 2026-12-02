@@ -1558,13 +1558,15 @@ impl Kernel {
         let session = Arc::new(Session::new(session_id, &ids, session_claim)?);
         let pid_identity = container.prepare_pid_root(task_key, &ids)?;
 
+        let fatal_bootstrap_identity = |reason: &'static str| -> ! {
+            carrick_fatal!("kernel::bootstrap_identity", "{reason}");
+        };
         let namespace_id = pid_identity.as_ref().map_or_else(
             || {
                 u32::try_from(task_key.id.raw()).unwrap_or_else(|_| {
-                    carrick_fatal!(
-                        "kernel::bootstrap_identity",
+                    fatal_bootstrap_identity(
                         "bootstrap root without PID namespace had internal task ID outside Linux range"
-                    );
+                    )
                 })
             },
             crate::namespace::pid::PreparedNamespaceIdentity::visible_id,
@@ -1574,21 +1576,13 @@ impl Kernel {
             Some(namespace_id),
             Some(namespace_id),
         )
-        .unwrap_or_else(|| {
-            carrick_fatal!(
-                "kernel::bootstrap_identity",
-                "root has no namespace identity"
-            )
-        });
+        .unwrap_or_else(|| fatal_bootstrap_identity("root has no namespace identity"));
         if !leader
             .control_lease()
             .lifecycle()
             .publish_root_identity(root_identity)
         {
-            carrick_fatal!(
-                "kernel::bootstrap_identity",
-                "root identity already stamped"
-            );
+            fatal_bootstrap_identity("root identity already stamped");
         }
 
         let task_record = TaskRecord {
