@@ -33,6 +33,16 @@ fn empty_image_archive() -> Vec<u8> {
 }
 
 fn image_archive_with_executable(executable: Option<&std::path::Path>) -> Vec<u8> {
+    image_archive_with_executable_and_config(
+        executable,
+        br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#,
+    )
+}
+
+fn image_archive_with_executable_and_config(
+    executable: Option<&std::path::Path>,
+    config: &[u8],
+) -> Vec<u8> {
     let mut layer = Vec::new();
     {
         let mut tar = tar::Builder::new(&mut layer);
@@ -42,7 +52,6 @@ fn image_archive_with_executable(executable: Option<&std::path::Path>) -> Vec<u8
         }
         tar.finish().unwrap();
     }
-    let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#;
     let manifest =
         br#"[{"Config":"config.json","RepoTags":["x86-kvm-hello:latest"],"Layers":["layer.tar"]}]"#;
     let mut archive = Vec::new();
@@ -6456,7 +6465,18 @@ fn signal_full_fifo_write_then_complete(
         poll_readable(stdout.as_raw_fd(), 5_000),
         "FIFO create marker"
     );
-    stdout.read_exact(&mut marker).unwrap();
+    if let Err(error) = stdout.read_exact(&mut marker) {
+        let status = child.try_wait().unwrap();
+        let mut stderr = Vec::new();
+        if status.is_some() {
+            let _ = child.stderr.take().unwrap().read_to_end(&mut stderr);
+        }
+        panic!(
+            "FIFO create marker for {}: {error}; child={status:?}; stderr={}",
+            if run_id.is_some() { "KVM" } else { "native" },
+            String::from_utf8_lossy(&stderr)
+        );
+    }
     assert_eq!(&marker, b"C\n");
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
@@ -6540,12 +6560,14 @@ fn mounted_static_x86_sa_restart_host_fifo_write_preserves_native_ordinal() {
         &elf,
         "restart-host-fifo-write",
         false,
-        &empty_image_archive(),
+        &image_archive_with_executable_and_config(
+            None,
+            br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello","/mnt/guest-fifo"]}}"#,
+        ),
         None,
         &[volume],
         run_dir.path(),
     );
-    guest.arg("/mnt/guest-fifo");
     signal_full_fifo_write_then_complete(guest, &guest_fifo, Some(&run_id));
 }
 
