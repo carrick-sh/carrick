@@ -2152,7 +2152,7 @@ docker = "pending oracle"
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-bin --lib\n    echo 'disabled; cargo test -p uncovered-bin --bin uncovered-bin; disabled'\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         std::fs::write(
@@ -2213,7 +2213,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             multi_dir.join("src/alpha.rs"),
-            "mod alpha_test;\nfn main() {}\n",
+            "include!(\"alpha_test.rs\");\nfn main() {}\n",
         )
         .unwrap();
         std::fs::write(
@@ -2332,6 +2332,9 @@ test:
     x test-lanes args --lane host
     just _test-unit-workspace
 
+test-shard-b:
+    just _test-unit-workspace
+
 test-kvm:
     x test-lanes args --lane kvm
 
@@ -2354,6 +2357,16 @@ _test-unit-workspace:
         .unwrap();
         let err =
             check_fixture(root).expect_err("one half of a split shard cannot cover the target");
+        assert!(err.to_string().contains("carrick-linux-unit: has"), "{err}");
+        std::fs::write(
+            root.join("justfile"),
+            justfile.replace(
+                "    just _test-unit-workspace",
+                "    # just _test-unit-workspace",
+            ),
+        )
+        .unwrap();
+        let err = check_fixture(root).expect_err("an orphaned unit recipe covers no tests");
         assert!(err.to_string().contains("carrick-linux-unit: has"), "{err}");
     }
 
