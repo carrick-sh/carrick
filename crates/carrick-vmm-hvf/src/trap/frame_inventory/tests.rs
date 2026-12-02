@@ -2650,7 +2650,7 @@ fn a_stale_alias_row_never_retires_the_recycled_lease_successor() {
         perms: 3,
         guest_writable: true,
         sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken(2)),
+        ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::from_raw(2)),
         inventory_backing: InventoryBackingIdentity::Private(5190),
         shared_key_base: None,
         shared_key_offset: 0,
