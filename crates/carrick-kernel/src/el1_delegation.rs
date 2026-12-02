@@ -367,6 +367,27 @@ impl OpenSlot {
 }
 static ALLOCATED_OPEN_FILES: Mutex<[OpenSlot; MAX_ZONE_OPEN_FILES]> =
     Mutex::new([const { OpenSlot::new() }; MAX_ZONE_OPEN_FILES]);
+
+/// Read-only custody left in the host open-file table. A retired carrier must
+/// leave no allocated entries for a successor's aperture to inherit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpenLifetimeCensus {
+    pub allocated: usize,
+    pub closing: usize,
+    pub settling: usize,
+}
+
+pub fn open_lifetime_census() -> OpenLifetimeCensus {
+    let slots = ALLOCATED_OPEN_FILES.lock();
+    slots
+        .iter()
+        .fold(OpenLifetimeCensus::default(), |mut census, slot| {
+            census.allocated += usize::from(slot.allocated);
+            census.closing += usize::from(matches!(slot.cleanup, OpenCleanup::Closing(_)));
+            census.settling += usize::from(matches!(slot.cleanup, OpenCleanup::Settling));
+            census
+        })
+}
 static OWNERS: Mutex<Option<HashMap<InodeIdentity, Owner>>> = Mutex::new(None);
 static OWNERS_CHANGED: Condvar = Condvar::new();
 /// Number of owners not in `Host`: the lock-free negative fast path.
