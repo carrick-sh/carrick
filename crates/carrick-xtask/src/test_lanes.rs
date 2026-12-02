@@ -1514,17 +1514,17 @@ fn x86_job_commands(workflow: &str) -> Result<Vec<String>, String> {
         .flatten()
         .filter(|step| step["if"].is_badvalue())
         .filter_map(|step| step["run"].as_str())
-        // A command inside shell control flow may never execute. Keep this
-        // inventory conservative until a shell-aware evaluator can prove it.
+        // Credit only simple, unconditional Cargo test steps. Any other
+        // executable line could bypass a later test command (for example,
+        // `exit 0` or a shell control block).
         .filter(|script| {
             !script.lines().any(|line| {
-                let line = line.trim_start();
-                [
-                    "if ", "elif ", "for ", "while ", "until ", "case ", "select ", "fi", "done",
-                    "esac",
-                ]
-                .iter()
-                .any(|keyword| line == *keyword || line.starts_with(keyword))
+                let command = line.split('#').next().unwrap_or("").trim();
+                !command.is_empty()
+                    && (!command.starts_with("cargo test ")
+                        || [";", "&&", "||", "|", "$(", "`"]
+                            .iter()
+                            .any(|operator| command.contains(operator)))
             })
         })
         .flat_map(str::lines)
@@ -2428,6 +2428,11 @@ docker = "pending oracle"
                 "src/lib.rs",
                 "#![cfg(target_arch = \"x86_64\")]\n#[test]\nfn unit_case() {}\n",
             ),
+            (
+                "early-exit-x86",
+                "src/lib.rs",
+                "#![cfg(target_arch = \"x86_64\")]\n#[test]\nfn unit_case() {}\n",
+            ),
         ] {
             let dir = root.join("crates").join(pkg);
             std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -2443,7 +2448,7 @@ docker = "pending oracle"
         std::fs::write(nested.join("cases.rs"), "#[test]\nfn nested_unit() {}\n").unwrap();
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\", \"crates/uncovered-nested\", \"crates/unreachable-x86\", \"crates/skipped-x86\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\", \"crates/uncovered-nested\", \"crates/unreachable-x86\", \"crates/skipped-x86\", \"crates/early-exit-x86\"]\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2454,7 +2459,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
-            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n",
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n      - run: |\n          exit 0\n          cargo test -p early-exit-x86 --lib\n",
         )
         .unwrap();
 
@@ -2478,6 +2483,7 @@ docker = "pending oracle"
             "uncovered-nested: has lib/bin unit tests",
             "unreachable-x86::unreachable_x86: root",
             "skipped-x86::skipped_x86: root",
+            "early-exit-x86::early_exit_x86: root",
         ] {
             assert!(
                 msg.contains(expected),
