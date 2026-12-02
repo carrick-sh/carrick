@@ -944,16 +944,47 @@ fn shell_tokens(segment: &str) -> Vec<&str> {
 }
 
 fn cargo_test_does_not_run_all(args: &[&str]) -> bool {
-    args.contains(&"--no-run")
-        || args.contains(&"--doc")
-        || args
-            .iter()
-            .position(|arg| *arg == "--")
-            .is_some_and(|index| {
-                args[index + 1..]
-                    .iter()
-                    .any(|arg| matches!(*arg, "--list" | "--help" | "-h" | "--ignored" | "--skip"))
-            })
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        if matches!(arg, "--no-run" | "--doc") {
+            return true;
+        }
+        if arg == "--" {
+            // Harness arguments can list or filter tests. The broad unit
+            // shard handles its known skip/serial pair separately.
+            return index + 1 < args.len();
+        }
+        if matches!(
+            arg,
+            "-p" | "--package"
+                | "--bin"
+                | "--test"
+                | "--example"
+                | "--bench"
+                | "--features"
+                | "--target"
+                | "--jobs"
+                | "--manifest-path"
+                | "--profile"
+                | "--config"
+                | "--color"
+                | "--exclude"
+        ) {
+            index += 2;
+            continue;
+        }
+        if !(arg.starts_with('-')
+            || matches!(
+                arg,
+                "{{ARGS}}" | "{{_platform_features}}" | "$pkgs" | "\"$@\""
+            ))
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
@@ -2246,6 +2277,7 @@ docker = "pending oracle"
             "test-kvm:\n    cargo test -p demo --lib -- --list\n",
             "test-kvm:\n    cargo test -p demo --lib -- --skip .\n",
             "test-kvm:\n    cargo test -p demo#other --lib\n",
+            "test-kvm:\n    cargo test -p demo --lib no_such_test\n",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2266,6 +2298,7 @@ docker = "pending oracle"
             "cargo test -p demo --lib -- --list",
             "cargo test -p demo --lib -- --skip .",
             "cargo test -p demo#other --lib",
+            "cargo test -p demo --lib no_such_test",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2503,6 +2536,28 @@ docker = "pending oracle"
         assert!(
             msg.contains("multi-bin: has bin `alpha` unit tests"),
             "expected uncovered bin error for multi-bin alpha in:\n{msg}"
+        );
+
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha no_such_test\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a filtered bin command leaves alpha_unit unexecuted");
+        assert!(
+            err.to_string()
+                .contains("multi-bin: has bin `alpha` unit tests"),
+            "{err}"
         );
 
         // Complete coverage: add `--bin both-targets` and `--bin alpha` -> check passes.
