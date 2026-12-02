@@ -86,6 +86,7 @@ structural_budgets = []
 
 [bindings]
 vm_free = [
+  "carrick-softcpu-aarch64-host::soft_dispatch_witness (full loaded production-entry suite for EL1 open-lifetime teardown only; #3453)",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_single_process_refuses_timer_and_signal_syscalls_with_counted_enosys",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_single_process_pending_kernel_sigpipe_takes_default_death",

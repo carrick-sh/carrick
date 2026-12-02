@@ -19,6 +19,9 @@ scale_points = [1, 8, 32, 128]
 rationale = "open(2) creates a new open file description with its own offset and status flags; every description of an inode reads and writes the same bytes. The zone models Linux's split: one in-zone inode (size, pages, marks) shared by every open description of it, and one open-file record (offset, flags) per description. A second description is therefore not a reason to leave the zone, and a loop interleaving writes through one description with reads through another is served in-guest."
 
 [bindings]
+vm_free = [
+  "carrick-softcpu-aarch64-host::soft_dispatch_witness (full loaded production-entry suite for EL1 open-lifetime teardown only; #3453)",
+]
 embed = [
   "carrick-embed::el1_files_shared_inode_contract",
 ]
