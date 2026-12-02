@@ -529,7 +529,12 @@ fn recipe_text(root: &Path, justfile: &str, recipe: &str) -> Option<String> {
             text.push_str(&source.replace("\\\n", " "));
         }
     }
-    let subrecipes: BTreeSet<String> = text
+    let active_lines = text
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let subrecipes: BTreeSet<String> = active_lines
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .filter(|token| token.starts_with("_test-"))
         .map(str::to_owned)
@@ -1348,6 +1353,28 @@ fn load_platform_closure(
                 path: justfile_path.to_path_buf(),
                 source,
             })?;
+        let platform_recipe = recipe_text(root, &justfile, "_platform_crates")
+            .ok_or_else(|| TestLanesError::Check("missing _platform_crates recipe".into()))?;
+        let expected_pipeline = "--prefix none | grep -oE '^carrick-[a-z0-9-]+' | sort -u | sed 's/^/-p /' | tr '\\n' ' ')\"";
+        let production_assignment = format!(
+            "pkgs=\"$({{{{_admit}}}} {{{{_cargo}}}} tree -p carrick-cli {{{{_platform_features}}}} {expected_pipeline}"
+        );
+        let fixture_assignment =
+            format!("pkgs=\"$(cargo tree --locked -p carrick-cli {expected_pipeline}");
+        let platform_assignments: Vec<&str> = platform_recipe
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("pkgs="))
+            .collect();
+        if platform_assignments.len() != 1
+            || (platform_assignments[0] != production_assignment
+                && platform_assignments[0] != fixture_assignment)
+        {
+            return Err(TestLanesError::Check(
+                "_platform_crates must derive its full package set from cargo tree without a package filter"
+                    .into(),
+            ));
+        }
         let unit_workspace = recipe_text(root, &justfile, "_test-unit-workspace")
             .ok_or_else(|| TestLanesError::Check("missing _test-unit-workspace recipe".into()))?;
         // The Linux selection is derived from `_platform_crates` and removes
@@ -2567,7 +2594,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    true || cargo test -p multi-bin --bin alpha\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\n_test-unit-orphan:\n    cargo test -p multi-bin --bin gamma\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    # Run _test-unit-orphan separately\n    true || cargo test -p multi-bin --bin alpha\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\n_test-unit-orphan:\n    cargo test -p multi-bin --bin gamma\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2691,7 +2718,7 @@ docker = "pending oracle"
         // carrick-cli, while the Linux CI lane still tests its Linux closure.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
+            "_platform_crates:\n    #!/usr/bin/env bash\n    set -euo pipefail\n    pkgs=\"$(cargo tree --locked -p carrick-cli --prefix none | grep -oE '^carrick-[a-z0-9-]+' | sort -u | sed 's/^/-p /' | tr '\\n' ' ')\"\n    printf '%s\\n' \"$pkgs\"\n\n\
              test:\n    x test-lanes args --lane host\n\n\
              _test-unit-workspace:\n    pkgs=\"$(just --justfile {{justfile()}} _platform_crates | sed -E 's/-p carrick-(cli|runtime|host) //g')\"\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n",
@@ -2724,7 +2751,7 @@ docker = "pending oracle"
                 .contains("carrick-cli: has bin `hidden` unit tests"),
             "{err}"
         );
-        let covered_justfile = "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
+        let covered_justfile = "_platform_crates:\n    #!/usr/bin/env bash\n    set -euo pipefail\n    pkgs=\"$(cargo tree --locked -p carrick-cli --prefix none | grep -oE '^carrick-[a-z0-9-]+' | sort -u | sed 's/^/-p /' | tr '\\n' ' ')\"\n    printf '%s\\n' \"$pkgs\"\n\n\
              test:\n    x test-lanes args --lane host\n    cargo test -p carrick-cli --bin hidden\n\n\
              _test-unit-workspace:\n    pkgs=\"$(just --justfile {{justfile()}} _platform_crates | sed -E 's/-p carrick-(cli|runtime|host) //g')\"\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n";
@@ -2741,6 +2768,27 @@ docker = "pending oracle"
             &mut out,
         )
         .expect("both Linux platform closures and the explicit CLI bin are covered");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "| sort -u | sed 's/^/-p /'",
+                "| grep -v carrick-arm-linux | sort -u | sed 's/^/-p /'",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("_platform_crates must not silently filter a Linux package");
+        assert!(err.to_string().contains("full package set"), "{err}");
 
         std::fs::write(
             root.join("justfile"),
@@ -2879,8 +2927,7 @@ docker = "pending oracle"
         )
         .expect_err("failed target discovery must not silently skip a CI closure");
         assert!(
-            err.to_string()
-                .contains("cargo tree for x86_64-unknown-linux-gnu failed"),
+            err.to_string().contains("just _platform_crates failed"),
             "{err}"
         );
     }
