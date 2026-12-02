@@ -332,12 +332,23 @@ fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool 
     } else {
         parent.join(stem)
     };
-    file.items.into_iter().any(|item| {
+    module_items_have_tests(file.items, &module_dir, parent, seen)
+}
+
+fn module_items_have_tests(
+    items: Vec<syn::Item>,
+    module_dir: &Path,
+    explicit_base: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+) -> bool {
+    items.into_iter().any(|item| {
         let syn::Item::Mod(module) = item else {
             return false;
         };
-        if module.content.is_some() {
-            return false;
+        let module_name = module.ident.to_string();
+        if let Some((_, nested)) = module.content {
+            let nested_dir = module_dir.join(&module_name);
+            return module_items_have_tests(nested, &nested_dir, &nested_dir, seen);
         }
         let explicit = module.attrs.iter().find_map(|attr| {
             if !attr.path().is_ident("path") {
@@ -352,9 +363,8 @@ fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool 
             let syn::Lit::Str(path) = &value.lit else {
                 return None;
             };
-            Some(parent.join(path.value()))
+            Some(explicit_base.join(path.value()))
         });
-        let module_name = module.ident.to_string();
         let paths = explicit.into_iter().collect::<Vec<_>>();
         if !paths.is_empty() {
             return paths.iter().any(|path| target_tree_has_tests(path, seen));
@@ -928,6 +938,16 @@ fn shell_tokens(segment: &str) -> Vec<&str> {
     tokens
 }
 
+fn cargo_test_only_lists(args: &[&str]) -> bool {
+    args.iter()
+        .position(|arg| *arg == "--")
+        .is_some_and(|index| {
+            args[index + 1..]
+                .iter()
+                .any(|arg| matches!(*arg, "--list" | "--help" | "-h" | "--ignored"))
+        })
+}
+
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
     if is_lib {
         return cargo_test_covers_unit(line, package, UnitTargetKind::Lib);
@@ -937,6 +957,9 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
+        if cargo_test_only_lists(args) {
+            continue;
+        }
         let mut has_pkg = false;
         let mut has_matching_test = false;
         let mut has_tests = false;
@@ -1022,6 +1045,9 @@ fn cargo_test_covers_unit(line: &str, package: &str, target: UnitTargetKind<'_>)
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
+        if cargo_test_only_lists(args) {
+            continue;
+        }
         let mut has_pkg = false;
         let mut has_lib = false;
         let mut has_bins = false;
@@ -1295,22 +1321,41 @@ fn load_platform_closure(
                 path: justfile_path.to_path_buf(),
                 source,
             })?;
+        let unit_workspace = recipe_text(root, &justfile, "_test-unit-workspace")
+            .ok_or_else(|| TestLanesError::Check("missing _test-unit-workspace recipe".into()))?;
         let mut macos_excluded = BTreeSet::new();
-        for line in justfile.lines() {
+        let mut linux_unit_command = false;
+        let mut macos_unit_command = false;
+        for line in unit_workspace.lines() {
             for segment in shell_command_segments(line) {
                 let tokens = shell_tokens(segment);
                 let Some(args) = cargo_test_args_in_segment(&tokens) else {
                     continue;
                 };
-                if !args.contains(&"--workspace") || !args.contains(&"--bins") {
+                if cargo_test_only_lists(args)
+                    || !args.contains(&"--lib")
+                    || !args.contains(&"--bins")
+                {
                     continue;
                 }
+                if args.contains(&"$pkgs") {
+                    linux_unit_command = true;
+                }
+                if !args.contains(&"--workspace") {
+                    continue;
+                }
+                macos_unit_command = true;
                 for pair in args.windows(2) {
                     if pair[0] == "--exclude" {
                         macos_excluded.insert(pair[1].to_owned());
                     }
                 }
             }
+        }
+        if !linux_unit_command || !macos_unit_command {
+            return Err(TestLanesError::Check(format!(
+                "_test-unit-workspace must run lib and bin targets on both Linux ($pkgs) and macOS (--workspace): linux={linux_unit_command} macos={macos_unit_command}"
+            )));
         }
         closure.extend(
             linux_closure
@@ -2173,6 +2218,7 @@ docker = "pending oracle"
             "test-kvm:\n    cargo test -p demo --doc\n",
             "test-kvm:\n    cargo test -p demo --test integration\n",
             "test-kvm:\n    cargo test -p demo --tests\n",
+            "test-kvm:\n    cargo test -p demo --lib -- --list\n",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2190,6 +2236,7 @@ docker = "pending oracle"
             "cargo test -p demo --no-run",
             "cargo test -p demo --doc",
             "cargo test -p demo --test integration",
+            "cargo test -p demo --lib -- --list",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2283,6 +2330,11 @@ docker = "pending oracle"
                 "src/main.rs",
                 "#[test]\nfn unit_case() {}\nfn main() {}\n",
             ),
+            (
+                "uncovered-nested",
+                "src/lib.rs",
+                "mod suite { mod cases; }\n",
+            ),
         ] {
             let dir = root.join("crates").join(pkg);
             std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -2293,15 +2345,18 @@ docker = "pending oracle"
             .unwrap();
             std::fs::write(dir.join(file), src).unwrap();
         }
+        let nested = root.join("crates/uncovered-nested/src/suite");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("cases.rs"), "#[test]\nfn nested_unit() {}\n").unwrap();
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/uncovered-tokio\", \"crates/uncovered-cfg\", \"crates/uncovered-bin\", \"crates/uncovered-nested\"]\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         std::fs::write(
@@ -2327,6 +2382,7 @@ docker = "pending oracle"
             "uncovered-tokio: has lib/bin unit tests",
             "uncovered-cfg: has lib/bin unit tests",
             "uncovered-bin: has bin `uncovered-bin` unit tests",
+            "uncovered-nested: has lib/bin unit tests",
         ] {
             assert!(
                 msg.contains(expected),
@@ -2494,7 +2550,8 @@ docker = "pending oracle"
         std::fs::write(
             root.join("justfile"),
             "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
-             test:\n    x test-lanes args --lane host\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
+             test:\n    x test-lanes args --lane host\n\n\
+             _test-unit-workspace:\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
@@ -2525,13 +2582,11 @@ docker = "pending oracle"
                 .contains("carrick-cli: has bin `hidden` unit tests"),
             "{err}"
         );
-        std::fs::write(
-            root.join("justfile"),
-            "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
-             test:\n    x test-lanes args --lane host\n    cargo test --workspace --exclude carrick-cli --lib --bins\n    cargo test -p carrick-cli --bin hidden\n\n\
-             test-kvm:\n    x test-lanes args --lane kvm\n",
-        )
-        .unwrap();
+        let covered_justfile = "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
+             test:\n    x test-lanes args --lane host\n    cargo test -p carrick-cli --bin hidden\n\n\
+             _test-unit-workspace:\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
+             test-kvm:\n    x test-lanes args --lane kvm\n";
+        std::fs::write(root.join("justfile"), covered_justfile).unwrap();
         let mut out = Vec::new();
         run(
             root,
@@ -2544,6 +2599,25 @@ docker = "pending oracle"
             &mut out,
         )
         .expect("both Linux platform closures and the explicit CLI bin are covered");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace("    cargo test $pkgs --lib --bins\n", ""),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a dependency tree without a Linux test command runs no unit tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+        std::fs::write(root.join("justfile"), covered_justfile).unwrap();
 
         std::fs::remove_file(root.join("Cargo.lock")).unwrap();
         let err = run(
