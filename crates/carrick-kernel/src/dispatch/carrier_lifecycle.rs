@@ -464,7 +464,7 @@ mod tests {
         let control = context.thread().control_lease();
         assert_eq!(
             control.lifecycle().thread_executors(),
-            ThreadExecutors::Siblings
+            ThreadExecutors::RootOnly
         );
         let root_only =
             CarrierLifecycleMappings::new(FakeMapper::new(false), ThreadExecutors::RootOnly);
