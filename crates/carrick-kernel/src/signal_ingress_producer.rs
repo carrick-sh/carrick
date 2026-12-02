@@ -103,6 +103,38 @@ impl HostIngressTarget {
         })
     }
 
+    /// CPL0's retained native binding and the host execution lease have
+    /// separate generations. Authenticate the loaded host lease, then keep
+    /// the retained binding for the native registry's event identity.
+    pub fn for_retained_ring_owner(
+        context: &crate::kernel::KernelContext,
+        owner: RingOwnerControl<'_>,
+        loaded_generation: crate::kernel::objects::ExecutionGeneration,
+    ) -> Option<Self> {
+        if !context.lifecycle_page().gate().serves_ring() {
+            return None;
+        }
+        let host = context_binding(context)?;
+        if host.generation.raw() != loaded_generation.raw()
+            || owner.binding.task != host.task
+            || owner.binding.mm != host.mm
+            || owner.binding.thread_generation != host.thread_generation
+            || !owner.binding.issued()
+            || !owner.control.native_signal_owner()
+        {
+            return None;
+        }
+        Some(Self {
+            binding: owner.binding,
+            record: owner.control.zone_record()?,
+            bridge_thread: context.thread().registry_id(),
+            process_id: carrick_core_abi::EntryTaskKey::from_raw(
+                context.task().key().id.raw() as u64
+            ),
+            process_birth: carrick_core_abi::BirthSerial::of_task(context.task().key().serial),
+        })
+    }
+
     /// The host bridge's registry key for this target's thread.
     pub const fn bridge_thread(self) -> carrick_hal::ThreadId {
         self.bridge_thread
