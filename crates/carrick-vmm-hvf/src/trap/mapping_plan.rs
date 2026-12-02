@@ -565,8 +565,12 @@ impl HvfVmState {
                     carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
                         MemoryProtections::default(),
                     )),
-                    std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-                    std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                    std::sync::Arc::new(parking_lot::Mutex::new(
+                        HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL),
+                    )),
+                    std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+                        CowArmedRanges::default(),
+                    ))),
                     std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
                     root_host_cow_stats,
                     super::foreign_mm::LiveBacking::deferred(root_custody),

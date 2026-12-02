@@ -622,7 +622,7 @@ impl HvfVmState {
                 range.len,
             );
         }
-        self.cow_armed.lock().arm(ranges);
+        self.cow_armed.lock().hvf_mut().arm(ranges);
     }
 
     pub(crate) fn frame_cow_arm_snapshot(&self) -> Vec<carrick_aarch64::vmm::ForkCowRange> {
@@ -633,7 +633,7 @@ impl HvfVmState {
         &mut self,
         snapshot: Vec<carrick_aarch64::vmm::ForkCowRange>,
     ) {
-        self.cow_armed.lock().restore(snapshot);
+        self.cow_armed.lock().hvf_mut().restore(snapshot);
     }
 
     pub(crate) fn armed_frame_cow_ranges(
@@ -2005,6 +2005,7 @@ impl HvfVmState {
             // this extent is armed the same way so the extent is uniform.
             self.cow_armed
                 .lock()
+                .hvf_mut()
                 .arm(&[carrick_aarch64::vmm::ForkCowRange {
                     va: start,
                     len: semantic_len,
@@ -2396,10 +2397,10 @@ impl HvfTaskState {
             backing,
             inherited_frame: None,
             stage2_lease: Some((new_physical_ipa, CowArmedRanges::COMPOUND_SIZE)),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: new_host_ptr as usize,
                 generation: owner_generation,
-            },
+            }),
         };
         let inventory_mapping = if guest_lane {
             use carrick_mmu_core::aarch64::descriptor_txn::{AliasAccess, DescriptorOp, PageSpan};
@@ -2696,7 +2697,7 @@ impl HvfTaskState {
                 self.cow_identity.map(|identity| identity.mm),
             );
         }
-        self.cow_armed.lock().disarm(CowArmedSpan {
+        self.cow_armed.lock().hvf_mut().disarm(CowArmedSpan {
             va: page_va,
             len: span_len,
             executable: false,
@@ -3273,7 +3274,7 @@ impl HvfTaskState {
                 "HVPatch sole-owner COW stage-1 TLBI failed: {error}"
             );
         }
-        self.cow_armed.lock().disarm(span);
+        self.cow_armed.lock().hvf_mut().disarm(span);
         Ok(())
     }
 
@@ -3311,7 +3312,7 @@ impl HvfTaskState {
             (self.guest_private_cow_span(fault_va), true, 0)
         } else {
             let cow_armed = self.cow_armed.lock();
-            let candidate = cow_armed.span_for(fault_va);
+            let candidate = cow_armed.span_for(&HVF_INVENTORY_SEAL, fault_va);
             let empty = cow_armed.ranges.is_empty();
             let len = cow_armed.ranges.len();
             drop(cow_armed);
@@ -3847,10 +3848,10 @@ impl HvfTaskState {
                     backing,
                     inherited_frame: None,
                     stage2_lease: Some((new_physical_ipa, CowArmedRanges::COMPOUND_SIZE)),
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: new_host_ptr as usize,
                         generation: owner_generation,
-                    },
+                    }),
                 },
             )?)
         } else {
@@ -3910,10 +3911,10 @@ impl HvfTaskState {
                     .or(reused_extent),
                 gpa: new_physical_ipa,
                 backing,
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: new_host_ptr as usize,
                     generation: owner_generation,
-                },
+                }),
             },
         ) {
             Ok(split) => split,
@@ -4518,7 +4519,7 @@ impl HvfTaskState {
                 span.len,
             );
         }
-        self.cow_armed.lock().disarm(span);
+        self.cow_armed.lock().hvf_mut().disarm(span);
         let path = crate::hvf_aarch64_engine::HostCowPath::of_trigger(trigger.class);
         if guest_lane {
             self.mm_access
@@ -4854,7 +4855,7 @@ impl HvfVmState {
             let (candidate, next_armed_start) = {
                 let cow_armed = self.cow_armed.lock();
                 (
-                    cow_armed.span_for(current),
+                    cow_armed.span_for(&HVF_INVENTORY_SEAL, current),
                     cow_armed.next_armed_start_after(current),
                 )
             };
@@ -5688,12 +5689,17 @@ impl HvfVmState {
         });
         if self.persistent_vm_lifecycle {
             let mut inventory = self.frame_inventory.lock();
-            let mut reservation = inventory.alias_reservation.take().unwrap_or_else(|| {
-                carrick_fatal!(
-                    "hvpatch::frame_inventory",
-                    "HVPatch alias mapped without frame inventory reservation"
-                );
-            });
+            let mut reservation =
+                inventory
+                    .hvf_mut()
+                    .alias_reservation
+                    .take()
+                    .unwrap_or_else(|| {
+                        carrick_fatal!(
+                            "hvpatch::frame_inventory",
+                            "HVPatch alias mapped without frame inventory reservation"
+                        );
+                    });
             match Self::stage_mapping_in(
                 self.custody(),
                 &mut inventory,
@@ -5709,10 +5715,10 @@ impl HvfVmState {
                     backing: inventory_backing,
                     inherited_frame: None,
                     stage2_lease: None,
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: host as usize,
                         generation: owner_generation,
-                    },
+                    }),
                 },
             ) {
                 Ok(extent) => {
@@ -5723,6 +5729,7 @@ impl HvfVmState {
                         "hvpatch alias stage"
                     );
                     inventory
+                        .hvf_mut()
                         .alias_staged
                         .push(((ipa, physical_size as u64), extent));
                 }
@@ -5733,7 +5740,7 @@ impl HvfVmState {
                     );
                 }
             }
-            inventory.alias_commit = Some(reservation.commit(()));
+            inventory.hvf_mut().alias_commit = Some(reservation.commit(()));
         }
         Ok((ipa, alias_guest_writable))
     }
@@ -5898,7 +5905,7 @@ impl HvfVmState {
                     self.cow_identity.map(|identity| identity.linux_pid),
                 );
             }
-            self.cow_armed.lock().disarm(CowArmedSpan {
+            self.cow_armed.lock().hvf_mut().disarm(CowArmedSpan {
                 va,
                 len,
                 executable: false,
@@ -6271,7 +6278,7 @@ impl HvfVmState {
             // The planner emits spans only for leases it actually retires.
             let mut armed = self.cow_armed.lock();
             for span in disarm_spans {
-                armed.disarm(span);
+                armed.hvf_mut().disarm(span);
             }
             return Ok(None);
         };
@@ -6415,7 +6422,7 @@ impl HvfVmState {
         {
             let mut armed = self.cow_armed.lock();
             for span in disarm_spans {
-                armed.disarm(span);
+                armed.hvf_mut().disarm(span);
             }
         }
         // This retirement's Kernel commit is applied. If its unmap was a

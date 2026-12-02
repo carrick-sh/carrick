@@ -376,10 +376,10 @@ fn publish_frame_grant_backing(
                 backing: inventory_backing,
                 inherited_frame: None,
                 stage2_lease: Some((physical_ipa, physical_len)),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: physical_host as usize,
                     generation: owner_generation,
-                },
+                }),
             },
         )?
     };
@@ -1013,10 +1013,10 @@ pub(super) fn publish_replacing(
             backing: inventory_backing,
             inherited_frame: None,
             stage2_lease: Some((physical_ipa, physical_len)),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: physical_host as usize,
                 generation: owner_generation,
-            },
+            }),
         };
         // A foreign first write is published user-accessible at once (the
         // host lane's `set_rw`); the grant is its final kernel commit, so the
@@ -1161,10 +1161,10 @@ pub(super) fn publish_replacing(
                     backing: inventory_backing,
                     inherited_frame: None,
                     stage2_lease: Some((physical_ipa, physical_len)),
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: physical_host as usize,
                         generation: owner_generation,
-                    },
+                    }),
                 },
             )?
         };
@@ -1774,8 +1774,10 @@ mod arena_pin_tests {
             carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
                 MemoryProtections::default(),
             )),
-            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );
@@ -2099,8 +2101,10 @@ mod arena_pin_tests {
             carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
                 MemoryProtections::default(),
             )),
-            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );
@@ -2137,8 +2141,10 @@ mod arena_pin_tests {
             carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
                 MemoryProtections::default(),
             )),
-            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );

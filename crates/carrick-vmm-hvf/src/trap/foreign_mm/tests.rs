@@ -137,7 +137,7 @@ fn inventoried_cow_source_fixture(
             CowSourceInventoryFixture::Absent => unreachable!(),
         };
         let mut frame_inventory = task.frame_inventory.lock();
-        frame_inventory.extents.insert(
+        frame_inventory.hvf_mut().extents.insert(
             (key.0 + 0x1000, 0x1000),
             InventoryExtent {
                 frame: carrick_hal::FrameId::from_kernel_allocation(
@@ -149,14 +149,14 @@ fn inventoried_cow_source_fixture(
                 backing: InventoryBackingIdentity::Private(9_603),
                 stage2_base: key.0,
                 stage2_length: key.1,
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr,
                     generation: inventory_generation,
-                },
+                }),
             },
         );
         if matches!(inventory, CowSourceInventoryFixture::ConflictingOwners) {
-            frame_inventory.extents.insert(
+            frame_inventory.hvf_mut().extents.insert(
                 (key.0 + 0x2000, 0x1000),
                 InventoryExtent {
                     frame: carrick_hal::FrameId::from_kernel_allocation(
@@ -168,10 +168,10 @@ fn inventoried_cow_source_fixture(
                     backing: InventoryBackingIdentity::Private(9_606),
                     stage2_base: key.0,
                     stage2_length: key.1,
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr,
                         generation: generation.saturating_add(1),
-                    },
+                    }),
                 },
             );
         }
@@ -831,11 +831,11 @@ fn install_mm_sparse(
     let data_mapping = carrick_hal::MappingId::from_kernel_allocation(nonzero(ordinal * 10 + 1));
     let table_frame = carrick_hal::FrameId::from_kernel_allocation(nonzero(ordinal * 10 + 2));
     let data_frame = carrick_hal::FrameId::from_kernel_allocation(nonzero(ordinal * 10 + 3));
-    let mut inventory = HvpatchFrameInventory {
+    let mut inventory = hvf_seal(carrick_aarch64::frame_inventory::HvpatchFrameInventory {
         initialized: true,
-        ..HvpatchFrameInventory::default()
-    };
-    inventory.extents.insert(
+        ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
+    });
+    inventory.hvf_mut().extents.insert(
         (root, table_bytes.len() as u64),
         InventoryExtent {
             frame: table_frame,
@@ -843,13 +843,13 @@ fn install_mm_sparse(
             backing: InventoryBackingIdentity::Private(ordinal * 10 + 4),
             stage2_base: root,
             stage2_length: table_bytes.len() as u64,
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: table_host,
                 generation: table_generation,
-            },
+            }),
         },
     );
-    inventory.extents.insert(
+    inventory.hvf_mut().extents.insert(
         (data_ipa, data_len as u64),
         InventoryExtent {
             frame: data_frame,
@@ -857,26 +857,30 @@ fn install_mm_sparse(
             backing: InventoryBackingIdentity::Private(ordinal * 10 + 5),
             stage2_base: data_ipa,
             stage2_length: data_len as u64,
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: data_host,
                 generation: data_generation,
-            },
+            }),
         },
     );
     {
         let mut frames = inventory.frames.lock();
-        frames.references.insert(table_frame, 1);
-        frames.references.insert(data_frame, 1);
+        frames.hvf_mut().references.insert(table_frame, 1);
+        frames.hvf_mut().references.insert(data_frame, 1);
         frames
+            .hvf_mut()
             .extent_references
             .insert((table_frame, root, table_bytes.len() as u64), 1);
         frames
+            .hvf_mut()
             .extent_references
             .insert((data_frame, data_ipa, data_len as u64), 1);
         frames
+            .hvf_mut()
             .stage2_references
             .insert((root, table_bytes.len() as u64), 1);
         frames
+            .hvf_mut()
             .stage2_references
             .insert((data_ipa, data_len as u64), 1);
     }
@@ -1013,6 +1017,7 @@ fn prepare_foreign_cow(
         .state
         .cow_armed
         .lock()
+        .hvf_mut()
         .arm(&[carrick_aarch64::vmm::ForkCowRange {
             va: TEST_VA,
             len: data_key.1 as usize,
@@ -1539,7 +1544,14 @@ fn guest_owned_foreign_cow_refusal_before_submission_rolls_back_every_stage() {
             aliases_before,
             "phase {phase}"
         );
-        assert!(installed.state.cow_armed.lock().span_for(TEST_VA).is_some());
+        assert!(
+            installed
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_some()
+        );
         let caller = lending.caller.as_ref().unwrap();
         assert_eq!(caller.drains, 0, "phase {phase}");
         assert!(
@@ -1634,7 +1646,14 @@ fn guest_owned_foreign_cow_el1_refusal_rolls_back_every_stage() {
             aliases_before,
             "{outcome:?}"
         );
-        assert!(installed.state.cow_armed.lock().span_for(TEST_VA).is_some());
+        assert!(
+            installed
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_some()
+        );
         assert!(
             caller.slots.as_slice().iter().all(|slot| slot.state() == 0),
             "{outcome:?}: the answered slot is free"
@@ -2203,7 +2222,14 @@ fn sparse_replacement_failure_preserves_preimage_before_retirement() {
         let mut bytes = [0; 4];
         read_installed(&transport, &installed, &mut bytes).unwrap();
         assert_eq!(&bytes, b"kept");
-        assert!(installed.state.cow_armed.lock().span_for(TEST_VA).is_some());
+        assert!(
+            installed
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_some()
+        );
     }
 }
 
@@ -2369,7 +2395,12 @@ fn rx_ptrace_text_cow_case(guest: bool) {
         owner_generation: generation,
     });
     assert!(
-        child.state.cow_armed.lock().span_for(TEST_VA).is_none(),
+        child
+            .state
+            .cow_armed
+            .lock()
+            .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+            .is_none(),
         "RX ptrace text must not depend on writable-fault COW arming",
     );
 
@@ -2705,6 +2736,7 @@ fn ptrace_text_cow_uses_authenticated_span_when_preexisting_arm_differs() {
         .state
         .cow_armed
         .lock()
+        .hvf_mut()
         .arm(&[carrick_aarch64::vmm::ForkCowRange {
             va: TEST_VA + 0x80,
             len: 0x1000,
@@ -3393,7 +3425,14 @@ fn foreign_cow_each_reversible_boundary_restores_exact_stage1_inventory_and_owne
             "phase {phase} must fail before commit"
         );
         assert_eq!(foreign_cow_fingerprint(&installed), before, "phase {phase}");
-        assert!(installed.state.cow_armed.lock().span_for(TEST_VA).is_some());
+        assert!(
+            installed
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_some()
+        );
         let expected_invalidations = if phase == 4 {
             2
         } else if phase == 3 {
@@ -3646,6 +3685,7 @@ fn foreign_mm_retain_pins_covering_owner_for_cow_split_inventory_fragment() {
     {
         let mut inventory = installed.state.frame_inventory.ledger.lock();
         let extent = inventory
+            .hvf_mut()
             .extents
             .remove(&owner_key)
             .expect("full compound inventory extent");
@@ -3654,7 +3694,7 @@ fn foreign_mm_retain_pins_covering_owner_for_cow_split_inventory_fragment() {
             owner_key,
             "split logical mapping must retain its authenticated covering owner",
         );
-        inventory.extents.insert(fragment_key, extent);
+        inventory.hvf_mut().extents.insert(fragment_key, extent);
     }
 
     let endpoint = carrick_hal::ForeignMmEndpoint::for_carrier(Arc::new(transport.clone()));
@@ -3816,9 +3856,11 @@ fn retained_old_token_drop_only_enqueues_before_the_executor_safe_point() {
             (
                 (ipa, usize::try_from(length).expect("fixture extent length")),
                 global_frame_host_owner_identity(ipa, length)
-                    .map(|(host_addr, generation)| InventoryStage2OwnerIdentity {
-                        host_addr,
-                        generation,
+                    .map(|(host_addr, generation)| {
+                        hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr,
+                            generation,
+                        })
                     })
                     .expect("fixture exact owner identity"),
             )
@@ -3828,7 +3870,9 @@ fn retained_old_token_drop_only_enqueues_before_the_executor_safe_point() {
         mappings: TaskMappingIndex::new(),
         extents,
         predecessor_aliases: Vec::new(),
-        frames: Arc::new(parking_lot::Mutex::new(InventoryFrameRegistry::default())),
+        frames: Arc::new(parking_lot::Mutex::new(hvf_seal(
+            carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
+        ))),
         mm_root_slot: None,
         mm_access: None,
         predecessor_identity: carrick_hal::ExecPredecessorIdentity {
@@ -3864,8 +3908,10 @@ fn retained_old_token_drop_only_enqueues_before_the_executor_safe_point() {
     let replacement_state = MmAccessState::new_unbound(
         carrick_aarch64::Stage1Authority::new(),
         carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(MemoryProtections::default())),
-        Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         Arc::new(parking_lot::Mutex::new(Vec::new())),
         crate::hvf_aarch64_engine::HostCowStats::default(),
     );
@@ -4395,12 +4441,16 @@ fn copied_fork_child_activation_publishes_exact_foreign_mm_binding() {
         mm_root_stage2: parking_lot::Mutex::new(None),
         container_root: ContainerRootToken::from_raw(1),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::Active {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
             receipt,
             retirement: None,
         }),
         kernel_mm: parking_lot::Mutex::new(Some(mm)),
-        cow_armed: Some(Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()))),
+        cow_armed: Some(Arc::new(parking_lot::Mutex::new(hvf_seal(
+            CowArmedRanges::default(),
+        )))),
         cow_deferred_publications: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         mm_access: parking_lot::Mutex::new(None),
         pending_publication_receipts: parking_lot::Mutex::new(Vec::new()),
@@ -4581,12 +4631,16 @@ fn production_manager_bound_through_runtime_task_state_grows_extension_arenas() 
         mm_root_stage2: parking_lot::Mutex::new(None),
         container_root: ContainerRootToken::from_raw(1),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::Active {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
             receipt,
             retirement: None,
         }),
         kernel_mm: parking_lot::Mutex::new(Some(mm)),
-        cow_armed: Some(Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()))),
+        cow_armed: Some(Arc::new(parking_lot::Mutex::new(hvf_seal(
+            CowArmedRanges::default(),
+        )))),
         cow_deferred_publications: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         mm_access: parking_lot::Mutex::new(None),
         pending_publication_receipts: parking_lot::Mutex::new(Vec::new()),
@@ -4740,12 +4794,16 @@ fn production_resolver_under_manager_lock_does_not_deadlock_on_multi_arena_sync(
         mm_root_stage2: parking_lot::Mutex::new(None),
         container_root: ContainerRootToken::from_raw(1),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::Active {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
             receipt,
             retirement: None,
         }),
         kernel_mm: parking_lot::Mutex::new(Some(mm)),
-        cow_armed: Some(Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()))),
+        cow_armed: Some(Arc::new(parking_lot::Mutex::new(hvf_seal(
+            CowArmedRanges::default(),
+        )))),
         cow_deferred_publications: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         mm_access: parking_lot::Mutex::new(None),
         pending_publication_receipts: parking_lot::Mutex::new(Vec::new()),
@@ -4936,12 +4994,16 @@ fn child_fork_replicates_multi_arena_stage1_page_tables() {
         mm_root_stage2: parking_lot::Mutex::new(None),
         container_root: ContainerRootToken::from_raw(1),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::Active {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
             receipt,
             retirement: None,
         }),
         kernel_mm: parking_lot::Mutex::new(Some(mm)),
-        cow_armed: Some(Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()))),
+        cow_armed: Some(Arc::new(parking_lot::Mutex::new(hvf_seal(
+            CowArmedRanges::default(),
+        )))),
         cow_deferred_publications: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         mm_access: parking_lot::Mutex::new(None),
         pending_publication_receipts: parking_lot::Mutex::new(Vec::new()),
@@ -5327,10 +5389,10 @@ fn fork_overlay_owner_lookup_does_not_rescan_every_source_mapping() {
                 backing: InventoryBackingIdentity::Private(1 + index as u64),
                 stage2_base: physical_ipa,
                 stage2_length: desc.physical_size as u64,
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: 0,
                     generation: 0,
-                },
+                }),
             },
         );
         mappings.push(desc);
@@ -5396,10 +5458,10 @@ fn structural_vvar_fork_inheritance_requires_exact_live_custody() {
         .expect("structural vvar owner");
     let identity = *owner.retained.record_identity.lock();
     let desc = ThreadMappingDesc::from_region(&region);
-    let exact_owner = InventoryStage2OwnerIdentity {
+    let exact_owner = hvf_seal(InventoryStage2OwnerIdentity {
         host_addr: desc.physical_host_addr as usize,
         generation: desc.owner_generation,
-    };
+    });
     let extent = InventoryExtent {
         frame: carrick_hal::FrameId::from_kernel_allocation(NonZeroU64::new(860).unwrap()),
         mapping: carrick_hal::MappingId::from_kernel_allocation(NonZeroU64::new(861).unwrap()),
@@ -5634,7 +5696,9 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
         shared_key_offset: 0,
         owner_generation: 0,
     };
-    let parent_inventory = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let parent_inventory = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let initial_transaction =
         carrick_hal::KernelTransactionId::from_kernel_allocation(NonZeroU64::new(869).unwrap());
     let mut initial_reservation = carrick_hal::FrameInventoryReservation::from_kernel_candidates(
@@ -5672,7 +5736,7 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
             },
         )
         .expect("stage initial vvar inventory through production path");
-        inventory.initialized = true;
+        inventory.hvf_mut().initialized = true;
         extent
     };
     let overlay_extent = {
@@ -5724,7 +5788,7 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
                 MemoryProtections::default(),
             )),
             parent_inventory,
-            Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         ),
@@ -6223,7 +6287,7 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
             !carrick_mmu_core::aarch64::terminal_descriptor_may_write(leaf),
             "read-only vvar must carry no Linux write intent: {leaf:#x}"
         );
-        child_task.cow_armed.lock().ranges.clear();
+        child_task.cow_armed.lock().hvf_mut().ranges.clear();
         let published = std::cell::RefCell::new(Vec::new());
         struct VvarService<'a> {
             inner: RetainedReuseGuestService<'a>,
@@ -6341,7 +6405,7 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
         child_task
             .cow_armed
             .lock()
-            .span_for(generation_address)
+            .span_for(&HVF_INVENTORY_SEAL, generation_address)
             .is_none(),
         "successful privileged refresh must disarm the child vvar span",
     );
@@ -6440,10 +6504,10 @@ fn production_fork_vvar_refresh(owner_cow_pages: Option<usize>, owner_selected: 
             mapping.gpa == child_private_key.0
                 && mapping.length == child_private_key.1
                 && mapping.stage2_owner
-                    == InventoryStage2OwnerIdentity {
+                    == hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: child_private_owner.as_ptr() as usize,
                         generation: child_private_owner.generation(),
-                    }
+                    })
         }),
         "the second fork must carry the COW overlay's exact inventory authority",
     );
@@ -6837,10 +6901,10 @@ fn initial_fixed_mapping_composes_through_first_fork_preparation() {
             inherited_mapping: Some(inherited_mapping),
             backing: InventoryBackingIdentity::Private(844),
             stage2_lease: (projected.physical_ipa, projected.physical_size as u64),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: projected.physical_host_addr as usize,
                 generation: projected.owner_generation,
-            },
+            }),
             fork_frame_receipt_kind: Some(
                 carrick_observability::probes::HvpatchForkFrameKind::PrivateCow,
             ),
@@ -6853,8 +6917,10 @@ fn initial_fixed_mapping_composes_through_first_fork_preparation() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (0x9000_0000, 0x20_0000),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     plan.stage_with_reservation_factory(|frame_candidates, mapping_candidates, capacity| {
@@ -7003,10 +7069,10 @@ fn private_overlay_publication_preserves_structural_owner_across_fork() {
             inherited_mapping: Some(inherited_mapping),
             backing: InventoryBackingIdentity::Private(892),
             stage2_lease: (projected.physical_ipa, projected.physical_size as u64),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: projected.physical_host_addr as usize,
                 generation: projected.owner_generation,
-            },
+            }),
             fork_frame_receipt_kind: Some(
                 carrick_observability::probes::HvpatchForkFrameKind::PrivateCow,
             ),
@@ -7019,8 +7085,10 @@ fn private_overlay_publication_preserves_structural_owner_across_fork() {
         persistent_vm_lifecycle: true,
         mm_root_slot: root_slot,
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     plan.stage_with_reservation_factory(|frame_candidates, mapping_candidates, capacity| {
@@ -7189,10 +7257,10 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
             )),
             backing: InventoryBackingIdentity::Private(801),
             stage2_lease: (physical_ipa, len),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: host_addr as usize,
                 generation: owner_generation,
-            },
+            }),
             fork_frame_receipt_kind: Some(
                 carrick_observability::probes::HvpatchForkFrameKind::PrivateCow,
             ),
@@ -7205,8 +7273,10 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (physical_ipa, len),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     plan.stage_with_reservation_factory(|frame_candidates, mapping_candidates, capacity| {
@@ -7349,10 +7419,10 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
             )),
             backing: overlay_publication.inventory_backing,
             stage2_lease: (physical_ipa, len),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: host_addr as usize,
                 generation: owner_generation,
-            },
+            }),
             fork_frame_receipt_kind: Some(
                 carrick_observability::probes::HvpatchForkFrameKind::PrivateCow,
             ),
@@ -7365,8 +7435,10 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (physical_ipa + 0x20_0000, len),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     grandchild_plan
@@ -7437,7 +7509,7 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
         carrick_aarch64::Stage1Authority::new(),
         carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(MemoryProtections::default())),
         ledger,
-        Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         Arc::new(parking_lot::Mutex::new(Vec::new())),
         crate::hvf_aarch64_engine::HostCowStats::default(),
     );
@@ -7517,8 +7589,10 @@ fn owned_foreign_mm_registration_teardown_is_exact_and_stale_safe() {
             carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(
                 MemoryProtections::default(),
             )),
-            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         )
@@ -7826,124 +7900,126 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         },
     ]);
 
-    let parent_inventory = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory {
-        initialized: true,
-        extents: std::collections::BTreeMap::from([
-            (
-                (0x8800_0000_0000, crate::memory::LINUX_PAGE_TABLES_SIZE),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(1).unwrap(),
-                    ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(1).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(1),
-                    stage2_base: 0x8800_0000_0000,
-                    stage2_length: crate::memory::LINUX_PAGE_TABLES_SIZE,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_pt_addr as usize,
-                        generation: 1,
-                    },
-                },
-            ),
-            (
-                (0x8800_1000_0000, crate::memory::LINUX_EL1_VECTORS_SIZE),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(2).unwrap(),
-                    ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(2).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(2),
-                    stage2_base: 0x8800_1000_0000,
-                    stage2_length: crate::memory::LINUX_EL1_VECTORS_SIZE,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_el1_addr as usize,
-                        generation: 1,
-                    },
-                },
-            ),
-            (
+    let parent_inventory = Arc::new(parking_lot::Mutex::new(hvf_seal(
+        carrick_aarch64::frame_inventory::HvpatchFrameInventory {
+            initialized: true,
+            extents: std::collections::BTreeMap::from([
                 (
-                    0x8800_2000_0000,
-                    crate::memory::LINUX_SYSCALL_MAILBOX_ARENA_SIZE,
+                    (0x8800_0000_0000, crate::memory::LINUX_PAGE_TABLES_SIZE),
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(1).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(1).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(1),
+                        stage2_base: 0x8800_0000_0000,
+                        stage2_length: crate::memory::LINUX_PAGE_TABLES_SIZE,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_pt_addr as usize,
+                            generation: 1,
+                        }),
+                    },
                 ),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(3).unwrap(),
-                    ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(3).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(3),
-                    stage2_base: 0x8800_2000_0000,
-                    stage2_length: crate::memory::LINUX_SYSCALL_MAILBOX_ARENA_SIZE,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_mailbox_addr as usize,
-                        generation: 1,
+                (
+                    (0x8800_1000_0000, crate::memory::LINUX_EL1_VECTORS_SIZE),
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(2).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(2).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(2),
+                        stage2_base: 0x8800_1000_0000,
+                        stage2_length: crate::memory::LINUX_EL1_VECTORS_SIZE,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_el1_addr as usize,
+                            generation: 1,
+                        }),
                     },
-                },
-            ),
-            (
-                (parent_rx_ipa, 0x4000),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(4).unwrap(),
+                ),
+                (
+                    (
+                        0x8800_2000_0000,
+                        crate::memory::LINUX_SYSCALL_MAILBOX_ARENA_SIZE,
                     ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(4).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(4),
-                    stage2_base: parent_rx_ipa,
-                    stage2_length: 0x4000,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_rx_addr as usize,
-                        generation: parent_rx_gen,
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(3).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(3).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(3),
+                        stage2_base: 0x8800_2000_0000,
+                        stage2_length: crate::memory::LINUX_SYSCALL_MAILBOX_ARENA_SIZE,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_mailbox_addr as usize,
+                            generation: 1,
+                        }),
                     },
-                },
-            ),
-            (
-                (parent_rw_ipa, 0x4000),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(5).unwrap(),
-                    ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(5).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(5),
-                    stage2_base: parent_rw_ipa,
-                    stage2_length: 0x4000,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_rw_addr as usize,
-                        generation: parent_rw_gen,
+                ),
+                (
+                    (parent_rx_ipa, 0x4000),
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(4).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(4).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(4),
+                        stage2_base: parent_rx_ipa,
+                        stage2_length: 0x4000,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_rx_addr as usize,
+                            generation: parent_rx_gen,
+                        }),
                     },
-                },
-            ),
-            (
-                (parent_cow_ipa, 0x4000),
-                InventoryExtent {
-                    frame: carrick_hal::FrameId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(6).unwrap(),
-                    ),
-                    mapping: carrick_hal::MappingId::from_kernel_allocation(
-                        std::num::NonZeroU64::new(6).unwrap(),
-                    ),
-                    backing: InventoryBackingIdentity::Private(6),
-                    stage2_base: parent_cow_ipa,
-                    stage2_length: 0x4000,
-                    stage2_owner: InventoryStage2OwnerIdentity {
-                        host_addr: parent_cow_addr as usize,
-                        generation: parent_cow_gen,
+                ),
+                (
+                    (parent_rw_ipa, 0x4000),
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(5).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(5).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(5),
+                        stage2_base: parent_rw_ipa,
+                        stage2_length: 0x4000,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_rw_addr as usize,
+                            generation: parent_rw_gen,
+                        }),
                     },
-                },
-            ),
-        ])
-        .into(),
-        ..HvpatchFrameInventory::default()
-    }));
+                ),
+                (
+                    (parent_cow_ipa, 0x4000),
+                    InventoryExtent {
+                        frame: carrick_hal::FrameId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(6).unwrap(),
+                        ),
+                        mapping: carrick_hal::MappingId::from_kernel_allocation(
+                            std::num::NonZeroU64::new(6).unwrap(),
+                        ),
+                        backing: InventoryBackingIdentity::Private(6),
+                        stage2_base: parent_cow_ipa,
+                        stage2_length: 0x4000,
+                        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
+                            host_addr: parent_cow_addr as usize,
+                            generation: parent_cow_gen,
+                        }),
+                    },
+                ),
+            ])
+            .into(),
+            ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
+        },
+    )));
 
     let parent_task = HvfTaskState {
         mappings: parent_mappings,
@@ -7960,7 +8036,7 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
                 MemoryProtections::default(),
             )),
             parent_inventory,
-            Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         ),
@@ -8531,18 +8607,18 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
     // 7. Stale / tampered generation is rejected
     let mut stale_extents = child_inventory.lock().extents.clone();
     if let Some(inv_entry) = stale_extents.get_mut(&(pt_physical_ipa, pt_physical_size as u64)) {
-        inv_entry.stage2_owner.generation = pt_epoch.raw() + 999;
+        inv_entry.stage2_owner.hvf_mut().generation = pt_epoch.raw() + 999;
     }
-    let stale_inventory = HvpatchFrameInventory {
+    let stale_inventory = hvf_seal(carrick_aarch64::frame_inventory::HvpatchFrameInventory {
         initialized: true,
         extents: stale_extents.into(),
-        ..HvpatchFrameInventory::default()
-    };
+        ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
+    });
     let stale_mm_access = MmAccessState::new_unbound(
         carrick_aarch64::Stage1Authority::new(),
         carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(MemoryProtections::default())),
         Arc::new(parking_lot::Mutex::new(stale_inventory)),
-        Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         Arc::new(parking_lot::Mutex::new(Vec::new())),
         crate::hvf_aarch64_engine::HostCowStats::default(),
     );
@@ -10127,10 +10203,10 @@ fn owned_global_frame_alias_uses_the_fresh_registered_owner_generation() {
             inherited_mapping: None,
             backing: InventoryBackingIdentity::Private(930),
             stage2_lease: (physical_ipa, len),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: physical_host_addr as usize,
                 generation: 0,
-            },
+            }),
             fork_frame_receipt_kind: None,
         }],
         protections: carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(
@@ -10141,8 +10217,10 @@ fn owned_global_frame_alias_uses_the_fresh_registered_owner_generation() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (0x9a00_6000_0000, 0x20_0000),
         container_root: ContainerRootToken::from_raw(2),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     let ids = std::sync::atomic::AtomicU64::new(931);
@@ -10343,10 +10421,10 @@ fn abort_prepared_child_preserves_borrowed_parent_global_frame_owner() {
                 inherited_mapping: None,
                 backing: InventoryBackingIdentity::Private(1),
                 stage2_lease: (pt_ipa, pt_len),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: pt_host_addr as usize,
                     generation: 0,
-                },
+                }),
                 fork_frame_receipt_kind: None,
             },
             ProcessInventoryDesc {
@@ -10361,10 +10439,10 @@ fn abort_prepared_child_preserves_borrowed_parent_global_frame_owner() {
                 inherited_mapping: Some(parent_mapping),
                 backing: InventoryBackingIdentity::Private(2),
                 stage2_lease: (parent_ipa, parent_len),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: parent_addr as usize,
                     generation: parent_gen,
-                },
+                }),
                 fork_frame_receipt_kind: Some(
                     carrick_observability::probes::HvpatchForkFrameKind::PrivateCow,
                 ),
@@ -10378,8 +10456,10 @@ fn abort_prepared_child_preserves_borrowed_parent_global_frame_owner() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (pt_ipa, pt_len),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::clone(&transport),
     };
     let ids = std::sync::atomic::AtomicU64::new(900);
@@ -10509,8 +10589,10 @@ fn partial_structural_map_plan(root_ipa: u64) -> (ProcessSpecPlan, Arc<CarrierVm
         persistent_vm_lifecycle: true,
         mm_root_slot: (root_ipa, 0x20_0000),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: transport,
     };
     (plan, custody)
@@ -10784,8 +10866,10 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (pt_ipa, 0x20_0000),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::new(CarrierForeignMmTransport::new()),
     };
     _stage2_stub.set_fail_next_map(true);
@@ -10843,37 +10927,47 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
     let sentinel_mapping =
         carrick_hal::MappingId::from_kernel_allocation(std::num::NonZeroU64::new(92).unwrap());
     let sentinel_backing = InventoryBackingIdentity::Private(93);
-    let sentinel_owner = InventoryStage2OwnerIdentity {
+    let sentinel_owner = hvf_seal(InventoryStage2OwnerIdentity {
         host_addr: sentinel_host.as_ptr() as usize,
         generation: 0,
-    };
-    let sentinel_frames = Arc::new(parking_lot::Mutex::new(InventoryFrameRegistry {
-        shared: std::collections::BTreeMap::from([(sentinel_backing, sentinel_frame)]),
-        references: std::collections::BTreeMap::from([(sentinel_frame, 3)]),
-        extent_references: std::collections::BTreeMap::from([(
-            (sentinel_frame, sentinel_ipa, sentinel_len),
-            2,
-        )]),
-        stage2_references: std::collections::BTreeMap::from([((sentinel_ipa, sentinel_len), 4)]),
-        authority_retained_stage2: std::collections::BTreeSet::from([(sentinel_ipa, sentinel_len)]),
-    }));
-    let inventory_shared = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory {
-        initialized: true,
-        extents: std::collections::BTreeMap::from([(
-            (sentinel_ipa, sentinel_len),
-            InventoryExtent {
-                frame: sentinel_frame,
-                mapping: sentinel_mapping,
-                backing: sentinel_backing,
-                stage2_base: sentinel_ipa,
-                stage2_length: sentinel_len,
-                stage2_owner: sentinel_owner,
-            },
-        )])
-        .into(),
-        frames: sentinel_frames,
-        ..HvpatchFrameInventory::default()
-    }));
+    });
+    let sentinel_frames = Arc::new(parking_lot::Mutex::new(hvf_seal(
+        carrick_aarch64::frame_inventory::InventoryFrameRegistry {
+            shared: std::collections::BTreeMap::from([(sentinel_backing, sentinel_frame)]),
+            references: std::collections::BTreeMap::from([(sentinel_frame, 3)]),
+            extent_references: std::collections::BTreeMap::from([(
+                (sentinel_frame, sentinel_ipa, sentinel_len),
+                2,
+            )]),
+            stage2_references: std::collections::BTreeMap::from([(
+                (sentinel_ipa, sentinel_len),
+                4,
+            )]),
+            authority_retained_stage2: std::collections::BTreeSet::from([(
+                sentinel_ipa,
+                sentinel_len,
+            )]),
+        },
+    )));
+    let inventory_shared = Arc::new(parking_lot::Mutex::new(hvf_seal(
+        carrick_aarch64::frame_inventory::HvpatchFrameInventory {
+            initialized: true,
+            extents: std::collections::BTreeMap::from([(
+                (sentinel_ipa, sentinel_len),
+                InventoryExtent {
+                    frame: sentinel_frame,
+                    mapping: sentinel_mapping,
+                    backing: sentinel_backing,
+                    stage2_base: sentinel_ipa,
+                    stage2_length: sentinel_len,
+                    stage2_owner: sentinel_owner,
+                },
+            )])
+            .into(),
+            frames: sentinel_frames,
+            ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
+        },
+    )));
     let authoritative_preimage = inventory_fingerprint(&inventory_shared.lock());
 
     let mut plan_stage_fail = ProcessSpecPlan {
@@ -10932,10 +11026,10 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
                 inherited_mapping: None,
                 backing: InventoryBackingIdentity::Private(1),
                 stage2_lease: (pt_ipa2_row1, 0x20_0000),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: pt_host_addr2_row1 as usize,
                     generation: 0,
-                },
+                }),
                 fork_frame_receipt_kind: None,
             },
             ProcessInventoryDesc {
@@ -10950,10 +11044,10 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
                 inherited_mapping: None,
                 backing: InventoryBackingIdentity::Private(2),
                 stage2_lease: (pt_ipa2_row2, 0x20_0000),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: pt_host_addr2_row2 as usize,
                     generation: 0,
-                },
+                }),
                 fork_frame_receipt_kind: None,
             },
         ],
@@ -10966,7 +11060,7 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
         mm_root_slot: (pt_ipa2_row1, 0x20_0000),
         container_root: ContainerRootToken::from_raw(1),
         frame_inventory: Arc::clone(&inventory_shared),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::new(CarrierForeignMmTransport::new()),
     };
     plan_stage_fail
@@ -11111,10 +11205,10 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
             inherited_mapping: None,
             backing: InventoryBackingIdentity::Private(1),
             stage2_lease: (pt_ipa3, 0x20_0000),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: pt_host_addr3 as usize,
                 generation: 0,
-            },
+            }),
             fork_frame_receipt_kind: None,
         }],
         protections: carrick_guest_mem::UserMemoryAuthority::from_legacy(Arc::new(
@@ -11125,8 +11219,10 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
         persistent_vm_lifecycle: true,
         mm_root_slot: (pt_ipa3, 0x20_0000),
         container_root: ContainerRootToken::from_raw(1),
-        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-        cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+        frame_inventory: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        ))),
+        cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
         carrier_foreign_mm_transport: Arc::new(CarrierForeignMmTransport::new()),
     };
     plan_pub_fail
@@ -11703,6 +11799,7 @@ fn live_resolver_retains_exact_owner_pin_and_rejects_nonmatching_generation_and_
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .insert(
             (ext_ipa, 4096),
@@ -11712,10 +11809,10 @@ fn live_resolver_retains_exact_owner_pin_and_rejects_nonmatching_generation_and_
                 backing: InventoryBackingIdentity::Private(300 * 10 + 7),
                 stage2_base: ext_ipa,
                 stage2_length: 4096,
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: ext_host,
                     generation: ext_generation,
-                },
+                }),
             },
         );
 
@@ -11766,10 +11863,12 @@ fn live_resolver_retains_exact_owner_pin_and_rejects_nonmatching_generation_and_
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .get_mut(&(ext_ipa, 4096))
         .unwrap()
         .stage2_owner
+        .hvf_mut()
         .generation = ext_generation + 1000;
     // Clear cache to test slow-path generation authentication
     resolver.retained_owners.write().remove(&ext_ipa);
@@ -11784,10 +11883,12 @@ fn live_resolver_retains_exact_owner_pin_and_rejects_nonmatching_generation_and_
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .get_mut(&(ext_ipa, 4096))
         .unwrap()
         .stage2_owner
+        .hvf_mut()
         .generation = 0;
     assert!(
         resolver.host_ptr_for_base(ext_ipa).is_none(),
@@ -11837,6 +11938,7 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .remove(&(root, carrick_mem::memory::LINUX_PAGE_TABLES_SIZE));
 
@@ -11850,6 +11952,7 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .insert(
             (ext_ipa, 4096),
@@ -11859,10 +11962,10 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
                 backing: InventoryBackingIdentity::Private(301 * 10 + 7),
                 stage2_base: ext_ipa,
                 stage2_length: 4096,
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: ext_host,
                     generation: ext_generation,
-                },
+                }),
             },
         );
 
@@ -11995,10 +12098,12 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .get_mut(&(ext_ipa, 4096))
         .unwrap()
         .stage2_owner
+        .hvf_mut()
         .generation = ext_generation + 1;
     assert!(
         resolver.host_ptr_for_base(ext_ipa).is_none(),
@@ -12015,10 +12120,12 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .get_mut(&(ext_ipa, 4096))
         .unwrap()
         .stage2_owner
+        .hvf_mut()
         .generation = ext_generation;
     assert!(resolver.host_ptr_for_base(ext_ipa).is_some());
     installed
@@ -12026,6 +12133,7 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
         .frame_inventory
         .ledger
         .lock()
+        .hvf_mut()
         .extents
         .remove(&(ext_ipa, 4096));
     assert!(
@@ -12887,7 +12995,14 @@ mod guest_cow {
 
         // Before settlement the host still believes the span shares the old
         // compound: every host authority names it, and the span is armed.
-        assert!(child.state.cow_armed.lock().span_for(TEST_VA).is_some());
+        assert!(
+            child
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_some()
+        );
         assert!(child.live.0.read().mapping_ids.contains(&old_mapping));
 
         // Settlement needs the MM's editor excluded; another MM's proof
@@ -12911,7 +13026,12 @@ mod guest_cow {
         );
         assert!(!pool.any_completed());
         assert!(
-            child.state.cow_armed.lock().span_for(TEST_VA).is_none(),
+            child
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_none(),
             "the settled span is disarmed"
         );
         let live = child.live.0.read().clone();
@@ -12987,7 +13107,14 @@ mod guest_cow {
             0,
             "the completion is settled into the MM's bound state"
         );
-        assert!(child.state.cow_armed.lock().span_for(TEST_VA).is_none());
+        assert!(
+            child
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_none()
+        );
     }
 
     fn old_key_root(child: &InstalledMm) -> (u64, u64) {
@@ -13147,8 +13274,10 @@ mod guest_cow {
         let state = MmAccessState::new(
             carrick_aarch64::Stage1Authority::new(),
             protections,
-            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
             crate::trap::foreign_mm::LiveBacking::immediate(custody),
@@ -13214,8 +13343,10 @@ mod guest_cow {
             let state = MmAccessState::new(
                 carrick_aarch64::Stage1Authority::new(),
                 protections,
-                Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-                Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                    &HVF_INVENTORY_SEAL,
+                ))),
+                Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
                 Arc::new(parking_lot::Mutex::new(Vec::new())),
                 crate::hvf_aarch64_engine::HostCowStats::default(),
                 crate::trap::foreign_mm::LiveBacking::immediate(Arc::clone(&custody)),
@@ -13291,7 +13422,14 @@ mod guest_cow {
         let runtime = child.state.cow_runtime.read().clone().unwrap();
         crate::trap::guest_cow::settle_one(&child.state, &custody, &runtime, &completion, &[])
             .expect("settlement derives the source's write intent from the leaf");
-        assert!(child.state.cow_armed.lock().span_for(TEST_VA).is_none());
+        assert!(
+            child
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, TEST_VA)
+                .is_none()
+        );
         let replacement = alias_registry()
             .lock()
             .newest_matching_for_process(
@@ -13314,7 +13452,7 @@ mod guest_cow {
         let _stub = ScopedStage2MapTestStub::enable();
         let (mut child, pool) =
             forked_guest_child_with(810, 0x9a01_3800_0000, 0x9b01_3800_0000, true);
-        child.state.cow_armed.lock().restore(Vec::new());
+        child.state.cow_armed.lock().hvf_mut().restore(Vec::new());
         let root = child.owners.0[0].0;
         for (page, access) in [(1, AP_RO_EL0), (2, 0b10 << 6)] {
             let word = leaf_word(root, TEST_VA + page * 4096);
@@ -13410,7 +13548,7 @@ mod guest_cow {
         let _external = ExternalAliasStateRestore::capture();
         let _stub = ScopedStage2MapTestStub::enable();
         let (mut child, pool) = forked_guest_child(ordinal, root, data);
-        child.state.cow_armed.lock().restore(Vec::new());
+        child.state.cow_armed.lock().hvf_mut().restore(Vec::new());
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
         provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
@@ -13511,7 +13649,7 @@ mod guest_cow {
         let _external = ExternalAliasStateRestore::capture();
         let _stub = ScopedStage2MapTestStub::enable();
         let (mut child, pool) = forked_guest_child(813, 0x9a01_3b00_0000, 0x9b01_3b00_0000);
-        child.state.cow_armed.lock().restore(Vec::new());
+        child.state.cow_armed.lock().hvf_mut().restore(Vec::new());
         let root = child.owners.0[0].0;
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
@@ -13594,8 +13732,10 @@ mod guest_cow {
             MmAccessState::new(
                 carrick_aarch64::Stage1Authority::new(),
                 protections,
-                Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-                Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                    &HVF_INVENTORY_SEAL,
+                ))),
+                Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
                 Arc::new(parking_lot::Mutex::new(Vec::new())),
                 crate::hvf_aarch64_engine::HostCowStats::default(),
                 match binding {
@@ -13696,8 +13836,10 @@ mod guest_cow {
         let state = MmAccessState::new(
             authority.clone(),
             protections.clone(),
-            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
-            Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
+            Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
             crate::trap::foreign_mm::LiveBacking::deferred(custody.clone()),

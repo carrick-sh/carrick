@@ -97,10 +97,10 @@ pub(crate) fn provision_guest_cow_grants(
                 backing: HvfVmState::private_backing_identity(),
                 inherited_frame: None,
                 stage2_lease: Some((new_physical_ipa, CowArmedRanges::COMPOUND_SIZE)),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: new_host_ptr as usize,
                     generation: owner_generation,
-                },
+                }),
             },
             owner_rollback,
         )?;
@@ -707,7 +707,7 @@ pub(crate) fn settle_one(
         return refuse("replacement mapping is not live after settlement");
     }
     state.supersede_cow_receipts(span.va, span.len as u64);
-    state.cow_armed.lock().disarm(span);
+    state.cow_armed.lock().hvf_mut().disarm(span);
     // The repoint's linked split tables are now live tables of this image;
     // the rest of the grant's reservation returns to its allocator.
     tables

@@ -990,10 +990,10 @@ impl TaskMappingIndex {
         length: u64,
         host_addr: usize,
     ) -> Option<GlobalFrameStage2Lease> {
-        let expected = InventoryStage2OwnerIdentity {
+        let expected = hvf_seal(InventoryStage2OwnerIdentity {
             host_addr,
             generation: 0,
-        };
+        });
         self.iter_mut().find_map(|mapping| {
             let exact_owner = mapped_region_stage2_owner_identity(mapping) == Some(expected);
             let exact_lease = mapping

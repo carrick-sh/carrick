@@ -353,7 +353,7 @@ fn staged_alias(log: &Arc<parking_lot::Mutex<Vec<String>>>, length: u64, mm: u64
             mm * 100 + 3
         ))],
     );
-    let mut inventory = HvpatchFrameInventory::default();
+    let mut inventory = HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL);
     let extent = HvfVmState::stage_mapping_in(
         &custody,
         &mut inventory,
@@ -369,15 +369,18 @@ fn staged_alias(log: &Arc<parking_lot::Mutex<Vec<String>>>, length: u64, mm: u64
             backing: HvfVmState::private_backing_identity(),
             inherited_frame: None,
             stage2_lease: None,
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr,
                 generation,
-            },
+            }),
         },
     )
     .unwrap();
-    inventory.alias_staged.push(((gpa, length), extent));
-    inventory.alias_commit = Some(reservation.commit(()));
+    inventory
+        .hvf_mut()
+        .alias_staged
+        .push(((gpa, length), extent));
+    inventory.hvf_mut().alias_commit = Some(reservation.commit(()));
     StagedAlias {
         custody,
         ledger: parking_lot::Mutex::new(inventory),
@@ -583,8 +586,8 @@ fn guest_identity_restore_names_the_live_extent_for_a_subrange() {
     let staged = staged_alias(&log, 0x10000, 34);
     {
         let mut ledger = staged.ledger.lock();
-        let commit = ledger.alias_commit.take().unwrap();
-        ledger.alias_staged.clear();
+        let commit = ledger.hvf_mut().alias_commit.take().unwrap();
+        ledger.hvf_mut().alias_staged.clear();
         drop(ledger);
         carrick_hal::FrameCowAuthority::apply_with_receipt(&staged.authority, commit).unwrap();
     }

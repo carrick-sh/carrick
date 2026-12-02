@@ -801,10 +801,10 @@ impl CarrierVmCustody {
                 false,
             ),
             pending_global_frame_directory_retries: parking_lot::Mutex::new(
-                PendingGlobalFrameRetirementQueue::default(),
+                PendingGlobalFrameRetirementQueue::new(&crate::trap::HVF_INVENTORY_SEAL),
             ),
             pending_global_frame_detached_retries: parking_lot::Mutex::new(
-                PendingGlobalFrameRetirementQueue::default(),
+                PendingGlobalFrameRetirementQueue::new(&crate::trap::HVF_INVENTORY_SEAL),
             ),
             frame_pool: parking_lot::Mutex::new(CarrierFramePoolState::Uninitialized),
             root_slot_pool: parking_lot::Mutex::new(CarrierRootSlotPoolState::Uninitialized),
@@ -836,7 +836,7 @@ impl CarrierVmCustody {
     ) {
         self.pending_global_frame_directory_retries
             .lock()
-            .enqueue((key, generation));
+            .enqueue(&crate::trap::HVF_INVENTORY_SEAL, (key, generation));
         self.request_global_frame_retirement_retry();
     }
 
@@ -846,7 +846,7 @@ impl CarrierVmCustody {
     ) {
         self.pending_global_frame_detached_retries
             .lock()
-            .enqueue(record_id);
+            .enqueue(&crate::trap::HVF_INVENTORY_SEAL, record_id);
         self.request_global_frame_retirement_retry();
     }
 
@@ -2543,7 +2543,7 @@ mod carrier_vm_custody_tests {
             custody
                 .pending_global_frame_directory_retries
                 .lock()
-                .storage_len(),
+                .storage_len(&crate::trap::HVF_INVENTORY_SEAL),
             1,
         );
         assert!(matches!(
@@ -2560,7 +2560,7 @@ mod carrier_vm_custody_tests {
             custody
                 .pending_global_frame_directory_retries
                 .lock()
-                .storage_len(),
+                .storage_len(&crate::trap::HVF_INVENTORY_SEAL),
             0,
             "ordinary exact completion must remove queued storage immediately",
         );
@@ -2582,7 +2582,7 @@ mod carrier_vm_custody_tests {
             custody
                 .pending_global_frame_directory_retries
                 .lock()
-                .storage_len(),
+                .storage_len(&crate::trap::HVF_INVENTORY_SEAL),
             0,
         );
     }
@@ -3979,9 +3979,9 @@ mod carrier_vm_custody_tests {
         let new_identity = custody.carrier_stage2_records.lock()[&key];
         assert_ne!(old_identity.record_id, new_identity.record_id);
 
-        let frames = std::sync::Arc::new(parking_lot::Mutex::new(
-            super::InventoryFrameRegistry::default(),
-        ));
+        let frames = std::sync::Arc::new(parking_lot::Mutex::new(crate::trap::hvf_seal(
+            carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
+        )));
         super::request_carrier_stage2_record_retirements(
             &mut authority,
             &std::sync::Arc::downgrade(&custody),
@@ -4155,9 +4155,11 @@ mod carrier_vm_custody_tests {
                 super::MemoryProtections::default(),
             )),
             std::sync::Arc::new(parking_lot::Mutex::new(
-                super::HvpatchFrameInventory::default(),
+                super::HvpatchFrameInventory::new_default(&crate::trap::HVF_INVENTORY_SEAL),
             )),
-            std::sync::Arc::new(parking_lot::Mutex::new(super::CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(crate::trap::hvf_seal(
+                super::CowArmedRanges::default(),
+            ))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );
@@ -4303,9 +4305,11 @@ mod carrier_vm_custody_tests {
                 super::MemoryProtections::default(),
             )),
             std::sync::Arc::new(parking_lot::Mutex::new(
-                super::HvpatchFrameInventory::default(),
+                super::HvpatchFrameInventory::new_default(&crate::trap::HVF_INVENTORY_SEAL),
             )),
-            std::sync::Arc::new(parking_lot::Mutex::new(super::CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(crate::trap::hvf_seal(
+                super::CowArmedRanges::default(),
+            ))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );

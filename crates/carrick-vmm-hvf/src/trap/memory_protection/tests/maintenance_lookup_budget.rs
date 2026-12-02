@@ -332,7 +332,7 @@ fn extent(stage2_base: u64, stage2_length: u64, serial: u64) -> InventoryExtent 
         backing: InventoryBackingIdentity::Private(serial),
         stage2_base,
         stage2_length,
-        stage2_owner: InventoryStage2OwnerIdentity::TEST_UNOWNED,
+        stage2_owner: TEST_UNOWNED_STAGE2_OWNER,
     }
 }
 
@@ -344,19 +344,21 @@ fn exclusive_claim_extent_lookup_is_bounded_by_size_classes() {
     let base = 0x40_0000_0000_u64;
     let mut observed = Vec::new();
     for n in SCALES {
-        let mut inventory = HvpatchFrameInventory::default();
-        inventory.extents.insert(
+        let mut inventory = HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL);
+        inventory.hvf_mut().extents.insert(
             (base - 0x20_0000, 0x20_0000),
             extent(base - 0x20_0000, 0x20_0000, 1),
         );
         for index in 0..n {
             let start = base + index * 0x8000;
             inventory
+                .hvf_mut()
                 .extents
                 .insert((start, COMPOUND), extent(start, COMPOUND, index + 2));
         }
         let probe_key = (base + n * 0x8000, COMPOUND);
         inventory
+            .hvf_mut()
             .extents
             .insert(probe_key, extent(probe_key.0, COMPOUND, n + 2));
         let before = hot_path_rows_scanned(HotPathScan::FrameExtents);

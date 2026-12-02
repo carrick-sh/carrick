@@ -3893,7 +3893,7 @@ pub(crate) fn retire_global_frame_host_owner_inner_in_using(
             custody
                 .pending_global_frame_directory_retries
                 .lock()
-                .complete(((ipa, length), generation));
+                .complete(&HVF_INVENTORY_SEAL, ((ipa, length), generation));
         }
         _ => {}
     }
@@ -4046,7 +4046,7 @@ fn finish_pending_global_frame_owner(
     custody
         .pending_global_frame_detached_retries
         .lock()
-        .complete(record_id);
+        .complete(&HVF_INVENTORY_SEAL, record_id);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4102,7 +4102,7 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
         let Some((key @ (ipa, length), generation)) = custody
             .pending_global_frame_directory_retries
             .lock()
-            .pop_front()
+            .pop_front(&HVF_INVENTORY_SEAL)
         else {
             break;
         };
@@ -4119,7 +4119,7 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
             custody
                 .pending_global_frame_directory_retries
                 .lock()
-                .complete((key, generation));
+                .complete(&HVF_INVENTORY_SEAL, (key, generation));
             continue;
         }
         let outcome = retire_global_frame_host_owner_inner_in_using(
@@ -4135,9 +4135,9 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
             GlobalFrameRetirementOutcome::DeferredActivePins { .. }
                 | GlobalFrameRetirementOutcome::RetryPending { .. }
         ) {
-            retries.requeue((key, generation));
+            retries.requeue(&HVF_INVENTORY_SEAL, (key, generation));
         } else {
-            retries.complete((key, generation));
+            retries.complete(&HVF_INVENTORY_SEAL, (key, generation));
         }
     }
 
@@ -4150,7 +4150,7 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
         let Some(record_id) = custody
             .pending_global_frame_detached_retries
             .lock()
-            .pop_front()
+            .pop_front(&HVF_INVENTORY_SEAL)
         else {
             break;
         };
@@ -4164,7 +4164,7 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
             custody
                 .pending_global_frame_detached_retries
                 .lock()
-                .complete(record_id);
+                .complete(&HVF_INVENTORY_SEAL, record_id);
             continue;
         };
         // An earlier foreground turn may have finalized this exact record.
@@ -4192,7 +4192,7 @@ pub(crate) fn retry_pending_global_frame_retirements_at_idle_in_using(
             custody
                 .pending_global_frame_detached_retries
                 .lock()
-                .requeue(record_id);
+                .requeue(&HVF_INVENTORY_SEAL, record_id);
         }
     }
 
@@ -4312,13 +4312,13 @@ pub(crate) fn copy_from_global_frame_owner_in(
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn mapped_region_stage2_owner_identity(
     mapping: &HvfMappedRegion,
-) -> Option<InventoryStage2OwnerIdentity> {
+) -> Option<HvfStage2Owner> {
     let semantic_offset = usize::try_from(mapping.ipa.checked_sub(mapping.physical_ipa)?).ok()?;
     let host_addr = (mapping.host_addr as usize).checked_sub(semantic_offset)?;
-    Some(InventoryStage2OwnerIdentity {
+    Some(hvf_seal(InventoryStage2OwnerIdentity {
         host_addr,
         generation: mapping.owner_generation,
-    })
+    }))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

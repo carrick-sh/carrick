@@ -364,7 +364,7 @@ unsafe impl carrick_core::mm::retirement::TerminalRootProof for HvpatchMmRootRet
 pub(crate) struct RetiredMmRootStage2 {
     pub(crate) proof: HvpatchMmRootRetirementProof,
     pub(crate) physical_extent: (u64, usize),
-    pub(crate) owner: InventoryStage2OwnerIdentity,
+    pub(crate) owner: HvfStage2Owner,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -392,7 +392,7 @@ pub struct MmAccessState {
     pub(crate) page_tables: parking_lot::RwLock<carrick_aarch64::Stage1Authority>,
     pub(crate) protections: carrick_guest_mem::UserMemoryAuthority,
     pub(crate) frame_inventory: HvpatchFrameInventoryState,
-    pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+    pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
     pub(crate) cow_deferred_publications:
         std::sync::Arc<parking_lot::Mutex<Vec<PendingFrameCowPublication>>>,
     pub(crate) structural_owners: parking_lot::RwLock<
@@ -818,7 +818,7 @@ impl MmAccessState {
         page_tables: carrick_aarch64::Stage1Authority,
         protections: carrick_guest_mem::UserMemoryAuthority,
         frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-        cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+        cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
         cow_deferred_publications: std::sync::Arc<
             parking_lot::Mutex<Vec<PendingFrameCowPublication>>,
         >,
@@ -849,7 +849,7 @@ impl MmAccessState {
         page_tables: carrick_aarch64::Stage1Authority,
         protections: carrick_guest_mem::UserMemoryAuthority,
         frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-        cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+        cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
         cow_deferred_publications: std::sync::Arc<
             parking_lot::Mutex<Vec<PendingFrameCowPublication>>,
         >,
@@ -870,7 +870,7 @@ impl MmAccessState {
         page_tables: carrick_aarch64::Stage1Authority,
         protections: carrick_guest_mem::UserMemoryAuthority,
         frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-        cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+        cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
         cow_deferred_publications: std::sync::Arc<
             parking_lot::Mutex<Vec<PendingFrameCowPublication>>,
         >,
@@ -945,7 +945,7 @@ impl MmAccessState {
             page_tables,
             protections,
             frame_inventory,
-            std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );
@@ -1400,10 +1400,10 @@ impl MmAccessState {
                 );
             });
             let key = authority.physical_extent;
-            let owner = InventoryStage2OwnerIdentity {
+            let owner = hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: authority.owner.ptr() as usize,
                 generation: authority.owner.epoch().raw(),
-            };
+            });
             let mut structural_owners = self.structural_owners.write();
             if structural_owners
                 .get(&key)
@@ -2406,7 +2406,11 @@ pub(crate) fn perform_foreign_cow_transaction(
         None => {
             // Take the candidate and release the arm lock before walking the
             // page tables.
-            let candidate = lease.state.cow_armed.lock().span_for(va.raw());
+            let candidate = lease
+                .state
+                .cow_armed
+                .lock()
+                .span_for(&HVF_INVENTORY_SEAL, va.raw());
             match candidate {
                 Some(candidate) => lease.state.page_tables_authority().try_with_manager_until(
                     deadline,
@@ -2713,10 +2717,10 @@ pub(crate) fn perform_foreign_cow_transaction(
             existing: None,
             gpa: new_physical_ipa,
             backing,
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: new_host_ptr as usize,
                 generation: owner_generation,
-            },
+            }),
         },
     ) {
         Ok(split) => split,
@@ -3234,10 +3238,10 @@ fn perform_foreign_guest_cow(
     owner_rollback.record((new_physical_ipa, CowArmedRanges::COMPOUND_SIZE));
     foreign_cow_failpoint(&lease.state, 2)?;
     let backing = HvfVmState::private_backing_identity();
-    let stage2_owner = InventoryStage2OwnerIdentity {
+    let stage2_owner = hvf_seal(InventoryStage2OwnerIdentity {
         host_addr: new_host_ptr as usize,
         generation: owner_generation,
-    };
+    });
     let mut grant = super::cow_engine::GuestPreparedBacking::prepare_owned(
         std::sync::Arc::clone(&lease.custody),
         std::sync::Arc::clone(&runtime.authority),
@@ -3656,7 +3660,7 @@ fn finish_foreign_cow_publication(
     if let Some(owner_rollback) = owner_rollback {
         owner_rollback.commit();
     }
-    lease.state.cow_armed.lock().disarm(span);
+    lease.state.cow_armed.lock().hvf_mut().disarm(span);
     let committed = CarrierForeignMmSnapshot {
         mm: requested.mm,
         binding: requested.binding,
@@ -4629,11 +4633,11 @@ pub mod foreign_cow_test_support {
                     .and_then(|value| value.checked_add(1))
                     .ok_or_else(|| "carrier fixture backing identity exhausted".to_owned())?,
             );
-            let mut ledger = HvpatchFrameInventory {
+            let mut ledger = hvf_seal(carrick_aarch64::frame_inventory::HvpatchFrameInventory {
                 initialized: true,
-                ..HvpatchFrameInventory::default()
-            };
-            ledger.extents.insert(
+                ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
+            });
+            ledger.hvf_mut().extents.insert(
                 root_key,
                 InventoryExtent {
                     frame: inventory.root_frame,
@@ -4641,13 +4645,13 @@ pub mod foreign_cow_test_support {
                     backing: root_backing,
                     stage2_base: root_key.0,
                     stage2_length: root_key.1,
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: table_host,
                         generation: table_generation,
-                    },
+                    }),
                 },
             );
-            ledger.extents.insert(
+            ledger.hvf_mut().extents.insert(
                 data_key,
                 InventoryExtent {
                     frame: inventory.data_frame,
@@ -4655,10 +4659,10 @@ pub mod foreign_cow_test_support {
                     backing: data_backing,
                     stage2_base: data_key.0,
                     stage2_length: data_key.1,
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: data_host,
                         generation: data_generation,
-                    },
+                    }),
                 },
             );
             {
@@ -4667,9 +4671,12 @@ pub mod foreign_cow_test_support {
                     (inventory.root_frame, root_key),
                     (inventory.data_frame, data_key),
                 ] {
-                    frames.references.insert(frame, 1);
-                    frames.extent_references.insert((frame, key.0, key.1), 1);
-                    frames.stage2_references.insert(key, 1);
+                    frames.hvf_mut().references.insert(frame, 1);
+                    frames
+                        .hvf_mut()
+                        .extent_references
+                        .insert((frame, key.0, key.1), 1);
+                    frames.hvf_mut().stage2_references.insert(key, 1);
                 }
             }
             let state = MmAccessState::new_unbound(
@@ -4678,7 +4685,7 @@ pub mod foreign_cow_test_support {
                     MemoryProtections::default(),
                 )),
                 std::sync::Arc::new(parking_lot::Mutex::new(ledger)),
-                std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
                 std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
                 crate::hvf_aarch64_engine::HostCowStats::default(),
             );
@@ -4716,6 +4723,7 @@ pub mod foreign_cow_test_support {
             state
                 .cow_armed
                 .lock()
+                .hvf_mut()
                 .arm(&[carrick_aarch64::vmm::ForkCowRange {
                     va: shape.data_va,
                     len: shape.data_len as usize,
@@ -4860,10 +4868,11 @@ pub mod foreign_cow_test_support {
                         .ok_or_else(|| "fixture data extent absent".to_owned())?
                         .0;
                     let extent = ledger
+                        .hvf_mut()
                         .extents
                         .get_mut(&key)
                         .ok_or_else(|| "fixture data extent absent".to_owned())?;
-                    extent.stage2_owner.generation = extent
+                    extent.stage2_owner.hvf_mut().generation = extent
                         .stage2_owner
                         .generation
                         .checked_add(1)

@@ -9,6 +9,101 @@ use super::*;
 
 pub(crate) use carrick_aarch64::frame_inventory::*;
 
+/// This carrier's inventory brand (#3488). Crate-private, so no other crate
+/// can name an inventory value of this carrier, and the neutral sealed
+/// inventory types instantiated with it are this carrier's alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct HvfInventoryBrand;
+
+/// This carrier's construction and mutation authority for its inventory
+/// state (#3488). The field is private, so this module mints the only value,
+/// and the type is crate-private, so no other crate can hold one: every
+/// neutral sealed constructor, editor and unwrap demands it.
+pub(crate) struct HvfInventorySeal(());
+
+/// The one seal value; every inventory value this carrier builds or edits
+/// is built or edited under it.
+pub(crate) const HVF_INVENTORY_SEAL: HvfInventorySeal = HvfInventorySeal(());
+
+impl InventoryOwner for HvfInventoryBrand {
+    type Seal = HvfInventorySeal;
+}
+
+// The seal must have no zero-argument public constructor, or a caller generic
+// over the brand could conjure one (`O::Seal: Default`). This fails to compile
+// (E0283, ambiguous impl) if `HvfInventorySeal` ever implements `Default`.
+const _: fn() = || {
+    trait NotDefault<A> {
+        fn check() {}
+    }
+    impl<T> NotDefault<()> for T {}
+    impl<T: Default> NotDefault<u8> for T {}
+    <HvfInventorySeal as NotDefault<_>>::check();
+};
+
+// This carrier's instantiations of the neutral inventory model. The local
+// aliases shadow the glob import above, so every carrier call site keeps its
+// name and reaches only this carrier's brand.
+pub(crate) type InventoryExtent =
+    carrick_aarch64::frame_inventory::InventoryExtent<HvfInventoryBrand>;
+pub(crate) type CowInventorySplitShape =
+    carrick_aarch64::frame_inventory::CowInventorySplitShape<HvfInventoryBrand>;
+pub(crate) type CowInventoryReplacementStage =
+    carrick_aarch64::frame_inventory::CowInventoryReplacementStage<HvfInventoryBrand>;
+pub(crate) type InventoryMappingStage =
+    carrick_aarch64::frame_inventory::InventoryMappingStage<HvfInventoryBrand>;
+pub(crate) type CowInventorySplit =
+    carrick_aarch64::frame_inventory::CowInventorySplit<HvfInventoryBrand>;
+pub(crate) type InventoryLeaseRetirement =
+    carrick_aarch64::frame_inventory::InventoryLeaseRetirement<HvfInventoryBrand>;
+pub(crate) type PreparedProcessAliasRetirement =
+    carrick_aarch64::frame_inventory::PreparedProcessAliasRetirement<HvfInventoryBrand>;
+pub(crate) type DeclinedLeaseRemainder =
+    carrick_aarch64::frame_inventory::DeclinedLeaseRemainder<HvfInventoryBrand>;
+pub(crate) type RetiredStage2Projection =
+    carrick_aarch64::frame_inventory::RetiredStage2Projection<HvfInventoryBrand>;
+pub(crate) type PendingGlobalFrameRetirementQueue<K> =
+    carrick_aarch64::frame_inventory::PendingGlobalFrameRetirementQueue<HvfInventoryBrand, K>;
+/// Sealed: built, edited and unwrapped only under [`HVF_INVENTORY_SEAL`].
+pub(crate) type HvpatchFrameInventory = SealedFrameInventory<HvfInventoryBrand>;
+/// Sealed: built, edited and unwrapped only under [`HVF_INVENTORY_SEAL`].
+pub(crate) type InventoryFrameRegistry = SealedFrameRegistry<HvfInventoryBrand>;
+/// Sealed: built, edited and unwrapped only under [`HVF_INVENTORY_SEAL`].
+pub(crate) type HvfStage2Owner = Stage2Owner<HvfInventoryBrand>;
+/// Sealed: built, edited and searched only under [`HVF_INVENTORY_SEAL`].
+pub(crate) type HvfCowArmedRanges = SealedCowArmedRanges<HvfInventoryBrand>;
+
+/// Hold `value` under this carrier's brand.
+pub(crate) const fn hvf_seal<T>(value: T) -> Sealed<HvfInventoryBrand, T> {
+    Sealed::new(&HVF_INVENTORY_SEAL, value)
+}
+
+/// This carrier's edit and unwrap of its own sealed inventory values.
+pub(crate) trait HvfSealed<T> {
+    fn hvf_mut(&mut self) -> &mut T;
+    fn hvf_into(self) -> T;
+}
+
+impl<T> HvfSealed<T> for Sealed<HvfInventoryBrand, T> {
+    fn hvf_mut(&mut self) -> &mut T {
+        self.edit(&HVF_INVENTORY_SEAL)
+    }
+
+    fn hvf_into(self) -> T {
+        self.into_inner(&HVF_INVENTORY_SEAL)
+    }
+}
+
+/// The unowned (local/carrier) stage-2 owner identity tests build extents
+/// with. Was the neutral `InventoryStage2OwnerIdentity::TEST_UNOWNED`;
+/// the carrier now mints it under its own seal.
+#[cfg(test)]
+pub(crate) const TEST_UNOWNED_STAGE2_OWNER: HvfStage2Owner =
+    hvf_seal(InventoryStage2OwnerIdentity {
+        host_addr: 0,
+        generation: 0,
+    });
+
 /// One engine state's handle onto the process-shared frame ledger.
 ///
 /// The diagnostic arm is deliberately local to this handle. Sibling engines
@@ -112,12 +207,17 @@ impl HvpatchFrameInventoryState {
                 "overlapping HVPatch child inventory transaction".to_owned(),
             ));
         }
-        inventory.process_reservation = Some(reservation);
+        inventory.hvf_mut().process_reservation = Some(reservation);
         Ok(())
     }
 
     pub(crate) fn cancel_process_inventory(&self) -> bool {
-        self.ledger.lock().process_reservation.take().is_some()
+        self.ledger
+            .lock()
+            .hvf_mut()
+            .process_reservation
+            .take()
+            .is_some()
     }
 
     pub(crate) fn begin_alias_inventory(
@@ -130,7 +230,7 @@ impl HvpatchFrameInventoryState {
                 "overlapping HVPatch alias inventory transaction".to_owned(),
             ));
         }
-        inventory.alias_reservation = Some(reservation);
+        inventory.hvf_mut().alias_reservation = Some(reservation);
         Ok(())
     }
 
@@ -157,9 +257,9 @@ impl HvpatchFrameInventoryState {
     /// back here too, which is what makes this discard leave no residue.
     pub(crate) fn cancel_alias_inventory(&self) -> bool {
         let mut inventory = self.ledger.lock();
-        let reservation = inventory.alias_reservation.take();
-        let commit = inventory.alias_commit.take();
-        let staged = std::mem::take(&mut inventory.alias_staged);
+        let reservation = inventory.hvf_mut().alias_reservation.take();
+        let commit = inventory.hvf_mut().alias_commit.take();
+        let staged = std::mem::take(&mut inventory.hvf_mut().alias_staged);
         tracing::trace!(
             staged = staged.len(),
             reservation = reservation.is_some(),
@@ -196,8 +296,8 @@ impl HvpatchFrameInventoryState {
                 "overlapping HVPatch exec inventory transaction".to_owned(),
             ));
         }
-        inventory.retired_reservation = retired;
-        inventory.replacement_reservation = Some(replacement);
+        inventory.hvf_mut().retired_reservation = retired;
+        inventory.hvf_mut().replacement_reservation = Some(replacement);
         Ok(())
     }
 }
@@ -687,7 +787,7 @@ impl HvfVmState {
     ) -> Result<(), TrapError> {
         let mut removed = Vec::with_capacity(retirement.mappings.len());
         for &(key, expected) in &retirement.mappings {
-            let actual = inventory.extents.remove(&key).ok_or_else(|| {
+            let actual = inventory.hvf_mut().extents.remove(&key).ok_or_else(|| {
                 TrapError::Hypervisor(format!(
                     "HVPatch alias retirement mapping {key:?} disappeared"
                 ))
@@ -700,19 +800,19 @@ impl HvfVmState {
             removed.push((key, actual));
         }
         for (key, extent) in removed {
-            decrement_inventory_reference(&mut registry.references, extent.frame)?;
+            decrement_inventory_reference(&mut registry.hvf_mut().references, extent.frame)?;
             decrement_inventory_reference(
-                &mut registry.extent_references,
+                &mut registry.hvf_mut().extent_references,
                 (extent.frame, key.0, key.1),
             )?;
             decrement_inventory_reference(
-                &mut registry.stage2_references,
+                &mut registry.hvf_mut().stage2_references,
                 (extent.stage2_base, extent.stage2_length),
             )?;
             if retirement.frames.contains(&extent.frame)
                 && matches!(extent.backing, InventoryBackingIdentity::SharedFile { .. })
             {
-                registry.shared.remove(&extent.backing);
+                registry.hvf_mut().shared.remove(&extent.backing);
             }
         }
         for frame in &retirement.frames {
@@ -730,7 +830,11 @@ impl HvfVmState {
             }
         }
         for (&lease, &population_complete) in &retirement.stage2_population_complete {
-            reconcile_carrier_stage2_authority_retention(registry, lease, population_complete);
+            reconcile_carrier_stage2_authority_retention(
+                registry.hvf_mut(),
+                lease,
+                population_complete,
+            );
         }
         Ok(())
     }
@@ -879,7 +983,7 @@ impl HvfVmState {
                     )));
                 }
             }
-            registry.authority_retained_stage2.remove(&lease);
+            registry.hvf_mut().authority_retained_stage2.remove(&lease);
             retired.push(projection);
         }
         drop(registry);
@@ -982,6 +1086,9 @@ impl HvfVmState {
         split: &CowInventorySplit,
         retire_stage2: impl FnOnce() -> Result<(), TrapError>,
     ) -> Result<bool, TrapError> {
+        // Edit under this carrier's seal for the whole body, so the
+        // field-disjoint borrows below stay disjoint.
+        let inventory = inventory.hvf_mut();
         if split.replacement_is_existing {
             if split.new_extent.frame == split.old.frame
                 || inventory.extents.get(&split.new_key) != Some(&split.new_extent)
@@ -1013,23 +1120,23 @@ impl HvfVmState {
             ));
         }
         let mut frames = inventory.frames.lock();
-        decrement_inventory_reference(&mut frames.references, split.old.frame)?;
+        decrement_inventory_reference(&mut frames.hvf_mut().references, split.old.frame)?;
         decrement_inventory_reference(
-            &mut frames.extent_references,
+            &mut frames.hvf_mut().extent_references,
             (split.old.frame, split.old_key.0, split.old_key.1),
         )?;
         decrement_inventory_reference(
-            &mut frames.stage2_references,
+            &mut frames.hvf_mut().stage2_references,
             (split.old.stage2_base, split.old.stage2_length),
         )?;
         for fragment in &split.fragments {
-            increment_inventory_reference(&mut frames.references, split.old.frame)?;
+            increment_inventory_reference(&mut frames.hvf_mut().references, split.old.frame)?;
             increment_inventory_reference(
-                &mut frames.extent_references,
+                &mut frames.hvf_mut().extent_references,
                 (split.old.frame, fragment.gpa, fragment.length),
             )?;
             increment_inventory_reference(
-                &mut frames.stage2_references,
+                &mut frames.hvf_mut().stage2_references,
                 (split.old.stage2_base, split.old.stage2_length),
             )?;
             inventory.extents.insert(
@@ -1045,13 +1152,16 @@ impl HvfVmState {
             );
         }
         if !split.replacement_is_existing {
-            increment_inventory_reference(&mut frames.references, split.new_extent.frame)?;
             increment_inventory_reference(
-                &mut frames.extent_references,
+                &mut frames.hvf_mut().references,
+                split.new_extent.frame,
+            )?;
+            increment_inventory_reference(
+                &mut frames.hvf_mut().extent_references,
                 (split.new_extent.frame, split.new_key.0, split.new_key.1),
             )?;
             increment_inventory_reference(
-                &mut frames.stage2_references,
+                &mut frames.hvf_mut().stage2_references,
                 (split.new_extent.stage2_base, split.new_extent.stage2_length),
             )?;
         }
@@ -1061,7 +1171,7 @@ impl HvfVmState {
             ));
         }
         reconcile_carrier_stage2_authority_retention(
-            &mut frames,
+            &mut frames.hvf_mut(),
             (split.old.stage2_base, split.old.stage2_length),
             split.retirement.backend_frame_references_complete,
         );
@@ -1240,11 +1350,13 @@ impl HvfVmState {
         // before the shared registry is mutated. A rejected publication has no
         // InventoryExtent for rollback to discover, so partial insertion here
         // would manufacture phantom frame authority permanently.
-        frames.references.insert(frame, frame_references);
+        frames.hvf_mut().references.insert(frame, frame_references);
         frames
+            .hvf_mut()
             .extent_references
             .insert(extent_key, extent_references);
         frames
+            .hvf_mut()
             .stage2_references
             .insert(stage2_lease, stage2_references);
         if matches!(backing, InventoryBackingIdentity::SharedFile { .. }) {
@@ -1257,7 +1369,7 @@ impl HvfVmState {
             // under (`vcpu_loop` alias-install arm). Publishing after the release
             // let a reuser publish first and aborted the carrier with
             // `UnreservedFrame` (2026-09-08).
-            frames.shared.entry(backing).or_insert(frame);
+            frames.hvf_mut().shared.entry(backing).or_insert(frame);
         }
         drop(frames);
         let extent = InventoryExtent {
@@ -1268,7 +1380,7 @@ impl HvfVmState {
             stage2_length: stage2_lease.1,
             stage2_owner,
         };
-        inventory.extents.insert((gpa, length), extent);
+        inventory.hvf_mut().extents.insert((gpa, length), extent);
         Ok(extent)
     }
 
@@ -1290,6 +1402,9 @@ impl HvfVmState {
         inventory: &mut HvpatchFrameInventory,
         mappings: &[((u64, u64), InventoryExtent)],
     ) -> Result<(), TrapError> {
+        // Edit under this carrier's seal for the whole body, so the
+        // field-disjoint borrows below stay disjoint.
+        let inventory = inventory.hvf_mut();
         let mut registry = inventory.frames.lock();
         for &(key, expected) in mappings.iter().rev() {
             let actual = inventory.extents.remove(&key).ok_or_else(|| {
@@ -1300,19 +1415,19 @@ impl HvfVmState {
                     "HVPatch unpublished mapping rollback identity drifted at {key:?}"
                 )));
             }
-            decrement_inventory_reference(&mut registry.references, actual.frame)?;
+            decrement_inventory_reference(&mut registry.hvf_mut().references, actual.frame)?;
             decrement_inventory_reference(
-                &mut registry.extent_references,
+                &mut registry.hvf_mut().extent_references,
                 (actual.frame, key.0, key.1),
             )?;
             decrement_inventory_reference(
-                &mut registry.stage2_references,
+                &mut registry.hvf_mut().stage2_references,
                 (actual.stage2_base, actual.stage2_length),
             )?;
             if matches!(actual.backing, InventoryBackingIdentity::SharedFile { .. })
                 && !registry.references.contains_key(&actual.frame)
             {
-                registry.shared.remove(&actual.backing);
+                registry.hvf_mut().shared.remove(&actual.backing);
             }
         }
         Ok(())
@@ -1498,38 +1613,42 @@ impl HvfVmState {
         for (&frame, &local) in &local_frame_references {
             let remaining = frames.references[&frame] - local;
             if remaining == 0 {
-                frames.references.remove(&frame);
+                frames.hvf_mut().references.remove(&frame);
             } else {
-                frames.references.insert(frame, remaining);
+                frames.hvf_mut().references.insert(frame, remaining);
             }
         }
         for (&(gpa, length), extent) in &inventory.extents {
             let key = (extent.frame, gpa, length);
             let remaining = frames.extent_references[&key] - 1;
             if remaining == 0 {
-                frames.extent_references.remove(&key);
+                frames.hvf_mut().extent_references.remove(&key);
             } else {
-                frames.extent_references.insert(key, remaining);
+                frames.hvf_mut().extent_references.insert(key, remaining);
             }
             if retired.contains(&extent.frame)
                 && matches!(extent.backing, InventoryBackingIdentity::SharedFile { .. })
             {
-                frames.shared.remove(&extent.backing);
+                frames.hvf_mut().shared.remove(&extent.backing);
             }
         }
         for (&lease, &local) in &local_stage2_references {
             let remaining = frames.stage2_references[&lease] - local;
             if remaining == 0 {
-                frames.stage2_references.remove(&lease);
+                frames.hvf_mut().stage2_references.remove(&lease);
             } else {
-                frames.stage2_references.insert(lease, remaining);
+                frames.hvf_mut().stage2_references.insert(lease, remaining);
             }
         }
         for (&lease, &population_complete) in &stage2_population_complete {
-            reconcile_carrier_stage2_authority_retention(&mut frames, lease, population_complete);
+            reconcile_carrier_stage2_authority_retention(
+                &mut frames.hvf_mut(),
+                lease,
+                population_complete,
+            );
         }
         drop(frames);
-        inventory.declined_leases =
+        inventory.hvf_mut().declined_leases =
             declined_lease_remainders(inventory.extents.values(), &retired_stage2, &retired);
         // Record what this mm owned BEFORE dropping it, so the authority can
         // still authenticate the commit against the exact set it retires.
@@ -1540,8 +1659,8 @@ impl HvfVmState {
             .collect();
         expected.sort_unstable();
         expected.dedup();
-        inventory.retirement_expected = expected;
-        inventory.extents.clear();
+        inventory.hvf_mut().retirement_expected = expected;
+        inventory.hvf_mut().extents.clear();
         Ok(retired_stage2)
     }
 
@@ -1592,7 +1711,7 @@ impl HvfVmState {
                 },
             )?;
         }
-        inventory.initialized = true;
+        inventory.hvf_mut().initialized = true;
         Ok(reservation.commit(()))
     }
 
@@ -1612,8 +1731,8 @@ impl HvfVmState {
             commit = inventory.alias_commit.is_some(),
             "hvpatch alias take"
         );
-        inventory.alias_staged.clear();
-        inventory.alias_commit.take()
+        inventory.hvf_mut().alias_staged.clear();
+        inventory.hvf_mut().alias_commit.take()
     }
 
     pub(crate) fn abandon_alias_inventory(&mut self) -> bool {
@@ -1648,7 +1767,7 @@ impl HvfVmState {
     }
 
     pub(crate) fn take_exec_inventory(&mut self) -> Option<carrick_hal::ExecInventoryCommits> {
-        self.frame_inventory.lock().exec_commits.take()
+        self.frame_inventory.lock().hvf_mut().exec_commits.take()
     }
 
     pub(crate) fn begin_process_inventory(
@@ -1665,7 +1784,7 @@ impl HvfVmState {
     pub(crate) fn take_process_inventory(
         &mut self,
     ) -> Option<carrick_hal::FrameInventoryCommit<()>> {
-        self.frame_inventory.lock().process_commit.take()
+        self.frame_inventory.lock().hvf_mut().process_commit.take()
     }
 
     pub(crate) fn commit_process_materialization(&mut self) -> Result<(), TrapError> {
@@ -1710,7 +1829,7 @@ impl HvfVmState {
                 .map(|(&key, &extent)| (key, extent))
                 .collect();
             Self::rollback_unpublished_mappings(&mut inventory, &staged)?;
-            drop(inventory.process_commit.take());
+            drop(inventory.hvf_mut().process_commit.take());
         }
         // Fresh per-mm mappings own their stage-2 leases; inherited mappings
         // are non-owning. Dropping this vector therefore unmaps/releases only
@@ -1730,14 +1849,18 @@ impl HvfVmState {
                 "overlapping HVPatch retirement inventory transaction".to_owned(),
             ));
         }
-        inventory.retirement_reservation = Some(reservation);
+        inventory.hvf_mut().retirement_reservation = Some(reservation);
         Ok(())
     }
 
     pub(crate) fn take_retirement_inventory(
         &mut self,
     ) -> Option<carrick_hal::FrameInventoryCommit<()>> {
-        self.frame_inventory.lock().retirement_commit.take()
+        self.frame_inventory
+            .lock()
+            .hvf_mut()
+            .retirement_commit
+            .take()
     }
 
     pub(crate) fn bind_stage1_page_tables(
@@ -1854,7 +1977,7 @@ impl HvfVmState {
             let mut inventory = task.frame_inventory.lock();
             (
                 std::sync::Arc::clone(&inventory.frames),
-                std::mem::take(&mut inventory.declined_leases),
+                std::mem::take(&mut inventory.hvf_mut().declined_leases),
             )
         };
         if remainders.is_empty() {
@@ -2168,7 +2291,7 @@ impl HvfVmState {
             }
 
             let frames = std::sync::Arc::clone(&inventory.frames);
-            let mut reservation = inventory.retirement_reservation.take().unwrap_or_else(|| {
+            let mut reservation = inventory.hvf_mut().retirement_reservation.take().unwrap_or_else(|| {
                 carrick_fatal!(
                     "hvpatch::frame_inventory",
                     "validated HVPatch retirement reservation disappeared before candidate staging"
@@ -2353,7 +2476,7 @@ impl HvfVmState {
         std::mem::forget(retained_backings);
         task.mm_root_slot = None;
 
-        ledger.lock().retirement_commit = Some(retirement_commit);
+        ledger.lock().hvf_mut().retirement_commit = Some(retirement_commit);
         Ok(retired_root.map(|root| root.proof))
     }
 
@@ -2425,7 +2548,11 @@ impl HvfVmState {
     pub(crate) fn take_task_state_retirement_inventory(
         task: &mut HvfTaskState,
     ) -> Option<carrick_hal::FrameInventoryCommit<()>> {
-        task.frame_inventory.lock().retirement_commit.take()
+        task.frame_inventory
+            .lock()
+            .hvf_mut()
+            .retirement_commit
+            .take()
     }
 
     pub(crate) fn retire_task_state_exec_predecessor(
