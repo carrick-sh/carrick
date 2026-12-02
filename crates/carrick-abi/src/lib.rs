@@ -749,39 +749,6 @@ pub struct LinuxEpollEvent {
     pub data: EpollUserData,
 }
 
-/// Opaque 64-bit guest `epoll_event.data` token.
-///
-/// Carrick carries this value verbatim between guest `epoll_ctl` and
-/// `epoll_wait` without interpreting, packing, or mutating its bits.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::default::Default,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-    ::core::hash::Hash,
-    ::zerocopy::FromBytes,
-    ::zerocopy::IntoBytes,
-    ::zerocopy::KnownLayout,
-    ::zerocopy::Immutable,
-    ::zerocopy::Unaligned,
-)]
-#[repr(transparent)]
-pub struct EpollUserData([u8; 8]);
-
-impl EpollUserData {
-    pub const ZERO: Self = Self([0; 8]);
-
-    pub const fn from_guest(raw: u64) -> Self {
-        Self(raw.to_le_bytes())
-    }
-
-    pub const fn raw(self) -> u64 {
-        u64::from_le_bytes(self.0)
-    }
-}
-
 impl LinuxEpollEvent {
     pub const fn new(events: u32, data: EpollUserData) -> Self {
         Self {

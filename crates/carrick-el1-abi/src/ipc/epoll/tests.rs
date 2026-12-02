@@ -101,7 +101,7 @@ fn add(
         fd,
         0x1000 + fd as u64,
         events,
-        carrick_abi::EpollUserData::from_guest(fd as u64),
+        carrick_syscall_abi::EpollUserData::from_guest(fd as u64),
         &Spin,
     )
     .unwrap()
@@ -124,7 +124,7 @@ fn level_triggered_eventfd_reports_until_drained() {
         first,
         std::vec![EpollReport {
             events: IN,
-            data: carrick_abi::EpollUserData::from_guest(5),
+            data: carrick_syscall_abi::EpollUserData::from_guest(5),
             set_word: 0
         }]
     );
@@ -181,7 +181,7 @@ fn oneshot_disarms_until_modified() {
             7,
             0x1007,
             IN | ONESHOT,
-            carrick_abi::EpollUserData::from_guest(70),
+            carrick_syscall_abi::EpollUserData::from_guest(70),
             &Spin,
         )
         .unwrap();
@@ -190,7 +190,7 @@ fn oneshot_disarms_until_modified() {
         harvest(r, ep, 4),
         std::vec![EpollReport {
             events: IN,
-            data: carrick_abi::EpollUserData::from_guest(70),
+            data: carrick_syscall_abi::EpollUserData::from_guest(70),
             set_word: 0
         }]
     );
@@ -218,7 +218,7 @@ fn pipe_close_masks_follow_linux() {
     let reports = harvest(r, ep, 4);
     assert!(reports.contains(&EpollReport {
         events: IN | HUP,
-        data: carrick_abi::EpollUserData::from_guest(1),
+        data: carrick_syscall_abi::EpollUserData::from_guest(1),
         set_word: 0
     }));
 }
@@ -257,7 +257,7 @@ fn items_are_keyed_on_file_and_fd_number() {
         4,
         1,
         IN,
-        carrick_abi::EpollUserData::from_guest(1),
+        carrick_syscall_abi::EpollUserData::from_guest(1),
         &Spin,
     )
     .unwrap();
@@ -269,7 +269,7 @@ fn items_are_keyed_on_file_and_fd_number() {
             4,
             1,
             IN,
-            carrick_abi::EpollUserData::from_guest(1),
+            carrick_syscall_abi::EpollUserData::from_guest(1),
             &Spin
         ),
         Err(EpollCtlError::Exists)
@@ -284,7 +284,7 @@ fn items_are_keyed_on_file_and_fd_number() {
             4,
             2,
             IN,
-            carrick_abi::EpollUserData::from_guest(2),
+            carrick_syscall_abi::EpollUserData::from_guest(2),
             &Spin
         )
         .is_ok()
@@ -295,7 +295,7 @@ fn items_are_keyed_on_file_and_fd_number() {
             4,
             3,
             IN,
-            carrick_abi::EpollUserData::from_guest(0),
+            carrick_syscall_abi::EpollUserData::from_guest(0),
             &Spin
         ),
         Err(EpollCtlError::NotFound)
@@ -311,7 +311,7 @@ fn items_are_keyed_on_file_and_fd_number() {
         harvest(r, ep, 4),
         std::vec![EpollReport {
             events: IN,
-            data: carrick_abi::EpollUserData::from_guest(2),
+            data: carrick_syscall_abi::EpollUserData::from_guest(2),
             set_word: 0
         }]
     );
@@ -331,7 +331,7 @@ fn closing_the_last_descriptor_of_a_file_removes_its_items() {
         4,
         9,
         IN,
-        carrick_abi::EpollUserData::from_guest(1),
+        carrick_syscall_abi::EpollUserData::from_guest(1),
         &Spin,
     )
     .unwrap();
@@ -342,7 +342,7 @@ fn closing_the_last_descriptor_of_a_file_removes_its_items() {
         6,
         9,
         IN,
-        carrick_abi::EpollUserData::from_guest(2),
+        carrick_syscall_abi::EpollUserData::from_guest(2),
         &Spin,
     )
     .unwrap();
@@ -360,7 +360,7 @@ fn closing_the_last_descriptor_of_a_file_removes_its_items() {
             4,
             10,
             IN,
-            carrick_abi::EpollUserData::from_guest(3),
+            carrick_syscall_abi::EpollUserData::from_guest(3),
             &Spin
         )
         .is_ok()
@@ -430,7 +430,7 @@ fn a_member_carries_a_bounded_number_of_zone_items() {
             9,
             9,
             IN,
-            carrick_abi::EpollUserData::from_guest(0),
+            carrick_syscall_abi::EpollUserData::from_guest(0),
             &Spin
         ),
         Err(EpollCtlError::HostHalf(HostHalfReason::MemberFanOut))
@@ -443,7 +443,7 @@ fn a_member_carries_a_bounded_number_of_zone_items() {
             9,
             9,
             IN | events::EXCLUSIVE,
-            carrick_abi::EpollUserData::ZERO,
+            carrick_syscall_abi::EpollUserData::ZERO,
             &Spin
         ),
         Err(EpollCtlError::HostHalf(HostHalfReason::Exclusive))
@@ -746,7 +746,7 @@ fn epoll_user_data_and_transient_set_word_are_isolated_across_arbitrary_u64_toke
     let ep = r.create_epoll(&Spin).unwrap();
     let efd = r.create_eventfd(1, EventMode::Counter, &Spin).unwrap();
     for (idx, &token) in tokens.iter().enumerate() {
-        let data = carrick_abi::EpollUserData::from_guest(token);
+        let data = carrick_syscall_abi::EpollUserData::from_guest(token);
         if idx == 0 {
             r.epoll_add(ep, efd, EpollMember::EventFd, 4, 0x10, IN, data, &Spin)
                 .unwrap();
@@ -781,6 +781,9 @@ fn epoll_user_data_and_transient_set_word_are_isolated_across_arbitrary_u64_toke
         .unwrap();
     let set_reports = harvest(r, transient.object(), 2);
     assert_eq!(set_reports.len(), 1);
-    assert_eq!(set_reports[0].data, carrick_abi::EpollUserData::ZERO);
+    assert_eq!(
+        set_reports[0].data,
+        carrick_syscall_abi::EpollUserData::ZERO
+    );
     assert_eq!(set_reports[0].set_word, (1u64 << 48) | 0x0001_0000_0005);
 }
