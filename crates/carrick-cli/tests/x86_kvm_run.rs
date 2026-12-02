@@ -6443,26 +6443,6 @@ fn signal_full_fifo_write_then_complete(
         }
     }
     let _reaper = RunReaper(run_id.map(str::to_owned));
-    let mkfifo = std::process::Command::new("mkfifo")
-        .arg(fifo)
-        .status()
-        .expect("create FIFO for interrupted write");
-    assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(fifo)
-        .expect("open FIFO read end");
-    let page = [b'F'; 4096];
-    loop {
-        match pipe.write(&page) {
-            Ok(0) => panic!("FIFO did not fill"),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("fill FIFO: {error}"),
-        }
-    }
     let mut child = ReapChild(
         command
             .stdout(Stdio::piped())
@@ -6472,6 +6452,29 @@ fn signal_full_fifo_write_then_complete(
     );
     let mut stdout = child.stdout.take().unwrap();
     let mut marker = [0; 2];
+    assert!(
+        poll_readable(stdout.as_raw_fd(), 5_000),
+        "FIFO create marker"
+    );
+    stdout.read_exact(&mut marker).unwrap();
+    assert_eq!(&marker, b"C\n");
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .expect("open created FIFO read end");
+    let page = [b'F'; 4096];
+    loop {
+        match pipe.write(&page) {
+            Ok(0) => panic!("FIFO did not fill"),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill FIFO: {error}"),
+        }
+    }
+    // SAFETY: this test owns the live unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGUSR1) }, 0);
     assert!(
         poll_readable(stdout.as_raw_fd(), 5_000),
         "write ready marker for {}: child={:?}",
@@ -6529,9 +6532,10 @@ fn mounted_static_x86_sa_restart_host_fifo_write_preserves_native_ordinal() {
     native.arg(&native_fifo).process_group(0);
     signal_full_fifo_write_then_complete(native, &native_fifo, None);
 
-    let guest_fifo = dir.path().join("guest-fifo");
+    let guest_dir = tempfile::tempdir().unwrap();
+    let guest_fifo = guest_dir.path().join("guest-fifo");
     let run_dir = tempfile::tempdir().unwrap();
-    let volume = format!("{}:/mnt", dir.path().display());
+    let volume = format!("{}:/mnt", guest_dir.path().display());
     let (mut guest, run_id) = mounted_run_command(
         &elf,
         "restart-host-fifo-write",

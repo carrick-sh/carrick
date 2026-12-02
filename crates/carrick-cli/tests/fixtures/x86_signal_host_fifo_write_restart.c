@@ -25,10 +25,22 @@ static void on_term(int signal) {
     sc(1, 1, (long)"T\n", 2, 0);
 }
 
+static volatile int start_write;
+static void on_start(int signal) {
+    (void)signal;
+    start_write = 1;
+}
+
 __attribute__((used)) static void start_c(long *stack) {
     const char *path = (const char *)stack[2];
     struct k_sigaction action = {on_term, 0x14000000UL, restorer, 0};
     if (sc(13, 15, (long)&action, 0, 8) != 0) goto fail;
+    action.handler = on_start;
+    action.flags = 0x04000000UL;
+    if (sc(13, 10, (long)&action, 0, 8) != 0) goto fail;
+    if (sc(259, -100, (long)path, 010600, 0) != 0) goto fail;
+    if (sc(1, 1, (long)"C\n", 2, 0) != 2) goto fail;
+    while (!start_write) sc(34, 0, 0, 0, 0);
     long fifo = sc(257, -100, (long)path, 1, 0);
     if (fifo < 0) goto fail;
     if (sc(1, 1, (long)"R\n", 2, 0) != 2) goto fail;
