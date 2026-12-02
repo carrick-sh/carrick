@@ -676,14 +676,23 @@ impl CarrierWaitServiceInner {
     }
 
     fn publish_signal_for_thread(&self, thread: ThreadKey) -> bool {
-        self.publish_signal_matching(|candidate| candidate == thread)
+        self.publish_signal_matching(
+            |candidate| candidate == thread,
+            SignalReadinessProbe::event_after_task_wake,
+        )
     }
 
     fn publish_host_signal(&self) -> bool {
-        self.publish_signal_matching(|_| true)
+        // The pump published signal state, not a task-wake edge. A child wait
+        // or ptrace stop must not get a synthetic redispatch hint here.
+        self.publish_signal_matching(|_| true, SignalReadinessProbe::event)
     }
 
-    fn publish_signal_matching(&self, matches_thread: impl Fn(ThreadKey) -> bool) -> bool {
+    fn publish_signal_matching(
+        &self,
+        matches_thread: impl Fn(ThreadKey) -> bool,
+        sample: impl Fn(&SignalReadinessProbe) -> Option<ContinuationEvent>,
+    ) -> bool {
         let candidates: Vec<(ContinuationWakeToken, SignalReadinessProbe)> = {
             let state = self.state.lock();
             state
@@ -701,7 +710,7 @@ impl CarrierWaitServiceInner {
         };
         let mut published = false;
         for (token, probe) in candidates {
-            if let Some(event) = probe.event_after_task_wake() {
+            if let Some(event) = sample(&probe) {
                 self.publish_event(token, event);
                 published = true;
             }

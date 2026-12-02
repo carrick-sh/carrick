@@ -1127,6 +1127,23 @@ fn hvpatch_child_enrollment_requires_a_real_task_event() {
         "enrollment polling must not manufacture child readiness"
     );
 
+    assert!(
+        !service.publish_host_signal(),
+        "a host signal without this task's wake must not redispatch wait4"
+    );
+    assert_eq!(
+        service
+            .inner
+            .state
+            .lock()
+            .entries
+            .get(&token.continuation)
+            .expect("quiet child registration")
+            .state,
+        RegistrationState::Enrolled,
+        "host signal publication is a state sample, not a child-wake edge"
+    );
+
     assert!(kernel.publish_task_event_and_wake(context.task().key(), || true));
     assert_eq!(
         service
