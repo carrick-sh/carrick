@@ -3755,6 +3755,219 @@ mod forward_execution_tests {
         }
     }
 
+    /// Production-entry witness (#3424): `service_native_notice` must fail
+    /// the host run with `FaultSupplyUnselected` when a translation fault
+    /// arrives without a selected supply request, while a policy-declined
+    /// fault settles as `ServiceResult::Refused` (guest SIGSEGV / UserCopy
+    /// EFAULT).
+    #[test]
+    fn service_native_notice_rejects_unselected_translation_fault_and_refuses_declined_fault() {
+        use carrick_core_abi::service::{
+            ServiceBirth, ServiceOperation, ServiceOrigin, ServiceResult, ServiceSelector,
+        };
+        use carrick_el1_abi::{ReservationMm, ThreadControlSlot};
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, SegvCause, UserVa};
+        use carrick_sched_core::Waker;
+        use carrick_sched_core::spaces::notification::SpaceReleaseVenue;
+
+        fn dummy_entropy(
+            _: &mut [u8],
+        ) -> Result<(), carrick_core_abi::service::entropy::InvalidEntropyRecord> {
+            Ok(())
+        }
+
+        const PRESENT: u64 = 1;
+        const WRITE: u64 = 1 << 1;
+        const NX: u64 = 1 << 63;
+
+        let mut fx = ForwardVenueFixture::with_pod();
+        fx.custody.0.bind_grant_portal().unwrap();
+        let context = fx.root_binding.context();
+        let root = context.root;
+        let carrier_id = fx.custody.0._vm.identity().nonzero();
+        let fault_va = 0x1000_0000u64;
+        let control_va = METADATA_VA + CONTROL_OFFSET;
+        let control_gpa = META_GPA + CONTROL_OFFSET;
+        {
+            let mut write_pte = |table: u64, va: u64, shift: u32, entry: u64| {
+                let offset = ((va >> shift) & 0x1ff) * 8;
+                fx.custody
+                    .0
+                    ._vm
+                    .write(FrameGpa::new(table + offset), &entry.to_le_bytes())
+                    .unwrap();
+            };
+            write_pte(
+                root.address().raw(),
+                control_va,
+                39,
+                0x3000 | PRESENT | WRITE,
+            );
+            write_pte(0x3000, control_va, 30, 0x4000 | PRESENT | WRITE);
+            write_pte(0x4000, control_va, 21, 0x6000 | PRESENT | WRITE);
+            write_pte(0x6000, control_va, 12, control_gpa | PRESENT | WRITE | NX);
+        }
+        let mm_key = INITIAL_MM_KEY;
+        let ram = Arc::clone(&fx.custody.0.ram);
+        let zone_ptr = ram
+            .host_ptr(
+                META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                size_of::<X86Cpl0Zone>(),
+            )
+            .unwrap();
+        let zone = unsafe { &*zone_ptr.cast::<X86Cpl0Zone>() };
+        let space_idx = zone
+            .spaces
+            .publish_closed(mm_key, root.address().raw(), root.address().raw())
+            .unwrap();
+        let entry = zone.space_entry(NonZeroU64::new(mm_key).unwrap()).unwrap();
+        entry
+            .admit_notifications(
+                NonZeroU64::MIN,
+                &carrick_sched_core::BoundedSpin(0),
+                &|_| {},
+            )
+            .unwrap();
+        let wake_no_delivery = |_z: &X86Cpl0Zone,
+                                _w: Waker,
+                                _o: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        >| {};
+        carrick_sched_core::spaces::notification::SpaceAccess::notified(SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &wake_no_delivery,
+            ),
+        })
+        .open(space_idx);
+        let record_id = zone
+            .alloc_record(carrick_sched_core::ThreadIdentity {
+                tid: 41,
+                serial: 101,
+                mm: mm_key,
+                file_table: 5,
+                generation: 11,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: METADATA_VA,
+                control_slot: control_va,
+            })
+            .unwrap();
+        let record = zone.record_ref(record_id);
+        assert!(zone.mark_native_owned(record_id));
+        let service_key =
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap();
+        zone.bind_object_wait(service_key, &carrick_sched_core::ShortLockSpin, &|_| {})
+            .unwrap();
+        unsafe {
+            zone.record(record_id)
+                .publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
+        }
+        let control_ptr = ram
+            .host_ptr(META_GPA + CONTROL_OFFSET, size_of::<ThreadControlSlot>())
+            .unwrap();
+        let control: &ThreadControlSlot = unsafe { &*control_ptr.cast::<ThreadControlSlot>() };
+        control.bind_zone_record(record);
+        let member_custody =
+            carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+        member_custody.commit_registration();
+        member_custody.commit_native_signal_owner();
+        let mm_handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                carrier_id,
+                ReservationMm::new(mm_key).unwrap(),
+                NonZeroU64::MIN,
+            )
+        };
+        let birth = ServiceBirth {
+            origin: ServiceOrigin::Initial,
+            process: carrick_sched_core::process::TaskKey {
+                id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                    core::num::NonZeroI32::new(41).unwrap(),
+                ),
+                serial: carrick_sched_core::process::TaskSerial::from_raw_u64(7).unwrap(),
+            },
+            thread: carrick_el1_abi::EntryThreadGeneration::from_raw(101),
+            record,
+            mm: mm_handle,
+        };
+        control.service.bind(birth).unwrap();
+
+        // 1. Policy-declined fault without selection settles as Refused.
+        let declined_req = control
+            .service
+            .publish_with_reply(
+                birth,
+                carrick_el1_abi::SnapshotGeneration::from_raw(11),
+                ServiceOperation::Fault(FaultInfo {
+                    address: UserVa::new(fault_va),
+                    access: Access::Read,
+                    cause: FaultCause::Declined(SegvCause::Unmapped),
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        fx.custody
+            .0
+            .task(carrick_guest_arch::CpuId::new(0))
+            .service_notice
+            .publish(ServiceSelector::from(declined_req.identity))
+            .unwrap();
+        let mut io = TestIo {
+            image: context_with_root(1, root).hardware_image(),
+        };
+        let lease = StoppedCpuLease {
+            cpu: carrick_guest_arch::CpuId::new(0),
+            io: &mut io,
+        };
+        let step = fx
+            .custody
+            .0
+            .service_native_notice(&lease, dummy_entropy)
+            .expect("policy-declined fault must settle cleanly as Refused");
+        assert!(matches!(
+            step,
+            anonymous_owner::native_service::NativeNoticeStep::Settled
+        ));
+        assert_eq!(
+            control.service.consume(declined_req.identity),
+            Ok(ServiceResult::Refused)
+        );
+
+        // 2. Unselected Translation fault must fail the host run with FaultSupplyUnselected.
+        let unselected_req = control
+            .service
+            .publish_with_reply(
+                birth,
+                carrick_el1_abi::SnapshotGeneration::from_raw(11),
+                ServiceOperation::Fault(FaultInfo {
+                    address: UserVa::new(fault_va),
+                    access: Access::Read,
+                    cause: FaultCause::Translation,
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        fx.custody
+            .0
+            .task(carrick_guest_arch::CpuId::new(0))
+            .service_notice
+            .publish(ServiceSelector::from(unselected_req.identity))
+            .unwrap();
+        let err = match fx.custody.0.service_native_notice(&lease, dummy_entropy) {
+            Err(err) => err,
+            Ok(_) => {
+                panic!("unselected translation fault must fail the host run, never SIGSEGV")
+            }
+        };
+        assert!(err.to_string().contains("FaultSupplyUnselected"), "{err}");
+        drop(member_custody);
+    }
+
     fn execution() -> (carrick_el1_abi::ExecutionBinding, AddressContext<RootGpa>) {
         (
             carrick_el1_abi::ExecutionBinding {
