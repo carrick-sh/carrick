@@ -6808,7 +6808,7 @@ impl HvfVmState {
                 pending_aliases.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {
-                    rebind_inherited_alias_to_process(alias, plan.mm_root_slot)
+                    rebind_inherited_alias_to_process(&HVF_ALIAS_ROW_SEAL, alias, plan.mm_root_slot)
                 });
             }
             if let Some(lease) = stage2_lease {
@@ -7261,7 +7261,7 @@ impl HvfVmState {
                 aliases_to_publish.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {
-                    rebind_inherited_alias_to_process(alias, plan.mm_root_slot)
+                    rebind_inherited_alias_to_process(&HVF_ALIAS_ROW_SEAL, alias, plan.mm_root_slot)
                 });
             }
             mapped.insert(HvfMappedRegion {

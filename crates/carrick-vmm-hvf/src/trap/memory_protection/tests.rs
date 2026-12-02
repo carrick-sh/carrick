@@ -687,6 +687,7 @@ mod alias_registry_tests {
         );
         let frame_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x20_0000;
         let alias = rebind_inherited_alias_to_process(
+            &HVF_ALIAS_ROW_SEAL,
             AliasBacking::from_parts(
                 &HVF_ALIAS_ROW_SEAL,
                 AliasBackingParts {
@@ -760,7 +761,8 @@ mod alias_registry_tests {
         assert_eq!(grandchild_extent.frame, frame);
         assert_eq!(grandchild_extent.backing, alias.inventory_backing());
 
-        let grandchild_alias = rebind_inherited_alias_to_process(alias, grandchild_root_slot);
+        let grandchild_alias =
+            rebind_inherited_alias_to_process(&HVF_ALIAS_ROW_SEAL, alias, grandchild_root_slot);
         assert_eq!(
             missing_process_aliases(
                 &std::collections::HashSet::new(),
