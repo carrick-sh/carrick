@@ -113,6 +113,32 @@ pub(crate) fn records_with_units(
     recipe: &str,
     args: &[String],
 ) -> Result<Vec<Vec<String>>> {
+    capture_records(root, None, recipe, args, None)
+}
+
+/// Capture the Linux workspace unit shard against a CI target independently of
+/// the host running the audit. Only Cargo tree/metadata execute during capture.
+pub(crate) fn linux_unit_records(
+    root: &Path,
+    justfile: &Path,
+    target: &str,
+) -> Result<Vec<Vec<String>>> {
+    capture_records(
+        root,
+        Some(justfile),
+        "_test-unit-workspace",
+        &[],
+        Some(target),
+    )
+}
+
+fn capture_records(
+    root: &Path,
+    justfile: Option<&Path>,
+    recipe: &str,
+    args: &[String],
+    linux_target: Option<&str>,
+) -> Result<Vec<Vec<String>>> {
     let temp = tempfile::tempdir()?;
     let stub = temp.path().join("cargo");
     std::fs::write(&stub, CAPTURE)?;
@@ -126,7 +152,16 @@ pub(crate) fn records_with_units(
         std::iter::once(temp.path().to_path_buf()).chain(std::env::split_paths(&path)),
     )?;
     let log = temp.path().join("records");
-    let status = Command::new("just")
+    let mut command = Command::new("just");
+    if let Some(justfile) = justfile {
+        command.arg("--justfile").arg(justfile);
+    }
+    if let Some(target) = linux_target {
+        command
+            .env("CARRICK_TEST_CAPTURE_HOST", "linux")
+            .env("CARRICK_TEST_CAPTURE_LINUX_TARGET", target);
+    }
+    let status = command
         .arg(recipe)
         .args(args)
         .current_dir(root)
