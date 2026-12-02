@@ -1015,6 +1015,182 @@ fn project_host_core_maps(mem: &MemState) -> Vec<ProcMapsEntry> {
     maps
 }
 
+mod unmap_span {
+    use super::GuestVa;
+    use crate::dispatch::mem::{
+        MemState, align_up_u64, boot_region_is_carrick_kernel_hole,
+        boot_region_is_hidden_reservation,
+    };
+
+    /// Carrier-owned windows below 1 TiB that guest `munmap` may never touch,
+    /// even as defense-in-depth if any metadata row ever overlapped them.
+    const CARRIER_ONLY_WINDOWS: &[(u64, u64)] = &[
+        (
+            crate::memory::LINUX_KERNEL_REGION_BASE,
+            crate::memory::LINUX_KERNEL_REGION_SIZE,
+        ),
+        (
+            crate::memory::LINUX_EL1_KERNEL_BASE,
+            crate::memory::LINUX_EL1_KERNEL_SIZE,
+        ),
+        (
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_SIZE,
+        ),
+        (carrick_el1_abi::EL1_IPC_BASE, carrick_el1_abi::EL1_IPC_SIZE),
+        (
+            crate::memory::LINUX_GIC_WINDOW_BASE,
+            crate::memory::LINUX_GIC_WINDOW_SIZE,
+        ),
+        (
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE,
+        ),
+    ];
+
+    /// A non-empty, page-aligned guest VMA span produced exclusively by
+    /// intersecting a caller's `munmap` range with the caller's live guest VMA
+    /// rows and subtracting all carrier-only windows.
+    ///
+    /// Fields are private to this module so the guest `munmap` path cannot
+    /// construct a span naming an unmapped hole or a carrier-owned window.
+    #[derive(
+        ::core::clone::Clone,
+        ::core::marker::Copy,
+        ::core::fmt::Debug,
+        ::core::cmp::PartialEq,
+        ::core::cmp::Eq,
+    )]
+    pub(crate) struct GuestUnmapSpan {
+        start: GuestVa,
+        len: u64,
+    }
+
+    impl GuestUnmapSpan {
+        pub(crate) const fn start(self) -> GuestVa {
+            self.start
+        }
+
+        pub(crate) const fn len(self) -> u64 {
+            self.len
+        }
+
+        pub(crate) const fn end(self) -> u64 {
+            self.start.raw().saturating_add(self.len)
+        }
+
+        /// Intersect the page-aligned `[start, start + len)` range with the
+        /// caller's live guest VMA rows, excluding all carrier-only windows.
+        /// Returns sorted, disjoint, coalesced page-aligned spans.
+        pub(crate) fn intersect_guest_vmas(
+            mem: &MemState,
+            start: u64,
+            len: u64,
+            page_size: u64,
+        ) -> Vec<Self> {
+            let Some(end) = start.checked_add(len) else {
+                return Vec::new();
+            };
+            if start >= end || page_size == 0 || !page_size.is_power_of_two() {
+                return Vec::new();
+            }
+            let page_mask = !(page_size - 1);
+            let mut intervals: Vec<(u64, u64)> = Vec::new();
+            let mut push_overlap = |vma_start: u64, vma_end: u64| {
+                if vma_start >= vma_end {
+                    return;
+                }
+                let aligned_start = vma_start & page_mask;
+                let aligned_end = align_up_u64(vma_end, page_size).unwrap_or(end);
+                let isect_start = aligned_start.max(start);
+                let isect_end = aligned_end.min(end);
+                if isect_start < isect_end {
+                    intervals.push((isect_start, isect_end));
+                }
+            };
+
+            if let Some(root) = mem.delegated_root() {
+                for mapping in MemState::root_mappings(root, start, end) {
+                    push_overlap(mapping.range.start(), mapping.range.end());
+                }
+            }
+            if !(mem.owner_rows_exclusive && mem.delegated_root().is_some()) {
+                // Sorted dynamic mappings: O(log N + k), independent of
+                // unrelated live mapping population.
+                let idx = mem.dynamic_maps.partition_point(|map| map.end <= start);
+                for map in &mem.dynamic_maps[idx..] {
+                    if map.start >= end {
+                        break;
+                    }
+                    push_overlap(map.start, map.end);
+                }
+                if let Some(regions) = &mem.address_space_regions {
+                    for map in regions {
+                        if map.start < end
+                            && start < map.end
+                            && !boot_region_is_carrick_kernel_hole(map)
+                            && !boot_region_is_hidden_reservation(map, mem.layout)
+                        {
+                            push_overlap(map.start, map.end);
+                        }
+                    }
+                }
+                let brk = mem.program_break();
+                if brk > mem.layout.heap_base {
+                    push_overlap(mem.layout.heap_base, brk);
+                }
+                for &(_, current, vma_end) in &mem.growdown_ranges {
+                    push_overlap(current, vma_end);
+                }
+            }
+            if intervals.is_empty() {
+                return Vec::new();
+            }
+            // Subtract every carrier-only window as defense-in-depth so a
+            // GuestUnmapSpan can never name a carrier window even if metadata
+            // were ever corrupted.
+            for &(win_base, win_size) in CARRIER_ONLY_WINDOWS {
+                let win_end = win_base.saturating_add(win_size);
+                let mut next = Vec::with_capacity(intervals.len());
+                for (s, e) in intervals {
+                    if e <= win_base || s >= win_end {
+                        next.push((s, e));
+                    } else {
+                        if s < win_base {
+                            next.push((s, win_base));
+                        }
+                        if e > win_end {
+                            next.push((win_end, e));
+                        }
+                    }
+                }
+                intervals = next;
+                if intervals.is_empty() {
+                    return Vec::new();
+                }
+            }
+            intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+            let mut merged: Vec<Self> = Vec::with_capacity(intervals.len());
+            for (s, e) in intervals {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.end()
+                {
+                    let new_end = last.end().max(e);
+                    last.len = new_end - last.start.raw();
+                    continue;
+                }
+                merged.push(Self {
+                    start: GuestVa::new(s),
+                    len: e - s,
+                });
+            }
+            merged
+        }
+    }
+}
+
+pub(crate) use unmap_span::GuestUnmapSpan;
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn trim_semantic_vmas(vmas: &mut Vec<SemanticVma>, start: u64, len: u64) {
