@@ -3721,6 +3721,34 @@
     {
       "family": "global_carrier_infra",
       "operation": "global:static",
+      "owner": "carrick_aarch64::resume_invalidation::GLOBAL",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_carrier_infra",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::resume_invalidation::ISSUED_BY_HOST",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_carrier_infra",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::resume_invalidation::ISSUED_ON_RETURN",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_carrier_infra",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::resume_invalidation::OWED",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_carrier_infra",
+      "operation": "global:static",
       "owner": "carrick_embed::testing::claim_first_container::SEEN",
       "lane": "shared",
       "ceiling": 1
@@ -4960,6 +4988,20 @@
     {
       "family": "global_config_debug",
       "operation": "global:env_var",
+      "owner": "carrick_aarch64::engine::fork_debug_va::CARRICK_FORK_DEBUG_VA",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:env_var",
+      "owner": "carrick_aarch64::resume_invalidation::enabled::CARRICK_EL1_RESUME_TLBI",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:env_var",
       "owner": "carrick_embed::contracts::inotify_hotpath::inotify_hotpath_structural_contract::CARRICK_INOTIFY_HOTPATH_IMAGE",
       "lane": "shared",
       "ceiling": 1
@@ -5373,6 +5415,13 @@
     {
       "family": "global_config_debug",
       "operation": "global:env_var_os",
+      "owner": "carrick_aarch64::engine::maint_debug::CARRICK_MAINT_DEBUG",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:env_var_os",
       "owner": "carrick_kernel::dispatch::fs::ioctl::FsView<'a>::ficlone_errno::CARRICK_FICLONE_DEBUG",
       "lane": "shared",
       "ceiling": 1
@@ -5683,6 +5732,27 @@
       "operation": "global:env_var_os",
       "owner": "carrick_vmm_hvf::trap::persistent_executor::CarrierFdCeilingPublisher::new::CARRICK_FD_CEILING",
       "lane": "hvf",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::engine::fork_debug_va::CELL",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::engine::maint_debug::CELL",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "global_config_debug",
+      "operation": "global:static",
+      "owner": "carrick_aarch64::resume_invalidation::enabled::ENABLED",
+      "lane": "shared",
       "ceiling": 1
     },
     {
