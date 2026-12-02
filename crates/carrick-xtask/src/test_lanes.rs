@@ -939,7 +939,10 @@ fn cargo_test_does_not_run_all(args: &[&str]) -> bool {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
-        if matches!(arg, "--no-run" | "--doc") {
+        if matches!(
+            arg,
+            "--no-run" | "--doc" | "--help" | "-h" | "--version" | "-V"
+        ) {
             return true;
         }
         if arg == "--" {
@@ -2490,7 +2493,7 @@ docker = "pending oracle"
         .unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
-            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n      - run: |\n          exit 0\n          cargo test -p early-exit-x86 --lib\n",
+            "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          # cargo test -p uncovered-tokio --lib\n          cargo test -p uncovered-cfg --no-run\n          cargo test -p uncovered-cfg --doc\n          cargo test -p uncovered-bin --lib\n          if false; then\n            cargo test -p unreachable-x86 --lib\n          fi\n      - if: ${{ false }}\n        run: cargo test -p skipped-x86 --lib\n      - run: cargo test -p unreachable-x86 --lib --help\n      - run: |\n          exit 0\n          cargo test -p early-exit-x86 --lib\n",
         )
         .unwrap();
 
