@@ -1941,15 +1941,6 @@ pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 6] = [
 ];
 
 impl CarrierCapabilitiesSlot {
-    #[cfg(all(test, feature = "loom"))]
-    const fn new() -> Self {
-        Self {
-            state: AtomicU32::new(0),
-            facts: AtomicU64::new(0),
-            frequency: AtomicU64::new(0),
-        }
-    }
-
     fn publish(
         &self,
         value: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
