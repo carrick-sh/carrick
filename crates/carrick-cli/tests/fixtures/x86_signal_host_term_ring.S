@@ -6,6 +6,8 @@
 # -DBLOCK_PAUSE waits in pause() instead, and -DBLOCK_READ in read(0, ..., 1)
 # on a pipe the test keeps open, so the root is blocked, not spinning, when
 # the signal arrives.
+# -DBLOCK_MASK_READ blocks SIGTERM before read, then unblocks it after the
+# parent supplies a byte: read must not return EINTR for the masked signal.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -28,6 +30,18 @@ _start:
     test %rax, %rax
     jnz fail
 
+#if defined(BLOCK_MASK_READ)
+    # rt_sigprocmask(SIG_BLOCK, {SIGTERM}, NULL, 8)
+    mov $14, %rax
+    xor %rdi, %rdi
+    lea sigterm_mask(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    test %rax, %rax
+    jnz fail
+#endif
+
     # write(1, "R\n", 2): the handler is installed.
     mov $1, %rax
     mov $1, %rdi
@@ -49,6 +63,21 @@ spin:
     syscall
     test %rax, %rax
     jz fail                               # EOF: the pipe closed early
+#elif defined(BLOCK_MASK_READ)
+    xor %rax, %rax                        # read(0, byte, 1)
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    cmp $1, %rax                          # a masked SIGTERM cannot interrupt
+    jne fail
+    mov $14, %rax                         # rt_sigprocmask(SIG_UNBLOCK)
+    mov $1, %rdi
+    lea sigterm_mask(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    jmp fail                              # pending SIGTERM must run handler
 #else
     # getppid(): a call carrick serves in ring.
     mov $110, %rax
@@ -80,6 +109,7 @@ exit:
 .data
 msg_r: .ascii "R\n"
 msg_t: .ascii "T\n"
+sigterm_mask: .quad 0x4000
 .bss
 .align 8
 sa_act: .skip 32
