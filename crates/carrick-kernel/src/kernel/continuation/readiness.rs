@@ -532,7 +532,7 @@ impl SignalReadinessProbe {
             // Guest ingress can move a host signal out of the bridge before a
             // forwarded call enrolls its wait. The native pending projection
             // is then the authority that can wake this exact thread.
-            let projected = SigSet::from_raw(slot.pending().load().0);
+            let projected = SigSet::from_raw(context.thread().projected_native_pending().0);
             if self.family.is_kill_only_wait() {
                 if projected.contains(crate::linux_abi::LINUX_SIGKILL) {
                     return Some(ContinuationEvent::Signal);
@@ -1052,7 +1052,7 @@ pub fn owner_wait_cancellation(context: &KernelContext) -> Option<OwnerWaitCance
         // cancellation; leave delivery with native ingress in both cases.
         let bridge = context.kernel().host_signal();
         let kill = SigSet::EMPTY.with(crate::linux_abi::LINUX_SIGKILL);
-        let projected_kill = SigSet::from_raw(context.thread().control_slot().pending().load().0)
+        let projected_kill = SigSet::from_raw(context.thread().projected_native_pending().0)
             .contains(crate::linux_abi::LINUX_SIGKILL);
         let bridge_kill = if projected_kill {
             false

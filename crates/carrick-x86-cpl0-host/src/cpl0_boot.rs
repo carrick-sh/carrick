@@ -5690,11 +5690,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .cast::<NativeFrame>();
             let mut frame = token.frame;
             frame.rax = value as u64;
+            let interrupted = if token.frame.rax == carrick_el1_abi::HostObjectWriteCrossing::NUMBER
+            {
+                carrick_guest_arch::NativeOrdinal::new(carrick_abi::LINUX_X86_64_NR_WRITE.0)
+            } else {
+                carrick_guest_arch::NativeOrdinal::new(token.frame.rax)
+            };
             custody
                 .task(token.slot)
                 .publish_forwarded_interrupted_ordinal(
-                    (value == carrick_abi::LINUX_EINTR.guest_retval())
-                        .then_some(carrick_guest_arch::NativeOrdinal::new(token.frame.rax)),
+                    (value == carrick_abi::LINUX_EINTR.guest_retval()).then_some(interrupted),
                 );
             // SAFETY: the exact stopped task owns this private kernel stack
             // after reloading its saved CPU image. Restore the whole frame
