@@ -2590,3 +2590,415 @@ fn add_vcpu_spawn_failure_releases_reserved_seat_slot() {
     drop(last);
     drop(seated);
 }
+
+/// #3308: a host-alias install (`install_host_alias_with_inventory` ->
+/// `SyscallTrap::map_host_alias` -> `SoftAarch64Vmm::add_alias`) that meets a
+/// running sibling seat's stage-2 borrow treats contention as "not now" via
+/// `SeatArbiter::borrow_when_released`, never as a guest `ENOMEM`.
+#[test]
+fn a_host_alias_install_under_stage2_contention_succeeds_not_enomem() {
+    use carrick_abi::LINUX_ENOMEM;
+    use carrick_hal::GuestVmBackend as _;
+    use carrick_kernel::compat::CompatReporter;
+    use carrick_kernel::dispatch::carrier_loop::install_host_alias_with_inventory;
+    use carrick_kernel::dispatch::{DispatchOutcome, SyscallDispatcher, SyscallRequest};
+    use carrick_kernel::observe::SyscallArgs;
+
+    const SYS_SHMGET: u64 = 194;
+    const SYS_SHMAT: u64 = 196;
+    const IPC_PRIVATE: u64 = 0;
+    const IPC_CREAT: u64 = 0o1000;
+    const SENTINEL: u64 = 0x8000_0000_cafe_babe;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[A64_HVC_IDLE]);
+    place(&engine, sibling_entry_va(), &[A64_B_SELF]);
+    let access = engine.backend().retained_metadata().unwrap();
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let kernel_context = dispatcher
+        .capture_one_task_context()
+        .expect("capture root KernelContext");
+    engine
+        .backend_mut_for_persistent_factory()
+        .bind_kernel_frame_inventory(kernel_context.kernel(), kernel_context.shared().mm().id());
+
+    let reporter = CompatReporter::default();
+    let shmget = dispatcher
+        .dispatch(
+            &kernel_context,
+            SyscallRequest::new(
+                SYS_SHMGET,
+                SyscallArgs([IPC_PRIVATE, GUEST_PAGE_BYTES, IPC_CREAT | 0o600, 0, 0, 0]),
+            ),
+            &mut engine,
+            &reporter,
+        )
+        .expect("shmget dispatch");
+    let DispatchOutcome::Returned { value: shm_id } = shmget else {
+        panic!("expected shmget Returned, got {shmget:?}");
+    };
+    assert!(shm_id >= 0, "shmget failed: {shm_id}");
+
+    let outcome = dispatcher
+        .dispatch(
+            &kernel_context,
+            SyscallRequest::new(SYS_SHMAT, SyscallArgs([shm_id as u64, 0, 0, 0, 0, 0])),
+            &mut engine,
+            &reporter,
+        )
+        .expect("shmat dispatch should produce MapHostAlias");
+    let DispatchOutcome::MapHostAlias {
+        success_retval,
+        transaction,
+        va,
+        ipa,
+        len,
+        payload,
+        backing,
+        prot,
+        prot_none,
+    } = outcome
+    else {
+        panic!("expected MapHostAlias, got {outcome:?}");
+    };
+    let alias_va = va.raw();
+    assert_eq!(success_retval, alias_va as i64);
+
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    let stop1 = AtomicBool::new(false);
+
+    let (installed, runs1) = std::thread::scope(|scope| {
+        let stop = &stop1;
+        let vcpu1 = &mut vcpu1;
+        let spinner = scope.spawn(move || run_seat(vcpu1, stop));
+        let end_spinner = || {
+            stop1.store(true, Ordering::Release);
+            kick1.kick();
+        };
+        if !seen.wait_for(sibling_entry_va()) {
+            end_spinner();
+            panic!("vCPU 1 never entered its spin");
+        }
+        let (tx, rx) = mpsc::channel();
+        let engine_ref = &mut engine;
+        let dispatcher_ref = &mut dispatcher;
+        let ctx_ref = &kernel_context;
+        let installer = scope.spawn(move || {
+            let result = install_host_alias_with_inventory(
+                engine_ref,
+                dispatcher_ref,
+                None,
+                ctx_ref,
+                transaction,
+                va,
+                ipa,
+                len,
+                &payload,
+                backing,
+                prot,
+                prot_none,
+                success_retval,
+            );
+            let _ = tx.send(result);
+        });
+        let installed = rx.recv_timeout(DETECTOR);
+        end_spinner();
+        installer.join().unwrap();
+        (installed, spinner.join().unwrap())
+    });
+
+    let retval = installed
+        .expect("host-alias install did not finish within DETECTOR")
+        .expect("host-alias install returned carrier error");
+    assert_ne!(
+        retval,
+        LINUX_ENOMEM.guest_retval(),
+        "stage-2 borrow contention must never lower a host-alias install to ENOMEM"
+    );
+    assert_eq!(
+        retval, success_retval,
+        "host-alias install must return the mapped alias address"
+    );
+    assert!(
+        access.contended_stage2_borrows() >= 1,
+        "alias install must meet vCPU 1's stage-2 borrow at least once (busy once, then success), got {}",
+        access.contended_stage2_borrows()
+    );
+    assert!(
+        matches!(runs1.last, Ok(Aarch64Exit::Kicked)),
+        "vCPU 1's runs must end only on kicks: {runs1:?}"
+    );
+
+    let snapshot = kernel_context.kernel().frame_inventory().snapshot();
+    assert!(
+        !snapshot.mappings.is_empty(),
+        "host-alias install must publish its mapping into the kernel frame inventory"
+    );
+    let alias_mapping = snapshot
+        .mappings
+        .iter()
+        .find(|m| m.gpa.raw() >= carrick_softcpu_aarch64_host::SOFT_ALIAS_GPA_BASE)
+        .expect("published alias mapping in kernel frame inventory");
+    let alias_gpa = alias_mapping.gpa.raw();
+    engine
+        .backend()
+        .write_gpa(alias_gpa, &SENTINEL.to_le_bytes())
+        .expect("write sentinel into installed host alias GPA");
+    let read_back = engine
+        .backend()
+        .read_gpa(alias_gpa, 8)
+        .expect("read sentinel back from installed host alias GPA");
+    assert_eq!(
+        u64::from_le_bytes(read_back.try_into().unwrap()),
+        SENTINEL,
+        "installed host alias GPA must round-trip asymmetric 64-bit bytes"
+    );
+    let translated = engine
+        .page_tables()
+        .with_manager(|mgr| mgr.translate(alias_va))
+        .flatten();
+    assert_eq!(
+        translated,
+        Some(alias_gpa),
+        "stage-1 page tables must translate installed host alias VA to its stage-2 GPA"
+    );
+}
+
+/// #3308: a `MAP_FIXED` replacement host-alias install under stage-2 borrow
+/// contention exercises both `add_alias`'s initial borrow and predecessor
+/// retirement (`retire_host_alias_range`), succeeding instead of returning
+/// `ENOMEM`.
+#[test]
+fn a_host_alias_map_fixed_replacement_under_stage2_contention_succeeds_not_enomem() {
+    use carrick_abi::{
+        LINUX_ENOMEM, LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED, LINUX_MAP_SHARED, LINUX_PROT_READ,
+        LINUX_PROT_WRITE,
+    };
+    use carrick_hal::GuestVmBackend as _;
+    use carrick_kernel::compat::CompatReporter;
+    use carrick_kernel::dispatch::carrier_loop::install_host_alias_with_inventory;
+    use carrick_kernel::dispatch::{DispatchOutcome, SyscallDispatcher, SyscallRequest};
+    use carrick_kernel::observe::SyscallArgs;
+
+    const SYS_SHMGET: u64 = 194;
+    const SYS_SHMAT: u64 = 196;
+    const SYS_MMAP: u64 = 222;
+    const IPC_PRIVATE: u64 = 0;
+    const IPC_CREAT: u64 = 0o1000;
+    const FIRST_SENTINEL: u64 = 0x8000_0000_cafe_babe;
+    const SECOND_SENTINEL: u64 = 0xdead_beef_0000_0001;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let (mut engine, seen, root) = watched(&[A64_HVC_IDLE]);
+    place(&engine, sibling_entry_va(), &[A64_B_SELF]);
+    let access = engine.backend().retained_metadata().unwrap();
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let kernel_context = dispatcher
+        .capture_one_task_context()
+        .expect("capture root KernelContext");
+    engine
+        .backend_mut_for_persistent_factory()
+        .bind_kernel_frame_inventory(kernel_context.kernel(), kernel_context.shared().mm().id());
+    let reporter = CompatReporter::default();
+
+    // 1) Install the predecessor alias uncontended via shmget+shmat and stamp FIRST_SENTINEL.
+    let shmget = dispatcher
+        .dispatch(
+            &kernel_context,
+            SyscallRequest::new(
+                SYS_SHMGET,
+                SyscallArgs([IPC_PRIVATE, GUEST_PAGE_BYTES, IPC_CREAT | 0o600, 0, 0, 0]),
+            ),
+            &mut engine,
+            &reporter,
+        )
+        .expect("shmget dispatch");
+    let DispatchOutcome::Returned { value: shm_id } = shmget else {
+        panic!("expected shmget Returned, got {shmget:?}");
+    };
+    assert!(shm_id >= 0, "shmget failed: {shm_id}");
+
+    let first = dispatcher
+        .dispatch(
+            &kernel_context,
+            SyscallRequest::new(SYS_SHMAT, SyscallArgs([shm_id as u64, 0, 0, 0, 0, 0])),
+            &mut engine,
+            &reporter,
+        )
+        .expect("initial shmat dispatch");
+    let DispatchOutcome::MapHostAlias {
+        success_retval,
+        transaction,
+        va,
+        ipa,
+        len,
+        payload,
+        backing,
+        prot,
+        prot_none,
+    } = first
+    else {
+        panic!("expected initial MapHostAlias, got {first:?}");
+    };
+    let alias_va = va.raw();
+    let first_ret = install_host_alias_with_inventory(
+        &mut engine,
+        &mut dispatcher,
+        None,
+        &kernel_context,
+        transaction,
+        va,
+        ipa,
+        len,
+        &payload,
+        backing,
+        prot,
+        prot_none,
+        success_retval,
+    )
+    .expect("initial host-alias install");
+    assert_eq!(first_ret, alias_va as i64);
+    let first_gpa = engine
+        .page_tables()
+        .with_manager(|mgr| mgr.translate(alias_va))
+        .flatten()
+        .expect("initial host alias must be translated in stage-1");
+    engine
+        .backend()
+        .write_gpa(first_gpa, &FIRST_SENTINEL.to_le_bytes())
+        .expect("write FIRST_SENTINEL");
+
+    // 2) Dispatch a MAP_FIXED replacement at the exact same VA, then install it
+    // while sibling vCPU 1 holds the stage-2 borrow.
+    let replacement_request = SyscallRequest::new(
+        SYS_MMAP,
+        SyscallArgs([
+            alias_va,
+            GUEST_PAGE_BYTES,
+            LINUX_PROT_READ | LINUX_PROT_WRITE,
+            LINUX_MAP_FIXED | LINUX_MAP_SHARED | LINUX_MAP_ANONYMOUS,
+            u64::MAX,
+            0,
+        ]),
+    );
+    let replacement = dispatcher
+        .dispatch(&kernel_context, replacement_request, &mut engine, &reporter)
+        .expect("replacement mmap dispatch");
+    let DispatchOutcome::MapHostAlias {
+        success_retval,
+        transaction,
+        va,
+        ipa,
+        len,
+        payload,
+        backing,
+        prot,
+        prot_none,
+    } = replacement
+    else {
+        panic!("expected replacement MapHostAlias, got {replacement:?}");
+    };
+
+    let contended_before = access.contended_stage2_borrows();
+    let mut vcpu1 = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("add sibling vCPU 1");
+    let kick1 = vcpu1.kick_handle();
+    program_entry(&mut vcpu1, root, sibling_entry_va());
+    let stop1 = AtomicBool::new(false);
+
+    let (installed, runs1) = std::thread::scope(|scope| {
+        let stop = &stop1;
+        let vcpu1 = &mut vcpu1;
+        let spinner = scope.spawn(move || run_seat(vcpu1, stop));
+        let end_spinner = || {
+            stop1.store(true, Ordering::Release);
+            kick1.kick();
+        };
+        if !seen.wait_for(sibling_entry_va()) {
+            end_spinner();
+            panic!("vCPU 1 never entered its spin");
+        }
+        let (tx, rx) = mpsc::channel();
+        let engine_ref = &mut engine;
+        let dispatcher_ref = &mut dispatcher;
+        let ctx_ref = &kernel_context;
+        let installer = scope.spawn(move || {
+            let result = install_host_alias_with_inventory(
+                engine_ref,
+                dispatcher_ref,
+                None,
+                ctx_ref,
+                transaction,
+                va,
+                ipa,
+                len,
+                &payload,
+                backing,
+                prot,
+                prot_none,
+                success_retval,
+            );
+            let _ = tx.send(result);
+        });
+        let installed = rx.recv_timeout(DETECTOR);
+        end_spinner();
+        installer.join().unwrap();
+        (installed, spinner.join().unwrap())
+    });
+
+    let retval = installed
+        .expect("replacement host-alias install did not finish within DETECTOR")
+        .expect("replacement host-alias install returned carrier error");
+    assert_ne!(
+        retval,
+        LINUX_ENOMEM.guest_retval(),
+        "MAP_FIXED replacement under stage-2 contention must not return ENOMEM"
+    );
+    assert_eq!(retval, alias_va as i64);
+    assert!(
+        access.contended_stage2_borrows() > contended_before,
+        "replacement alias install must meet vCPU 1's stage-2 borrow (before={contended_before}, after={})",
+        access.contended_stage2_borrows()
+    );
+    assert!(
+        matches!(runs1.last, Ok(Aarch64Exit::Kicked)),
+        "vCPU 1's runs must end only on kicks: {runs1:?}"
+    );
+
+    let second_gpa = engine
+        .page_tables()
+        .with_manager(|mgr| mgr.translate(alias_va))
+        .flatten()
+        .expect("replaced host alias must be translated in stage-1");
+    let after_replace = engine
+        .backend()
+        .read_gpa(second_gpa, 8)
+        .expect("read freshly replaced zeroed alias page");
+    assert_eq!(
+        u64::from_le_bytes(after_replace.try_into().unwrap()),
+        0,
+        "MAP_FIXED anonymous replacement must present a fresh zeroed page, not FIRST_SENTINEL"
+    );
+    engine
+        .backend()
+        .write_gpa(second_gpa, &SECOND_SENTINEL.to_le_bytes())
+        .expect("write SECOND_SENTINEL");
+    let read_back = engine
+        .backend()
+        .read_gpa(second_gpa, 8)
+        .expect("read SECOND_SENTINEL back");
+    assert_eq!(
+        u64::from_le_bytes(read_back.try_into().unwrap()),
+        SECOND_SENTINEL,
+        "replaced host alias must round-trip SECOND_SENTINEL"
+    );
+}
