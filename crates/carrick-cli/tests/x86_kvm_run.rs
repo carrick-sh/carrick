@@ -6478,6 +6478,11 @@ fn signal_full_fifo_write_then_complete(
         );
     }
     assert_eq!(&marker, b"C\n");
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(fifo)
+        .status()
+        .expect("create FIFO after volume admission");
+    assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
