@@ -1118,6 +1118,21 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &self,
         lease: &StoppedCpuLease<'_, I>,
     ) -> Result<GrantExecution, TrapError> {
+        self.physical_execution_with_maintenance(lease, false)
+    }
+
+    pub(super) fn physical_execution_or_maintenance<I: CarrierCpuIo>(
+        &self,
+        lease: &StoppedCpuLease<'_, I>,
+    ) -> Result<GrantExecution, TrapError> {
+        self.physical_execution_with_maintenance(lease, true)
+    }
+
+    fn physical_execution_with_maintenance<I: CarrierCpuIo>(
+        &self,
+        lease: &StoppedCpuLease<'_, I>,
+        allow_maintenance_root: bool,
+    ) -> Result<GrantExecution, TrapError> {
         let task = self.task(lease.cpu);
         let binding = carrick_core::entry::binding(&task.execution, &task.mm);
         let mm = NonZeroU64::new(binding.mm.raw()).ok_or_else(|| fail("physical loan MM"))?;
@@ -1132,18 +1147,27 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             NonZeroU64::new(native.mm_owner_generation.load(Ordering::Acquire))
                 .ok_or_else(|| fail("physical loan incarnation"))?,
         );
+        let admitted_context = if allow_maintenance_root && self.maintenance_root == Some(live_root)
+        {
+            AddressContext {
+                root: live_root,
+                ..context
+            }
+        } else {
+            context
+        };
         admit_forward_execution(
             lease.cpu,
             carrick_guest_arch::CpuId::new(native.cpu_slot),
             binding,
-            context,
+            admitted_context,
             live_root,
             generation,
         )?;
         Ok(GrantExecution {
             cpu: lease.cpu,
             binding,
-            context,
+            context: admitted_context,
         })
     }
 
@@ -1314,7 +1338,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &self,
         lease: &StoppedCpuLease<'_, I>,
     ) -> Result<carrick_core_abi::NativeRunFailureReport, TrapError> {
-        let execution = self.physical_execution(lease)?;
+        let execution = self.physical_execution_or_maintenance(lease)?;
         // SAFETY: the record consists of initialized u64s, valid for all bit patterns.
         let (_, record) = unsafe {
             self.read_stack_record::<carrick_core_abi::NativeRunFailure, I>(
