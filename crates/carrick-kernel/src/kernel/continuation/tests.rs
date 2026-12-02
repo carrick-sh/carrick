@@ -8278,6 +8278,55 @@ fn retained_pipe2_lock_park_keeps_caught_signal_pending_until_release() {
 }
 
 #[test]
+fn serial_host_publish_host_signal_wakes_enrolled_wait_on_fds_without_consuming_proc_pending() {
+    let (kernel, context) = bootstrap(15_466);
+    let generation = publish(&context, 15_466);
+    let control = context.thread().control_slot();
+    let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+    custody.commit_registration();
+    custody.commit_native_signal_owner();
+    let fds = pipe_pair();
+    let _read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let _write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    let wait = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::WaitOnFds {
+            fds: WaitFds::raw_one(fds[0], libc::POLLIN).with_authority(
+                crate::dispatch::WaitFdAuthority::internal(
+                    crate::dispatch::InternalWaitKind::CarrierControl,
+                ),
+            ),
+            timeout: None,
+            sig_mask: WaitSigMask::NONE,
+            completion: FdWaitCompletion::Fd { on_timeout: 0 },
+        },
+        capture(&context, generation),
+    )
+    .expect("prepare WaitOnFds continuation");
+    let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+    service.serve_host_readiness();
+    let mut registration = service.prepare_registration(&wait);
+    service.enroll(&mut registration).expect("enroll WaitOnFds");
+    let token = registration.wake_token();
+    let tid = context.thread().key().tid.raw();
+    let _ = carrick_signal_linux::take_pending_event_for(tid);
+    carrick_signal_linux::publish_process_signal(carrick_abi::LINUX_SIGTERM);
+    assert!(
+        service.publish_host_signal(),
+        "publish_host_signal must wake enrolled WaitOnFds"
+    );
+    let event = await_event_timeout(&service, token, Duration::from_secs(1))
+        .expect("enrolled WaitOnFds must wake")
+        .expect("signal event");
+    assert_eq!(event, ContinuationEvent::Signal);
+    let pending = carrick_signal_linux::take_pending_event_for(tid);
+    assert_eq!(
+        pending.map(|event| event.signum),
+        Some(carrick_abi::LINUX_SIGTERM),
+        "native_signal_owner wake must leave PROC_PENDING intact for SignalIngressProducer"
+    );
+}
+
+#[test]
 fn serial_host_native_owner_wait_defers_bridge_sigstop() {
     let (_kernel, context) = bootstrap(15_463);
     let generation = publish(&context, 15_463);

@@ -1302,9 +1302,13 @@ where
             .iter()
             .filter_map(|handle| handle.kick.as_ref().map(Arc::downgrade))
             .collect();
+        let control = Arc::downgrade(&self.control);
         Arc::new(move || {
             for kick in kicks.iter().filter_map(std::sync::Weak::upgrade) {
                 kick.interrupt_for_host_signal();
+            }
+            if let Some(control) = control.upgrade() {
+                let _ = control.wait_service.publish_host_signal();
             }
         })
     }
