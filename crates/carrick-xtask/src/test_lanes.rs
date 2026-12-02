@@ -883,7 +883,12 @@ fn shell_command_segments(line: &str) -> Vec<&str> {
         if quote.is_none() {
             if ch == '\'' || ch == '"' {
                 quote = Some(ch);
-            } else if ch == '#' {
+            } else if ch == '#'
+                && (index == 0
+                    || line[..index].chars().next_back().is_some_and(|prior| {
+                        prior.is_whitespace() || matches!(prior, ';' | '&' | '|')
+                    }))
+            {
                 segments.push(&line[start..index]);
                 return segments;
             } else if matches!(ch, ';' | '&' | '|') {
@@ -1327,27 +1332,41 @@ fn load_platform_closure(
         let unit_workspace = recipe_text(root, &justfile, "_test-unit-workspace")
             .ok_or_else(|| TestLanesError::Check("missing _test-unit-workspace recipe".into()))?;
         let mut macos_excluded = BTreeSet::new();
-        let mut linux_unit_command = false;
-        let mut macos_unit_command = false;
+        let mut linux_full = false;
+        let mut linux_skip_serial = false;
+        let mut linux_only_serial = false;
+        let mut macos_full = false;
+        let mut macos_skip_serial = false;
+        let mut macos_only_serial = false;
         for line in unit_workspace.lines() {
             for segment in shell_command_segments(line) {
                 let tokens = shell_tokens(segment);
                 let Some(args) = cargo_test_args_in_segment(&tokens) else {
                     continue;
                 };
-                if cargo_test_does_not_run_all(args)
+                if args.contains(&"--no-run")
+                    || args.contains(&"--doc")
                     || !args.contains(&"--lib")
                     || !args.contains(&"--bins")
                 {
                     continue;
                 }
+                let skips_serial = args
+                    .windows(3)
+                    .any(|window| window == ["--", "--skip", "serial_host"]);
+                let only_serial = args.last() == Some(&"serial_host") && !args.contains(&"--");
+                let full = !cargo_test_does_not_run_all(args) && !only_serial;
                 if args.contains(&"$pkgs") {
-                    linux_unit_command = true;
+                    linux_full |= full;
+                    linux_skip_serial |= skips_serial;
+                    linux_only_serial |= only_serial;
                 }
                 if !args.contains(&"--workspace") {
                     continue;
                 }
-                macos_unit_command = true;
+                macos_full |= full;
+                macos_skip_serial |= skips_serial;
+                macos_only_serial |= only_serial;
                 for pair in args.windows(2) {
                     if pair[0] == "--exclude" {
                         macos_excluded.insert(pair[1].to_owned());
@@ -1355,6 +1374,8 @@ fn load_platform_closure(
                 }
             }
         }
+        let linux_unit_command = linux_full || (linux_skip_serial && linux_only_serial);
+        let macos_unit_command = macos_full || (macos_skip_serial && macos_only_serial);
         if !linux_unit_command || !macos_unit_command {
             return Err(TestLanesError::Check(format!(
                 "_test-unit-workspace must run lib and bin targets on both Linux ($pkgs) and macOS (--workspace): linux={linux_unit_command} macos={macos_unit_command}"
@@ -2223,6 +2244,7 @@ docker = "pending oracle"
             "test-kvm:\n    cargo test -p demo --tests\n",
             "test-kvm:\n    cargo test -p demo --lib -- --list\n",
             "test-kvm:\n    cargo test -p demo --lib -- --skip .\n",
+            "test-kvm:\n    cargo test -p demo#other --lib\n",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2242,6 +2264,7 @@ docker = "pending oracle"
             "cargo test -p demo --test integration",
             "cargo test -p demo --lib -- --list",
             "cargo test -p demo --lib -- --skip .",
+            "cargo test -p demo#other --lib",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2361,7 +2384,7 @@ docker = "pending oracle"
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-cfg --lib -- --skip .\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo test -p uncovered-tokio#other --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-cfg --lib -- --skip .\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         std::fs::write(
@@ -2624,6 +2647,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("a build-only Linux command runs no unit tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("the serial-only shard does not cover ordinary unit tests");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
