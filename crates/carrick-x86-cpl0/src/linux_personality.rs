@@ -641,6 +641,10 @@ pub fn signal_user_return(
         )
         .is_empty()
     {
+        // This forwarded syscall is returning to user space without taking a
+        // signal checkpoint; consume any published interrupted ordinal so a
+        // later IRQ return cannot mistake it for an interrupted syscall.
+        let _ = task.take_forwarded_interrupted_ordinal();
         #[cfg(feature = "test-support")]
         if window {
             crate::test_support::record_window_return(crate::test_support::WindowReturn::Skipped);
@@ -733,6 +737,10 @@ pub fn signal_irq_return(
     }
     // SAFETY: this CPU owns its retained current-task binding during IRQ entry.
     let task = unsafe { &*(binding.task_address as *const CurrentTask) };
+    // An IRQ interrupted user execution rather than a forwarded syscall return;
+    // discard any stale forwarded ordinal so signal_irq_return can never
+    // overwrite user RAX on an AtSyscall frame.
+    let _ = task.take_forwarded_interrupted_ordinal();
     let mm = carrick_el1_abi::ReservationMm::new(task.mm.key.load(Ordering::Acquire))
         .unwrap_or_else(|| fatal_boot!());
     let address = anonymous::live_words(mm)

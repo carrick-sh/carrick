@@ -11,7 +11,7 @@ pub(crate) use carrick_kernel::signal_ingress_producer::{
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) fn retained_ring_owner_control<'a>(
-    owner: carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
+    owner: &carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
 ) -> RingOwnerControl<'a> {
     RingOwnerControl::from_parts(owner.binding(), owner.control())
 }
@@ -24,7 +24,7 @@ pub(crate) fn cpl0_host_ingress_target(
 ) -> Option<HostIngressTarget> {
     let target = HostIngressTarget::for_retained_ring_owner(
         context,
-        retained_ring_owner_control(owner),
+        retained_ring_owner_control(&owner),
         loaded_generation,
     );
     if target.is_some() {
