@@ -3383,4 +3383,56 @@ mod alias_differential_tests {
             "examined {examined} candidates, expected not thousands"
         );
     }
+
+    // #3488: a split may only shrink the rows it selects. A selected row that
+    // does not overlap `[va, end)` used to come back widened: a head sized
+    // `va - start` past the row's end, or a tail starting at `end` below the
+    // row's start.
+    fn split_scope() -> AliasOwnershipScope {
+        AliasOwnershipScope::MmRootSlot {
+            base: 0x5000_0000,
+            size: 0x4000,
+        }
+    }
+
+    fn split_once(row: AliasBacking<u64>, va: u64, end: u64) -> Vec<AliasBacking<u64>> {
+        let mut registry = AliasRegistry::<u64>::default();
+        registry.push(row);
+        let selected = [(0u64, row)];
+        let scopes = [row.ownership_scope()].into_iter().collect();
+        let _ = registry.split_rows_around_unmap(&selected, scopes, va, end);
+        registry.ordered()
+    }
+
+    #[test]
+    fn split_never_widens_a_row_that_ends_below_the_unmap() {
+        let row = make_alias(0x1000, 0x1000, 0x1000, split_scope());
+        let after = split_once(row, 0x3000, 0x4000);
+        assert_eq!(after, vec![row], "a row ending below va was altered");
+    }
+
+    #[test]
+    fn split_never_widens_a_row_that_starts_above_the_unmap() {
+        let row = make_alias(0x5000, 0x5000, 0x1000, split_scope());
+        let after = split_once(row, 0x1000, 0x2000);
+        assert_eq!(
+            after,
+            vec![row],
+            "a row starting at or above end was altered"
+        );
+    }
+
+    #[test]
+    fn split_keeps_head_and_tail_of_an_interior_unmap() {
+        let row = make_alias(0x1000, 0x9000, 0x3000, split_scope());
+        let after = split_once(row, 0x2000, 0x3000);
+        let extents: Vec<_> = after
+            .iter()
+            .map(|alias| (alias.start(), alias.ipa(), alias.size()))
+            .collect();
+        assert_eq!(
+            extents,
+            vec![(0x1000, 0x9000, 0x1000), (0x3000, 0xb000, 0x1000)]
+        );
+    }
 }
