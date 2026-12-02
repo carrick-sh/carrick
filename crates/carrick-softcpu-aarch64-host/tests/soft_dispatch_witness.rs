@@ -658,6 +658,63 @@ fn soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel() {
     );
 }
 
+#[test]
+fn soft_runner_retires_unclosed_open_before_successor_carrier() {
+    let _test_guard = lock_soft_carrier_test();
+    let root = tempfile::tempdir().expect("create successor witness rootfs");
+    std::fs::write(root.path().join("hello.txt"), FILE_PAYLOAD).expect("write guest file");
+    let elf = build_witness_elf(
+        &[A64_SVC_0, A64_SVC_0],
+        &[(PATH_OFFSET as usize, b"/hello.txt\0")],
+    );
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let returns = Arc::new(Mutex::new(Vec::new()));
+    let executor = SequenceHvc2Executor {
+        mailbox: Arc::clone(&mailbox),
+        calls: vec![
+            (NR_OPENAT, [AT_FDCWD, DATA_VA + PATH_OFFSET, 0, 0, 0, 0]),
+            (NR_EXIT_GROUP, [0; 6]),
+        ],
+        returns: Arc::clone(&returns),
+        next_seq: 1,
+    };
+    let mut config = SoftSingleProcessConfig::new(&elf, "/unclosed-open");
+    config.rootfs_dir = Some(root.path());
+    let first = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("first carrier opens its file through production dispatch");
+    assert_eq!(first.exit_code, 0);
+    assert!(returns.lock().unwrap()[0] >= 0, "openat must succeed");
+    let retired_first = carrick_kernel::el1_delegation::open_lifetime_census();
+
+    let successor_elf = build_witness_elf(&[A64_SVC_0], &[]);
+    let successor_mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let successor = SequenceHvc2Executor {
+        mailbox: Arc::clone(&successor_mailbox),
+        calls: vec![(NR_EXIT_GROUP, [0; 6])],
+        returns: Arc::new(Mutex::new(Vec::new())),
+        next_seq: 1,
+    };
+    let successor_config = SoftSingleProcessConfig::new(&successor_elf, "/successor");
+    let second =
+        run_single_process_with_executor_and_setup(&successor_config, successor, |engine| {
+            install_hvc2_bridge(engine, &successor_mailbox)
+        })
+        .expect("successor carrier exits through production dispatch");
+    assert_eq!(second.exit_code, 0);
+    assert_eq!(
+        retired_first,
+        carrick_kernel::el1_delegation::OpenLifetimeCensus::default(),
+        "first carrier left an unclosed open-file lifetime in the successor's table"
+    );
+    assert_eq!(
+        carrick_kernel::el1_delegation::open_lifetime_census(),
+        carrick_kernel::el1_delegation::OpenLifetimeCensus::default(),
+        "successor inherited open-file custody"
+    );
+}
+
 /// The production soft entry publishes what the ring needs before the root's
 /// first instruction: its thread lifecycle page and control slot, mapped
 /// (never copied) into the EL1-only dynamic metadata aperture, and the
