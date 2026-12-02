@@ -6069,9 +6069,11 @@ fn compile_static_c_witness(c_src: &str) -> Vec<u8> {
     std::fs::read(&out).expect("read compiled witness ELF")
 }
 
-/// #2725 x86 ISA witness: `munmap` of an ELF `.text` page succeeds (returning 0)
-/// on the shared `carrick-kernel` path and retires the mapping so a subsequent
-/// call into that page faults with `SIGSEGV`.
+/// #2725 x86 regression coverage: `munmap` of an ELF `.text` page succeeds
+/// (returning 0) on x86 CPL0 and retires the mapping so a subsequent call into
+/// that page faults with `SIGSEGV`. (Note: x86 CPL0 already passed this on main
+/// via its delegated owner proposal path; the red-first ELF-text witness is on
+/// the soft AArch64 lane.)
 #[test]
 fn production_munmap_elf_text_unmaps_and_faults_on_fetch() {
     let asm = r#"
@@ -6119,4 +6121,77 @@ helper_page:
         outcome.run.exit_code
     );
     assert_eq!(outcome.run.exit_code, 128 + libc::SIGSEGV);
+}
+
+/// #2725 x86 ISA witness: `munmap` of an unmapped hole (`0x5000_0000`) and
+/// carrier-owned windows (`X86_KERNEL_WINDOW_BASE` `0x1000_0000`,
+/// `LINUX_EL1_VECTORS_BASE` `0x2d_0001_0000`) must return 0 (Linux semantics)
+/// and leave the carrier and subsequent syscalls alive.
+#[test]
+fn production_munmap_hole_and_carrier_window_return_zero_and_keep_carrier_alive() {
+    let asm = r#"
+.global _start
+.text
+_start:
+    /* munmap(0x5000_0000, 4096) — unmapped hole, must return 0. */
+    mov $0x50000000, %rdi
+    mov $0x1000, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail_hole
+
+    /* munmap(0x1000_0000, 4096) — X86_KERNEL_WINDOW_BASE, must return 0 and stay alive. */
+    mov $0x10000000, %rdi
+    mov $0x1000, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail_x86_window
+
+    /* munmap(0x2d_0001_0000, 4096) — LINUX_EL1_VECTORS_BASE, must return 0. */
+    movabs $0x2d00010000, %rdi
+    mov $0x1000, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail_arm_window
+
+    /* Subsequent syscall (getpid = 39) must still succeed. */
+    mov $39, %eax
+    syscall
+    cmp $0, %rax
+    jle fail_getpid
+
+    mov $7, %edi
+    jmp die
+
+fail_hole:
+    mov $21, %edi
+    jmp die
+fail_x86_window:
+    mov $22, %edi
+    jmp die
+fail_arm_window:
+    mov $23, %edi
+    jmp die
+fail_getpid:
+    mov $24, %edi
+die:
+    mov $231, %eax
+    syscall
+    ud2
+"#;
+
+    let elf = compile_static_gas_witness(asm);
+    let outcome = run_pool_fixture(&elf, 32);
+    assert_eq!(
+        outcome.run.terminating_signal, None,
+        "unexpected terminating signal after munmap of hole/carrier window (exit_code={})",
+        outcome.run.exit_code
+    );
+    assert_eq!(
+        outcome.run.exit_code, 7,
+        "expected clean exit 7 after munmap of hole and carrier windows"
+    );
 }
