@@ -56,7 +56,7 @@
 //! is an object lock of this region; no lock is held across a park.
 
 use super::*;
-use carrick_abi::EpollUserData;
+use carrick_syscall_abi::EpollUserData;
 
 /// Zone epoll items in one region (all epolls together). Exhaustion is not
 /// guest-visible: the host places the item in its own half instead.
