@@ -290,6 +290,11 @@
       "from": "carrick_vmm_hvf::trap::ContainerRootToken::next::NEXT_ID",
       "to": "carrick_aarch64::alias_registry::identity::ContainerRootToken::next::NEXT_ID",
       "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::sparse_materialization::ImportDescriptorUndo::rollback",
+      "to": "carrick_aarch64::sparse_materialization::ImportDescriptorUndo<B>::rollback_inner",
+      "issue": 3500
     }
   ],
   "authority_debt_admissions": [

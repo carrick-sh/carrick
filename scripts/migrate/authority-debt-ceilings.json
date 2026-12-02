@@ -2139,8 +2139,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::user_transfer",
-      "owner": "carrick_vmm_hvf::trap::sparse_materialization::ImportDescriptorUndo::rollback",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::sparse_materialization::ImportDescriptorUndo<B>::rollback_inner",
+      "lane": "shared",
       "ceiling": 1
     },
     {

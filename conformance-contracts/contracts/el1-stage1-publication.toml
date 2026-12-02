@@ -83,7 +83,7 @@ vm_free = [
   "carrick-core-abi::mm::frame_mailbox::completion_tests::frame_grant_completion_identifies_why_publication_did_not_run",
   "carrick-kernel::event_ring::tests::el1_frame_grant_terminal_decisions_round_trip",
   "carrick-kernel::dispatch::mem::fault::tests::frame_grant_plan_clips_to_one_bulk_window_and_commits_the_whole_span",
-  "carrick-vmm-hvf::trap::sparse_materialization::tests::frame_grant_backend_accepts_only_one_exact_coherent_mm_span",
+  "carrick-aarch64::sparse_materialization::tests::frame_grant_backend_accepts_only_one_exact_coherent_mm_span",
   "carrick-vmm-hvf::trap::stage2_backend::tests::el1_stage1_table_backing_is_stage2_writable_but_not_guest_writable",
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused (shared ABI identity now includes OnCpuRequested; image header acceptance/rejection only, no new el1-stage1-publication semantic or signed acceptance claim)",
   "carrick-core::x86_acceleration::x1_shared_mm_owner (order-1 component only: the same moved MM owner over real x86 descriptors, two live same-VA MMs, byte-copy PREPARE/COMMIT and exact prefix settlement; 16/64/256 touched pages, 16/512 unrelated mappings, eight descriptor loads per touched page; no physical pin, hardware invalidation or occupancy-drain acceptance)",
