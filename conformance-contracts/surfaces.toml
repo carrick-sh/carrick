@@ -20,6 +20,7 @@ surfaces = [
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.el1.stage1-publication" },
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.el1.task-load-entry" },
+  { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-aarch64/src/engine.rs", contract = "kernel.mm.carrier-window-isolation" },
