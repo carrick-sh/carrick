@@ -1268,6 +1268,12 @@ impl Cpl0Carrier {
         // SAFETY: the stopped bootstrap owns initialized metadata at these offsets.
         unsafe { self.custody.metadata(offset) }
     }
+
+    /// The production boot page's execution mode, before any fixture binding
+    /// can replace a task's lifecycle page.
+    pub fn initial_lifecycle_thread_executors(&self) -> carrick_el1_abi::ThreadExecutors {
+        self.metadata::<ThreadLifecyclePage>(0).thread_executors()
+    }
     pub(crate) fn binding(&self, index: usize) -> &CpuBinding {
         self.metadata(BINDING_OFFSET + index as u64 * STRIDE)
     }
@@ -2803,7 +2809,6 @@ impl Cpl0Carrier {
             unsafe { core::ptr::read_unaligned(data.add(i * 8).cast::<u64>()) }
         });
         Ok(LifecycleObservation {
-            thread_executors: page.thread_executors(),
             births: lane.births,
             retirements: lane.retirements,
             wakes: lane.wakes,
