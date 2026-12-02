@@ -6426,6 +6426,99 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     signal_read_then_complete(command, Some(&run_id), true);
 }
 
+/// A duplicated stdout is a host object with a guest fd distinct from its
+/// carrier fd. The full pipe makes the production private write crossing
+/// suspend; SA_RESTART must replay the original native write after SIGTERM.
+fn host_object_write_restart_run(mut command: std::process::Command, run_id: Option<&str>) {
+    struct RunReaper(Option<String>);
+    impl Drop for RunReaper {
+        fn drop(&mut self) {
+            if let Some(run_id) = &self.0 {
+                let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/sudo/kill.sh");
+                let _ = Command::new(script).arg(run_id).output();
+            }
+        }
+    }
+    let _reaper = RunReaper(run_id.map(str::to_owned));
+    let mut child = ReapChild(
+        command
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn host-object writer"),
+    );
+    let mut stderr = child.stderr.take().expect("writer stderr");
+    let mut marker = [0; 2];
+    assert!(
+        poll_readable(stderr.as_raw_fd(), 5_000),
+        "write blocked marker"
+    );
+    stderr.read_exact(&mut marker).expect("read blocked marker");
+    assert_eq!(&marker, b"B\n");
+    if let Some(run_id) = run_id {
+        wait_for_kvm_host_wait(run_id);
+    }
+    // SAFETY: this test owns the live unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(
+        poll_readable(stderr.as_raw_fd(), 5_000),
+        "restart handler marker"
+    );
+    stderr.read_exact(&mut marker).expect("read handler marker");
+    assert_eq!(&marker, b"T\n");
+    let mut stdout = child.stdout.take().expect("writer stdout");
+    let drain = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).expect("drain host pipe");
+        bytes
+    });
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("wait for restarted write");
+    if status.is_none() {
+        // SAFETY: the test owns this child and bounds the failed witness.
+        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+    }
+    let status = child.wait().expect("reap host-object writer");
+    let mut rest = Vec::new();
+    stderr
+        .read_to_end(&mut rest)
+        .expect("read completion marker");
+    let bytes = drain.join().expect("join host pipe drain");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "write run_id={run_id:?}; stderr={rest:?}"
+    );
+    assert_eq!(rest, b"D\n", "write run_id={run_id:?}");
+    assert_eq!(bytes.last(), Some(&b'X'), "restarted byte missing");
+}
+
+#[test]
+fn mounted_static_x86_host_object_write_restart_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host-object-write-restart");
+    compile_assembly("x86_signal_host_object_write_restart.S", &elf);
+    host_object_write_restart_run(std::process::Command::new(&elf), None);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (command, run_id) = mounted_run_command(
+        &elf,
+        "host-object-write-restart",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    host_object_write_restart_run(command, Some(&run_id));
+}
+
 /// A non-restarting read handler raises SIGSEGV before another syscall can
 /// clear its interrupted-call marker. The nested SA_RESTART signal must keep
 /// the handler's RAX=-EINTR in its saved ucontext on both native Linux and KVM.
