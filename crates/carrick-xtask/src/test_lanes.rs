@@ -212,7 +212,7 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
                 .get("kind")
                 .and_then(Value::as_array)
                 .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"));
-            if is_bin {
+            if is_bin && target.get("test").and_then(Value::as_bool) != Some(false) {
                 let target_name = target.get("name").and_then(Value::as_str).unwrap_or("");
                 let src_path_str = target.get("src_path").and_then(Value::as_str).unwrap_or("");
                 let src_path = Path::new(src_path_str);
@@ -304,27 +304,68 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
 }
 
 fn bin_target_has_tests(src_path: &Path) -> bool {
-    if !src_path.exists() {
-        return false;
-    }
-    if file_has_test_attr(src_path) {
-        return true;
-    }
-    let stem = src_path.file_stem();
-    if let (Some(parent), Some(stem)) = (src_path.parent(), stem) {
-        let sub_dir = parent.join(stem);
-        if sub_dir.is_dir() && dir_has_test_attr(&sub_dir) {
-            return true;
-        }
-    }
-    false
+    target_tree_has_tests(src_path, &mut BTreeSet::new())
 }
 
-fn file_has_test_attr(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
+/// A bin's tests may live in `mod worker;` beside `src/main.rs`, not in the
+/// bin root. Follow only modules that the target declares: scanning the whole
+/// `src` directory would also credit a different bin's tests to this target.
+fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool {
+    if !seen.insert(src_path.to_path_buf()) {
+        return false;
+    }
+    let Ok(source) = std::fs::read_to_string(src_path) else {
         return false;
     };
-    source_has_test_attr(&content)
+    if source_has_test_attr(&source) {
+        return true;
+    }
+    let Ok(file) = syn::parse_file(&source) else {
+        return false;
+    };
+    let Some(parent) = src_path.parent() else {
+        return false;
+    };
+    let stem = src_path.file_stem().unwrap_or_default();
+    let module_dir = if matches!(stem.to_str(), Some("lib" | "main" | "mod")) {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    file.items.into_iter().any(|item| {
+        let syn::Item::Mod(module) = item else {
+            return false;
+        };
+        if module.content.is_some() {
+            return false;
+        }
+        let explicit = module.attrs.iter().find_map(|attr| {
+            if !attr.path().is_ident("path") {
+                return None;
+            }
+            let syn::Meta::NameValue(value) = &attr.meta else {
+                return None;
+            };
+            let syn::Expr::Lit(value) = &value.value else {
+                return None;
+            };
+            let syn::Lit::Str(path) = &value.lit else {
+                return None;
+            };
+            Some(parent.join(path.value()))
+        });
+        let module_name = module.ident.to_string();
+        let paths = explicit.into_iter().collect::<Vec<_>>();
+        if !paths.is_empty() {
+            return paths.iter().any(|path| target_tree_has_tests(path, seen));
+        }
+        [
+            module_dir.join(format!("{module_name}.rs")),
+            module_dir.join(&module_name).join("mod.rs"),
+        ]
+        .iter()
+        .any(|path| target_tree_has_tests(path, seen))
+    })
 }
 
 /// Detect Rust unit-test attributes in source text while ignoring `//` line
@@ -398,23 +439,6 @@ fn attr_is_test(inner: &str) -> bool {
             }
         }
         if arg_index > 0 && attr_is_test(&rest[start..]) {
-            return true;
-        }
-    }
-    false
-}
-
-fn dir_has_test_attr(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if dir_has_test_attr(&path) {
-                return true;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") && file_has_test_attr(&path) {
             return true;
         }
     }
@@ -695,29 +719,6 @@ pub struct UnitTestPackage {
     pub bin_targets: Vec<(String, PathBuf)>,
 }
 
-fn dir_has_test_attr_excluding(dir: &Path, excluded: &BTreeSet<PathBuf>) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if excluded.contains(&path) {
-            continue;
-        }
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "bin") {
-                continue;
-            }
-            if dir_has_test_attr_excluding(&path, excluded) {
-                return true;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") && file_has_test_attr(&path) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Workspace packages that have a `lib` and/or `bin` target containing unit
 /// tests, sorted by package name.
 pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
@@ -741,6 +742,7 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
                     .get("kind")
                     .and_then(Value::as_array)
                     .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
+                    && target.get("test").and_then(Value::as_bool) != Some(false)
             })
             .filter_map(|target| {
                 let bin_name = target.get("name").and_then(Value::as_str)?;
@@ -749,39 +751,22 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
             })
             .collect();
         bins.sort();
-        let bin_paths: BTreeSet<PathBuf> = bins.iter().map(|(_, p)| p.clone()).collect();
         let lib_src = targets.iter().find_map(|target| {
             let is_lib = target
                 .get("kind")
                 .and_then(Value::as_array)
                 .is_some_and(|kinds| kinds.iter().any(|k| k == "lib"));
-            is_lib
+            (is_lib && target.get("test").and_then(Value::as_bool) != Some(false))
                 .then(|| target.get("src_path").and_then(Value::as_str))
                 .flatten()
                 .map(PathBuf::from)
         });
-        let has_lib_tests = lib_src.as_ref().is_some_and(|src_path| {
-            let dir = match src_path.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir,
-                _ => Path::new("."),
-            };
-            file_has_test_attr(src_path) || dir_has_test_attr_excluding(dir, &bin_paths)
-        });
+        let has_lib_tests = lib_src
+            .as_ref()
+            .is_some_and(|src_path| target_tree_has_tests(src_path, &mut BTreeSet::new()));
         let mut bin_targets = Vec::new();
         for (bin_name, src_path) in bins {
-            let is_main_rs = src_path.file_name().is_some_and(|f| f == "main.rs");
-            let bin_has_tests = bin_target_has_tests(&src_path)
-                || (lib_src.is_none()
-                    && is_main_rs
-                    && src_path
-                        .parent()
-                        .filter(|dir| !dir.as_os_str().is_empty())
-                        .is_some_and(|dir| {
-                            let mut others = bin_paths.clone();
-                            others.remove(&src_path);
-                            dir_has_test_attr_excluding(dir, &others)
-                        }));
-            if bin_has_tests {
+            if bin_target_has_tests(&src_path) {
                 bin_targets.push((bin_name, src_path));
             }
         }
@@ -864,15 +849,50 @@ fn cargo_test_args_in_segment<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]
     }
 }
 
+/// Split only at shell control operators outside quotes. A quoted example such
+/// as `echo 'before; cargo test -p demo; after'` must not become an executable
+/// cargo segment in the coverage audit.
+fn shell_command_segments(line: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch == '#' {
+                segments.push(&line[start..index]);
+                return segments;
+            } else if matches!(ch, ';' | '&' | '|') {
+                segments.push(&line[start..index]);
+                start = index + ch.len_utf8();
+            }
+        }
+    }
+    if quote.is_none() && !escaped {
+        segments.push(&line[start..]);
+    }
+    segments
+}
+
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
     if is_lib {
         return cargo_test_covers_unit(line, package, UnitTargetKind::Lib);
     }
-    let uncommented = line.split('#').next().unwrap_or("").trim();
-    if uncommented.is_empty() {
-        return false;
-    }
-    for segment in uncommented.split([';', '&', '|']) {
+    for segment in shell_command_segments(line) {
         let tokens: Vec<&str> = segment.split_whitespace().collect();
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
@@ -957,11 +977,7 @@ enum UnitTargetKind<'a> {
 }
 
 fn cargo_test_covers_unit(line: &str, package: &str, target: UnitTargetKind<'_>) -> bool {
-    let uncommented = line.split('#').next().unwrap_or("").trim();
-    if uncommented.is_empty() {
-        return false;
-    }
-    for segment in uncommented.split([';', '&', '|']) {
+    for segment in shell_command_segments(line) {
         let tokens: Vec<&str> = segment.split_whitespace().collect();
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
@@ -2243,9 +2259,10 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::write(both_dir.join("src/lib.rs"), "#[test]\nfn lib_unit() {}\n").unwrap();
+        std::fs::write(both_dir.join("src/main.rs"), "mod worker;\nfn main() {}\n").unwrap();
         std::fs::write(
-            both_dir.join("src/main.rs"),
-            "#[test]\nfn bin_unit() {}\nfn main() {}\n",
+            both_dir.join("src/worker.rs"),
+            "#[test]\nfn bin_unit() {}\n",
         )
         .unwrap();
 
@@ -2254,15 +2271,23 @@ docker = "pending oracle"
         std::fs::create_dir_all(multi_dir.join("src/bin")).unwrap();
         std::fs::write(
             multi_dir.join("Cargo.toml"),
-            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [[bin]]\nname = \"alpha\"\npath = \"src/alpha.rs\"\n\n\
+             [[bin]]\nname = \"beta\"\npath = \"src/beta.rs\"\n\n\
+             [[bin]]\nname = \"disabled\"\npath = \"src/bin/disabled.rs\"\ntest = false\n",
         )
         .unwrap();
         std::fs::write(
-            multi_dir.join("src/bin/alpha.rs"),
+            multi_dir.join("src/alpha.rs"),
             "#[test]\nfn alpha_unit() {}\nfn main() {}\n",
         )
         .unwrap();
-        std::fs::write(multi_dir.join("src/bin/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(multi_dir.join("src/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            multi_dir.join("src/bin/disabled.rs"),
+            "#[test]\nfn never_built_as_a_test() {}\nfn main() {}\n",
+        )
+        .unwrap();
 
         std::fs::write(
             root.join("Cargo.toml"),
@@ -2270,6 +2295,7 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
             "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          true\n",
@@ -2279,7 +2305,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2311,7 +2337,7 @@ docker = "pending oracle"
         )
         .unwrap();
         let mut out = Vec::new();
-        let after_msg = run(
+        run(
             root,
             TestLanesArgs {
                 metadata: None,
@@ -2321,17 +2347,7 @@ docker = "pending oracle"
             },
             &mut out,
         )
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-        assert!(
-            !after_msg.contains("both-targets: has"),
-            "expected both-targets unit coverage to pass once --bin both-targets is added, got:\n{after_msg}"
-        );
-        assert!(
-            !after_msg.contains("multi-bin: has"),
-            "expected multi-bin unit coverage to pass once --bin alpha is added, got:\n{after_msg}"
-        );
+        .expect("run(Check) must pass when both bins are covered");
     }
 
     #[test]
