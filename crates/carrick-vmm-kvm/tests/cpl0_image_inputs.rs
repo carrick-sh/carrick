@@ -9,6 +9,15 @@
 #[path = "../cpl0_inputs.rs"]
 mod cpl0_inputs;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../carrick-el1-image/image_budget.rs"]
+mod image_budget;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(dead_code)]
+#[path = "../cpl0_build.rs"]
+mod cpl0_build;
+
 use std::path::{Path, PathBuf};
 
 fn workspace() -> PathBuf {
@@ -169,7 +178,7 @@ missing = { path = "../missing" }
 mod cpl0_budget;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod image_budget {
+mod budget_tests {
     use super::cpl0_budget::ImageBudget;
 
     const IMAGES: [(&str, &[u8]); 3] = [
@@ -347,5 +356,107 @@ mod image_budget {
         };
         assert_eq!(ImageBudget::of(&with_load_segment(1, 0, 0, 0)), Some(known));
         assert_eq!(ImageBudget::of(&with_load_segment(1, 0, 1, 0)), None);
+    }
+
+    use super::{cpl0_build, image_budget};
+
+    /// Build a synthetic ELF64 CPL0 image with exact `loaded` and `extent`
+    /// spans (`base = 0x10_0000`, matching the real CPL0 supervisor base).
+    fn synthetic_extent_image(loaded: u64, extent: u64) -> Vec<u8> {
+        let base = 0x10_0000_u64;
+        let mut image = synthetic_image(true, 0);
+        let phoff = 64_usize;
+        let symoff = phoff + 2 * 56;
+        image[phoff + 0x10..phoff + 0x18].copy_from_slice(&base.to_le_bytes());
+        image[phoff + 0x28..phoff + 0x30].copy_from_slice(&loaded.to_le_bytes());
+        image[symoff + 24 + 8..symoff + 24 + 16].copy_from_slice(&(base + extent).to_le_bytes());
+        image
+    }
+
+    /// Production-entry witness for #3405: drive `cpl0_build::build_images`
+    /// end-to-end with a stubbed `cargo` and real `std::fs::{copy, read}` over
+    /// synthetic CPL0 ELFs so deleting `report_budget(...)?`, discarding its
+    /// error, or dropping `RUSTFLAGS` scrubbing fails the witness.
+    #[test]
+    fn cpl0_production_budget_entry_enforces_margin_and_extent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let extent = 4 * 1024 * 1024;
+        let margin = image_budget::RING_IMAGE_MARGIN;
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let consumer = cpl0_build::Cpl0Consumer {
+            package: "carrick-vmm-kvm",
+            shared_dir: "",
+            test_image: true,
+        };
+
+        let run_build = |loaded: u64| -> Result<(), String> {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let out = temp.path().join("out");
+            let built_dir = out
+                .join("cpl0-target")
+                .join("x86_64-unknown-none")
+                .join(cpl0_build::RING_IMAGE_PROFILE);
+            std::fs::create_dir_all(&built_dir).expect("mkdir built_dir");
+
+            let synthetic = synthetic_extent_image(loaded, extent);
+            std::fs::write(built_dir.join("carrick-x86-cpl0"), &synthetic)
+                .expect("write synthetic cpl0");
+            std::fs::write(built_dir.join("carrick-x86-cpl0-fixture"), &synthetic)
+                .expect("write synthetic cpl0 fixture");
+
+            let fake_cargo = temp.path().join("fake-cargo");
+            let env_log = temp.path().join("cargo.env");
+            let script = format!(
+                "#!/bin/sh\nset -eu\nprintf 'RUSTFLAGS=%s\\n' \"${{RUSTFLAGS:-}}\" > {}\n",
+                env_log.display()
+            );
+            std::fs::write(&fake_cargo, script).expect("write fake cargo");
+            let mut perms = std::fs::metadata(&fake_cargo).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_cargo, perms).expect("chmod");
+
+            let res = cpl0_build::build_images(
+                &consumer,
+                cpl0_build::Cpl0BuildEnv {
+                    manifest_dir: manifest_dir.clone(),
+                    out,
+                    cargo: fake_cargo.into_os_string(),
+                    copy: std::fs::copy,
+                    read: std::fs::read,
+                },
+            )
+            .map_err(|e| e.to_string());
+
+            let recorded = std::fs::read_to_string(&env_log).expect("read env log");
+            assert_eq!(recorded, "RUSTFLAGS=\n", "CPL0 build must strip RUSTFLAGS");
+            res
+        };
+
+        let cmd = cpl0_build::nested_image_build(
+            std::ffi::OsStr::new("cargo"),
+            std::path::Path::new("/tmp/cpl0-target"),
+        );
+        assert!(
+            cmd.get_envs().any(|(k, v)| k == "RUSTFLAGS" && v.is_none()),
+            "cpl0_build::nested_image_build must env_remove(RUSTFLAGS)"
+        );
+
+        run_build(extent - margin)
+            .expect("image exactly at the 16 KiB margin must pass production build_images");
+
+        let err = run_build(extent - margin + 1)
+            .expect_err("image 1 byte inside margin must fail production build_images");
+        assert!(
+            err.contains("inside the 16384-byte margin"),
+            "unexpected margin error: {err}"
+        );
+
+        let err =
+            run_build(extent + 1).expect_err("image past extent must fail production build_images");
+        assert!(
+            err.contains("overlap the"),
+            "unexpected overlap error: {err}"
+        );
     }
 }

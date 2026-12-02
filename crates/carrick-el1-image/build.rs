@@ -85,6 +85,7 @@ pub(crate) fn nested_image_build(
     command
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
     command
@@ -202,7 +203,10 @@ pub(crate) fn loaded_image_size(symbols: &str) -> Result<u64, String> {
         .ok_or_else(|| "invalid EL1 loaded image extent".to_owned())
 }
 
-fn check_no_fp_simd_instructions(llvm_objdump: &Path, elf_path: &Path) -> u64 {
+fn check_no_fp_simd_instructions(
+    llvm_objdump: &Path,
+    elf_path: &Path,
+) -> (u64, image_budget::SymbolCensus) {
     let output = Command::new(llvm_objdump)
         .arg("-d")
         .arg("--syms")
@@ -348,7 +352,9 @@ fn check_no_fp_simd_instructions(llvm_objdump: &Path, elf_path: &Path) -> u64 {
             violations.join("\n  ")
         );
     }
-    loaded_image_size(&stdout).unwrap_or_else(|error| panic!("{error}"))
+    let size = loaded_image_size(&stdout).unwrap_or_else(|error| panic!("{error}"));
+    let census = image_budget::parse_objdump_symbol_census(&stdout);
+    (size, census)
 }
 
 fn main() {
@@ -393,7 +399,7 @@ fn main() {
     let bin_path = Path::new(&out_dir).join("carrick-el1.bin");
 
     // Verify that no FP/SIMD instructions or register references exist in the ELF
-    let image_size = check_no_fp_simd_instructions(&llvm_objdump, &elf_path);
+    let (image_size, census) = check_no_fp_simd_instructions(&llvm_objdump, &elf_path);
 
     // Convert ELF executable to raw binary using rust-objcopy -O binary
     let mut objcopy_cmd = Command::new(&rust_objcopy);
@@ -424,6 +430,17 @@ fn main() {
         fit.capacity,
         fit.headroom,
         image_budget::RING_IMAGE_MARGIN
+    );
+    println!(
+        "cargo:warning=EL1 image census: {} B ({} syms); btree {} B ({}), drop_in_place {} B ({}), fmt/Debug {} B ({})",
+        census.total_bytes,
+        census.symbol_count,
+        census.btree_bytes,
+        census.btree_count,
+        census.drop_in_place_bytes,
+        census.drop_in_place_count,
+        census.fmt_bytes,
+        census.fmt_count,
     );
 
     // Derive rerun-if-changed from the nested build's Makefile-style dep-info

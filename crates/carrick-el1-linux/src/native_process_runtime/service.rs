@@ -2036,8 +2036,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .native_mut()
             .resources_mut()
             .map_stash
-            .entry(self.record)
-            .or_default()
+            .get_or_insert_with(self.record, Default::default)
             .retain(key, source);
         Ok(())
     }

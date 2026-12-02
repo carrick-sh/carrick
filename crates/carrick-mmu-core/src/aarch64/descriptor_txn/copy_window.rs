@@ -15,7 +15,7 @@ const AP: u64 = 3 << 6;
 /// reclaims its table, and every guest descriptor operation that names it is
 /// refused ([`DescriptorRefusal::CarrickOwnedWindow`]).
 pub const COW_COPY_WINDOW_BASE: u64 =
-    0x2D_0400_0000 + crate::aarch64::EL1_IMAGE_SIZE.raw() + 0xA_0000;
+    crate::aarch64::EL1_REGION_BASE + crate::aarch64::EL1_IMAGE_SIZE.raw() + 0xA_0000;
 /// Length of [`COW_COPY_WINDOW_BASE`]'s window: one source, one destination.
 pub const COW_COPY_WINDOW_LEN: u64 = 2 * PAGE;
 

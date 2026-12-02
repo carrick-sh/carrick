@@ -16,6 +16,11 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Guest VA/IPA base of the EL1 kernel region (180 GiB + 64 MiB), cleanly
+/// within the 180..181 GiB L2 block table (`L2_B`) and disjoint from all other
+/// guest memory ranges.
+pub const EL1_REGION_BASE: u64 = 0x2D_0400_0000;
+
 /// Loaded EL1 image capacity, shared by the linker, loader and aperture layout.
 /// Metadata follows this reservation in the ARM and shared CPL0 ABI region.
 /// One 2 MiB block: the image builders hold the linked image a ring image

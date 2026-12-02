@@ -64,7 +64,7 @@ vm_free = [
   "carrick-core-abi::executable_publication::{tests::publication_is_bounded_and_acknowledges_cancellation_before_reuse,layout_manifest::portal_executable_publication,layout_manifest::portal_executable_slot}",
   "carrick-el1-abi::mm_portal::layout_manifest::mm_portal_slots (neutral executable-publication ownership move only: retained wire sizes, offsets, bounded single-flight acknowledgment and cancellation/reuse; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
   "carrick-el1-abi::image_layout_tests::enlarged_image_and_shared_arm_x86_regions_do_not_overlap",
-  "carrick-mem::memory::stage1_tests::enlarged_el1_image_and_metadata_are_disjoint_from_guest_ram (owner-approved 1.5 MiB image reservation: shared ARM/CPL0 control, stack and metadata non-overlap plus ARM guest-RAM boundary permissions; existing semantic and runtime bindings remain required)",
+  "carrick-mem::memory::stage1_tests::enlarged_el1_image_and_metadata_are_disjoint_from_guest_ram (owner-approved 2 MiB image reservation: shared ARM/CPL0 control, stack and metadata non-overlap plus ARM guest-RAM boundary permissions; existing semantic and runtime bindings remain required)",
   "carrick-el1-abi::refusal_census_tests::refusal_snapshot_preserves_caller_populations_without_changing_service_counts",
   "carrick-el1-linux::mm_portal::tests::owner_fork_child_drops_only_reservation_placeholders",
   "carrick-mmu-core::aarch64::tests::reserve_placeholder_tags_the_arena_and_every_other_edit_drops_the_tag",

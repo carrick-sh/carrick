@@ -5,7 +5,8 @@
 
 pub mod arm;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 use carrick_signal_core::StandardSignalSlot;
 use carrick_signal_core::policy::Signal;
@@ -33,8 +34,8 @@ pub struct PendingEntry<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSignals<T> {
     present: SignalSet,
-    standard: BTreeMap<Signal, StandardSignalSlot<Option<T>>>,
-    realtime: BTreeMap<Signal, VecDeque<Option<T>>>,
+    standard: Vec<(Signal, StandardSignalSlot<Option<T>>)>,
+    realtime: Vec<(Signal, VecDeque<Option<T>>)>,
     count: usize,
 }
 
@@ -42,8 +43,8 @@ impl<T> Default for PendingSignals<T> {
     fn default() -> Self {
         Self {
             present: SignalSet::EMPTY,
-            standard: BTreeMap::new(),
-            realtime: BTreeMap::new(),
+            standard: Vec::new(),
+            realtime: Vec::new(),
             count: 0,
         }
     }
@@ -62,9 +63,27 @@ impl<T> PendingSignals<T> {
 
     pub fn enqueue(&mut self, signal: Signal, info: Option<T>) -> EnqueueOutcome {
         if signal.is_realtime() {
-            self.realtime.entry(signal).or_default().push_back(info);
-        } else if !self.standard.entry(signal).or_default().publish_first(info) {
-            return EnqueueOutcome::Coalesced;
+            match self.realtime.binary_search_by_key(&signal, |(s, _)| *s) {
+                Ok(index) => self.realtime[index].1.push_back(info),
+                Err(index) => {
+                    let mut queue = VecDeque::new();
+                    queue.push_back(info);
+                    self.realtime.insert(index, (signal, queue));
+                }
+            }
+        } else {
+            match self.standard.binary_search_by_key(&signal, |(s, _)| *s) {
+                Ok(index) => {
+                    if !self.standard[index].1.publish_first(info) {
+                        return EnqueueOutcome::Coalesced;
+                    }
+                }
+                Err(index) => {
+                    let mut slot = StandardSignalSlot::default();
+                    let _ = slot.publish_first(info);
+                    self.standard.insert(index, (signal, slot));
+                }
+            }
         }
         self.present = self.present.with(signal);
         self.count += 1;
@@ -74,15 +93,22 @@ impl<T> PendingSignals<T> {
     pub fn take_in(&mut self, selected: SignalSet) -> Option<PendingEntry<T>> {
         let signal = Signal::from_number(self.present.intersect(selected).lowest()?)?;
         let info = if signal.is_realtime() {
-            let queue = self.realtime.get_mut(&signal)?;
-            let info = queue.pop_front()?;
-            if queue.is_empty() {
-                self.realtime.remove(&signal);
+            let index = self
+                .realtime
+                .binary_search_by_key(&signal, |(s, _)| *s)
+                .ok()?;
+            let info = self.realtime[index].1.pop_front()?;
+            if self.realtime[index].1.is_empty() {
+                self.realtime.remove(index);
                 self.present = self.present.without(signal);
             }
             info
         } else {
-            let info = self.standard.remove(&signal)?.take()?;
+            let index = self
+                .standard
+                .binary_search_by_key(&signal, |(s, _)| *s)
+                .ok()?;
+            let info = self.standard.remove(index).1.take()?;
             self.present = self.present.without(signal);
             info
         };
@@ -94,7 +120,7 @@ impl<T> PendingSignals<T> {
     /// Work depends on at most 64 signal keys, never queued payload population
     /// except destruction of the discarded payloads themselves.
     pub fn discard(&mut self, selected: SignalSet) {
-        self.standard.retain(|signal, _| {
+        self.standard.retain(|(signal, _)| {
             if selected.contains(*signal) {
                 self.count -= 1;
                 false
@@ -102,7 +128,7 @@ impl<T> PendingSignals<T> {
                 true
             }
         });
-        self.realtime.retain(|signal, queue| {
+        self.realtime.retain(|(signal, queue)| {
             if selected.contains(*signal) {
                 self.count -= queue.len();
                 false
