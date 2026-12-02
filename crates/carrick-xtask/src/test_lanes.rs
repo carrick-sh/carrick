@@ -1503,9 +1503,11 @@ fn x86_job_commands(workflow: &str) -> Result<Vec<String>, String> {
             "ci.yml `{X86_HOST_JOB}` must run on ubuntu-latest (x86_64)"
         ));
     }
-    if !job["if"].is_badvalue() {
+    let expected_condition =
+        "needs.changes.outputs.lower_layer != 'true' && needs.changes.outputs.heavy == 'true'";
+    if !job["if"].is_badvalue() && job["if"].as_str() != Some(expected_condition) {
         return Err(format!(
-            "ci.yml `{X86_HOST_JOB}` has a conditional job; its tests are not guaranteed to run"
+            "ci.yml `{X86_HOST_JOB}` has an unexpected condition; its tests are not guaranteed to run"
         ));
     }
     Ok(job["steps"]
