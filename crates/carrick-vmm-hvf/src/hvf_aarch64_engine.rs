@@ -543,6 +543,7 @@ pub fn bring_up_with_cpu_count(
 
     let vmm = HvfAarch64Vmm {
         state,
+        carrier_capabilities: capabilities,
         host_writes: Default::default(),
     };
     Ok(Aarch64EngineCore::from_parts(
@@ -583,6 +584,21 @@ fn publish_el1_carrier_capabilities(
         }
     }
     Ok(())
+}
+
+fn mapped_el1_carrier_capabilities(
+    state: &HvfVmState,
+) -> Result<carrick_core_abi::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let zone = state
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .ok_or_else(|| TrapError::Hypervisor("carrier capability zone missing at fork".into()))?;
+    // SAFETY: the materialized fork owns a stopped, aligned retained EL1 zone.
+    unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() }
+        .carrier_capabilities()
+        .ok_or_else(|| TrapError::Hypervisor("carrier capabilities missing at fork".into()))
 }
 
 // ─── neutral ⟷ HVF VcpuSnapshot ──────────────────────────────────────────────
@@ -1242,6 +1258,7 @@ impl Aarch64Vcpu for HvfAarch64Vcpu {
 /// the vCPU, which now lives in [`HvfAarch64Vcpu`]).
 pub struct HvfAarch64Vmm {
     pub(crate) state: HvfVmState,
+    carrier_capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
     // Executor-local scratch. A HostWriteGuard closes every admission before
     // dispatch returns, so no raw destination survives a task switch.
     host_writes: crate::trap::host_writes::HostWrites,
@@ -1250,6 +1267,7 @@ pub struct HvfAarch64Vmm {
 #[derive(Clone)]
 pub struct HvpatchPersistentExecutorFactoryAuthority {
     spec: PersistentExecutorSpec,
+    carrier_capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
 }
 unsafe impl Sync for HvpatchPersistentExecutorFactoryAuthority {}
 
@@ -1319,6 +1337,7 @@ impl carrick_aarch64::persistent::Aarch64ExecutorFactory<HvfAarch64Vmm>
         Ok((
             HvfAarch64Vmm {
                 state,
+                carrier_capabilities: self.carrier_capabilities,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
@@ -1332,6 +1351,7 @@ impl HvfAarch64Vmm {
     ) -> Result<HvpatchPersistentExecutorFactoryAuthority, TrapError> {
         Ok(HvpatchPersistentExecutorFactoryAuthority {
             spec: self.state.take_persistent_executor_spec()?,
+            carrier_capabilities: self.carrier_capabilities,
         })
     }
 
@@ -2166,30 +2186,29 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         vcpu: &mut Self::Vcpu,
         new_image: &AddressSpace,
     ) -> Result<(), TrapError> {
-        let prior_capabilities = if let Some(zone) = self.state.host_ptr(
+        if let Some(zone) = self.state.host_ptr(
             carrick_el1_abi::EL1_ZONE_BASE,
             core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
         ) {
             // SAFETY: the predecessor's retained EL1 zone is mapped and aligned.
-            Some(
-                unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() }
-                    .carrier_capabilities()
-                    .ok_or_else(|| {
-                        TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
-                    })?,
-            )
-        } else {
-            None
-        };
+            let prior = unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() }
+                .carrier_capabilities()
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
+                })?;
+            if prior != self.carrier_capabilities {
+                return Err(TrapError::Hypervisor(
+                    "carrier capabilities conflict before ARM exec".into(),
+                ));
+            }
+        }
         // Tear down + rebuild the VM around the new image, reset the vCPU to "initial
         // process startup" (zeroed GPRs, EL0 trampoline). Clears the alias registry.
         let plan = GuestMappingPlan::from_address_space(new_image)?;
         let live = vcpu.live_mut()?;
         self.state
             .execve_rebuild(&mut live.inner, &mut live.mailbox, &plan)?;
-        if let Some(capabilities) = prior_capabilities {
-            publish_el1_carrier_capabilities(&self.state, new_image, capabilities)?;
-        }
+        publish_el1_carrier_capabilities(&self.state, new_image, self.carrier_capabilities)?;
         live.custody = self.state.carrier_vm_custody();
         live.vm_generation = live.custody.setup_generation();
         Ok(())
@@ -2252,10 +2271,12 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         // pair; the engine restores the seeded snapshot via `restore_thread_start`
         // (HVF's EL0-trampoline thread-start for a brand-new vCPU).
         let (state, vcpu, mailbox) = HvfVmState::from_thread_spec(builder)?;
+        let carrier_capabilities = mapped_el1_carrier_capabilities(&state)?;
         let custody = state.carrier_vm_custody();
         Ok((
             Self {
                 state,
+                carrier_capabilities,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
@@ -2302,10 +2323,12 @@ impl Aarch64Vmm for HvfAarch64Vmm {
 
     fn materialize_process(builder: Self::ProcessBuilder) -> Result<(Self, Self::Vcpu), TrapError> {
         let (state, vcpu, mailbox) = HvfVmState::from_process_spec(builder)?;
+        let carrier_capabilities = mapped_el1_carrier_capabilities(&state)?;
         let custody = state.carrier_vm_custody();
         Ok((
             Self {
                 state,
+                carrier_capabilities,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
