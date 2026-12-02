@@ -35,7 +35,12 @@ pub struct HvfForeignMmSeal {
 /// The single HVF foreign-MM seal value; no outside crate can construct one.
 pub(crate) const HVF_FOREIGN_MM_SEAL: HvfForeignMmSeal = HvfForeignMmSeal { _private: () };
 
-impl ForeignMmBrand for HvfForeignMmBrand {
+// SAFETY: `HvfForeignMmSeal` has a private field, no public constructor, and a
+// compile-time non-`Default` assertion below, so no crate outside
+// `carrick-vmm-hvf` can obtain `&HvfForeignMmSeal`. Inside `carrick-vmm-hvf`,
+// `HvpatchMmRootRetirementProof::mint` is called only after exact stage-2
+// terminal custody (including every pin) completes for the root slot.
+unsafe impl ForeignMmBrand for HvfForeignMmBrand {
     type Seal = HvfForeignMmSeal;
 }
 
@@ -307,8 +312,10 @@ pub struct MmAccessState {
     copy_owner_pins: std::sync::atomic::AtomicU64,
     /// Neutral MM access core (identity, stage-1 authority, protections,
     /// deferred-anonymous binding, live resolver, arena publisher, and
-    /// mutation/settlement locks). Placed here to preserve exact drop order
-    /// ahead of the custody-bound fields below.
+    /// mutation/settlement locks). Placed ahead of the custody-bound fields
+    /// below so all neutral handles — including `cow_rollback_scratch`'s
+    /// `Option<PageTableManager>` — drop while their custody owners are still
+    /// alive.
     pub(crate) core: MmAccessCore<HvfForeignMmBrand>,
     pub(crate) frame_inventory: HvpatchFrameInventoryState,
     pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
@@ -329,7 +336,7 @@ pub struct MmAccessState {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl ForeignEl1Target for MmAccessState {
     fn page_tables_authority(&self) -> carrick_aarch64::Stage1Authority {
-        self.core.page_tables_authority()
+        self.core.page_tables_authority(&HVF_FOREIGN_MM_SEAL)
     }
 
     fn descriptor_txn_slots(&self) -> Option<&'static carrick_el1_abi::DescriptorTxnSlots> {
@@ -717,7 +724,7 @@ impl MmAccessState {
     }
 
     pub(crate) fn protections(&self) -> &carrick_guest_mem::UserMemoryAuthority {
-        self.core.protections()
+        self.core.protections(&HVF_FOREIGN_MM_SEAL)
     }
 
     pub(crate) fn deferred_anonymous_lock(
@@ -938,7 +945,7 @@ impl MmAccessState {
     }
 
     pub(crate) fn page_tables_authority(&self) -> carrick_aarch64::Stage1Authority {
-        self.core.page_tables_authority()
+        self.core.page_tables_authority(&HVF_FOREIGN_MM_SEAL)
     }
 
     /// A live binding that completed a deferred guest lane selection is a
@@ -984,7 +991,7 @@ impl MmAccessState {
         let (previous, promoted) = self
             .core
             .bind_page_tables_authority(&HVF_FOREIGN_MM_SEAL, page_tables.clone());
-        if self.live_resolver_lock().read().is_some() {
+        if let Some(promoted) = promoted {
             self.record_guest_lane_promotion(promoted);
             self.sample_host_lane(carrick_aarch64::stage1_authority::GuestLaneSite::InitialBind);
         }
