@@ -1981,6 +1981,31 @@ unsafe impl carrick_hal::retained_metadata::RetainedMetadataBacking for Retained
 }
 
 #[test]
+fn soft_carrier_boot_stamps_one_root_only_capability_record() {
+    use carrick_hal::GuestVmBackend as _;
+
+    let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    let pointer = engine
+        .backend()
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .expect("retained carrier zone");
+    // SAFETY: this test owns the live engine and its retained zone mapping.
+    let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
+    let capabilities = zone.carrier_capabilities().expect("boot stamp");
+    assert_eq!(
+        capabilities.executors(),
+        carrick_el1_abi::ThreadExecutors::RootOnly
+    );
+    assert_eq!(capabilities.cpu_count().get().get(), 1);
+    assert_eq!(capabilities.vcpu_budget().get().get(), 1);
+    assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
+    assert!(!zone.publish_carrier_capabilities(capabilities));
+}
+
+#[test]
 fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
     use carrick_hal::retained_metadata::{
         RetainedMetadataBacking, RetainedMetadataExtent as _, RetainedMetadataMapper as _,

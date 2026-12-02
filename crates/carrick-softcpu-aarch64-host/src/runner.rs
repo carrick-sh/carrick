@@ -1369,7 +1369,6 @@ where
             .backend()
             .retained_metadata()
             .map_err(|e| format!("retain the soft carrier's EL1 region: {e:?}"))?,
-        carrick_el1_abi::ThreadExecutors::RootOnly,
     );
     let control = root.thread().control_lease();
     if control.visible_tid().is_none() {

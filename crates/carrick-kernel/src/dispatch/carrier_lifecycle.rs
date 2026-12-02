@@ -122,17 +122,15 @@ impl<X> State<X> {
 /// A thread pin survives every in-zone park and switch, not only a host load.
 pub struct CarrierLifecycleMappings<M: RetainedMetadataMapper> {
     mapper: M,
-    executors: carrick_el1_abi::ThreadExecutors,
     state: Mutex<State<M::Extent>>,
 }
 
 impl<M: RetainedMetadataMapper> CarrierLifecycleMappings<M> {
-    /// `executors` is what this carrier can run: every page it publishes
-    /// carries it, so EL1 never accepts a thread nothing executes (#3352).
-    pub fn new(mapper: M, executors: carrick_el1_abi::ThreadExecutors) -> Self {
+    /// The immutable carrier record in the mapped zone decides each page's
+    /// executor projection. This owner retains mappings for that same zone.
+    pub fn new(mapper: M) -> Self {
         Self {
             mapper,
-            executors,
             state: Mutex::new(State::default()),
         }
     }
@@ -171,9 +169,20 @@ impl<M: RetainedMetadataMapper> CarrierLifecycleMappings<M> {
         }
         let lifecycle = control.lifecycle();
         publish_for_page(&lifecycle, || {
-            // Stamped before `publish_resolved` hands EL1 the page address.
-            lifecycle.publish_thread_executors(self.executors);
             let region = self.mapper.region()?;
+            // SAFETY: the retained carrier region contains the shared zone
+            // at this ABI offset; its immutable record was stamped at boot.
+            let zone = unsafe {
+                &*region
+                    .as_ptr()
+                    .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                    .cast::<carrick_el1_abi::ZoneTables>()
+            };
+            let capabilities = zone
+                .carrier_capabilities()
+                .ok_or(MetadataResolutionError::InvalidExtent)?;
+            // Stamped before `publish_resolved` hands EL1 the page address.
+            lifecycle.publish_thread_executors(capabilities.executors());
             // SAFETY: the exact carrier mapper retains the region and both mapped
             // ABI owners. The executor publishes before entering this slot's EL0.
             let task = unsafe {
@@ -358,8 +367,22 @@ mod tests {
     unsafe impl Sync for FakeMapper {}
 
     impl FakeMapper {
-        fn new(stale: bool) -> Self {
+        fn new(stale: bool, executors: carrick_el1_abi::ThreadExecutors) -> Self {
             let mut backing = carrick_test_support::TestEl1Region::zeroed();
+            // SAFETY: this test owns a zeroed, aligned EL1 region before any reader.
+            let zone = unsafe {
+                &*(&mut *backing as *mut carrick_test_support::TestEl1Region)
+                    .cast::<u8>()
+                    .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                    .cast::<carrick_el1_abi::ZoneTables>()
+            };
+            let capabilities = carrick_core_abi::carrier_capabilities::CarrierCapabilities::new(
+                executors,
+                carrick_core_abi::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+                carrick_core_abi::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+                carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
+            );
+            assert!(zone.publish_carrier_capabilities(capabilities));
             Self {
                 region: std::ptr::NonNull::from(&mut *backing),
                 _backing: backing,
@@ -467,7 +490,7 @@ mod tests {
             ThreadExecutors::RootOnly
         );
         let root_only =
-            CarrierLifecycleMappings::new(FakeMapper::new(false), ThreadExecutors::RootOnly);
+            CarrierLifecycleMappings::new(FakeMapper::new(false, ThreadExecutors::RootOnly));
         assert_eq!(
             root_only.publish(0, control.clone()),
             Ok(LifecyclePublication::Published)
@@ -478,7 +501,7 @@ mod tests {
             ThreadExecutors::RootOnly
         );
         let siblings =
-            CarrierLifecycleMappings::new(FakeMapper::new(false), ThreadExecutors::Siblings);
+            CarrierLifecycleMappings::new(FakeMapper::new(false, ThreadExecutors::Siblings));
         assert_eq!(
             siblings.publish(1, control.clone()),
             Ok(LifecyclePublication::Published)
@@ -493,10 +516,9 @@ mod tests {
     fn publication_maps_each_slab_once_per_carrier_and_retires_it_once() {
         let context = context();
         let control = context.thread().control_lease();
-        let mapper = FakeMapper::new(false);
+        let mapper = FakeMapper::new(false, carrick_el1_abi::ThreadExecutors::Siblings);
         let (maps, retired) = (Arc::clone(&mapper.maps), Arc::clone(&mapper.retired));
-        let mappings =
-            CarrierLifecycleMappings::new(mapper, carrick_el1_abi::ThreadExecutors::Siblings);
+        let mappings = CarrierLifecycleMappings::new(mapper);
         assert!(
             control.lifecycle().serves_threads() || control.lifecycle().serves_sigmask(),
             "the reference model serves the lifecycle venue"
@@ -549,10 +571,9 @@ mod tests {
     fn stale_carrier_generation_publishes_and_maps_nothing() {
         let context = context();
         let control = context.thread().control_lease();
-        let mapper = FakeMapper::new(true);
+        let mapper = FakeMapper::new(true, carrick_el1_abi::ThreadExecutors::Siblings);
         let (maps, retired) = (Arc::clone(&mapper.maps), Arc::clone(&mapper.retired));
-        let mappings =
-            CarrierLifecycleMappings::new(mapper, carrick_el1_abi::ThreadExecutors::Siblings);
+        let mappings = CarrierLifecycleMappings::new(mapper);
         assert_eq!(
             mappings.publish(3, control.clone()),
             Err(MetadataResolutionError::StaleOwner)
@@ -580,14 +601,13 @@ mod tests {
             first.lifecycle().backing_base(),
             second.lifecycle().backing_base()
         );
-        let mapper = FakeMapper::new(false);
+        let mapper = FakeMapper::new(false, carrick_el1_abi::ThreadExecutors::Siblings);
         let (maps, retired, refuse) = (
             Arc::clone(&mapper.maps),
             Arc::clone(&mapper.retired),
             Arc::clone(&mapper.refuse),
         );
-        let mappings =
-            CarrierLifecycleMappings::new(mapper, carrick_el1_abi::ThreadExecutors::Siblings);
+        let mappings = CarrierLifecycleMappings::new(mapper);
         assert_eq!(
             mappings.publish(3, first.clone()),
             Ok(LifecyclePublication::Published)

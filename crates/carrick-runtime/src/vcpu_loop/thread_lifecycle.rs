@@ -59,7 +59,7 @@ pub(super) type CarrierLifecycleMappings<A> =
 pub(super) fn carrier_lifecycle_mappings<V: carrick_aarch64::persistent::Aarch64PersistentCarrier>(
     access: <V::ExecutorFactoryAuthority as carrick_aarch64::persistent::Aarch64ExecutorFactory<V>>::MetadataAccess,
 ) -> CarrierLifecycleMappings<<V::ExecutorFactoryAuthority as carrick_aarch64::persistent::Aarch64ExecutorFactory<V>>::MetadataAccess>{
-    CarrierLifecycleMappings::new(CarrierRetainedMetadata(access), V::THREAD_EXECUTORS)
+    CarrierLifecycleMappings::new(CarrierRetainedMetadata(access))
 }
 
 /// The shared reservation provider over this carrier generation's metadata

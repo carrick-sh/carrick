@@ -1270,6 +1270,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         .encode(),
         carrick_sched_core::object_wait::OBJECT_WAIT_LAYOUT_HASH,
         core::mem::size_of::<ZoneTables>() as u64,
+        ZoneTables::carrier_capabilities_offset() as u64,
         core::mem::align_of::<ZoneTables>() as u64,
         core::mem::size_of::<ZoneRecord>() as u64,
         core::mem::size_of::<carrick_sched_core::ZoneSlot>() as u64,

@@ -1917,6 +1917,71 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     /// The carrier's `CLOCK_REALTIME` minus counter nanoseconds, the same word
     /// it stamps into vvar pages. Zero until calibrated. Appended ABI field.
     realtime_offset_ns: AtomicU64,
+    /// One immutable carrier-lifetime ABI record, shared by every process.
+    carrier_capabilities: CarrierCapabilitiesSlot,
+}
+
+/// Zero is the unstamped state. The writer owns state 1 until it publishes
+/// state 2; readers acquire that publication before decoding either word.
+struct CarrierCapabilitiesSlot {
+    state: AtomicU32,
+    facts: AtomicU64,
+    frequency: AtomicU64,
+}
+
+impl CarrierCapabilitiesSlot {
+    #[cfg(all(test, feature = "loom"))]
+    const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            facts: AtomicU64::new(0),
+            frequency: AtomicU64::new(0),
+        }
+    }
+
+    fn publish(
+        &self,
+        value: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    ) -> bool {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let facts = (u64::from(value.vcpu_budget().get().get()) << 16)
+            | (u64::from(value.cpu_count().get().get()) << 8)
+            | value.executors() as u64;
+        self.facts.store(facts, Ordering::Relaxed);
+        self.frequency
+            .store(value.counter_frequency().raw().get(), Ordering::Relaxed);
+        self.state.store(2, Ordering::Release);
+        true
+    }
+
+    fn read(&self) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
+        use carrick_guest_arch::carrier_capabilities::{
+            CarrierCapabilities, CpuCount, ThreadExecutors, VcpuBudget,
+        };
+        (self.state.load(Ordering::Acquire) == 2).then_some(())?;
+        let facts = self.facts.load(Ordering::Relaxed);
+        let executors = match facts & 0xff {
+            1 => ThreadExecutors::Siblings,
+            2 => ThreadExecutors::RingScheduled,
+            3 => ThreadExecutors::RootOnly,
+            _ => return None,
+        };
+        let cpus = core::num::NonZeroU8::new((facts >> 8) as u8)?;
+        let seats = core::num::NonZeroU32::new((facts >> 16) as u32)?;
+        let frequency = core::num::NonZeroU64::new(self.frequency.load(Ordering::Relaxed))?;
+        Some(CarrierCapabilities::new(
+            executors,
+            CpuCount::new(cpus),
+            VcpuBudget::new(seats),
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        ))
+    }
 }
 
 /// A fallible acquisition policy for callers that retain work on refusal.
@@ -2814,6 +2879,23 @@ impl ZoneTables<ThreadCtx> {
 }
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
+    /// Stamp the one carrier record before EL1/CPL0 boot instructions run.
+    pub fn publish_carrier_capabilities(
+        &self,
+        capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    ) -> bool {
+        self.carrier_capabilities.publish(capabilities)
+    }
+
+    pub fn carrier_capabilities(
+        &self,
+    ) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
+        self.carrier_capabilities.read()
+    }
+
+    pub const fn carrier_capabilities_offset() -> usize {
+        core::mem::offset_of!(Self, carrier_capabilities)
+    }
     /// Borrow the carrier's birth source for no longer than this actual zone.
     /// This does not authenticate a host mapping or bind a kernel to a carrier.
     pub const fn serial_issuer(&self) -> process::identity_allocator::SerialIssuer<'_> {

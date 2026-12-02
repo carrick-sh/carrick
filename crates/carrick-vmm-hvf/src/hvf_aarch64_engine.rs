@@ -491,6 +491,46 @@ pub type HvfAarch64Engine = Aarch64EngineCore<HvfAarch64Vmm>;
 pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
     let plan = GuestMappingPlan::from_address_space(image)?;
     let (state, staged) = HvfVmState::new_with_plan(&plan)?;
+    let frequency =
+        core::num::NonZeroU64::new(crate::trap::host_counter_frequency()).ok_or_else(|| {
+            TrapError::Hypervisor("carrier counter frequency absent or zero before EL1 boot".into())
+        })?;
+    let cpu_count = core::num::NonZeroU8::new(
+        u8::try_from(carrick_kernel::kernel::scheduler::default_guest_cpu_count())
+            .map_err(|_| TrapError::Hypervisor("carrier CPU count exceeds ABI".into()))?,
+    )
+    .ok_or_else(|| TrapError::Hypervisor("carrier CPU count is zero".into()))?;
+    let vcpu_budget = core::num::NonZeroU32::new(
+        u32::try_from(crate::trap::hvf_vcpu_budget())
+            .map_err(|_| TrapError::Hypervisor("carrier vCPU budget exceeds ABI".into()))?,
+    )
+    .ok_or_else(|| TrapError::Hypervisor("carrier vCPU budget is zero".into()))?;
+    let capabilities = carrick_core_abi::carrier_capabilities::CarrierCapabilities::new(
+        carrick_el1_abi::ThreadExecutors::Siblings,
+        carrick_core_abi::carrier_capabilities::CpuCount::new(cpu_count),
+        carrick_core_abi::carrier_capabilities::VcpuBudget::new(vcpu_budget),
+        carrick_guest_arch::CounterFrequency::new(frequency),
+    );
+    let zone = state
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .ok_or_else(|| {
+            TrapError::Hypervisor("carrier capability zone unavailable before EL1 boot".into())
+        })?
+        .cast::<carrick_el1_abi::ZoneTables>();
+    // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
+    let zone = unsafe { &*zone };
+    match zone.carrier_capabilities() {
+        None if zone.publish_carrier_capabilities(capabilities) => {}
+        Some(existing) if existing == capabilities => {}
+        _ => {
+            return Err(TrapError::Hypervisor(
+                "carrier capabilities conflict at EL1 boot".into(),
+            ));
+        }
+    }
     if image
         .regions()
         .iter()

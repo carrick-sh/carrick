@@ -5165,6 +5165,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         if !control.publish_visible_tid(visible.get()) {
             return Err(NativeProcessError::Stale);
         }
+        let root_identity = carrick_core_abi::carrier_capabilities::RootIdentity::new(
+            NonZeroU32::new(visible.get()).ok_or(NativeProcessError::Invalid)?,
+        );
+        match page.root_identity() {
+            Some(published) if published == root_identity => {}
+            None if page.publish_root_identity(root_identity) => {}
+            _ => return Err(NativeProcessError::Stale),
+        }
         for member in &owner
             .task(key)
             .map_err(|_| NativeProcessError::Stale)?
@@ -10356,6 +10364,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     )
                 })
             {
+                return Err(NativeProcessError::Invalid);
+            }
+            if !page.publish_root_identity(
+                carrick_core_abi::carrier_capabilities::RootIdentity::new(
+                    NonZeroU32::new(visible.get()).ok_or(NativeProcessError::Invalid)?,
+                ),
+            ) {
                 return Err(NativeProcessError::Invalid);
             }
             let lifecycle_entry = (0..page.entry_count())
@@ -17073,6 +17088,16 @@ mod tests {
         zone.install_space(slot, child_address.mm.raw().get())
             .unwrap();
         let child_identity = zone.record(child_record.id).identity();
+        // SAFETY: the fork's retained lifecycle loan owns this live page.
+        let child_page = unsafe {
+            &*(child_identity.lifecycle_page as *const carrick_el1_abi::ThreadLifecyclePage)
+        };
+        assert_eq!(
+            child_page
+                .root_identity()
+                .map(|identity| identity.pid().get()),
+            Some(child_pid as u32),
+        );
         assert_ne!(
             child_identity.file_table, 5,
             "plain fork owns its descriptor table"

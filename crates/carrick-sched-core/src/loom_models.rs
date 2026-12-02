@@ -71,6 +71,7 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
         init!(held_map, core::array::from_fn(|_| AtomicU64::new(0)));
         init!(completion_consumer, AtomicU32::new(0));
         init!(online_cpus, AtomicU64::new(0));
+        init!(carrier_capabilities, CarrierCapabilitiesSlot::new());
         init!(
             delegated_host_pending,
             core::array::from_fn(|_| AtomicU64::new(0))
