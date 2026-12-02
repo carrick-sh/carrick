@@ -288,7 +288,7 @@ mutant P15c-RestoreIgnoresServicePark $CW '    if rec.service_parked() {
     }
 ' '' 'a restore under a service park wrote the owner' $WP15
 
-mutant Y1-YieldWritesOwnerHandback $LIB 'if self.service_parked() && raw_handback != Handback::Cancelled as u32 {' 'if false && raw_handback != Handback::Cancelled as u32 {' 'the service'"'"'s yield overwrote the interrupted poll'"'"'s handback' $WY1
+mutant Y1-YieldWritesOwnerHandback $LIB 'if self.service_parked() && raw_handback != Handback::Cancelled as u32 {' 'if false && raw_handback != Handback::Cancelled as u32 {' 'the (service'"'"'s yield|host'"'"'s handback) overwrote the interrupted (poll|read)'"'"'s handback' $WY1
 
 WY1B="aarch64_process_tests::native_ipc_wake_tests::serial_host_irq_preemption_before_an_interrupted_pipe_read_keeps_its_eintr"
 mutant Y1b-IrqPreemptWritesOwnerHandback $LIB '        let keep_owner_handback = rec.service_parked()
