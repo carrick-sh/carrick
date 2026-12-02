@@ -1296,6 +1296,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                 host_signal.take_pending_event_for(tid)
             })
             .map_err(|error| TrapError::Hypervisor(format!("KVM external ingress: {error:?}")))?;
+        // Ingress can drain the host bridge into retained native pending
+        // while the vCPU is stopped. Refresh host wait readiness before a
+        // previously blocked continuation is sampled below.
+        if let Some(owner) = self.physical.loaded_ring_owner_control(task)? {
+            let _ = super::super::signal_ingress_producer::cpl0_host_ingress_target(
+                &context,
+                owner,
+                loaded_generation,
+            );
+        }
         if let Some(binding) = self.binding.as_ref().cloned()
             && submission
                 .execution_lease_mut()?
