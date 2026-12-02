@@ -2550,11 +2550,14 @@ mod forward_execution_tests {
     fn x86_cpl0_image_abi_pins_carrier_and_identity_layouts() {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
-            [1, 16, 8, 0, 1, 4, 8, 1, 2, 3]
+            [
+                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 1, 2, 3,
+                1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+            ]
         );
         assert_eq!(
             carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
-            [1, 24, 8, 0, 8, 16]
+            [2, 32, 8, 0, 8, 16, 24]
         );
         assert_eq!(
             carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,

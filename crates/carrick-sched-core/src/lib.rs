@@ -2265,33 +2265,36 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
 }
 
 /// Zero is the unstamped state. The writer owns state 1 until it publishes
-/// state 2; readers acquire that publication before decoding either word.
+/// state 2; readers acquire that publication before decoding the words.
 #[repr(C)]
 struct CarrierCapabilitiesSlot {
     state: AtomicU32,
     facts: AtomicU64,
     frequency: AtomicU64,
+    policies: AtomicU64,
 }
 
 /// The mapped publication protocol is distinct from the decoded value's ABI
 /// row. Both layouts enter the ARM and x86 image hash.
-pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 6] = [
-    1,
+pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 7] = [
+    2,
     core::mem::size_of::<CarrierCapabilitiesSlot>() as u64,
     core::mem::align_of::<CarrierCapabilitiesSlot>() as u64,
     core::mem::offset_of!(CarrierCapabilitiesSlot, state) as u64,
     core::mem::offset_of!(CarrierCapabilitiesSlot, facts) as u64,
     core::mem::offset_of!(CarrierCapabilitiesSlot, frequency) as u64,
+    core::mem::offset_of!(CarrierCapabilitiesSlot, policies) as u64,
 ];
 
 // Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
 #[cfg(not(feature = "loom"))]
 const _: () = {
-    assert!(core::mem::size_of::<CarrierCapabilitiesSlot>() == 24);
+    assert!(core::mem::size_of::<CarrierCapabilitiesSlot>() == 32);
     assert!(core::mem::align_of::<CarrierCapabilitiesSlot>() == 8);
     assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, state) == 0);
     assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, facts) == 8);
     assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, frequency) == 16);
+    assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, policies) == 24);
 };
 
 impl CarrierCapabilitiesSlot {
@@ -2312,31 +2315,20 @@ impl CarrierCapabilitiesSlot {
         self.facts.store(facts, Ordering::Relaxed);
         self.frequency
             .store(value.counter_frequency().raw().get(), Ordering::Relaxed);
+        self.policies
+            .store(value.encode_policies(), Ordering::Relaxed);
         self.state.store(2, Ordering::Release);
         true
     }
 
     fn read(&self) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
-        use carrick_guest_arch::carrier_capabilities::{
-            CarrierCapabilities, CpuCount, ThreadExecutors, VcpuBudget,
-        };
         (self.state.load(Ordering::Acquire) == 2).then_some(())?;
         let facts = self.facts.load(Ordering::Relaxed);
-        let executors = match facts & 0xff {
-            1 => ThreadExecutors::Siblings,
-            2 => ThreadExecutors::RingScheduled,
-            3 => ThreadExecutors::RootOnly,
-            _ => return None,
-        };
-        let cpus = core::num::NonZeroU8::new((facts >> 8) as u8)?;
-        let seats = core::num::NonZeroU32::new((facts >> 16) as u32)?;
-        let frequency = core::num::NonZeroU64::new(self.frequency.load(Ordering::Relaxed))?;
-        Some(CarrierCapabilities::new(
-            executors,
-            CpuCount::new(cpus),
-            VcpuBudget::new(seats),
-            carrick_guest_arch::CounterFrequency::new(frequency),
-        ))
+        let frequency = self.frequency.load(Ordering::Relaxed);
+        let policies = self.policies.load(Ordering::Relaxed);
+        carrick_guest_arch::carrier_capabilities::CarrierCapabilities::decode_from_wire(
+            facts, frequency, policies,
+        )
     }
 }
 
@@ -8543,17 +8535,22 @@ mod layout_manifest {
                 size_of::<CarrierCapabilitiesSlot>(),
                 align_of::<CarrierCapabilitiesSlot>()
             ),
-            (24, 8)
+            (32, 8)
         );
         // Exhaustive pattern makes newly added fields require a manifest entry.
         let _ = |CarrierCapabilitiesSlot {
                      state: _,
                      facts: _,
                      frequency: _,
+                     policies: _,
                  }: CarrierCapabilitiesSlot| {};
         field!(CarrierCapabilitiesSlot, state, AtomicU32, 0, 4, 4);
         field!(CarrierCapabilitiesSlot, facts, AtomicU64, 8, 8, 8);
         field!(CarrierCapabilitiesSlot, frequency, AtomicU64, 16, 8, 8);
-        assert_eq!(CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS, [1, 24, 8, 0, 8, 16]);
+        field!(CarrierCapabilitiesSlot, policies, AtomicU64, 24, 8, 8);
+        assert_eq!(
+            CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            [2, 32, 8, 0, 8, 16, 24]
+        );
     }
 }

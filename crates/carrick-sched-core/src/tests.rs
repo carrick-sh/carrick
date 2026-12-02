@@ -4775,18 +4775,34 @@ fn unhome_preserves_distinct_slot_host_record() {
 #[test]
 fn carrier_capabilities_are_required_and_immutable_after_publication() {
     use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CpuCount, ThreadExecutors, VcpuBudget,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     let zone = zone();
     assert_eq!(zone.carrier_capabilities(), None);
-    let value = CarrierCapabilities::new(
-        ThreadExecutors::RingScheduled,
-        CpuCount::new(core::num::NonZeroU8::new(2).expect("two CPUs")),
-        VcpuBudget::new(core::num::NonZeroU32::new(2).expect("two seats")),
-        carrick_guest_arch::CounterFrequency::new(
+    let value = CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors: ThreadExecutors::RingScheduled,
+        cpu_count: CpuCount::new(core::num::NonZeroU8::new(2).expect("two CPUs")),
+        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(2).expect("two seats")),
+        counter_frequency: carrick_guest_arch::CounterFrequency::new(
             core::num::NonZeroU64::new(1_000_000_000).expect("frequency"),
         ),
-    );
+        process_fork: ProcessFork::Native,
+        exec_venue: ExecVenue::NativeSuccessor,
+        signal_delivery: SignalDelivery::Full,
+        timer_delivery: TimerDelivery::Full,
+        job_control: JobControl::Served,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        host_file_venue: HostFileVenue::RingService,
+        owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
+        ring_records: RingRecords::Accepted,
+        shared_futex_location: SharedFutexLocation::Direct,
+        fork_ram_strategy: ForkRamStrategy::Cow,
+        owner_copy_reach: OwnerCopyReach::All,
+    });
     assert!(zone.publish_carrier_capabilities(value));
     assert_eq!(zone.carrier_capabilities(), Some(value));
     assert!(!zone.publish_carrier_capabilities(value));

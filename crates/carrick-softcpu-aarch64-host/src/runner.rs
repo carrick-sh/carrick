@@ -15,8 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
-use carrick_abi::CanonicalNr;
-use carrick_abi::syscall::nr;
 use carrick_el1_abi::{
     Counters, CurrentTask, EL1_COUNTERS_BASE, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET,
     El1TaskId, IpcWindow, MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration,
@@ -199,76 +197,6 @@ pub(crate) fn soft_bridges() -> CarrierBridges {
         >::new()),
         timers: Arc::new(RefusingSoftTimerBridge::default()),
     }
-}
-
-/// Timer and signal calls that need guest signal or timer delivery, which
-/// the single-process soft runner does not wire yet (`#2645`): each fails
-/// closed with counted `ENOSYS`.
-const SINGLE_PROCESS_REFUSED_TIMER_OR_SIGNAL: [CanonicalNr; 26] = [
-    nr::SIGNALFD4,
-    nr::TIMERFD_CREATE,
-    nr::TIMERFD_SETTIME,
-    nr::TIMERFD_GETTIME,
-    nr::GETITIMER,
-    nr::SETITIMER,
-    nr::TIMER_CREATE,
-    nr::TIMER_GETTIME,
-    nr::TIMER_GETOVERRUN,
-    nr::TIMER_SETTIME,
-    nr::TIMER_DELETE,
-    nr::KILL,
-    nr::TKILL,
-    nr::TGKILL,
-    nr::SIGALTSTACK,
-    nr::RT_SIGSUSPEND,
-    nr::RT_SIGPENDING,
-    nr::RT_SIGTIMEDWAIT,
-    nr::RT_SIGQUEUEINFO,
-    nr::RT_SIGRETURN,
-    nr::RT_TGSIGQUEUEINFO,
-    nr::TIMER_GETTIME64,
-    nr::TIMER_SETTIME64,
-    nr::TIMERFD_GETTIME64,
-    nr::TIMERFD_SETTIME64,
-    nr::PIDFD_SEND_SIGNAL,
-];
-
-/// Determine whether a forwarded timer or signal syscall must fail closed with
-/// counted `ENOSYS` on the single-process soft-CPU bring-up runner before
-/// `#2645` wires guest signal and timer delivery.
-fn should_refuse_single_process_timer_or_signal_syscall<X>(
-    engine: &SoftAarch64Engine<X>,
-    number: CanonicalNr,
-    args: &[u64; 6],
-) -> bool
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    if number == nr::RT_SIGACTION {
-        // `SIG_DFL` (0), `SIG_IGN` (1), and read-only queries
-        // (`new_action == 0`) live purely in `carrick-kernel`'s `SignalTable`
-        // (honored for broken-pipe `SIGPIPE = SIG_IGN` -> `-EPIPE` and default
-        // fault death), whereas installing a custom user handler (`sa_handler`
-        // outside `SIG_DFL`/`SIG_IGN`) requires guest signal frame delivery
-        // and must fail closed with `-ENOSYS`.
-        let new_action = args[1];
-        if new_action == 0 {
-            return false;
-        }
-        let Ok(bytes) = engine.read_bytes(new_action, 8) else {
-            // Let `SyscallDispatcher::rt_sigaction` surface `-EFAULT`.
-            return false;
-        };
-        let Ok(word) = <[u8; 8]>::try_from(bytes.as_slice()) else {
-            return true;
-        };
-        let sa_handler = u64::from_le_bytes(word);
-        return sa_handler != carrick_abi::LINUX_SIG_DFL
-            && sa_handler != carrick_abi::LINUX_SIG_IGN;
-    }
-    // `rt_sigprocmask` updates only the in-zone thread signal mask.
-    SINGLE_PROCESS_REFUSED_TIMER_OR_SIGNAL.contains(&number)
 }
 
 /// Parameters for launching one single-process AArch64 guest through the
@@ -1477,6 +1405,9 @@ where
         .vm_mut()
         .bind_kernel_frame_inventory(&kernel, init_ctx.shared().mm().id());
     drop(init_ctx);
+    let capabilities = carrick_el1_abi::zone_tables()
+        .and_then(|zone| zone.carrier_capabilities())
+        .ok_or_else(|| "soft carrier capabilities missing before syscall dispatch".to_owned())?;
 
     while syscall_turns < max_syscalls {
         // Settle the host-work doorbell EL1 or an owed kick rang before this
@@ -1492,7 +1423,9 @@ where
         let pre_ctx = dispatcher
             .capture_one_task_context()
             .map_err(|e| format!("capture KernelContext before run: {e}"))?;
-        if let Some(signum) = default_signal_death(dispatcher, &pre_ctx)? {
+        if let Some(signum) =
+            default_signal_death(dispatcher, &pre_ctx, capabilities.job_control())?
+        {
             return Ok(finish_single_process_summary(
                 engine,
                 dispatcher,
@@ -1763,13 +1696,22 @@ where
         }
 
         let nr = raw.number.raw();
-        if should_refuse_single_process_timer_or_signal_syscall(engine, raw.number, &raw.args) {
+        if let Some(refusal) = carrick_kernel::dispatch::classify_capability_refusal(
+            &capabilities,
+            raw.number,
+            &raw.args,
+            |addr| {
+                let bytes = engine.read_bytes(addr, 8).ok()?;
+                let word = <[u8; 8]>::try_from(bytes.as_slice()).ok()?;
+                Some(u64::from_le_bytes(word))
+            },
+        ) {
             syscalls_dispatched += 1;
             reply_census.runner_refused += 1;
             *refused_by_runner.entry(nr).or_default() += 1;
             engine
-                .complete_syscall(carrick_abi::LINUX_ENOSYS.guest_retval())
-                .map_err(|e| format!("complete_syscall({nr} refused ENOSYS): {e}"))?;
+                .complete_syscall(refusal.errno().guest_retval())
+                .map_err(|e| format!("complete_syscall({nr} refused {refusal:?}): {e}"))?;
             continue;
         }
 
@@ -1979,6 +1921,7 @@ where
 fn default_signal_death(
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
+    job_control: carrick_guest_arch::carrier_capabilities::JobControl,
 ) -> Result<Option<i32>, String> {
     let tid = context.thread().registry_id();
     while let Some(signum) = dispatcher.take_deliverable_pending(context, tid) {
@@ -1986,6 +1929,9 @@ fn default_signal_death(
             continue;
         }
         if is_default_stop_signal(signum) {
+            if job_control == carrick_guest_arch::carrier_capabilities::JobControl::Refused {
+                continue;
+            }
             return Err(format!(
                 "pending stop signal {signum} has no job control in the single-process soft runner"
             ));

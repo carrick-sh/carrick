@@ -4275,7 +4275,7 @@ fn soft_single_process_munmap_carrier_windows_and_holes_keep_carrier_alive() {
 #[test]
 fn soft_carrier_refuses_process_fork_with_counted_enosys_from_capability_record() {
     let _test_guard = lock_soft_carrier_test();
-    let elf = build_witness_elf(&[A64_SVC_0], &[]);
+    let elf = build_witness_elf(&[A64_SVC_0, A64_SVC_0], &[]);
     let mailbox = Arc::new(AtomicPtr::new(null_mut()));
     let returns = Arc::new(Mutex::new(Vec::new()));
     // `clone(SIGCHLD, 0, 0, 0, 0)` requests a process fork (no CLONE_THREAD).
@@ -4298,7 +4298,10 @@ fn soft_carrier_refuses_process_fork_with_counted_enosys_from_capability_record(
     })
     .expect("ProcessFork::Refused must return counted ENOSYS, not fail the run");
 
-    assert_eq!(run.exit_code, 0, "guest must exit cleanly after fork ENOSYS");
+    assert_eq!(
+        run.exit_code, 0,
+        "guest must exit cleanly after fork ENOSYS"
+    );
     let got = returns.lock().expect("returns lock").clone();
     assert_eq!(
         got,
@@ -4415,7 +4418,7 @@ fn soft_single_process_el0_udf_lowers_to_sigill() {
 fn soft_carrier_refuses_execve_with_counted_enosys_from_capability_record() {
     let _test_guard = lock_soft_carrier_test();
     let path = b"/bin/next\0";
-    let elf = build_witness_elf(&[A64_SVC_0], &[(0x100, path)]);
+    let elf = build_witness_elf(&[A64_SVC_0, A64_SVC_0], &[(0x100, path)]);
     let rootfs = tempfile::tempdir().expect("create temp rootfs");
     let bin_dir = rootfs.path().join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create /bin");

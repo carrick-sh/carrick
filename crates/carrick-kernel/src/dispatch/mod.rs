@@ -136,6 +136,9 @@ use std::collections::{HashMap, VecDeque};
 // (`OsStrExt::as_bytes`) and `restore_native_reexec_fd_table`
 
 pub use carrick_hal::{HostAliasBacking, HostAliasOwnedFd, HostAliasSharing};
+pub use carrick_personality_linux::capability_refusal::{
+    CapabilityRefusal, classify_capability_refusal,
+};
 use std::sync::Arc;
 use std::time::Duration;
 

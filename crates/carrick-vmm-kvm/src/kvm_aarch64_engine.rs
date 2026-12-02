@@ -69,12 +69,33 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         .ok_or_else(|| TrapError::Hypervisor("KVM ARM CPU count is zero".into()))?;
     let budget = std::num::NonZeroU32::new(u32::from(cpu_count.get()))
         .ok_or_else(|| TrapError::Hypervisor("KVM ARM vCPU budget is zero".into()))?;
-    let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
-        carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-        carrick_guest_arch::carrier_capabilities::CpuCount::new(cpu_count),
-        carrick_guest_arch::carrier_capabilities::VcpuBudget::new(budget),
-        carrick_guest_arch::CounterFrequency::new(frequency),
-    );
+    let capabilities = {
+        use carrick_guest_arch::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+            ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+            PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+            ThreadExecutors, TimerDelivery, VcpuBudget,
+        };
+        CarrierCapabilities::new(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(cpu_count),
+            vcpu_budget: VcpuBudget::new(budget),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+            host_file_venue: HostFileVenue::RingService,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+            shared_futex_location: SharedFutexLocation::Direct,
+            fork_ram_strategy: ForkRamStrategy::Cow,
+            owner_copy_reach: OwnerCopyReach::All,
+        })
+    };
     publish_carrier_facts(image, &ram, capabilities)?;
     let vmm = KvmAarch64Vmm {
         vm,

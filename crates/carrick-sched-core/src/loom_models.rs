@@ -77,6 +77,7 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
                 state: AtomicU32::new(0),
                 facts: AtomicU64::new(0),
                 frequency: AtomicU64::new(0),
+                policies: AtomicU64::new(0),
             }
         );
         init!(
