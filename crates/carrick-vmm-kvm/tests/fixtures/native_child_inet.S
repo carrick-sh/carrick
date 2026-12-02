@@ -1268,6 +1268,13 @@ epoll_waiters:
     mov $SYS_EPOLL_CTL, %eax
     syscall
     EXPECT(4, 0)
+    mov %r13, %rdi
+    mov $3, %esi                 /* EPOLL_CTL_MOD */
+    mov %r12, %rdx
+    lea epoll_mod(%rip), %r10
+    mov $SYS_EPOLL_CTL, %eax
+    syscall
+    EXPECT(15, 0)
     mov %r12, %rdi
     lea epoll_ping(%rip), %rsi
     mov $1, %edx
@@ -1292,7 +1299,9 @@ epoll_waiters:
     mov epoll_wait_output(%rip), %eax
     EXPECT(12, 1)
     mov epoll_wait_output+4(%rip), %rax
-    EXPECT(13, -1)               /* full-width opaque epoll user data */
+    movabs $0x923456789abcdef0, %rdx
+    cmp %rdx, %rax
+    jne epoll_cookie_fail       /* full-width packed guest epoll_event.data */
     test %r14, %r14
     jz epoll_waiter_exit
     mov %r14, %rdi
@@ -1396,6 +1405,8 @@ exclusive_ctl:
     ret
 #endif
 
+epoll_cookie_fail:
+    mov $13, %r15d
 fail:
     mov %r15d, %edi
     cmp $-38, %rax
@@ -1433,7 +1444,10 @@ epoll_peer:
     .quad 0
 epoll_in:
     .long 1
-    .quad -1
+    .quad 0x800000017ffffffe
+epoll_mod:
+    .long 1
+    .quad 0x923456789abcdef0
 epoll_ping:
     .byte 1
 epoll_wait_output:

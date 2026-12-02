@@ -411,3 +411,28 @@ rules:
       `frame.rax`, `native_number`) directly in `CanonicalNr` bypasses ISA
       normalization (#3463). Convert x86_64 native numbers through
       `carrick_syscall_abi::syscall_x86_64::canonical_x86_64`.
+
+  # EpollUserData is an opaque guest token; narrowing it recreates #3394.
+  - id: carrick-no-raw-epoll-user-data-field
+    languages: [rust]
+    severity: ERROR
+    pattern-regex: '\b(?:epoll_user_data|epoll_data)\s*:\s*u64\b'
+    message: |
+      Store guest epoll_event.data as EpollUserData, never a raw u64 field.
+
+  - id: carrick-no-narrow-epoll-user-data
+    languages: [rust]
+    severity: ERROR
+    patterns:
+      - pattern-either:
+          - pattern: EpollUserData::from_guest($X as u32 as u64)
+          - pattern: EpollUserData::from_guest($X as i32 as u64)
+          - pattern: EpollUserData::from_guest($X as u32)
+          - pattern: EpollUserData::from_guest($X as i32)
+          - pattern: $X.raw() as u32
+          - pattern: $X.raw() as i32
+      - metavariable-regex:
+          metavariable: $X
+          regex: '.*(?:epoll|udata|user_data).*'
+    message: |
+      Do not narrow an EpollUserData token at a guest conversion boundary.

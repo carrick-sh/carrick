@@ -24918,8 +24918,8 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
     use carrick_personality_linux::dispatch::CompletionRoute;
     use carrick_test_support::GuestUserBuffer;
 
-    const SOCKET_COOKIE: u64 = u64::MAX;
-    const ADD_COOKIE: u64 = 0x1234_5678_9abc_def0;
+    const SOCKET_COOKIE: u64 = 0x9234_5678_9abc_def0;
+    const ADD_COOKIE: u64 = 0x8000_0001_7fff_fffe;
     let (mismatches, _) = with_arm_process_host_dispatch(|call| {
         let mismatches = std::cell::RefCell::new(Vec::new());
         let expect = |what: &str, got: (CompletionRoute, i64), want: i64| {
@@ -24965,6 +24965,27 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
             0,
         );
         expect(
+            "ADD the socket again through the dup",
+            call(
+                Root,
+                ctl,
+                [alias, LINUX_EPOLL_CTL_ADD, parent, socket_in.arg(), 0, 0],
+            ),
+            LINUX_EEXIST.guest_retval(),
+        );
+        let output = GuestUserBuffer::from_bytes(b"child-ok\n");
+        expect(
+            "the child's end writes",
+            call(Root, sys::WRITE.raw(), [child, output.arg(), 9, 0, 0, 0]),
+            9,
+        );
+        let got = arm_root_poll_now(call, alias);
+        if got != (1, vec![ADD_COOKIE]) {
+            mismatches.borrow_mut().push(format!(
+                "wait after ADD before MOD: got {got:x?}"
+            ));
+        }
+        expect(
             "MOD the socket through the dup",
             call(
                 Root,
@@ -24981,21 +25002,6 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
                 [high, LINUX_EPOLL_CTL_MOD, parent, socket_mod.arg(), 0, 0],
             ),
             0,
-        );
-        expect(
-            "ADD the socket again through the dup",
-            call(
-                Root,
-                ctl,
-                [alias, LINUX_EPOLL_CTL_ADD, parent, socket_in.arg(), 0, 0],
-            ),
-            LINUX_EEXIST.guest_retval(),
-        );
-        let output = GuestUserBuffer::from_bytes(b"child-ok\n");
-        expect(
-            "the child's end writes",
-            call(Root, sys::WRITE.raw(), [child, output.arg(), 9, 0, 0, 0]),
-            9,
         );
         expect(
             "close the original",
@@ -25619,13 +25625,14 @@ fn arm_root_socketpair_end_fioclex_sets_and_clears_cloexec() {
 fn arm_root_socketpair_ends_are_ring_epoll_members() {
     use ArmCaller::Root;
     use carrick_abi::{
-        LINUX_EEXIST, LINUX_EPOLL_CTL_ADD, LINUX_EPOLL_CTL_DEL, LINUX_EPOLLIN, LINUX_EPOLLRDHUP,
+        LINUX_EEXIST, LINUX_EPOLL_CTL_ADD, LINUX_EPOLL_CTL_DEL, LINUX_EPOLL_CTL_MOD, LINUX_EPOLLIN, LINUX_EPOLLRDHUP,
         LINUX_O_CLOEXEC, LINUX_SHUT_WR,
     };
     use carrick_personality_linux::crossing::nr as sys;
     use carrick_test_support::GuestUserBuffer;
 
-    const PARENT_COOKIE: u64 = u64::MAX;
+    const PARENT_COOKIE: u64 = 0x8000_0001_7fff_fffe;
+    const MOD_COOKIE: u64 = 0x9234_5678_9abc_def0;
     const CHILD_COOKIE: u64 = 0x2361_0000_0000_0002;
     let (expect, _) = with_arm_process_host_dispatch(|call| {
         let expect = ArmExpect::new();
@@ -25685,6 +25692,16 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
                 .borrow_mut()
                 .push(format!("wait after the child's write: got {got:x?}"));
         }
+        let parent_mod = epoll_event_buffer(watch, MOD_COOKIE);
+        expect.served(
+            "MOD the ring member after ADD readiness",
+            call(Root, ctl, [epoll, LINUX_EPOLL_CTL_MOD, parent, parent_mod.arg(), 0, 0]),
+            0,
+        );
+        let got = arm_root_poll_now(call, epoll);
+        if got != (1, vec![MOD_COOKIE]) {
+            expect.0.borrow_mut().push(format!("wait after ring MOD: got {got:x?}"));
+        }
         let events = GuestUserBuffer::zeroed(16 * 4);
         expect.served(
             "the wait is the ring's",
@@ -25697,7 +25714,7 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
         );
         assert_eq!(
             u64::from_ne_bytes(events.as_bytes()[8..16].try_into().unwrap()),
-            PARENT_COOKIE,
+            MOD_COOKIE,
             "ring copyout must preserve every user-data bit"
         );
         expect.served(
@@ -25726,7 +25743,7 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
         );
         let reported = u32::from_ne_bytes(events.as_bytes()[..4].try_into().unwrap());
         let cookie = u64::from_ne_bytes(events.as_bytes()[8..16].try_into().unwrap());
-        if (reported, cookie) != (watch, PARENT_COOKIE) {
+        if (reported, cookie) != (watch, MOD_COOKIE) {
             expect.0.borrow_mut().push(format!(
                 "after the peer's SHUT_WR: got {reported:#x} for {cookie:#x}, want IN|RDHUP for the parent"
             ));
