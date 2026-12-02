@@ -63,6 +63,17 @@ _start:
     test %rax, %rax
     js fail3
 
+    /* Keep leader and cloned worker on slot 0 so the worker is a queued peer
+     * when the interrupted leader is selected there. */
+    movq $1, 32(%r12)           /* CPU 0 affinity mask */
+    xor %edi, %edi              /* self */
+    mov $8, %esi                /* cpusetsize */
+    lea 32(%r12), %rdx
+    mov $203, %eax              /* SYS_sched_setaffinity */
+    syscall
+    test %rax, %rax
+    js fail9
+
     /* clone worker with CLONE_VM|FS|FILES|SIGHAND|THREAD|PARENT_SETTID|CHILD_CLEARTID|CHILD_SETTID */
     mov $0x00350f00, %edi
     lea 0x1ff0(%r12), %rsi
@@ -160,6 +171,8 @@ fail5: mov $5, %edi; jmp fail_exit
 fail6: mov $6, %edi; jmp fail_exit
 fail7: mov $7, %edi; jmp fail_exit
 fail8: mov $8, %edi
+    jmp fail_exit
+fail9: mov $9, %edi
 fail_exit:
     mov $231, %eax
     syscall
