@@ -19,7 +19,8 @@ pub(crate) struct HvfOwnerForkSeal {
     _private: (),
 }
 
-impl OwnerForkBrand for HvfOwnerForkBrand {
+// SAFETY: `HvfOwnerForkSeal` is crate-private and non-`Default` (asserted below).
+unsafe impl OwnerForkBrand for HvfOwnerForkBrand {
     type Seal = HvfOwnerForkSeal;
 }
 
@@ -130,7 +131,10 @@ impl HvfOwnerForkBackend {
     }
 }
 
-impl OwnerForkPhysicalBackend for HvfOwnerForkBackend {
+// SAFETY: `retain_extent_snapshot` pins a live stage-2 record and its paired
+// `GlobalFrameSharedMapping`, verifies `record.host_addr == mapping.host_base()`
+// and range coverage, and distinct `record_id`s own non-overlapping allocations.
+unsafe impl OwnerForkPhysicalBackend for HvfOwnerForkBackend {
     type Pin = CarrierStage2Pin;
     type Mapping = Arc<GlobalFrameSharedMapping>;
     type NativeOwner = Arc<crate::fork_stock::NativeFrameBacking>;
@@ -235,7 +239,7 @@ impl ForkPhysicalCustody {
     }
 
     fn custody(&self) -> &Arc<CarrierVmCustody> {
-        &self.0.backend().custody
+        &self.0.backend(&HVF_OWNER_FORK_SEAL).custody
     }
 
     fn retain_extent(
@@ -243,7 +247,9 @@ impl ForkPhysicalCustody {
         ipa: u64,
         len: u64,
     ) -> Result<Option<RetainedPhysicalExtent>, TrapError> {
-        self.0.backend().retain_extent_snapshot(ipa, len)
+        self.0
+            .backend(&HVF_OWNER_FORK_SEAL)
+            .retain_extent_snapshot(ipa, len)
     }
 
     /// Retain one already-published native-exec mapping as sendable process

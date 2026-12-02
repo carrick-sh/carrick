@@ -28,8 +28,25 @@ pub type RetainHostBacking = Arc<
 /// Carrier-private brand authenticating owner-fork custody objects
 /// ([`ForkPhysicalCustody`], [`ForkPhysicalRetention`], and
 /// [`ForkTableResolver`]).
-pub trait OwnerForkBrand {
-    /// Crate-private seal minted only by the owning carrier.
+///
+/// # Safety
+///
+/// [`Self::Seal`] must be a crate-private, non-`Default` token minted only by
+/// the owning carrier.
+///
+/// Safe external crates cannot mint their own brand:
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::owner_fork::OwnerForkBrand;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl OwnerForkBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+/// ```
+pub unsafe trait OwnerForkBrand {
+    /// Crate-private, non-`Default` seal minted only by the owning carrier.
     type Seal;
 }
 
@@ -103,7 +120,57 @@ pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
 
 /// Carrier-specific physical backing operations needed by
 /// [`ForkPhysicalCustody`].
-pub trait OwnerForkPhysicalBackend {
+///
+/// # Safety
+///
+/// Implementors must guarantee that whenever [`Self::retain_extent`] returns
+/// `Ok(Some(RetainedOwnerForkExtent { pin, mapping, record }))`:
+/// 1. `mapping.host_base()` points to a live host allocation covering at least
+///    `record.len` readable and writable bytes for as long as `(pin, mapping)`
+///    remain alive.
+/// 2. `record.host_addr == mapping.host_base() as usize`.
+/// 3. Distinct `record.record_id` values correspond to non-overlapping host
+///    allocations so two retained extents with distinct `record_id`s never
+///    alias in host memory.
+///
+/// Safe external crates cannot implement a backend:
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::owner_fork::{
+///     OwnerForkMappingView, OwnerForkPhysicalBackend, RetainedOwnerForkExtent,
+/// };
+///
+/// struct DummyMap;
+/// unsafe impl OwnerForkMappingView for DummyMap {
+///     fn host_base(&self) -> *mut u8 { core::ptr::null_mut() }
+///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
+/// }
+/// struct SafeBackend;
+/// impl OwnerForkPhysicalBackend for SafeBackend {
+///     type Pin = ();
+///     type Mapping = DummyMap;
+///     type NativeOwner = ();
+///     fn transfer_carrier(&self) -> core::num::NonZeroU64 {
+///         core::num::NonZeroU64::new(1).unwrap()
+///     }
+///     fn retain_extent(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<Option<RetainedOwnerForkExtent<(), DummyMap>>, carrick_hal::TrapError> {
+///         Ok(None)
+///     }
+///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn publish_user_executable(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+///         Ok(())
+///     }
+/// }
+/// ```
+pub unsafe trait OwnerForkPhysicalBackend {
     /// Stage-2 pin type keeping the physical record live.
     type Pin;
     /// Retained host-mapping allocation type.
@@ -146,7 +213,7 @@ pub trait OwnerForkPhysicalBackend {
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl OwnerForkBrand for ForeignBrand {
+/// unsafe impl OwnerForkBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
 /// }
 ///
@@ -216,7 +283,7 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl OwnerForkBrand for ForeignBrand {
+/// unsafe impl OwnerForkBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
 /// }
 ///
@@ -226,7 +293,7 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
 /// }
 /// struct DummyBackend;
-/// impl OwnerForkPhysicalBackend for DummyBackend {
+/// unsafe impl OwnerForkPhysicalBackend for DummyBackend {
 ///     type Pin = ();
 ///     type Mapping = DummyMap;
 ///     type NativeOwner = ();
@@ -265,7 +332,7 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl OwnerForkBrand for CarrierBrand {
+/// unsafe impl OwnerForkBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 /// struct WrongSeal;
@@ -276,7 +343,7 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
 /// }
 /// struct DummyBackend;
-/// impl OwnerForkPhysicalBackend for DummyBackend {
+/// unsafe impl OwnerForkPhysicalBackend for DummyBackend {
 ///     type Pin = ();
 ///     type Mapping = DummyMap;
 ///     type NativeOwner = ();
@@ -306,6 +373,54 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///     std::sync::Arc::new(|_, _| None),
 /// );
 /// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::owner_fork::{
+///     ForkPhysicalCustody, OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend,
+///     RetainedOwnerForkExtent,
+/// };
+///
+/// enum CarrierBrand {}
+/// struct CarrierSeal;
+/// unsafe impl OwnerForkBrand for CarrierBrand {
+///     type Seal = CarrierSeal;
+/// }
+/// struct WrongSeal;
+///
+/// struct DummyMap;
+/// unsafe impl OwnerForkMappingView for DummyMap {
+///     fn host_base(&self) -> *mut u8 { core::ptr::null_mut() }
+///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
+/// }
+/// struct DummyBackend;
+/// unsafe impl OwnerForkPhysicalBackend for DummyBackend {
+///     type Pin = ();
+///     type Mapping = DummyMap;
+///     type NativeOwner = ();
+///     fn transfer_carrier(&self) -> core::num::NonZeroU64 {
+///         core::num::NonZeroU64::new(1).unwrap()
+///     }
+///     fn retain_extent(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<Option<RetainedOwnerForkExtent<(), DummyMap>>, carrick_hal::TrapError> {
+///         Ok(None)
+///     }
+///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn publish_user_executable(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+///         Ok(())
+///     }
+/// }
+///
+/// fn cross_brand_backend(custody: &ForkPhysicalCustody<CarrierBrand, DummyBackend>) {
+///     let _ = custody.backend(&WrongSeal);
+/// }
+/// ```
 pub struct ForkPhysicalCustody<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> {
     backend: C,
     source: RetainHostBacking,
@@ -322,8 +437,8 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
         }
     }
 
-    /// Borrow the underlying carrier backend.
-    pub fn backend(&self) -> &C {
+    /// Borrow the underlying carrier backend under the owning carrier's seal.
+    pub fn backend(&self, _seal: &B::Seal) -> &C {
         &self.backend
     }
 
@@ -352,9 +467,15 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
             else {
                 return Ok(None);
             };
+            if record.host_addr != mapping.host_base() as usize || cursor < record.ipa {
+                return Ok(None);
+            }
             let Some(bound) = record.ipa.checked_add(record.len as u64) else {
                 return Ok(None);
             };
+            if bound <= cursor {
+                return Ok(None);
+            }
             if let Some(generation) = record.logical_owner_generation
                 && let Some(owner) = self.backend.upgrade_native_owner(record.ipa, generation)
             {
@@ -416,9 +537,15 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                     else {
                         return Ok(None);
                     };
+                    if record.host_addr != mapping.host_base() as usize || cursor < record.ipa {
+                        return Ok(None);
+                    }
                     let Some(bound) = record.ipa.checked_add(record.len as u64) else {
                         return Ok(None);
                     };
+                    if bound <= cursor {
+                        return Ok(None);
+                    }
                     if let Some(generation) = record.logical_owner_generation
                         && let Some(owner) =
                             self.backend.upgrade_native_owner(record.ipa, generation)
@@ -477,15 +604,41 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 if source_record.record_id == destination_record.record_id {
                     return Ok(None);
                 }
+                let Some(source_end) = source_ipa.checked_add(len) else {
+                    return Ok(None);
+                };
+                let Some(source_record_end) =
+                    source_record.ipa.checked_add(source_record.len as u64)
+                else {
+                    return Ok(None);
+                };
+                let Some(destination_record_end) = destination_record
+                    .ipa
+                    .checked_add(destination_record.len as u64)
+                else {
+                    return Ok(None);
+                };
+                if source_record.host_addr != source_mapping.host_base() as usize
+                    || destination_record.host_addr != destination_mapping.host_base() as usize
+                    || source_ipa < source_record.ipa
+                    || source_end > source_record_end
+                    || destination_ipa < destination_record.ipa
+                    || destination_end > destination_record_end
+                {
+                    return Ok(None);
+                }
                 let source_offset = usize::try_from(source_ipa - source_record.ipa)
                     .map_err(|_| TrapError::MappingTooLarge(len))?;
                 let destination_offset = usize::try_from(destination_ipa - destination_record.ipa)
                     .map_err(|_| TrapError::MappingTooLarge(len))?;
                 let len = usize::try_from(len).map_err(|_| TrapError::MappingTooLarge(len))?;
-                // SAFETY: two distinct exact physical records and their owned
-                // allocations are pinned; both ranges were checked before any
-                // pointer arithmetic. The owner selected a bounded control
-                // copy into the supplied unpublished destination.
+                // SAFETY: `OwnerForkPhysicalBackend`'s safety contract guarantees
+                // that each pinned `(pin, mapping, record)` has a live host
+                // allocation of at least `record.len` bytes at `mapping.host_base()`
+                // and that distinct `record_id`s are non-overlapping. The checks
+                // above verify `host_addr == mapping.host_base()` and that both
+                // `[source_ipa, source_end)` and `[destination_ipa, destination_end)`
+                // lie strictly within their respective `[record.ipa, record.ipa + record.len)`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         source_mapping.host_base().add(source_offset),
@@ -528,7 +681,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl OwnerForkBrand for ForeignBrand {
+/// unsafe impl OwnerForkBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
 /// }
 ///
@@ -550,7 +703,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl OwnerForkBrand for CarrierBrand {
+/// unsafe impl OwnerForkBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 /// struct WrongSeal;
@@ -696,7 +849,7 @@ mod tests {
 
     enum TestBrand {}
     struct TestSeal;
-    impl OwnerForkBrand for TestBrand {
+    unsafe impl OwnerForkBrand for TestBrand {
         type Seal = TestSeal;
     }
 
@@ -752,7 +905,7 @@ mod tests {
         published_exec: AtomicBool,
     }
 
-    impl OwnerForkPhysicalBackend for TestBackend {
+    unsafe impl OwnerForkPhysicalBackend for TestBackend {
         type Pin = u64;
         type Mapping = Arc<VecArena>;
         type NativeOwner = (u64, u64);
@@ -910,7 +1063,13 @@ mod tests {
             )
             .unwrap()
             .expect("frame retained");
-        assert_eq!(custody.backend().native_upgrades.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            custody
+                .backend(&TestSeal)
+                .native_upgrades
+                .load(Ordering::SeqCst),
+            1
+        );
         assert!(frame_pin.retained_host_backing().is_none());
 
         // StructuralCopy copies bytes, marks icache dirty, and publishes executable.
@@ -936,7 +1095,12 @@ mod tests {
         assert!(dst.bytes.lock()[0x1000..0x2000].iter().all(|&b| b == 0x5a));
         assert!(dst.bytes.lock()[0..0x1000].iter().all(|&b| b == 0x00));
         assert_eq!(*dst.dirty_ranges.lock(), vec![(0x1000, 0x1000)]);
-        assert!(custody.backend().published_exec.load(Ordering::SeqCst));
+        assert!(
+            custody
+                .backend(&TestSeal)
+                .published_exec
+                .load(Ordering::SeqCst)
+        );
 
         // Same record_id copy is refused.
         assert!(
@@ -969,6 +1133,135 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fork_physical_custody_refuses_uncovered_or_mismatched_host_addr_structural_copy() {
+        #[derive(Clone, Copy)]
+        enum Tamper {
+            SourceIpaPastStart,
+            SourceRecordTooShort,
+            DestinationIpaPastStart,
+            DestinationRecordTooShort,
+            SourceHostAddrMismatch,
+            DestinationHostAddrMismatch,
+        }
+
+        struct TamperedBackend {
+            carrier: NonZeroU64,
+            src_ipa: u64,
+            dst_ipa: u64,
+            src: Arc<VecArena>,
+            dst: Arc<VecArena>,
+            tamper: Tamper,
+        }
+
+        // SAFETY: test-only backend intentionally returning tampered snapshots
+        // to witness that neutral `ForkPhysicalCustody::retain` rejects
+        // out-of-range or `host_addr`-mismatched records before any pointer
+        // arithmetic or `copy_nonoverlapping`.
+        unsafe impl OwnerForkPhysicalBackend for TamperedBackend {
+            type Pin = u64;
+            type Mapping = Arc<VecArena>;
+            type NativeOwner = ();
+
+            fn transfer_carrier(&self) -> NonZeroU64 {
+                self.carrier
+            }
+
+            fn retain_extent(
+                &self,
+                ipa: u64,
+                _len: u64,
+            ) -> Result<Option<RetainedOwnerForkExtent<Self::Pin, Self::Mapping>>, TrapError>
+            {
+                let (record_id, arena, is_src) = if ipa >= self.src_ipa && ipa < self.dst_ipa {
+                    (101_u64, Arc::clone(&self.src), true)
+                } else {
+                    (202_u64, Arc::clone(&self.dst), false)
+                };
+                let mut record = OwnerForkRecordSnapshot {
+                    record_id: carrick_core_abi::mm::custody::CarrierStage2RecordId(record_id),
+                    ipa: arena.ipa,
+                    len: arena.len(),
+                    host_addr: arena.ptr_raw() as usize,
+                    perms: 7,
+                    logical_owner_generation: None,
+                };
+                match (self.tamper, is_src) {
+                    (Tamper::SourceIpaPastStart, true) => record.ipa += 0x2000,
+                    (Tamper::SourceRecordTooShort, true) => record.len = 0x1000,
+                    (Tamper::DestinationIpaPastStart, false) => record.ipa += 0x2000,
+                    (Tamper::DestinationRecordTooShort, false) => record.len = 0x1000,
+                    (Tamper::SourceHostAddrMismatch, true) => {
+                        record.host_addr = record.host_addr.wrapping_add(0x1000);
+                    }
+                    (Tamper::DestinationHostAddrMismatch, false) => {
+                        record.host_addr = record.host_addr.wrapping_add(0x1000);
+                    }
+                    _ => {}
+                }
+                Ok(Some(RetainedOwnerForkExtent {
+                    pin: record_id,
+                    mapping: arena,
+                    record,
+                }))
+            }
+
+            fn upgrade_native_owner(&self, _ipa: u64, _generation: u64) -> Option<()> {
+                None
+            }
+
+            fn publish_user_executable(
+                &self,
+                _ipa: u64,
+                _len: u64,
+            ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+                Ok(())
+            }
+        }
+
+        let src_ipa = 0x0000_0004_1000_0000;
+        let dst_ipa = 0x0000_0004_2000_0000;
+        let req = sample_request(9, dst_ipa);
+        for tamper in [
+            Tamper::SourceIpaPastStart,
+            Tamper::SourceRecordTooShort,
+            Tamper::DestinationIpaPastStart,
+            Tamper::DestinationRecordTooShort,
+            Tamper::SourceHostAddrMismatch,
+            Tamper::DestinationHostAddrMismatch,
+        ] {
+            let src = VecArena::new(src_ipa, 0x5a, 0x4000);
+            let dst = VecArena::new(dst_ipa, 0x00, 0x4000);
+            let backend = TamperedBackend {
+                carrier: NonZeroU64::new(9).unwrap(),
+                src_ipa,
+                dst_ipa,
+                src: Arc::clone(&src),
+                dst: Arc::clone(&dst),
+                tamper,
+            };
+            let custody = ForkPhysicalCustody::<TestBrand, TamperedBackend>::new(
+                &TestSeal,
+                backend,
+                Arc::new(|_, _| None),
+            );
+            let retained = custody
+                .retain(
+                    req,
+                    PortalForkCustody::StructuralCopy {
+                        source_ipa: src_ipa + 0x1000,
+                        destination_ipa: dst_ipa + 0x1000,
+                        len: 0x2000,
+                        executable: false,
+                    },
+                )
+                .unwrap();
+            assert!(retained.is_none());
+            assert!(dst.bytes.lock().iter().all(|&b| b == 0x00));
+            assert!(dst.dirty_ranges.lock().is_empty());
+        }
     }
 
     #[test]
