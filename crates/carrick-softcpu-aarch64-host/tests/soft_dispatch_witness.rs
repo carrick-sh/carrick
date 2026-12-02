@@ -3817,3 +3817,383 @@ fn soft_single_process_startup_probes_host_network_once_with_no_discarded_namesp
         "every namespace ID allocated during soft startup must belong to the live root (NetNs, UtsNs, private PidNs), with zero discarded namespace IDs"
     );
 }
+
+struct Issue2725Executor {
+    bridge: SequenceHvc2Executor,
+    mode: Issue2725Mode,
+    step: usize,
+    target_va: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Clone, Copy)]
+enum Issue2725Mode {
+    MunmapElfText,
+    ExecMmapProtNone,
+    ExecMprotectProtNone,
+    ExecAfterMunmapProtNone,
+    El0Udf,
+}
+
+struct Issue2725Spawner {
+    bridge: <SequenceHvc2Executor as SpawnExecutor>::Spawner,
+    mode: Issue2725Mode,
+    target_va: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SpawnExecutor for Issue2725Executor {
+    type Spawner = Issue2725Spawner;
+
+    fn spawner(&self) -> Self::Spawner {
+        Issue2725Spawner {
+            bridge: self.bridge.spawner(),
+            mode: self.mode,
+            target_va: Arc::clone(&self.target_va),
+        }
+    }
+
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        Ok(Self {
+            bridge: SequenceHvc2Executor::spawn(&spawner.bridge)?,
+            mode: spawner.mode,
+            step: 0,
+            target_va: Arc::clone(&spawner.target_va),
+        })
+    }
+}
+
+impl ExecuteBlock for Issue2725Executor {
+    type Error = String;
+    type Code = ();
+
+    fn prepare(&mut self, _block: &TranslatedBlock) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        block: &TranslatedBlock,
+        _code: &(),
+        cpu: &mut CpuState,
+    ) -> Result<usize, Self::Error> {
+        if cpu.pstate.el == ExceptionLevel::El0 {
+            let x0 = rx(cpu, 0);
+            match (self.mode, self.step) {
+                (Issue2725Mode::MunmapElfText, 0) => {
+                    // Jump into ELF text page 1 so it executes and becomes resident.
+                    wx(cpu, 3, CODE_VA + GUEST_PAGE_BYTES);
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 1) => {
+                    // On ELF text page 1: issue brk(0) then jump back to page 0 + 4.
+                    assert_eq!(cpu.pc.0, CODE_VA + GUEST_PAGE_BYTES);
+                    ScriptedHvc2Executor::set_call(cpu, NR_BRK, [0, 0, 0, 0, 0, 0]);
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 2) => {
+                    assert_eq!(cpu.pc.0, CODE_VA + GUEST_PAGE_BYTES + 4);
+                    wx(cpu, 3, CODE_VA + 4);
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 3) => {
+                    // Unmap ELF text page 1.
+                    assert_eq!(cpu.pc.0, CODE_VA + 4);
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [CODE_VA + GUEST_PAGE_BYTES, GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 4) => {
+                    if x0 != 0 {
+                        return Err(format!("munmap of ELF text returned {}", x0 as i64));
+                    }
+                    // Verify munmap of ELF text did not insert CODE_VA+0x1000 into the mmap arena.
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MMAP,
+                        [
+                            0,
+                            GUEST_PAGE_BYTES,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            u64::MAX,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 5) => {
+                    if (x0 as i64) <= 0 || x0 < carrick_mem::memory::LINUX_MMAP_BASE {
+                        return Err(format!(
+                            "post-ELF-munmap mmap returned unexpected VA {x0:#x}"
+                        ));
+                    }
+                    // Out-of-user-VA-range munmap must still return -EINVAL.
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [0x0001_0000_0000_0000, GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapElfText, 6) => {
+                    if x0 as i64 != -22 {
+                        return Err(format!(
+                            "munmap above user ceiling returned {}, expected -EINVAL (-22)",
+                            x0 as i64
+                        ));
+                    }
+                    // Jump back into the unmapped ELF text page 1: must fault SEGV_MAPERR.
+                    wx(cpu, 3, CODE_VA + GUEST_PAGE_BYTES);
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecMmapProtNone, 0)
+                | (Issue2725Mode::ExecAfterMunmapProtNone, 0) => {
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MMAP,
+                        [
+                            0,
+                            GUEST_PAGE_BYTES,
+                            0, // PROT_NONE
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            u64::MAX,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecMmapProtNone, 1) => {
+                    if (x0 as i64) <= 0 || !x0.is_multiple_of(GUEST_PAGE_BYTES) {
+                        return Err(format!("mmap(PROT_NONE) failed: {x0:#x}"));
+                    }
+                    self.target_va.store(x0, Ordering::Release);
+                    wx(cpu, 3, x0);
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecAfterMunmapProtNone, 1) => {
+                    if (x0 as i64) <= 0 || !x0.is_multiple_of(GUEST_PAGE_BYTES) {
+                        return Err(format!("mmap(PROT_NONE) failed: {x0:#x}"));
+                    }
+                    self.target_va.store(x0, Ordering::Release);
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [x0, GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecAfterMunmapProtNone, 2) => {
+                    if x0 != 0 {
+                        return Err(format!("munmap(PROT_NONE) failed: {}", x0 as i64));
+                    }
+                    wx(cpu, 3, self.target_va.load(Ordering::Acquire));
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecMprotectProtNone, 0) => {
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MMAP,
+                        [
+                            0,
+                            GUEST_PAGE_BYTES,
+                            PROT_READ | PROT_WRITE | 4, // PROT_EXEC
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            u64::MAX,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecMprotectProtNone, 1) => {
+                    if (x0 as i64) <= 0 || !x0.is_multiple_of(GUEST_PAGE_BYTES) {
+                        return Err(format!("mmap(RWX) failed: {x0:#x}"));
+                    }
+                    self.target_va.store(x0, Ordering::Release);
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MPROTECT,
+                        [x0, GUEST_PAGE_BYTES, 0, 0, 0, 0], // PROT_NONE
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::ExecMprotectProtNone, 2) => {
+                    if x0 != 0 {
+                        return Err(format!("mprotect(PROT_NONE) failed: {}", x0 as i64));
+                    }
+                    wx(cpu, 3, self.target_va.load(Ordering::Acquire));
+                    self.step += 1;
+                }
+                (Issue2725Mode::El0Udf, _) => {
+                    // Let the block retire NOP and enter the handler for UDF.
+                }
+                (_, other) => {
+                    return Err(format!("unexpected EL0 step {other} at PC={:#x}", cpu.pc.0));
+                }
+            }
+        } else if cpu.pstate.el == ExceptionLevel::El1 {
+            if cpu.pc.0 == LINUX_EL1_VECTORS_BASE + 0x400 {
+                if carrick_hal::aarch64::is_aarch64_svc_exception(cpu.el1.esr.0) {
+                    self.bridge.publish_mailbox_request(cpu)?;
+                }
+            } else if cpu.pc.0 == LINUX_EL1_VECTORS_BASE + 0x404 {
+                self.bridge.consume_mailbox_response(cpu)?;
+            }
+        }
+        match block.terminator() {
+            Terminator::Handler(idx) | Terminator::Jump(idx) | Terminator::Fallthrough(idx) => {
+                Ok(idx)
+            }
+            Terminator::Conditional { .. } => Err("unexpected conditional terminator".to_owned()),
+        }
+    }
+}
+
+#[test]
+fn soft_single_process_munmap_elf_text_unmaps_and_faults_on_fetch() {
+    let _test_guard = lock_soft_carrier_test();
+    let mut words = vec![A64_NOP; (2 * GUEST_PAGE_BYTES / 4) as usize];
+    // Page 0: br x3 -> page 1; munmap(page 1); mmap(NULL); munmap(kernel); br x3 -> page 1
+    words[0] = A64_BR_X3;
+    words[1] = A64_SVC_0;
+    words[2] = A64_SVC_0;
+    words[3] = A64_SVC_0;
+    words[4] = A64_BR_X3;
+    // Page 1: svc #0 (brk(0)); br x3 -> page 0 + 4
+    let page1_word = (GUEST_PAGE_BYTES / 4) as usize;
+    words[page1_word] = A64_SVC_0;
+    words[page1_word + 1] = A64_BR_X3;
+
+    let elf = build_text_elf(
+        &words,
+        2 * GUEST_PAGE_BYTES as usize,
+        CODE_VA + 2 * GUEST_PAGE_BYTES,
+        &[],
+    );
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let target_va = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let executor = Issue2725Executor {
+        bridge: SequenceHvc2Executor {
+            mailbox: Arc::clone(&mailbox),
+            calls: Vec::new(),
+            returns: Arc::new(Mutex::new(Vec::new())),
+            next_seq: 1,
+        },
+        mode: Issue2725Mode::MunmapElfText,
+        step: 0,
+        target_va,
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/munmap-elf-text");
+    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("munmap of ELF text must succeed and subsequent fetch must fault SIGSEGV/SEGV_MAPERR");
+
+    assert_eq!(run.exit_code, 128 + 11);
+    let fault = run
+        .terminating_fault
+        .expect("fetch from unmapped ELF text must record a fault");
+    assert_eq!(fault.signum, 11, "expected SIGSEGV");
+    assert_eq!(fault.si_code, 1, "expected SEGV_MAPERR");
+    assert_eq!(fault.fault_addr, CODE_VA + GUEST_PAGE_BYTES);
+    assert_eq!(fault.elr, CODE_VA + GUEST_PAGE_BYTES);
+}
+
+#[test]
+fn soft_single_process_exec_prot_none_faults_with_segv_accerr() {
+    let _test_guard = lock_soft_carrier_test();
+
+    for (label, mode, code_words, expected_si_code) in [
+        (
+            "mmap(PROT_NONE) execute",
+            Issue2725Mode::ExecMmapProtNone,
+            &[A64_SVC_0, A64_BR_X3][..],
+            2, // SEGV_ACCERR
+        ),
+        (
+            "mprotect(PROT_NONE) execute",
+            Issue2725Mode::ExecMprotectProtNone,
+            &[A64_SVC_0, A64_SVC_0, A64_BR_X3][..],
+            2, // SEGV_ACCERR
+        ),
+        (
+            "munmap(PROT_NONE) execute control",
+            Issue2725Mode::ExecAfterMunmapProtNone,
+            &[A64_SVC_0, A64_SVC_0, A64_BR_X3][..],
+            1, // SEGV_MAPERR
+        ),
+    ] {
+        let elf = build_witness_elf(code_words, &[]);
+        let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+        let target_va = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let executor = Issue2725Executor {
+            bridge: SequenceHvc2Executor {
+                mailbox: Arc::clone(&mailbox),
+                calls: Vec::new(),
+                returns: Arc::new(Mutex::new(Vec::new())),
+                next_seq: 1,
+            },
+            mode,
+            step: 0,
+            target_va: Arc::clone(&target_va),
+        };
+        let config = SoftSingleProcessConfig::new(&elf, "/exec-prot-none");
+        let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+            install_hvc2_bridge(engine, &mailbox)
+        })
+        .unwrap_or_else(|e| panic!("{label}: carrier failed: {e}"));
+
+        let va = target_va.load(Ordering::Acquire);
+        assert_ne!(va, 0, "{label}: mmap must return a non-zero VA");
+        assert_eq!(run.exit_code, 128 + 11, "{label}: expected SIGSEGV exit");
+        let fault = run
+            .terminating_fault
+            .unwrap_or_else(|| panic!("{label}: expected terminating fault"));
+        assert_eq!(fault.signum, 11, "{label}: expected SIGSEGV");
+        assert_eq!(
+            fault.si_code, expected_si_code,
+            "{label}: wrong si_code (syndrome={:#x})",
+            fault.syndrome
+        );
+        assert_eq!(fault.fault_addr, va, "{label}: wrong fault_addr");
+        assert_eq!(fault.elr, va, "{label}: wrong elr");
+    }
+}
+
+#[test]
+fn soft_single_process_el0_udf_lowers_to_sigill() {
+    let _test_guard = lock_soft_carrier_test();
+    // NOP at CODE_VA, UDF #0x1234 at CODE_VA + 4.
+    const A64_UDF_1234: u32 = 0x0000_1234;
+    let elf = build_witness_elf(&[A64_NOP, A64_UDF_1234], &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = Issue2725Executor {
+        bridge: SequenceHvc2Executor {
+            mailbox: Arc::clone(&mailbox),
+            calls: Vec::new(),
+            returns: Arc::new(Mutex::new(Vec::new())),
+            next_seq: 1,
+        },
+        mode: Issue2725Mode::El0Udf,
+        step: 0,
+        target_va: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/el0-udf");
+    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("EL0 UDF must lower to SIGILL");
+
+    assert_eq!(run.exit_code, 128 + 4, "expected SIGILL exit (132)");
+    assert_eq!(
+        run.terminating_fault,
+        Some(SoftFaultTermination {
+            signum: 4,  // SIGILL
+            si_code: 1, // ILL_ILLOPC
+            fault_addr: CODE_VA + 4,
+            elr: CODE_VA + 4,
+            syndrome: 0x0200_0000,
+        })
+    );
+}
