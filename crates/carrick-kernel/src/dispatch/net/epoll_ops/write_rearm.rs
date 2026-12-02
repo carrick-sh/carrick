@@ -233,7 +233,7 @@ fn rebind_owned(kqueue: &Arc<EpollKqueue>, slots: &HashMap<i32, EpollInterest>, 
         Some((fd, generation)) => {
             let _ = mux.register_io(
                 host_fd.get(),
-                pack_epoll_udata(fd, generation),
+                HostEpollUdata::pack(fd, generation).raw(),
                 union,
                 union.mode,
             );

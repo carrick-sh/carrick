@@ -633,7 +633,7 @@ fn epoll_del_of_one_dup_keeps_readiness_for_the_shared_host_socket() {
     let ev_a = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: 0xAAAA,
+        data: carrick_abi::EpollUserData::from_guest(0xAAAA),
     };
     memory.write_bytes(0x4040, ev_a.as_bytes()).unwrap();
     assert_eq!(
@@ -648,7 +648,7 @@ fn epoll_del_of_one_dup_keeps_readiness_for_the_shared_host_socket() {
     let ev_d = LinuxEpollEvent {
         events: LINUX_EPOLLIN,
         _pad: 0,
-        data: 0xBBBB,
+        data: carrick_abi::EpollUserData::from_guest(0xBBBB),
     };
     memory.write_bytes(0x4060, ev_d.as_bytes()).unwrap();
     assert_eq!(
@@ -686,7 +686,7 @@ fn epoll_del_of_one_dup_keeps_readiness_for_the_shared_host_socket() {
         "DEL of the dup deafened the shared host socket (the TestFileListener hang)"
     );
     let ready_data = read_epoll_event(&memory, 0x4100).data;
-    assert_eq!(ready_data, 0xAAAA);
+    assert_eq!(ready_data.raw(), 0xAAAA);
 }
 
 #[cfg(target_os = "macos")]
