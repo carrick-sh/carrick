@@ -5416,4 +5416,226 @@ mod tests {
         );
         assert_eq!(FaultVerdict::CowSupplyUnselected(None).code(), 0x0b);
     }
+
+    fn dispatch_owner_fault_for_test<P: PreparedPageResolver, C: CowResolver>(
+        fault: FaultClass,
+        bind_carrier: bool,
+        with_root: bool,
+        hold_editor: bool,
+        mut resolver: P,
+        mut cow_resolver: C,
+    ) -> (Action, OwnerFaultSupplyOutcome, FaultVerdict) {
+        use crate::cow::test_support::{ROOT, VA};
+        use carrick_el1_abi::FrameGrantResidencyTable;
+        let mm = 77;
+        let spaces = published_space(mm, ROOT);
+        let roots = if with_root {
+            Some(admitted_root(&spaces, mm, &[(VA, 4096, 3)]))
+        } else {
+            None
+        };
+        let _held = if hold_editor {
+            let idx = spaces.find(mm).unwrap();
+            Some(
+                spaces
+                    .try_begin_edit_bounded(idx, mm, NonZeroU64::new(99).unwrap(), 1)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let resident_ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<FrameGrantResidencyTable>())
+        };
+        assert!(!resident_ptr.is_null());
+        let residency =
+            unsafe { std::boxed::Box::from_raw(resident_ptr.cast::<FrameGrantResidencyTable>()) };
+        let ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(!ptr.is_null());
+        let slots =
+            unsafe { std::boxed::Box::from_raw(ptr.cast::<carrick_el1_abi::MmPortalSlots>()) };
+        if bind_carrier {
+            assert!(slots.bind_carrier(NonZeroU64::new(9).unwrap()));
+        }
+        let supply = OwnerFaultSupply::new(&slots);
+        let task = CurrentTask::new();
+        task.mm.key.store(mm, Ordering::Release);
+        let action = dispatch_classified_fault(
+            0,
+            VA + 3,
+            fault,
+            &Counters::default(),
+            Some(&task),
+            SpaceAccess::source_free(&spaces),
+            FaultSupply::Owner(&supply),
+            Some(PreparedFaultPath::<_> {
+                residency: &residency,
+                resolver: &mut resolver,
+                roots: roots.as_deref(),
+                file_slots: None,
+            }),
+            &mut cow_resolver,
+        );
+        (action, supply.outcome(), supply.verdict())
+    }
+
+    struct FixedCow(CowResolution);
+    impl CowResolver for FixedCow {
+        fn resolve_cow(&mut self, _: u64, _: u64, _: u64) -> bool {
+            false
+        }
+        fn resolve_cow_outcome(&mut self, _: u64, _: u64, _: u64) -> CowResolution {
+            self.0
+        }
+    }
+
+    struct BadBackingWindow;
+    impl PreparedPageResolver for BadBackingWindow {
+        fn commit_prepared(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: LeafAccess,
+        ) -> Result<GuestPreparedCommit, GuestPreparedCommitError> {
+            Err(GuestPreparedCommitError::NotPrepared)
+        }
+        fn select_backing_window(
+            &mut self,
+            _: u64,
+            _: carrick_el1_abi::PortalGrantWindow,
+        ) -> Result<
+            carrick_el1_abi::PortalGrantWindow,
+            carrick_mmu_core::descriptor_refusal::DescriptorRefusal,
+        > {
+            Err(carrick_mmu_core::descriptor_refusal::DescriptorRefusal::BadRange)
+        }
+    }
+
+    #[test]
+    fn owner_cow_refused_access_declines_in_ring_instead_of_unselected_forward() {
+        for decline in [
+            carrick_el1_abi::CowDecline::NoWriteIntent,
+            carrick_el1_abi::CowDecline::NotCowArmed,
+        ] {
+            let (action, outcome, _) = dispatch_owner_fault_for_test(
+                FaultClass::WritePermission,
+                true,
+                true,
+                false,
+                NoopPreparedResolver,
+                FixedCow(CowResolution::Refused(Some(decline))),
+            );
+            assert_eq!(action, Action::Forward);
+            assert_eq!(
+                outcome,
+                OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access),
+                "CowDecline::{decline:?} must decline with SEGV_ACCERR"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_cow_refused_unmapped_reruns_instead_of_unselected_forward() {
+        let (action, outcome, _) = dispatch_owner_fault_for_test(
+            FaultClass::WritePermission,
+            true,
+            true,
+            false,
+            NoopPreparedResolver,
+            FixedCow(CowResolution::Refused(Some(
+                carrick_el1_abi::CowDecline::Unmapped,
+            ))),
+        );
+        assert_eq!(action, Action::Served);
+        assert_eq!(outcome, OwnerFaultSupplyOutcome::Unavailable);
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyCowRefused")]
+    fn owner_cow_refused_internal_is_a_broken_invariant() {
+        let _ = dispatch_owner_fault_for_test(
+            FaultClass::WritePermission,
+            true,
+            true,
+            false,
+            NoopPreparedResolver,
+            FixedCow(CowResolution::Refused(Some(
+                carrick_el1_abi::CowDecline::Refused,
+            ))),
+        );
+    }
+
+    #[test]
+    fn owner_protection_fault_allowed_by_root_reruns_instead_of_unselected_forward() {
+        let (action, _, _) = dispatch_owner_fault_for_test(
+            FaultClass::Protection(LeafAccess::Read),
+            true,
+            true,
+            false,
+            NoopPreparedResolver,
+            NoopCowResolver,
+        );
+        assert_eq!(action, Action::Served);
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyRootRefused")]
+    fn owner_root_unavailable_on_write_permission_is_a_broken_invariant() {
+        let _ = dispatch_owner_fault_for_test(
+            FaultClass::WritePermission,
+            true,
+            false,
+            false,
+            NoopPreparedResolver,
+            NoopCowResolver,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyNoWaitSource")]
+    fn owner_editor_busy_without_wait_is_a_broken_invariant() {
+        let _ = dispatch_owner_fault_for_test(
+            FaultClass::WritePermission,
+            true,
+            true,
+            true,
+            NoopPreparedResolver,
+            NoopCowResolver,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyWindow")]
+    fn owner_backing_window_refused_is_a_broken_invariant() {
+        let _ = dispatch_owner_fault_for_test(
+            FaultClass::Translation {
+                access: LeafAccess::Write,
+                grant_access: 3,
+            },
+            true,
+            true,
+            false,
+            BadBackingWindow,
+            NoopCowResolver,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyNoCarrier")]
+    fn owner_selection_unavailable_carrier_is_a_broken_invariant() {
+        let _ = dispatch_owner_fault_for_test(
+            FaultClass::Translation {
+                access: LeafAccess::Write,
+                grant_access: 3,
+            },
+            false,
+            true,
+            false,
+            NoopPreparedResolver,
+            NoopCowResolver,
+        );
+    }
 }
