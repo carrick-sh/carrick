@@ -25415,7 +25415,7 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
     use carrick_personality_linux::crossing::nr as sys;
     use carrick_test_support::GuestUserBuffer;
 
-    const PARENT_COOKIE: u64 = 0x2361_0000_0000_0001;
+    const PARENT_COOKIE: u64 = u64::MAX;
     const CHILD_COOKIE: u64 = 0x2361_0000_0000_0002;
     let (expect, _) = with_arm_process_host_dispatch(|call| {
         let expect = ArmExpect::new();
@@ -25484,6 +25484,11 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
                 [epoll, events.arg(), 4, 0, 0, 8],
             ),
             1,
+        );
+        assert_eq!(
+            u64::from_ne_bytes(events.as_bytes()[8..16].try_into().unwrap()),
+            PARENT_COOKIE,
+            "ring copyout must preserve every user-data bit"
         );
         expect.served(
             "the child's end shuts its writes",

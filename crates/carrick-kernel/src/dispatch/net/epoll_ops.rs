@@ -4888,6 +4888,19 @@ mod nested_epoll_readiness_tests {
             DispatchOutcome::Returned { value: 0 }
         );
 
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &kernel,
+                    SyscallRequest::new(22, SyscallArgs::from([epfd as u64, 0x1100, 1, 0, 0, 0])),
+                    &mut guest_mem,
+                    &reporter,
+                )
+                .unwrap(),
+            DispatchOutcome::Returned { value: 0 },
+            "closed host registrations must not leave a queued token"
+        );
+
         write_guest_epoll_event(&mut guest_mem, 0x1040, LINUX_EPOLLIN, tok_c);
         assert_eq!(
             dispatcher
