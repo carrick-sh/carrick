@@ -392,6 +392,37 @@ impl SoftCarrier {
             // retained binding; atomic publication precedes guest entry.
             unsafe { (*binding).tsc_hz.store(hz, Ordering::Release) };
         }
+        let frequency = NonZeroU64::new(hz)
+            .ok_or_else(|| fail("soft carrier counter frequency absent or zero"))?;
+        let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
+            carrick_el1_abi::ThreadExecutors::RingScheduled,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(
+                core::num::NonZeroU8::new(2).ok_or_else(|| fail("soft carrier CPU count"))?,
+            ),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(
+                core::num::NonZeroU32::new(2).ok_or_else(|| fail("soft carrier vCPU budget"))?,
+            ),
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        );
+        let zone = ram
+            .host_ptr(
+                META_GPA + carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
+                size_of::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>(),
+            )
+            .ok_or_else(|| fail("soft carrier capability zone backing"))?
+            .cast::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>();
+        // SAFETY: this stopped soft carrier owns the initialized zone.
+        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
+            return Err(fail(
+                "soft carrier capabilities already stamped before boot",
+            ));
+        }
+        let lifecycle = ram
+            .host_ptr(META_GPA, size_of::<carrick_el1_abi::ThreadLifecyclePage>())
+            .ok_or_else(|| fail("soft carrier lifecycle page backing"))?
+            .cast::<carrick_el1_abi::ThreadLifecyclePage>();
+        // SAFETY: this stopped carrier owns the initialized root lifecycle page.
+        unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         if hardware_interrupts {
             let apic0 = machine.context().lapic().apic_id();
             let apic1 = peer_machine.context().lapic().apic_id();
@@ -427,6 +458,19 @@ impl SoftCarrier {
     /// The ring image's entry point.
     pub fn entry(&self) -> u64 {
         self.entry
+    }
+
+    pub fn carrier_capabilities(
+        &self,
+    ) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
+        // SAFETY: this carrier retains its initialized zone until drop.
+        unsafe {
+            self.custody
+                .metadata::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>(
+                    carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
+                )
+        }
+        .carrier_capabilities()
     }
 
     /// Attach a custom [`carrick_softcpu_x86::TscClock`] to the root soft CPU.

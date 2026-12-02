@@ -395,6 +395,7 @@ pub fn initialize_bootstrap_descriptors(
 
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const META_GPA: u64 = carrick_core_abi::X86_CPL0_METADATA_GPA;
+pub use carrick_core_abi::X86_CPL0_ZONE_OFFSET;
 pub const META_LEN: u64 = 0x10_0000;
 pub const PRODUCTION_METADATA_GPA: u64 = META_GPA;
 /// Bootstrap metadata has separate backing beyond the reserved initial image.

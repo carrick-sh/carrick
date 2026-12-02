@@ -6,6 +6,13 @@
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+fn carrier_fatal(reason: carrick_el1_abi::EntryBindingFatalReason) -> ! {
+    #[cfg(target_os = "none")]
+    carrick_el1::substrate::sched::hw::fatal_entry_binding(reason);
+    #[cfg(not(target_os = "none"))]
+    carrick_fatal::carrick_fatal!("el1::carrier_capabilities", "{reason:?}")
+}
+
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     ".global CARRICK_EL1_IMAGE_CAPACITY",
@@ -89,24 +96,15 @@ pub unsafe extern "C" fn carrick_el1_syscall(
         let zone =
             unsafe { &*(carrick_el1_abi::EL1_ZONE_BASE as *const carrick_el1_abi::ZoneTables) };
         let capabilities = zone.carrier_capabilities().unwrap_or_else(|| {
-            carrick_fatal::carrick_fatal!(
-                "el1::carrier_capabilities",
-                "carrier capabilities missing before EL1 entry"
-            )
+            carrier_fatal(carrick_el1_abi::EntryBindingFatalReason::CarrierCapabilitiesMissing)
         });
         let frequency =
             carrick_guest_arch::InterruptBackend::frequency(&mut carrick_el1::isa::signal_clock())
                 .unwrap_or_else(|_| {
-                    carrick_fatal::carrick_fatal!(
-                        "el1::carrier_capabilities",
-                        "carrier counter frequency missing at EL1 entry"
-                    )
+                    carrier_fatal(carrick_el1_abi::EntryBindingFatalReason::CounterFrequencyMissing)
                 });
         if frequency != capabilities.counter_frequency() {
-            carrick_fatal::carrick_fatal!(
-                "el1::carrier_capabilities",
-                "carrier counter frequency mismatch at EL1 entry"
-            );
+            carrier_fatal(carrick_el1_abi::EntryBindingFatalReason::CounterFrequencyMismatch);
         }
         if zone.counter_frequency().is_none() {
             zone.publish_counter_frequency(frequency);

@@ -209,6 +209,9 @@ pub enum EntryBindingFatalReason {
     /// `carrick_core_abi::service::refusal::BrokenReason`); the fault was not
     /// forwarded for the host to answer with `SIGSEGV`.
     FaultSupplyBroken = 202,
+    CarrierCapabilitiesMissing = 203,
+    CounterFrequencyMissing = 204,
+    CounterFrequencyMismatch = 205,
 }
 impl EntryBindingFatalReason {
     pub const fn from_raw(raw: u64) -> Option<Self> {
@@ -390,6 +393,9 @@ impl EntryBindingFatalReason {
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
             202 => Some(Self::FaultSupplyBroken),
+            203 => Some(Self::CarrierCapabilitiesMissing),
+            204 => Some(Self::CounterFrequencyMissing),
+            205 => Some(Self::CounterFrequencyMismatch),
 
             _ => None,
         }
@@ -1161,7 +1167,10 @@ mod tests {
             observed.claim = claim;
             observed.claim_after = claim;
             // Every named reason, the longest included, and an unknown one.
-            for reason in (1..=48).chain(60..=183).chain([200, 201, 202, u64::MAX]) {
+            for reason in (1..=48)
+                .chain(60..=185)
+                .chain([200, 201, 202, 203, 204, 205, u64::MAX])
+            {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
                 assert!(

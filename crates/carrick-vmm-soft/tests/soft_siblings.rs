@@ -40,6 +40,30 @@ const EXIT_SEVEN: &[u8] = &[
 ];
 
 #[test]
+fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
+    let carrier = SoftCarrier::boot(
+        inventory(),
+        SoftBootImage {
+            elf: FIXTURE,
+            programs: [EXIT_SEVEN, EXIT_SEVEN],
+            initial_extent_bytes: None,
+            fixture_image: true,
+            ipc: None,
+        },
+        FIXTURE_MAX_BLOCKS,
+    )
+    .expect("soft CPL0 boot");
+    let facts = carrier.carrier_capabilities().expect("one boot stamp");
+    assert_eq!(
+        facts.executors(),
+        carrick_el1_abi::ThreadExecutors::RingScheduled
+    );
+    assert_eq!(facts.cpu_count().get().get(), 2);
+    assert_eq!(facts.vcpu_budget().get().get(), 2);
+    assert_ne!(facts.counter_frequency().raw().get(), 0);
+}
+
+#[test]
 fn two_views_one_host_write_retranslates_both() {
     let program = [0xb8, 7, 0, 0, 0, 0xe7, 0x80, 0xeb, 0xf7];
     let mut carrier = SoftCarrier::boot(
