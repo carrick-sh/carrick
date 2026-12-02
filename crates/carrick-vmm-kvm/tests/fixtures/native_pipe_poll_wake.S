@@ -163,15 +163,6 @@ single_pselect_poller:
     syscall
     test %eax, %eax
     jnz fail_pipe
-    /* The packed x86 event has its token at offset 4. MOD must replace ADD. */
-    mov %r13d, %edi
-    mov $3, %esi                   /* EPOLL_CTL_MOD */
-    mov fds(%rip), %edx
-    lea interest_mod(%rip), %r10
-    mov $233, %eax
-    syscall
-    test %eax, %eax
-    jnz fail_pipe
 #endif
 #ifdef USE_PSELECT
     /* First call sees an already readable pipe. */
@@ -310,6 +301,30 @@ poller:
     cmp $1, %rax
     jne fail_result
 #ifdef USE_EPOLL
+    cmpl $1, epoll_event(%rip)
+    jne fail_revents
+    movabs $0x800000017ffffffe, %rdx
+    cmpq %rdx, epoll_event+4(%rip)
+    jne fail_revents
+    /* The first guest WAIT returned ADD's packed token. Replace it now. */
+    mov %r13d, %edi
+    mov $3, %esi                   /* EPOLL_CTL_MOD */
+    mov fds(%rip), %edx
+    lea interest_mod(%rip), %r10
+    mov $233, %eax
+    syscall
+    test %eax, %eax
+    jnz fail_pipe
+    mov %r13d, %edi
+    lea epoll_event(%rip), %rsi
+    mov $1, %edx
+    xor %r10d, %r10d               /* level readiness, no timeout */
+    xor %r8d, %r8d
+    mov $8, %r9d
+    mov $281, %eax                 /* epoll_pwait */
+    syscall
+    cmp $1, %rax
+    jne fail_result
     cmpl $1, epoll_event(%rip)
     jne fail_revents
     movabs $0x923456789abcdef0, %rdx
