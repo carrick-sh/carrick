@@ -1,3 +1,13 @@
+# #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
+# on maintenance_root, and Cpl0HostCustody::service_run_failure walks
+# maintenance_root to decode the NativeRunFailure report instead of refusing
+# it as an unregistered CR3. Every other physical crossing port and every
+# unregistered CR3 stays refused. Witnesses in carrick-x86-cpl0-host:
+# carrier_cpu::tests::maintenance_root_run_failure_does_not_require_a_task_root,
+# carrier_cpu::tests::maintenance_root_cannot_authenticate_other_physical_crossings
+# and cpl0_boot::tests::service_run_failure_decodes_maintenance_root_report.
+# Only the failure report's decoding changes; this contract's guest semantics,
+# bindings and work budgets are unchanged.
 schema_version = 1
 id = "kernel.x86.ring-syscall-exits"
 title = "A syscall the x86 CPL0 ring serves costs the host no VM exit"
