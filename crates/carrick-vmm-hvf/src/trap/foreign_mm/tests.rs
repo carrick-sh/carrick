@@ -10351,7 +10351,7 @@ fn full_vm_materializer_stamps_fresh_owner_before_alias_mapping_and_inventory() 
         ))
         .expect("owned reusable mapping registers its exact owner");
     let alias = full_vm
-        .find(concat!("let alias = Alias", "Backing {"))
+        .find(concat!("let alias = Alias", "Backing::from_parts("))
         .expect("full-VM alias construction");
     let mapped = full_vm
         .find(concat!("mapped.insert(HvfMapped", "Region {"))
