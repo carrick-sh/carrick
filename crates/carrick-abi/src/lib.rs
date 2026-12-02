@@ -3851,7 +3851,7 @@ pub const LINUX_CLONE_SIGHAND: u64 = 0x0000_0800;
 /// Deliberately NOT part of `THREAD_MASK`.
 pub const LINUX_CLONE_VFORK: u64 = 0x0000_4000;
 pub const LINUX_CLONE_PARENT: u64 = 0x0000_8000;
-pub const LINUX_CLONE_THREAD: u64 = 0x0001_0000;
+// `LINUX_CLONE_THREAD` is re-exported from `carrick_syscall_abi`.
 pub const LINUX_CLONE_SETTLS: u64 = 0x0008_0000;
 pub const LINUX_CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 pub const LINUX_CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;

@@ -282,8 +282,40 @@ pub mod nr {
     pub const WAIT4: CanonicalNr = CanonicalNr(260);
     pub const WAITID: CanonicalNr = CanonicalNr(95);
     pub const PPOLL: CanonicalNr = CanonicalNr(73);
+    pub const SIGNALFD4: CanonicalNr = CanonicalNr(74);
+    pub const TIMERFD_CREATE: CanonicalNr = CanonicalNr(85);
+    pub const TIMERFD_SETTIME: CanonicalNr = CanonicalNr(86);
+    pub const TIMERFD_GETTIME: CanonicalNr = CanonicalNr(87);
+    pub const GETITIMER: CanonicalNr = CanonicalNr(102);
+    pub const TIMER_CREATE: CanonicalNr = CanonicalNr(107);
+    pub const TIMER_GETTIME: CanonicalNr = CanonicalNr(108);
+    pub const TIMER_GETOVERRUN: CanonicalNr = CanonicalNr(109);
+    pub const TIMER_SETTIME: CanonicalNr = CanonicalNr(110);
+    pub const TIMER_DELETE: CanonicalNr = CanonicalNr(111);
+    pub const KILL: CanonicalNr = CanonicalNr(129);
+    pub const TKILL: CanonicalNr = CanonicalNr(130);
+    pub const TGKILL: CanonicalNr = CanonicalNr(131);
+    pub const SIGALTSTACK: CanonicalNr = CanonicalNr(132);
+    pub const RT_SIGSUSPEND: CanonicalNr = CanonicalNr(133);
+    pub const RT_SIGACTION: CanonicalNr = CanonicalNr(134);
+    pub const RT_SIGPENDING: CanonicalNr = CanonicalNr(136);
+    pub const RT_SIGTIMEDWAIT: CanonicalNr = CanonicalNr(137);
+    pub const RT_SIGQUEUEINFO: CanonicalNr = CanonicalNr(138);
+    pub const RT_SIGRETURN: CanonicalNr = CanonicalNr(139);
+    pub const CLONE: CanonicalNr = CanonicalNr(220);
+    pub const EXECVE: CanonicalNr = CanonicalNr(221);
+    pub const RT_TGSIGQUEUEINFO: CanonicalNr = CanonicalNr(240);
     pub const PRLIMIT64: CanonicalNr = CanonicalNr(261);
+    pub const EXECVEAT: CanonicalNr = CanonicalNr(281);
+    pub const TIMER_GETTIME64: CanonicalNr = CanonicalNr(408);
+    pub const TIMER_SETTIME64: CanonicalNr = CanonicalNr(409);
+    pub const TIMERFD_GETTIME64: CanonicalNr = CanonicalNr(410);
+    pub const TIMERFD_SETTIME64: CanonicalNr = CanonicalNr(411);
+    pub const PIDFD_SEND_SIGNAL: CanonicalNr = CanonicalNr(424);
+    pub const CLONE3: CanonicalNr = CanonicalNr(435);
 }
+
+pub const LINUX_CLONE_THREAD: u64 = 0x0001_0000;
 
 #[repr(C, packed)]
 #[derive(

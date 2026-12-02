@@ -54,13 +54,36 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
     )
     .expect("soft CPL0 boot");
     let facts = carrier.carrier_capabilities().expect("one boot stamp");
-    assert_eq!(
-        facts.executors(),
-        carrick_el1_abi::ThreadExecutors::RingScheduled
-    );
-    assert_eq!(facts.cpu_count().get().get(), 2);
-    assert_eq!(facts.vcpu_budget().get().get(), 2);
-    assert_ne!(facts.counter_frequency().raw().get(), 0);
+    {
+        use carrick_guest_arch::carrier_capabilities::{
+            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
+            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
+            SignalDelivery, TimerDelivery,
+        };
+        assert_eq!(
+            facts.executors(),
+            carrick_el1_abi::ThreadExecutors::RingScheduled
+        );
+        assert_eq!(facts.cpu_count().get().get(), 2);
+        assert_eq!(facts.vcpu_budget().get().get(), 2);
+        assert_ne!(facts.counter_frequency().raw().get(), 0);
+        assert_eq!(facts.process_fork(), ProcessFork::Native);
+        assert_eq!(facts.exec_venue(), ExecVenue::NativeSuccessor);
+        assert_eq!(facts.signal_delivery(), SignalDelivery::Full);
+        assert_eq!(facts.timer_delivery(), TimerDelivery::Full);
+        assert_eq!(facts.job_control(), JobControl::Served);
+        assert_eq!(facts.cow_supply(), CowSupply::HostOnly);
+        assert_eq!(facts.private_file_venue(), PrivateFileVenue::HostEager);
+        assert_eq!(facts.host_file_venue(), HostFileVenue::RingService);
+        assert_eq!(
+            facts.owed_work_boundary(),
+            OwedWorkBoundary::ContinuationBoundary
+        );
+        assert_eq!(facts.ring_records(), RingRecords::Accepted);
+        assert_eq!(facts.shared_futex_location(), SharedFutexLocation::Host);
+        assert_eq!(facts.fork_ram_strategy(), ForkRamStrategy::Cow);
+        assert_eq!(facts.owner_copy_reach(), OwnerCopyReach::All);
+    }
 }
 
 #[test]

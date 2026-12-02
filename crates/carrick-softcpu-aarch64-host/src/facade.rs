@@ -102,14 +102,31 @@ pub fn soft_carrier_capabilities()
     let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
         TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
     })?;
-    Ok(
-        carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
-            carrick_el1_abi::ThreadExecutors::RootOnly,
-            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
-            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
-            carrick_guest_arch::CounterFrequency::new(frequency),
-        ),
-    )
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        TimerDelivery, VcpuBudget,
+    };
+    Ok(CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors: carrick_el1_abi::ThreadExecutors::RootOnly,
+        cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+        counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
+        process_fork: ProcessFork::Refused,
+        exec_venue: ExecVenue::Refused,
+        signal_delivery: SignalDelivery::DefaultActionOnly,
+        timer_delivery: TimerDelivery::Refused,
+        job_control: JobControl::Refused,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        host_file_venue: HostFileVenue::Refused,
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Unrouted,
+        shared_futex_location: SharedFutexLocation::Host,
+        fork_ram_strategy: ForkRamStrategy::EagerCopy,
+        owner_copy_reach: OwnerCopyReach::PortalAdmitted,
+    }))
 }
 
 /// Stamp the soft carrier's `CarrierCapabilities` and matching `CNTFRQ_EL0`

@@ -2018,13 +2018,48 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     // SAFETY: this test owns the live engine and its retained zone mapping.
     let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
     let capabilities = zone.carrier_capabilities().expect("boot stamp");
-    assert_eq!(
-        capabilities.executors(),
-        carrick_el1_abi::ThreadExecutors::RootOnly
-    );
-    assert_eq!(capabilities.cpu_count().get().get(), 1);
-    assert_eq!(capabilities.vcpu_budget().get().get(), 1);
-    assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
+    {
+        use carrick_guest_arch::carrier_capabilities::{
+            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
+            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
+            SignalDelivery, TimerDelivery,
+        };
+        assert_eq!(
+            capabilities.executors(),
+            carrick_el1_abi::ThreadExecutors::RootOnly
+        );
+        assert_eq!(capabilities.cpu_count().get().get(), 1);
+        assert_eq!(capabilities.vcpu_budget().get().get(), 1);
+        assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
+        assert_eq!(capabilities.process_fork(), ProcessFork::Refused);
+        assert_eq!(capabilities.exec_venue(), ExecVenue::Refused);
+        assert_eq!(
+            capabilities.signal_delivery(),
+            SignalDelivery::DefaultActionOnly
+        );
+        assert_eq!(capabilities.timer_delivery(), TimerDelivery::Refused);
+        assert_eq!(capabilities.job_control(), JobControl::Refused);
+        assert_eq!(capabilities.cow_supply(), CowSupply::HostOnly);
+        assert_eq!(
+            capabilities.private_file_venue(),
+            PrivateFileVenue::HostEager
+        );
+        assert_eq!(capabilities.host_file_venue(), HostFileVenue::Refused);
+        assert_eq!(
+            capabilities.owed_work_boundary(),
+            OwedWorkBoundary::ForwardOriginal
+        );
+        assert_eq!(capabilities.ring_records(), RingRecords::Unrouted);
+        assert_eq!(
+            capabilities.shared_futex_location(),
+            SharedFutexLocation::Host
+        );
+        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::EagerCopy);
+        assert_eq!(
+            capabilities.owner_copy_reach(),
+            OwnerCopyReach::PortalAdmitted
+        );
+    }
     assert!(!zone.publish_carrier_capabilities(capabilities));
     // This x86-host test executor stops at the first EL1 instruction outside
     // its small instruction set. Reaching that stop proves the shared engine

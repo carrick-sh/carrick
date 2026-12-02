@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod abi;
 pub mod arch_prctl;
+pub mod capability_refusal;
 pub mod crossing;
 pub mod dispatch;
 pub mod entry;

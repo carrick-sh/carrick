@@ -188,13 +188,42 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
     let capabilities = carrier
         .carrier_capabilities()
         .expect("one carrier-wide record stamped before boot");
-    assert_eq!(
-        capabilities.executors(),
-        carrick_el1_abi::ThreadExecutors::RingScheduled
-    );
-    assert_eq!(capabilities.cpu_count().get().get(), 2);
-    assert_eq!(capabilities.vcpu_budget().get().get(), 2);
-    assert_ne!(capabilities.counter_frequency().raw().get(), 0);
+    {
+        use carrick_core_abi::carrier_capabilities::{
+            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
+            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
+            SignalDelivery, TimerDelivery,
+        };
+        assert_eq!(
+            capabilities.executors(),
+            carrick_el1_abi::ThreadExecutors::RingScheduled
+        );
+        assert_eq!(capabilities.cpu_count().get().get(), 2);
+        assert_eq!(capabilities.vcpu_budget().get().get(), 2);
+        assert_ne!(capabilities.counter_frequency().raw().get(), 0);
+        assert_eq!(capabilities.process_fork(), ProcessFork::Native);
+        assert_eq!(capabilities.exec_venue(), ExecVenue::NativeSuccessor);
+        assert_eq!(capabilities.signal_delivery(), SignalDelivery::Full);
+        assert_eq!(capabilities.timer_delivery(), TimerDelivery::Full);
+        assert_eq!(capabilities.job_control(), JobControl::Served);
+        assert_eq!(capabilities.cow_supply(), CowSupply::HostOnly);
+        assert_eq!(
+            capabilities.private_file_venue(),
+            PrivateFileVenue::HostEager
+        );
+        assert_eq!(capabilities.host_file_venue(), HostFileVenue::RingService);
+        assert_eq!(
+            capabilities.owed_work_boundary(),
+            OwedWorkBoundary::ContinuationBoundary
+        );
+        assert_eq!(capabilities.ring_records(), RingRecords::Accepted);
+        assert_eq!(
+            capabilities.shared_futex_location(),
+            SharedFutexLocation::Direct
+        );
+        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::Cow);
+        assert_eq!(capabilities.owner_copy_reach(), OwnerCopyReach::All);
+    }
 }
 
 #[test]

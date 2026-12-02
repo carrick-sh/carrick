@@ -516,12 +516,33 @@ pub fn bring_up_with_cpu_count(
             .map_err(|_| TrapError::Hypervisor("carrier vCPU budget exceeds ABI".into()))?,
     )
     .ok_or_else(|| TrapError::Hypervisor("carrier vCPU budget is zero".into()))?;
-    let capabilities = carrick_core_abi::carrier_capabilities::CarrierCapabilities::new(
-        carrick_el1_abi::ThreadExecutors::Siblings,
-        carrick_core_abi::carrier_capabilities::CpuCount::new(cpu_count),
-        carrick_core_abi::carrier_capabilities::VcpuBudget::new(vcpu_budget),
-        carrick_guest_arch::CounterFrequency::new(frequency),
-    );
+    let capabilities = {
+        use carrick_core_abi::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+            ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+            PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+            TimerDelivery, VcpuBudget,
+        };
+        CarrierCapabilities::new(CarrierCapabilitiesInit {
+            executors: carrick_el1_abi::ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(cpu_count),
+            vcpu_budget: VcpuBudget::new(vcpu_budget),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::GuestGrant,
+            private_file_venue: PrivateFileVenue::OwnerGrant,
+            host_file_venue: HostFileVenue::RingService,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+            shared_futex_location: SharedFutexLocation::Direct,
+            fork_ram_strategy: ForkRamStrategy::EagerCopy,
+            owner_copy_reach: OwnerCopyReach::All,
+        })
+    };
     publish_el1_carrier_capabilities(&state, image, capabilities)?;
     if image
         .regions()
