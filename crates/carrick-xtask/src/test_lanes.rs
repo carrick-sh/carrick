@@ -1197,15 +1197,22 @@ fn load_platform_closure(
                 .args(["--locked", "tree", "--target", triple, "-p", "carrick-cli"])
                 .args(extra_args)
                 .args(["--prefix", "none"]);
-            if let Ok(out) = tree.output()
-                && out.status.success()
-            {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if let Some(pkg) = line.split_whitespace().next()
-                        && pkg.starts_with("carrick-")
-                    {
-                        closure.insert(pkg.to_owned());
-                    }
+            let out = tree.output().map_err(|source| TestLanesError::Io {
+                path: PathBuf::from("cargo"),
+                source,
+            })?;
+            if !out.status.success() {
+                return Err(TestLanesError::Check(format!(
+                    "cargo tree for {triple} failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(pkg) = line.split_whitespace().next()
+                    && pkg.starts_with("carrick-")
+                {
+                    closure.insert(pkg.to_owned());
                 }
             }
         }
@@ -2324,6 +2331,87 @@ docker = "pending oracle"
         assert!(
             !after_msg.contains("multi-bin: has"),
             "expected multi-bin unit coverage to pass once --bin alpha is added, got:\n{after_msg}"
+        );
+    }
+
+    #[test]
+    fn check_run_includes_linux_platform_units_from_a_macos_style_closure() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let cli = root.join("crates/carrick-cli");
+        let linux = root.join("crates/carrick-host-linux");
+        std::fs::create_dir_all(cli.join("src")).unwrap();
+        std::fs::create_dir_all(linux.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/carrick-cli\", \"crates/carrick-host-linux\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cli.join("Cargo.toml"),
+            "[package]\nname = \"carrick-cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [features]\nsyscall-shim = []\nplatform-linux = []\n\
+             [target.'cfg(target_os = \"linux\")'.dependencies]\ncarrick-host-linux = { path = \"../carrick-host-linux\" }\n",
+        )
+        .unwrap();
+        std::fs::write(cli.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            linux.join("Cargo.toml"),
+            "[package]\nname = \"carrick-host-linux\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(linux.join("src/lib.rs"), "#[test]\nfn linux_unit() {}\n").unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "jobs: {}\n").unwrap();
+        // This is the macOS shape: the host's `_platform_crates` reports only
+        // carrick-cli, while the Linux CI lane still tests its Linux closure.
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
+             test:\n    x test-lanes args --lane host\n\n\
+             test-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        let lock = std::process::Command::new("cargo")
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            lock.status.success(),
+            "generate fixture lockfile: {}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let mut out = Vec::new();
+        run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect("Linux platform unit tests are covered by the Linux CI closure");
+
+        std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("failed target discovery must not silently skip a CI closure");
+        assert!(
+            err.to_string()
+                .contains("cargo tree for x86_64-unknown-linux-gnu failed"),
+            "{err}"
         );
     }
 
