@@ -3098,3 +3098,61 @@ fn soft_hvc4_kick_boundary_returns_to_the_runner() {
     assert_eq!(result, Ok(None));
     assert_eq!(pc, KICK_EL0_PC);
 }
+
+/// Run the shared engine's `next_syscall` on its own thread and return its
+/// error. The bound only decides a failure: a fatal EL1 exit returns at once.
+fn next_syscall_error(mut engine: SoftAarch64Engine<TerminatorExecutor>) -> TrapError {
+    use carrick_hal::SyscallTrap as _;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(engine.next_syscall().map(|_| ()));
+        engine
+    });
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("a fatal EL1 exit must end the run, never spin")
+        .expect_err("a fatal EL1 exit must not return a syscall")
+}
+
+/// #3506: an `hvc #4` boundary whose SPSR_EL1 does not name EL0 is broken
+/// EL1 state, not a kick: the soft carrier refuses it by name instead of
+/// resuming EL1 state as if it were the interrupted guest.
+#[test]
+fn soft_hvc4_kick_boundary_with_a_non_el0_spsr_fails_closed() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    engine.vcpu_mut().set_reg(Reg::SpsrEl1, 0x3c5).unwrap();
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(&error, TrapError::Hypervisor(reason)
+            if reason.contains("hvc #4 kick boundary with a non-EL0 SPSR_EL1 0x3c5")),
+        "got {error:?}"
+    );
+}
+
+/// #3506: the EL1 vector's fail-closed `hvc #3` and an unallocated HVC
+/// immediate end the run with a named fatal through the production engine
+/// loop; neither is serviced as a kick or re-entered.
+#[test]
+fn soft_fatal_and_unallocated_el1_hvcs_end_the_run_by_name() {
+    let _carrier_lock = lock_soft_carrier_test();
+    const A64_HVC_FAULT: u32 = 0xd400_0062;
+    const A64_HVC_UNALLOCATED: u32 = 0xd400_ffe2; // hvc #0x7ff
+
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_FAULT], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(error, TrapError::UnexpectedException { .. }),
+        "hvc #3: got {error:?}"
+    );
+
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_UNALLOCATED], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(&error, TrapError::UnexpectedExit { reason }
+            if reason.contains("unallocated HVC #2047")),
+        "hvc #0x7ff: got {error:?}"
+    );
+}
