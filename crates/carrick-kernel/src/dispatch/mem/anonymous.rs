@@ -2561,12 +2561,28 @@ impl MemView<'_> {
         };
         // Linux shrinks before it asks for one mapping (#3171, the native
         // oracle on #3165): a shrink, or a same-size call, needs only a
-        // mapping at `old_address`. Decide the venue from the root's own
-        // mappings rather than `layout.mmap_base..+mmap_size`, because a
-        // high-VA root reservation (`PLACED_OUTSIDE_LAYOUT`) lives outside
-        // that window (#3294).
+        // mapping at `old_address`, so only that page decides the venue.
+        // High-VA root reservations (`PLACED_OUTSIDE_LAYOUT`) live outside
+        // `layout.mmap_base..+mmap_size` and are root-owned too (#3294),
+        // whereas heap (`brk`) mappings stay host-served (`Ok(None)`).
         let shrinks = !move_fixed && !dontunmap && new_size <= old_size;
+        let decided = if shrinks {
+            old_size.min(LINUX_PAGE_SIZE)
+        } else {
+            old_size
+        };
+        let in_mmap_layout = range_within(old_address, decided, layout.mmap_base, layout.mmap_size);
         let mappings = MemState::root_mappings(root, old_address, old_end);
+        let has_external_root = !in_mmap_layout
+            && mappings.iter().any(|mapping| {
+                mapping.anonymous
+                    && mapping
+                        .flags
+                        .contains(ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT)
+            });
+        if !in_mmap_layout && !has_external_root {
+            return Ok(None);
+        }
         // A retained private file node is root-editable too: the root moves
         // it with its source offset, and no host row describes it (#1124).
         let retained_file =
