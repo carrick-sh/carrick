@@ -1,0 +1,23 @@
+schema = "carrick.conformance-exemption.v1"
+base = "2deb4faa79b1c42c43a4b4be3203df2da9f2eab7"
+head = "6501656e6f7d26ac8832116336950a77d5836298"
+contracts = [
+  "kernel.el1.anonymous-reservations",
+  "kernel.el1.elastic-frame-extents",
+  "kernel.el1.mm-exclusive-owner",
+  "kernel.mm.address-space-occupancy",
+  "kernel.mm.private-file-fixed-replacement",
+  "kernel.native.entropy",
+  "kernel.native.host-file-venue",
+  "kernel.vcpu.shutdown-entry",
+  "kernel.x86.file-region",
+  "kernel.x86.ring-syscall-exits",
+  "process.exec.native-exe-link",
+  "x86.mm.initial-image",
+]
+paths = [
+  "crates/carrick-x86-cpl0-host/src/carrier_cpu.rs",
+  "crates/carrick-x86-cpl0-host/src/cpl0_anonymous.rs",
+  "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs",
+]
+rationale = "PR #3473 (#3389) admits NATIVE_RUN_FAILURE_PORT on maintenance_root in CarrierCpu::run_loaded and Cpl0HostCustody::service_run_failure so a NativeRunFailure raised on maintenance_root is decoded instead of rejected as an unregistered CR3. All other physical crossing ports and unregistered CR3s remain refused, verified by maintenance_root_run_failure_does_not_require_a_task_root, maintenance_root_cannot_authenticate_other_physical_crossings, and service_run_failure_decodes_maintenance_root_report in carrick-x86-cpl0-host."
