@@ -6956,8 +6956,8 @@ mod host_tests {
             assert_eq!(zone.record(record).handback(), Some(kind));
         }
 
-        // Control 1: `Woken` WITH an installed object operation still resets
-        // to `Handback::Resumed` (only `Signal` and `Timeout` are preserved).
+        // Control 1: `Woken` WITH an installed object operation is delivered
+        // and consumed at switch-in; preemption leaves it `Resumed`.
         {
             let zone = fixture(true);
             let woken_op = allocate(&zone, 503);
@@ -7003,9 +7003,12 @@ mod host_tests {
                 zone.place_native_handback(woken_ref, &OwedPasses::new())
                     .is_some()
             );
-            assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(woken_op));
-            assert!(zone.record(woken_op).has_object_operation());
             assert_eq!(zone.record(woken_op).handback(), Some(Handback::Woken));
+            let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+            assert_eq!(selected.record, woken_op);
+            assert!(selected.result.is_some(), "Woken result must be delivered");
+            assert!(zone.record(woken_op).has_object_operation());
+            assert_eq!(zone.record(woken_op).handback(), Some(Handback::Resumed));
             assert!(
                 zone.requeue_preempted(SLOT, woken_op, &OwedPasses::new())
                     .is_queued()
@@ -7013,12 +7016,12 @@ mod host_tests {
             assert_eq!(
                 zone.record(woken_op).handback(),
                 Some(Handback::Resumed),
-                "requeue_preempted must still clear Woken to Resumed even with an object op installed"
+                "requeue_preempted must not restore a consumed Woken handback"
             );
         }
 
         // Control 2: a plain `Woken` handback without an installed object
-        // operation still resets to `Handback::Resumed` on `requeue_preempted`.
+        // operation is likewise consumed before preemption.
         let zone = fixture(true);
         let plain = allocate(&zone, 502);
         let bucket = ZoneTables::bucket_of(1, 0x2000);
@@ -7044,7 +7047,10 @@ mod host_tests {
         );
         assert!(zone.place_from_host(plain, &OwedPasses::new()).is_some());
         assert_eq!(zone.record(plain).handback(), Some(Handback::Woken));
-        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(plain));
+        let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+        assert_eq!(selected.record, plain);
+        assert!(selected.result.is_some(), "Woken result must be delivered");
+        assert_eq!(zone.record(plain).handback(), Some(Handback::Resumed));
         assert!(
             zone.requeue_preempted(SLOT, plain, &OwedPasses::new())
                 .is_queued()
