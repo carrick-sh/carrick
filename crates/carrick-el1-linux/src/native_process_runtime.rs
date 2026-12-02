@@ -10938,7 +10938,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         })
     }
     fn interrupt_pending_wait(&mut self) -> bool {
-        let pending = self.signal_interrupts_current();
+        // A closing group's exit request (`exit_group` or a fatal signal's
+        // group exit) queues no signal on sibling members; if the close sweep
+        // ran before this member enrolled on its object queue, this post-
+        // enrollment probe is the only path that cancels the park (#2990,
+        // #3081).
+        let pending = self.signal_interrupts_current() || self.terminal_exit_requested();
         if pending
             && matches!(
                 self.source.zone.record(self.record.id).claim(),
