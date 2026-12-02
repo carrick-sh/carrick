@@ -8244,8 +8244,6 @@ mod initial_reply_tests {
 
 #[derive(::core::fmt::Debug)]
 pub struct LifecycleObservation {
-    /// Executor mode read from the lifecycle page after the real boot.
-    pub thread_executors: carrick_el1_abi::ThreadExecutors,
     pub births: u64,
     pub retirements: u64,
     pub wakes: u64,
