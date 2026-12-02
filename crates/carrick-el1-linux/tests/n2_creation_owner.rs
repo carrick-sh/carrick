@@ -50,6 +50,7 @@ struct Venue {
 impl Venue {
     fn new(tid: u32) -> Self {
         let page = ThreadLifecyclePage::new();
+        page.publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
         for index in 0..THREAD_POOL_ENTRIES {
             page.stock(
                 index,
