@@ -24708,7 +24708,7 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
     use carrick_personality_linux::dispatch::CompletionRoute;
     use carrick_test_support::GuestUserBuffer;
 
-    const SOCKET_COOKIE: u64 = 0x1671_0000_0000_00a1;
+    const SOCKET_COOKIE: u64 = u64::MAX;
     let (mismatches, _) = with_arm_process_host_dispatch(|call| {
         let mismatches = std::cell::RefCell::new(Vec::new());
         let expect = |what: &str, got: (CompletionRoute, i64), want: i64| {
