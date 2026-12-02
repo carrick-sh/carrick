@@ -2409,14 +2409,20 @@ pub(crate) fn handoff_last_reference(lease: crate::kernel::objects::FileDescript
         drop(owned_recall::handoff(lease, false));
         return;
     }
-    owned_recall::with_open_aperture(|| handoff_open_reference(lease));
+    // A terminal open may release another file description while settling.
+    // Its last-reference destructor can enter this same aperture gate, so the
+    // receipt leaves the gate before it is dropped.
+    drop(owned_recall::with_open_aperture(|| {
+        handoff_open_reference(lease)
+    }));
 }
 
-fn handoff_open_reference(lease: crate::kernel::objects::FileDescriptionFdLease) {
+fn handoff_open_reference(
+    lease: crate::kernel::objects::FileDescriptionFdLease,
+) -> Option<OpenReleaseAfterAperture> {
     // Revalidate after taking the aperture gate: teardown may have won first.
     let Some(key) = lease.description().open_reference() else {
-        drop(owned_recall::handoff(lease, false));
-        return;
+        return Some(owned_recall::handoff_or_return(lease, false));
     };
     let region = get_el1_region_host_ptr();
     assert_ne!(region, 0, "shared open lifetime retains its aperture");
@@ -2437,13 +2443,19 @@ fn handoff_open_reference(lease: crate::kernel::objects::FileDescriptionFdLease)
     // Withdraw only host-published views, preserving counted ring duplicates.
     fd_map_clear_handle(region, key.handle);
     if terminal {
-        settle_open_release(region, key.handle);
+        settle_open_release(region, key.handle)
     } else {
         owned_recall::arm_open_releases();
+        None
     }
 }
 
-fn settle_open_release(region: usize, handle: u32) {
+/// A completed job can release a different description's final reference.
+/// The returned custody is dropped only after APERTURE_DRAIN is unlocked.
+type OpenReleaseAfterAperture =
+    Result<Arc<owned_recall::RecallJob>, crate::kernel::objects::FileDescriptionFdLease>;
+
+fn settle_open_release(region: usize, handle: u32) -> Option<OpenReleaseAfterAperture> {
     let record = open_file_object(region, handle);
     let key = OpenReferenceKey {
         handle,
@@ -2453,10 +2465,10 @@ fn settle_open_release(region: usize, handle: u32) {
         let mut slots = ALLOCATED_OPEN_FILES.lock();
         let slot = &mut slots[handle as usize - 1];
         if !slot.allocated || !record.lifetime.is_terminal(key.incarnation) {
-            return;
+            return None;
         }
         if !matches!(slot.cleanup, OpenCleanup::Closing(_)) {
-            return;
+            return None;
         }
         match std::mem::replace(&mut slot.cleanup, OpenCleanup::Settling) {
             OpenCleanup::Closing(lease) => lease,
@@ -2468,11 +2480,11 @@ fn settle_open_release(region: usize, handle: u32) {
         hook();
     }
     lease.description().retire_open_reference(key);
-    if lease.description().delegation_handle() != 0 {
-        drop(owned_recall::handoff(lease, false));
+    let retired = if lease.description().delegation_handle() != 0 {
+        owned_recall::handoff_or_return(lease, false)
     } else {
-        drop(lease);
-    }
+        Err(lease)
+    };
     // Retain the exact slot through key retirement and recall admission. A
     // concurrent recall may already have demoted it, but cannot recycle it.
     let mut slots = ALLOCATED_OPEN_FILES.lock();
@@ -2485,9 +2497,10 @@ fn settle_open_release(region: usize, handle: u32) {
     drop(slots);
     let _owners = OWNERS.lock();
     OWNERS_CHANGED.notify_all();
+    Some(retired)
 }
 
-fn clear_open_lifetimes(region: usize) {
+fn clear_open_lifetimes(region: usize) -> Vec<crate::kernel::objects::FileDescriptionFdLease> {
     let custody: Vec<_> = {
         let mut slots = ALLOCATED_OPEN_FILES.lock();
         slots
@@ -2515,12 +2528,14 @@ fn clear_open_lifetimes(region: usize) {
             })
             .collect()
     };
+    let mut retired = Vec::new();
     for (key, description, closing) in custody {
         if let Some(description) = description {
             description.retire_open_reference(key);
         }
-        drop(closing);
+        retired.extend(closing);
     }
+    retired
 }
 
 /// What a write-back needs from an owner, captured under OWNERS so the

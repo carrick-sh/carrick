@@ -20,8 +20,8 @@ use carrick_abi::syscall::nr;
 use carrick_el1_abi::{
     Counters, CurrentTask, EL1_COUNTERS_BASE, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET,
     El1TaskId, IpcWindow, MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration,
-    clear_current_task_record, clear_el1_region_host_ptr_if, get_el1_region_host_ptr,
-    ipc_table_map_host, record_el1_region_host_ptr, record_ipc_window_host,
+    clear_current_task_record, get_el1_region_host_ptr, ipc_table_map_host,
+    record_el1_region_host_ptr, record_ipc_window_host,
 };
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
@@ -44,8 +44,8 @@ use carrick_kernel::dispatch::{
     boot_private_file_backings,
 };
 use carrick_kernel::el1_delegation::{
-    get_orig_arg0, publish_current_task, recall_all_delegated, revalidate_current_task,
-    settle_el1_boundary_for, settle_pending_host_work_for,
+    clear_el1_region_host_ptr, get_orig_arg0, publish_current_task, recall_all_delegated,
+    revalidate_current_task, settle_el1_boundary_for, settle_pending_host_work_for,
 };
 use carrick_kernel::el1_zone::{
     GuestSchedulerScope, SlotKickerRegistration, register_handback_publisher, register_slot_kicker,
@@ -410,7 +410,13 @@ impl Drop for El1ApertureScope {
                 record_ipc_window_host(None);
             }
             drop(self.lifecycle.take());
-            let _ = clear_el1_region_host_ptr_if(self.el1_host_ptr);
+            // The ABI compare-clear only withdraws the pointer. The kernel
+            // retirement also releases every open-lifetime key before a new
+            // soft carrier can publish its own region. Otherwise a late
+            // recall worker uses the successor's open-file table.
+            if get_el1_region_host_ptr() == self.el1_host_ptr {
+                clear_el1_region_host_ptr();
+            }
         }
     }
 }

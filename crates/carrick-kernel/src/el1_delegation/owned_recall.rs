@@ -39,10 +39,14 @@ pub(super) fn with_open_aperture<T>(handoff: impl FnOnce() -> T) -> T {
 pub(super) fn clear_aperture() {
     let _drain = APERTURE_DRAIN.lock();
     let region = get_el1_region_host_ptr();
-    if region != 0 {
-        clear_open_lifetimes(region);
-    }
+    let retired = if region != 0 {
+        clear_open_lifetimes(region)
+    } else {
+        Vec::new()
+    };
     carrick_el1_abi::record_el1_region_host_ptr(0);
+    drop(_drain);
+    drop(retired);
 }
 
 fn driver() -> &'static Driver {
@@ -111,6 +115,7 @@ impl Driver {
     }
     fn drain_external(&self) {
         let _drain = APERTURE_DRAIN.lock();
+        let mut retired = Vec::new();
         #[cfg(test)]
         if let Some(hook) = DRAIN_HOOK.lock().take() {
             hook();
@@ -119,31 +124,32 @@ impl Driver {
         if region != 0 {
             // SAFETY: the aperture-drain gate excludes unmapping and reuse.
             for handle in unsafe { pending_at(region) }.take() {
-                settle_open_release(region, handle);
+                retired.extend(settle_open_release(region, handle));
             }
         }
-        let Some(zone) = zone_tables() else {
-            return;
-        };
-        for index in zone.take_delegated_host_pending() {
-            // Pin the exact target before consuming any owed edge.
-            let job = self.state.lock().routes[index.index()].upgrade();
-            if let Some(job) = job {
-                let phase = job.phase.lock();
-                // Waiting custody pins the allocation. A completed job must
-                // never dereference an aperture that teardown may now release.
-                let owed = matches!(*phase, Phase::Waiting { .. })
-                    && delegated_file_authority(
-                        delegated_file_object(job.region, job.inode),
-                        job.inode,
-                    )
-                    .take_host_recall_owed(job.generation);
-                drop(phase);
-                if owed {
-                    job.schedule();
+        if let Some(zone) = zone_tables() {
+            for index in zone.take_delegated_host_pending() {
+                // Pin the exact target before consuming any owed edge.
+                let job = self.state.lock().routes[index.index()].upgrade();
+                if let Some(job) = job {
+                    let phase = job.phase.lock();
+                    // Waiting custody pins the allocation. A completed job must
+                    // never dereference an aperture that teardown may now release.
+                    let owed = matches!(*phase, Phase::Waiting { .. })
+                        && delegated_file_authority(
+                            delegated_file_object(job.region, job.inode),
+                            job.inode,
+                        )
+                        .take_host_recall_owed(job.generation);
+                    drop(phase);
+                    if owed {
+                        job.schedule();
+                    }
                 }
             }
         }
+        drop(_drain);
+        drop(retired);
     }
     fn run(&'static self) {
         loop {
@@ -468,9 +474,19 @@ pub fn begin(cursor: FileCursorReservation) -> Result<OwnedRecallRequest, LinuxE
 
 /// Called only after lifecycle admission retained the last functional reference.
 pub(crate) fn handoff(lease: FileDescriptionFdLease, full: bool) -> Option<Arc<RecallJob>> {
+    handoff_or_return(lease, full).ok()
+}
+
+/// Keep an unclaimed lease owned by the caller. Aperture callers must release
+/// it only after dropping APERTURE_DRAIN: its destructor can hand off another
+/// open reference and enter the same gate.
+pub(super) fn handoff_or_return(
+    lease: FileDescriptionFdLease,
+    full: bool,
+) -> Result<Arc<RecallJob>, FileDescriptionFdLease> {
     let description = lease.description();
     if description.delegation_handle() == 0 {
-        return None;
+        return Err(lease);
     }
     let identity = description.el1_identity().unwrap_or_else(|| {
         carrick_fatal!("el1_delegation", "delegated last reference has no identity")
@@ -509,7 +525,7 @@ pub(crate) fn handoff(lease: FileDescriptionFdLease, full: bool) -> Option<Arc<R
             assert!(matches!(description.delegation_handle(), 0 | JOIN_PENDING));
             description.set_delegation_handle(0);
             drop(owners);
-            return None;
+            return Err(lease);
         }
         OwnerState::Delegating { .. } => {
             carrick_fatal!(
@@ -521,7 +537,7 @@ pub(crate) fn handoff(lease: FileDescriptionFdLease, full: bool) -> Option<Arc<R
     job.leases.lock().push(lease);
     drop(owners);
     job.schedule();
-    Some(job)
+    Ok(job)
 }
 
 /// The synchronous legacy entry joins the same owned job, never a second recall.
@@ -640,9 +656,12 @@ impl Drop for ApertureRedirect {
 #[cfg(test)]
 pub(super) fn test_drain_external_at(region: usize) {
     let _drain = APERTURE_DRAIN.lock();
+    let mut retired = Vec::new();
     for handle in unsafe { pending_at(region) }.take() {
-        settle_open_release(region, handle);
+        retired.extend(settle_open_release(region, handle));
     }
+    drop(_drain);
+    drop(retired);
 }
 #[cfg(test)]
 pub(super) fn completed_schedule_is_ignored(request: &OwnedRecallRequest) -> bool {
