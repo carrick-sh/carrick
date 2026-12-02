@@ -1013,7 +1013,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// The syscall result a selection hands this record, for every
     /// switch-in (`switch_in_full` and a steal): `None` resumes its saved
     /// context unchanged.
-    fn switch_in_result(&self) -> Option<u64> {
+    fn take_switch_in_result(&self) -> Option<u64> {
         match self.handback() {
             // A pending native service resumes at its own continuation and
             // owns its result; the owner's wake state waits for the owner.
@@ -1030,6 +1030,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                     ) =>
             {
                 None
+            }
+            Some(Handback::Woken | Handback::Timeout | Handback::Signal) => {
+                self.handback
+                    .store(Handback::Resumed as u32, Ordering::Release);
+                Some(self.result())
             }
             _ => Some(self.result()),
         }
@@ -5297,7 +5302,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.current.store(record.raw(), Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-        let result = rec.switch_in_result();
+        let result = rec.take_switch_in_result();
         Some(SwitchedIn {
             record,
             result,
@@ -6470,7 +6475,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             t.current.store(record.raw(), Ordering::Release);
             rec.last_slot.store(thief.plus_one(), Ordering::Relaxed);
             self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-            let result = rec.switch_in_result();
+            let result = rec.take_switch_in_result();
             return Some(SwitchedIn {
                 record,
                 result,
