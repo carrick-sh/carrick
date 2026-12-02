@@ -34,9 +34,13 @@ _start:
     test %rax, %rax
     js failed
     mov (%rsp), %edi
-    test $0x7f, %edi
-    jnz failed
+    mov %edi, %ecx
+    and $0x7f, %ecx
+    jnz signaled
     shr $8, %edi
+    jmp exit_group
+signaled:
+    lea 150(%rcx), %edi
     jmp exit_group
 
 child:

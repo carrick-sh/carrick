@@ -8513,61 +8513,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
     }
 
-    /// Retire an entryless member of a closing process in the ring: it joins
-    /// the pending close (an exit or an exec) as a losing member, which
-    /// commits its membership and publishes its exact retirement receipt
-    /// for the closing owner, then releases its record. The close keeps its
-    /// own operation and owner.
-    #[inline(never)]
-    fn retire_entryless_member(
-        &mut self,
-        status: carrick_sched_core::process::TerminationStatus,
-    ) -> Result<LifecycleOutcome, NativeFailure> {
-        let (page, channel, joined) = {
-            let graph = self.runtime.graph.lock();
-            let page = graph
-                .owner
-                .task(self.key)
-                .map_err(|_| NativeFailure::Stale)?
-                .native()
-                .resources()
-                .page;
-            let channel = graph
-                .pending
-                .exit(&self.key)
-                .ok_or(NativeFailure::Stale)?
-                .channel
-                .clone();
-            (
-                page,
-                channel,
-                self.join_close_as_losing_member(page, status)?,
-            )
-        };
-        if let Some(identity) = joined.host_fallback {
-            self.route_losing_member_to_host(identity)?;
-        }
-        self.runtime
-            .graph
-            .lock()
-            .pending
-            .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
-        if let Some(notification) = joined.notification {
-            publish_terminal_notification(
-                &notification,
-                self.source.zone,
-                self.source.slot,
-                &NativeBucketWait {
-                    lifetime: core::marker::PhantomData,
-                    #[cfg(test)]
-                    probe: self.publication_wait_probe,
-                },
-            );
-        }
-        self.park_pending_exit(page, &channel, OwnerEntry::Exception)?
-            .ok_or(NativeFailure::Quarantined)
-    }
-
     /// Join the pending close as a member that is not its owner. The caller
     /// holds the graph lock, so the join is atomic with the close's member
     /// snapshot. A member whose exit is already terminal or in flight
@@ -8682,9 +8627,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .resources()
             .page;
         let entry = self.control.entry();
-        if entry.is_none() && self.service.entryless_retirement() == EntrylessRetirement::Ring {
-            return self.retire_entryless_member(status);
-        }
         let identity =
             carrick_core::terminal::ThreadTerminalIdentity::from_exit(self.binding, entry, status)
                 .ok_or(NativeFailure::Stale)?;
@@ -8693,7 +8635,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             carrick_core::terminal::Live,
         >::admitted(identity)
         .begin();
-        let Some(entry) = entry else {
+        if entry.is_none() && self.service.entryless_retirement() != EntrylessRetirement::Ring {
             if !ProcessNative::route_host_thread_exit(self, custody.route_to_host()) {
                 return Err(NativeFailure::Stale);
             }
@@ -8703,7 +8645,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .pending
                 .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
             return Ok(LifecycleOutcome::HostCustody);
-        };
+        }
         let (custody, mut membership) = match custody.reserve_member(page, self.control) {
             Ok(owned) => owned,
             Err((
@@ -8723,6 +8665,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
             Err(_) => return Err(NativeFailure::Quarantined),
         };
+        // Vacate this slot's predecessor address space and retire its zone
+        // record BEFORE decrementing `live_members` so a winning exec owner
+        // cannot adopt and unregister the predecessor CR3/TTBR0 while this
+        // vCPU still runs on it (#3435).
         self.service.vacate_terminal_space(self.source)?;
         let receipt = {
             let passes = carrick_sched_core::OwedPasses::new();
@@ -8742,13 +8688,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let host_receipt = member_host_identity(page, self.control)?;
         {
             let mut graph = self.runtime.graph.lock();
-            carrick_core::lifecycle::retire_cancelled_pool_member(
-                page,
-                entry,
-                self.control,
-                membership,
-            )
-            .map_err(|_| NativeFailure::Quarantined)?;
+            if let Some(entry) = entry {
+                carrick_core::lifecycle::retire_cancelled_pool_member(
+                    page,
+                    entry,
+                    self.control,
+                    membership,
+                )
+                .map_err(|_| NativeFailure::Quarantined)?;
+            } else {
+                membership.publish();
+            }
             // Publish the exact retirement receipt under the graph lock
             // alongside `live_members` decrement so a winning exec thread
             // waking from `park_exec_closing` can fold this member before
@@ -11913,7 +11863,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         if identity.binding() != self.binding
             || identity.entry() != self.control.entry()
-            || !requires_slot_absence
+            || requires_slot_absence != identity.entry().is_some()
+            || (identity.entry().is_none()
+                && self.service.entryless_retirement() != EntrylessRetirement::Ring)
         {
             self.run_failure =
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
