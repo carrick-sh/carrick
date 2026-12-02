@@ -28,51 +28,39 @@ pub(super) struct PublishedFrameGrant {
     pub(super) inventory_entry: ((u64, u64), InventoryExtent),
 }
 
-pub(super) fn frame_grant_local_lease_is_current(
-    lease: (u64, u64, u64),
-    mut aliases: impl Iterator<Item = (u64, u64, u64)>,
-) -> bool {
-    aliases.any(|alias| alias == lease)
+pub(super) use carrick_aarch64::sparse_materialization::{
+    ResidencyCensusClass, frame_grant_local_lease_is_current,
+    frame_grant_predecessors_are_accounted_for, frame_grant_request_is_valid,
+    transfer_root_is_current,
+};
+
+pub(crate) enum HvfSparseMaterializationBrand {}
+
+pub(crate) struct HvfSparseMaterializationSeal {
+    _private: (),
 }
 
-pub(super) fn frame_grant_predecessors_are_accounted_for(
-    replaced: &std::collections::BTreeSet<(u64, u64)>,
-    retired: &std::collections::BTreeSet<(u64, u64)>,
-    retained: &std::collections::BTreeSet<(u64, u64)>,
-    has_inventory: bool,
-) -> bool {
-    (retired.is_empty() || has_inventory)
-        && replaced
-            .iter()
-            .all(|lease| retired.contains(lease) || retained.contains(lease))
+impl carrick_aarch64::sparse_materialization::SparseMaterializationBrand
+    for HvfSparseMaterializationBrand
+{
+    type Seal = HvfSparseMaterializationSeal;
 }
 
-pub(super) fn frame_grant_request_is_valid(
-    identity: carrick_hal::FrameCowIdentity,
-    request: carrick_hal::El1FrameGrantRequest,
-) -> bool {
-    let Some(end) = request.semantic_base.checked_add(request.len) else {
-        return false;
-    };
-    let access_allowed = match request.access {
-        1 => request.permissions != 0,
-        2 => request.permissions & 2 != 0,
-        4 => request.permissions & 4 != 0,
-        _ => false,
-    };
-    identity.mm != 0
-        && identity.asid != 0
-        && request.mm_key == identity.mm
-        && request.semantic_base.is_multiple_of(4096)
-        && request.len != 0
-        && request.len <= carrick_el1_abi::EL1_FRAME_GRANT_TARGET_SIZE
-        && request.len.is_multiple_of(4096)
-        && request.semantic_base <= request.fault_va
-        && request.fault_va < end
-        && request.permissions != 0
-        && request.permissions & !7 == 0
-        && access_allowed
-}
+const HVF_SPARSE_MATERIALIZATION_SEAL: HvfSparseMaterializationSeal =
+    HvfSparseMaterializationSeal { _private: () };
+
+const _: () = {
+    trait AssertNotDefault {
+        const NOT_DEFAULT: () = ();
+    }
+    impl<T: ?Sized> AssertNotDefault for T {}
+    struct Check<T: ?Sized>(core::marker::PhantomData<T>);
+    #[allow(dead_code)]
+    impl<T: Default> Check<T> {
+        const NOT_DEFAULT: usize = 0;
+    }
+    let (): () = Check::<HvfSparseMaterializationSeal>::NOT_DEFAULT;
+};
 
 pub(super) fn prepare(
     custody: std::sync::Arc<CarrierVmCustody>,
@@ -88,12 +76,22 @@ pub(super) fn prepare(
     const TWO_MIB: u64 = 2 * 1024 * 1024;
     let layout = match backing {
         SparseExtentBacking::FileView { offset, .. } => {
-            file_view_allocation_layout(start, end, offset)?
+            carrick_aarch64::sparse_materialization::file_view_allocation_layout(
+                start,
+                end,
+                offset,
+                HVF_PAGE_SIZE,
+            )?
         }
-        _ => allocation_layout(start, end, end - start >= TWO_MIB)?,
+        _ => carrick_aarch64::sparse_materialization::allocation_layout(
+            start,
+            end,
+            end - start >= TWO_MIB,
+            HVF_PAGE_SIZE,
+        )?,
     };
-    let physical_offset = layout.offset;
-    let physical_len = layout.length;
+    let physical_offset = layout.offset();
+    let physical_len = layout.length();
     let physical_size =
         usize::try_from(physical_len).map_err(|_| TrapError::MappingTooLarge(physical_len))?;
     let can_pool = physical_len == CowArmedRanges::COMPOUND_SIZE
@@ -147,7 +145,7 @@ pub(super) fn prepare(
             SparseExtentBacking::FileView {
                 fd, offset, source, ..
             } => {
-                let delta = layout.offset;
+                let delta = layout.offset();
                 let file_offset = libc::off_t::try_from(offset - delta).map_err(|_| {
                     TrapError::Hypervisor(format!("private file view offset 0x{offset:x} overflow"))
                 })?;
@@ -228,7 +226,7 @@ pub(super) fn prepare(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), semantic_host, bytes.len());
             }
         }
-        let mut lease = GlobalFrameStage2Lease::reserve(physical_len, layout.alignment)?;
+        let mut lease = GlobalFrameStage2Lease::reserve(physical_len, layout.alignment())?;
         let physical_ipa = lease.base;
         let semantic_ipa = physical_ipa
             .checked_add(physical_offset)
@@ -528,267 +526,6 @@ fn publish_frame_grant_backing(
         receipt,
         inventory_entry,
     })
-}
-
-#[derive(::core::fmt::Debug)]
-struct AllocationLayout {
-    offset: u64,
-    length: u64,
-    alignment: u64,
-}
-
-fn allocation_layout(
-    start: u64,
-    end: u64,
-    block_congruence: bool,
-) -> Result<AllocationLayout, TrapError> {
-    if start >= end || !start.is_multiple_of(4096) || !end.is_multiple_of(4096) {
-        return Err(TrapError::Hypervisor(
-            "invalid sparse allocation range".to_owned(),
-        ));
-    }
-    // Single-page demand allocation needs only host-page congruence. Using
-    // the VA's 2 MiB offset here allocates up to 2 MiB for each 4 KiB fault.
-    // Bulk anonymous mappings retain their existing block congruence.
-    let alignment = if block_congruence {
-        2 * 1024 * 1024
-    } else {
-        HVF_PAGE_SIZE
-    };
-    let offset = start & (alignment - 1);
-    let length = align_up(
-        offset
-            .checked_add(end - start)
-            .ok_or_else(|| TrapError::Hypervisor("sparse allocation overflow".to_owned()))?,
-        HVF_PAGE_SIZE,
-    )?;
-    Ok(AllocationLayout {
-        offset,
-        length,
-        alignment,
-    })
-}
-
-fn file_view_allocation_layout(
-    start: u64,
-    end: u64,
-    offset: u64,
-) -> Result<AllocationLayout, TrapError> {
-    if start >= end
-        || !start.is_multiple_of(4096)
-        || !end.is_multiple_of(4096)
-        || !offset.is_multiple_of(4096)
-    {
-        return Err(TrapError::Hypervisor(
-            "invalid sparse private-file view range".to_owned(),
-        ));
-    }
-    // The host view is aligned around the file offset, not the semantic VA.
-    // Stage-1 maps the guest's 4 KiB VA to this independently aligned IPA.
-    let delta = offset & (HVF_PAGE_SIZE - 1);
-    let length = align_up(
-        delta
-            .checked_add(end - start)
-            .ok_or_else(|| TrapError::Hypervisor("private file view overflow".to_owned()))?,
-        HVF_PAGE_SIZE,
-    )?;
-    Ok(AllocationLayout {
-        offset: delta,
-        length,
-        alignment: HVF_PAGE_SIZE,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transfer_grant_rejects_recycled_root_with_stale_owner_incarnation() {
-        let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
-        let carrier = std::num::NonZeroU64::new(3).unwrap();
-        // Test-only construction of successive admitted identities at the
-        // same physical table base. Production handles come from EL1 bind.
-        let old = unsafe {
-            carrick_el1_abi::El1MmHandle::from_admitted_owner(
-                carrier,
-                mm,
-                std::num::NonZeroU64::new(11).unwrap(),
-            )
-        };
-        let current = unsafe {
-            carrick_el1_abi::El1MmHandle::from_admitted_owner(
-                carrier,
-                mm,
-                std::num::NonZeroU64::new(12).unwrap(),
-            )
-        };
-        assert!(!transfer_root_is_current(
-            Some(current),
-            Some(0x4000),
-            old,
-            0x4000
-        ));
-        assert!(transfer_root_is_current(
-            Some(current),
-            Some(0x4000),
-            current,
-            0x4000
-        ));
-    }
-
-    #[test]
-    fn a_live_physical_owner_without_an_mm_alias_is_not_a_grant_predecessor() {
-        let lease = (0x8000, 16384, 7);
-        assert!(!frame_grant_local_lease_is_current(
-            lease,
-            std::iter::empty()
-        ));
-        assert!(!frame_grant_local_lease_is_current(
-            lease,
-            [(0x8000, 16384, 8)].into_iter()
-        ));
-        assert!(frame_grant_local_lease_is_current(
-            lease,
-            [lease].into_iter()
-        ));
-    }
-
-    #[test]
-    fn partial_frame_grant_keeps_authenticated_predecessor_fragments() {
-        use std::collections::BTreeSet;
-        let replaced = BTreeSet::from([(0x8000, 16384)]);
-        let none = BTreeSet::new();
-        assert!(frame_grant_predecessors_are_accounted_for(
-            &replaced, &none, &replaced, false,
-        ));
-        assert!(!frame_grant_predecessors_are_accounted_for(
-            &replaced, &none, &none, false,
-        ));
-        assert!(frame_grant_predecessors_are_accounted_for(
-            &replaced, &replaced, &none, true,
-        ));
-        assert!(!frame_grant_predecessors_are_accounted_for(
-            &replaced, &replaced, &none, false,
-        ));
-    }
-
-    #[test]
-    fn frame_grant_backend_accepts_copyout_without_a_mailbox_claim() {
-        let identity = carrick_hal::FrameCowIdentity {
-            linux_pid: 7,
-            linux_tid: 8,
-            mm: 9,
-            asid: 10,
-        };
-        let request = carrick_hal::El1FrameGrantRequest {
-            mm_key: 9,
-            fault_va: 0x4000,
-            access: 2,
-            semantic_base: 0x4000,
-            len: 4096,
-            permissions: 3,
-        };
-        assert!(frame_grant_request_is_valid(identity, request));
-    }
-
-    #[test]
-    fn frame_grant_backend_accepts_only_one_exact_coherent_mm_span() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let identity = carrick_hal::FrameCowIdentity {
-            linux_pid: 7,
-            linux_tid: 8,
-            mm: 9,
-            asid: 10,
-        };
-        let request = carrick_hal::El1FrameGrantRequest {
-            mm_key: identity.mm,
-            fault_va: 0x4000_4123,
-            access: 2,
-            semantic_base: 0x4000_0000,
-            len: 0x20_0000,
-            permissions: 3,
-        };
-        assert!(frame_grant_request_is_valid(identity, request));
-        for invalid in [
-            carrick_hal::El1FrameGrantRequest {
-                mm_key: 12,
-                ..request
-            },
-            carrick_hal::El1FrameGrantRequest {
-                fault_va: request.semantic_base + request.len,
-                ..request
-            },
-            carrick_hal::El1FrameGrantRequest {
-                semantic_base: request.semantic_base + 1,
-                ..request
-            },
-            carrick_hal::El1FrameGrantRequest { len: 0, ..request },
-            carrick_hal::El1FrameGrantRequest {
-                len: carrick_el1_abi::EL1_FRAME_GRANT_TARGET_SIZE + 4096,
-                ..request
-            },
-            carrick_hal::El1FrameGrantRequest {
-                access: 4,
-                ..request
-            },
-        ] {
-            assert!(!frame_grant_request_is_valid(identity, invalid));
-        }
-    }
-
-    #[test]
-    fn anonymous_first_touch_never_allocates_a_block_of_padding() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        for page in (0..512_u32).rev() {
-            let start = u64::from(page) * 4096;
-            let layout = allocation_layout(start, start + 4096, false).unwrap();
-            assert_eq!(layout.length, HVF_PAGE_SIZE, "4 KiB fault at {start:#x}");
-            assert_eq!(layout.alignment, HVF_PAGE_SIZE);
-            assert_eq!(layout.offset, start % HVF_PAGE_SIZE);
-        }
-    }
-
-    #[test]
-    fn bulk_anonymous_views_preserve_block_congruence() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        const TWO_MIB: u64 = 2 * 1024 * 1024;
-        for start in [0, 4096, TWO_MIB - 4096, TWO_MIB] {
-            let layout = allocation_layout(start, start + 3 * TWO_MIB, true).unwrap();
-            assert_eq!(layout.alignment, TWO_MIB);
-            assert_eq!(layout.offset, start % TWO_MIB);
-            assert!(layout.length >= layout.offset + 3 * TWO_MIB);
-            assert!(layout.length < layout.offset + 3 * TWO_MIB + HVF_PAGE_SIZE);
-        }
-    }
-
-    #[test]
-    fn file_view_layout_is_one_host_mapping_with_semantic_delta() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        for (start, offset, semantic_len, expected_len) in [
-            (0, 0, 4096, HVF_PAGE_SIZE),
-            (4096, 4096, 4096, HVF_PAGE_SIZE),
-            (3 * 4096, 3 * 4096, 8192, 2 * HVF_PAGE_SIZE),
-            (HVF_PAGE_SIZE, 0, 5 * 4096, 2 * HVF_PAGE_SIZE),
-            (0, 4096, 4096, HVF_PAGE_SIZE),
-            (4096, 0, 4096, HVF_PAGE_SIZE),
-            (8192, 12288, 8192, 2 * HVF_PAGE_SIZE),
-        ] {
-            let layout = file_view_allocation_layout(start, start + semantic_len, offset).unwrap();
-            assert_eq!(layout.offset, offset & (HVF_PAGE_SIZE - 1));
-            assert_eq!(layout.length, expected_len);
-            assert_eq!(layout.alignment, HVF_PAGE_SIZE);
-        }
-        assert!(file_view_allocation_layout(0, 4096, 1).is_err());
-    }
-
-    #[test]
-    fn sparse_allocation_rejects_invalid_semantic_ranges() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        for (start, end) in [(0, 0), (4096, 0), (1, 4096), (0, 4097)] {
-            assert!(allocation_layout(start, end, false).is_err());
-        }
-    }
 }
 
 impl MmAccessState {
@@ -1169,15 +906,6 @@ impl<'a> PublicationContext<'a> {
             foreign: None,
         })
     }
-}
-
-fn transfer_root_is_current(
-    owner: Option<carrick_el1_abi::El1MmHandle>,
-    live_root: Option<u64>,
-    selected: carrick_el1_abi::El1MmHandle,
-    selected_root: u64,
-) -> bool {
-    owner == Some(selected) && live_root == Some(selected_root)
 }
 
 pub(super) struct PublishedSparseExtent {
@@ -2935,63 +2663,17 @@ impl PublicationContext<'static> {
         Ok(TransferPreparation::Grant(Box::new(pending)))
     }
 }
-enum ResidencyCensusClass {
-    Live,
-    DeadMm,
-    StaleBacking,
-    Unapplied,
-    Unknown,
-}
-
 impl TransferGrantAuthorities {
     fn residency_census(
         &self,
         mm: std::num::NonZeroU64,
         generation: u64,
     ) -> (u64, u64, u64, u64, u64, u64) {
-        let Some(view) = carrick_hal::host_residency::current_host_residency() else {
-            return (generation, 0, 0, 0, 0, 0);
-        };
-        let table = view.table();
-        let mut counts = [0_u64; 5];
-        let zone = carrick_el1_abi::zone_tables();
-        table.inspect_occupied(
-            |row, committed| {
-                let Some(zone) = zone else {
-                    return ResidencyCensusClass::Unknown;
-                };
-                let Some(row_mm) = std::num::NonZeroU64::new(row.mm_key) else {
-                    return ResidencyCensusClass::Unknown;
-                };
-                let Some(entry) = zone.space_entry(row_mm) else {
-                    return ResidencyCensusClass::DeadMm;
-                };
-                // The grant carries only the refusing MM's inventory and
-                // stage-1 authority. Never use it to judge another live MM.
-                if row_mm != mm || zone.spaces.active_editor(entry.index()).is_some() {
-                    return ResidencyCensusClass::Unknown;
-                }
-                let Ok(source) = entry.live_notifications() else {
-                    return ResidencyCensusClass::Unknown;
-                };
-                use carrick_sched_core::spaces::notification::SpaceWaitCause;
-                let before = [SpaceWaitCause::Editor, SpaceWaitCause::Gate]
-                    .map(|cause| source.observe(cause));
-                let classification = self.classify_residency_row(row, committed);
-                let after = [SpaceWaitCause::Editor, SpaceWaitCause::Gate]
-                    .map(|cause| source.observe(cause));
-                if before != after
-                    || zone.spaces.active_editor(entry.index()).is_some()
-                    || !source.is_live()
-                {
-                    return ResidencyCensusClass::Unknown;
-                }
-                classification
-            },
-            |class| counts[class.unwrap_or(ResidencyCensusClass::Unknown) as usize] += 1,
-        );
-        let [live, dead_mm, stale_backing, unapplied, unknown] = counts;
-        (generation, live, dead_mm, stale_backing, unapplied, unknown)
+        carrick_aarch64::sparse_materialization::residency_census(
+            mm,
+            generation,
+            |row, committed| self.classify_residency_row(row, committed),
+        )
     }
 
     fn classify_residency_row(
@@ -3420,60 +3102,14 @@ impl RetainedImportSource {
     }
 }
 
-/// Owns only a freshly acquired loader journal on the retained stage-1
-/// authority. All import acquisition uses the same atomic fresh claim; this
-/// non-clone owner is installed before source copying or physical publication.
-struct ImportDescriptorUndo {
-    tables: carrick_aarch64::Stage1Authority,
-    resolver: std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
-    active: bool,
-}
-impl ImportDescriptorUndo {
-    fn begin(state: &MmAccessState) -> Result<Self, TrapError> {
-        let failure =
-            || TrapError::Hypervisor("import requires an unclaimed loader journal".into());
-        let tables = state.page_tables_authority();
-        let resolver = state.live_resolver.read().clone().ok_or_else(failure)?;
-        tables.edit(
-            || Err(failure()),
-            |editor| {
-                if !editor.begin_fresh_undo().map_err(|error| {
-                    TrapError::Hypervisor(format!("import fresh undo: {error:?}"))
-                })? {
-                    return Err(failure());
-                }
-                Ok(())
-            },
-        )?;
-        Ok(Self {
-            tables,
-            resolver,
-            active: true,
-        })
-    }
-    fn commit(&mut self) {
-        self.tables.commit_undo();
-        self.active = false;
-    }
-    fn rollback(&mut self) {
-        if !self.active {
-            return;
-        }
-        // SAFETY: this owner retains the exact resolver and fresh journal;
-        // its caller still holds pre-admission mutation/publication authority.
-        unsafe { self.tables.rollback_undo(&self.resolver) }.unwrap_or_else(|error| {
-            carrick_fatal!(
-                "hvpatch::user_transfer",
-                "import descriptor rollback failed before physical release: {error:?}"
-            )
-        });
-        self.active = false;
-    }
-}
-impl Drop for ImportDescriptorUndo {
-    fn drop(&mut self) {
-        self.rollback();
-    }
+type ImportDescriptorUndo =
+    carrick_aarch64::sparse_materialization::ImportDescriptorUndo<HvfSparseMaterializationBrand>;
+
+fn begin_import_descriptor_undo(state: &MmAccessState) -> Result<ImportDescriptorUndo, TrapError> {
+    let failure = || TrapError::Hypervisor("import requires an unclaimed loader journal".into());
+    let tables = state.page_tables_authority();
+    let resolver = state.live_resolver.read().clone().ok_or_else(failure)?;
+    ImportDescriptorUndo::begin(&HVF_SPARSE_MATERIALIZATION_SEAL, tables, resolver)
 }
 
 /// Physical publication remains rollback-owned until the same kernel owner
@@ -3511,7 +3147,8 @@ impl PendingImport<'_> {
                 "pending import lost physical publication"
             )
         });
-        self.descriptor_undo.commit();
+        self.descriptor_undo
+            .commit(&HVF_SPARSE_MATERIALIZATION_SEAL);
         drop(self.pending.pin.take());
         Ok(publication.ready)
     }
@@ -3524,7 +3161,8 @@ impl Drop for PendingImport<'_> {
                 "unsettled import is visible to an admitted root"
             );
         }
-        self.descriptor_undo.rollback();
+        self.descriptor_undo
+            .rollback(&HVF_SPARSE_MATERIALIZATION_SEAL);
     }
 }
 
@@ -3577,7 +3215,7 @@ impl PublicationContext<'static> {
         {
             return Err(invalid());
         }
-        let descriptor_undo = ImportDescriptorUndo::begin(&self.state)?;
+        let descriptor_undo = begin_import_descriptor_undo(&self.state)?;
         let bytes = source.snapshot();
         let binding = self.state.cow_runtime.read().clone().ok_or_else(invalid)?;
         let registry = crate::fork_quiesce::FrameRegistryGuard::acquire(
@@ -3681,30 +3319,35 @@ impl PublicationContext<'static> {
             pending,
             descriptor_undo,
         };
-        let resolver = &import.descriptor_undo.resolver;
+        let resolver = import
+            .descriptor_undo
+            .resolver(&HVF_SPARSE_MATERIALIZATION_SEAL);
         let ready = import.ready();
-        import.descriptor_undo.tables.edit(
-            || Err(invalid()),
-            |editor| {
-                editor
-                    .map_private_aliased(
-                        range.start(),
-                        ready.physical_ipa,
-                        range.len(),
-                        carrick_mmu_core::aarch64::UserLeafAccess {
-                            writable: protection.bits() & 2 != 0,
-                            executable: protection.bits() & 4 != 0,
-                        },
-                    )
-                    .map_err(|error| {
-                        TrapError::Hypervisor(format!("import descriptors: {error:?}"))
-                    })?;
-                // SAFETY: retained resolver names the exact unpublished target.
-                unsafe { editor.sync_to_host(resolver) }.map_err(|error| {
-                    TrapError::Hypervisor(format!("import descriptor publication: {error:?}"))
-                })
-            },
-        )?;
+        import
+            .descriptor_undo
+            .tables(&HVF_SPARSE_MATERIALIZATION_SEAL)
+            .edit(
+                || Err(invalid()),
+                |editor| {
+                    editor
+                        .map_private_aliased(
+                            range.start(),
+                            ready.physical_ipa,
+                            range.len(),
+                            carrick_mmu_core::aarch64::UserLeafAccess {
+                                writable: protection.bits() & 2 != 0,
+                                executable: protection.bits() & 4 != 0,
+                            },
+                        )
+                        .map_err(|error| {
+                            TrapError::Hypervisor(format!("import descriptors: {error:?}"))
+                        })?;
+                    // SAFETY: retained resolver names the exact unpublished target.
+                    unsafe { editor.sync_to_host(resolver) }.map_err(|error| {
+                        TrapError::Hypervisor(format!("import descriptor publication: {error:?}"))
+                    })
+                },
+            )?;
         Ok(import)
     }
 }

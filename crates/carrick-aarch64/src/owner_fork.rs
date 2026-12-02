@@ -1,0 +1,991 @@
+//! Carrier-neutral owner-selected fork physical custody, table-arena resolver,
+//! shared-file futex inheritance math, and request/completion identity checks.
+//!
+//! Carrier-specific custody (`CarrierVmCustody`, `HvpatchFrameInventory`,
+//! `MmAccessState`, `ProcessSpec`, and `applevisor::vm::VirtualMachineInstance`)
+//! stays in the carrier crate behind [`OwnerForkPhysicalBackend`] and
+//! [`StructuralArenaOwner`].
+
+use core::marker::PhantomData;
+use core::num::NonZeroU64;
+use std::sync::Arc;
+
+use carrick_el1_abi::{
+    PortalForkCompletion, PortalForkCustody, PortalForkRequest, PortalForkTableArena,
+};
+use carrick_hal::TrapError;
+
+use crate::alias_registry::InventoryBackingIdentity;
+use crate::fork::ForkCustody;
+
+/// Callback retaining a host-owned backing allocation by `(handle, generation)`.
+pub type RetainHostBacking = Arc<
+    dyn Fn(NonZeroU64, NonZeroU64) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>
+        + Send
+        + Sync,
+>;
+
+/// Carrier-private brand authenticating owner-fork custody objects
+/// ([`ForkPhysicalCustody`], [`ForkPhysicalRetention`], and
+/// [`ForkTableResolver`]).
+pub trait OwnerForkBrand {
+    /// Crate-private seal minted only by the owning carrier.
+    type Seal;
+}
+
+/// Read-only view of a retained structural page-table arena owner.
+///
+/// # Safety
+///
+/// The pointer returned by [`Self::ptr`] must remain valid for reads and writes
+/// over `[0, self.physical_size())` for at least as long as `self` is retained.
+pub unsafe trait StructuralArenaOwner: Send + Sync {
+    /// Guest-physical base IPA of the structural arena.
+    fn physical_ipa(&self) -> u64;
+    /// Byte length of the structural arena.
+    fn physical_size(&self) -> usize;
+    /// Host base pointer backing `[physical_ipa, physical_ipa + physical_size)`.
+    fn ptr(&self) -> *mut u8;
+}
+
+/// Read-only view of one retained physical mapping backing an owner-fork
+/// extent.
+///
+/// # Safety
+///
+/// [`Self::host_base`] must point to a live host allocation covering at least
+/// the `len` reported in the paired [`OwnerForkRecordSnapshot`] for as long as
+/// `self` and its paired stage-2 pin remain alive.
+pub unsafe trait OwnerForkMappingView {
+    /// Base host pointer of the retained mapping.
+    fn host_base(&self) -> *mut u8;
+    /// Mark `[offset, offset + len)` dirty for instruction-cache maintenance.
+    fn mark_icache_dirty(&self, offset: usize, len: usize);
+}
+
+// SAFETY: delegating through `Arc<M>` preserves the lifetime and validity
+// invariants of `M: OwnerForkMappingView`.
+unsafe impl<M: OwnerForkMappingView> OwnerForkMappingView for Arc<M> {
+    fn host_base(&self) -> *mut u8 {
+        M::host_base(self)
+    }
+    fn mark_icache_dirty(&self, offset: usize, len: usize) {
+        M::mark_icache_dirty(self, offset, len);
+    }
+}
+
+/// Exact snapshot of a pinned stage-2 physical record returned by
+/// [`OwnerForkPhysicalBackend::retain_extent`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnerForkRecordSnapshot {
+    pub record_id: carrick_core_abi::mm::custody::CarrierStage2RecordId,
+    pub ipa: u64,
+    pub len: usize,
+    pub host_addr: usize,
+    pub perms: u64,
+    pub logical_owner_generation: Option<u64>,
+}
+
+/// Pinned physical extent returned by [`OwnerForkPhysicalBackend::retain_extent`].
+pub struct RetainedOwnerForkExtent<P, M> {
+    pub pin: P,
+    pub mapping: M,
+    pub record: OwnerForkRecordSnapshot,
+}
+
+/// Retention receipt type produced by a [`ForkPhysicalCustody`] for backend `C`.
+pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
+    B,
+    <C as OwnerForkPhysicalBackend>::Pin,
+    <C as OwnerForkPhysicalBackend>::Mapping,
+    <C as OwnerForkPhysicalBackend>::NativeOwner,
+>;
+
+/// Carrier-specific physical backing operations needed by
+/// [`ForkPhysicalCustody`].
+pub trait OwnerForkPhysicalBackend {
+    /// Stage-2 pin type keeping the physical record live.
+    type Pin;
+    /// Retained host-mapping allocation type.
+    type Mapping: OwnerForkMappingView;
+    /// Retained native-frame owner type.
+    type NativeOwner;
+
+    /// Transfer-carrier identity that incoming `PortalForkRequest`s must match.
+    fn transfer_carrier(&self) -> NonZeroU64;
+
+    /// Pin the exact physical extent covering `[ipa, ipa + len)`.
+    #[allow(clippy::type_complexity)]
+    fn retain_extent(
+        &self,
+        ipa: u64,
+        len: u64,
+    ) -> Result<Option<RetainedOwnerForkExtent<Self::Pin, Self::Mapping>>, TrapError>;
+
+    /// Upgrade any live native-frame backing owner for `(ipa, generation)`.
+    fn upgrade_native_owner(&self, ipa: u64, generation: u64) -> Option<Self::NativeOwner>;
+
+    /// Publish `[ipa, ipa + len)` for user instruction execution after a
+    /// structural control copy.
+    fn publish_user_executable(
+        &self,
+        ipa: u64,
+        len: u64,
+    ) -> Result<(), carrick_mmu_core::aarch64::PageTableError>;
+}
+
+/// A pin owns the exact physical record and allocation selected by the owner.
+/// No host pointer can outlive its source allocation through this receipt.
+///
+/// Fields are private and no external constructor exists; instances are minted
+/// exclusively by [`ForkPhysicalCustody`]:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::owner_fork::{ForkPhysicalRetention, OwnerForkBrand};
+/// use carrick_el1_abi::PortalForkCustody;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl OwnerForkBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+///
+/// let _ = ForkPhysicalRetention::<ForeignBrand, (), (), ()> {
+///     selected: PortalForkCustody::Frame {
+///         va: 0x4000,
+///         ipa: 0x8000,
+///         len: 4096,
+///         shared: false,
+///     },
+///     _frames: Vec::new(),
+///     _native_owners: Vec::new(),
+///     source: None,
+///     _brand: core::marker::PhantomData,
+/// };
+/// ```
+pub struct ForkPhysicalRetention<B: OwnerForkBrand, P, M, N> {
+    selected: PortalForkCustody,
+    _frames: Vec<(P, M)>,
+    _native_owners: Vec<N>,
+    source: Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>,
+    _brand: PhantomData<fn() -> B>,
+}
+
+impl<B: OwnerForkBrand, P, M, N> core::fmt::Debug for ForkPhysicalRetention<B, P, M, N> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ForkPhysicalRetention")
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
+    /// Retained host-backing token when `selected` was
+    /// [`PortalForkCustody::HostBacking`].
+    pub fn retained_host_backing(
+        &self,
+    ) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>> {
+        self.source.clone()
+    }
+
+    /// Exact owner-selected custody descriptor retained by this receipt.
+    pub fn selected(&self) -> PortalForkCustody {
+        self.selected
+    }
+
+    /// Test-only inspection of the retained `(pin, mapping)` slices under the
+    /// owning carrier's seal.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_frames(&self, _seal: &B::Seal) -> &[(P, M)] {
+        &self._frames
+    }
+}
+
+/// Carrier-neutral owner-fork physical custody driver, generic over
+/// [`OwnerForkPhysicalBackend`].
+///
+/// Construction and published-exec retention require the owning carrier's
+/// `&B::Seal`:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::owner_fork::{
+///     ForkPhysicalCustody, OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend,
+///     RetainedOwnerForkExtent,
+/// };
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl OwnerForkBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+///
+/// struct DummyMap;
+/// unsafe impl OwnerForkMappingView for DummyMap {
+///     fn host_base(&self) -> *mut u8 { core::ptr::null_mut() }
+///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
+/// }
+/// struct DummyBackend;
+/// impl OwnerForkPhysicalBackend for DummyBackend {
+///     type Pin = ();
+///     type Mapping = DummyMap;
+///     type NativeOwner = ();
+///     fn transfer_carrier(&self) -> core::num::NonZeroU64 {
+///         core::num::NonZeroU64::new(1).unwrap()
+///     }
+///     fn retain_extent(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<Option<RetainedOwnerForkExtent<(), DummyMap>>, carrick_hal::TrapError> {
+///         Ok(None)
+///     }
+///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn publish_user_executable(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+///         Ok(())
+///     }
+/// }
+///
+/// let _ = ForkPhysicalCustody::<ForeignBrand, DummyBackend> {
+///     backend: DummyBackend,
+///     source: std::sync::Arc::new(|_, _| None),
+///     _brand: core::marker::PhantomData,
+/// };
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::owner_fork::{
+///     ForkPhysicalCustody, OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend,
+///     RetainedOwnerForkExtent,
+/// };
+///
+/// enum CarrierBrand {}
+/// struct CarrierSeal;
+/// impl OwnerForkBrand for CarrierBrand {
+///     type Seal = CarrierSeal;
+/// }
+/// struct WrongSeal;
+///
+/// struct DummyMap;
+/// unsafe impl OwnerForkMappingView for DummyMap {
+///     fn host_base(&self) -> *mut u8 { core::ptr::null_mut() }
+///     fn mark_icache_dirty(&self, _: usize, _: usize) {}
+/// }
+/// struct DummyBackend;
+/// impl OwnerForkPhysicalBackend for DummyBackend {
+///     type Pin = ();
+///     type Mapping = DummyMap;
+///     type NativeOwner = ();
+///     fn transfer_carrier(&self) -> core::num::NonZeroU64 {
+///         core::num::NonZeroU64::new(1).unwrap()
+///     }
+///     fn retain_extent(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<Option<RetainedOwnerForkExtent<(), DummyMap>>, carrick_hal::TrapError> {
+///         Ok(None)
+///     }
+///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn publish_user_executable(
+///         &self,
+///         _: u64,
+///         _: u64,
+///     ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+///         Ok(())
+///     }
+/// }
+///
+/// let _ = ForkPhysicalCustody::<CarrierBrand, DummyBackend>::new(
+///     &WrongSeal,
+///     DummyBackend,
+///     std::sync::Arc::new(|_, _| None),
+/// );
+/// ```
+pub struct ForkPhysicalCustody<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> {
+    backend: C,
+    source: RetainHostBacking,
+    _brand: PhantomData<fn() -> B>,
+}
+
+impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
+    /// Construct a sealed owner-fork physical custody driver.
+    pub fn new(_seal: &B::Seal, backend: C, source: RetainHostBacking) -> Self {
+        Self {
+            backend,
+            source,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Borrow the underlying carrier backend.
+    pub fn backend(&self) -> &C {
+        &self.backend
+    }
+
+    /// Retain one already-published native-exec mapping as sendable process
+    /// stock custody. Publication established the carrier records; this method
+    /// only pins their exact generations and backing allocations.
+    pub fn retain_published_exec_mapping(
+        &self,
+        _seal: &B::Seal,
+        va: u64,
+        ipa: u64,
+        len: u64,
+    ) -> Result<Option<BackendForkPhysicalRetention<B, C>>, TrapError> {
+        let Some(end) = ipa.checked_add(len).filter(|_| len != 0) else {
+            return Ok(None);
+        };
+        let mut cursor = ipa;
+        let mut frames = Vec::new();
+        let mut native_owners = Vec::new();
+        while cursor < end {
+            let Some(RetainedOwnerForkExtent {
+                pin,
+                mapping,
+                record,
+            }) = self.backend.retain_extent(cursor, 1)?
+            else {
+                return Ok(None);
+            };
+            let Some(bound) = record.ipa.checked_add(record.len as u64) else {
+                return Ok(None);
+            };
+            if let Some(generation) = record.logical_owner_generation
+                && let Some(owner) = self.backend.upgrade_native_owner(record.ipa, generation)
+            {
+                native_owners.push(owner);
+            }
+            cursor = bound.min(end);
+            frames.push((pin, mapping));
+        }
+        Ok(Some(ForkPhysicalRetention {
+            selected: PortalForkCustody::Frame {
+                va,
+                ipa,
+                len,
+                shared: false,
+            },
+            _frames: frames,
+            _native_owners: native_owners,
+            source: None,
+            _brand: PhantomData,
+        }))
+    }
+}
+
+impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysicalCustody<B, C> {
+    type Retention = ForkPhysicalRetention<B, C::Pin, C::Mapping, C::NativeOwner>;
+
+    fn retain(
+        &self,
+        request: PortalForkRequest,
+        selected: PortalForkCustody,
+    ) -> Result<Option<Self::Retention>, TrapError> {
+        if request.operation.carrier != self.backend.transfer_carrier() {
+            return Ok(None);
+        }
+        match selected {
+            PortalForkCustody::HostBacking { handle, generation } => Ok((self.source)(
+                handle, generation,
+            )
+            .map(|source| ForkPhysicalRetention {
+                selected,
+                _frames: Vec::new(),
+                _native_owners: Vec::new(),
+                source: Some(source),
+                _brand: PhantomData,
+            })),
+            PortalForkCustody::Frame { ipa, len, .. } => {
+                let Some(end) = ipa.checked_add(len).filter(|_| len != 0) else {
+                    return Ok(None);
+                };
+                let mut cursor = ipa;
+                let mut frames = Vec::new();
+                let mut native_owners = Vec::new();
+                while cursor < end {
+                    let Some(RetainedOwnerForkExtent {
+                        pin,
+                        mapping,
+                        record,
+                    }) = self.backend.retain_extent(cursor, 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(bound) = record.ipa.checked_add(record.len as u64) else {
+                        return Ok(None);
+                    };
+                    if let Some(generation) = record.logical_owner_generation
+                        && let Some(owner) =
+                            self.backend.upgrade_native_owner(record.ipa, generation)
+                    {
+                        native_owners.push(owner);
+                    }
+                    cursor = bound.min(end);
+                    frames.push((pin, mapping));
+                }
+                Ok(Some(ForkPhysicalRetention {
+                    selected,
+                    _frames: frames,
+                    _native_owners: native_owners,
+                    source: None,
+                    _brand: PhantomData,
+                }))
+            }
+            PortalForkCustody::StructuralCopy {
+                source_ipa,
+                destination_ipa,
+                len,
+                executable,
+            } => {
+                let Some(destination_end) = destination_ipa.checked_add(len) else {
+                    return Ok(None);
+                };
+                let Some(window_end) = request
+                    .kernel_control_ipa
+                    .checked_add(carrick_mem::memory::LINUX_KERNEL_REGION_SIZE)
+                else {
+                    return Ok(None);
+                };
+                if len == 0
+                    || len > carrick_mem::memory::LINUX_KERNEL_REGION_SIZE
+                    || destination_ipa < request.kernel_control_ipa
+                    || destination_end > window_end
+                {
+                    return Ok(None);
+                }
+                let Some(RetainedOwnerForkExtent {
+                    pin: source_pin,
+                    mapping: source_mapping,
+                    record: source_record,
+                }) = self.backend.retain_extent(source_ipa, len)?
+                else {
+                    return Ok(None);
+                };
+                let Some(RetainedOwnerForkExtent {
+                    pin: destination_pin,
+                    mapping: destination_mapping,
+                    record: destination_record,
+                }) = self.backend.retain_extent(destination_ipa, len)?
+                else {
+                    return Ok(None);
+                };
+                if source_record.record_id == destination_record.record_id {
+                    return Ok(None);
+                }
+                let source_offset = usize::try_from(source_ipa - source_record.ipa)
+                    .map_err(|_| TrapError::MappingTooLarge(len))?;
+                let destination_offset = usize::try_from(destination_ipa - destination_record.ipa)
+                    .map_err(|_| TrapError::MappingTooLarge(len))?;
+                let len = usize::try_from(len).map_err(|_| TrapError::MappingTooLarge(len))?;
+                // SAFETY: two distinct exact physical records and their owned
+                // allocations are pinned; both ranges were checked before any
+                // pointer arithmetic. The owner selected a bounded control
+                // copy into the supplied unpublished destination.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source_mapping.host_base().add(source_offset),
+                        destination_mapping.host_base().add(destination_offset),
+                        len,
+                    );
+                }
+                destination_mapping.mark_icache_dirty(destination_offset, len);
+                if executable {
+                    self.backend
+                        .publish_user_executable(destination_ipa, len as u64)
+                        .map_err(|error| {
+                            TrapError::Hypervisor(format!(
+                                "owner structural executable publication failed: {error:?}"
+                            ))
+                        })?;
+                }
+                Ok(Some(ForkPhysicalRetention {
+                    selected,
+                    source: None,
+                    _native_owners: Vec::new(),
+                    _frames: vec![
+                        (source_pin, source_mapping),
+                        (destination_pin, destination_mapping),
+                    ],
+                    _brand: PhantomData,
+                }))
+            }
+        }
+    }
+}
+
+/// Offline child table-arena resolver backed by retained
+/// [`StructuralArenaOwner`]s.
+///
+/// Construction requires the owning carrier's `&B::Seal`:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::owner_fork::{ForkTableResolver, OwnerForkBrand, StructuralArenaOwner};
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl OwnerForkBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+///
+/// struct DummyArena;
+/// unsafe impl StructuralArenaOwner for DummyArena {
+///     fn physical_ipa(&self) -> u64 { 0 }
+///     fn physical_size(&self) -> usize { 0 }
+///     fn ptr(&self) -> *mut u8 { core::ptr::null_mut() }
+/// }
+///
+/// let _ = ForkTableResolver::<ForeignBrand, DummyArena> {
+///     owners: Vec::new(),
+///     _brand: core::marker::PhantomData,
+/// };
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::owner_fork::{ForkTableResolver, OwnerForkBrand, StructuralArenaOwner};
+///
+/// enum CarrierBrand {}
+/// struct CarrierSeal;
+/// impl OwnerForkBrand for CarrierBrand {
+///     type Seal = CarrierSeal;
+/// }
+/// struct WrongSeal;
+///
+/// struct DummyArena;
+/// unsafe impl StructuralArenaOwner for DummyArena {
+///     fn physical_ipa(&self) -> u64 { 0 }
+///     fn physical_size(&self) -> usize { 0 }
+///     fn ptr(&self) -> *mut u8 { core::ptr::null_mut() }
+/// }
+///
+/// let _ = ForkTableResolver::<CarrierBrand, DummyArena>::new(&WrongSeal, Vec::new());
+/// ```
+pub struct ForkTableResolver<B: OwnerForkBrand, S: StructuralArenaOwner> {
+    owners: Vec<Arc<S>>,
+    _brand: PhantomData<fn() -> B>,
+}
+
+impl<B: OwnerForkBrand, S: StructuralArenaOwner> ForkTableResolver<B, S> {
+    /// Construct a sealed resolver over retained child structural arenas.
+    pub fn new(_seal: &B::Seal, owners: Vec<Arc<S>>) -> Self {
+        Self {
+            owners,
+            _brand: PhantomData,
+        }
+    }
+}
+
+// SAFETY: strong structural owners retain each checked physical table extent.
+unsafe impl<B: OwnerForkBrand, S: StructuralArenaOwner> carrick_mmu_core::aarch64::HostArenaResolver
+    for ForkTableResolver<B, S>
+{
+    fn host_ptr_for_range(&self, base: u64, len: usize) -> Option<*mut u8> {
+        self.owners.iter().find_map(|owner| {
+            let offset = base.checked_sub(owner.physical_ipa())?;
+            let offset = usize::try_from(offset).ok()?;
+            (offset.checked_add(len)? <= owner.physical_size())
+                .then(|| owner.ptr().wrapping_add(offset))
+        })
+    }
+
+    fn publish_user_executable(
+        &self,
+        _output: u64,
+        _len: u64,
+    ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+        Err(carrick_mmu_core::aarch64::PageTableError::GuestOwnsLiveDescriptors)
+    }
+
+    fn host_ptr_for_base(&self, base: u64) -> Option<*mut u8> {
+        self.host_ptr_for_range(base, 0)
+    }
+
+    fn host_const_ptr_for_range(&self, base: u64, len: usize) -> Option<*const u8> {
+        self.host_ptr_for_range(base, len)
+            .map(|pointer| pointer.cast_const())
+    }
+
+    fn host_const_ptr_for_base(&self, base: u64) -> Option<*const u8> {
+        self.host_const_ptr_for_range(base, 0)
+    }
+}
+
+/// Derive the inherited shared-file futex identity and byte offset for a
+/// physical slice at `physical_offset` inside `backing`.
+pub fn inherited_futex_identity(
+    backing: InventoryBackingIdentity,
+    physical_offset: u64,
+) -> Result<(Option<carrick_guest_mem::SharedFutexFileIdentity>, u64), TrapError> {
+    match backing {
+        InventoryBackingIdentity::SharedFile {
+            device,
+            inode,
+            offset,
+            ..
+        } => {
+            let offset = offset.checked_add(physical_offset).ok_or_else(|| {
+                TrapError::Hypervisor("owner fork shared-file offset overflow".into())
+            })?;
+            Ok((
+                Some(carrick_guest_mem::SharedFutexFileIdentity { device, inode }),
+                offset,
+            ))
+        }
+        _ => Ok((None, 0)),
+    }
+}
+
+/// Validate the child physical root-slot capacity supplied in a
+/// [`carrick_hal::ProcessForkRequest`] and construct its exact
+/// [`PortalForkTableArena`].
+pub fn validate_owner_fork_request_capacity(
+    request: &carrick_hal::ProcessForkRequest,
+) -> Result<PortalForkTableArena, TrapError> {
+    const ARENA: u64 = 2 * 1024 * 1024;
+    let root = request.child_ttbr0 & 0x0000_ffff_ffff_f000;
+    let slot_end = request
+        .root_slot_base
+        .checked_add(request.root_slot_size)
+        .ok_or(TrapError::MappingOverflow {
+            guest_start: request.root_slot_base,
+            mapped_size: request.root_slot_size,
+        })?;
+    if request.shares_mm()
+        || request.root_slot_size != ARENA
+        || !request.root_slot_base.is_multiple_of(ARENA)
+        || root < request.root_slot_base
+        || root >= slot_end
+    {
+        return Err(TrapError::Hypervisor(
+            "owner child physical root capacity is invalid".into(),
+        ));
+    }
+    PortalForkTableArena::new(root, slot_end - root)
+        .ok_or_else(|| TrapError::Hypervisor("owner child table capacity is malformed".into()))
+}
+
+/// Verify that a [`PortalForkCompletion`] matches the prepared child table
+/// arena, control IPA, child MM, and parent MM.
+pub fn validate_owner_fork_completion_identity(
+    tables: PortalForkTableArena,
+    control: u64,
+    request: &carrick_hal::ProcessForkRequest,
+    completion: PortalForkCompletion,
+) -> Result<(), TrapError> {
+    if completion.request.child_tables != tables
+        || completion.request.kernel_control_ipa != control
+        || completion.request.child_mm.raw() != request.plan.child_mm()
+        || completion.request.operation.mm.raw() != request.plan.parent_mm()
+    {
+        return Err(TrapError::Hypervisor(
+            "physical Fork completion identity differs from prepared capacity".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_mmu_core::aarch64::HostArenaResolver;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    enum TestBrand {}
+    struct TestSeal;
+    impl OwnerForkBrand for TestBrand {
+        type Seal = TestSeal;
+    }
+
+    struct VecArena {
+        ipa: u64,
+        bytes: parking_lot::Mutex<Vec<u8>>,
+        dirty_ranges: parking_lot::Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl VecArena {
+        fn new(ipa: u64, fill: u8, len: usize) -> Arc<Self> {
+            Arc::new(Self {
+                ipa,
+                bytes: parking_lot::Mutex::new(vec![fill; len]),
+                dirty_ranges: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn ptr_raw(&self) -> *mut u8 {
+            self.bytes.lock().as_mut_ptr()
+        }
+
+        fn len(&self) -> usize {
+            self.bytes.lock().len()
+        }
+    }
+
+    unsafe impl StructuralArenaOwner for VecArena {
+        fn physical_ipa(&self) -> u64 {
+            self.ipa
+        }
+        fn physical_size(&self) -> usize {
+            self.len()
+        }
+        fn ptr(&self) -> *mut u8 {
+            self.ptr_raw()
+        }
+    }
+
+    unsafe impl OwnerForkMappingView for VecArena {
+        fn host_base(&self) -> *mut u8 {
+            self.ptr_raw()
+        }
+        fn mark_icache_dirty(&self, offset: usize, len: usize) {
+            self.dirty_ranges.lock().push((offset, len));
+        }
+    }
+
+    struct TestBackend {
+        carrier: NonZeroU64,
+        extents: Vec<(u64, Arc<VecArena>, Option<u64>)>,
+        native_upgrades: AtomicUsize,
+        published_exec: AtomicBool,
+    }
+
+    impl OwnerForkPhysicalBackend for TestBackend {
+        type Pin = u64;
+        type Mapping = Arc<VecArena>;
+        type NativeOwner = (u64, u64);
+
+        fn transfer_carrier(&self) -> NonZeroU64 {
+            self.carrier
+        }
+
+        fn retain_extent(
+            &self,
+            ipa: u64,
+            len: u64,
+        ) -> Result<Option<RetainedOwnerForkExtent<Self::Pin, Self::Mapping>>, TrapError> {
+            let end = ipa.checked_add(len).unwrap();
+            for (record_id, arena, logical_gen) in &self.extents {
+                let arena_end = arena.ipa + arena.len() as u64;
+                if ipa >= arena.ipa && end <= arena_end {
+                    return Ok(Some(RetainedOwnerForkExtent {
+                        pin: *record_id,
+                        mapping: Arc::clone(arena),
+                        record: OwnerForkRecordSnapshot {
+                            record_id: carrick_core_abi::mm::custody::CarrierStage2RecordId(
+                                *record_id,
+                            ),
+                            ipa: arena.ipa,
+                            len: arena.len(),
+                            host_addr: arena.ptr_raw() as usize,
+                            perms: 7,
+                            logical_owner_generation: *logical_gen,
+                        },
+                    }));
+                }
+            }
+            Ok(None)
+        }
+
+        fn upgrade_native_owner(&self, ipa: u64, generation: u64) -> Option<Self::NativeOwner> {
+            self.native_upgrades.fetch_add(1, Ordering::SeqCst);
+            Some((ipa, generation))
+        }
+
+        fn publish_user_executable(
+            &self,
+            _ipa: u64,
+            _len: u64,
+        ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+            self.published_exec.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn sample_request(carrier: u64, control_ipa: u64) -> PortalForkRequest {
+        PortalForkRequest {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: NonZeroU64::new(carrier).unwrap(),
+                mm: carrick_el1_abi::ReservationMm::new(2).unwrap(),
+                incarnation: NonZeroU64::new(3).unwrap(),
+                sequence: NonZeroU64::new(4).unwrap(),
+            },
+            parent_generation: carrick_el1_abi::ReservationGeneration::new(5).unwrap(),
+            child_mm: carrick_el1_abi::ReservationMm::new(6).unwrap(),
+            kernel_control_ipa: control_ipa,
+            child_tables: PortalForkTableArena::new(0x0000_0008_0020_0000, 0x20_0000).unwrap(),
+            parent_tables: PortalForkTableArena::new(0x0000_0008_0040_0000, 0x20_0000).unwrap(),
+        }
+    }
+
+    #[test]
+    fn owner_fork_retains_file_futex_identity_across_physical_slices() {
+        let backing = InventoryBackingIdentity::SharedFile {
+            device: 71,
+            inode: 72,
+            offset: 0x8000,
+            length: 0x4000,
+        };
+        let (identity, offset) = inherited_futex_identity(backing, 0x104).unwrap();
+        let expected = carrick_guest_mem::SharedFutexFileIdentity {
+            device: 71,
+            inode: 72,
+        };
+        assert_eq!(identity, Some(expected));
+        assert_eq!(offset, 0x8104);
+        let shifted = InventoryBackingIdentity::SharedFile {
+            device: 71,
+            inode: 72,
+            offset: 0x8100,
+            length: 0x100,
+        };
+        assert_eq!(
+            inherited_futex_identity(shifted, 4).unwrap(),
+            (identity, offset)
+        );
+        assert_eq!(
+            inherited_futex_identity(InventoryBackingIdentity::SharedAnon(71), 0x104).unwrap(),
+            (None, 0)
+        );
+        let overflow = InventoryBackingIdentity::SharedFile {
+            device: 71,
+            inode: 72,
+            offset: u64::MAX,
+            length: 4,
+        };
+        assert!(inherited_futex_identity(overflow, 1).is_err());
+    }
+
+    #[test]
+    fn fork_physical_custody_retains_frame_and_structural_copy_and_rejects_mismatched_carrier() {
+        let src_ipa = 0x0000_0004_1000_0000;
+        let dst_ipa = 0x0000_0004_2000_0000;
+        let src = VecArena::new(src_ipa, 0x5a, 0x4000);
+        let dst = VecArena::new(dst_ipa, 0x00, 0x4000);
+        let backend = TestBackend {
+            carrier: NonZeroU64::new(9).unwrap(),
+            extents: vec![
+                (101, Arc::clone(&src), Some(42)),
+                (202, Arc::clone(&dst), None),
+            ],
+            native_upgrades: AtomicUsize::new(0),
+            published_exec: AtomicBool::new(false),
+        };
+        let custody = ForkPhysicalCustody::<TestBrand, TestBackend>::new(
+            &TestSeal,
+            backend,
+            Arc::new(|_, _| None),
+        );
+
+        // Wrong carrier is rejected.
+        let wrong_req = sample_request(8, dst_ipa);
+        assert!(
+            custody
+                .retain(
+                    wrong_req,
+                    PortalForkCustody::Frame {
+                        va: 0x4000,
+                        ipa: src_ipa,
+                        len: 4096,
+                        shared: false,
+                    }
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Matching carrier retains Frame and upgrades native owner.
+        let req = sample_request(9, dst_ipa);
+        let frame_pin = custody
+            .retain(
+                req,
+                PortalForkCustody::Frame {
+                    va: 0x4000,
+                    ipa: src_ipa,
+                    len: 0x2000,
+                    shared: false,
+                },
+            )
+            .unwrap()
+            .expect("frame retained");
+        assert_eq!(custody.backend().native_upgrades.load(Ordering::SeqCst), 1);
+        assert!(frame_pin.retained_host_backing().is_none());
+
+        // StructuralCopy copies bytes, marks icache dirty, and publishes executable.
+        let copy_pin = custody
+            .retain(
+                req,
+                PortalForkCustody::StructuralCopy {
+                    source_ipa: src_ipa + 0x1000,
+                    destination_ipa: dst_ipa + 0x1000,
+                    len: 0x1000,
+                    executable: true,
+                },
+            )
+            .unwrap()
+            .expect("structural copy retained");
+        assert!(matches!(
+            copy_pin.selected(),
+            PortalForkCustody::StructuralCopy {
+                executable: true,
+                ..
+            }
+        ));
+        assert!(dst.bytes.lock()[0x1000..0x2000].iter().all(|&b| b == 0x5a));
+        assert!(dst.bytes.lock()[0..0x1000].iter().all(|&b| b == 0x00));
+        assert_eq!(*dst.dirty_ranges.lock(), vec![(0x1000, 0x1000)]);
+        assert!(custody.backend().published_exec.load(Ordering::SeqCst));
+
+        // Same record_id copy is refused.
+        assert!(
+            custody
+                .retain(
+                    req,
+                    PortalForkCustody::StructuralCopy {
+                        source_ipa: dst_ipa,
+                        destination_ipa: dst_ipa + 0x1000,
+                        len: 0x1000,
+                        executable: false,
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Out-of-window destination is refused.
+        assert!(
+            custody
+                .retain(
+                    req,
+                    PortalForkCustody::StructuralCopy {
+                        source_ipa: src_ipa,
+                        destination_ipa: src_ipa,
+                        len: 0x1000,
+                        executable: false,
+                    },
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fork_table_resolver_checks_bounds_and_refuses_live_executable_publication() {
+        let ipa = 0x0000_0008_4000_0000;
+        let arena = VecArena::new(ipa, 0x33, 0x4000);
+        let resolver =
+            ForkTableResolver::<TestBrand, VecArena>::new(&TestSeal, vec![Arc::clone(&arena)]);
+        assert_eq!(
+            resolver.host_ptr_for_range(ipa + 0x1000, 0x3000),
+            Some(arena.ptr_raw().wrapping_add(0x1000))
+        );
+        assert_eq!(resolver.host_ptr_for_range(ipa + 0x1000, 0x3001), None);
+        assert_eq!(resolver.host_ptr_for_range(ipa - 1, 1), None);
+        assert_eq!(
+            resolver.publish_user_executable(ipa, 0x1000),
+            Err(carrick_mmu_core::aarch64::PageTableError::GuestOwnsLiveDescriptors)
+        );
+    }
+}

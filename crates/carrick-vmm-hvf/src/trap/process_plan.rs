@@ -6,6 +6,75 @@
 
 use super::*;
 
+#[derive(::core::fmt::Debug)]
+pub(crate) enum HvfProcessPlanBrand {}
+
+pub(crate) struct HvfProcessPlanSeal {
+    _private: (),
+}
+
+impl carrick_aarch64::process_plan::ProcessPlanBrand for HvfProcessPlanBrand {
+    type Seal = HvfProcessPlanSeal;
+}
+
+const HVF_PROCESS_PLAN_SEAL: HvfProcessPlanSeal = HvfProcessPlanSeal { _private: () };
+
+const _: () = {
+    trait AssertNotDefault {
+        const NOT_DEFAULT: () = ();
+    }
+    impl<T: ?Sized> AssertNotDefault for T {}
+    struct Check<T: ?Sized>(core::marker::PhantomData<T>);
+    #[allow(dead_code)]
+    impl<T: Default> Check<T> {
+        const NOT_DEFAULT: usize = 0;
+    }
+    let (): () = Check::<HvfProcessPlanSeal>::NOT_DEFAULT;
+};
+
+impl carrick_aarch64::process_plan::ForkMappingView for ThreadMappingDesc {
+    fn start(&self) -> u64 {
+        self.start
+    }
+    fn end(&self) -> u64 {
+        self.end
+    }
+    fn size(&self) -> usize {
+        self.size
+    }
+    fn ipa(&self) -> u64 {
+        self.ipa
+    }
+}
+
+impl carrick_aarch64::process_plan::ForkMappingView for ProcessMappingDesc {
+    fn start(&self) -> u64 {
+        self.start
+    }
+    fn end(&self) -> u64 {
+        self.end
+    }
+    fn size(&self) -> usize {
+        self.size
+    }
+    fn ipa(&self) -> u64 {
+        self.ipa
+    }
+}
+
+pub(crate) use carrick_aarch64::process_plan::{
+    fork_mapping_requires_base_translation, invalidate_projected_fork_omissions,
+    repoint_inherited_invalid_alias,
+};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn thread_mapping_semantic_ipa_at(
+    mapping: &ThreadMappingDesc,
+    address: u64,
+) -> Option<u64> {
+    carrick_aarch64::process_plan::thread_mapping_semantic_ipa_at(mapping, address)
+}
+
 /// Production projection builder, shared with the descriptor regression witness.
 fn build_projected_fork_mappings(
     tables: &mut carrick_mmu_core::aarch64::PageTableManager,
@@ -68,65 +137,14 @@ fn clear_projected_fork_gaps(
     shares_mm: bool,
     ranges: &[carrick_hal::ForkProjectionRange],
 ) -> Result<(), TrapError> {
-    if shares_mm || ForkCarrickWindow::containing(mapping.start, mapping.end).is_some() {
-        return Ok(());
-    }
-    let clear = |tables: &mut carrick_mmu_core::aarch64::PageTableManager, start, end| {
-        let len =
-            usize::try_from(end - start).map_err(|_| TrapError::MappingTooLarge(end - start))?;
-        tables
-            .clear_offline_fork_range(start, len)
-            .map_err(|error| {
-                TrapError::Hypervisor(format!(
-                    "clear child fork VMA gap 0x{start:x}..0x{end:x}: {error:?}"
-                ))
-            })?;
-        Ok::<(), TrapError>(())
-    };
-    let mut cursor = mapping.start;
-    let first = ranges.partition_point(|range| range.va.saturating_add(range.len) <= cursor);
-    for range in &ranges[first..] {
-        if range.va >= mapping.end {
-            break;
-        }
-        if cursor < range.va {
-            clear(tables, cursor, range.va.min(mapping.end))?;
-        }
-        cursor = cursor.max(range.va.saturating_add(range.len).min(mapping.end));
-    }
-    if cursor < mapping.end {
-        clear(tables, cursor, mapping.end)?;
-    }
-    Ok(())
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn invalidate_projected_fork_omissions(
-    page_tables: &mut carrick_mmu_core::aarch64::PageTableManager,
-    shares_mm: bool,
-    ranges: &[carrick_hal::ForkProjectionRange],
-) -> Result<(), TrapError> {
-    if shares_mm {
-        return Ok(());
-    }
-    for range in ranges
-        .iter()
-        .filter(|range| range.disposition == carrick_hal::ForkLeafDisposition::Omit)
-    {
-        let len = usize::try_from(range.len).map_err(|_| {
-            TrapError::Hypervisor(format!(
-                "hvpatch fork omitted semantic range at VA 0x{:x} is too large: 0x{:x}",
-                range.va, range.len
-            ))
-        })?;
-        page_tables.invalidate(range.va, len, None).map_err(|error| {
-            TrapError::Hypervisor(format!(
-                "invalidate hvpatch child MADV_DONTFORK leaves at semantic VA 0x{:x}+0x{:x}: {error:?}",
-                range.va, range.len
-            ))
-        })?;
-    }
-    Ok(())
+    carrick_aarch64::process_plan::clear_projected_fork_gaps(
+        tables,
+        mapping.start,
+        mapping.end,
+        shares_mm,
+        ForkCarrickWindow::containing(mapping.start, mapping.end).is_some(),
+        ranges,
+    )
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -181,49 +199,10 @@ pub(super) fn disarm_independent_fork_mappings(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn thread_mapping_semantic_ipa_at(
-    mapping: &ThreadMappingDesc,
-    address: u64,
-) -> Option<u64> {
-    let offset = address.checked_sub(mapping.start)?;
-    if offset >= mapping.size as u64 {
-        return None;
-    }
-    mapping.ipa.checked_add(offset)
-}
-
-/// Fork-source mappings that own inherited inventory extents, indexed by the
-/// translation they produce.
-///
-/// A mapping satisfies `thread_mapping_semantic_ipa_at(overlay, va) ==
-/// Some(translated)` only if `overlay.ipa - overlay.start == translated - va`
-/// and `va` lies inside it. The first half is independent of `va`, so it is an
-/// index key; the second half stays an exact per-candidate check, so the
-/// predicate is unchanged.
-///
-/// This exists because the previous shape asked the question by scanning EVERY
-/// source mapping and, for each one, recomputing its inherited inventory
-/// extents — a fresh `Vec` allocation and a full pass over the parent frame
-/// inventory. Inside the per-mapping fork loop that is O(M^2 * I) for a
-/// process with M mappings and an I-row inventory: measured 2026-08-30 at
-/// 13.3% of carrier CPU in this function plus 8.6% in the O(1)
-/// `thread_mapping_semantic_ipa_at` it calls, i.e. ~22% of a fork/exit storm
-/// spent re-deriving facts that do not depend on the candidate at all. Fork is
-/// the most horizontal path there is, so this cost compounds into every
-/// workload that forks.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug, ::core::default::Default)]
-pub(crate) struct ForkOverlayOwnerIndex {
-    /// `(translation delta, mapping start) -> source mapping indexes`, for the
-    /// mappings that own inherited inventory extents. The value is a list
-    /// because two source mappings may legitimately share a start and a delta
-    /// while differing in size; collapsing them to one index would let the
-    /// surviving row be the candidate itself and silently answer "no owner".
-    by_delta_and_start: std::collections::BTreeMap<(u64, u64), Vec<usize>>,
-    /// Largest mapping size present per delta, so a query walks back only as
-    /// far as a mapping could possibly reach.
-    widest_by_delta: std::collections::BTreeMap<u64, u64>,
-}
+#[derive(::core::fmt::Debug)]
+pub(crate) struct ForkOverlayOwnerIndex(
+    carrick_aarch64::process_plan::ForkOverlayOwnerIndex<HvfProcessPlanBrand>,
+);
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl ForkOverlayOwnerIndex {
@@ -234,25 +213,15 @@ impl ForkOverlayOwnerIndex {
         mappings: &[ThreadMappingDesc],
         inventory: &ForkInventoryByStage2,
     ) -> Self {
-        note_hot_path_rows(HotPathScan::ForkMappings, mappings.len());
-        if inventory.is_empty() {
-            return Self::default();
-        }
-        let mut index = Self::default();
-        for (position, overlay) in mappings.iter().enumerate() {
-            if inherited_fork_inventory_extents_indexed(custody, overlay, inventory).is_empty() {
-                continue;
-            }
-            let delta = overlay.ipa.wrapping_sub(overlay.start);
-            index
-                .by_delta_and_start
-                .entry((delta, overlay.start))
-                .or_default()
-                .push(position);
-            let widest = index.widest_by_delta.entry(delta).or_insert(0);
-            *widest = (*widest).max(overlay.size as u64);
-        }
-        index
+        Self(carrick_aarch64::process_plan::ForkOverlayOwnerIndex::build(
+            &HVF_PROCESS_PLAN_SEAL,
+            mappings,
+            !inventory.is_empty(),
+            |overlay| {
+                !inherited_fork_inventory_extents_indexed(custody, overlay, inventory).is_empty()
+            },
+            |rows| note_hot_path_rows(HotPathScan::ForkMappings, rows),
+        ))
     }
 
     /// True when some OTHER source mapping that owns inherited inventory
@@ -264,34 +233,10 @@ impl ForkOverlayOwnerIndex {
         va: u64,
         translated: u64,
     ) -> bool {
-        let delta = translated.wrapping_sub(va);
-        let Some(&widest) = self.widest_by_delta.get(&delta) else {
-            return false;
-        };
-        // Only a mapping starting in `[va - widest, va]` can contain `va`, so
-        // this is a bounded range walk rather than a pass over the bucket. The
-        // delta alone is NOT selective enough: a process whose mappings sit at
-        // a constant ipa-to-va offset puts every one of them in one bucket,
-        // which is the common case and would restore the linear scan.
-        let lower = va.saturating_sub(widest);
-        let mut visited = 0usize;
-        let mut found = false;
-        'search: for (&(_, start), positions) in
-            self.by_delta_and_start.range((delta, lower)..=(delta, va))
-        {
-            debug_assert!(start <= va);
-            for &position in positions {
-                visited += 1;
-                if position != candidate_index
-                    && thread_mapping_semantic_ipa_at(&mappings[position], va) == Some(translated)
-                {
-                    found = true;
-                    break 'search;
-                }
-            }
-        }
-        note_hot_path_rows(HotPathScan::ForkMappings, visited);
-        found
+        self.0
+            .has_overlay_owner(mappings, candidate_index, va, translated, |visited| {
+                note_hot_path_rows(HotPathScan::ForkMappings, visited);
+            })
     }
 }
 
@@ -318,30 +263,11 @@ pub(super) fn fork_translation_has_overlay_owner(
     index.has_overlay_owner(mappings, candidate_index, va, translated)
 }
 
-/// Overlay owners of one forking process's translations, indexed by the
-/// translation they produce.
-///
-/// A row can satisfy the overlay predicate only if its `ipa - start` equals
-/// `translated - va` and it starts within its own length of `va`, so those two
-/// facts are the index and the exact containment test stays a per-candidate
-/// check. Same construction as [`ForkOverlayOwnerIndex`], and for the same
-/// reason: the previous shape asked the question by scanning every source
-/// mapping AND the whole carrier-global alias registry, once per mapping, so a
-/// process with M mappings in a carrier holding R alias rows paid O(M * (M + R))
-/// per fork. Measured 20.1% of carrier CPU under a fork/exit storm even after
-/// the call was made lazy.
-///
-/// The alias half admits exactly the scopes the original predicate did: the
-/// scopes `alias_matches_process_scope` accepts, plus this container's root
-/// regardless of `mm_root_slot`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug, ::core::default::Default)]
-pub(crate) struct ForkTranslationOverlayIndex {
-    mappings_by_delta_and_start: std::collections::BTreeMap<(u64, u64), Vec<usize>>,
-    mappings_widest_by_delta: std::collections::BTreeMap<u64, u64>,
-    aliases_by_delta_and_start: std::collections::BTreeMap<(u64, u64), Vec<AliasBacking>>,
-    aliases_widest_by_delta: std::collections::BTreeMap<u64, u64>,
-}
+#[derive(::core::fmt::Debug)]
+pub(crate) struct ForkTranslationOverlayIndex(
+    carrick_aarch64::process_plan::ForkTranslationOverlayIndex<HvfProcessPlanBrand>,
+);
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl ForkTranslationOverlayIndex {
@@ -350,17 +276,6 @@ impl ForkTranslationOverlayIndex {
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
     ) -> Self {
-        let mut index = Self::default();
-        for (position, overlay) in mappings.iter().enumerate() {
-            let delta = overlay.ipa.wrapping_sub(overlay.start);
-            index
-                .mappings_by_delta_and_start
-                .entry((delta, overlay.start))
-                .or_default()
-                .push(position);
-            let widest = index.mappings_widest_by_delta.entry(delta).or_insert(0);
-            *widest = (*widest).max(overlay.end.saturating_sub(overlay.start));
-        }
         let registry = alias_registry().lock();
         let mut scopes: Vec<AliasOwnershipScope> =
             AliasRegistry::process_visible_scopes(mm_root_slot, container_root).to_vec();
@@ -368,21 +283,21 @@ impl ForkTranslationOverlayIndex {
         if !scopes.contains(&container_scope) {
             scopes.push(container_scope);
         }
+        let mut aliases = Vec::new();
         for scope in scopes {
             let rows = registry.scope_rows(scope);
             note_alias_state_rows_scanned(rows.len());
             for (_, alias) in rows {
-                let delta = alias.ipa.wrapping_sub(alias.start);
-                index
-                    .aliases_by_delta_and_start
-                    .entry((delta, alias.start))
-                    .or_default()
-                    .push(*alias);
-                let widest = index.aliases_widest_by_delta.entry(delta).or_insert(0);
-                *widest = (*widest).max(alias.size as u64);
+                aliases.push((alias.start, alias.size, alias.ipa));
             }
         }
-        index
+        Self(
+            carrick_aarch64::process_plan::ForkTranslationOverlayIndex::build(
+                &HVF_PROCESS_PLAN_SEAL,
+                mappings,
+                aliases,
+            ),
+        )
     }
 
     pub(super) fn has_overlay_owner(
@@ -392,163 +307,9 @@ impl ForkTranslationOverlayIndex {
         va: u64,
         translated: u64,
     ) -> bool {
-        let delta = translated.wrapping_sub(va);
-        if let Some(&widest) = self.mappings_widest_by_delta.get(&delta) {
-            let lower = va.saturating_sub(widest);
-            for (_, positions) in self
-                .mappings_by_delta_and_start
-                .range((delta, lower)..=(delta, va))
-            {
-                for &position in positions {
-                    let overlay = &mappings[position];
-                    if position != candidate_index
-                        && va >= overlay.start
-                        && va < overlay.end
-                        && overlay
-                            .ipa
-                            .checked_add(va - overlay.start)
-                            .is_some_and(|ipa| ipa == translated)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        let Some(&widest) = self.aliases_widest_by_delta.get(&delta) else {
-            return false;
-        };
-        let lower = va.saturating_sub(widest);
-        self.aliases_by_delta_and_start
-            .range((delta, lower)..=(delta, va))
-            .flat_map(|(_, aliases)| aliases)
-            .any(|alias| {
-                va >= alias.start
-                    && va < alias.start.saturating_add(alias.size as u64)
-                    && alias.ipa.checked_add(va.saturating_sub(alias.start)) == Some(translated)
-            })
+        self.0
+            .has_overlay_owner(mappings, candidate_index, va, translated)
     }
-}
-
-/// The boot-time shared aperture is a physical stage-2 owner, not one dense
-/// guest-visible mapping. Linux `MAP_SHARED` sub-allocations install sparse
-/// stage-1 leaves anywhere inside it, so the aperture's first VA may be absent
-/// even while later leaves are live. Fork copies the parent's stage-1 graph
-/// separately; do not treat the missing *base* leaf as a corrupt child graph.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn fork_mapping_requires_base_translation(
-    start: u64,
-    size: usize,
-    is_dynamic_alias: bool,
-) -> bool {
-    is_dynamic_alias
-        || start != crate::memory::LINUX_SHARED_FILE_BASE
-        || size != crate::memory::LINUX_SHARED_FILE_SIZE as usize
-}
-
-/// Project an authenticated inherited alias into an invalid child leaf without
-/// making an untouched page accessible.
-///
-/// Private anonymous mappings can be armed for first touch before `fork`: the
-/// leaf is invalid but retains its old output address, while the current alias
-/// registry and frame inventory already name the exact live global frame. The
-/// child image must retain that authenticated output for its later fault, with
-/// every validity and permission bit unchanged.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn repoint_inherited_invalid_alias(
-    page_tables: &mut carrick_mmu_core::aarch64::PageTableManager,
-    start: u64,
-    current_ipa: u64,
-    len: usize,
-    eligible: bool,
-    inventory_covers_compound: impl Fn(u64) -> bool,
-) -> Result<bool, carrick_mmu_core::aarch64::PageTableError> {
-    use carrick_mmu_core::aarch64::{
-        El1PrivateLeafState, el1_private_leaf_state, terminal_descriptor,
-        terminal_descriptor_is_retired,
-    };
-    if !eligible {
-        return Ok(false);
-    }
-    let private_state = |tables: &carrick_mmu_core::aarch64::PageTableManager, va| {
-        el1_private_leaf_state(terminal_descriptor(tables.debug_walk(va)))
-    };
-    let is_retired = |tables: &carrick_mmu_core::aarch64::PageTableManager, va| {
-        terminal_descriptor_is_retired(terminal_descriptor(tables.debug_walk(va)))
-    };
-    const PAGE: u64 = 4 * 1024;
-    const COMPOUND: u64 = CowArmedRanges::COMPOUND_SIZE;
-    let pages = (len as u64).div_ceil(PAGE);
-    let mut needs_edit = false;
-    // Preflight the complete offline edit against the child's planned frame
-    // inventory. A covered retained output is an authenticated fork snapshot,
-    // even when this older alias row names a different IPA. A missing output
-    // may be replaced only by a compound the child will actually inherit.
-    // Checking every page keeps one old row from overwriting a newer overlay
-    // in the middle of its semantic span.
-    for index in 0..pages {
-        let offset = index
-            .checked_mul(PAGE)
-            .ok_or(carrick_mmu_core::aarch64::PageTableError::BadAddress)?;
-        let page_va = start
-            .checked_add(offset)
-            .ok_or(carrick_mmu_core::aarch64::PageTableError::BadAddress)?;
-        if private_state(page_tables, page_va) == El1PrivateLeafState::Malformed {
-            return Err(carrick_mmu_core::aarch64::PageTableError::BadAddress);
-        }
-        let target = current_ipa
-            .checked_add(offset)
-            .ok_or(carrick_mmu_core::aarch64::PageTableError::BadAddress)?;
-        let Some(output) = page_tables.translate_retained_output(page_va) else {
-            continue;
-        };
-        if page_tables.translate(page_va).is_some() {
-            continue;
-        }
-        if is_retired(page_tables, page_va) {
-            needs_edit = true;
-            continue;
-        }
-        if inventory_covers_compound(align_down(output, COMPOUND)) {
-            continue;
-        }
-        if !inventory_covers_compound(align_down(target, COMPOUND))
-            && private_state(page_tables, page_va) != El1PrivateLeafState::Prepared
-        {
-            return Err(carrick_mmu_core::aarch64::PageTableError::BadAddress);
-        }
-        needs_edit = true;
-    }
-    if !needs_edit {
-        return Ok(false);
-    }
-    let mut changed = false;
-    for index in 0..pages {
-        let page_va = start + index * PAGE;
-        let target = current_ipa + index * PAGE;
-        let Some(output) = page_tables.translate_retained_output(page_va) else {
-            continue;
-        };
-        if page_tables.translate(page_va).is_none() {
-            if is_retired(page_tables, page_va) {
-                page_tables.clear_inaccessible_invalid_fork_leaf(page_va)?;
-                changed = true;
-                continue;
-            }
-            if inventory_covers_compound(align_down(output, COMPOUND)) {
-                continue;
-            }
-            if inventory_covers_compound(align_down(target, COMPOUND)) {
-                if output != target {
-                    changed |=
-                        page_tables.repoint_preserving_attributes(page_va, target, PAGE, None)?;
-                }
-            } else if private_state(page_tables, page_va) == El1PrivateLeafState::Prepared {
-                page_tables.clear_inaccessible_invalid_fork_leaf(page_va)?;
-                changed = true;
-            }
-        }
-    }
-    Ok(changed)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
