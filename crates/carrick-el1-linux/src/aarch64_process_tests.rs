@@ -14645,6 +14645,26 @@ fn activate_target(
 ) -> carrick_sched_core::SwitchedIn {
     let zone = source.zone;
     for _ in 0..8 {
+        // Inspect the queued sibling before selection: switch_in_full consumes
+        // a delivered wake and clears its handback to Resumed (#3401).
+        if let Some(head) = zone.runnable_head(source.slot)
+            && head != binding.record.id
+        {
+            let pending_handback = zone.record(head).handback();
+            assert!(
+                !matches!(
+                    pending_handback,
+                    Some(
+                        carrick_sched_core::Handback::Signal
+                            | carrick_sched_core::Handback::Timeout
+                            | carrick_sched_core::Handback::Woken
+                    )
+                ),
+                "activate_target must not requeue never-run sibling {:?} with pending wake handback {:?} via requeue_preempted (#3390); activate in queue order instead",
+                head,
+                pending_handback
+            );
+        }
         let switched = zone
             .switch_in_full(source.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
@@ -14667,20 +14687,6 @@ fn activate_target(
             task.publish_lifecycle(identity.lifecycle_page, identity.control_slot);
             return switched;
         }
-        let pending_handback = zone.record(switched.record).handback();
-        assert!(
-            !matches!(
-                pending_handback,
-                Some(
-                    carrick_sched_core::Handback::Signal
-                        | carrick_sched_core::Handback::Timeout
-                        | carrick_sched_core::Handback::Woken
-                )
-            ),
-            "activate_target must not requeue never-run sibling {:?} with pending wake handback {:?} via requeue_preempted (#3390); activate in queue order instead",
-            switched.record,
-            pending_handback
-        );
         assert!(
             zone.requeue_preempted(
                 source.slot,
@@ -14853,10 +14859,11 @@ fn activate_target_in_queue_order_preserves_pending_wake_handback() {
         let (fixture, source, sibling, target) = make_queued_handback_and_target_pair(kind);
         let switched_sibling = activate_target(source, &fixture.task, &sibling);
         assert_eq!(switched_sibling.record, sibling.record.id);
+        assert!(switched_sibling.result.is_some(), "{kind:?} wake must be delivered");
         assert_eq!(
             fixture.zone.record(sibling.record.id).handback(),
-            Some(kind),
-            "activating in queue order must preserve the sibling's pending {kind:?} handback"
+            Some(carrick_sched_core::Handback::Resumed),
+            "activating in queue order must consume the sibling's {kind:?} handback"
         );
         let switched_target = activate_target(source, &fixture.task, &target);
         assert_eq!(switched_target.record, target.record.id);
