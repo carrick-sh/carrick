@@ -4800,6 +4800,7 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
 pub struct LoadedRingOwnerControl<'a> {
     binding: carrick_el1_abi::ExecutionBinding,
     control: &'a ThreadControlSlot,
+    _live: carrick_sched_core::LiveRecordIncarnation,
 }
 
 impl<'a> LoadedRingOwnerControl<'a> {
@@ -5061,22 +5062,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             return Ok(None);
         };
         let zone = anonymous_owner::retained_cow_zone(&custody.ram)?;
-        let member = zone.record(record.id);
-        let identity = member.identity();
-        if member.incarnation() != record.incarnation
-            || !member.is_native_owned()
-            || identity.tid != binding.task.raw()
-            || identity.serial != binding.thread_generation.raw()
-            || identity.mm != binding.mm.raw()
-            || identity.generation != binding.generation.raw()
-            || identity.control_slot != address
-        {
+        let Some(live) = zone.record(record.id).authenticate_live_incarnation(record) else {
             return Ok(None);
-        }
+        };
         drop(custody);
         Ok(control
             .native_signal_owner()
-            .then_some(LoadedRingOwnerControl { binding, control }))
+            .then_some(LoadedRingOwnerControl {
+                binding,
+                control,
+                _live: live,
+            }))
     }
 
     pub fn fixture_run_until_native_kick(
