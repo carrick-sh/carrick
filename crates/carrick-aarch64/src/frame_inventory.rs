@@ -115,7 +115,14 @@ pub trait InventoryOwner: Copy + Ord + Default + core::fmt::Debug + core::hash::
 ///
 /// Fields are private, so a value exists only through [`Sealed::new`], is
 /// edited only through [`Sealed::edit`] and taken apart only through
-/// [`Sealed::into_inner`]; each takes `O`'s seal. Reads borrow `T` through
+/// [`Sealed::into_inner`]; each takes `O`'s seal.
+///
+/// What `Sealed` seals is construction, field edits and unwrapping. A holder
+/// of two `&mut Sealed<O, T>` can still exchange the two whole values
+/// (`mem::swap`), as with any `&mut`; the carrier never hands `&mut` to a
+/// sealed value outside itself. The shared frame registry, which borrowed
+/// inventories reach through a cloneable handle, hands out no `&mut` at all
+/// without the seal (see [`SharedFrameRegistry`]). Reads borrow `T` through
 /// `Deref`, and `Debug` prints exactly `T`'s `Debug`.
 ///
 /// Without a seal there is no constructor, no field literal, no edit and no
@@ -659,7 +666,6 @@ pub struct CowInventorySplit<O: InventoryOwner> {
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
-    ::core::fmt::Debug,
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
     ::core::cmp::Ord,
@@ -669,6 +675,17 @@ pub struct AuthenticatedLease<O: InventoryOwner> {
     lease: (u64, u64),
     owner_generation: u64,
     owner: core::marker::PhantomData<fn() -> O>,
+}
+
+// Not derived: prints exactly the fields the carrier printed before the
+// brand was added.
+impl<O: InventoryOwner> core::fmt::Debug for AuthenticatedLease<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthenticatedLease")
+            .field("lease", &self.lease)
+            .field("owner_generation", &self.owner_generation)
+            .finish()
+    }
 }
 
 impl<O: InventoryOwner> AuthenticatedLease<O> {
@@ -1200,16 +1217,20 @@ pub struct CowArmedSpan {
 ///     ArmedSpanCandidate { span, owner: core::marker::PhantomData }
 /// }
 /// ```
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::Eq, ::core::cmp::PartialEq)]
 pub struct ArmedSpanCandidate<O: InventoryOwner> {
     span: CowArmedSpan,
     owner: core::marker::PhantomData<fn() -> O>,
+}
+
+// Not derived: prints the unbranded tuple form the carrier printed before
+// the brand was added.
+impl<O: InventoryOwner> core::fmt::Debug for ArmedSpanCandidate<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ArmedSpanCandidate")
+            .field(&self.span)
+            .finish()
+    }
 }
 
 impl<O: InventoryOwner> ArmedSpanCandidate<O> {
@@ -1796,6 +1817,36 @@ mod tests {
         type Seal = TestSeal;
     }
     const SEAL: TestSeal = TestSeal(());
+
+    /// Branding adds no text: the lease and the span candidate print exactly
+    /// what the carrier's unbranded types printed (#3490 review).
+    #[test]
+    fn branded_lease_and_candidate_debug_as_before() {
+        let lease = AuthenticatedLease::<TestBrand>::new(
+            &SEAL,
+            (0x8000_0000_dead_0000, 0x20_0000),
+            0xffff_0000_0000_0007,
+        );
+        assert_eq!(
+            format!("{lease:?}"),
+            "AuthenticatedLease { lease: (9223372040590655488, 2097152), \
+             owner_generation: 18446462598732840967 }"
+        );
+        let candidate = ArmedSpanCandidate::<TestBrand> {
+            span: CowArmedSpan {
+                va: 0x7fff_0000_1000,
+                len: 0x3000,
+                executable: true,
+                kernel_only: false,
+            },
+            owner: core::marker::PhantomData,
+        };
+        assert_eq!(
+            format!("{candidate:?}"),
+            "ArmedSpanCandidate(CowArmedSpan { va: 140733193392128, len: 12288, \
+             executable: true, kernel_only: false })"
+        );
+    }
 
     /// The sealed queue keeps the moved queue's order and dedup: one entry
     /// per item, FIFO by sequence, a popped item requeues once, and
