@@ -618,6 +618,44 @@ pub struct CowInventorySplit<O: InventoryOwner> {
 /// names the successor's lease by address alone; resolving it by address
 /// retired an unrelated live extent (a guest COW grant EL1 had just used, the
 /// `grant is not this MM's extent` fatal).
+///
+/// A lease is branded with the carrier `O` that authenticated it: minting one
+/// takes `O`'s seal, and only `O`'s inventory selects with it. A lease minted
+/// under another brand's seal cannot select `O`'s extents:
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::alias_registry::AliasBacking;
+/// use carrick_aarch64::frame_inventory::{AuthenticatedLease, InventoryOwner};
+/// // A foreign crate's own brand and seal: it may seal ranges of its own.
+/// #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// struct Mine;
+/// struct MySeal;
+/// impl InventoryOwner for Mine {
+///     type Seal = MySeal;
+/// }
+/// mod carrier {
+///     use super::*;
+///     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///     pub struct Brand;
+///     pub struct Seal(());
+///     impl InventoryOwner for Brand {
+///         type Seal = Seal;
+///     }
+///     pub fn select(_leases: &std::collections::BTreeSet<AuthenticatedLease<Brand>>) {}
+/// }
+/// fn attack(row: &AliasBacking) {
+///     let lease = AuthenticatedLease::<Mine>::of_alias(&MySeal, row);
+///     carrier::select(&std::collections::BTreeSet::from([lease]));
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::alias_registry::AliasBacking;
+/// use carrick_aarch64::frame_inventory::{AuthenticatedLease, InventoryOwner};
+/// fn forge<O: InventoryOwner>(row: &AliasBacking) -> AuthenticatedLease<O> {
+///     AuthenticatedLease::of_alias(row)
+/// }
+/// ```
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -1124,6 +1162,44 @@ pub struct CowArmedSpan {
 /// The candidate is branded with the carrier `O` whose sealed ranges found
 /// it, so a candidate minted from another brand's ranges cannot stand in for
 /// one of `O`'s.
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::frame_inventory::{
+///     ArmedSpanCandidate, CowArmedRanges, InventoryOwner, Sealed,
+/// };
+/// // A foreign crate's own brand and seal: it may seal ranges of its own.
+/// #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// struct Mine;
+/// struct MySeal;
+/// impl InventoryOwner for Mine {
+///     type Seal = MySeal;
+/// }
+/// mod carrier {
+///     use super::*;
+///     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///     pub struct Brand;
+///     pub struct Seal(());
+///     impl InventoryOwner for Brand {
+///         type Seal = Seal;
+///     }
+///     pub fn repoint(_candidate: ArmedSpanCandidate<Brand>) {}
+/// }
+/// fn attack(raw: CowArmedRanges) {
+///     let mine = Sealed::<Mine, _>::new(&MySeal, raw);
+///     if let Some(candidate) = mine.span_for(&MySeal, 0x1000) {
+///         carrier::repoint(candidate);
+///     }
+/// }
+/// ```
+///
+/// Nor can one be spelled as a literal:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::frame_inventory::{ArmedSpanCandidate, CowArmedSpan, InventoryOwner};
+/// fn forge<O: InventoryOwner>(span: CowArmedSpan) -> ArmedSpanCandidate<O> {
+///     ArmedSpanCandidate { span, owner: core::marker::PhantomData }
+/// }
+/// ```
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
