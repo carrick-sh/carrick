@@ -1048,11 +1048,13 @@ impl<C: ProcessContext + 'static> NativeSignalFixture<C> {
         process: carrick_core_abi::EntryTaskKey,
         process_birth: carrick_core_abi::BirthSerial,
         make_words: fn(AddressContext<RootGpa>) -> C,
+        visible_pid: Option<NonZeroU32>,
     ) -> Self {
         let fixture = Self::with_identity_for::<B>(
             true,
             |_| (binding, process, process_birth, 5),
             make_words,
+            visible_pid,
         );
         fixture.runtime.give_fixture_root_a_cwd();
         fixture
@@ -1069,6 +1071,7 @@ impl<C: ProcessContext + 'static> NativeSignalFixture<C> {
             u64,
         ),
         make_words: fn(AddressContext<RootGpa>) -> C,
+        visible_pid: Option<NonZeroU32>,
     ) -> Self {
         // SAFETY: one lazily committed mapping owns this zero-valid compact zone for
         // the entire leaked host-test fixture lifetime.
@@ -1095,7 +1098,7 @@ impl<C: ProcessContext + 'static> NativeSignalFixture<C> {
         task.mm
             .thread_generation
             .store(binding.thread_generation.raw(), Ordering::Release);
-        task.publish_visible_pid(process.raw() as u32);
+        task.publish_visible_pid(visible_pid.map_or(process.raw() as u32, NonZeroU32::get));
         task.publish_lifecycle(page as *const _ as u64, control as *const _ as u64);
         control.publish_host_birth_identity(
             carrick_core::terminal::ThreadBirthIdentity::from_parts(
@@ -1277,7 +1280,9 @@ impl NativeSignalFixture {
             u64,
         ),
     ) -> Self {
-        Self::with_identity_for::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(seed, identity, words)
+        Self::with_identity_for::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            seed, identity, words, None,
+        )
     }
 
     pub fn install_sigint_handler(&self, restart: bool) {
@@ -2304,6 +2309,7 @@ impl<C: ProcessContext + 'static> NativeServiceCapacityFixture<C> {
                 )
             },
             make_words,
+            None,
         );
         Self::from_fixture_rusage(fixture, children, UserVa::new(0))
     }
@@ -2641,6 +2647,7 @@ fn native_exec_fixture_for<
         carrick_core_abi::EntryTaskKey::from_raw(41),
         carrick_core_abi::BirthSerial::of_task(TaskSerial::from_raw_u64(11).unwrap()),
         make_words,
+        None,
     )
 }
 
@@ -5512,20 +5519,10 @@ fn exec_succeeds_when_task_keys_are_not_namespace_tids() {
         carrick_core_abi::EntryTaskKey::from_raw(198_057),
         carrick_core_abi::BirthSerial::of_task(TaskSerial::from_raw_u64(11).unwrap()),
         words,
+        NonZeroU32::new(2),
     );
     // The namespace view: the process and its thread are pid 2.
-    fixture.task.publish_visible_pid(2);
-    // SAFETY: the fixture's sole member; nothing else reads its slot yet.
-    unsafe { fixture.control.promote_exec_identity_owned(2) };
-    {
-        let mut graph = fixture.runtime.graph.lock();
-        let key = graph.owner.tasks().values().next().unwrap().key();
-        let row = graph.owner.task_mut(key).unwrap();
-        row.metadata_mut().namespace_pid = 2;
-        for thread in &mut row.threads.threads {
-            thread.tid = 2;
-        }
-    }
+    assert_eq!(fixture.task.visible_pid(), Some(2));
     let source = BornInZoneSource {
         zone: fixture.zone,
         slot: fixture.slot,
