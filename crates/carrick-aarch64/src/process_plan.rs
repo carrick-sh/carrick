@@ -3,17 +3,21 @@
 //! and bounded delta-indexed overlay-owner lookups.
 //!
 //! Carrier-specific task state (`HvfTaskState`, `CarrierVmCustody`,
-//! `HvpatchFrameInventory`, `CowArmedRanges`, and HVF probes) stays in the
-//! carrier crate until the carrier VM-handle trait lands.
+//! `HvpatchFrameInventory`, and HVF probes) stays in the carrier crate until
+//! the carrier VM-handle trait lands.
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use carrick_hal::TrapError;
 
-/// Compound frame size (2 MiB) used by HVPatch inventory-covered invalid-alias
-/// repointing.
-const COMPOUND_SIZE: u64 = 2 * 1024 * 1024;
+/// Compound grain the child frame inventory publishes, and so the grain at
+/// which inventory-covered invalid-alias repointing queries it. It is the COW
+/// compound, owned by [`CowArmedRanges`]; a second constant here drifted to
+/// 2 MiB and made fork fail with `BadAddress` (#3515).
+///
+/// [`CowArmedRanges`]: crate::frame_inventory::CowArmedRanges
+const COMPOUND_SIZE: u64 = crate::frame_inventory::CowArmedRanges::COMPOUND_SIZE;
 
 /// Carrier-private brand authenticating fork process-plan index instances
 /// ([`ForkOverlayOwnerIndex`] and [`ForkTranslationOverlayIndex`]).
