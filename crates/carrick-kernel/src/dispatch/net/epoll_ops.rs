@@ -4931,7 +4931,7 @@ mod nested_epoll_readiness_tests {
     }
 
     #[test]
-    fn epoll_fork_shared_preserves_opaque_user_data_tokens() {
+    fn epoll_shared_open_file_preserves_opaque_user_data_tokens() {
         let mut parent = SyscallDispatcher::new();
         let mut parent_mem = LinearMemory::new(0x1000, vec![0; 0x2000]);
         let parent_kernel = parent.capture_one_task_context().unwrap();
