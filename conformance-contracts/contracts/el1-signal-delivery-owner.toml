@@ -128,7 +128,7 @@ vm_free = [
   "carrick-sched-core::tests::{interrupt_parked_futex_wakes_single_entry_user_return_with_eintr,interrupt_parked_futex_preserves_a_resumed_waiters_new_timer}; carrick-el1-image compiled frame gate and carrick-xtask::el1_image_sysroot::image_build::frame_budget::tests (parser, combined chain rejection, oversized personality frame)",
   "carrick-signal-linux::fork_reset::tests::*",
   "carrick-signal-linux::tests::single_mask_*",
-  "carrick-kernel::kernel::continuation::tests::retained_write_owner_park_ignores_two_signals_until_release_but_kill_wakes (shared wait-service signal publication preserves exact owner-park eligibility)",
+  "carrick-kernel::kernel::continuation::tests::{hvpatch_child_enrollment_requires_a_real_task_event,retained_write_owner_park_ignores_two_signals_until_release_but_kill_wakes} (host-pump signal state sampling leaves a quiet child wait enrolled; only its own task event redispatches, while exact owner-park signal publication retains eligibility)",
   "carrick-x86::engine::tests::native_fault_entry_has_no_venue_without_register_changes",
   "carrick-el1-abi::refusal_census_tests::refusal_snapshot_preserves_caller_populations_without_changing_service_counts",
   "carrick-el1-linux::native_process_runtime::host_test_support::{host_request_during_service_park_yields_then_reparks,host_request_during_owner_wait_park_yields_then_reparks} (#1467: a host request (signal, control or cancellation) landing on a running native child during its service park is honoured through the owner checkpoint, not lost or made fatal; VM-free only)",
