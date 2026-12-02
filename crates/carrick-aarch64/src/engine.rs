@@ -2583,9 +2583,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 })?;
             // SAFETY: the retained EL1 zone is mapped and aligned for this VM.
             let zone = unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() };
-            if zone.carrier_capabilities().is_none() {
+            let capabilities = zone.carrier_capabilities().ok_or_else(|| {
+                TrapError::Hypervisor("carrier capabilities missing before ARM guest entry".into())
+            })?;
+            if capabilities.counter_frequency() != self.vm.carrier_counter_frequency()? {
                 return Err(TrapError::Hypervisor(
-                    "carrier capabilities missing before ARM guest entry".into(),
+                    "carrier counter frequency mismatch before ARM guest entry".into(),
                 ));
             }
             self.carrier_capabilities_checked = true;

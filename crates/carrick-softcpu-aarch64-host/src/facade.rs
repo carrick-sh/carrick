@@ -3787,6 +3787,15 @@ impl<X: SpawnExecutor + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
 {
+    fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
+        let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
+            TrapError::Hypervisor(
+                "soft carrier counter frequency absent or zero before ARM guest entry".into(),
+            )
+        })?;
+        Ok(carrick_guest_arch::CounterFrequency::new(frequency))
+    }
+
     type Vcpu = SoftAarch64Vcpu<X>;
     type AnonymousDiscard = ();
     type KickHandle = SoftKickHandle;
