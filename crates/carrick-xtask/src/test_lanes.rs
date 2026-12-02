@@ -2208,7 +2208,7 @@ docker = "pending oracle"
         std::fs::create_dir_all(multi_dir.join("src")).unwrap();
         std::fs::write(
             multi_dir.join("Cargo.toml"),
-            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"alpha\"\npath = \"src/alpha.rs\"\n\n[[bin]]\nname = \"beta\"\npath = \"src/beta.rs\"\n",
+            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"alpha\"\npath = \"src/alpha.rs\"\n\n[[bin]]\nname = \"beta\"\npath = \"src/beta.rs\"\n\n[[bin]]\nname = \"disabled\"\npath = \"src/disabled.rs\"\ntest = false\n",
         )
         .unwrap();
         std::fs::write(
@@ -2222,6 +2222,11 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::write(multi_dir.join("src/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            multi_dir.join("src/disabled.rs"),
+            "#[test] fn unit() {}\nfn main() {}\n",
+        )
+        .unwrap();
 
         std::fs::write(
             root.join("Cargo.toml"),
