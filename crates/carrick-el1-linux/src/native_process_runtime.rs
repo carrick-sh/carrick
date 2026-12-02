@@ -8666,8 +8666,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Err(_) => return Err(NativeFailure::Quarantined),
         };
         // Vacate this slot's predecessor address space and retire its zone
-        // record BEFORE decrementing `live_members` so a winning exec owner
-        // cannot adopt and unregister the predecessor CR3/TTBR0 while this
+        // record BEFORE publishing membership completion (`membership.publish`)
+        // and the exact host retirement receipt so a winning exec owner cannot
+        // observe readiness and unregister the predecessor CR3/TTBR0 while this
         // vCPU still runs on it (#3435).
         self.service.vacate_terminal_space(self.source)?;
         let receipt = {

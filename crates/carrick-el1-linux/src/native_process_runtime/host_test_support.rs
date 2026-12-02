@@ -5,9 +5,14 @@ use carrick_guest_arch::{ContextGeneration, FrameGpa};
 use carrick_sched_core::ParkedContextWords;
 
 #[cfg(test)]
+type OnTerminalVacateHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
 std::thread_local! {
     pub(crate) static FUTEX_MAPPING: core::cell::Cell<Option<Result<bool, NativeProcessError>>> = const { core::cell::Cell::new(None) };
     static TERMINAL_VACATES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static ON_TERMINAL_VACATE_HOOK: std::cell::RefCell<Option<OnTerminalVacateHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Which owner this thread's `Physical` services name for an entryless
     /// member's retirement: a lane with a host thread per member (the
     /// default), or one with none.
@@ -18,6 +23,11 @@ std::thread_local! {
 #[cfg(test)]
 pub(super) fn take_terminal_vacates() -> usize {
     TERMINAL_VACATES.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn set_on_terminal_vacate_hook(hook: OnTerminalVacateHook) {
+    ON_TERMINAL_VACATE_HOOK.with(|slot| assert!(slot.borrow_mut().replace(hook).is_none()));
 }
 
 std::thread_local! {
@@ -445,7 +455,12 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     ) -> Result<(), NativeFailure> {
         let _ = source;
         #[cfg(test)]
-        TERMINAL_VACATES.with(|count| count.set(count.get() + 1));
+        {
+            TERMINAL_VACATES.with(|count| count.set(count.get() + 1));
+            if let Some(hook) = ON_TERMINAL_VACATE_HOOK.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+        }
         Ok(())
     }
     fn release_terminal_space(&mut self, source: carrick_el1_abi::BornInZoneSource<'a, C>) {
@@ -5904,25 +5919,40 @@ fn native_exec_drains_a_sibling_parked_in_an_owned_read() {
 }
 
 /// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
-/// winning `execve` drains the thread-group leader and adopts the successor cleanly.
+/// winning `execve` drains the thread-group leader on ARM's production
+/// `EntrylessRetirement::HostThread` path (host custody -> host receipt +
+/// exit-wait wake) and adopts the successor cleanly.
+#[cfg(test)]
+#[test]
+fn arm_native_non_leader_exec_adopts_after_leader_host_thread_drain() {
+    non_leader_exec_adopts_after_leader_drain_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, EntrylessRetirement::HostThread);
+}
+
+/// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
+/// winning `execve` drains the thread-group leader on the ring-retirement path
+/// (vacate-before-publish) and adopts the successor cleanly.
 #[cfg(test)]
 #[test]
 fn arm_native_non_leader_exec_adopts_after_leader_drain() {
     non_leader_exec_adopts_after_leader_drain_for::<
         carrick_el1_abi::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(arm_words);
+    >(arm_words, EntrylessRetirement::Ring);
 }
 
 /// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
-/// winning `execve` drains the thread-group leader and adopts the successor cleanly.
+/// winning `execve` drains the thread-group leader on x86's ring-retirement
+/// path (vacate-before-publish) and adopts the successor cleanly.
 #[cfg(test)]
 #[test]
 fn native_non_leader_exec_adopts_after_leader_drain() {
     non_leader_exec_adopts_after_leader_drain_for::<
         ParkedContextWords,
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
-    >(words);
+    >(words, EntrylessRetirement::Ring);
 }
 
 #[cfg(test)]
@@ -5931,6 +5961,7 @@ fn non_leader_exec_adopts_after_leader_drain_for<
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 >(
     make_words: fn(AddressContext<RootGpa>) -> C,
+    retirement_mode: EntrylessRetirement,
 ) {
     let fixture = native_exec_fixture_for::<C, B>(make_words);
     let sibling = add_ring_born_exec_sibling(&fixture);
@@ -6005,10 +6036,8 @@ fn non_leader_exec_adopts_after_leader_drain_for<
     }
     assert!(fixture.control.host_exit_requested());
     assert!(fixture.zone.slot(sibling.slot).current().is_none());
+    assert_eq!(fixture.page.live(), 2);
 
-    // The thread-group leader observes the exec drain and retires through
-    // production `resume_pending_lifecycle` -> `retire_entryless_member` ->
-    // `retire_thread_identity` + `lifecycle_admission_settled`.
     let leader_source = BornInZoneSource {
         zone: fixture.zone,
         slot: fixture.slot,
@@ -6019,34 +6048,218 @@ fn non_leader_exec_adopts_after_leader_drain_for<
             ENTRYLESS_RETIREMENT.with(|mode| mode.set(self.0));
         }
     }
-    let _ring_entryless = EntrylessModeGuard(
-        ENTRYLESS_RETIREMENT.with(|mode| mode.replace(EntrylessRetirement::Ring)),
-    );
+    let _mode_guard = (retirement_mode == EntrylessRetirement::Ring).then(|| {
+        EntrylessModeGuard(
+            ENTRYLESS_RETIREMENT.with(|mode| mode.replace(EntrylessRetirement::Ring)),
+        )
+    });
     let mut leader_service = fixture.service();
-    {
-        let mut leader_entry = fixture
-            .runtime
-            .enter_registered(
-                fixture.registry,
-                leader_source,
-                fixture.task,
-                fixture.address,
-                &make_words(fixture.address),
-                &mut leader_service,
-            )
-            .unwrap();
-        // SAFETY: leader record is current on its slot before lifecycle resume.
-        unsafe {
-            fixture
-                .zone
-                .record(fixture.record.id)
-                .publish_owner_continuation(OwnerEntry::Syscall);
+    assert_eq!(leader_service.entryless_retirement(), retirement_mode);
+    match retirement_mode {
+        EntrylessRetirement::Ring => {
+            // The thread-group leader observes the exec drain and retires in-ring
+            // through `resume_pending_lifecycle` -> `retire_closing_member`:
+            // vacate predecessor space BEFORE publishing membership completion
+            // (`membership.publish()`) and exact host retirement so the winning
+            // exec owner cannot observe readiness while the retiring leader
+            // still runs on the predecessor CR3/TTBR0.
+            let vacate_observed = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let vacate_observed_hook = vacate_observed.clone();
+            let leader_control = fixture.control;
+            let leader_page = fixture.page;
+            let leader_zone = fixture.zone;
+            let leader_slot = fixture.slot;
+            let leader_runtime = fixture.runtime.clone();
+            let process_key = {
+                let graph = fixture.runtime.graph.lock();
+                graph.owner.tasks().values().next().unwrap().key()
+            };
+            set_on_terminal_vacate_hook(Box::new(move || {
+                assert_eq!(
+                    carrick_core::lifecycle::recorded_member_exit_kind(
+                        leader_control,
+                        leader_control.entry(),
+                    ),
+                    carrick_core::lifecycle::MemberExitKind::Active,
+                    "vacate_terminal_space must run before membership.publish() marks MemberExitKind::InZone"
+                );
+                assert!(
+                    leader_control.host_retirement().is_none(),
+                    "vacate_terminal_space must run before publish_exact_host_retirement"
+                );
+                assert_ne!(
+                    leader_zone.installed_space(leader_slot),
+                    0,
+                    "vacate_terminal_space must run before release_terminal_space clears installed_space"
+                );
+                let graph = leader_runtime.graph.lock();
+                let ready_during_vacate = graph
+                    .pending
+                    .exit(&process_key)
+                    .expect("pending exec must stay open while losing leader vacates")
+                    .ready_or_record(leader_page, false);
+                assert!(
+                    !ready_during_vacate,
+                    "winning exec owner must not observe readiness before vacate_terminal_space completes"
+                );
+                vacate_observed_hook.store(true, Ordering::Release);
+            }));
+            {
+                let mut leader_entry = fixture
+                    .runtime
+                    .enter_registered(
+                        fixture.registry,
+                        leader_source,
+                        fixture.task,
+                        fixture.address,
+                        &make_words(fixture.address),
+                        &mut leader_service,
+                    )
+                    .unwrap();
+                // SAFETY: leader record is current on its slot before lifecycle resume.
+                unsafe {
+                    fixture
+                        .zone
+                        .record(fixture.record.id)
+                        .publish_owner_continuation(OwnerEntry::Syscall);
+                }
+                assert!(matches!(
+                    leader_entry.resume_pending_lifecycle(),
+                    Some(LifecycleOutcome::Transferred { .. })
+                ));
+                assert!(leader_entry.take_run_failure().is_none());
+            }
+            assert!(
+                vacate_observed.load(Ordering::Acquire),
+                "entryless losing member must invoke vacate_terminal_space"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .graph
+                    .lock()
+                    .pending
+                    .exit(&process_key)
+                    .expect("pending exec must remain until owner resumes")
+                    .ready_or_record(fixture.page, false),
+                "winning exec owner must observe readiness only after vacate_terminal_space and publication complete"
+            );
+            assert_eq!(
+                fixture.page.live(),
+                1,
+                "live_members must reflect only the surviving exec owner after leader retires"
+            );
+            assert_eq!(
+                fixture.zone.installed_space(fixture.slot),
+                0,
+                "release_terminal_space must clear the predecessor space after vacate"
+            );
+            assert!(
+                fixture.zone.live(fixture.record).is_none(),
+                "retire_zone_current must retire the leader zone record after vacate"
+            );
+            assert!(
+                fixture.control.host_retirement().is_some(),
+                "exact host retirement receipt must be published after vacate"
+            );
         }
-        assert!(matches!(
-            leader_entry.resume_pending_lifecycle(),
-            Some(LifecycleOutcome::Transferred { .. })
-        ));
-        assert!(leader_entry.take_run_failure().is_none());
+        EntrylessRetirement::HostThread => {
+            // Production ARM uses `EntrylessRetirement::HostThread`: the
+            // entryless leader takes the host-custody branch in
+            // `retire_closing_member`, then the host thread withdraws,
+            // publishes exact host retirement, and wakes the exit-wait channel
+            // (matching `vcpu_loop/binding.rs:publish_host_thread_retirement`).
+            {
+                let mut leader_entry = fixture
+                    .runtime
+                    .enter_registered(
+                        fixture.registry,
+                        leader_source,
+                        fixture.task,
+                        fixture.address,
+                        &make_words(fixture.address),
+                        &mut leader_service,
+                    )
+                    .unwrap();
+                // SAFETY: leader record is current on its slot before lifecycle resume.
+                unsafe {
+                    fixture
+                        .zone
+                        .record(fixture.record.id)
+                        .publish_owner_continuation(OwnerEntry::Syscall);
+                }
+                assert!(matches!(
+                    leader_entry.resume_pending_lifecycle(),
+                    Some(LifecycleOutcome::HostCustody)
+                ));
+                assert!(leader_entry.take_run_failure().is_none());
+            }
+            assert_eq!(
+                fixture.page.live(),
+                2,
+                "HostCustody defers membership publication to the host thread"
+            );
+            assert!(
+                fixture.control.host_retirement().is_none(),
+                "HostCustody defers exact retirement receipt to the host thread"
+            );
+            assert_eq!(
+                fixture.zone.release_current(
+                    fixture.slot,
+                    fixture.record.id,
+                    &carrick_sched_core::ShortLockSpin,
+                    &carrick_sched_core::OwedPasses::new()
+                ),
+                carrick_sched_core::CurrentRelease::Released
+            );
+            let _ = fixture.zone.release_space(fixture.slot);
+            carrick_core::terminal::reserve_host_thread_exit_membership(
+                fixture.page,
+                fixture.control,
+            )
+            .expect("host thread must reserve leader exit membership")
+            .publish();
+            assert_eq!(fixture.page.live(), 1);
+            let leader_birth = fixture
+                .control
+                .host_birth_identity()
+                .expect("leader control slot must record host birth identity");
+            fixture
+                .page
+                .publish_exact_host_retirement(fixture.control, leader_birth.retirement());
+            assert!(fixture.control.host_retirement().is_some());
+            let (mm, address) = fixture
+                .page
+                .exit_wait()
+                .expect("parked non-leader exec owner must publish exit_wait channel");
+            let guard = fixture
+                .zone
+                .lock(
+                    ZoneTables::<C>::bucket_of_with_context(mm.raw(), address),
+                    &carrick_sched_core::ShortLockSpin,
+                )
+                .unwrap();
+            let mut placed = 0usize;
+            let woken = fixture.zone.wake_host(
+                guard,
+                mm.raw(),
+                address,
+                u32::MAX,
+                1,
+                true,
+                &mut |_| panic!("ring-born non-leader exec owner must wake in-zone"),
+                &mut |_| placed += 1,
+                &carrick_sched_core::OwedPasses::new(),
+            );
+            assert_eq!(
+                woken, 1,
+                "host exit-wait wake must wake the parked non-leader exec owner"
+            );
+            assert_eq!(
+                placed, 1,
+                "host exit-wait wake must place the ring-born non-leader exec owner onto a zone slot"
+            );
+        }
     }
 
     // Non-leader resumes after leader drain and adopts the successor.
