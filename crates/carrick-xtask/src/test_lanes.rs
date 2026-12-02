@@ -602,7 +602,7 @@ pub fn linux_lib_errors(
 
 /// Top-level justfile recipes (expanded via `recipe_text` alongside every
 /// `_test-unit-*` subrecipe) whose `-p <pkg> --lib` selections gate unit tests:
-/// - `test`: `linux-unit-arm` (`ubuntu-24.04-arm`), `linux-unit-x86` (`ubuntu-latest`) via `just test-shard-{a,b}`, and `macos-unit-{a,b}` (`macos-15`)
+/// - `test`: `linux-unit-arm` (`ubuntu-24.04-arm`), `linux-unit-x86` (`ubuntu-latest`) via `just test-shard-{a,b,c,d}`, and `macos-unit-{a,b}` (`macos-15`)
 /// - `test-kvm`: `x86-kvm-dispatch.yml` and `kernel-runtime.yml` (`kvm` profile)
 /// - `test-kernel-semantics`: `portable` (`ubuntu-latest`) and `kernel-linux-native` (`ubuntu-24.04-arm`)
 pub const UNIT_TEST_RECIPES: &[&str] = &["test", "test-kvm", "test-kernel-semantics"];

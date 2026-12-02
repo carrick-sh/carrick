@@ -580,20 +580,23 @@ test *ARGS: _test-stdio
 test-shard-a *ARGS: _test-stdio
     {{_admit}} {{_xtask}} test-batch _test-unit-lanes -- --exclude-package=carrick-el1-linux {{ARGS}}
 
-# Consolidates workspace, mm-owner, CLI, host, VFS, kernel, runtime, HVF and
-# EL1 unit selections into one shard so hosted macOS runs fit within the
-# 5-runner concurrency cap while keeping each package's compile-time feature set.
+# The workspace batch is the largest selection. Give it its own runner
+# with the small model group, and keep each Cargo invocation intact.
 test-shard-b *ARGS: _test-stdio
-    just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
     {{_admit}} {{_xtask}} test-batch _test-unit-workspace -- {{ARGS}}
     just --justfile {{justfile()}} _test-unit-model {{ARGS}}
-    just --justfile {{justfile()}} _test-unit-cli {{ARGS}}
-    just --justfile {{justfile()}} _test-unit-host {{ARGS}}
-    just --justfile {{justfile()}} _test-unit-vfs {{ARGS}}
+
+test-shard-c *ARGS: _test-stdio
+    just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
     # EL1 production-routing witnesses must not inherit kernel-example's or
     # runtime's carrick-el1-linux/host-test feature. Keep their original package selection.
     {{_admit}} {{_xtask}} test-batch _test-unit-lanes -- --package=carrick-el1-linux {{ARGS}}
     just --justfile {{justfile()}} _test-unit-kernel {{ARGS}}
+
+test-shard-d *ARGS: _test-stdio
+    just --justfile {{justfile()}} _test-unit-cli {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-host {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-vfs {{ARGS}}
     just --justfile {{justfile()}} _test-unit-runtime {{ARGS}}
     just --justfile {{justfile()}} _test-unit-hvf {{ARGS}}
 
@@ -1525,13 +1528,15 @@ test-host-linux:
 
 # Limits belong to the shell that starts the tests; a separate setup step
 # cannot raise their soft limit. Preserve the hosted macOS fd headroom.
-ci-macos-test recipe:
+ci-macos-test +RECIPES:
     #!/usr/bin/env bash
     set -euo pipefail
     sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=524288 || true
     ulimit -n 65536 || ulimit -n "$(ulimit -Hn)" || true
     echo "RLIMIT_NOFILE: soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
-    exec just --justfile {{justfile()}} {{recipe}}
+    for recipe in {{RECIPES}}; do
+        just --justfile {{justfile()}} "$recipe"
+    done
 
 # PRs and merge groups classify changed paths via `carrick-xtask ci-changes`,
 # which derives referenced `docs/` / `.agents/` / `*.md` paths from source,
