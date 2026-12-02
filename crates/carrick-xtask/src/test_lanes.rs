@@ -888,12 +888,52 @@ fn shell_command_segments(line: &str) -> Vec<&str> {
     segments
 }
 
+/// Keep quoted assignment values as one token. Splitting on whitespace would
+/// turn `NOTE='x cargo test -p demo --lib y' true` into a fake cargo command.
+fn shell_tokens(segment: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in segment.char_indices() {
+        if start.is_none() && !ch.is_whitespace() {
+            start = Some(index);
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+        } else if quote.is_none() {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch.is_whitespace()
+                && let Some(begin) = start.take()
+            {
+                tokens.push(&segment[begin..index]);
+            }
+        }
+    }
+    if quote.is_some() || escaped {
+        return Vec::new();
+    }
+    if let Some(begin) = start {
+        tokens.push(&segment[begin..]);
+    }
+    tokens
+}
+
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
     if is_lib {
         return cargo_test_covers_unit(line, package, UnitTargetKind::Lib);
     }
     for segment in shell_command_segments(line) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
@@ -978,7 +1018,7 @@ enum UnitTargetKind<'a> {
 
 fn cargo_test_covers_unit(line: &str, package: &str, target: UnitTargetKind<'_>) -> bool {
     for segment in shell_command_segments(line) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
@@ -1190,16 +1230,24 @@ fn load_platform_closure(
         .filter(|w| w[0] == "-p")
         .map(|w| w[1].to_owned())
         .collect();
-    // `just _platform_crates` resolves only the current host OS/arch, whereas
-    // `test-lanes check` audits CI coverage across both the Linux x86_64 and
-    // macOS arm64 `just test` lanes. When running against the real workspace
-    // (non-empty `_platform_crates` and `carrick-cli` present), union both CI
-    // platform closures via `cargo tree --target` so `test-lanes check` gives
-    // the same deterministic answer on macOS and Linux (#3383).
+    // `just _platform_crates` resolves only the audit host. Replace it with
+    // the exact CI host set, including Linux arm64: retaining the local set
+    // makes the verdict change with the machine running this check.
     if !closure.is_empty() && root.join("crates/carrick-cli/Cargo.toml").is_file() {
+        closure.clear();
+        let mut linux_closure = BTreeSet::new();
+        let mut macos_closure = BTreeSet::new();
         for (triple, extra_args) in [
             (
                 "x86_64-unknown-linux-gnu",
+                &[
+                    "--no-default-features",
+                    "--features",
+                    "syscall-shim,platform-linux",
+                ][..],
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
                 &[
                     "--no-default-features",
                     "--features",
@@ -1228,10 +1276,52 @@ fn load_platform_closure(
                 if let Some(pkg) = line.split_whitespace().next()
                     && pkg.starts_with("carrick-")
                 {
-                    closure.insert(pkg.to_owned());
+                    if triple.ends_with("linux-gnu") {
+                        linux_closure.insert(pkg.to_owned());
+                    } else {
+                        macos_closure.insert(pkg.to_owned());
+                    }
                 }
             }
         }
+        // The Linux workspace shard removes these serial packages from its
+        // `$pkgs` selection, and their dedicated recipes must cover each
+        // named unit target. The Mac workspace shard has literal --exclude
+        // flags; read those from the actual recipe instead of assuming every
+        // macOS dependency is included by --workspace.
+        let linux_serial = ["carrick-cli", "carrick-runtime", "carrick-host"];
+        let justfile =
+            std::fs::read_to_string(justfile_path).map_err(|source| TestLanesError::Io {
+                path: justfile_path.to_path_buf(),
+                source,
+            })?;
+        let mut macos_excluded = BTreeSet::new();
+        for line in justfile.lines() {
+            for segment in shell_command_segments(line) {
+                let tokens = shell_tokens(segment);
+                let Some(args) = cargo_test_args_in_segment(&tokens) else {
+                    continue;
+                };
+                if !args.contains(&"--workspace") || !args.contains(&"--bins") {
+                    continue;
+                }
+                for pair in args.windows(2) {
+                    if pair[0] == "--exclude" {
+                        macos_excluded.insert(pair[1].to_owned());
+                    }
+                }
+            }
+        }
+        closure.extend(
+            linux_closure
+                .into_iter()
+                .filter(|pkg| !linux_serial.contains(&pkg.as_str())),
+        );
+        closure.extend(
+            macos_closure
+                .into_iter()
+                .filter(|pkg| !macos_excluded.contains(pkg)),
+        );
     }
     Ok(closure)
 }
@@ -2305,7 +2395,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2356,27 +2446,46 @@ docker = "pending oracle"
         let root = temp_dir.path();
         let cli = root.join("crates/carrick-cli");
         let linux = root.join("crates/carrick-host-linux");
+        let arm_linux = root.join("crates/carrick-arm-linux");
         std::fs::create_dir_all(cli.join("src")).unwrap();
         std::fs::create_dir_all(linux.join("src")).unwrap();
+        std::fs::create_dir_all(arm_linux.join("src")).unwrap();
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/carrick-cli\", \"crates/carrick-host-linux\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/carrick-cli\", \"crates/carrick-host-linux\", \"crates/carrick-arm-linux\"]\n",
         )
         .unwrap();
         std::fs::write(
             cli.join("Cargo.toml"),
             "[package]\nname = \"carrick-cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
              [features]\nsyscall-shim = []\nplatform-linux = []\n\
-             [target.'cfg(target_os = \"linux\")'.dependencies]\ncarrick-host-linux = { path = \"../carrick-host-linux\" }\n",
+             [target.'cfg(target_os = \"linux\")'.dependencies]\ncarrick-host-linux = { path = \"../carrick-host-linux\" }\n\
+             [target.'cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))'.dependencies]\ncarrick-arm-linux = { path = \"../carrick-arm-linux\" }\n\
+             [[bin]]\nname = \"hidden\"\npath = \"src/hidden.rs\"\n",
         )
         .unwrap();
         std::fs::write(cli.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            cli.join("src/hidden.rs"),
+            "#[test]\nfn hidden_unit() {}\nfn main() {}\n",
+        )
+        .unwrap();
         std::fs::write(
             linux.join("Cargo.toml"),
             "[package]\nname = \"carrick-host-linux\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
         std::fs::write(linux.join("src/lib.rs"), "#[test]\nfn linux_unit() {}\n").unwrap();
+        std::fs::write(
+            arm_linux.join("Cargo.toml"),
+            "[package]\nname = \"carrick-arm-linux\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            arm_linux.join("src/lib.rs"),
+            "#[test]\nfn arm_linux_unit() {}\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
         std::fs::write(root.join(".github/workflows/ci.yml"), "jobs: {}\n").unwrap();
@@ -2385,7 +2494,7 @@ docker = "pending oracle"
         std::fs::write(
             root.join("justfile"),
             "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
-             test:\n    x test-lanes args --lane host\n\n\
+             test:\n    x test-lanes args --lane host\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
@@ -2400,6 +2509,30 @@ docker = "pending oracle"
             String::from_utf8_lossy(&lock.stderr)
         );
         let mut out = Vec::new();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect_err("a CLI bin excluded from the workspace shard needs its own lane");
+        assert!(
+            err.to_string()
+                .contains("carrick-cli: has bin `hidden` unit tests"),
+            "{err}"
+        );
+        std::fs::write(
+            root.join("justfile"),
+            "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
+             test:\n    x test-lanes args --lane host\n    cargo test --workspace --exclude carrick-cli --lib --bins\n    cargo test -p carrick-cli --bin hidden\n\n\
+             test-kvm:\n    x test-lanes args --lane kvm\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
         run(
             root,
             TestLanesArgs {
@@ -2410,7 +2543,7 @@ docker = "pending oracle"
             },
             &mut out,
         )
-        .expect("Linux platform unit tests are covered by the Linux CI closure");
+        .expect("both Linux platform closures and the explicit CLI bin are covered");
 
         std::fs::remove_file(root.join("Cargo.lock")).unwrap();
         let err = run(
