@@ -24891,6 +24891,7 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
     use carrick_test_support::GuestUserBuffer;
 
     const SOCKET_COOKIE: u64 = u64::MAX;
+    const ADD_COOKIE: u64 = 0x1234_5678_9abc_def0;
     let (mismatches, _) = with_arm_process_host_dispatch(|call| {
         let mismatches = std::cell::RefCell::new(Vec::new());
         let expect = |what: &str, got: (CompletionRoute, i64), want: i64| {
@@ -24917,7 +24918,8 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
         assert!(high >= 20, "F_DUPFD: {high}");
         let high = high as u64;
         let [parent, child] = arm_root_host_socketpair(call);
-        let socket_in = epoll_event_buffer(LINUX_EPOLLIN, SOCKET_COOKIE);
+        let socket_in = epoll_event_buffer(LINUX_EPOLLIN, ADD_COOKIE);
+        let socket_mod = epoll_event_buffer(LINUX_EPOLLIN, SOCKET_COOKIE);
 
         expect(
             "ADD the host socket through the original",
@@ -24939,7 +24941,7 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
             call(
                 Root,
                 ctl,
-                [alias, LINUX_EPOLL_CTL_MOD, parent, socket_in.arg(), 0, 0],
+                [alias, LINUX_EPOLL_CTL_MOD, parent, socket_mod.arg(), 0, 0],
             ),
             0,
         );
@@ -24948,7 +24950,7 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
             call(
                 Root,
                 ctl,
-                [high, LINUX_EPOLL_CTL_MOD, parent, socket_in.arg(), 0, 0],
+                [high, LINUX_EPOLL_CTL_MOD, parent, socket_mod.arg(), 0, 0],
             ),
             0,
         );
