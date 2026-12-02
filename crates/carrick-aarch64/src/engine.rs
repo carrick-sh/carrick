@@ -1090,6 +1090,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             mm_generation,
             asid_generation,
             pending_guest_run_receipt_ns,
+            carrier_capabilities_checked: false,
             // A task adopted from a snapshot starts with no stale fault.
             stale_stage1_retry: (0, 0),
             last_fork_image_allocations: 0,
