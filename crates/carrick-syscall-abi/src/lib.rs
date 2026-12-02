@@ -542,34 +542,7 @@ pub const LINUX_IOPRIO_CLASS_RT: u32 = 1;
 pub const LINUX_IOPRIO_CLASS_BE: u32 = 2;
 pub const LINUX_IOPRIO_CLASS_IDLE: u32 = 3;
 
-/// A CANONICAL syscall number — the asm-generic/aarch64 numbering every guest
-/// ISA is normalized to before dispatch (plus the `CARRICK_PRIVATE_*` range).
-/// Distinct from [`NativeNr`]: the two were adjacent bare u64 fields, so a
-/// constructor swap compiled clean and mis-routed dispatch/seccomp — the same
-/// silent class as the historical x86 uname(63)-as-read(63) collision.
-///
-/// `Ord` is derived so a canonical number can key an ordered map WITHOUT being
-/// unwrapped to a bare `u64` first — the amplification ledger orders its rows by
-/// guest op, and re-raw-ing the number to sort it is exactly the boundary
-/// crossing this type exists to prevent. The ordering is the table's own: the
-/// aarch64 table is kept sorted by number.
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
-)]
-pub struct CanonicalNr(pub u64);
-
-impl CanonicalNr {
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-    /// The bare canonical number, for match scrutinees / table lookups /
-    /// formatting. All syscall-table arms stay integer-literal patterns; the
-    /// conversion happens ONCE at each scrutinee.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-}
+pub use carrick_guest_arch::CanonicalNr;
 
 /// The guest ISA's own ("native"/raw) syscall number as trapped, BEFORE
 /// normalization — kept alongside [`CanonicalNr`] for seccomp filtering and

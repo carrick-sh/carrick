@@ -57,6 +57,23 @@ ordinal!(
     UserStackOffset,
 );
 
+/// Linux asm-generic syscall ordinal after ISA-native entry normalization.
+/// Distinct from [`NativeOrdinal`], which retains the trapped register value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize, ::serde::Deserialize))]
+pub struct CanonicalNr(pub u64);
+
+impl CanonicalNr {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Guest virtual address (lower-half user or upper-half supervisor linear address).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
