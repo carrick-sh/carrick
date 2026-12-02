@@ -40,10 +40,24 @@ pub(crate) struct HvfSparseMaterializationSeal {
     _private: (),
 }
 
-impl carrick_aarch64::sparse_materialization::SparseMaterializationBrand
+// SAFETY: `HvfSparseMaterializationSeal` is crate-private and non-`Default`
+// (asserted below), and `import_undo_state` extracts the paired
+// `Stage1Authority` and `live_resolver` directly from HVF's `MmAccessState`.
+unsafe impl carrick_aarch64::sparse_materialization::SparseMaterializationBrand
     for HvfSparseMaterializationBrand
 {
     type Seal = HvfSparseMaterializationSeal;
+    type State = MmAccessState;
+
+    fn import_undo_state(
+        state: &MmAccessState,
+    ) -> Option<(
+        carrick_aarch64::Stage1Authority,
+        std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+    )> {
+        let resolver = state.live_resolver.read().clone()?;
+        Some((state.page_tables_authority(), resolver))
+    }
 }
 
 const HVF_SPARSE_MATERIALIZATION_SEAL: HvfSparseMaterializationSeal =
@@ -3106,10 +3120,7 @@ type ImportDescriptorUndo =
     carrick_aarch64::sparse_materialization::ImportDescriptorUndo<HvfSparseMaterializationBrand>;
 
 fn begin_import_descriptor_undo(state: &MmAccessState) -> Result<ImportDescriptorUndo, TrapError> {
-    let failure = || TrapError::Hypervisor("import requires an unclaimed loader journal".into());
-    let tables = state.page_tables_authority();
-    let resolver = state.live_resolver.read().clone().ok_or_else(failure)?;
-    ImportDescriptorUndo::begin(&HVF_SPARSE_MATERIALIZATION_SEAL, tables, resolver)
+    ImportDescriptorUndo::begin(&HVF_SPARSE_MATERIALIZATION_SEAL, state)
 }
 
 /// Physical publication remains rollback-owned until the same kernel owner

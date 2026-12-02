@@ -13,7 +13,8 @@ pub(crate) struct HvfProcessPlanSeal {
     _private: (),
 }
 
-impl carrick_aarch64::process_plan::ProcessPlanBrand for HvfProcessPlanBrand {
+// SAFETY: `HvfProcessPlanSeal` is crate-private and non-`Default` (asserted below).
+unsafe impl carrick_aarch64::process_plan::ProcessPlanBrand for HvfProcessPlanBrand {
     type Seal = HvfProcessPlanSeal;
 }
 

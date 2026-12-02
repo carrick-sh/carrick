@@ -20,9 +20,56 @@ use carrick_hal::TrapError;
 /// Each carrier defines an uninhabited brand type and a crate-private,
 /// non-`Default` seal type so no external crate can mint or mutate another
 /// carrier's rollback owners.
-pub trait SparseMaterializationBrand {
-    /// Crate-private seal minted only by the owning carrier.
+///
+/// # Safety
+///
+/// Implementors must guarantee that:
+/// 1. [`Self::Seal`] is a crate-private, non-`Default` token minted only by the
+///    owning carrier.
+/// 2. [`Self::import_undo_state`] returns the exact live
+///    [`crate::Stage1Authority`] and paired
+///    [`carrick_mmu_core::aarch64::HostArenaResolver`] from carrier-owned state
+///    such that the resolver returns valid host pointers for every page-table
+///    arena touched by that authority for as long as the returned `Arc` is
+///    retained, and the caller holds pre-admission mutation/publication
+///    authority.
+///
+/// Safe external crates cannot mint their own brand:
+///
+/// ```compile_fail,E0200
+/// use std::sync::Arc;
+/// use carrick_aarch64::sparse_materialization::SparseMaterializationBrand;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl SparseMaterializationBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+///     type State = ();
+///     fn import_undo_state(
+///         _: &(),
+///     ) -> Option<(
+///         carrick_aarch64::Stage1Authority,
+///         Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     )> {
+///         None
+///     }
+/// }
+/// ```
+pub unsafe trait SparseMaterializationBrand {
+    /// Crate-private, non-`Default` seal minted only by the owning carrier.
     type Seal;
+    /// Carrier-owned MM state from which the paired stage-1 authority and live
+    /// arena resolver are extracted by construction.
+    type State: ?Sized;
+
+    /// Extract the paired stage-1 authority and live arena resolver from
+    /// carrier-owned state.
+    fn import_undo_state(
+        state: &Self::State,
+    ) -> Option<(
+        crate::Stage1Authority,
+        Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+    )>;
 }
 
 /// Pure alignment helper matching the HVF stage-2 backend's exact overflow and
@@ -289,19 +336,29 @@ pub fn residency_census(
 /// Construction and settlement require the owning carrier's `&B::Seal`:
 ///
 /// ```compile_fail,E0451
+/// use std::sync::Arc;
 /// use carrick_aarch64::sparse_materialization::{
 ///     ImportDescriptorUndo, SparseMaterializationBrand,
 /// };
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl SparseMaterializationBrand for ForeignBrand {
+/// unsafe impl SparseMaterializationBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
+///     type State = ();
+///     fn import_undo_state(
+///         _: &(),
+///     ) -> Option<(
+///         carrick_aarch64::Stage1Authority,
+///         Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     )> {
+///         None
+///     }
 /// }
 ///
 /// fn forge(
 ///     tables: carrick_aarch64::Stage1Authority,
-///     resolver: std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     resolver: Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
 /// ) -> ImportDescriptorUndo<ForeignBrand> {
 ///     ImportDescriptorUndo {
 ///         tables,
@@ -313,35 +370,52 @@ pub fn residency_census(
 /// ```
 ///
 /// ```compile_fail,E0308
+/// use std::sync::Arc;
 /// use carrick_aarch64::sparse_materialization::{
 ///     ImportDescriptorUndo, SparseMaterializationBrand,
 /// };
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl SparseMaterializationBrand for CarrierBrand {
+/// unsafe impl SparseMaterializationBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
+///     type State = ();
+///     fn import_undo_state(
+///         _: &(),
+///     ) -> Option<(
+///         carrick_aarch64::Stage1Authority,
+///         Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     )> {
+///         None
+///     }
 /// }
 ///
 /// struct WrongSeal;
 ///
-/// fn cross_brand_begin(
-///     tables: carrick_aarch64::Stage1Authority,
-///     resolver: std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
-/// ) {
-///     let _ = ImportDescriptorUndo::<CarrierBrand>::begin(&WrongSeal, tables, resolver);
+/// fn cross_brand_begin() {
+///     let _ = ImportDescriptorUndo::<CarrierBrand>::begin(&WrongSeal, &());
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
+/// use std::sync::Arc;
 /// use carrick_aarch64::sparse_materialization::{
 ///     ImportDescriptorUndo, SparseMaterializationBrand,
 /// };
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl SparseMaterializationBrand for CarrierBrand {
+/// unsafe impl SparseMaterializationBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
+///     type State = ();
+///     fn import_undo_state(
+///         _: &(),
+///     ) -> Option<(
+///         carrick_aarch64::Stage1Authority,
+///         Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     )> {
+///         None
+///     }
 /// }
 ///
 /// struct WrongSeal;
@@ -352,14 +426,24 @@ pub fn residency_census(
 /// ```
 ///
 /// ```compile_fail,E0308
+/// use std::sync::Arc;
 /// use carrick_aarch64::sparse_materialization::{
 ///     ImportDescriptorUndo, SparseMaterializationBrand,
 /// };
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl SparseMaterializationBrand for CarrierBrand {
+/// unsafe impl SparseMaterializationBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
+///     type State = ();
+///     fn import_undo_state(
+///         _: &(),
+///     ) -> Option<(
+///         carrick_aarch64::Stage1Authority,
+///         Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+///     )> {
+///         None
+///     }
 /// }
 ///
 /// struct WrongSeal;
@@ -376,15 +460,16 @@ pub struct ImportDescriptorUndo<B: SparseMaterializationBrand> {
 }
 
 impl<B: SparseMaterializationBrand> ImportDescriptorUndo<B> {
-    /// Atomically claim a fresh loader journal on `tables` under the owning
-    /// carrier's seal.
-    pub fn begin(
-        _seal: &B::Seal,
-        tables: crate::Stage1Authority,
-        resolver: Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
-    ) -> Result<Self, TrapError> {
+    /// Atomically claim a fresh loader journal on the carrier-owned stage-1
+    /// authority extracted from `state` under the owning carrier's seal.
+    ///
+    /// Both the stage-1 authority and its paired arena resolver come from
+    /// [`SparseMaterializationBrand::import_undo_state`] by construction,
+    /// never from a caller-supplied resolver argument.
+    pub fn begin(_seal: &B::Seal, state: &B::State) -> Result<Self, TrapError> {
         let failure =
             || TrapError::Hypervisor("import requires an unclaimed loader journal".into());
+        let (tables, resolver) = B::import_undo_state(state).ok_or_else(failure)?;
         tables.edit(
             || Err(failure()),
             |editor| {
@@ -655,5 +740,127 @@ mod tests {
         }
         assert!(allocation_layout(0, 4096, false, 0).is_err());
         assert!(allocation_layout(0, 4096, false, 3000).is_err());
+    }
+
+    #[test]
+    fn import_descriptor_undo_extracts_resolver_from_carrier_state_and_rolls_back_on_drop() {
+        struct TestArenaResolver {
+            base: u64,
+            bytes: parking_lot::Mutex<Vec<u8>>,
+        }
+
+        // SAFETY: `bytes` is never resized and remains alive as long as `Arc<Self>` is held.
+        unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for TestArenaResolver {
+            fn host_ptr_for_range(&self, base: u64, len: usize) -> Option<*mut u8> {
+                let offset = usize::try_from(base.checked_sub(self.base)?).ok()?;
+                let mut guard = self.bytes.lock();
+                (offset.checked_add(len)? <= guard.len())
+                    .then(|| guard.as_mut_ptr().wrapping_add(offset))
+            }
+
+            fn publish_user_executable(
+                &self,
+                _output: u64,
+                _len: u64,
+            ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+                Ok(())
+            }
+
+            fn host_ptr_for_base(&self, base: u64) -> Option<*mut u8> {
+                self.host_ptr_for_range(base, 0)
+            }
+
+            fn host_const_ptr_for_range(&self, base: u64, len: usize) -> Option<*const u8> {
+                self.host_ptr_for_range(base, len).map(|p| p.cast_const())
+            }
+
+            fn host_const_ptr_for_base(&self, base: u64) -> Option<*const u8> {
+                self.host_const_ptr_for_range(base, 0)
+            }
+        }
+
+        struct TestCarrierState {
+            tables: crate::Stage1Authority,
+            live_resolver:
+                Option<Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>>,
+        }
+
+        enum TestBrand {}
+        struct TestSeal;
+
+        // SAFETY: test-local brand pairing `TestCarrierState::tables` with its
+        // own `live_resolver`.
+        unsafe impl SparseMaterializationBrand for TestBrand {
+            type Seal = TestSeal;
+            type State = TestCarrierState;
+
+            fn import_undo_state(
+                state: &TestCarrierState,
+            ) -> Option<(
+                crate::Stage1Authority,
+                Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
+            )> {
+                let resolver = state.live_resolver.clone()?;
+                Some((state.tables.clone(), resolver))
+            }
+        }
+
+        let base = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let backing = carrick_mem::memory::stage1_hvpatch_page_tables();
+        let table_size = backing.len();
+        let manager = carrick_mmu_core::aarch64::PageTableManager::new(
+            backing,
+            base,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        let tables = crate::Stage1Authority::new_with_manager(Some(manager));
+
+        // Without a live resolver in carrier state, `begin` is refused.
+        let missing_resolver_state = TestCarrierState {
+            tables: tables.clone(),
+            live_resolver: None,
+        };
+        assert!(
+            ImportDescriptorUndo::<TestBrand>::begin(&TestSeal, &missing_resolver_state).is_err()
+        );
+
+        // With a live resolver in carrier state, `begin` claims a fresh journal,
+        // rejects a second overlapping claim, and rolls back on drop.
+        let resolver: Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync> =
+            Arc::new(TestArenaResolver {
+                base,
+                bytes: parking_lot::Mutex::new(vec![0u8; table_size]),
+            });
+        let state = TestCarrierState {
+            tables: tables.clone(),
+            live_resolver: Some(resolver),
+        };
+        {
+            let undo = ImportDescriptorUndo::<TestBrand>::begin(&TestSeal, &state)
+                .expect("fresh undo claim succeeds");
+            assert!(ImportDescriptorUndo::<TestBrand>::begin(&TestSeal, &state).is_err());
+            undo.tables(&TestSeal)
+                .edit(
+                    || Err(TrapError::Hypervisor("missing".into())),
+                    |editor| {
+                        editor
+                            .map_private_aliased(
+                                0x0000_0000_0040_0000,
+                                0x0000_0004_0040_0000,
+                                4096,
+                                carrick_mmu_core::aarch64::UserLeafAccess {
+                                    writable: true,
+                                    executable: false,
+                                },
+                            )
+                            .map_err(|e| TrapError::Hypervisor(format!("{e:?}")))
+                    },
+                )
+                .expect("map under undo journal");
+        }
+        // Dropping `undo` rolled back the journal, so a new claim succeeds.
+        let mut second = ImportDescriptorUndo::<TestBrand>::begin(&TestSeal, &state)
+            .expect("journal released after rollback on drop");
+        second.commit(&TestSeal);
     }
 }

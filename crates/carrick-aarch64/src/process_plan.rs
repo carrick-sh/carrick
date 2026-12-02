@@ -17,8 +17,25 @@ const COMPOUND_SIZE: u64 = 2 * 1024 * 1024;
 
 /// Carrier-private brand authenticating fork process-plan index instances
 /// ([`ForkOverlayOwnerIndex`] and [`ForkTranslationOverlayIndex`]).
-pub trait ProcessPlanBrand {
-    /// Crate-private seal minted only by the owning carrier.
+///
+/// # Safety
+///
+/// [`Self::Seal`] must be a crate-private, non-`Default` token minted only by
+/// the owning carrier.
+///
+/// Safe external crates cannot mint their own brand:
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::process_plan::ProcessPlanBrand;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl ProcessPlanBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+/// ```
+pub unsafe trait ProcessPlanBrand {
+    /// Crate-private, non-`Default` seal minted only by the owning carrier.
     type Seal;
 }
 
@@ -137,7 +154,7 @@ pub fn thread_mapping_semantic_ipa_at<M: ForkMappingView>(
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl ProcessPlanBrand for ForeignBrand {
+/// unsafe impl ProcessPlanBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
 /// }
 ///
@@ -153,7 +170,7 @@ pub fn thread_mapping_semantic_ipa_at<M: ForkMappingView>(
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl ProcessPlanBrand for CarrierBrand {
+/// unsafe impl ProcessPlanBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 ///
@@ -174,7 +191,7 @@ pub fn thread_mapping_semantic_ipa_at<M: ForkMappingView>(
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl ProcessPlanBrand for CarrierBrand {
+/// unsafe impl ProcessPlanBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 ///
@@ -292,7 +309,7 @@ struct AliasTranslationSpan {
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
-/// impl ProcessPlanBrand for ForeignBrand {
+/// unsafe impl ProcessPlanBrand for ForeignBrand {
 ///     type Seal = ForeignSeal;
 /// }
 ///
@@ -312,7 +329,7 @@ struct AliasTranslationSpan {
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl ProcessPlanBrand for CarrierBrand {
+/// unsafe impl ProcessPlanBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 ///
@@ -337,7 +354,7 @@ struct AliasTranslationSpan {
 ///
 /// enum CarrierBrand {}
 /// struct CarrierSeal;
-/// impl ProcessPlanBrand for CarrierBrand {
+/// unsafe impl ProcessPlanBrand for CarrierBrand {
 ///     type Seal = CarrierSeal;
 /// }
 ///
@@ -561,7 +578,7 @@ mod tests {
 
     enum TestBrand {}
     struct TestSeal;
-    impl ProcessPlanBrand for TestBrand {
+    unsafe impl ProcessPlanBrand for TestBrand {
         type Seal = TestSeal;
     }
 
