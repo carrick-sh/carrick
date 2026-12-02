@@ -658,6 +658,10 @@ impl carrick_aarch64::fork::PhysicalForkBuilder<ProcessSpec> for OwnerPhysicalFo
                 container_root: self.container_root,
                 frame_inventory,
                 cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                generation: self
+                    .transport
+                    .custody
+                    .admit_plan_generation("fork process plan")?,
                 carrier_foreign_mm_transport: self.transport.clone(),
             },
         );

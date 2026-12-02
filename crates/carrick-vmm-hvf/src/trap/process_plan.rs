@@ -1845,6 +1845,9 @@ impl HvfTaskState {
                 container_root: self.container_root,
                 frame_inventory,
                 cow_armed: std::sync::Arc::new(parking_lot::Mutex::new(child_cow_armed)),
+                generation: carrier_foreign_mm_transport
+                    .custody
+                    .admit_plan_generation("process plan")?,
                 carrier_foreign_mm_transport,
             },
         );

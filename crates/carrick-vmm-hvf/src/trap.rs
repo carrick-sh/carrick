@@ -3211,6 +3211,7 @@ pub struct ProcessSpecPlan {
     frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
     cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
     carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
+    generation: PlanGeneration,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3224,6 +3225,7 @@ pub(crate) struct ProcessSpecPlanContext {
     pub(crate) frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
     pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
     pub(crate) carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
+    pub(crate) generation: PlanGeneration,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3245,6 +3247,7 @@ impl ProcessSpecPlan {
             frame_inventory: context.frame_inventory,
             cow_armed: context.cow_armed,
             carrier_foreign_mm_transport: context.carrier_foreign_mm_transport,
+            generation: context.generation,
         }
     }
     pub(crate) fn stage_with_reservation_factory(
@@ -3289,6 +3292,7 @@ pub struct ProcessSpec {
     frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
     cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
     carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
+    generation: PlanGeneration,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3319,6 +3323,7 @@ impl ProcessSpec {
             frame_inventory: plan.frame_inventory,
             cow_armed: plan.cow_armed,
             carrier_foreign_mm_transport: plan.carrier_foreign_mm_transport,
+            generation: plan.generation,
         }
     }
 
@@ -3340,6 +3345,7 @@ impl ProcessSpec {
             frame_inventory: self.frame_inventory,
             cow_armed: self.cow_armed,
             carrier_foreign_mm_transport: self.carrier_foreign_mm_transport,
+            generation: self.generation,
         };
         (self.vm, plan)
     }
@@ -3364,6 +3370,7 @@ impl ProcessSpec {
             frame_inventory: std::sync::Arc::clone(&self.frame_inventory),
             cow_armed: std::sync::Arc::clone(&self.cow_armed),
             carrier_foreign_mm_transport: std::sync::Arc::clone(&self.carrier_foreign_mm_transport),
+            generation: self.generation,
         };
         let result = plan.stage_with_reservation_factory(reserve);
         self.mappings = plan.mappings;
@@ -4621,6 +4628,47 @@ impl HvpatchPreparedTaskAuthority {
     fn abort(mut self) -> Result<(), TrapError> {
         self.rollback_unpublished_inventory()
     }
+}
+
+/// Roll back a whole failed stage-2 composition and return the error that
+/// caused it.
+///
+/// Every fallible step after the first map ends here, so a plan never leaves a
+/// partial prefix behind: `leases` and the `in_flight` lease (mapped before an
+/// owner took it) retire, registered global owners retire by generation, and
+/// structural owners drive their exact records terminal before any root slot
+/// can be reused. A rollback that cannot terminalize is a broken invariant and
+/// fail-stops; contention never reaches here as an errno because every retire
+/// runs through the generation guard of the lease's own VM generation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn rollback_failed_composition(
+    custody: &CarrierVmCustody,
+    context: &str,
+    error: TrapError,
+    mut leases: Vec<GlobalFrameStage2Lease>,
+    in_flight: Option<GlobalFrameStage2Lease>,
+    registered_global_owners: &[(u64, u64, u64)],
+    structural_identities: &[CarrierStage2RecordIdentity],
+    structural_owners: std::collections::BTreeMap<
+        (u64, usize),
+        std::sync::Arc<StructuralBackingOwner>,
+    >,
+) -> TrapError {
+    leases.extend(in_flight);
+    if let Err(rollback_error) = rollback_partial_process_stage2_authorities(
+        custody,
+        &mut leases,
+        registered_global_owners,
+        structural_identities,
+        structural_owners,
+    ) {
+        fail_stop_partial_process_stage2_rollback(
+            context,
+            &TrapError::Hypervisor(format!("{error}; exact rollback failed: {rollback_error}")),
+        );
+    }
+    error
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -7078,8 +7126,11 @@ impl HvfVmState {
     }
 
     fn prepare_task_only_plan(
-        plan: ProcessSpecPlan,
+        mut plan: ProcessSpecPlan,
     ) -> Result<(Vec<GlobalFrameStage2Lease>, HvpatchPreparedTaskAuthority), TrapError> {
+        // The exact VM generation this plan was created under. A successor
+        // generation never receives the remainder of the composition.
+        let generation = plan.generation;
         let mut mapped = Vec::with_capacity(plan.mappings.len());
         let mut stage2_leases = Vec::with_capacity(plan.mappings.len());
         let mut structural_owners = std::collections::BTreeMap::new();
@@ -7089,7 +7140,14 @@ impl HvfVmState {
         let mut pending_aliases = Vec::new();
         let mut pending_receipts = Vec::new();
         let mut mm_root_stage2 = None;
-        for mut mapping in plan.mappings {
+        // The lease of the mapping being composed. It is mapped before any
+        // owner takes it, so it must stay reachable to the whole-composition
+        // rollback until an owner or `stage2_leases` holds it.
+        let mut in_flight: Option<GlobalFrameStage2Lease> = None;
+        let mut staged_inventory_mappings = Vec::with_capacity(inventory_mappings.len());
+        let plan_mappings = std::mem::take(&mut plan.mappings);
+        let composed = (|| -> Result<_, TrapError> {
+        for mut mapping in plan_mappings {
             let semantic_physical_offset = mapping
                 .ipa
                 .checked_sub(mapping.physical_ipa)
@@ -7109,8 +7167,16 @@ impl HvfVmState {
                 .physical_host_addr
                 .wrapping_add(semantic_physical_offset);
             let needs_child_alias_authority = process_mapping_needs_child_alias_authority(&mapping);
+            in_flight = mapping.stage2_lease.take();
             if let ProcessMappingHost::PooledRootSlot { ref handle } = mapping.host {
-                if let Some(lease) = mapping.stage2_lease.as_mut() {
+                if handle.vm_generation() != Some(generation.get()) {
+                    return Err(TrapError::Hypervisor(format!(
+                        "task-only pooled root slot generation {:?} is not the plan generation {:?}",
+                        handle.vm_generation(),
+                        generation
+                    )));
+                }
+                if let Some(lease) = in_flight.as_mut() {
                     lease.mark_pre_mapped_in(handle.vm_generation());
                 }
             } else if process_mapping_needs_stage2_install(mapping.inherited_frame)
@@ -7122,59 +7188,43 @@ impl HvfVmState {
                     }
                 )
             {
-                let map_result = {
-                    let mut stage2 = plan
-                        .carrier_foreign_mm_transport
-                        .custody
-                        .admitting_stage2("task-only stage-2 map")?;
-                    unsafe {
-                        stage2_map(
-                            &mut stage2,
-                            mapping.physical_host_addr.cast(),
-                            mapping.physical_ipa,
-                            mapping.physical_size,
-                            carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                        )
-                    }
-                };
+                let map_result = plan
+                    .carrier_foreign_mm_transport
+                    .custody
+                    .admitting_stage2_for(generation, "task-only stage-2 map")
+                    .and_then(|mut stage2| {
+                        let result = unsafe {
+                            stage2_map(
+                                &mut stage2,
+                                mapping.physical_host_addr.cast(),
+                                mapping.physical_ipa,
+                                mapping.physical_size,
+                                carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                            )
+                        };
+                        drop(stage2);
+                        result.map_err(|rc| {
+                            report_stage2_map_refusal(
+                                &plan.carrier_foreign_mm_transport.custody,
+                                mapping.physical_host_addr as usize,
+                                mapping.physical_ipa,
+                                mapping.physical_size,
+                                carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                                rc.raw(),
+                            );
+                            TrapError::ChildMapFailed {
+                                host_addr: mapping.physical_host_addr as u64,
+                                guest_start: mapping.physical_ipa,
+                                size: mapping.physical_size,
+                                code: rc.raw(),
+                            }
+                        })
+                    });
                 let stage2_mapping = match map_result {
                     Ok(stage2_mapping) => stage2_mapping,
-                    Err(rc) => {
-                        drop(mapping.stage2_lease.take());
-                        drop(mapped);
-                        report_stage2_map_refusal(
-                            &plan.carrier_foreign_mm_transport.custody,
-                            mapping.physical_host_addr as usize,
-                            mapping.physical_ipa,
-                            mapping.physical_size,
-                            carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                            rc.raw(),
-                        );
-                        let error = TrapError::ChildMapFailed {
-                            host_addr: mapping.physical_host_addr as u64,
-                            guest_start: mapping.physical_ipa,
-                            size: mapping.physical_size,
-                            code: rc.raw(),
-                        };
-                        drop(mm_root_stage2.take());
-                        if let Err(rollback_error) = rollback_partial_process_stage2_authorities(
-                            &plan.carrier_foreign_mm_transport.custody,
-                            &mut stage2_leases,
-                            &registered_global_owners,
-                            &structural_identities,
-                            structural_owners,
-                        ) {
-                            fail_stop_partial_process_stage2_rollback(
-                                "task-only mapping composition",
-                                &TrapError::Hypervisor(format!(
-                                    "{error}; exact rollback failed: {rollback_error}"
-                                )),
-                            );
-                        }
-                        return Err(error);
-                    }
+                    Err(error) => return Err(error),
                 };
-                if let Some(lease) = mapping.stage2_lease.as_mut() {
+                if let Some(lease) = in_flight.as_mut() {
                     lease.mark_mapped(stage2_mapping);
                 }
             }
@@ -7183,7 +7233,7 @@ impl HvfVmState {
                     mapping.physical_ipa,
                     mapping.physical_size as u64,
                 ) {
-                    match (mapping.stage2_lease.take(), mapping.host) {
+                    match (in_flight.take(), mapping.host) {
                         (Some(lease), ProcessMappingHost::Owned(host_mapping)) => {
                             let owner_generation = register_global_frame_host_owner_in(
                                 &plan.carrier_foreign_mm_transport.custody,
@@ -7241,7 +7291,7 @@ impl HvfVmState {
                     match mapping.host {
                         ProcessMappingHost::Owned(host) => {
                             let epoch = next_structural_epoch()?;
-                            let lease = mapping.stage2_lease.take().ok_or_else(|| {
+                            let lease = in_flight.take().ok_or_else(|| {
                                 TrapError::Hypervisor(format!(
                                     "structural mapping at IPA 0x{:x} missing stage-2 lease",
                                     mapping.physical_ipa
@@ -7272,7 +7322,7 @@ impl HvfVmState {
                         }
                         ProcessMappingHost::PooledRootSlot { handle } => {
                             let epoch = next_structural_epoch()?;
-                            let lease = mapping.stage2_lease.take().ok_or_else(|| {
+                            let lease = in_flight.take().ok_or_else(|| {
                                 TrapError::Hypervisor(format!(
                                     "structural mapping at IPA 0x{:x} missing stage-2 lease",
                                     mapping.physical_ipa
@@ -7325,7 +7375,7 @@ impl HvfVmState {
                                 (mapping.physical_ipa, mapping.physical_size),
                                 std::sync::Arc::clone(&structural_owner),
                             );
-                            let mut stage2_lease = mapping.stage2_lease;
+                            let mut stage2_lease = in_flight.take();
                             if let Some(lease) = stage2_lease.as_mut() {
                                 lease.set_backing_keeper(LeaseBackingKeeper::Structural(
                                     std::sync::Arc::clone(&structural_owner),
@@ -7417,7 +7467,6 @@ impl HvfVmState {
                 )
             })?;
         let process_transaction = process_reservation.transaction();
-        let mut staged_inventory_mappings = Vec::with_capacity(inventory_mappings.len());
         let process_commit;
         {
             let mut inventory = plan.frame_inventory.lock();
@@ -7477,24 +7526,6 @@ impl HvfVmState {
                             )
                         });
                         drop(inventory);
-                        drop(mapped);
-                        drop(mm_root_stage2.take());
-                        let stage2_rollback_error = rollback_partial_process_stage2_authorities(
-                            &plan.carrier_foreign_mm_transport.custody,
-                            &mut stage2_leases,
-                            &registered_global_owners,
-                            &structural_identities,
-                            structural_owners,
-                        )
-                        .err();
-                        if let Some(rollback_error) = stage2_rollback_error {
-                            fail_stop_partial_process_stage2_rollback(
-                                "task-only inventory composition",
-                                &TrapError::Hypervisor(format!(
-                                    "{error}; exact rollback failed: {rollback_error}"
-                                )),
-                            );
-                        }
                         return Err(error);
                     }
                 };
@@ -7531,6 +7562,27 @@ impl HvfVmState {
             inventory.initialized = true;
             process_commit = process_reservation.commit(());
         }
+        Ok(process_commit)
+        })();
+        let process_commit = match composed {
+            Ok(process_commit) => process_commit,
+            Err(error) => {
+                // Every fallible step after the first map ends here: the whole
+                // composition rolls back, including the lease in flight.
+                drop(mapped);
+                drop(mm_root_stage2.take());
+                return Err(rollback_failed_composition(
+                    &plan.carrier_foreign_mm_transport.custody,
+                    "task-only composition",
+                    error,
+                    stage2_leases,
+                    in_flight,
+                    &registered_global_owners,
+                    &structural_identities,
+                    structural_owners,
+                ));
+            }
+        };
         let process_challenge = process_commit.receipt_challenge();
         Ok((
             stage2_leases,
@@ -7572,6 +7624,13 @@ impl HvfVmState {
         let (vm, plan) = spec.into_plan();
         let vcpu = create_vcpu(&vm)?;
         enable_el0_counter_access(vcpu.id());
+        // Authenticate one VM generation for the whole composition. A
+        // successor must not receive the remainder of this plan.
+        let vm_generation = plan
+            .carrier_foreign_mm_transport
+            .custody
+            .admitting_stage2("full-VM stage-2 composition")?
+            .generation();
         let mut mapped = TaskMappingIndex::new();
         let mut structural_owners = std::collections::BTreeMap::new();
         let mut structural_identities = Vec::new();
@@ -7612,38 +7671,41 @@ impl HvfVmState {
                     }
                 )
             {
-                let map_result = {
-                    let mut stage2 = plan
-                        .carrier_foreign_mm_transport
-                        .custody
-                        .admitting_stage2("full-VM stage-2 map")?;
-                    unsafe {
-                        stage2_map(
-                            &mut stage2,
-                            mapping.physical_host_addr.cast(),
-                            mapping.physical_ipa,
-                            mapping.physical_size,
-                            carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                        )
-                    }
-                };
+                let map_result = plan
+                    .carrier_foreign_mm_transport
+                    .custody
+                    .admitting_stage2_in(vm_generation, "full-VM stage-2 map")
+                    .and_then(|mut stage2| {
+                        let result = unsafe {
+                            stage2_map(
+                                &mut stage2,
+                                mapping.physical_host_addr.cast(),
+                                mapping.physical_ipa,
+                                mapping.physical_size,
+                                carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                            )
+                        };
+                        drop(stage2);
+                        result.map_err(|rc| {
+                            report_stage2_map_refusal(
+                                &plan.carrier_foreign_mm_transport.custody,
+                                mapping.physical_host_addr as usize,
+                                mapping.physical_ipa,
+                                mapping.physical_size,
+                                carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
+                                rc.raw(),
+                            );
+                            TrapError::ChildMapFailed {
+                                host_addr: mapping.physical_host_addr as u64,
+                                guest_start: mapping.physical_ipa,
+                                size: mapping.physical_size,
+                                code: rc.raw(),
+                            }
+                        })
+                    });
                 let stage2_mapping = match map_result {
                     Ok(stage2_mapping) => stage2_mapping,
-                    Err(rc) => {
-                        report_stage2_map_refusal(
-                            &plan.carrier_foreign_mm_transport.custody,
-                            mapping.physical_host_addr as usize,
-                            mapping.physical_ipa,
-                            mapping.physical_size,
-                            carrick_aarch64::stage2::stage2_perms_bits(mapping.perms),
-                            rc.raw(),
-                        );
-                        let error = TrapError::ChildMapFailed {
-                            host_addr: mapping.physical_host_addr as u64,
-                            guest_start: mapping.physical_ipa,
-                            size: mapping.physical_size,
-                            code: rc.raw(),
-                        };
+                    Err(error) => {
                         drop(mapping.stage2_lease.take());
                         let mut prior_stage2_leases = mapped
                             .iter_mut()
