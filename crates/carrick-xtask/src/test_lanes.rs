@@ -1352,8 +1352,9 @@ fn load_platform_closure(
                     continue;
                 }
                 let skips_serial = args
-                    .windows(3)
-                    .any(|window| window == ["--", "--skip", "serial_host"]);
+                    .iter()
+                    .position(|arg| *arg == "--")
+                    .is_some_and(|index| args[index + 1..] == ["--skip", "serial_host"]);
                 let only_serial = args.last() == Some(&"serial_host") && !args.contains(&"--");
                 let full = !cargo_test_does_not_run_all(args) && !only_serial;
                 if args.contains(&"$pkgs") {
@@ -2668,6 +2669,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("the serial-only shard does not cover ordinary unit tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --lib --bins -- --skip serial_host --list\n    cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a listing pass plus a serial-only pass misses ordinary tests");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
