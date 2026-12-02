@@ -4412,113 +4412,549 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
     );
 }
 
-/// Production KVM maps an interrupted `HostObjectWriteCrossing` (emitted when
-/// `write` targets a duplicated host object such as `dup2(1, 10)`) back to the
+/// Production KVM maps an interrupted `HostObjectWriteCrossing` back to the
 /// native x86 write ordinal inside `ProductionCpuLease::complete_forward`.
-/// Delivering SIGTERM with `SA_RESTART` on the first crossing must run the
-/// handler and re-execute the exact `HostObjectWriteCrossing` instead of
-/// surfacing `-EINTR`.
+/// Here a real connected loopback TCP socket is filled until blocking in the
+/// root host task's `FileTable` at fd 3, guest fd 10 is admitted in CPL0
+/// `fd_map` as `HostObjectBinding::from_host_fd(3)` so `write(10, ...)` enters
+/// `HostObjectWriteCrossing` -> `Cpl0PersistentExecutor::forward_decision` ->
+/// `CarrierWaitService` `HostWait`, and a real host `SIGTERM` interrupts the
+/// blocked write. Both `SA_RESTART` (restarts write and delivers `'W'`) and
+/// non-`SA_RESTART` (surfaces `-EINTR` without delivering `'W'`) must match
+/// native Linux on the exact same ELF binary.
 #[test]
 fn production_host_object_write_crossing_restarts_after_eintr() {
-    use carrick_core_abi::EntryEventIdentity;
-    use carrick_el1_abi::{
-        ExternalSignalRecord, ExternalSignalSource, HostObjectBinding, HostObjectWriteCrossing,
-    };
-    use carrick_guest_mem::GuestMemory;
-    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
-    let elf = native_exit_fixture("native_host_object_write_restart.S");
-    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
-    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
-    let mut lease = factory.claim(0).expect("root executor");
-    let task = root.binding().task();
-    lease.cpu_mut().load(root).expect("load root");
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(
+        "production_host_object_write_crossing_restarts_after_eintr",
+        Duration::from_secs(30),
+    ) {
+        return;
+    }
 
-    let mut crossings = 0usize;
-    let mut terminal = None;
-    for _ in 0..128 {
-        let exit = lease
-            .fixture_run_loaded(task)
-            .expect("host-object write restart progress")
-            .exit;
-        match exit {
-            CarrierRunExit::SyscallTrap => {
-                let (bytes, token) = lease
-                    .capture_forward(task, |venue, frame| {
-                        assert_eq!(
-                            frame.rax,
-                            HostObjectWriteCrossing::NUMBER,
-                            "duplicated stdout write must cross via HostObjectWriteCrossing"
-                        );
-                        assert_eq!(frame.rcx, HostObjectWriteCrossing::FRAME_TAG);
-                        assert_eq!(frame.rdi, HostObjectBinding::STDOUT.encoded() as u64);
-                        assert_eq!(frame.rdx, 1);
-                        Ok(venue.read_bytes_raw(frame.rsi, 1).expect("payload byte"))
-                    })
-                    .expect("capture HostObjectWriteCrossing");
-                assert_eq!(bytes, [0x57]);
-                crossings += 1;
-                if crossings == 1 {
-                    let owner = lease
-                        .loaded_ring_owner_control(task)
-                        .expect("authenticate stopped live owner")
-                        .expect("live root must own signals");
-                    let binding = owner.binding();
-                    let record = owner
-                        .control()
-                        .zone_record()
-                        .expect("live owner must carry zone record");
-                    let queue = lease.signal_ingress().expect("signal ingress queue");
-                    let generation = queue
-                        .issue_event_generation()
-                        .expect("issue signal event generation");
-                    let sigterm = carrick_personality_linux::signal::policy::Signal::from_number(
-                        carrick_abi::LINUX_SIGTERM,
-                    )
-                    .expect("SIGTERM");
-                    queue
-                        .admit(ExternalSignalRecord::new(
-                            EntryEventIdentity::from_binding(binding),
-                            binding,
-                            record,
-                            generation,
-                            sigterm,
-                            ExternalSignalSource::Terminal,
-                        ))
-                        .expect("admit SIGTERM into ingress queue");
-                    lease
-                        .complete_forward(task, token, carrick_abi::LINUX_EINTR.guest_retval())
-                        .expect("complete first HostObjectWriteCrossing with EINTR");
-                } else {
-                    lease
-                        .complete_forward(task, token, 1)
-                        .expect("complete restarted HostObjectWriteCrossing with 1 byte");
-                }
-            }
-            CarrierRunExit::PhysicalDoorbell { .. } => {
-                if let Some(status) = lease
-                    .service_physical_doorbell(task, &exit, |_, _| {})
-                    .expect("service physical doorbell")
-                {
-                    terminal = Some(status);
-                    break;
-                }
-            }
-            CarrierRunExit::Kick => {}
-            other => panic!("unexpected exit during host-object write restart: {other:?}"),
+    struct NotifyWriter {
+        tx: mpsc::Sender<Vec<u8>>,
+        captured: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for NotifyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.captured
+                .lock()
+                .expect("captured stdout")
+                .extend_from_slice(buf);
+            let _ = self.tx.send(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
-    assert_eq!(
-        crossings, 2,
-        "SA_RESTART must re-issue the interrupted HostObjectWriteCrossing"
-    );
-    assert_eq!(
-        terminal,
-        Some(carrick_vmm_kvm::cpl0_boot::PhysicalProcessExit::Exited(
-            carrick_sched_core::process::TerminationStatus::exited(0),
-        )),
-        "guest must observe restarted write==1 and handler_ran==1"
-    );
+
+    struct ScratchMem(Vec<u8>);
+
+    impl carrick_guest_mem::GuestMemory for ScratchMem {
+        fn read_bytes_raw(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+            let start = usize::try_from(address)
+                .map_err(|_| carrick_guest_mem::MemoryError::OutOfBounds { address, length })?;
+            let end = start
+                .checked_add(length)
+                .ok_or(carrick_guest_mem::MemoryError::OutOfBounds { address, length })?;
+            self.0
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(carrick_guest_mem::MemoryError::OutOfBounds { address, length })
+        }
+
+        fn write_bytes_raw(
+            &mut self,
+            address: u64,
+            bytes: &[u8],
+        ) -> Result<(), carrick_guest_mem::MemoryError> {
+            let length = bytes.len();
+            let start = usize::try_from(address)
+                .map_err(|_| carrick_guest_mem::MemoryError::OutOfBounds { address, length })?;
+            let end = start
+                .checked_add(length)
+                .ok_or(carrick_guest_mem::MemoryError::OutOfBounds { address, length })?;
+            let slice = self
+                .0
+                .get_mut(start..end)
+                .ok_or(carrick_guest_mem::MemoryError::OutOfBounds { address, length })?;
+            slice.copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    impl carrick_guest_mem::CurrentMmMemory for ScratchMem {}
+
+    fn wait_for_marker(rx: &mpsc::Receiver<Vec<u8>>, buf: &mut Vec<u8>, needle: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !buf.windows(needle.len()).any(|w| w == needle) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for {:?}; saw {:?}",
+                        String::from_utf8_lossy(needle),
+                        String::from_utf8_lossy(buf)
+                    )
+                });
+            let chunk = rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|err| panic!("marker channel closed before {:?}: {err}", needle));
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    fn set_small_sockbuf(fd: libc::c_int, opt: libc::c_int) {
+        let val: libc::c_int = 4096;
+        // SAFETY: valid TCP socket fd and properly sized integer option.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of_val(&val) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt({opt}) failed");
+    }
+
+    fn run_case(sa_restart: bool) {
+        let expected_stdout: &[u8] = if sa_restart {
+            b"R\nT\nD\n"
+        } else {
+            b"R\nT\nE\n"
+        };
+        let flags: &[&str] = if sa_restart {
+            &[]
+        } else {
+            &["-DNO_SA_RESTART"]
+        };
+        let elf = kvm_pool_fixture::assemble_fixture("native_host_object_write_restart.c", flags);
+
+        // 1. Native Linux oracle on the exact same ELF binary.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("native oracle listener");
+            set_small_sockbuf(listener.as_raw_fd(), libc::SO_RCVBUF);
+            let addr = listener.local_addr().expect("oracle addr");
+            let client = TcpStream::connect(addr).expect("connect native oracle socket");
+            set_small_sockbuf(client.as_raw_fd(), libc::SO_SNDBUF);
+            let (mut peer, _) = listener.accept().expect("accept native oracle");
+            set_small_sockbuf(peer.as_raw_fd(), libc::SO_RCVBUF);
+
+            // Fill client send + peer recv buffers until EAGAIN, then restore blocking.
+            client.set_nonblocking(true).expect("set nonblocking");
+            let fill = [b'A'; 4096];
+            loop {
+                match (&client).write(&fill) {
+                    Ok(n) if n > 0 => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    other => panic!("unexpected fill result: {other:?}"),
+                }
+            }
+            client.set_nonblocking(false).expect("restore blocking");
+
+            let dir = tempfile::tempdir().expect("oracle tempdir");
+            let bin = dir.path().join("guest");
+            std::fs::write(&bin, &elf).expect("write oracle binary");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod oracle binary");
+            }
+
+            let client_raw = client.as_raw_fd();
+            let mut cmd = Command::new(&bin);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // SAFETY: dup2(client_raw, 10) is async-signal-safe in pre_exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(client_raw, 10) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().expect("spawn native oracle");
+            drop(client);
+            let mut child_stdout = child.stdout.take().expect("oracle stdout");
+            let (out_tx, out_rx) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut tmp = [0u8; 64];
+                while let Ok(n) = child_stdout.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = out_tx.send(tmp[..n].to_vec());
+                }
+            });
+
+            let mut seen = Vec::new();
+            wait_for_marker(&out_rx, &mut seen, b"R\n");
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: delivering real SIGTERM to our spawned native oracle child.
+            let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "kill(oracle, SIGTERM)");
+            wait_for_marker(&out_rx, &mut seen, b"T\n");
+
+            let mut received = Vec::new();
+            if sa_restart {
+                peer.read_to_end(&mut received)
+                    .expect("drain oracle socket");
+            }
+            let status = child.wait().expect("wait native oracle");
+            reader.join().expect("join oracle stdout reader");
+            while let Ok(chunk) = out_rx.try_recv() {
+                seen.extend_from_slice(&chunk);
+            }
+            if !sa_restart {
+                peer.read_to_end(&mut received)
+                    .expect("drain oracle socket after EINTR");
+            }
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "native oracle exit (sa_restart={sa_restart}) stdout={:?}",
+                String::from_utf8_lossy(&seen)
+            );
+            assert_eq!(seen, expected_stdout, "native oracle stdout mismatch");
+            assert_eq!(
+                received.contains(&b'W'),
+                sa_restart,
+                "native oracle payload presence mismatch (sa_restart={sa_restart})"
+            );
+        }
+
+        // 2. Production KVM pool (`Cpl0PersistentExecutor` + `CarrierWaitService`
+        //    + `signal_pump`) with real host SIGTERM interrupting a real blocked
+        //    `HostObjectWriteCrossing`.
+        {
+            use carrick_kernel::compat::{CompatReporter, SyscallArgs};
+            use carrick_kernel::dispatch::{DispatchOutcome, SyscallRequest};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("kvm listener");
+            set_small_sockbuf(listener.as_raw_fd(), libc::SO_RCVBUF);
+            let port = listener.local_addr().expect("kvm listener addr").port();
+
+            let program =
+                carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+            let (out_tx, out_rx) = mpsc::channel();
+            let captured_stdout = Arc::new(Mutex::new(Vec::new()));
+            let stderr_sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
+            dispatcher.set_stdio_sink(carrick_kernel::dispatch::StdioSink::Piped {
+                stdout: carrick_kernel::dispatch::PipedOutput::memory(Box::new(NotifyWriter {
+                    tx: out_tx,
+                    captured: Arc::clone(&captured_stdout),
+                })),
+                stderr: carrick_kernel::dispatch::PipedOutput::memory(Box::new(NotifyWriter {
+                    tx: mpsc::channel().0,
+                    captured: Arc::clone(&stderr_sink),
+                })),
+            });
+
+            let admitted_ft = std::cell::Cell::new(0u64);
+            let (carrier, root) = kvm_pool_fixture::boot_program_carrier(
+                &program,
+                kvm_pool_fixture::ROOT_AFFINITY_ANY,
+                |carrier| {
+                    let binding = carrier.file_region_binding();
+                    let tables = carrier.file_tables(binding).expect("stopped file tables");
+                    let file_table = tables
+                        .fd_map()
+                        .iter()
+                        .find_map(|slot| {
+                            let inc = slot.incarnation.load(Ordering::Acquire);
+                            (inc != 0 && inc != carrick_el1_abi::FdMapSlot::CLAIMED)
+                                .then(|| slot.file_table.load(Ordering::Relaxed))
+                        })
+                        .expect("admitted stdio file table");
+                    admitted_ft.set(file_table);
+                    let handle = carrick_el1_linux::file_table::admit_host_fd(
+                        tables.fd_map(),
+                        tables.opens(),
+                        tables.objects(),
+                        file_table,
+                        10,
+                        3,
+                        carrick_el1_abi::DELEGATED_FLAG_WRITABLE,
+                    )
+                    .expect("admit guest fd 10 -> host socket fd 3");
+                    // A host socket binding has no delegated regular-file cache
+                    // inode; clear inode_handle so ring write forwards via
+                    // HostObjectWriteCrossing instead of writing to cache RAM.
+                    tables.opens()[(handle - 1) as usize]
+                        .inode_handle
+                        .store(0, Ordering::Release);
+                },
+                &dispatcher,
+                None,
+            );
+
+            // Open and fill a real loopback TCP socket at host fd 3 inside the
+            // root host task's FileTable via production `SyscallDispatcher::dispatch`.
+            let reporter = CompatReporter::default();
+            let mut scratch = ScratchMem(vec![0u8; 8192]);
+            let sock_fd = match dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(198, SyscallArgs::new([2, 1, 0, 0, 0, 0])), // socket
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch socket")
+            {
+                DispatchOutcome::Returned { value } => value,
+                other => panic!("unexpected socket outcome: {other:?}"),
+            };
+            assert_eq!(sock_fd, 3, "host socket must land at fd 3");
+
+            // Mirror fd 10 into the root's published IPC descriptor namespace
+            // (`IpcBacking::Host`) so ring IPC lookup forwards fd 10 to the
+            // delegated `HostObjectWriteCrossing` (which targets host fd 3).
+            match dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(24, SyscallArgs::new([3, 10, 0, 0, 0, 0])), // dup3
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch dup3(3, 10, 0)")
+            {
+                DispatchOutcome::Returned { value: 10 } => {}
+                other => panic!("unexpected dup3 outcome: {other:?}"),
+            }
+
+            // SO_SNDBUF = 4096, TCP_NODELAY = 1
+            scratch.0[0..4].copy_from_slice(&4096i32.to_ne_bytes());
+            let _ = dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(208, SyscallArgs::new([3, 1, 7, 0, 4, 0])), // setsockopt SO_SNDBUF
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch setsockopt");
+            scratch.0[0..4].copy_from_slice(&1i32.to_ne_bytes());
+            let _ = dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(208, SyscallArgs::new([3, 6, 1, 0, 4, 0])), // setsockopt TCP_NODELAY
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch setsockopt TCP_NODELAY");
+
+            // sockaddr_in for 127.0.0.1:port at offset 16
+            let mut sa = [0u8; 16];
+            sa[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+            sa[2..4].copy_from_slice(&port.to_be_bytes());
+            sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            scratch.0[16..32].copy_from_slice(&sa);
+            match dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(203, SyscallArgs::new([3, 16, 16, 0, 0, 0])), // connect
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch connect")
+            {
+                DispatchOutcome::Returned { value: 0 } | DispatchOutcome::WaitOnFds { .. } => {}
+                other => panic!("unexpected connect outcome: {other:?}"),
+            }
+
+            let (mut peer, _) = listener.accept().expect("accept kvm guest socket");
+            set_small_sockbuf(peer.as_raw_fd(), libc::SO_RCVBUF);
+            let _ = peer.set_nodelay(true);
+
+            // Set O_NONBLOCK, fill until EAGAIN, then clear O_NONBLOCK.
+            match dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(25, SyscallArgs::new([3, 4, 0x800, 0, 0, 0])), // fcntl F_SETFL
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch fcntl O_NONBLOCK")
+            {
+                DispatchOutcome::Returned { value: 0 } => {}
+                other => panic!("unexpected fcntl O_NONBLOCK outcome: {other:?}"),
+            }
+            scratch.0[4096..8192].fill(b'A');
+            for round in 0..3 {
+                if round > 0 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                for chunk in [4096u64, 64, 1] {
+                    loop {
+                        match dispatcher
+                            .dispatch(
+                                &root,
+                                SyscallRequest::new(
+                                    64,
+                                    SyscallArgs::new([3, 4096, chunk, 0, 0, 0]),
+                                ), // write
+                                &mut scratch,
+                                &reporter,
+                            )
+                            .expect("dispatch fill write")
+                        {
+                            DispatchOutcome::Returned { value } if value > 0 => continue,
+                            DispatchOutcome::Errno { errno }
+                                if errno == carrick_abi::LINUX_EAGAIN =>
+                            {
+                                break;
+                            }
+                            other => panic!("unexpected fill write outcome: {other:?}"),
+                        }
+                    }
+                }
+            }
+            match dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(25, SyscallArgs::new([3, 4, 0, 0, 0, 0])), // fcntl clear O_NONBLOCK
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch fcntl blocking")
+            {
+                DispatchOutcome::Returned { value: 0 } => {}
+                other => panic!("unexpected fcntl blocking outcome: {other:?}"),
+            }
+
+            let expected_ft = root.resources().files().id().raw();
+            assert_eq!(
+                admitted_ft.get(),
+                expected_ft,
+                "admitted file_table must match root"
+            );
+            let post_fill = dispatcher
+                .dispatch(
+                    &root,
+                    SyscallRequest::new(64, SyscallArgs::new([3, 4096, 4096, 0, 0, 0])),
+                    &mut scratch,
+                    &reporter,
+                )
+                .expect("dispatch blocking write probe");
+            assert!(
+                matches!(post_fill, DispatchOutcome::WaitOnFds { .. }),
+                "blocking write on fd 3 must yield WaitOnFds, got {post_fill:?} (file_table={expected_ft})"
+            );
+
+            std::thread::scope(|scope| {
+                let kvm_handle = scope.spawn(move || {
+                    carrick_runtime::prepare::try_run_prepared_kvm_pool(
+                        carrier, root, dispatcher, 2048,
+                    )
+                    .expect("production KVM host-object write run")
+                });
+
+                let mut seen = Vec::new();
+                wait_for_marker(&out_rx, &mut seen, b"R\n");
+                std::thread::sleep(Duration::from_millis(50));
+                if kvm_handle.is_finished() {
+                    let outcome = kvm_handle.join().expect("join early kvm pool thread");
+                    panic!(
+                        "KVM guest exited BEFORE SIGTERM (sa_restart={sa_restart}): exit_code={} stdout={:?} stderr={:?}",
+                        outcome.run.exit_code,
+                        String::from_utf8_lossy(&captured_stdout.lock().unwrap()),
+                        String::from_utf8_lossy(&stderr_sink.lock().unwrap()),
+                    );
+                }
+                // Deliver a real host SIGTERM to this isolated child process;
+                // `signal_pump` routes it through `pool.host_signal_wake()` to
+                // `CarrierWaitService` and the blocked `HostObjectWriteCrossing`.
+                // SAFETY: bounded child has installed `signal_pump` for SIGTERM.
+                let rc = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                assert_eq!(rc, 0, "kill(self, SIGTERM)");
+                wait_for_marker(&out_rx, &mut seen, b"T\n");
+
+                let mut received = Vec::new();
+                peer.set_read_timeout(Some(Duration::from_millis(200)))
+                    .expect("set peer read timeout");
+                if sa_restart {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut tmp = [0u8; 4096];
+                    while !received.contains(&b'W') && Instant::now() < deadline {
+                        match peer.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => received.extend_from_slice(&tmp[..n]),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                if kvm_handle.is_finished() {
+                                    break;
+                                }
+                            }
+                            Err(e) => panic!("drain kvm socket: {e}"),
+                        }
+                    }
+                }
+                let outcome = kvm_handle.join().expect("join kvm pool thread");
+                if !sa_restart {
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match peer.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => received.extend_from_slice(&tmp[..n]),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(e) => panic!("drain kvm socket after EINTR: {e}"),
+                        }
+                    }
+                }
+                let stdout = captured_stdout.lock().expect("captured stdout").clone();
+                assert_eq!(
+                    outcome.run.exit_code,
+                    0,
+                    "KVM exit_code mismatch (sa_restart={sa_restart}) stdout={:?}",
+                    String::from_utf8_lossy(&stdout)
+                );
+                assert_eq!(
+                    stdout, expected_stdout,
+                    "KVM stdout must match native Linux (sa_restart={sa_restart})"
+                );
+                assert_eq!(
+                    received.contains(&b'W'),
+                    sa_restart,
+                    "KVM payload delivery must match native Linux (sa_restart={sa_restart})"
+                );
+            });
+        }
+    }
+
+    run_case(true);
+    run_case(false);
 }
 
 fn image() -> PathBuf {

@@ -140,7 +140,7 @@ vm_free = [
 ]
 
 embed = [
-  "carrick-vmm-kvm::cpl0_initial_mm::production_host_object_write_crossing_restarts_after_eintr (production KVM lease translates an interrupted HostObjectWriteCrossing back to native x86 write so SA_RESTART re-issues the crossing after SIGTERM)",
+  "carrick-vmm-kvm::cpl0_initial_mm::production_host_object_write_crossing_restarts_after_eintr (real host SIGTERM interrupts a real blocked host-socket HostObjectWriteCrossing through production KVM pool and CarrierWaitService; SA_RESTART restarts the write and delivers payload while non-SA_RESTART surfaces -EINTR, matching native Linux)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_retained_signal_owner_authenticates_live_then_retired_root (production KVM lease samples the retained native owner while live, then refuses the retired scheduler record after a real exit_group boundary)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers (native and production KVM: a nested synchronous SIGSEGV before another syscall must preserve the first handler's RAX after a non-restarting read; stale forwarded restart custody must be consumed)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN and BLOCK_PAUSE in KVM_RUN, and held-stdin BLOCK_READ only after a live debug capture observes its enrolled HostWait continuation; six-way loaded population checks prompt completion)",

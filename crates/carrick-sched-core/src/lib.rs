@@ -787,22 +787,59 @@ pub enum ParkedContextRead<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadC
     Unauthenticated,
 }
 
-/// Authenticated proof that a retained [`RecordRef`] still names the live
-/// incarnation of its [`ZoneRecord`].
+#[derive(Debug, PartialEq, Eq)]
+struct AuthenticatedNativeOwner {
+    record: RecordRef,
+    tid: u64,
+    serial: u64,
+    mm: u64,
+    generation: u64,
+    control_slot: u64,
+}
+
+/// Authenticated proof that a retained [`RecordRef`] names a live,
+/// native-owned [`ZoneRecord`] whose incarnation, `tid`, `serial`, `mm`,
+/// execution `generation`, and `control_slot` all match the caller's stopped
+/// task binding.
 ///
-/// Constructed only by [`ZoneRecord::authenticate_live_incarnation`].
+/// Constructed only by [`ZoneRecord::authenticate_live_native_owner`].
 ///
 /// ```compile_fail,E0603
 /// use carrick_sched_core::{LiveRecordIncarnation, RecordRef};
 /// let _forged = LiveRecordIncarnation(RecordRef::PLACEHOLDER);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LiveRecordIncarnation(RecordRef);
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveRecordIncarnation(AuthenticatedNativeOwner);
 
 impl LiveRecordIncarnation {
     /// The authenticated scheduler record reference.
-    pub const fn record(self) -> RecordRef {
-        self.0
+    pub const fn record(&self) -> RecordRef {
+        self.0.record
+    }
+
+    /// The authenticated Linux tid (`El1TaskId`).
+    pub const fn tid(&self) -> u64 {
+        self.0.tid
+    }
+
+    /// The authenticated host thread serial.
+    pub const fn serial(&self) -> u64 {
+        self.0.serial
+    }
+
+    /// The authenticated address-space id.
+    pub const fn mm(&self) -> u64 {
+        self.0.mm
+    }
+
+    /// The authenticated execution generation.
+    pub const fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    /// The authenticated retained control-slot address.
+    pub const fn control_slot(&self) -> u64 {
+        self.0.control_slot
     }
 }
 
@@ -971,16 +1008,37 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     }
 
     /// Authenticate a retained [`RecordRef`] against this record's live
-    /// incarnation. Every production writer (`admit` at boot/fork/clone and
-    /// `rebind_exec_owned` at exec) updates a live `ZoneRecord`'s
-    /// `ThreadIdentity` (including execution generation) atomically with
-    /// `CurrentTask` before any stopped boundary, and retirement revokes the
-    /// handle by advancing `incarnation` in `free_record`.
-    pub fn authenticate_live_incarnation(
+    /// incarnation, native-ownership flag, and full thread identity (`tid`,
+    /// `serial`, `mm`, `generation`, `control_slot`).
+    pub fn authenticate_live_native_owner(
         &self,
         expected: RecordRef,
+        tid: u64,
+        serial: u64,
+        mm: u64,
+        generation: u64,
+        control_slot: u64,
     ) -> Option<LiveRecordIncarnation> {
-        (self.incarnation() == expected.incarnation).then_some(LiveRecordIncarnation(expected))
+        if self.incarnation() != expected.incarnation || !self.is_native_owned() {
+            return None;
+        }
+        let identity = self.identity();
+        if identity.tid != tid
+            || identity.serial != serial
+            || identity.mm != mm
+            || identity.generation != generation
+            || identity.control_slot != control_slot
+        {
+            return None;
+        }
+        Some(LiveRecordIncarnation(AuthenticatedNativeOwner {
+            record: expected,
+            tid,
+            serial,
+            mm,
+            generation,
+            control_slot,
+        }))
     }
 
     pub fn identity(&self) -> ThreadIdentity {

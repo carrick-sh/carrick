@@ -4795,12 +4795,11 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
 /// with the execution binding its `CurrentTask` published. Only
 /// [`ProductionCpuLease::loaded_ring_owner_control`] constructs it, after
 /// authenticating the address and native binding against retained supervisor
-/// storage and the exact live scheduler-record incarnation.
-#[derive(::core::clone::Clone, ::core::marker::Copy)]
+/// storage and the exact live native-owned scheduler record.
 pub struct LoadedRingOwnerControl<'a> {
     binding: carrick_el1_abi::ExecutionBinding,
     control: &'a ThreadControlSlot,
-    _live: carrick_sched_core::LiveRecordIncarnation,
+    live: carrick_sched_core::LiveRecordIncarnation,
 }
 
 impl<'a> LoadedRingOwnerControl<'a> {
@@ -4810,6 +4809,10 @@ impl<'a> LoadedRingOwnerControl<'a> {
 
     pub const fn control(&self) -> &'a ThreadControlSlot {
         self.control
+    }
+
+    pub const fn record(&self) -> carrick_sched_core::RecordRef {
+        self.live.record()
     }
 }
 
@@ -5062,7 +5065,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             return Ok(None);
         };
         let zone = anonymous_owner::retained_cow_zone(&custody.ram)?;
-        let Some(live) = zone.record(record.id).authenticate_live_incarnation(record) else {
+        let Some(live) = zone.record(record.id).authenticate_live_native_owner(
+            record,
+            binding.task.raw(),
+            binding.thread_generation.raw(),
+            binding.mm.raw(),
+            binding.generation.raw(),
+            address,
+        ) else {
             return Ok(None);
         };
         drop(custody);
@@ -5071,7 +5081,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .then_some(LoadedRingOwnerControl {
                 binding,
                 control,
-                _live: live,
+                live,
             }))
     }
 

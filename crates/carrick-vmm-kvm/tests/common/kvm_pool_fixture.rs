@@ -232,7 +232,8 @@ pub fn witness_exec_retarget(elf: &[u8]) -> carrick_runtime::prepare::KvmExecRet
 
 /// Boot the production carrier for `program` with its issued root bound and
 /// its initial MM loaded, stopped before any executor runs it.
-fn boot_program_carrier(
+#[allow(dead_code)]
+pub fn boot_program_carrier(
     program: &carrick_mem::elf::ElfProgram<'_>,
     affinity: u64,
     configure: impl FnOnce(&mut Cpl0Carrier),

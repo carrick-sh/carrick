@@ -385,3 +385,29 @@ rules:
     severity: ERROR
     message: Carry the release ticket, park_and_rerun it, or cancel it with a reason; do not discard contention custody.
     pattern-regex: '\bContended\s*\(\s*_\s*\)'
+
+  # #3463: CanonicalNr is Linux asm-generic, distinct from ISA-native syscall
+  # ordinals (NativeNr / NativeOrdinal / x86 rax). Convert x86 native numbers
+  # through carrick_syscall_abi::syscall_x86_64::canonical_x86_64 instead of
+  # wrapping a native ordinal directly as CanonicalNr.
+  - id: carrick-no-native-nr-in-canonical-nr
+    languages: [rust]
+    severity: ERROR
+    paths:
+      exclude:
+        - "crates/carrick-syscall-abi/**"
+        - "**/tests/**"
+        - "**/*_test.rs"
+        - "**/tests.rs"
+    patterns:
+      - pattern-either:
+          - pattern: CanonicalNr($X)
+          - pattern: CanonicalNr::new($X)
+      - metavariable-regex:
+          metavariable: $X
+          regex: '(?i).*(native_?n(r|um|umber)|native_ordinal|frame\.rax|\brax\b|x86_nr).*'
+    message: |
+      Wrapping an ISA-native syscall ordinal (`NativeNr`, `NativeOrdinal`,
+      `frame.rax`, `native_number`) directly in `CanonicalNr` bypasses ISA
+      normalization (#3463). Convert x86_64 native numbers through
+      `carrick_syscall_abi::syscall_x86_64::canonical_x86_64`.

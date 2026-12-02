@@ -7337,3 +7337,147 @@ fn a_lock_release_owing_a_scan_pass_cannot_be_dropped_undelivered() {
     assert!(passes.owes(OTHER), "the release owes the enrolled scan");
     drop(passes);
 }
+
+#[test]
+fn authenticate_live_native_owner_requires_incarnation_ownership_and_full_identity() {
+    let zone = zone();
+    let mut id = identity(71);
+    id.tid = 0x8000_0000_0000_1234;
+    id.serial = 0x9000_0000_0000_5678;
+    id.mm = 0xa000_0000_0000_9abc;
+    id.generation = 0xb000_0000_0000_def0;
+    id.control_slot = 0xffff_8000_0001_2340;
+    let record_id = zone.alloc_record(id).expect("alloc record");
+    let record = zone.record(record_id);
+    let expected = RecordRef {
+        id: record_id,
+        incarnation: record.incarnation(),
+    };
+
+    // Host-owned record must not authenticate before mark_native_owned.
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial,
+                id.mm,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none(),
+        "non-native-owned record must not authenticate"
+    );
+
+    assert!(zone.mark_native_owned(record_id));
+    let proof = record
+        .authenticate_live_native_owner(
+            expected,
+            id.tid,
+            id.serial,
+            id.mm,
+            id.generation,
+            id.control_slot,
+        )
+        .expect("exact live native-owned record authenticates");
+    assert_eq!(proof.record(), expected);
+    assert_eq!(proof.tid(), id.tid);
+    assert_eq!(proof.serial(), id.serial);
+    assert_eq!(proof.mm(), id.mm);
+    assert_eq!(proof.generation(), id.generation);
+    assert_eq!(proof.control_slot(), id.control_slot);
+
+    // Every individual mismatch must be rejected.
+    let wrong_incarnation = RecordRef {
+        id: record_id,
+        incarnation: expected.incarnation.wrapping_add(1),
+    };
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                wrong_incarnation,
+                id.tid,
+                id.serial,
+                id.mm,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none()
+    );
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid ^ 1,
+                id.serial,
+                id.mm,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none()
+    );
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial ^ 1,
+                id.mm,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none()
+    );
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial,
+                id.mm ^ 1,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none()
+    );
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial,
+                id.mm,
+                id.generation ^ 1,
+                id.control_slot,
+            )
+            .is_none()
+    );
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial,
+                id.mm,
+                id.generation,
+                id.control_slot ^ 0x10,
+            )
+            .is_none()
+    );
+
+    // Retirement advances incarnation and revokes the old RecordRef.
+    zone.free_record(record_id);
+    assert!(
+        record
+            .authenticate_live_native_owner(
+                expected,
+                id.tid,
+                id.serial,
+                id.mm,
+                id.generation,
+                id.control_slot,
+            )
+            .is_none(),
+        "retired record must not authenticate"
+    );
+}
