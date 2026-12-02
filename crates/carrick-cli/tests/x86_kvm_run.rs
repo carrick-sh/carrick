@@ -6232,7 +6232,7 @@ fn signal_sequence_once_ready_with(
     (status, out, err_reader.join().unwrap())
 }
 
-fn wait_for_kvm_host_wait(run_id: &str) {
+fn wait_for_kvm_host_wait(run_id: &str) -> usize {
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let capture_dir = tempfile::tempdir().expect("capture wait enrollment");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -6266,18 +6266,23 @@ fn wait_for_kvm_host_wait(run_id: &str) {
                     })
                 })
             });
-            let settled = thread.is_some_and(|thread| {
-                snapshot["scheduler_aux"]["executor_receipts"]
-                    .as_array()
-                    .is_some_and(|receipts| {
-                        receipts.iter().any(|receipt| {
-                            receipt["event"] == "SettledBlocked"
-                                && receipt["thread"] == thread["key"]
+            let settled = thread
+                .and_then(|thread| {
+                    snapshot["scheduler_aux"]["executor_receipts"]
+                        .as_array()
+                        .map(|receipts| {
+                            receipts
+                                .iter()
+                                .filter(|receipt| {
+                                    receipt["event"] == "SettledBlocked"
+                                        && receipt["thread"] == thread["key"]
+                                })
+                                .count()
                         })
-                    })
-            });
-            if settled && snapshot["scheduler_aux"]["scheduler"][0]["waiters"] == 1 {
-                return;
+                })
+                .unwrap_or(0);
+            if settled > 0 && snapshot["scheduler_aux"]["scheduler"][0]["waiters"] == 1 {
+                return settled;
             }
         }
         assert!(
@@ -6416,8 +6421,8 @@ fn signal_handler_read_retains_masked_pending(
     assert_eq!(&marker, b"R\n");
     // SAFETY: this test owns the unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    if let Some(run_id) = run_id {
-        wait_for_kvm_host_wait(run_id);
+    let initial_wait = if let Some(run_id) = run_id {
+        Some(wait_for_kvm_host_wait(run_id))
     } else {
         let syscall = format!("/proc/{}/syscall", child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -6432,7 +6437,8 @@ fn signal_handler_read_retains_masked_pending(
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
+        None
+    };
     // SAFETY: this test owns the unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert!(
@@ -6440,6 +6446,13 @@ fn signal_handler_read_retains_masked_pending(
         "masked second SIGTERM interrupted handler read"
     );
     assert!(child.try_wait().expect("check handler read").is_none());
+    if let (Some(run_id), Some(initial_wait)) = (run_id, initial_wait) {
+        assert_eq!(
+            wait_for_kvm_host_wait(run_id),
+            initial_wait,
+            "masked signal replaced the enrolled host read"
+        );
+    }
     child
         .stdin
         .take()
