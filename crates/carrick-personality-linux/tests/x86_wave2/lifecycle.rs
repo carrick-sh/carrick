@@ -694,6 +694,43 @@ pub fn x5_clone_on_a_root_only_carrier_is_eagain() {
     }
 }
 
+pub fn x5_clone_on_an_unstamped_carrier_is_eagain() {
+    for x86 in [false, true] {
+        let process = Process::new(9);
+        let entry = process
+            .page
+            .stock(
+                0,
+                EntryIdentity {
+                    tid: 50,
+                    visible_tid: 7,
+                    thread_serial: 5050,
+                    birth: carrick_core_abi::entry::BirthSerial::of_task(
+                        carrick_sched_core::process::TaskSerial::from_raw_u64(1).unwrap(),
+                    ),
+                    uid_credit: 1,
+                },
+            )
+            .unwrap();
+        process.slots[1]
+            .reset_for_host_birth(BlockedMask(0))
+            .unwrap();
+        let mut turn = Turn::new(&process, x86);
+        assert_eq!(
+            turn.syscall(220, [FLAGS, 0xdead0000, 0x1000, 0x77770000, 0x1004, 0]),
+            dispatch::CompletionRoute::Served
+        );
+        assert_eq!(turn.context.result(), -11, "x86={x86}: EAGAIN");
+        assert_eq!(turn.words, [71, 72], "x86={x86}: no tid output");
+        assert_eq!(process.page.live(), 1);
+        assert_eq!(
+            process.page.state(0),
+            Some((entry.generation(), EntryState::Reserved)),
+        );
+        assert!(turn.child.is_none(), "x86={x86}: no birth");
+    }
+}
+
 /// #685: an in-zone exit that cleared and woke the CLEARTID word, then lost
 /// `release_current` to a host claim, declines the rest of the exit. The
 /// re-run exit (in the zone or on the host lane) must not clear and wake a
