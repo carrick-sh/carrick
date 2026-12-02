@@ -185,6 +185,14 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
         carrier.initial_lifecycle_thread_executors(),
         carrick_el1_abi::ThreadExecutors::RingScheduled
     );
+    let capabilities = carrier.carrier_capabilities();
+    assert_eq!(
+        capabilities.executors(),
+        carrick_el1_abi::ThreadExecutors::RingScheduled
+    );
+    assert_eq!(capabilities.cpu_count().get().get(), 2);
+    assert_eq!(capabilities.vcpu_budget().get().get(), 2);
+    assert_ne!(capabilities.counter_frequency().raw().get(), 0);
 }
 
 #[test]

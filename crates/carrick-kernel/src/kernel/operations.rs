@@ -547,6 +547,19 @@ impl ForkReservation {
             self.caller_thread.signal_state(),
             self.caller_thread.affinity(),
         )?;
+        let visible_child = self.visible_child_id();
+        let identity = carrick_core_abi::carrier_capabilities::RootIdentity::of_namespace(
+            u32::try_from(visible_child).ok(),
+            u32::try_from(visible_child).ok(),
+        )
+        .ok_or(KernelOperationError::IdentityObjectMissing)?;
+        if !leader
+            .control_lease()
+            .lifecycle()
+            .publish_root_identity(identity)
+        {
+            return Err(KernelOperationError::IdentityObjectMissing);
+        }
         check_failpoint(self.failpoint, KernelFailpoint::AfterObjects)?;
         check_failpoint(self.failpoint, KernelFailpoint::AfterBackendPrepare)?;
         let (start_wait, start_release) = ChildStartWait::pair();
@@ -2384,6 +2397,25 @@ pub(super) mod tests {
                 .is_err()
         );
         let child = prepared.commit().expect("publish child");
+
+        let parent_identity = root
+            .thread()
+            .control_lease()
+            .lifecycle()
+            .root_identity()
+            .expect("root identity published at bootstrap");
+        let child_context = child.context().expect("published child context");
+        let child_identity = child_context
+            .thread()
+            .control_lease()
+            .lifecycle()
+            .root_identity()
+            .expect("child identity published before fork commit");
+        assert_ne!(child_identity, parent_identity);
+        assert_eq!(
+            child_identity.namespace_pid().get(),
+            crate::namespace::pid::ns_visible_task_pid(child_context.task()).unwrap()
+        );
 
         assert_eq!(
             child

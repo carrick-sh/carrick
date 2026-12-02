@@ -50,7 +50,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Protocol revision, folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 24;
+pub const THREAD_LIFECYCLE_PROTOCOL_VERSION: u64 = 25;
 
 pub use carrick_core::lifecycle::{ClaimedEntry, ExitAdmission, Lifecycle, MemberControlCustody};
 pub use carrick_core_abi::lifecycle::*;
@@ -1496,6 +1496,8 @@ pub struct ThreadLifecyclePage {
     entries: [PoolEntry; THREAD_POOL_ENTRIES],
     /// [`LifecycleHatches`] bits, fixed when the page is built.
     serving: AtomicU32,
+    /// Process lifetime record. Zero means no root identity was issued yet.
+    root_identity: AtomicU64,
     ledger_host: AtomicU64,
     ledger_guest: AtomicU64,
     controls: [AtomicU64; THREAD_POOL_ENTRIES],
@@ -1756,6 +1758,7 @@ impl ThreadLifecyclePage {
             pending: PendingSummary::new(),
             entries: [const { PoolEntry::new() }; THREAD_POOL_ENTRIES],
             serving: AtomicU32::new(hatches.bits()),
+            root_identity: AtomicU64::new(0),
             ledger_host: AtomicU64::new(0),
             ledger_guest: AtomicU64::new(0),
             controls: [const { AtomicU64::new(0) }; THREAD_POOL_ENTRIES],
@@ -2206,6 +2209,27 @@ impl ThreadLifecyclePage {
         }
     }
 
+    /// Publish the kernel-issued process leader before making this page visible.
+    /// A fork child starts unstamped and receives its own namespace identity.
+    pub fn publish_root_identity(
+        &self,
+        identity: carrick_core_abi::carrier_capabilities::RootIdentity,
+    ) -> bool {
+        let packed =
+            (u64::from(identity.tid().get()) << 32) | u64::from(identity.namespace_pid().get());
+        self.root_identity
+            .compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub fn root_identity(&self) -> Option<carrick_core_abi::carrier_capabilities::RootIdentity> {
+        let packed = self.root_identity.load(Ordering::Acquire);
+        carrick_core_abi::carrier_capabilities::RootIdentity::of_namespace(
+            Some(packed as u32),
+            Some((packed >> 32) as u32),
+        )
+    }
+
     pub fn pending(&self) -> &PendingSummary {
         &self.pending
     }
@@ -2514,7 +2538,7 @@ impl Default for ThreadLifecyclePage {
 }
 
 /// Layout facts folded into the image ABI layout hash.
-pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 55] = [
+pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 56] = [
     THREAD_LIFECYCLE_PROTOCOL_VERSION,
     core::mem::offset_of!(PoolEntry, birth) as u64,
     core::mem::offset_of!(ThreadLifecyclePage, terminal) as u64,
@@ -2544,6 +2568,7 @@ pub const THREAD_LIFECYCLE_LAYOUT_FACTS: [u64; 55] = [
     ::core::mem::offset_of!(ThreadControlSlot, zone_incarnation) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, zone_id) as u64,
     ::core::mem::offset_of!(ThreadLifecyclePage, serving) as u64,
+    ::core::mem::offset_of!(ThreadLifecyclePage, root_identity) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, retired_task) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, retired_birth) as u64,
     ::core::mem::offset_of!(ThreadControlSlot, retired_thread) as u64,
