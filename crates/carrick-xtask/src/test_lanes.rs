@@ -1437,8 +1437,13 @@ fn load_platform_closure(
                 let skips_serial = args
                     .iter()
                     .position(|arg| *arg == "--")
-                    .is_some_and(|index| args[index + 1..] == ["--skip", "serial_host"]);
-                let only_serial = args.last() == Some(&"serial_host") && !args.contains(&"--");
+                    .is_some_and(|index| {
+                        args[index + 1..] == ["--skip", "serial_host"]
+                            && !cargo_test_does_not_run_all(&args[..index])
+                    });
+                let only_serial = args.last() == Some(&"serial_host")
+                    && !args.contains(&"--")
+                    && !cargo_test_does_not_run_all(&args[..args.len() - 1]);
                 let full = !cargo_test_does_not_run_all(args) && !only_serial;
                 if args.contains(&"$pkgs") {
                     linux_full |= full;
@@ -2920,6 +2925,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("a help-only nonserial half cannot complete the split shard");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --lib --bins no_such_test -- --skip serial_host\n    cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a filtered nonserial half cannot complete the split shard");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
