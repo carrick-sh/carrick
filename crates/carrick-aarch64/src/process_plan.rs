@@ -721,4 +721,177 @@ mod tests {
             false,
         ));
     }
+    /// The child frame inventory publishes compounds at the HVPatch COW grain
+    /// (16 KiB). Pinned as a literal so a drift in either the neutral
+    /// repoint path or the inventory grain is caught here (#3515).
+    const INVENTORY_COMPOUND: u64 = 0x4000;
+
+    fn offline_image() -> carrick_mmu_core::aarch64::PageTableManager {
+        let mut page_tables = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        page_tables.declare_offline_private_image();
+        page_tables
+    }
+
+    fn map_untouched_block(
+        page_tables: &mut carrick_mmu_core::aarch64::PageTableManager,
+        va: u64,
+        ipa: u64,
+    ) {
+        page_tables
+            .map_private_aliased(
+                va,
+                ipa,
+                0x20_0000,
+                carrick_mmu_core::aarch64::UserLeafAccess {
+                    writable: true,
+                    executable: true,
+                },
+                None,
+            )
+            .expect("map parent block");
+        page_tables
+            .set_prot_none(va, 0x20_0000, None)
+            .expect("arm untouched parent block");
+    }
+
+    #[test]
+    fn inventory_compound_grain_is_the_cow_compound() {
+        assert_eq!(
+            crate::frame_inventory::CowArmedRanges::COMPOUND_SIZE,
+            INVENTORY_COMPOUND
+        );
+    }
+
+    /// #3515: an untouched alias inside an invalid parent block repoints to
+    /// the child's inventoried compound. The inventory is queried with
+    /// 16 KiB compound bases; a 2 MiB-aligned query misses it and fails the
+    /// fork with `BadAddress`.
+    #[test]
+    fn fork_repoints_untouched_alias_inside_invalid_parent_block() {
+        let mut page_tables = offline_image();
+        let block_va = carrick_mem::memory::LINUX_MMAP_BASE + 0x20_0000;
+        let old_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000;
+        let child_ipa = old_ipa + 0x20_0000;
+        let alias_va = block_va + 0x77_000;
+        let alias_ipa = child_ipa + 0x77_000;
+        map_untouched_block(&mut page_tables, block_va, old_ipa);
+
+        let queried = std::cell::RefCell::new(Vec::new());
+        assert!(
+            repoint_inherited_invalid_alias(
+                &mut page_tables,
+                alias_va,
+                alias_ipa,
+                0x4000,
+                true,
+                |compound| {
+                    queried.borrow_mut().push(compound);
+                    compound >= carrick_abi::align_down_u64(alias_ipa, INVENTORY_COMPOUND)
+                        && compound < alias_ipa + 0x4000
+                },
+            )
+            .expect("repoint fork child alias")
+        );
+        assert!(
+            queried
+                .borrow()
+                .iter()
+                .all(|compound| compound % INVENTORY_COMPOUND == 0
+                    && *compound
+                        >= carrick_abi::align_down_u64(old_ipa + 0x77_000, INVENTORY_COMPOUND)),
+            "inventory queries must name 16 KiB compounds near the alias: {:#x?}",
+            queried.borrow()
+        );
+        assert_eq!(page_tables.translate(alias_va), None);
+        assert_eq!(
+            page_tables.translate_retained_output(alias_va),
+            Some(alias_ipa)
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(alias_va + 0x3fff),
+            Some(alias_ipa + 0x3fff),
+            "the complete inherited alias span must be projected"
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(alias_va - 0x1000),
+            Some(old_ipa + 0x76_000),
+            "unprojected neighbor retains its parent snapshot output"
+        );
+    }
+
+    /// #3515: an older alias row visited after a newer COW overlay must keep
+    /// the overlay the child inventory already covers.
+    #[test]
+    fn fork_keeps_inventoried_overlay_when_older_alias_row_is_visited_later() {
+        let mut page_tables = offline_image();
+        let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x40_0000;
+        let old_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000;
+        let overlay_ipa = old_ipa + 0x20_0000;
+        map_untouched_block(&mut page_tables, va, overlay_ipa);
+        let alias_va = va + 0x77_000;
+        assert_eq!(
+            page_tables.translate_retained_output(alias_va),
+            Some(overlay_ipa + 0x77_000)
+        );
+
+        let changed = repoint_inherited_invalid_alias(
+            &mut page_tables,
+            alias_va,
+            old_ipa + 0x77_000,
+            0x4000,
+            true,
+            |compound| {
+                compound >= carrick_abi::align_down_u64(overlay_ipa + 0x77_000, INVENTORY_COMPOUND)
+                    && compound < overlay_ipa + 0x7b_000
+            },
+        )
+        .expect("older alias must not replace an inventoried overlay");
+        assert!(!changed);
+        assert_eq!(
+            page_tables.translate_retained_output(alias_va),
+            Some(overlay_ipa + 0x77_000),
+            "the child must retain the parent's snapshot output"
+        );
+    }
+
+    /// #3515: the preflight names the uninventoried second 16 KiB compound
+    /// and leaves the image untouched. A 2 MiB grain would treat both
+    /// compounds as one and accept the edit.
+    #[test]
+    fn fork_repoint_refuses_second_uninventoried_compound_before_editing() {
+        let mut page_tables = offline_image();
+        let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x60_0000;
+        let old_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x80_0000;
+        let target_ipa = old_ipa + 0x20_0000;
+        map_untouched_block(&mut page_tables, va, old_ipa);
+        let first = va + 0x70_000;
+        let target_first = target_ipa + 0x70_000;
+        let first_compound = carrick_abi::align_down_u64(target_first, INVENTORY_COMPOUND);
+        assert_eq!(
+            repoint_inherited_invalid_alias(
+                &mut page_tables,
+                first,
+                target_first,
+                0x8000,
+                true,
+                |compound| compound == first_compound
+                    || compound == carrick_abi::align_down_u64(target_first, 0x20_0000),
+            ),
+            Err(carrick_mmu_core::aarch64::PageTableError::BadAddress),
+            "the second compound has no child inventory publication"
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(first),
+            Some(old_ipa + 0x70_000)
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(first + 0x4000),
+            Some(old_ipa + 0x74_000),
+            "preflight must leave the offline image unchanged"
+        );
+    }
 }
