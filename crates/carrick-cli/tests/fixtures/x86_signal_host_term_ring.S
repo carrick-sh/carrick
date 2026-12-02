@@ -140,12 +140,16 @@ handler:
     cmpq $2, handler_count(%rip)
     je handler_second
 #endif
+    # The handler-read variant must enter its read without an intervening
+    # stdout crossing: that would refresh the host mask at the next entry.
+#if !defined(BLOCK_HANDLER_READ)
     # write(1, "T\n", 2), then exit_group(0) from the handler.
     mov $1, %rax
     mov $1, %rdi
     lea msg_t(%rip), %rsi
     mov $2, %rdx
     syscall
+#endif
 #if defined(BLOCK_RESTART_READ)
     ret
 #elif defined(BLOCK_HANDLER_READ)

@@ -6411,20 +6411,27 @@ fn signal_handler_read_retains_masked_pending(
     );
     let mut stdout = child.stdout.take().expect("handler stdout");
     let mut marker = [0; 2];
-    for expected in [b"R\n", b"T\n"] {
-        assert!(
-            poll_readable(stdout.as_raw_fd(), 5_000),
-            "handler marker {expected:?}"
-        );
-        stdout.read_exact(&mut marker).expect("read handler marker");
-        assert_eq!(&marker, expected);
-        if expected == b"R\n" {
-            // SAFETY: this test owns the unreaped child process.
-            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        }
-    }
+    assert!(poll_readable(stdout.as_raw_fd(), 5_000), "ready marker");
+    stdout.read_exact(&mut marker).expect("read ready marker");
+    assert_eq!(&marker, b"R\n");
+    // SAFETY: this test owns the unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     if let Some(run_id) = run_id {
         wait_for_kvm_host_wait(run_id);
+    } else {
+        let syscall = format!("/proc/{}/syscall", child.id());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = std::fs::read_to_string(&syscall).expect("read native syscall state");
+            if current.split_whitespace().next() == Some("0") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native handler never blocked in read"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     // SAFETY: this test owns the unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
