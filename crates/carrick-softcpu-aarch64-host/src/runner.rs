@@ -1477,6 +1477,16 @@ where
     drop(init_ctx);
 
     while syscall_turns < max_syscalls {
+        // Settle the host-work doorbell EL1 or an owed kick rang before this
+        // boundary, as the runtime's binding does before its host work: left
+        // set, EL1's signal checkpoint hook finds it and leaves through
+        // `hvc #4` again instead of delivering (#3368). EL1 stopped
+        // mid-operation re-enters first.
+        if !engine.el1_operation_suspended()
+            && let Some(slot) = engine.mailbox_slot()
+        {
+            settle_pending_host_work_for(slot, dispatcher);
+        }
         let pre_ctx = dispatcher
             .capture_one_task_context()
             .map_err(|e| format!("capture KernelContext before run: {e}"))?;
@@ -1504,22 +1514,34 @@ where
         publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
         if pre_ctx.thread().control_slot().native_signal_owner()
             && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
-            && engine
+        {
+            let returning = engine
                 .vcpu()
                 .pending_syscall_return()
                 .map_err(|e| format!("pending soft syscall return: {e}"))?
-                .is_none()
-            && engine
+                .is_some();
+            if returning {
+                // EL1 still owes this syscall's return: the checkpoint cannot
+                // enter here without losing it. The kick that surfaced this
+                // exit was settled with it, so owe the queued signal to the
+                // EL0 boundary the return reaches: the run stops in EL1 on
+                // this kick and the engine absorbs it there (`OwedKick`),
+                // and EL0 takes the kick IRQ into the `hvc #4` boundary,
+                // where the checkpoint enters. Left unowed, a root spinning
+                // at EL0 never surfaces again and the signal is lost (#3368).
+                carrick_hal::VcpuKick::kick(&engine.kick_handle());
+            } else if engine
                 .vcpu()
                 .get_reg(carrick_hal::Reg::Pstate)
                 .map_err(|e| format!("read soft PSTATE: {e}"))?
                 & 0xf
                 == 0
-        {
-            engine
-                .vcpu_mut()
-                .enter_native_signal_checkpoint_el0()
-                .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
+            {
+                engine
+                    .vcpu_mut()
+                    .enter_native_signal_checkpoint_el0()
+                    .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
+            }
         }
 
         let next = match zone.as_deref() {
