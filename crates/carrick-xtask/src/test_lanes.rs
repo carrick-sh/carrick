@@ -2905,6 +2905,27 @@ docker = "pending oracle"
             root.join("justfile"),
             covered_justfile.replace(
                 "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --help --lib --bins -- --skip serial_host\n    cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a help-only nonserial half cannot complete the split shard");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
                 "cargo test $pkgs --lib --bins serial_host",
             ),
         )
