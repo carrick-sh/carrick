@@ -235,6 +235,36 @@
       "from": "carrick_vmm_hvf::hvf_aarch64_engine::detach_task_only_engine",
       "to": "carrick_aarch64::task_only::detach_task_only_engine",
       "issue": 3368
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::bump_revision",
+      "to": "carrick_aarch64::alias_registry::AliasRegistry<O>::bump_revision",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::bump_scope_revision",
+      "to": "carrick_aarch64::alias_registry::AliasRegistry<O>::bump_scope_revision",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::upsert_by_key",
+      "to": "carrick_aarch64::alias_registry::AliasRegistry<O>::upsert_by_key",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::replace_exact_keys_in_batch",
+      "to": "carrick_aarch64::alias_registry::AliasRegistry<O>::replace_exact_keys_in_batch",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::scoped_alias_epoch_update",
+      "to": "carrick_aarch64::alias_registry::versions::scoped_alias_epoch_update",
+      "issue": 3352
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::memory_protection::ALIAS_ROWS_MOVED",
+      "to": "carrick_aarch64::alias_registry::ALIAS_ROWS_MOVED",
+      "issue": 3352
     }
   ],
   "authority_debt_admissions": [
