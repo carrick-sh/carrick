@@ -267,6 +267,7 @@ pub struct FileMapping {
     /// Offset within the file, in PAGES (the oracle's third column).
     pub file_page_offset: u64,
     pub path: String,
+    pub file_identity: Option<carrick_vfs::InodeIdentity>,
 }
 
 /// Everything needed to write one core file.
@@ -1216,6 +1217,7 @@ mod tests {
                 end: 0xaaaa_2000,
                 file_page_offset: 0,
                 path: "/usr/bin/crasher".to_string(),
+                file_identity: None,
             }],
             regions: Vec::new(),
         }
@@ -1836,12 +1838,14 @@ mod oracle_validation {
                     end: 0x0000_aaaa_0002_0000,
                     file_page_offset: 0,
                     path: "/usr/bin/carrickcore".to_string(),
+                    file_identity: None,
                 },
                 FileMapping {
                     start: 0x0000_ffff_a000_0000,
                     end: 0x0000_ffff_a019_c000,
                     file_page_offset: 0,
                     path: "/usr/lib/aarch64-linux-gnu/libc.so.6".to_string(),
+                    file_identity: None,
                 },
             ],
             regions: vec![
@@ -1917,6 +1921,7 @@ mod oracle_validation {
                 end: 0x0000_bbbb_0000_1000,
                 file_page_offset: 0,
                 path: "/usr/bin/carrickxnum".to_string(),
+                file_identity: None,
             }],
             regions,
         };

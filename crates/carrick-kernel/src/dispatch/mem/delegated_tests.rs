@@ -545,13 +545,234 @@ fn proc_rows(dispatcher: &SyscallDispatcher) -> Vec<ProcMapsEntry> {
         .address_space_regions
         .unwrap_or_default();
     rows.sort_by_key(|row| row.start);
-    rows
+    rows.into_iter().map(|row| row.range).collect()
 }
 
 fn proc_row_at(dispatcher: &SyscallDispatcher, address: u64) -> Option<ProcMapsEntry> {
     proc_rows(dispatcher)
         .into_iter()
         .find(|row| row.start <= address && address < row.end)
+}
+
+const WITNESS_EXPLICIT_INODE: u64 = 0x4242_1234;
+
+fn proc_maps_image_for_witness() -> (SyscallDispatcher, String) {
+    use crate::kernel::exec_transaction::{
+        core_file_mappings_from_address_space, proc_maps_from_address_space,
+    };
+
+    let image = crate::memory::AddressSpace::load_elf_bytes(
+        &super::native_successor::tests::two_segment_exec(),
+    )
+    .unwrap()
+    .with_main_file_identity(
+        "/bin/two",
+        carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+        WITNESS_EXPLICIT_INODE,
+    )
+    .with_linux_initial_stack(Vec::<String>::new(), Vec::<String>::new())
+    .unwrap()
+    .with_vdso()
+    .unwrap()
+    .with_el0_trampoline()
+    .unwrap();
+    let entries = proc_maps_from_address_space(&image);
+    let stack_entry = entries
+        .iter()
+        .find(|entry| entry.path == "[stack]")
+        .expect("initial stack entry");
+    let stack_row = format!(
+        "{:08x}-{:08x} rw-p 00000000 00:00 0 [stack]",
+        stack_entry.start, stack_entry.end
+    );
+    let mut dispatcher = SyscallDispatcher::new();
+    dispatcher
+        .publish_initial_image_state(
+            entries,
+            image.linux_auxv_image().to_vec(),
+            core_file_mappings_from_address_space(&image),
+            super::backing::boot_private_file_backings(&image),
+        )
+        .unwrap();
+    (dispatcher, stack_row)
+}
+
+fn read_proc_maps_rows(dispatcher: &mut SyscallDispatcher) -> Vec<String> {
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const SYS_READ: u64 = 63;
+    const BUFFER: u64 = 0x10000;
+    let mut memory = CountingMmapMemory::new(BUFFER, PAGE as usize);
+    let path = b"/proc/self/maps\0";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    )) as u64;
+    let len = returned(call(
+        dispatcher,
+        &mut memory,
+        SYS_READ,
+        [fd, BUFFER, PAGE, 0, 0, 0],
+    ));
+    assert!(
+        len >= 0 && len < PAGE as i64,
+        "one read must reach the end of maps"
+    );
+    assert_eq!(
+        returned(call(
+            dispatcher,
+            &mut memory,
+            SYS_READ,
+            [fd, BUFFER + PAGE - 1, 1, 0, 0, 0]
+        )),
+        0
+    );
+    assert_eq!(
+        returned(call(
+            dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd, 0, 0, 0, 0, 0]
+        )),
+        0
+    );
+    std::str::from_utf8(&memory.bytes[..len as usize])
+        .unwrap()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+fn expected_proc_maps_image_rows(stack_row: String) -> Vec<String> {
+    let hashed = crate::dispatch::inode_for_path(std::path::Path::new("/bin/two"));
+    assert_ne!(WITNESS_EXPLICIT_INODE, hashed);
+    let inode = WITNESS_EXPLICIT_INODE;
+    vec![
+        format!("00400000-00402000 r-xp 00000000 00:01 {inode} /bin/two"),
+        format!("00402000-00403000 rw-p 00002000 00:01 {inode} /bin/two"),
+        "00403000-00405000 rw-p 00000000 00:00 0".into(),
+        "2e00000000-2e00001000 r--p 00000000 00:00 0 [vvar]".into(),
+        "2e00010000-2e00011000 r-xp 00000000 00:00 0 [vdso]".into(),
+        "3000000000-3000004000 r-xp 00000000 00:00 0 [sigreturn]".into(),
+        stack_row,
+    ]
+}
+
+fn add_proc_maps_arena_base_mapping(root: &Root) -> String {
+    let address = root
+        .guest_mmap(Placement::Anywhere, PAGE, ReservationProtection::READ_WRITE)
+        .unwrap();
+    assert_eq!(address, LINUX_MMAP_BASE);
+    format!("{address:08x}-{:08x} rw-p 00000000 00:00 0", address + PAGE)
+}
+
+#[test]
+fn proc_maps_run_root_shows_exact_guest_rows() {
+    let (mut dispatcher, stack_row) = proc_maps_image_for_witness();
+    let mut expected = expected_proc_maps_image_rows(stack_row);
+    assert_eq!(
+        read_proc_maps_rows(&mut dispatcher),
+        expected,
+        "host-setup image"
+    );
+    let root = Root::admit(&dispatcher);
+    let arena_pos = expected.len() - 1;
+    expected.insert(arena_pos, add_proc_maps_arena_base_mapping(&root));
+    assert_eq!(
+        read_proc_maps_rows(&mut dispatcher),
+        expected,
+        "delegated run root"
+    );
+}
+
+#[test]
+fn proc_maps_later_mmap_does_not_inherit_image_inode_on_path_reuse() {
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    use std::os::unix::fs::MetadataExt;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const BUFFER: u64 = 0x10000;
+
+    let (mut dispatcher, _stack_row) = proc_maps_image_for_witness();
+    let _root = Root::admit(&dispatcher);
+
+    // Mount a different file at the reused pathname "/bin/two" and open+mmap it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let replacement = dir.path().join("two");
+    std::fs::write(&replacement, vec![0x5a; PAGE as usize]).expect("write replacement");
+    let replacement_ino = std::fs::metadata(&replacement).unwrap().ino();
+    assert_ne!(replacement_ino, WITNESS_EXPLICIT_INODE);
+    dispatcher.register_mount(
+        "/bin",
+        Box::new(carrick_vfs::BindVfs::new("/bin", dir.path(), true)),
+    );
+
+    let mut memory = CountingMmapMemory::new(BUFFER, PAGE as usize);
+    let path = b"/bin/two ";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    ));
+    assert!(fd >= 0, "openat(/bin/two) failed: {fd}");
+    let mapped = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        0,
+        PAGE,
+        LINUX_PROT_READ,
+        LINUX_MAP_PRIVATE,
+        fd as i32,
+    )) as u64;
+    assert_eq!(mapped, LINUX_MMAP_BASE);
+    assert_eq!(
+        returned(call(
+            &mut dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd as u64, 0, 0, 0, 0, 0]
+        )),
+        0
+    );
+
+    let rows = read_proc_maps_rows(&mut dispatcher);
+    let mmap_prefix = format!("{LINUX_MMAP_BASE:08x}-{:08x}", LINUX_MMAP_BASE + PAGE);
+    let mmap_row = rows
+        .iter()
+        .find(|row| row.starts_with(&mmap_prefix))
+        .expect("later mmap row");
+    assert!(
+        mmap_row.contains(&format!(" {replacement_ino} /bin/two")),
+        "later mmap must carry its own inode {replacement_ino}, not image inode {WITNESS_EXPLICIT_INODE}: {mmap_row}"
+    );
+}
+
+#[test]
+fn proc_maps_fork_child_shows_exact_owner_rows() {
+    let (mut parent, stack_row) = proc_maps_image_for_witness();
+    let root = Root::admit(&parent);
+    let mut expected = expected_proc_maps_image_rows(stack_row);
+    let arena_pos = expected.len() - 1;
+    expected.insert(arena_pos, add_proc_maps_arena_base_mapping(&root));
+    let mut child = fork_child(&parent);
+    let _child_root = root.publish_child(&child);
+    assert_eq!(fork_commit(&parent, &child), Ok(El1Admission::Delegated));
+    assert_eq!(
+        read_proc_maps_rows(&mut child),
+        expected,
+        "owner-exclusive fork child"
+    );
+    assert_eq!(
+        read_proc_maps_rows(&mut parent),
+        expected,
+        "live fork parent"
+    );
 }
 
 #[test]
@@ -829,12 +1050,14 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
                         end: start + PAGE,
                         file_page_offset: 0,
                         path: "/tmp/elf-exec-errno".to_owned(),
+                        file_identity: None,
                     }],
                     vec![PrivateFileMapEntry {
                         start,
                         end: start + PAGE,
                         offset: 0,
                         backing: PrivateFileBacking::LoadedImage {
+                            file_position: (0, 0),
                             initialized_offset: 0,
                             bytes: Arc::new(vec![value; PAGE as usize]),
                         },
@@ -4757,6 +4980,7 @@ fn populated_host_setup_mm() -> (SyscallDispatcher, CountingMmapMemory, u64) {
             end: IMAGE + 2 * PAGE,
             file_page_offset: 0,
             path: "/bin/image".into(),
+            file_identity: None,
         });
         mem.private_file_maps
             .push(super::backing::PrivateFileMapEntry {
@@ -4764,6 +4988,7 @@ fn populated_host_setup_mm() -> (SyscallDispatcher, CountingMmapMemory, u64) {
                 end: IMAGE + 2 * PAGE,
                 offset: 0,
                 backing: super::backing::PrivateFileBacking::LoadedImage {
+                    file_position: (0, 0),
                     initialized_offset: 0,
                     bytes: Arc::new(vec![0; (2 * PAGE) as usize]),
                 },
@@ -9637,12 +9862,14 @@ mod private_file_owner {
                     end: start + PAGE,
                     file_page_offset: 0,
                     path: "/usr/bin/python3".to_owned(),
+                    file_identity: None,
                 }],
                 vec![PrivateFileMapEntry {
                     start,
                     end: start + PAGE,
                     offset: 0,
                     backing: PrivateFileBacking::LoadedImage {
+                        file_position: (0, 0),
                         initialized_offset: 0,
                         bytes: Arc::new(image.clone()),
                     },
@@ -11426,4 +11653,123 @@ fn delegated_host_mmap_fails_stale_when_its_carrier_generation_is_gone_at_map() 
     assert_eq!(aperture.maps.load(Ordering::Acquire), 1);
     let table: &SharedReservations = &root.carrier.table;
     assert_eq!(table.storage_generation(), 0);
+}
+
+#[test]
+fn proc_maps_host_eager_mmap_publishes_file_identity() {
+    use crate::linux_abi::LINUX_AT_FDCWD;
+    use std::os::unix::fs::MetadataExt;
+    const SYS_OPENAT: u64 = 56;
+    const SYS_CLOSE: u64 = 57;
+    const BUFFER: u64 = 0x10000;
+
+    let (mut dispatcher, _stack_row) = proc_maps_image_for_witness();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mapped_file = dir.path().join("eager.bin");
+    std::fs::write(&mapped_file, vec![0x33; PAGE as usize]).expect("write mapped_file");
+    let expected_ino = std::fs::metadata(&mapped_file).unwrap().ino();
+    dispatcher.register_mount(
+        "/eager",
+        Box::new(carrick_vfs::BindVfs::new("/eager", dir.path(), true)),
+    );
+
+    const SYS_MMAP: u64 = 222;
+    const LINUX_MAP_FIXED: u64 = 0x10;
+    let mut memory = CountingMmapMemory::new(BUFFER, (PAGE * 2) as usize);
+    let path = b"/eager/eager.bin\0";
+    memory.bytes[..path.len()].copy_from_slice(path);
+    let fd = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_OPENAT,
+        [LINUX_AT_FDCWD as u64, BUFFER, 0, 0, 0, 0],
+    ));
+    assert!(fd >= 0, "openat failed: {fd}");
+    let target = BUFFER + PAGE;
+    let mapped = returned(call(
+        &mut dispatcher,
+        &mut memory,
+        SYS_MMAP,
+        [
+            target,
+            PAGE,
+            LINUX_PROT_READ,
+            LINUX_MAP_PRIVATE | LINUX_MAP_FIXED,
+            fd as u64,
+            0,
+        ],
+    )) as u64;
+    assert_eq!(mapped, target);
+    assert_eq!(
+        returned(call(
+            &mut dispatcher,
+            &mut memory,
+            SYS_CLOSE,
+            [fd as u64, 0, 0, 0, 0, 0],
+        )),
+        0
+    );
+
+    let rows = read_proc_maps_rows(&mut dispatcher);
+    let mmap_prefix = format!("{target:08x}-{:08x}", target + PAGE);
+    let mmap_row = rows
+        .iter()
+        .find(|row| row.starts_with(&mmap_prefix))
+        .expect("host-eager mmap row");
+    assert!(
+        mmap_row.contains(&format!(" {expected_ino} /eager/eager.bin")),
+        "host-eager mmap must publish file inode {expected_ino}: {mmap_row}"
+    );
+}
+
+#[test]
+fn proc_maps_named_image_row_without_explicit_identity_matches_host_backing() {
+    use crate::core_dump::FileMapping;
+    use crate::dispatch::mem::backing::PrivateFileBacking;
+    use crate::dispatch::mem::host_backing::HostBackingCustody;
+    use crate::dispatch::mem::vma::semantic_vmas_from_boot_regions;
+    use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
+    use std::collections::BTreeMap;
+
+    let path = "/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta";
+    let region = ProcMapsEntry {
+        start: 0x400000,
+        end: 0x401000,
+        read: true,
+        write: false,
+        execute: true,
+        sharing: ProcMapSharing::Private,
+        path: path.into(),
+    };
+    let mapping = FileMapping {
+        start: 0x400000,
+        end: 0x401000,
+        file_page_offset: 0,
+        path: path.into(),
+        file_identity: None,
+    };
+    let vmas = semantic_vmas_from_boot_regions(
+        &[region],
+        &[mapping],
+        carrick_mem::memory::MemoryLayout::hvf_default(),
+        0,
+    );
+    let vma_id = vmas.iter().next().unwrap().file_identity;
+
+    let custody = std::sync::Arc::new(HostBackingCustody::default());
+    let lease = custody
+        .retain_labeled_source(
+            PrivateFileBacking::LoadedImage {
+                bytes: std::sync::Arc::new(vec![0u8; 4096]),
+                file_position: (0, 0),
+                initialized_offset: 0,
+            },
+            path.into(),
+        )
+        .unwrap();
+    let (_label, _off, backing_id) = custody
+        .file_label_offset_and_identity(lease.identity(0), &BTreeMap::new())
+        .unwrap();
+    assert!(vma_id.is_some(), "named image row must not render 00:00 0");
+    assert_eq!(vma_id, backing_id);
 }

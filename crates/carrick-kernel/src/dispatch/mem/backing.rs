@@ -114,6 +114,7 @@ pub struct MremapMappingMetadata {
 pub struct DynamicMappingSemantics {
     pub(crate) file_page_offset: Option<u64>,
     pub(crate) droppable: bool,
+    pub(crate) file_identity: Option<carrick_vfs::InodeIdentity>,
     pub(crate) semantic_vmas: Option<Vec<SemanticVma>>,
 }
 
@@ -188,6 +189,8 @@ pub enum PrivateFileBacking {
     LoadedImage {
         initialized_offset: u64,
         bytes: Arc<Vec<u8>>,
+        /// File byte position and its corresponding backing-relative byte position.
+        file_position: (u64, u64),
     },
 }
 
@@ -210,6 +213,10 @@ pub fn boot_private_file_backings(image: &crate::memory::AddressSpace) -> Vec<Pr
                 backing: PrivateFileBacking::LoadedImage {
                     initialized_offset,
                     bytes,
+                    file_position: (
+                        mapping.file_page_offset * LINUX_PAGE_SIZE + (start - mapping.start),
+                        start - region.start,
+                    ),
                 },
             });
         }
@@ -1005,6 +1012,21 @@ impl<'a> MemView<'a> {
         if let Some(description) = commit.writable_memfd {
             mem.writable_memfd_maps.push((replacement, description));
         }
+        let mapped_identity = commit
+            .private_file
+            .as_ref()
+            .and_then(|entry| match &entry.backing {
+                PrivateFileBacking::Description(reference) => {
+                    reference.description().file_identity()
+                }
+                PrivateFileBacking::LoadedImage { .. } => None,
+            })
+            .or_else(|| {
+                commit
+                    .shared_file_alias
+                    .as_ref()
+                    .and_then(|alias| alias.description.file_identity())
+            });
         if let Some(shared_alias) = commit.shared_file_alias {
             mem.shared_file_alias_maps.push(SharedFileAliasEntry {
                 range: replacement,
@@ -1017,15 +1039,19 @@ impl<'a> MemView<'a> {
         if let Some(source) = commit.private_file {
             mem.private_file_maps.push(source);
         }
+        let mut commit_file_mappings = Vec::new();
         if let Some(file_page_offset) = commit.file_page_offset
             && !commit.path.is_empty()
         {
-            mem.core_file_mappings.push(crate::core_dump::FileMapping {
+            let mapping = crate::core_dump::FileMapping {
                 start: commit.start,
                 end,
                 file_page_offset,
                 path: commit.path.clone(),
-            });
+                file_identity: mapped_identity,
+            };
+            commit_file_mappings.push(mapping.clone());
+            mem.core_file_mappings.push(mapping);
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
         }
@@ -1052,11 +1078,7 @@ impl<'a> MemView<'a> {
         } else {
             let mut semantic = semantic_vmas_from_boot_regions(
                 std::slice::from_ref(&entry),
-                if commit.file_page_offset.is_some() {
-                    &mem.core_file_mappings
-                } else {
-                    &[]
-                },
+                &commit_file_mappings,
                 mem.layout,
                 mem.program_break(),
             );
@@ -1226,6 +1248,7 @@ impl<'a> MemView<'a> {
                 PrivateFileBacking::LoadedImage {
                     initialized_offset,
                     bytes,
+                    ..
                 } => {
                     let mut restored = vec![0; len];
                     let initialized_end = initialized_offset
@@ -1493,6 +1516,7 @@ impl<'a> MemView<'a> {
             sharing,
             path,
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -1512,6 +1536,7 @@ impl<'a> MemView<'a> {
         let DynamicMappingSemantics {
             file_page_offset,
             droppable,
+            file_identity,
             semantic_vmas,
         } = semantics;
         let Some(end) = start.checked_add(len) else {
@@ -1529,6 +1554,7 @@ impl<'a> MemView<'a> {
                 end,
                 file_page_offset,
                 path: path.clone(),
+                file_identity,
             });
             mem.core_file_mappings
                 .sort_by_key(|mapping| (mapping.start, mapping.end));
@@ -1597,6 +1623,7 @@ impl<'a> MemView<'a> {
             source.sharing,
             source.path.clone(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: source.file_page_offset,
                 droppable: source.droppable,
                 semantic_vmas: Some(semantic_vmas),
@@ -1855,6 +1882,7 @@ pub(super) fn snapshot_retained_source(
         PrivateFileBacking::LoadedImage {
             initialized_offset,
             bytes,
+            ..
         } => {
             let mut result = vec![0; length];
             let initialized_end = initialized_offset

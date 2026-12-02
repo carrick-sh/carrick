@@ -1726,6 +1726,36 @@ impl SyscallDispatcher {
         mem.address_space_regions = Some(regions);
     }
 
+    fn image_file_identities(
+        &self,
+        files: &[crate::core_dump::FileMapping],
+    ) -> mem::ImageFileIdentities {
+        let mut identities = mem::ImageFileIdentities::new();
+        for file in files {
+            identities.entry(file.path.clone()).or_insert_with(|| {
+                if let Some(identity) = file.file_identity {
+                    return identity;
+                }
+                let inode = self
+                    .fs
+                    .rootfs_vfs
+                    .dentry_stat(&file.path, true)
+                    .ok()
+                    .or_else(|| {
+                        self.fs
+                            .rootfs_vfs
+                            .immutable_lower_real_stat(&file.path, true)
+                    })
+                    .map_or_else(
+                        || inode_for_path(std::path::Path::new(&file.path)),
+                        |stat| stat.ino,
+                    );
+                carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, inode)
+            });
+        }
+        identities
+    }
+
     fn replace_address_space_file_mappings(&self, mappings: Vec<crate::core_dump::FileMapping>) {
         let mem_authority = self.mem();
         let mut mem = mem_authority.lock();
@@ -1754,7 +1784,9 @@ impl SyscallDispatcher {
             let permit = mutation.host_alias_permit();
             let _vma_dispatch = dispatcher.begin_vma_dispatch(&permit);
             dispatcher.replace_address_space_regions(regions);
+            let identities = dispatcher.image_file_identities(&file_mappings);
             dispatcher.replace_address_space_file_mappings(file_mappings);
+            dispatcher.mem().lock().image_file_identities = Arc::new(identities);
             dispatcher.mem().lock().private_file_maps = private_file_backings;
             dispatcher.set_auxv_image(auxv);
         })
@@ -1775,6 +1807,7 @@ impl SyscallDispatcher {
         // racy owner-count question while another CLONE_VM dispatcher can be
         // created or dropped, and keeps even a currently-private exec out of
         // the live authority until the existing successful publication seam.
+        let identities = self.image_file_identities(&file_mappings);
         let prepared = self.mm_binding.stage_private_exec(replacement_mm_id);
         let authority = Arc::clone(&prepared.staged);
         let mut mem = authority.mem.lock();
@@ -1790,6 +1823,7 @@ impl SyscallDispatcher {
         mem.address_space_regions = Some(regions);
         mem.linux_auxv_image = auxv;
         mem.core_file_mappings = file_mappings;
+        mem.image_file_identities = Arc::new(identities);
         mem.private_file_maps = private_file_backings;
         drop(mem);
         prepared
@@ -1970,6 +2004,20 @@ impl SyscallDispatcher {
         })
     }
 
+    /// Read an executable (such as a boot `PT_INTERP`) and return the `(device, inode)`
+    /// identity of the exact `ExecSource` that supplied its bytes.
+    pub fn read_exec_file_with_identity(
+        &self,
+        path: &str,
+    ) -> Option<(Vec<u8>, carrick_vfs::InodeIdentity)> {
+        let resolved = self.exec_symlink_resolved(path);
+        let target = resolved.as_deref().unwrap_or(path);
+        let source = self.exec_filesystem().acquire_at(target).ok()?;
+        let identity = source.file_identity();
+        let bytes = source.read_all().ok()?;
+        Some((bytes, identity))
+    }
+
     /// Follow `path`'s trailing symlink chain through the LAYERED view, for the
     /// exec readers below.
     ///
@@ -1982,7 +2030,7 @@ impl SyscallDispatcher {
     /// and carrick reported ENOENT. `None` when nothing moved, so the caller
     /// does not repeat an identical lookup.
     fn exec_symlink_resolved(&self, path: &str) -> Option<String> {
-        let resolved = self.canonicalize_following(path).ok()?;
+        let resolved = self.fs_view().canonicalize_full_path(path).ok()?;
         (resolved != path).then_some(resolved)
     }
 

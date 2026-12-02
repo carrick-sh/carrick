@@ -3301,6 +3301,30 @@ impl crate::kernel::FileDescriptionBacking for RwLock<OpenDescription> {
 }
 
 impl crate::kernel::FileDescription {
+    pub(in crate::dispatch) fn file_identity(&self) -> Option<carrick_vfs::InodeIdentity> {
+        use std::os::fd::{AsFd, AsRawFd};
+        self.inspect_kind(|open| match open {
+            OpenDescription::HostFile { host_fd, .. } => {
+                // SAFETY: `host_fd` is an open host descriptor borrowed for this call.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(host_fd.as_fd().as_raw_fd(), &mut st) } == 0 {
+                    Some(carrick_vfs::InodeIdentity::new(
+                        carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                        st.st_ino as u64,
+                    ))
+                } else {
+                    None
+                }
+            }
+            OpenDescription::File { path, .. } => Some(carrick_vfs::InodeIdentity::new(
+                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                crate::dispatch::inode_for_path(std::path::Path::new(&path)),
+            )),
+            _ => None,
+        })
+        .flatten()
+    }
+
     /// Snapshot the pathname recorded by an open description without exposing
     /// its backing lock to callers that only need stable metadata.
     pub(in crate::dispatch) fn open_path_snapshot(&self) -> Option<String> {

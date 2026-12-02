@@ -68,17 +68,13 @@ use carrick_abi::{NsGid, NsUid};
 use crate::linux_abi::{
     LINUX_DEFAULT_TIMERSLACK_NS, LINUX_EACCES, LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EROFS, LinuxErrno,
 };
-use crate::memory::{
-    LINUX_EL0_TRAMPOLINE_BASE, LINUX_EL1_VECTORS_BASE, LINUX_HEAP_BASE, LINUX_HEAP_SIZE,
-    LINUX_MMAP_BASE, LINUX_PAGE_TABLES_BASE, LINUX_RLIMIT_STACK_SOFT,
-    LINUX_SIGRETURN_TRAMPOLINE_BASE, LINUX_STACK_SIZE, LINUX_STACK_TOP,
-};
+use crate::memory::LINUX_STACK_TOP;
 
 use carrick_vfs::{
     DirEnt, EntryKind, FsCaller, FsNetworkInterface, FsNetworkView, GuestMemoryRange,
-    GuestReportedArch, LazyField, Metadata, OpenContext, OpenContextMemorySnapshot, OpenFlags,
-    ProcMapsEntry, SyntheticProcIdentity, SyntheticProcProcess, SyntheticProcRecord,
-    SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
+    GuestReportedArch, GuestVma, GuestVmaKind, LazyField, Metadata, OpenContext,
+    OpenContextMemorySnapshot, OpenFlags, SyntheticProcIdentity, SyntheticProcProcess,
+    SyntheticProcRecord, SyntheticProcThread, SyntheticProcZombie, Vfs, VfsError, VfsHandle,
 };
 
 /// Minimal live state needed by synthetic `/proc` renderers.
@@ -109,7 +105,7 @@ pub struct SyntheticProcContext {
     /// The serialized ELF auxv byte image (type/value pairs through AT_NULL) the
     /// guest received on its stack, surfaced verbatim via `/proc/self/auxv`.
     pub auxv: Vec<u8>,
-    pub address_space_regions: Option<Vec<ProcMapsEntry>>,
+    pub address_space_regions: Option<Vec<GuestVma>>,
     pub locked_memory: Vec<GuestMemoryRange>,
     pub brk_current: u64,
     pub mmap_next: u64,
@@ -2667,92 +2663,46 @@ impl Vfs for ProcVfs {
 }
 
 fn synthetic_proc_maps(ctx: &OpenContext<'_>) -> String {
-    let exe = ctx.executable_path().unwrap_or("");
-    if let Some(regions) = ctx.address_space_regions() {
-        return render_proc_maps_from_regions(regions, exe, ctx.brk_current(), ctx.mmap_next());
-    }
-    format!(
-        "0000000000400000-0000000000410000 r-xp 00000000 00:00 0 {executable_path}\n\
-         {heap_base:016x}-{heap_end:016x} rw-p 00000000 00:00 0 [heap]\n\
-         {mmap_base:016x}-{mmap_end:016x} rwxp 00000000 00:00 0 [carrick-mmap]\n\
-         0000007fffe00000-0000008000000000 rw-p 00000000 00:00 0 [stack]\n",
-        executable_path = exe,
-        heap_base = LINUX_HEAP_BASE,
-        heap_end = LINUX_HEAP_BASE + LINUX_HEAP_SIZE,
-        mmap_base = LINUX_MMAP_BASE,
-        mmap_end = LINUX_MMAP_BASE + crate::memory::mmap_arena_size(),
+    render_proc_maps_from_regions(
+        ctx.address_space_regions().unwrap_or_default(),
+        ctx.brk_current(),
     )
 }
 
-fn render_proc_maps_from_regions(
-    regions: &[ProcMapsEntry],
-    executable_path: &str,
-    brk_current: u64,
-    mmap_next: u64,
-) -> String {
-    let mut sorted: Vec<&ProcMapsEntry> = regions.iter().collect();
-    sorted.sort_by_key(|r| r.start);
+fn render_proc_maps_from_regions(regions: &[GuestVma], brk_current: u64) -> String {
+    let mut sorted: Vec<_> = regions.iter().collect();
+    sorted.sort_by_key(|region| region.start);
     let mut out = String::new();
     for region in sorted {
-        let (start, mut end, label) = label_for_region(region, executable_path);
-        match label.as_str() {
-            "[heap]" if brk_current > start && brk_current <= region.end => {
-                end = brk_current;
-            }
-            "[carrick-mmap]" if mmap_next > start && mmap_next <= region.end => {
-                end = mmap_next;
-            }
-            _ => {}
-        }
+        let label = match region.kind {
+            GuestVmaKind::Anonymous => "",
+            GuestVmaKind::File => region.path.as_str(),
+            GuestVmaKind::Heap => "[heap]",
+            GuestVmaKind::Stack => "[stack]",
+            GuestVmaKind::Vdso => "[vdso]",
+            GuestVmaKind::Vvar => "[vvar]",
+            GuestVmaKind::Sigreturn => "[sigreturn]",
+        };
         let r = if region.read { 'r' } else { '-' };
         let w = if region.write { 'w' } else { '-' };
         let x = if region.execute { 'x' } else { '-' };
         let s = region.sharing.marker();
-        // Real Linux /proc/self/maps reports Linux page-aligned VMA bounds.
-        // LTP scans for an exact 4 KiB page start after MAP_FIXED remaps.
+        let (dev, inode) = region.file_identity.map_or((0, 0), Into::into);
+        let major = crate::linux_abi::linux_dev_major(dev);
+        let minor = crate::linux_abi::linux_dev_minor(dev);
+        let offset = region.file_offset;
         const PAGE: u64 = crate::linux_abi::LINUX_PAGE_SIZE;
-        let start = start & !(PAGE - 1);
+        let start = region.start & !(PAGE - 1);
+        let mut end = region.end;
+        if region.kind == GuestVmaKind::Heap && brk_current > start {
+            end = end.min(brk_current);
+        }
         let end = end.div_ceil(PAGE) * PAGE;
         out.push_str(&format!(
-            "{start:08x}-{end:08x} {r}{w}{x}{s} 00000000 00:00 0                          {label}\n",
+            "{start:08x}-{end:08x} {r}{w}{x}{s} {offset:08x} {major:02x}:{minor:02x} {inode}                          {label}\n",
         ));
     }
     out
-}
-
-fn label_for_region(region: &ProcMapsEntry, executable_path: &str) -> (u64, u64, String) {
-    let mut start = region.start;
-    let end = region.end;
-    let label = if start == LINUX_HEAP_BASE {
-        "[heap]".to_owned()
-    } else if start == LINUX_MMAP_BASE {
-        "[carrick-mmap]".to_owned()
-    } else if start == LINUX_STACK_TOP.saturating_sub(LINUX_STACK_SIZE) {
-        // Report the [stack] VMA as the RLIMIT_STACK extent (8 MiB below the top).
-        // glibc's pthread_getattr_np derives the main-thread C-stack bounds from
-        // this line and runtimes (CPython) calibrate their recursion guard to it,
-        // so it must equal the reported RLIMIT_STACK. Today LINUX_STACK_SIZE ==
-        // LINUX_RLIMIT_STACK_SOFT so this is a no-op, but it keeps the [stack] VMA
-        // pinned to the reported limit should we ever back extra guard-page slack
-        // (LINUX_STACK_SIZE > LINUX_RLIMIT_STACK_SOFT) below it.
-        start = LINUX_STACK_TOP.saturating_sub(LINUX_RLIMIT_STACK_SOFT);
-        "[stack]".to_owned()
-    } else if start == LINUX_EL0_TRAMPOLINE_BASE {
-        "[carrick-trampoline]".to_owned()
-    } else if start == LINUX_SIGRETURN_TRAMPOLINE_BASE {
-        "[carrick-sigreturn]".to_owned()
-    } else if start == LINUX_EL1_VECTORS_BASE {
-        "[carrick-vectors]".to_owned()
-    } else if start == LINUX_PAGE_TABLES_BASE {
-        "[carrick-pagetables]".to_owned()
-    } else if !region.path.is_empty() {
-        region.path.clone()
-    } else if region.execute {
-        executable_path.to_owned()
-    } else {
-        String::new()
-    };
-    (start, end, label)
 }
 
 fn synthetic_proc_cpuinfo(arch: GuestReportedArch) -> Vec<u8> {
@@ -3001,9 +2951,8 @@ fn cpus_allowed_list(mask: &carrick_hal::CpuAffinity, ncpu: usize) -> String {
     ranges.join(",")
 }
 
-/// The guest's committed VMA spans for `/proc/self/status`: every snapshot
-/// region with the heap clamped to the current break and the mmap arena
-/// clamped to its used high-water mark (exactly as `/proc/self/maps` does),
+/// The guest's committed VMA spans for `/proc/self/status` with the heap
+/// clamped to the current break,
 /// PLUS the brk-grown heap span when the snapshot carries no heap region (the
 /// native backend maps its brk heap lazily and never lists it as an image
 /// region). `None` when there is no usable VMA snapshot. VmSize sums this
@@ -3014,14 +2963,11 @@ fn guest_vm_ranges(ctx: &OpenContext<'_>) -> Option<Vec<(u64, u64)>> {
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(regions.len() + 1);
     let mut snapshot_has_heap_region = false;
     let brk_current = ctx.brk_current();
-    let mmap_next = ctx.mmap_next();
     let heap_base = ctx.heap_base();
     for r in regions {
         let mut end = r.end;
-        if r.start == LINUX_HEAP_BASE && brk_current > r.start && brk_current <= r.end {
-            end = brk_current;
-        } else if r.start == LINUX_MMAP_BASE && mmap_next > r.start && mmap_next <= r.end {
-            end = mmap_next;
+        if r.kind == GuestVmaKind::Heap && brk_current > r.start {
+            end = end.min(brk_current);
         }
         if heap_base != 0 && r.start == heap_base {
             snapshot_has_heap_region = true;
@@ -4435,6 +4381,7 @@ fn per_thread_comm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{LINUX_HEAP_BASE, LINUX_MMAP_BASE};
     use carrick_vfs::ProcMapSharing;
 
     fn proc_foreign_live_memory_open_errno(
@@ -4869,14 +4816,19 @@ mod tests {
             environ: vec![b"PATH=/usr/bin".to_vec(), b"HOME=/root".to_vec()],
             open_fds: vec![0, 1, 2],
             auxv: Vec::new(),
-            address_space_regions: Some(vec![ProcMapsEntry {
-                start: LINUX_HEAP_BASE,
-                end: LINUX_HEAP_BASE + 0x10000,
-                read: true,
-                write: true,
-                execute: false,
-                sharing: ProcMapSharing::Private,
-                path: String::new(),
+            address_space_regions: Some(vec![GuestVma {
+                range: carrick_vfs::ProcMapsEntry {
+                    start: LINUX_HEAP_BASE,
+                    end: LINUX_HEAP_BASE + 0x10000,
+                    read: true,
+                    write: true,
+                    execute: false,
+                    sharing: ProcMapSharing::Private,
+                    path: String::new(),
+                },
+                kind: GuestVmaKind::Heap,
+                file_offset: 0,
+                file_identity: None,
             }]),
             brk_current: LINUX_HEAP_BASE + 0x1234,
             mmap_next: LINUX_MMAP_BASE,
@@ -4891,6 +4843,60 @@ mod tests {
         // VFS-owned brk_current drives the end rather than the reserved region end.
         assert!(maps.contains(&format!("{:08x}", LINUX_HEAP_BASE + 0x2000)));
         assert!(!maps.contains(&format!("{:08x}", LINUX_HEAP_BASE + 0x10000)));
+    }
+
+    /// #3410: a row names the file its mapping names, never the main binary
+    /// because it executes. HVF labelled Carrick's executable pages
+    /// `/w/owed-retouch`.
+    #[test]
+    fn proc_maps_names_only_a_rows_own_file() {
+        let row = |start: u64, path: &str| GuestVma {
+            range: carrick_vfs::ProcMapsEntry {
+                start,
+                end: start + 0x1000,
+                read: true,
+                write: false,
+                execute: true,
+                sharing: ProcMapSharing::Private,
+                path: path.to_owned(),
+            },
+            kind: if path.is_empty() {
+                GuestVmaKind::Anonymous
+            } else {
+                GuestVmaKind::File
+            },
+            file_offset: 0,
+            file_identity: None,
+        };
+        let ctx = SyntheticProcContext {
+            executable_path: "/bin/demo".to_owned(),
+            address_space_regions: Some(vec![
+                row(0x40_0000, "/bin/demo"),
+                row(0x50_0000, ""),
+                row(0x60_0000, "/lib/libz.so"),
+            ]),
+            brk_current: LINUX_HEAP_BASE,
+            mmap_next: LINUX_MMAP_BASE,
+            ..SyntheticProcContext::default()
+        };
+        let maps = String::from_utf8(synthetic_file("/proc/self/maps", &ctx).unwrap()).unwrap();
+        let name = |start: u64| {
+            maps.lines()
+                .find(|line| line.starts_with(&format!("{start:08x}-")))
+                .map(|line| line.split_whitespace().nth(5).unwrap_or("").to_owned())
+        };
+        assert_eq!(name(0x40_0000).as_deref(), Some("/bin/demo"), "{maps}");
+        assert_eq!(name(0x50_0000).as_deref(), Some(""), "{maps}");
+        assert_eq!(name(0x60_0000).as_deref(), Some("/lib/libz.so"), "{maps}");
+    }
+
+    #[test]
+    fn proc_maps_without_a_snapshot_does_not_fabricate_rows() {
+        let ctx = SyntheticProcContext {
+            executable_path: "/bin/known-executable".into(),
+            ..SyntheticProcContext::default()
+        };
+        assert_eq!(synthetic_file("/proc/self/maps", &ctx), Some(Vec::new()));
     }
 
     fn ctx() -> SyntheticProcContext {
@@ -5792,14 +5798,19 @@ mod tests {
             environ: vec![b"PATH=/usr/bin".to_vec(), b"HOME=/root".to_vec()],
             open_fds: vec![0, 1, 2],
             auxv: Vec::new(),
-            address_space_regions: Some(vec![ProcMapsEntry {
-                start: LINUX_HEAP_BASE,
-                end: LINUX_HEAP_BASE + 0x10000,
-                read: true,
-                write: true,
-                execute: false,
-                sharing: ProcMapSharing::Private,
-                path: String::new(),
+            address_space_regions: Some(vec![GuestVma {
+                range: carrick_vfs::ProcMapsEntry {
+                    start: LINUX_HEAP_BASE,
+                    end: LINUX_HEAP_BASE + 0x10000,
+                    read: true,
+                    write: true,
+                    execute: false,
+                    sharing: ProcMapSharing::Private,
+                    path: String::new(),
+                },
+                kind: GuestVmaKind::Heap,
+                file_offset: 0,
+                file_identity: None,
             }]),
             brk_current: LINUX_HEAP_BASE + 0x4000,
             mmap_next: LINUX_MMAP_BASE,

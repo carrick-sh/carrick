@@ -4275,6 +4275,7 @@ fn adjacent_compatible_anonymous_dynamic_mappings_coalesce() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: true,
             semantic_vmas: None,
@@ -5799,6 +5800,7 @@ fn test_semantic_vma(
         droppable,
         path: "[mremap-policy]".to_owned(),
         file_page_offset: None,
+        file_identity: None,
     }
 }
 
@@ -6453,6 +6455,7 @@ fn next_mmap_address_allocates_large_vmas_in_canonical_high_va_space() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
@@ -6504,6 +6507,7 @@ fn x86_mmap_crowded_lower_half_refuses_noncanonical_gap() {
             ProcMapSharing::Private,
             String::new(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -6587,6 +6591,7 @@ fn x86_mmap_last_lower_half_gap_and_invalid_hint() {
             ProcMapSharing::Private,
             String::new(),
             DynamicMappingSemantics {
+                file_identity: None,
                 file_page_offset: None,
                 droppable: false,
                 semantic_vmas: None,
@@ -6757,6 +6762,7 @@ fn next_mmap_address_canonical_high_va_hint_and_gap_search() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
@@ -6778,6 +6784,7 @@ fn next_mmap_address_canonical_high_va_hint_and_gap_search() {
         ProcMapSharing::Private,
         String::new(),
         DynamicMappingSemantics {
+            file_identity: None,
             file_page_offset: None,
             droppable: false,
             semantic_vmas: None,
@@ -8102,7 +8109,20 @@ fn proc_regions_hides_the_mmap_arena_reservation_on_the_host_setup_lane() {
         true,
         false,
     );
-    mem.dynamic_maps.push(guest.clone());
+    let mut vmas = semantic_vmas_from_boot_regions(
+        mem.address_space_regions.as_deref().unwrap(),
+        &[],
+        layout,
+        layout.heap_base,
+    )
+    .into_vec();
+    vmas.extend(semantic_vmas_from_boot_regions(
+        std::slice::from_ref(&guest),
+        &[],
+        layout,
+        layout.heap_base,
+    ));
+    mem.seed_semantic_vmas(VmaMap::from_vec(vmas));
 
     let regions = mem.proc_memory().unwrap().regions.expect("regions");
     let in_arena: Vec<_> = regions
@@ -8124,6 +8144,61 @@ fn proc_regions_hides_the_mmap_arena_reservation_on_the_host_setup_lane() {
         (guest.start, guest.end, true, false)
     );
     assert!(regions.iter().any(|r| r.start == 0x1_0000_0000));
+}
+
+/// #3410: Carrick's kernel hole (EL0 entry trampoline, vectors, stage-1 table
+/// alias) and its EL1 region are no Linux VMA, so `/proc/self/maps` must not
+/// list them on either lane. HVF showed `[carrick-trampoline]`,
+/// `[carrick-vectors]`, `[carrick-pagetables]` and the 128 MiB EL1 region.
+#[test]
+fn proc_regions_hide_carricks_kernel_hole_and_el1_region() {
+    let mut mem = MemState::new();
+    let row = |start: u64, end: u64, execute: bool| ProcMapsEntry {
+        start,
+        end,
+        read: true,
+        write: !execute,
+        execute,
+        sharing: carrick_vfs::ProcMapSharing::Private,
+        path: String::new(),
+    };
+    let text = row(0x40_0000, 0x49_9000, true);
+    let hole = [
+        row(
+            crate::memory::LINUX_EL0_TRAMPOLINE_BASE,
+            crate::memory::LINUX_EL0_TRAMPOLINE_BASE + 0x4000,
+            true,
+        ),
+        row(
+            crate::memory::LINUX_EL1_VECTORS_BASE,
+            crate::memory::LINUX_EL1_VECTORS_BASE + 0x4000,
+            true,
+        ),
+        row(
+            crate::memory::LINUX_PAGE_TABLES_BASE,
+            crate::memory::LINUX_PAGE_TABLES_BASE + 0x1c_0000,
+            false,
+        ),
+        row(
+            crate::memory::LINUX_EL1_KERNEL_BASE,
+            crate::memory::LINUX_EL1_KERNEL_BASE + crate::memory::LINUX_EL1_KERNEL_SIZE,
+            true,
+        ),
+    ];
+    let mut rows = vec![text.clone()];
+    rows.extend(hole.iter().cloned());
+    mem.seed_semantic_vmas(semantic_vmas_from_boot_regions(
+        &rows,
+        &[],
+        mem.layout,
+        mem.layout.heap_base,
+    ));
+    let regions = mem.proc_memory().unwrap().regions.expect("regions");
+    assert_eq!(
+        regions.into_iter().map(|row| row.range).collect::<Vec<_>>(),
+        vec![text],
+        "only the guest's own row"
+    );
 }
 
 /// mprotect(2)/proc(5): once a protected page is restored, its neighbours are
@@ -8157,6 +8232,7 @@ fn mprotect_and_restore_leaves_one_merged_dynamic_row() {
         droppable: false,
         path: String::new(),
         file_page_offset: None,
+        file_identity: None,
     }]);
 
     mem.set_mapping_prot(start + 0x1000, start + 0x2000, LinuxProtFlags::READ);

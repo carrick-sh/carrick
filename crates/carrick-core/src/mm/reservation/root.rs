@@ -190,7 +190,7 @@ const NODE_OWNED: u64 = 1 << 63;
 const NODE_CUSTODY_BITS: u64 = 3 << 62;
 /// Bootstrap metadata only. Exhaustion is a capacity request, never Linux
 /// ENOMEM. Existing reservations can still be observed and retired.
-const VERSION: u64 = 11;
+const VERSION: u64 = 12;
 /// Nodes each root keeps for its host venue: enough for the net growth of
 /// any one host syscall's mirror (at most two straddler splits per edit
 /// boundary pair, demotion and placeholder included).
@@ -394,9 +394,9 @@ unsafe impl Sync for Root {}
 const fn pack_prot(prot: ReservationProtection) -> u16 {
     prot.bits() as u16
 }
-/// Lossless: validated node flags use eleven bits.
-const fn pack_flags(flags: ReservationNodeFlags) -> u16 {
-    flags.bits() as u16
+/// Lossless: validated node flags fit in 32 bits.
+const fn pack_flags(flags: ReservationNodeFlags) -> u32 {
+    flags.bits()
 }
 
 #[derive(::core::default::Default)]
@@ -567,6 +567,11 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
             core::mem::size_of::<Root>() as u64,
             core::mem::size_of::<State>() as u64,
             core::mem::size_of::<Node>() as u64,
+            core::mem::size_of::<NodeData>() as u64,
+            core::mem::offset_of!(NodeData, height) as u64,
+            core::mem::offset_of!(NodeData, prot) as u64,
+            core::mem::offset_of!(NodeData, flags) as u64,
+            core::mem::offset_of!(NodeData, host_backing) as u64,
             core::mem::size_of::<NodePayload>() as u64,
             core::mem::offset_of!(State, prepared_head) as u64,
             core::mem::offset_of!(SharedReservations<Policy, Geometry>, prepared_sequence) as u64,
@@ -7100,7 +7105,7 @@ mod tests {
     /// Check AVL balance, stored heights and strictly increasing
     /// `(start, end)` keys in order; return the height.
     fn checked_avl_height(g: &mut Reservations<'_>, tree: u32) -> u32 {
-        fn balanced(g: &mut Reservations<'_>, id: u32) -> u32 {
+        fn balanced(g: &mut Reservations<'_>, id: u32) -> u16 {
             if id == 0 {
                 return 0;
             }
@@ -7127,7 +7132,7 @@ mod tests {
             keys.windows(2).all(|pair| pair[0] < pair[1]),
             "keys out of order"
         );
-        balanced(g, tree)
+        u32::from(balanced(g, tree))
     }
 
     /// #705: a fork of an MM whose reservation tree is AVL height 20 (the

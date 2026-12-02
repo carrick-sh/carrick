@@ -899,14 +899,30 @@ pub(crate) fn load_execve_image<'a>(
                 )
             })
             .flatten();
+        let main_id = source.file_identity();
         if cache_key.is_some() {
             let base = files.with_cache(cache_key, || {
                 let raw_bytes = source.read_all().map_err(host_io_errno)?;
-                let raw = AddressSpace::load_elf_bytes_with_reader(&raw_bytes, &|interpreter| {
-                    acquire_source(interpreter).ok()?.read_all().ok()
-                })
-                .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-                .with_main_file_path(path.clone());
+                let interp_identities = std::cell::RefCell::new(Vec::new());
+                let mut raw =
+                    AddressSpace::load_elf_bytes_with_reader(&raw_bytes, &|interpreter| {
+                        let interp_source = acquire_source(interpreter).ok()?;
+                        let id = interp_source.file_identity();
+                        let bytes = interp_source.read_all().ok()?;
+                        interp_identities
+                            .borrow_mut()
+                            .push((interpreter.to_owned(), id));
+                        Some(bytes)
+                    })
+                    .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
+                    .with_main_file_identity(
+                        path.clone(),
+                        main_id.dev,
+                        main_id.ino,
+                    );
+                for (interp_path, id) in interp_identities.into_inner() {
+                    raw = raw.with_file_identity(&interp_path, id.dev, id.ino);
+                }
                 finalize_hvf_exec_base(loader, raw, false, vdso_enabled, requires_syscall_traps)
             })?;
             (base, argv)
@@ -915,20 +931,39 @@ pub(crate) fn load_execve_image<'a>(
             // Redirect x86_64 binaries through Rosetta 2 (binfmt_misc-style), so a
             // later guest exec remains translated rather than being parsed as arm64.
             let mut needs_at_base = false;
-            let (raw_bytes, argv) = match maybe_redirect_to_rosetta(&path, &raw_bytes, &argv) {
-                None => (raw_bytes, argv),
-                Some(Ok(redirect)) => {
-                    needs_at_base = redirect.target_is_dynamic;
-                    binfmt_argv = Some(redirect.argv.clone());
-                    (redirect.interpreter_bytes, redirect.argv)
-                }
-                Some(Err(errno)) => return Err(errno),
-            };
+            let (raw_bytes, argv, image_path, image_identity) =
+                match maybe_redirect_to_rosetta(&path, &raw_bytes, &argv) {
+                    None => (raw_bytes, argv, path.as_str(), Some(main_id)),
+                    Some(Ok(redirect)) => {
+                        needs_at_base = redirect.target_is_dynamic;
+                        binfmt_argv = Some(redirect.argv.clone());
+                        (
+                            redirect.interpreter_bytes,
+                            redirect.argv,
+                            carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER,
+                            carrick_kernel::dispatch::rosetta::rosetta_file_identity(),
+                        )
+                    }
+                    Some(Err(errno)) => return Err(errno),
+                };
+            let interp_identities = std::cell::RefCell::new(Vec::new());
             let raw = AddressSpace::load_elf_bytes_with_reader(&raw_bytes, &|interpreter| {
-                acquire_source(interpreter).ok()?.read_all().ok()
+                let interp_source = acquire_source(interpreter).ok()?;
+                let id = interp_source.file_identity();
+                let bytes = interp_source.read_all().ok()?;
+                interp_identities
+                    .borrow_mut()
+                    .push((interpreter.to_owned(), id));
+                Some(bytes)
             })
-            .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-            .with_main_file_path(path.clone());
+            .map_err(carrick_kernel::exec_helpers::exec_image_errno)?;
+            let mut raw = match image_identity {
+                Some(id) => raw.with_main_file_identity(image_path, id.dev, id.ino),
+                None => raw.with_main_file_path(image_path),
+            };
+            for (interp_path, id) in interp_identities.into_inner() {
+                raw = raw.with_file_identity(&interp_path, id.dev, id.ino);
+            }
             (
                 finalize_hvf_exec_base(
                     loader,
@@ -952,14 +987,27 @@ pub(crate) fn load_execve_image<'a>(
     ))]
     let (base, argv) = {
         let _ = direct_aarch64;
+        let main_id = source.file_identity();
         let raw_bytes = source.read_all().map_err(host_io_errno)?;
-        let raw = AddressSpace::load_elf_bytes_with_reader_for(
+        let interp_identities = std::cell::RefCell::new(Vec::new());
+        let mut raw = AddressSpace::load_elf_bytes_with_reader_for(
             &raw_bytes,
-            &|interpreter| acquire_source(interpreter).ok()?.read_all().ok(),
+            &|interpreter| {
+                let interp_source = acquire_source(interpreter).ok()?;
+                let id = interp_source.file_identity();
+                let bytes = interp_source.read_all().ok()?;
+                interp_identities
+                    .borrow_mut()
+                    .push((interpreter.to_owned(), id));
+                Some(bytes)
+            },
             native_guest_elf_machine(),
         )
         .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-        .with_main_file_path(path.clone());
+        .with_main_file_identity(path.clone(), main_id.dev, main_id.ino);
+        for (interp_path, id) in interp_identities.into_inner() {
+            raw = raw.with_file_identity(&interp_path, id.dev, id.ino);
+        }
         (
             finalize_native_guest_exec_base(loader, raw, requires_syscall_traps)?,
             argv,

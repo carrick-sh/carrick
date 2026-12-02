@@ -1937,6 +1937,14 @@
     "excluded": false,
     "runner": "generic"
   },
+  "procmaps": {
+    "class": "conformance",
+    "contract_ids": [
+      "proc.maps.guest-view"
+    ],
+    "excluded": false,
+    "runner": "generic"
+  },
   "procpeerdir": {
     "class": "conformance",
     "excluded": false,

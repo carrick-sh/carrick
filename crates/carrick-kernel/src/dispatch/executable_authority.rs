@@ -236,6 +236,7 @@ pub struct ExecSource {
     backing: Arc<ExecutableBacking>,
     object_id: ExecutableObjectId,
     resolved_path: String,
+    stat_inode: Option<u64>,
     mode: u32,
     uid: carrick_abi::NsUid,
     gid: carrick_abi::NsGid,
@@ -280,6 +281,22 @@ impl ExecSource {
         &self.resolved_path
     }
 
+    /// Guest `(device, inode)` identity of the object this source opened.
+    pub(crate) fn with_stat_inode(mut self, inode: u64) -> Self {
+        self.stat_inode = Some(inode);
+        self
+    }
+
+    pub fn file_identity(&self) -> carrick_vfs::InodeIdentity {
+        let inode = self.stat_inode.unwrap_or_else(|| match self.object_id {
+            ExecutableObjectId::Host { inode, .. } => inode,
+            ExecutableObjectId::Memory(_) | ExecutableObjectId::Description(_) => {
+                crate::dispatch::inode_for_path(std::path::Path::new(&self.resolved_path))
+            }
+        });
+        carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, inode)
+    }
+
     pub fn host(file: std::fs::File, resolved_path: String) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -298,6 +315,7 @@ impl ExecSource {
                 inode: metadata.ino(),
             }),
             resolved_path,
+            stat_inode: Some(metadata.ino()),
             mode: guest_mode.unwrap_or(metadata.mode() as u32 & 0o7777),
             uid: uid.unwrap_or(carrick_abi::NsUid::ROOT),
             gid: gid.unwrap_or(carrick_abi::NsGid::ROOT),
@@ -363,6 +381,7 @@ impl ExecSource {
                 ),
                 object_id: ExecutableObjectId::Description(description.id()),
                 resolved_path: path,
+                stat_inode: None,
                 mode,
                 uid: carrick_abi::NsUid::ROOT,
                 gid: carrick_abi::NsGid::ROOT,
@@ -397,6 +416,7 @@ impl ExecSource {
             backing: Arc::new(ExecutableBacking::SharedBytes(bytes)),
             object_id: ExecutableObjectId::Memory(object_id),
             resolved_path,
+            stat_inode: None,
             mode,
             uid,
             gid,
@@ -412,6 +432,7 @@ impl ExecSource {
             backing: Arc::new(ExecutableBacking::SharedObject(object)),
             object_id: ExecutableObjectId::Memory(object_id),
             resolved_path,
+            stat_inode: None,
             mode: 0,
             uid: carrick_abi::NsUid::ROOT,
             gid: carrick_abi::NsGid::ROOT,
@@ -879,6 +900,258 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir(&path).expect("create authority fixture directory");
         path
+    }
+
+    #[test]
+    fn bind_mounted_exec_source_preserves_host_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("bind-inode");
+        let ld_path = dir.join("ld-bind.so");
+        std::fs::write(&ld_path, b"ELF-bind-loader").unwrap();
+        let host_ino = std::fs::metadata(&ld_path).unwrap().ino();
+
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::new();
+        dispatcher.register_mount(
+            "/bind",
+            Box::new(carrick_vfs::BindVfs::new("/bind", &dir, true)),
+        );
+        let (bytes, id) = dispatcher
+            .read_exec_file_with_identity("/bind/ld-bind.so")
+            .expect("bind-mounted loader must resolve");
+        assert_eq!(bytes, b"ELF-bind-loader");
+        assert_eq!(
+            id,
+            carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, host_ino),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            id.ino,
+            crate::dispatch::inode_for_path(std::path::Path::new("/bind/ld-bind.so")),
+        );
+    }
+
+    #[test]
+    fn symlinked_loader_identity_matches_stat_target() {
+        let dir = temp_dir("symlink-loader");
+        let rootfs_dir = dir.join("rootfs");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(rootfs_dir.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(rootfs_dir.join("lib")).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(rootfs_dir.join("usr/lib/ld-target.so"), b"\x7fELF-target").unwrap();
+        let rootfs = crate::dispatch::RootFs::from_immutable_host_dir(&rootfs_dir).unwrap();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.set_fs_backend(Box::new(
+            carrick_vfs::fs_backend::HostFsBackend::from_path(&scratch).unwrap(),
+        ));
+        dispatcher.fs.rootfs_vfs.overlay.make_dir("/lib").unwrap();
+        dispatcher
+            .fs
+            .rootfs_vfs
+            .symlink("/usr/lib/ld-target.so", "/lib/ld-alias.so")
+            .unwrap();
+
+        let (bytes, id) = dispatcher
+            .read_exec_file_with_identity("/lib/ld-alias.so")
+            .expect("symlinked loader must resolve");
+        assert_eq!(bytes, b"\x7fELF-target");
+        let resolved = dispatcher
+            .exec_symlink_resolved("/lib/ld-alias.so")
+            .unwrap();
+        assert_eq!(resolved, "/usr/lib/ld-target.so");
+        let real = dispatcher
+            .fs
+            .rootfs_vfs
+            .dentry_stat(&resolved, true)
+            .unwrap();
+        assert_eq!(
+            id,
+            carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, real.ino),
+        );
+        assert_ne!(
+            id.ino,
+            crate::dispatch::inode_for_path(std::path::Path::new("/lib/ld-alias.so")),
+        );
+    }
+
+    #[test]
+    fn bind_mounted_exec_source_shadows_lower_rootfs() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("bind-shadow");
+        let rootfs_dir = dir.join("rootfs");
+        let bind_dir = dir.join("bind");
+        std::fs::create_dir_all(rootfs_dir.join("bind")).unwrap();
+        std::fs::create_dir_all(&bind_dir).unwrap();
+        std::fs::write(rootfs_dir.join("bind/ld-bind.so"), b"ELF-lower").unwrap();
+        let bind_file = bind_dir.join("ld-bind.so");
+        std::fs::write(&bind_file, b"ELF-bind").unwrap();
+        let host_ino = std::fs::metadata(&bind_file).unwrap().ino();
+
+        let rootfs = crate::dispatch::RootFs::from_immutable_host_dir(&rootfs_dir).unwrap();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.register_mount(
+            "/bind",
+            Box::new(carrick_vfs::BindVfs::new("/bind", &bind_dir, true)),
+        );
+        let (bytes, id) = dispatcher
+            .read_exec_file_with_identity("/bind/ld-bind.so")
+            .expect("bind-mounted loader must shadow lower rootfs");
+        assert_eq!(bytes, b"ELF-bind");
+        assert_eq!(
+            id,
+            carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, host_ino),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_symlink_loader_identity_matches_stat_target() {
+        let dir = temp_dir("dir-symlink-loader");
+        let rootfs_dir = dir.join("rootfs");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(rootfs_dir.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(
+            rootfs_dir.join("usr/lib/ld-dir-target.so"),
+            b"ELF-dir-target",
+        )
+        .unwrap();
+        let rootfs = crate::dispatch::RootFs::from_immutable_host_dir(&rootfs_dir).unwrap();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.set_fs_backend(Box::new(
+            carrick_vfs::fs_backend::HostFsBackend::from_path(&scratch).unwrap(),
+        ));
+        dispatcher
+            .fs
+            .rootfs_vfs
+            .symlink("/usr/lib", "/lib")
+            .unwrap();
+
+        let (bytes, id) = dispatcher
+            .read_exec_file_with_identity("/lib/ld-dir-target.so")
+            .expect("directory-symlinked loader must resolve");
+        assert_eq!(bytes, b"ELF-dir-target");
+        let real = dispatcher
+            .fs
+            .rootfs_vfs
+            .dentry_stat("/usr/lib/ld-dir-target.so", true)
+            .unwrap();
+        assert_eq!(
+            id,
+            carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, real.ino),
+        );
+        assert_ne!(
+            id.ino,
+            crate::dispatch::inode_for_path(std::path::Path::new("/lib/ld-dir-target.so")),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_mounted_main_elf_and_pt_interp_publish_host_inodes_in_proc_maps() {
+        use crate::core_dump::FileMapping;
+        use crate::dispatch::mem::vma::semantic_vmas_from_boot_regions;
+        use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("bind-main-interp");
+        let interp_file = dir.join("ld-bind.so");
+        let main_file = dir.join("app-bind");
+        std::fs::write(&interp_file, b"ELF-interp").unwrap();
+        std::fs::write(&main_file, b"ELF-main").unwrap();
+        let interp_ino = std::fs::metadata(&interp_file).unwrap().ino();
+        let main_ino = std::fs::metadata(&main_file).unwrap().ino();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::new();
+        dispatcher.register_mount(
+            "/bind",
+            Box::new(carrick_vfs::BindVfs::new("/bind", &dir, true)),
+        );
+
+        let (_main_bytes, main_id) = dispatcher
+            .read_exec_file_with_identity("/bind/app-bind")
+            .unwrap();
+        let (_interp_bytes, interp_id) = dispatcher
+            .read_exec_file_with_identity("/bind/ld-bind.so")
+            .unwrap();
+        assert_eq!(main_id.ino, main_ino);
+        assert_eq!(interp_id.ino, interp_ino);
+
+        let regions = vec![
+            ProcMapsEntry {
+                start: 0x400000,
+                end: 0x401000,
+                read: true,
+                write: false,
+                execute: true,
+                sharing: ProcMapSharing::Private,
+                path: "/bind/app-bind".into(),
+            },
+            ProcMapsEntry {
+                start: 0x700000,
+                end: 0x701000,
+                read: true,
+                write: false,
+                execute: true,
+                sharing: ProcMapSharing::Private,
+                path: "/bind/ld-bind.so".into(),
+            },
+        ];
+        let mappings = vec![
+            FileMapping {
+                start: 0x400000,
+                end: 0x401000,
+                file_page_offset: 0,
+                path: "/bind/app-bind".into(),
+                file_identity: Some(main_id),
+            },
+            FileMapping {
+                start: 0x700000,
+                end: 0x701000,
+                file_page_offset: 0,
+                path: "/bind/ld-bind.so".into(),
+                file_identity: Some(interp_id),
+            },
+        ];
+        let vmas = semantic_vmas_from_boot_regions(
+            &regions,
+            &mappings,
+            carrick_mem::memory::MemoryLayout::hvf_default(),
+            0,
+        );
+        assert_eq!(
+            vmas.iter()
+                .find(|v| v.start == 0x400000)
+                .unwrap()
+                .file_identity,
+            Some(main_id)
+        );
+        assert_eq!(
+            vmas.iter()
+                .find(|v| v.start == 0x700000)
+                .unwrap()
+                .file_identity,
+            Some(interp_id)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_exec_source_file_identity_matches_synthetic_stat_inode() {
+        let source = ExecSource::shared(
+            Arc::from(b"ELF".as_slice()),
+            99,
+            "/usr/bin/synth".to_owned(),
+            0o755,
+            carrick_abi::NsUid::ROOT,
+            carrick_abi::NsGid::ROOT,
+        );
+        assert_eq!(
+            source.file_identity(),
+            carrick_vfs::InodeIdentity::new(
+                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                crate::dispatch::inode_for_path(std::path::Path::new("/usr/bin/synth")),
+            )
+        );
     }
 
     #[test]

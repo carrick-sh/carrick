@@ -19,6 +19,15 @@ pub const ROSETTA_INTERPRETER: &str = "/Library/Apple/usr/libexec/oah/RosettaLin
 /// The installed Rosetta interpreter's bytes, read once and cached. `None` when
 /// Rosetta isn't installed for Linux. Both the ELF-load redirect and the ioctl
 /// handshake source data from this single read.
+pub fn rosetta_file_identity() -> Option<carrick_vfs::InodeIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(ROSETTA_INTERPRETER).ok()?;
+    Some(carrick_vfs::InodeIdentity::new(
+        carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+        metadata.ino(),
+    ))
+}
+
 pub fn rosetta_binary_bytes() -> Option<&'static [u8]> {
     static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     CACHE

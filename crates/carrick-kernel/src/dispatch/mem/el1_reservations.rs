@@ -755,6 +755,7 @@ mod tests {
                 droppable: false,
                 path: String::new(),
                 file_page_offset: None,
+                file_identity: None,
             })
             .unwrap();
         mem

@@ -56,7 +56,7 @@ use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
 use crate::dispatch::executable_authority::ExecSource;
 use crate::dispatch::{PreparedDispatchMmExec, SyscallDispatcher};
 use crate::kernel::{FileTable, KernelContext, MmId};
-use crate::memory::AddressSpace;
+use crate::memory::{AddressSpace, GuestImageRegionKind};
 use crate::run_result::RuntimeError;
 
 /// A phase's stop: `Ok(_)` is the process killed past the point of no
@@ -532,8 +532,22 @@ pub fn core_file_mappings_from_address_space(
             end: mapping.end,
             file_page_offset: mapping.file_page_offset,
             path: mapping.path.clone(),
+            file_identity: mapping
+                .file_identity
+                .map(|(dev, ino)| carrick_vfs::InodeIdentity::new(dev, ino)),
         })
         .collect()
+}
+
+pub(crate) const fn guest_image_special_label(kind: GuestImageRegionKind) -> &'static str {
+    match kind {
+        GuestImageRegionKind::Load => "",
+        GuestImageRegionKind::Heap => "[heap]",
+        GuestImageRegionKind::Stack => "[stack]",
+        GuestImageRegionKind::Vdso => "[vdso]",
+        GuestImageRegionKind::Vvar => "[vvar]",
+        GuestImageRegionKind::Sigreturn => "[sigreturn]",
+    }
 }
 
 pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> {
@@ -544,22 +558,18 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
     // 8 MiB mapping. The backing remains the full RLIMIT-sized region so deep
     // recursion still has the same capacity as Linux.
     const INITIAL_STACK_VMA_EXPANSION: u64 = 128 * 1024;
-    let stack_backing_start = crate::memory::LINUX_STACK_TOP - crate::memory::LINUX_STACK_SIZE;
-    let initial_stack_vma_start = image.initial_stack_pointer().map(|stack_pointer| {
-        stack_pointer
-            .saturating_sub(INITIAL_STACK_VMA_EXPANSION)
-            .max(stack_backing_start)
-            & !(crate::linux_abi::LINUX_PAGE_SIZE - 1)
-    });
     image
-        .regions()
+        .guest_regions()
         .iter()
         .map(|region| {
-            let is_initial_stack =
-                region.start == stack_backing_start && region.end == crate::memory::LINUX_STACK_TOP;
+            let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
             ProcMapsEntry {
                 start: if is_initial_stack {
-                    initial_stack_vma_start.unwrap_or(region.start)
+                    image.initial_stack_pointer().map_or(region.start, |sp| {
+                        (sp.saturating_sub(INITIAL_STACK_VMA_EXPANSION)
+                            & !(crate::linux_abi::LINUX_PAGE_SIZE - 1))
+                            .max(region.start)
+                    })
                 } else {
                     region.start
                 },
@@ -568,11 +578,7 @@ pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> 
                 write: region.perms.write,
                 execute: region.perms.execute,
                 sharing: ProcMapSharing::Private,
-                path: if is_initial_stack {
-                    "[stack]".to_owned()
-                } else {
-                    String::new()
-                },
+                path: guest_image_special_label(region.kind).to_owned(),
             }
         })
         .collect()

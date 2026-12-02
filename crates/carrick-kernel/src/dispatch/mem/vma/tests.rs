@@ -19,12 +19,14 @@ fn boot_vma_preserves_file_subranges_and_anonymous_bss() {
             end: 0x2000,
             file_page_offset: 0,
             path: "/fixture".to_owned(),
+            file_identity: None,
         },
         crate::core_dump::FileMapping {
             start: 0x3000,
             end: 0x4000,
             file_page_offset: 2,
             path: "/fixture".to_owned(),
+            file_identity: None,
         },
     ];
     let vmas = semantic_vmas_from_boot_regions(
@@ -170,6 +172,7 @@ fn coalesce_preserves_dontdump_policy_on_subrange() {
             droppable: false,
             path: "[anon]".to_string(),
             file_page_offset: None,
+            file_identity: None,
         },
         SemanticVma {
             start: 0x2000,
@@ -183,6 +186,7 @@ fn coalesce_preserves_dontdump_policy_on_subrange() {
             droppable: false,
             path: "[anon]".to_string(),
             file_page_offset: None,
+            file_identity: None,
         },
     ];
 
@@ -230,6 +234,7 @@ fn vma_map_lifecycle_sequence() {
         droppable: false,
         path: "/bin/app".to_string(),
         file_page_offset: Some(0),
+        file_identity: None,
     };
     map.insert(vma)
         .expect("initial non-overlapping insert succeeds");
@@ -432,6 +437,7 @@ fn vma_map_offset_math_and_coalesce() {
         droppable: false,
         path: "/lib/libc.so".to_string(),
         file_page_offset: Some(10),
+        file_identity: None,
     };
     let v2 = SemanticVma {
         start: 0x2000,
@@ -445,6 +451,7 @@ fn vma_map_offset_math_and_coalesce() {
         droppable: false,
         path: "/lib/libc.so".to_string(),
         file_page_offset: Some(11),
+        file_identity: None,
     };
     assert!(v1.attributes().can_merge_with(&v2.attributes(), 0x1000));
     map.insert(v1).unwrap();
@@ -468,6 +475,7 @@ fn vma_map_offset_math_and_coalesce() {
         droppable: false,
         path: "/lib/libc.so".to_string(),
         file_page_offset: Some(13),
+        file_identity: None,
     };
     assert!(!map[0].attributes().can_merge_with(&v3.attributes(), 0x2000));
     map.insert(v3).unwrap();
@@ -489,6 +497,7 @@ fn vma_map_offset_math_and_coalesce() {
         droppable: false,
         path: "/lib/libc.so".to_string(),
         file_page_offset: None,
+        file_identity: None,
     };
     assert!(
         !map[1]
@@ -515,6 +524,7 @@ fn vma_map_out_of_order_and_overlapping_insert() {
         droppable: false,
         path: format!("[vma-0x{start:x}]"),
         file_page_offset: None,
+        file_identity: None,
     };
 
     // Out of order inserts normalize to ascending order:
@@ -589,6 +599,7 @@ fn vma_map_empty_and_subrange_nonexistent_operations() {
         droppable: false,
         path: "[anon]".to_string(),
         file_page_offset: None,
+        file_identity: None,
     };
     map.insert(original.clone()).unwrap();
 
@@ -634,6 +645,7 @@ fn vma_map_mutation_complexity_is_logarithmic_plus_affected() {
             droppable: false,
             path: "[anon]".to_string(),
             file_page_offset: None,
+            file_identity: None,
         });
     }
     assert_eq!(map.len(), COUNT as usize);
@@ -661,6 +673,7 @@ fn vma_map_mutation_complexity_is_logarithmic_plus_affected() {
         droppable: false,
         path: "[anon]".to_string(),
         file_page_offset: None,
+        file_identity: None,
     })
     .unwrap();
     let insert_visits = VmaMap::visit_count();

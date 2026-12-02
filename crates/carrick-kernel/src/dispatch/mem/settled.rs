@@ -155,6 +155,7 @@ mod tests {
             droppable: false,
             path: String::new(),
             file_page_offset: None,
+            file_identity: None,
         }]);
         let authority = MemAuthority::new(state);
         let spaces = Arc::new(AddressSpaces::new());
@@ -416,6 +417,7 @@ mod tests {
             droppable: false,
             path: String::new(),
             file_page_offset: None,
+            file_identity: None,
         };
         let mut workers = Vec::new();
         for thread in 0..THREADS {

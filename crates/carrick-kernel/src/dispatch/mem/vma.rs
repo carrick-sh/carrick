@@ -47,6 +47,7 @@ pub struct SemanticVma {
     pub droppable: bool,
     pub path: String,
     pub file_page_offset: Option<u64>,
+    pub file_identity: Option<carrick_vfs::InodeIdentity>,
 }
 
 impl SemanticVma {
@@ -61,6 +62,7 @@ impl SemanticVma {
             droppable: self.droppable,
             path: self.path.clone(),
             file_page_offset: self.file_page_offset,
+            file_identity: self.file_identity,
         }
     }
 
@@ -77,6 +79,7 @@ impl SemanticVma {
             droppable: attrs.droppable,
             path: attrs.path,
             file_page_offset: attrs.file_page_offset,
+            file_identity: attrs.file_identity,
         }
     }
 }
@@ -93,6 +96,7 @@ pub struct VmaAttributes {
     pub droppable: bool,
     pub path: String,
     pub file_page_offset: Option<u64>,
+    pub file_identity: Option<carrick_vfs::InodeIdentity>,
 }
 
 impl VmaAttributes {
@@ -662,6 +666,7 @@ impl VmaMap {
                 droppable: false,
                 path: "[heap]".to_owned(),
                 file_page_offset: None,
+                file_identity: None,
             };
             let _ = self.insert(grown);
         }
@@ -1096,8 +1101,10 @@ pub(crate) fn semantic_vmas_from_boot_regions(
         }
         let is_stack = region.path == "[stack]";
         let is_shared_aperture = region.path == "[shared]";
-        let is_special =
-            region.path == "[vdso]" || region.path == "[vvar]" || region.path == "[kernel]";
+        let is_special = matches!(
+            region.path.as_str(),
+            "[vdso]" | "[vvar]" | "[sigreturn]" | "[kernel]"
+        );
         // Physical boot regions can coalesce several PT_LOAD segments. File
         // identity belongs to their page-rounded subranges, not to the whole
         // physical allocation; full BSS pages retain anonymous provenance.
@@ -1120,7 +1127,7 @@ pub(crate) fn semantic_vmas_from_boot_regions(
             let file_mapping = file_mappings.iter().find(|fm| {
                 #[cfg(test)]
                 super::count_core_file_mapping_visit();
-                fm.start <= start && fm.end >= end
+                !is_stack && !is_heap && !is_special && fm.start <= start && fm.end >= end
             });
             let file_page_offset = file_mapping.map(|fm| {
                 fm.file_page_offset + ((start - fm.start) / crate::core_dump::GUEST_PAGE as u64)
@@ -1160,8 +1167,21 @@ pub(crate) fn semantic_vmas_from_boot_regions(
                 fork_policy: carrick_abi::VmaForkPolicy::DEFAULT,
                 dump_policy: carrick_abi::VmaDumpPolicy::Include,
                 droppable: false,
-                path: region.path.clone(),
+                path: file_mapping
+                    .map_or_else(|| region.path.clone(), |mapping| mapping.path.clone()),
                 file_page_offset,
+                file_identity: file_mapping
+                    .and_then(|mapping| mapping.file_identity)
+                    .or_else(|| {
+                        let row_path = file_mapping
+                            .map_or(region.path.as_str(), |mapping| mapping.path.as_str());
+                        (!row_path.is_empty() && !row_path.starts_with(91 as char)).then(|| {
+                            carrick_vfs::InodeIdentity::new(
+                                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                                crate::dispatch::inode_for_path(std::path::Path::new(row_path)),
+                            )
+                        })
+                    }),
             });
         }
     }

@@ -31,6 +31,8 @@
 //! `/proc/<pid>/maps` of a delegated MM is the root's anonymous projection
 //! merged once with the host rows, which never describe root-owned memory.
 
+use carrick_vfs::{GuestVma, GuestVmaKind};
+
 use super::el1_reservations::{DelegatedRoot, ForkSeed, MetadataProvision};
 use super::*;
 use carrick_el1::memory::reservations::{Decision, Mapping, Placement, Refusal, Reservations};
@@ -307,6 +309,7 @@ fn anonymous_row(mapping: &Mapping, layout: MemoryLayout) -> SemanticVma {
             String::new()
         },
         file_page_offset: None,
+        file_identity: None,
     }
 }
 
@@ -326,6 +329,47 @@ fn proc_row(vma: &SemanticVma) -> ProcMapsEntry {
             ProcMapSharing::Private
         },
         path: vma.path.clone(),
+    }
+}
+
+pub(super) fn guest_special_flags(label: &str) -> ReservationNodeFlags {
+    match label {
+        "[vvar]" => ReservationNodeFlags::VVAR,
+        "[vdso]" => ReservationNodeFlags::VDSO,
+        "[sigreturn]" => ReservationNodeFlags::SIGRETURN,
+        "[stack]" => ReservationNodeFlags::INITIAL_STACK,
+        _ => ReservationNodeFlags::EMPTY,
+    }
+}
+
+fn guest_special_label(flags: ReservationNodeFlags) -> Option<&'static str> {
+    [
+        (ReservationNodeFlags::VVAR, "[vvar]"),
+        (ReservationNodeFlags::VDSO, "[vdso]"),
+        (ReservationNodeFlags::SIGRETURN, "[sigreturn]"),
+        (ReservationNodeFlags::INITIAL_STACK, "[stack]"),
+    ]
+    .into_iter()
+    .find_map(|(kind, label)| flags.contains(kind).then_some(label))
+}
+
+fn guest_proc_row(vma: &SemanticVma) -> GuestVma {
+    let kind = match vma.provenance {
+        VmaBackingProvenance::PrivateFile | VmaBackingProvenance::SharedFile => GuestVmaKind::File,
+        _ => match vma.path.as_str() {
+            "[heap]" => GuestVmaKind::Heap,
+            "[stack]" => GuestVmaKind::Stack,
+            "[vdso]" => GuestVmaKind::Vdso,
+            "[vvar]" => GuestVmaKind::Vvar,
+            "[sigreturn]" => GuestVmaKind::Sigreturn,
+            _ => GuestVmaKind::Anonymous,
+        },
+    };
+    GuestVma {
+        range: proc_row(vma),
+        kind,
+        file_offset: vma.file_page_offset.unwrap_or_default() * LINUX_PAGE_SIZE,
+        file_identity: vma.file_identity,
     }
 }
 
@@ -388,7 +432,7 @@ fn root_rendered_mapping(mapping: &Mapping) -> bool {
 /// ([`MemState::proc_memory`]).
 #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::default::Default)]
 pub(in crate::dispatch) struct ProcMemory {
-    pub regions: Option<Vec<ProcMapsEntry>>,
+    pub regions: Option<Vec<GuestVma>>,
     pub locked: Vec<carrick_vfs::GuestMemoryRange>,
     pub brk_current: u64,
     pub mmap_next: u64,
@@ -448,6 +492,12 @@ pub(in crate::dispatch) fn opaque_flags(vma: &SemanticVma, mem: &MemState) -> Re
     }
     if vma.dump_policy != carrick_abi::VmaDumpPolicy::Include {
         flags = flags.union(ReservationNodeFlags::DONTDUMP);
+    }
+    if !matches!(
+        vma.provenance,
+        VmaBackingProvenance::PrivateFile | VmaBackingProvenance::SharedFile
+    ) {
+        flags = flags.union(guest_special_flags(&vma.path));
     }
     flags
 }
@@ -761,13 +811,17 @@ impl MemState {
         } else {
             VmaBackingProvenance::SpecialKernelSynthetic
         };
-        row.file_page_offset = mapping
-            .host_backing
-            .map(|source| source.offset() / LINUX_PAGE_SIZE);
         if let Some(source) = mapping.host_backing {
-            row.path = self.host_backing_custody.label(source).unwrap_or_default();
-        } else if mapping.flags.contains(ReservationNodeFlags::GROWSDOWN) {
-            row.path = "[stack]".into();
+            if let Some((label, offset, file_identity)) = self
+                .host_backing_custody
+                .file_label_offset_and_identity(source, &self.image_file_identities)
+            {
+                row.path = label;
+                row.file_page_offset = Some(offset / LINUX_PAGE_SIZE);
+                row.file_identity = file_identity;
+            }
+        } else if let Some(label) = guest_special_label(mapping.flags) {
+            row.path = label.into();
         }
         row
     }
@@ -775,13 +829,13 @@ impl MemState {
     /// The `/proc/<pid>/maps` row of one owner mapping. A read-only shared
     /// file mapping is held in private byte-source custody, and is shown as
     /// the shared mapping its caller made.
-    fn owner_proc_row(&self, mapping: &Mapping) -> ProcMapsEntry {
-        let mut row = proc_row(&self.owner_observed_row(mapping));
+    fn owner_proc_row(&self, mapping: &Mapping) -> GuestVma {
+        let mut row = guest_proc_row(&self.owner_observed_row(mapping));
         if mapping
             .flags
             .contains(ReservationNodeFlags::SHARED_READ_ONLY)
         {
-            row.sharing = ProcMapSharing::Shared;
+            row.range.sharing = ProcMapSharing::Shared;
         }
         row
     }
@@ -818,68 +872,22 @@ impl MemState {
             .collect()
     }
 
-    /// The `/proc/<pid>/maps` region list: boot regions and host rows, and
-    /// once delegated the root's anonymous rows merged in exactly once. The
-    /// root owns the heap and describes it itself, so the hidden heap backing
-    /// row is not rendered beside it; the host rows never describe root-owned
-    /// memory (only carrick's hidden backing rows may enclose it). `root` is
-    /// the root's observed mappings, `None` before delegation
-    /// ([`Self::proc_memory`] observes them).
-    fn proc_regions_from(&self, root: Option<&[Mapping]>) -> Option<Vec<ProcMapsEntry>> {
-        let host = || {
-            // The hidden mmap arena, shared aperture and private overlay are
-            // carrick's backing reservations, not Linux VMAs: they are `rwx`
-            // and span the whole window, so rendering them beside the
-            // guest's own rows misreports its protections and adds rows.
-            // The heap backing row stays: `[heap]` is clamped to `brk`.
-            let mut regions = self.address_space_regions.clone().map(|rows| {
-                rows.into_iter()
-                    .filter(|row| {
-                        !super::boot_region_is_hidden_mmap_backing(row, self.layout)
-                            && !super::boot_region_is_hidden_shared_aperture(row)
-                            && !super::boot_region_is_hidden_private_overlay(row)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            if !self.dynamic_maps.is_empty() {
-                regions
-                    .get_or_insert_with(Vec::new)
-                    .extend(self.dynamic_maps.iter().cloned());
-            }
-            regions
-        };
-        let Some(mappings) = root else {
-            return host();
-        };
-        if self.owner_rows_exclusive {
-            return Some(
+    /// Project the guest VMAs from the same owners used by MM queries.
+    fn proc_regions_from(&self, root: Option<&[Mapping]>) -> Option<Vec<GuestVma>> {
+        let mut rows = Vec::new();
+        if !self.owner_rows_exclusive {
+            rows.extend(self.semantic_vmas.iter().map(guest_proc_row));
+        }
+        if let Some(mappings) = root {
+            rows.extend(
                 mappings
                     .iter()
-                    .map(|mapping| self.owner_proc_row(mapping))
-                    .collect(),
+                    .filter(|mapping| self.owner_rows_exclusive || root_rendered_mapping(mapping))
+                    .map(|mapping| self.owner_proc_row(mapping)),
             );
         }
-        let layout = self.layout;
-        let mut host_rows: Vec<ProcMapsEntry> = self
-            .address_space_regions
-            .iter()
-            .flatten()
-            .filter(|map| !super::boot_region_is_hidden_reservation(map, layout))
-            .chain(self.dynamic_maps.iter())
-            .cloned()
-            .collect();
-        host_rows.sort_by_key(|row| row.start);
-        let root_rows: Vec<ProcMapsEntry> = mappings
-            .iter()
-            .filter(|mapping| root_rendered_mapping(mapping))
-            .map(|mapping| self.owner_proc_row(mapping))
-            .collect();
-        if host_rows.is_empty() && root_rows.is_empty() {
-            return host();
-        }
-        Some(merge_root_rows(host_rows, root_rows, |row| {
-            super::boot_region_is_hidden_reservation(row, layout)
-        }))
+        rows.sort_by_key(|row| row.start);
+        (!rows.is_empty() || self.address_space_regions.is_some() || root.is_some()).then_some(rows)
     }
 
     /// Whether a root-owned anonymous row overlaps `[start, start + len)`.
@@ -1577,6 +1585,7 @@ impl MemState {
             child.host_backing_leases = self.host_backing_leases.clone();
             child.owner_rows_exclusive = true;
             child.linux_auxv_image = self.linux_auxv_image.clone();
+            child.image_file_identities = Arc::clone(&self.image_file_identities);
             child.anonymous = AnonymousAuthority::HostSetup(HostArena {
                 brk: self.layout.heap_base,
                 mmap_next: self.layout.mmap_base,

@@ -325,7 +325,7 @@ fn procmap_query(
     let name = if map.path.is_empty() && map.execute {
         executable_path
     } else {
-        map.path
+        map.range.path
     };
     let name_capacity = query.vma_name_size as usize;
     let name_address = query.vma_name_addr;

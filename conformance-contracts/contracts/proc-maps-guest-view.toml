@@ -1,0 +1,25 @@
+schema_version = 1
+id = "proc.maps.guest-view"
+title = "/proc/self/maps projects ARM image and fork VMAs"
+guest_surfaces = [
+  "file:/proc/self/maps",
+  "file:/proc/self/smaps",
+]
+semantic_authority = [
+  "man 5 proc",
+]
+fixture = "unit:proc_maps_run_root_shows_exact_guest_rows; unit:proc_maps_fork_child_shows_exact_owner_rows; probe:procmaps"
+scale_points = [1]
+rationale = "The ARM image and fork VMAs retain segment protections, file positions, and named guest special mappings. The unit fixture excludes the carrier entry trampoline and checks exact rows through guest openat and read, with the parent and fork child both live."
+structural_budgets = []
+
+[bindings]
+vm_free = [
+  "carrick-kernel::dispatch::mem::delegated_tests::proc_maps_run_root_shows_exact_guest_rows",
+  "carrick-kernel::dispatch::mem::delegated_tests::proc_maps_fork_child_shows_exact_owner_rows",
+  "carrick-kernel::vfs::proc::tests::proc_maps_without_a_snapshot_does_not_fabricate_rows",
+]
+
+[bindings.unresolved]
+embed_structural = "Signed HVF guest execution of the maps fixture is pending (#3410)."
+docker = "The procmaps probe still needs a native arm64 Docker comparison (#3410)."

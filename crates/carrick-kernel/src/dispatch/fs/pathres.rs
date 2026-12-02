@@ -760,6 +760,22 @@ impl<'a> FsView<'a> {
     /// directory (dangling/non-dir symlink, ELOOP) leaves the path from that
     /// point unchanged, so the downstream lookup surfaces the correct
     /// ENOENT/ENOTDIR. Bounded by `canonicalize_following`'s own ELOOP guard.
+    pub(in crate::dispatch) fn canonicalize_full_path(
+        &self,
+        path: &str,
+    ) -> Result<String, LinuxErrno> {
+        let mut cur = path.to_string();
+        for _ in 0..40 {
+            let intermediate = self.resolve_intermediate_symlinks(&cur);
+            let next = self.canonicalize_following(&intermediate)?;
+            if next == cur {
+                return Ok(cur);
+            }
+            cur = next;
+        }
+        Err(LINUX_ELOOP)
+    }
+
     pub(super) fn resolve_intermediate_symlinks(&self, abs: &str) -> String {
         let comps: Vec<&str> = abs.split('/').filter(|c| !c.is_empty()).collect();
         if comps.len() < 2 {

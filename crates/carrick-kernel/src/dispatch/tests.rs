@@ -8024,6 +8024,7 @@ mod container_policy_dispatch_tests {
                 droppable: false,
                 path: "[invalid]".to_owned(),
                 file_page_offset: None,
+                file_identity: None,
             });
         let parent_mm_id = crate::kernel::MmId::from_raw_u64(1).unwrap();
         assert!(matches!(

@@ -157,6 +157,7 @@ fn process_with_population(population: usize) -> Process {
                 end: start + 2 * PAGE,
                 file_page_offset: index,
                 path: format!("/usr/lib/libfixture{index}.so"),
+                file_identity: None,
             });
         }
     }
