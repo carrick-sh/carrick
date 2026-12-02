@@ -957,3 +957,128 @@ fn production_ring_static_fixture_probe() {
     assert!(run.failure.is_none(), "{}", run.summary());
     assert!(run.exit.is_some(), "{}", run.summary());
 }
+
+/// Production x86_64 CPL0 `signal_irq_return` preemption witness (#3390):
+/// drives the real compiled CPL0 image through a blocking pipe `read()` woken
+/// by `tgkill(SIGUSR1)`, injects `TIMER_VECTOR` right at the `iretq` that
+/// resumes the woken leader with the spinning worker queued as a runnable peer,
+/// proves `signal_irq_return` rotates to the peer while preserving
+/// `Handback::Signal`, and verifies the resumed leader restores its saved
+/// frame (`%r13`), runs the `SIGUSR1` handler + `rt_sigreturn`, and replays
+/// `read()` to `-EINTR` (`-4`).
+#[test]
+fn production_cpl0_signal_irq_return_preemption_before_pipe_read_replay_keeps_eintr() {
+    use carrick_sched_core::{Handback, ParkedContextWords, RecordId, SlotId, ZoneTables};
+    use carrick_x86_cpl0_host::cpl0_boot::{Cpl0BootCarrier as _, PRODUCTION_METADATA_GPA};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type SoftCpl0Zone = ZoneTables<ParkedContextWords>;
+
+    let elf = assemble_static_fixture(
+        "irq-preempt-pipe-eintr",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/irq_preempt_pipe_eintr.S"
+        ),
+        &[],
+    );
+    let ticks_per_block =
+        std::num::NonZeroU64::new(carrick_vmm_soft::carrier::SOFT_TSC_HZ / 20_000)
+            .expect("50 us per block");
+    let injected_once = Arc::new(AtomicBool::new(false));
+    let entered_timer_irq = Arc::new(AtomicBool::new(false));
+    let rotated_to_peer = Arc::new(AtomicBool::new(false));
+    let signal_survived_rotation = Arc::new(AtomicBool::new(false));
+    let obs_injected = Arc::clone(&injected_once);
+    let obs_entered_irq = Arc::clone(&entered_timer_irq);
+    let obs_rotated = Arc::clone(&rotated_to_peer);
+    let obs_survived = Arc::clone(&signal_survived_rotation);
+
+    let run = run_with_options(
+        &elf,
+        None,
+        Some((ticks_per_block, 200_000)),
+        Some(Box::new(move |carrier| {
+            let ram = Arc::clone(carrier.custody().ram());
+            let zone_bytes = std::mem::size_of::<SoftCpl0Zone>();
+            let zone_pages = zone_bytes.next_multiple_of(4096);
+            let (_, _, window_len) = ram
+                .slot_windows()
+                .into_iter()
+                .find(|(base, _, _)| *base == PRODUCTION_METADATA_GPA)
+                .expect("production metadata window");
+            let zone_gpa = PRODUCTION_METADATA_GPA + (window_len - zone_pages) as u64;
+            let zone_addr = ram
+                .host_ptr(zone_gpa, zone_bytes)
+                .expect("production CPL0 zone backing") as usize;
+            let slot0 = SlotId::new(0);
+            let mut preempted_leader: Option<RecordId> = None;
+
+            carrier.set_step_irq_injector(Box::new(move |before_cpl, after_cpl, highest_isr| {
+                let _keep_ram_alive = &ram;
+                // SAFETY: `ram` retains the aligned, boot-initialized zone for
+                // this closure's lifetime; the soft vCPU is stopped between blocks.
+                let zone = unsafe { &*(zone_addr as *const SoftCpl0Zone) };
+                if preempted_leader.is_none()
+                    && before_cpl == 0
+                    && after_cpl == 3
+                    && let Some(current) = zone.slot(slot0).current()
+                {
+                    let rec = zone.record(current);
+                    if rec.has_object_operation()
+                        && !rec.service_parked()
+                        && rec.handback() == Some(Handback::Signal)
+                        && zone.runnable_head(slot0).is_some()
+                    {
+                        preempted_leader = Some(current);
+                        obs_injected.store(true, Ordering::Release);
+                        return Some(carrick_x86::interrupts::TIMER_VECTOR);
+                    }
+                } else if let Some(leader) = preempted_leader {
+                    if before_cpl == 3
+                        && after_cpl == 0
+                        && highest_isr == Some(carrick_x86::interrupts::TIMER_VECTOR)
+                    {
+                        obs_entered_irq.store(true, Ordering::Release);
+                    }
+                    if obs_entered_irq.load(Ordering::Acquire)
+                        && !obs_rotated.load(Ordering::Acquire)
+                        && let Some(current) = zone.slot(slot0).current()
+                        && current != leader
+                    {
+                        obs_rotated.store(true, Ordering::Release);
+                        if zone.record(leader).handback() == Some(Handback::Signal) {
+                            obs_survived.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                None
+            }));
+        })),
+    );
+
+    assert!(
+        injected_once.load(Ordering::Acquire),
+        "observer never saw woken leader iretq with Handback::Signal and runnable peer: {}",
+        run.summary()
+    );
+    assert!(
+        entered_timer_irq.load(Ordering::Acquire),
+        "injected TIMER_VECTOR did not enter CPL0 signal_irq_return: {}",
+        run.summary()
+    );
+    assert!(
+        rotated_to_peer.load(Ordering::Acquire),
+        "CPL0 signal_irq_return did not rotate to the runnable peer: {}",
+        run.summary()
+    );
+    assert!(
+        signal_survived_rotation.load(Ordering::Acquire),
+        "CPL0 signal_irq_return preemption overwrote Handback::Signal: {}",
+        run.summary()
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert!(run.stdout.is_empty(), "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
