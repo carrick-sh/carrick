@@ -6,6 +6,13 @@
 # -DBLOCK_PAUSE waits in pause() instead, and -DBLOCK_READ in read(0, ..., 1)
 # on a pipe the test keeps open, so the root is blocked, not spinning, when
 # the signal arrives.
+# -DBLOCK_MASK_READ blocks SIGTERM before read, then unblocks it after the
+# parent supplies a byte: read must not return EINTR for the masked signal.
+# -DBLOCK_RESTART_READ installs SA_RESTART. Its handler returns, so a signal
+# after enrollment must run the handler and then resume the same read.
+# -DBLOCK_NESTED_FAULT_READ enters a non-restarting handler from read. The
+# handler raises SIGILL with RAX=-EINTR before making another syscall; its
+# SA_RESTART SIGILL handler checks the nested frame kept that RAX value.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -13,7 +20,11 @@ _start:
     # struct sigaction: handler, SA_RESTORER (0x04000000), restorer, mask 0.
     lea handler(%rip), %rax
     mov %rax, sa_act(%rip)
+#if defined(BLOCK_RESTART_READ)
+    movq $0x14000000, sa_act+8(%rip)
+#else
     movq $0x04000000, sa_act+8(%rip)
+#endif
     lea restorer(%rip), %rax
     mov %rax, sa_act+16(%rip)
     movq $0, sa_act+24(%rip)
@@ -28,6 +39,32 @@ _start:
     test %rax, %rax
     jnz fail
 
+#if defined(BLOCK_NESTED_FAULT_READ)
+    lea fault_handler(%rip), %rax
+    mov %rax, sa_act(%rip)
+    movq $0x14000000, sa_act+8(%rip)
+    mov $13, %rax                     # rt_sigaction(SIGILL)
+    mov $4, %rdi
+    lea sa_act(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    test %rax, %rax
+    jnz fail
+#endif
+
+#if defined(BLOCK_MASK_READ)
+    # rt_sigprocmask(SIG_BLOCK, {SIGTERM}, NULL, 8)
+    mov $14, %rax
+    xor %rdi, %rdi
+    lea sigterm_mask(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    test %rax, %rax
+    jnz fail
+#endif
+
     # write(1, "R\n", 2): the handler is installed.
     mov $1, %rax
     mov $1, %rdi
@@ -41,7 +78,24 @@ spin:
 #if defined(BLOCK_PAUSE)
     mov $34, %rax                         # pause()
     syscall
-#elif defined(BLOCK_READ)
+#elif defined(BLOCK_RESTART_READ)
+    xor %rax, %rax                        # read(0, byte, 1)
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    cmp $1, %rax                          # EINTR is a failed restart
+    jne fail
+    mov $1, %rax                          # write(1, "D\n", 2)
+    mov $1, %rdi
+    lea msg_d(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+    xor %rdi, %rdi
+    jmp exit
+#elif defined(BLOCK_READ) || defined(BLOCK_NESTED_FAULT_READ)
     xor %rax, %rax                        # read(0, byte, 1)
     xor %rdi, %rdi
     lea byte(%rip), %rsi
@@ -49,6 +103,21 @@ spin:
     syscall
     test %rax, %rax
     jz fail                               # EOF: the pipe closed early
+#elif defined(BLOCK_MASK_READ)
+    xor %rax, %rax                        # read(0, byte, 1)
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    cmp $1, %rax                          # a masked SIGTERM cannot interrupt
+    jne fail
+    mov $14, %rax                         # rt_sigprocmask(SIG_UNBLOCK)
+    mov $1, %rdi
+    lea sigterm_mask(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    jmp fail                              # pending SIGTERM must run handler
 #else
     # getppid(): a call carrick serves in ring.
     mov $110, %rax
@@ -57,12 +126,36 @@ spin:
     jmp spin
 
 handler:
+#if defined(BLOCK_NESTED_FAULT_READ)
+    mov $-4, %rax                     # no syscall before the nested fault
+    ud2                               # synchronously deliver SIGILL
+    jmp fail
+#else
     # write(1, "T\n", 2), then exit_group(0) from the handler.
     mov $1, %rax
     mov $1, %rdi
     lea msg_t(%rip), %rsi
     mov $2, %rdx
     syscall
+#if defined(BLOCK_RESTART_READ)
+    ret
+#else
+    xor %rdi, %rdi
+    jmp exit
+#endif
+#endif
+
+fault_handler:
+    # ucontext.uc_mcontext.rax = 40 + 13*8 = 144 (x86 Linux ABI).
+    cmpq $-4, 144(%rdx)
+    jne fail
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_n(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
     xor %rdi, %rdi
     jmp exit
 
@@ -80,6 +173,9 @@ exit:
 .data
 msg_r: .ascii "R\n"
 msg_t: .ascii "T\n"
+msg_d: .ascii "D\n"
+msg_n: .ascii "N\n"
+sigterm_mask: .quad 0x4000
 .bss
 .align 8
 sa_act: .skip 32

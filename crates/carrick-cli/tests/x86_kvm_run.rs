@@ -6094,16 +6094,47 @@ fn signal_once_ready(
     signal_sequence_once_ready(command, ready, |pid| pid, &[signal], deadline)
 }
 
+fn signal_once_ready_after(
+    command: std::process::Command,
+    ready: &[u8],
+    signal: i32,
+    deadline: Duration,
+    before_signal: impl FnOnce(),
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    signal_sequence_once_ready_with(
+        command,
+        ready,
+        |pid| pid,
+        &[signal],
+        deadline,
+        before_signal,
+    )
+}
+
 /// Spawn `command`, wait for `ready` on its stdout, then send each of
 /// `signals` in order to `target(child pid)` and wait up to `deadline`.
 fn signal_sequence_once_ready(
-    mut command: std::process::Command,
+    command: std::process::Command,
     ready: &[u8],
     target: impl Fn(i32) -> i32,
     signals: &[i32],
     deadline: Duration,
 ) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
-    let mut child = command.spawn().expect("spawn the signalled run");
+    signal_sequence_once_ready_with(command, ready, target, signals, deadline, || {})
+}
+
+fn signal_sequence_once_ready_with(
+    mut command: std::process::Command,
+    ready: &[u8],
+    target: impl Fn(i32) -> i32,
+    signals: &[i32],
+    deadline: Duration,
+    before_signal: impl FnOnce(),
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    let mut child = ReapChild(command.spawn().expect("spawn the signalled run"));
+    // wait-timeout drops Child.stdin before waiting. Keep the writer alive so
+    // BLOCK_READ can be ended by the signal instead of an accidental EOF.
+    let _held_stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -6134,6 +6165,7 @@ fn signal_sequence_once_ready(
     };
     let pid = child.id() as i32;
     let status = if shown {
+        before_signal();
         let to = target(pid);
         for &signal in signals {
             // SAFETY: `to` is this test's live, unreaped child or that
@@ -6153,6 +6185,260 @@ fn signal_sequence_once_ready(
     out_reader.join().unwrap();
     out.extend(received.try_iter().flatten());
     (status, out, err_reader.join().unwrap())
+}
+
+fn wait_for_kvm_host_wait(run_id: &str) {
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let capture_dir = tempfile::tempdir().expect("capture wait enrollment");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let capture = Command::new(&cli)
+            .timeout(Duration::from_secs(2))
+            .args(["debug", "capture", "--run-id", run_id, "--output-dir"])
+            .arg(capture_dir.path())
+            .output()
+            .expect("capture KVM wait state");
+        if capture.status.success() {
+            let snapshot: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(capture_dir.path().join("post-mortem.json"))
+                    .expect("read KVM wait capture"),
+            )
+            .expect("parse KVM wait capture");
+            let tasks = snapshot["degraded_kernel"]["tasks"].as_array();
+            let root = tasks.and_then(|tasks| {
+                tasks.iter().find(|task| {
+                    task["diagnostic_name"] == "cpl0-prepared-launch" && task["lifecycle"] == "live"
+                })
+            });
+            let thread = root.and_then(|task| {
+                task["threads"].as_array().and_then(|threads| {
+                    threads.iter().find(|thread| {
+                        thread["key"]["tid"] == task["key"]["id"]
+                            && thread["execution"].as_str().is_some_and(|state| {
+                                state.contains("reason: HostWait, continuation: Some(")
+                                    && state.contains("task_state=true continuation=true")
+                            })
+                    })
+                })
+            });
+            let settled = thread.is_some_and(|thread| {
+                snapshot["scheduler_aux"]["executor_receipts"]
+                    .as_array()
+                    .is_some_and(|receipts| {
+                        receipts.iter().any(|receipt| {
+                            receipt["event"] == "SettledBlocked"
+                                && receipt["thread"] == thread["key"]
+                        })
+                    })
+            });
+            if settled && snapshot["scheduler_aux"]["scheduler"][0]["waiters"] == 1 {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "KVM root never enrolled a host wait"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal_read_then_complete(
+    mut command: std::process::Command,
+    run_id: Option<&str>,
+    handler_before_byte: bool,
+) {
+    struct RunReaper(Option<String>);
+    impl Drop for RunReaper {
+        fn drop(&mut self) {
+            if let Some(run_id) = &self.0 {
+                let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/sudo/kill.sh");
+                let _ = Command::new(script).arg(run_id).output();
+            }
+        }
+    }
+    let _reaper = RunReaper(run_id.map(str::to_owned));
+    let mut child = ReapChild(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn masked-signal read"),
+    );
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut marker = [0; 2];
+    assert!(poll_readable(stdout.as_raw_fd(), 5_000), "ready marker");
+    stdout.read_exact(&mut marker).expect("read ready marker");
+    assert_eq!(&marker, b"R\n");
+    if let Some(run_id) = run_id {
+        wait_for_kvm_host_wait(run_id);
+    }
+    // SAFETY: this test owns the live unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    if handler_before_byte {
+        assert!(
+            poll_readable(stdout.as_raw_fd(), 5_000),
+            "restart handler marker"
+        );
+        let mut handler = [0; 2];
+        stdout
+            .read_exact(&mut handler)
+            .expect("read handler marker");
+        assert_eq!(&handler, b"T\n");
+    } else {
+        assert!(
+            !poll_readable(stdout.as_raw_fd(), 200),
+            "masked SIGTERM must leave read and stdout parked"
+        );
+    }
+    assert!(child.try_wait().expect("check masked reader").is_none());
+    let mut writer = child.stdin.take().expect("held read pipe");
+    writer.write_all(b"X").expect("complete read");
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("wait for pending handler");
+    if status.is_none() {
+        // SAFETY: the test owns this child and must bound a failed witness.
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    }
+    let status = child.wait().expect("reap masked reader");
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).expect("read handler marker");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut stderr)
+        .expect("read carrier stderr");
+    let expected = if handler_before_byte {
+        &b"D\n"[..]
+    } else {
+        &b"T\n"[..]
+    };
+    assert_eq!(
+        (status.code(), rest.as_slice()),
+        (Some(0), expected),
+        "read signal completion run_id={run_id:?}; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("masked-host-term-read");
+    compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_MASK_READ"]);
+    let mut native = std::process::Command::new(&elf);
+    native.process_group(0);
+    signal_read_then_complete(native, None, false);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "masked-host-term-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command.process_group(0);
+    signal_read_then_complete(command, Some(&run_id), false);
+}
+
+#[test]
+fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("restart-host-term-read");
+    compile_assembly_with_flags(
+        "x86_signal_host_term_ring.S",
+        &elf,
+        &["-DBLOCK_RESTART_READ"],
+    );
+    let mut native = std::process::Command::new(&elf);
+    native.process_group(0);
+    signal_read_then_complete(native, None, true);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "restart-host-term-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command.process_group(0);
+    signal_read_then_complete(command, Some(&run_id), true);
+}
+
+/// A non-restarting read handler raises SIGILL before another syscall can
+/// clear its interrupted-call marker. The nested SA_RESTART signal must keep
+/// the handler's RAX=-EINTR in its saved ucontext on both native Linux and KVM.
+#[test]
+fn mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("nested-fault-read");
+    compile_assembly_with_flags(
+        "x86_signal_host_term_ring.S",
+        &elf,
+        &["-DBLOCK_NESTED_FAULT_READ"],
+    );
+    let mut native = std::process::Command::new(&elf);
+    native
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (status, stdout, stderr) =
+        signal_once_ready(native, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+    assert_eq!(
+        (status.and_then(|status| status.code()), stdout.as_slice()),
+        (Some(0), &b"R\nN\n"[..]),
+        "native stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "nested-fault-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (status, stdout, stderr) = signal_once_ready_after(
+        command,
+        b"R\n",
+        libc::SIGTERM,
+        Duration::from_secs(5),
+        || wait_for_kvm_host_wait(&run_id),
+    );
+    assert_eq!(
+        (status.and_then(|status| status.code()), stdout.as_slice()),
+        (Some(0), &b"R\nN\n"[..]),
+        "KVM run_id={run_id}; stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
 /// #3258: a signal the host sends a process whose thread stays in system
@@ -6208,8 +6494,17 @@ fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
             run_dir.path(),
         );
         command.stdin(stdin());
-        let (status, stdout, stderr) =
-            signal_once_ready(command, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+        let (status, stdout, stderr) = signal_once_ready_after(
+            command,
+            b"R\n",
+            libc::SIGTERM,
+            Duration::from_secs(5),
+            || {
+                if block == "BLOCK_READ" {
+                    wait_for_kvm_host_wait(&run_id);
+                }
+            },
+        );
         assert_eq!(
             (status.and_then(|s| s.code()), stdout.as_slice()),
             (Some(0), &b"R\nT\n"[..]),
