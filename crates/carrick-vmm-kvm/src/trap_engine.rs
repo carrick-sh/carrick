@@ -43,7 +43,9 @@ mod execve_tests {
     //! via its public API (accessors + the `*_for_test` setters) rather than the
     //! private fields the old hand-rolled engine exposed.
     use carrick_aarch64::Aarch64Vcpu;
-    use carrick_hal::{HostAliasBacking, HostAliasSharing, Reg, RegAccess, SyscallTrap};
+    use carrick_hal::{
+        GuestVmBackend as _, HostAliasBacking, HostAliasSharing, Reg, RegAccess, SyscallTrap,
+    };
     use carrick_mem::memory::{AddressSpace, LINUX_EL1_VECTORS_BASE, LINUX_PAGE_TABLES_BASE};
     use std::os::fd::FromRawFd;
 
@@ -65,6 +67,51 @@ mod execve_tests {
     fn engine_for(bytes: &[u8]) -> KvmTrapEngine {
         let image = AddressSpace::load_elf_bytes(bytes).expect("load test ELF");
         new_kvm_trap_engine(&image).expect("bring up test engine")
+    }
+
+    #[test]
+    fn kvm_el1_boot_and_exec_keep_the_carrier_record() {
+        if !kvm_available() {
+            eprintln!("SKIP kvm_el1_boot_and_exec_keep_the_carrier_record: no /dev/kvm");
+            return;
+        }
+        let image = AddressSpace::load_elf_bytes(INITIAL_ELF)
+            .expect("load initial ELF")
+            .with_el1_region()
+            .expect("install EL1 image");
+        let mut engine = new_kvm_trap_engine(&image).expect("production KVM EL1 boot");
+        let facts = |engine: &KvmTrapEngine| {
+            let ptr = engine
+                .backend()
+                .host_ptr(
+                    carrick_el1_abi::EL1_ZONE_BASE,
+                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+                )
+                .expect("retained EL1 zone");
+            // SAFETY: this test owns the stopped VM's aligned EL1 zone.
+            unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+                .carrier_capabilities()
+                .expect("carrier facts before guest entry")
+        };
+        let before = facts(&engine);
+        assert_eq!(
+            before.executors(),
+            carrick_el1_abi::ThreadExecutors::Siblings
+        );
+        let successor = AddressSpace::load_elf_bytes(TARGET_ELF)
+            .expect("load successor ELF")
+            .with_el1_region()
+            .expect("install successor EL1 image");
+        engine.execve_into(&successor).expect("production KVM exec");
+        assert_eq!(
+            facts(&engine),
+            before,
+            "exec preserves immutable carrier facts"
+        );
+        engine
+            .next_syscall()
+            .expect("successor guest entry")
+            .expect("successor syscall");
     }
 
     /// Like `engine_for`, but gives the guest a real Linux initial stack (8 MiB at
