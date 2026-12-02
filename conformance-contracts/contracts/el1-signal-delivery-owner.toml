@@ -137,7 +137,8 @@ vm_free = [
 ]
 
 embed = [
-  "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN, BLOCK_PAUSE, and held-stdin BLOCK_READ after guest readiness; six-way loaded population checks prompt completion)",
+  "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN and BLOCK_PAUSE in KVM_RUN, and held-stdin BLOCK_READ only after a live debug capture observes its enrolled HostWait continuation; six-way loaded population checks prompt completion)",
+  "carrick-cli::x86_kvm_run::mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending (production KVM carrier and native Linux: block SIGTERM, capture the enrolled read, send the host signal, verify read remains blocked, then complete read and unblock to deliver the pending handler)",
   "carrick-conformance-next::probes_shard_0::m5_el0_nested_altstack_and_fault_frame_bindings",
   "carrick-embed::el1_sched::el1_sched_pstate_seen_by_the_guest_is_unchanged",
 ]

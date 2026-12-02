@@ -6094,14 +6094,42 @@ fn signal_once_ready(
     signal_sequence_once_ready(command, ready, |pid| pid, &[signal], deadline)
 }
 
+fn signal_once_ready_after(
+    command: std::process::Command,
+    ready: &[u8],
+    signal: i32,
+    deadline: Duration,
+    before_signal: impl FnOnce(),
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    signal_sequence_once_ready_with(
+        command,
+        ready,
+        |pid| pid,
+        &[signal],
+        deadline,
+        before_signal,
+    )
+}
+
 /// Spawn `command`, wait for `ready` on its stdout, then send each of
 /// `signals` in order to `target(child pid)` and wait up to `deadline`.
 fn signal_sequence_once_ready(
+    command: std::process::Command,
+    ready: &[u8],
+    target: impl Fn(i32) -> i32,
+    signals: &[i32],
+    deadline: Duration,
+) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
+    signal_sequence_once_ready_with(command, ready, target, signals, deadline, || {})
+}
+
+fn signal_sequence_once_ready_with(
     mut command: std::process::Command,
     ready: &[u8],
     target: impl Fn(i32) -> i32,
     signals: &[i32],
     deadline: Duration,
+    before_signal: impl FnOnce(),
 ) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
     let mut child = command.spawn().expect("spawn the signalled run");
     // wait-timeout drops Child.stdin before waiting. Keep the writer alive so
@@ -6137,6 +6165,7 @@ fn signal_sequence_once_ready(
     };
     let pid = child.id() as i32;
     let status = if shown {
+        before_signal();
         let to = target(pid);
         for &signal in signals {
             // SAFETY: `to` is this test's live, unreaped child or that
@@ -6156,6 +6185,122 @@ fn signal_sequence_once_ready(
     out_reader.join().unwrap();
     out.extend(received.try_iter().flatten());
     (status, out, err_reader.join().unwrap())
+}
+
+fn wait_for_kvm_host_wait(run_id: &str) {
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let capture_dir = tempfile::tempdir().expect("capture wait enrollment");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let capture = Command::new(&cli)
+            .timeout(Duration::from_secs(2))
+            .args(["debug", "capture", "--run-id", run_id, "--output-dir"])
+            .arg(capture_dir.path())
+            .output()
+            .expect("capture KVM wait state");
+        if capture.status.success() {
+            let snapshot = std::fs::read_to_string(capture_dir.path().join("post-mortem.json"))
+                .expect("read KVM wait capture");
+            if snapshot.contains("reason: HostWait, continuation: Some(") {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "KVM root never enrolled a host wait"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn masked_signal_stays_pending_until_read_completes(
+    mut command: std::process::Command,
+    run_id: Option<&str>,
+) {
+    struct RunReaper(Option<String>);
+    impl Drop for RunReaper {
+        fn drop(&mut self) {
+            if let Some(run_id) = &self.0 {
+                let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/sudo/kill.sh");
+                let _ = Command::new(script).arg(run_id).output();
+            }
+        }
+    }
+    let _reaper = RunReaper(run_id.map(str::to_owned));
+    let mut child = ReapChild(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn masked-signal read"),
+    );
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut marker = [0; 2];
+    assert!(poll_readable(stdout.as_raw_fd(), 5_000), "ready marker");
+    stdout.read_exact(&mut marker).expect("read ready marker");
+    assert_eq!(&marker, b"R\n");
+    if let Some(run_id) = run_id {
+        wait_for_kvm_host_wait(run_id);
+    }
+    // SAFETY: this test owns the live unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(
+        !poll_readable(stdout.as_raw_fd(), 200),
+        "masked SIGTERM must leave read and stdout parked"
+    );
+    assert!(child.try_wait().expect("check masked reader").is_none());
+    let mut writer = child.stdin.take().expect("held read pipe");
+    writer.write_all(b"X").expect("complete read");
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("wait for pending handler");
+    if status.is_none() {
+        // SAFETY: the test owns this child and must bound a failed witness.
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    }
+    let status = child.wait().expect("reap masked reader");
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).expect("read handler marker");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut stderr)
+        .expect("read carrier stderr");
+    assert_eq!(
+        (status.code(), rest.as_slice()),
+        (Some(0), &b"T\n"[..]),
+        "masked signal must run only after read completes; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("masked-host-term-read");
+    compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_MASK_READ"]);
+    let mut native = std::process::Command::new(&elf);
+    native.process_group(0);
+    masked_signal_stays_pending_until_read_completes(native, None);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "masked-host-term-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command.process_group(0);
+    masked_signal_stays_pending_until_read_completes(command, Some(&run_id));
 }
 
 /// #3258: a signal the host sends a process whose thread stays in system
@@ -6211,8 +6356,17 @@ fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
             run_dir.path(),
         );
         command.stdin(stdin());
-        let (status, stdout, stderr) =
-            signal_once_ready(command, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+        let (status, stdout, stderr) = signal_once_ready_after(
+            command,
+            b"R\n",
+            libc::SIGTERM,
+            Duration::from_secs(5),
+            || {
+                if block == "BLOCK_READ" {
+                    wait_for_kvm_host_wait(&run_id);
+                }
+            },
+        );
         assert_eq!(
             (status.and_then(|s| s.code()), stdout.as_slice()),
             (Some(0), &b"R\nT\n"[..]),

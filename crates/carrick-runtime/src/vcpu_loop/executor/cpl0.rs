@@ -60,7 +60,7 @@ use super::{
     TaskBindingDirectory, TaskBindingResolver, TaskLoadIdentity,
 };
 
-use super::super::signal_ingress_producer::{HostIngressTarget, HostSignalIngressProducer};
+use super::super::signal_ingress_producer::HostSignalIngressProducer;
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
@@ -1270,12 +1270,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .physical
             .loaded_ring_owner_control(task)?
             .and_then(|owner| {
-                HostIngressTarget::for_ring_owner(
+                super::super::signal_ingress_producer::cpl0_host_ingress_target(
                     &context,
-                    super::super::signal_ingress_producer::retained_ring_owner_control(
-                        owner,
-                        loaded_generation,
-                    ),
+                    owner,
+                    loaded_generation,
                 )
             });
         if target.is_some()
@@ -1467,6 +1465,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         M::disarm_run_kick(&self.idle_kick);
         let stopped = stopped
             .map_err(|error| TrapError::Hypervisor(format!("KVM stopped run boundary: {error}")))?;
+        // The guest may have changed its mask or dispositions during this run.
+        // A forwarded wait enrolls after this boundary, so its host readiness
+        // mirror must reflect the retained native owner before enrollment.
+        if let Some(owner) = self.physical.loaded_ring_owner_control(task)? {
+            let _ = super::super::signal_ingress_producer::cpl0_host_ingress_target(
+                &context,
+                owner,
+                loaded_generation,
+            );
+        }
         #[cfg(feature = "kvm-pool-test-control")]
         if let Some(armed) = armed_off_root {
             self.observe_off_root_kick(task, armed, &stopped)?;

@@ -4725,7 +4725,8 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
 /// The ring owner's own control slot for the task loaded on a production CPU,
 /// with the execution binding its `CurrentTask` published. Only
 /// [`ProductionCpuLease::loaded_ring_owner_control`] constructs it, after
-/// authenticating the address against retained supervisor storage.
+/// authenticating the address and native binding against retained supervisor
+/// storage and the exact live scheduler-record incarnation.
 #[derive(::core::clone::Clone, ::core::marker::Copy)]
 pub struct LoadedRingOwnerControl<'a> {
     binding: carrick_el1_abi::ExecutionBinding,
@@ -4944,8 +4945,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// `CurrentTask` can name a fork child or a successor MM that the host
     /// has not registered (or has retired) while the lease's root binding is
     /// loaded. That is "no ring owner at this boundary", never a fatal: the
-    /// control is authenticated only through the loaded binding's own live,
-    /// registered context. A failure after that match is a broken invariant.
+    /// control is authenticated through the loaded binding's live context and
+    /// the exact scheduler record; a stale native generation names no target.
     pub fn loaded_ring_owner_control(
         &self,
         task: carrick_guest_arch::TaskIdentity,
@@ -4983,11 +4984,27 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             size_of::<ThreadControlSlot>(),
             align_of::<ThreadControlSlot>(),
         )? as *const ThreadControlSlot;
-        drop(custody);
         // SAFETY: the complete aligned control is in authenticated retained
         // supervisor storage, which this lease's custody pins through the
         // returned borrow. Every field read through it is atomic.
         let control = unsafe { &*pointer };
+        let Some(record) = control.zone_record() else {
+            return Ok(None);
+        };
+        let zone = anonymous_owner::retained_cow_zone(&custody.ram)?;
+        let member = zone.record(record.id);
+        let identity = member.identity();
+        if member.incarnation() != record.incarnation
+            || !member.is_native_owned()
+            || identity.tid != binding.task.raw()
+            || identity.serial != binding.thread_generation.raw()
+            || identity.mm != binding.mm.raw()
+            || identity.generation != binding.generation.raw()
+            || identity.control_slot != address
+        {
+            return Ok(None);
+        }
+        drop(custody);
         Ok(control
             .native_signal_owner()
             .then_some(LoadedRingOwnerControl { binding, control }))

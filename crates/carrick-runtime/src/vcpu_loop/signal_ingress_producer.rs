@@ -12,11 +12,31 @@ pub(crate) use carrick_kernel::signal_ingress_producer::{
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) fn retained_ring_owner_control<'a>(
     owner: carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
-    loaded_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
 ) -> RingOwnerControl<'a> {
-    let mut binding = owner.binding();
-    binding.generation = carrick_el1_abi::SnapshotGeneration::from_raw(loaded_generation.raw());
-    RingOwnerControl::from_parts(binding, owner.control())
+    RingOwnerControl::from_parts(owner.binding(), owner.control())
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+pub(crate) fn cpl0_host_ingress_target(
+    context: &carrick_kernel::kernel::KernelContext,
+    owner: carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'_>,
+    loaded_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
+) -> Option<HostIngressTarget> {
+    let target = HostIngressTarget::for_retained_ring_owner(
+        context,
+        retained_ring_owner_control(owner),
+        loaded_generation,
+    );
+    if target.is_some() {
+        // The native guest updates retained control while it runs. The host
+        // wait service samples this separate arena slot; copy eligibility at
+        // each stopped boundary before a forwarded wait can enroll.
+        let host_slot = context.thread().control_slot();
+        let _ = host_slot
+            .store_blocked_then_read_pending(owner.control().blocked(), host_slot.pending());
+        host_slot.set_non_interrupting(owner.control().non_interrupting());
+    }
+    target
 }
 
 #[cfg(test)]
