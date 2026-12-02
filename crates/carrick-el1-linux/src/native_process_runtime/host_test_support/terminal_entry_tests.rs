@@ -2556,8 +2556,10 @@ fn closing_before_object_park_retires_member_for<
             handoff: &mut handoff,
             frame: core::marker::PhantomData::<fn(&mut carrick_el1_abi::TrapFrame)>,
         };
-        let mut frame = carrick_el1_abi::TrapFrame::default();
-        frame.elr = 0x401004;
+        let mut frame = carrick_el1_abi::TrapFrame {
+            elr: 0x401004,
+            ..Default::default()
+        };
         // SAFETY: this fixture owns the selected sibling record until park publishes.
         *unsafe { fixture.zone.record(sibling.record.id).ctx_mut() } = sibling_words;
         let served = IpcExecution::park(
