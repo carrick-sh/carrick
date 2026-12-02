@@ -1423,8 +1423,12 @@ fn load_platform_closure(
                     continue;
                 };
                 if !args.iter().all(|arg| cargo_test_arg_is_literal(arg))
-                    || args.contains(&"--no-run")
-                    || args.contains(&"--doc")
+                    || args.iter().any(|arg| {
+                        matches!(
+                            *arg,
+                            "--no-run" | "--doc" | "--help" | "-h" | "--version" | "-V"
+                        )
+                    })
                     || !args.contains(&"--lib")
                     || !args.contains(&"--bins")
                 {
@@ -2874,6 +2878,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("a shell-quoted build-only option runs no Linux tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --help --lib --bins",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("Cargo help mode runs no Linux unit tests");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
