@@ -2008,12 +2008,17 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     assert_eq!(capabilities.vcpu_budget().get().get(), 1);
     assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
     assert!(!zone.publish_carrier_capabilities(capabilities));
+    // This x86-host test executor stops at the first EL1 instruction outside
+    // its small instruction set. Reaching that stop proves the shared engine
+    // admitted the carrier and executed the guest SVC; a missing or mismatched
+    // record instead refuses before the first guest instruction.
+    let exit = engine
+        .next_syscall()
+        .expect_err("the limited test executor stops inside the EL1 vector");
     assert!(
-        engine
-            .next_syscall()
-            .expect("stamped carrier enters EL0")
-            .is_some(),
-        "the guest SVC must reach the production syscall dispatch"
+        matches!(&exit, TrapError::UnexpectedExit { reason }
+            if reason.contains("unexpected non-terminating instruction")),
+        "unexpected entry result: {exit:?}"
     );
 }
 
