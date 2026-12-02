@@ -56,7 +56,10 @@ pub fn alias_ownership_scope(
     }
 }
 
-pub fn rebind_inherited_alias_to_process<O>(
+/// Rescope an inherited row to its new process. This edits a branded row,
+/// so it takes the brand's seal like every other row edit (#3488).
+pub fn rebind_inherited_alias_to_process<O: AliasRowBrand>(
+    _seal: &O::Seal,
     mut alias: AliasBacking<O>,
     mm_root_slot: (u64, u64),
 ) -> AliasBacking<O> {
