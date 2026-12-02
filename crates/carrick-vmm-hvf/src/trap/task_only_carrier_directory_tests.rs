@@ -760,26 +760,29 @@ fn injected_alias_and_directory_failures_rollback_before_visibility() {
 }
 
 fn alias(host: usize, perms: u64) -> AliasBacking {
-    AliasBacking::from_parts(AliasBackingParts {
-        start: 0x7fff_1000_0000,
-        ipa: 0x6fff_1000_0000,
-        host_addr: host,
-        size: 0x1000,
-        physical_ipa: 0x5fff_1000_0000,
-        physical_host_addr: host,
-        physical_size: 0x4000,
-        perms,
-        guest_writable: perms & 2 != 0,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::MmRootSlot {
-            base: 0x4fff_1000_0000,
-            size: 0x4000,
+    AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: 0x7fff_1000_0000,
+            ipa: 0x6fff_1000_0000,
+            host_addr: host,
+            size: 0x1000,
+            physical_ipa: 0x5fff_1000_0000,
+            physical_host_addr: host,
+            physical_size: 0x4000,
+            perms,
+            guest_writable: perms & 2 != 0,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: AliasOwnershipScope::MmRootSlot {
+                base: 0x4fff_1000_0000,
+                size: 0x4000,
+            },
+            inventory_backing: InventoryBackingIdentity::Private(0x41),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 7,
         },
-        inventory_backing: InventoryBackingIdentity::Private(0x41),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 7,
-    })
+    )
 }
 
 /// A first-touch fault must not pay for every extent the process already

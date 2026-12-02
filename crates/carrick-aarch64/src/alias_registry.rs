@@ -106,13 +106,40 @@ pub struct AliasBackingParts {
     pub owner_generation: u64,
 }
 
+/// A carrier's alias-row brand, and the authority to mint rows of it.
+///
+/// A carrier implements this for its own private owner key, with a `Seal`
+/// type that only the carrier can construct: private fields, no `Default`,
+/// no public constructor. [`AliasBacking::from_parts`] and
+/// [`AliasRegistry::update_newest_matching`] demand a `&Self::Seal`, so a
+/// caller generic over the brand holds no way to make one (#3488).
+pub trait AliasRowBrand {
+    /// The carrier-held construction authority for rows of this brand.
+    type Seal;
+}
+
 /// One alias row, branded with its carrier's publication-version owner `O`.
 ///
 /// The brand is the carrier-owned key (#3488): a carrier instantiates its
 /// registry, and so its rows, with its own owner key type, which no other
-/// crate can name. Fields are private, so a row exists only through
-/// [`AliasBacking::from_parts`] under a brand its builder can name, and a
-/// carrier's registry accepts rows of its own brand only.
+/// crate can name. Fields are private and there are no setters, so a row
+/// exists only through [`AliasBacking::from_parts`], which takes the
+/// brand's [`AliasRowBrand::Seal`]; a carrier's registry accepts rows of
+/// its own brand only.
+///
+/// A carrier that owns its brand builds rows with its seal:
+///
+/// ```
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasBackingParts, AliasRowBrand};
+/// struct Key;
+/// struct Seal(());
+/// impl AliasRowBrand for Key {
+///     type Seal = Seal;
+/// }
+/// fn build(parts: AliasBackingParts) -> AliasBacking<Key> {
+///     AliasBacking::from_parts(&Seal(()), parts)
+/// }
+/// ```
 ///
 /// ```compile_fail,E0451
 /// use carrick_aarch64::alias_registry::AliasBacking;
@@ -134,7 +161,54 @@ pub struct AliasBackingParts {
 /// // Outside the carrier, a row of the carrier's brand cannot be named, so
 /// // it cannot be built either.
 /// fn forge(parts: AliasBackingParts) -> AliasBacking<carrier::Key> {
+///     AliasBacking::from_parts(todo!(), parts)
+/// }
+/// ```
+///
+/// Nor can an outside crate edit a row in place: there are no setters.
+///
+/// ```compile_fail,E0599
+/// use carrick_aarch64::alias_registry::AliasBacking;
+/// fn widen<O>(row: &mut AliasBacking<O>) {
+///     row.set_size(usize::MAX);
+/// }
+/// ```
+///
+/// Generic inference does not help a forger either. Without a seal the
+/// constructor does not apply at all:
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasBackingParts, AliasRowBrand};
+/// fn forge<O: AliasRowBrand>(parts: AliasBackingParts) -> AliasBacking<O> {
 ///     AliasBacking::from_parts(parts)
+/// }
+/// ```
+///
+/// and a forger that conjures the seal from a public trait (`Default`
+/// here) fails where inference instantiates it with the carrier's brand,
+/// because the carrier's seal has no public constructor:
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasBackingParts, AliasRowBrand};
+/// mod carrier {
+///     use carrick_aarch64::alias_registry::{AliasBacking, AliasRowBrand};
+///     pub struct Key(());
+///     pub struct Seal(());
+///     impl AliasRowBrand for Key {
+///         type Seal = Seal;
+///     }
+///     // The carrier accepts rows of its own brand, so a caller's generic
+///     // row infers `O = Key` here without ever naming it.
+///     pub fn accept(_row: AliasBacking<Key>) {}
+/// }
+/// fn forge<O: AliasRowBrand>(parts: AliasBackingParts) -> AliasBacking<O>
+/// where
+///     O::Seal: Default,
+/// {
+///     AliasBacking::from_parts(&O::Seal::default(), parts)
+/// }
+/// fn attack(parts: AliasBackingParts) {
+///     carrier::accept(forge(parts));
 /// }
 /// ```
 pub struct AliasBacking<O> {
@@ -207,9 +281,12 @@ impl<O> ::core::fmt::Debug for AliasBacking<O> {
     }
 }
 
-impl<O> AliasBacking<O> {
-    /// Build a row of brand `O` from its fields.
-    pub fn from_parts(parts: AliasBackingParts) -> Self {
+impl<O: AliasRowBrand> AliasBacking<O> {
+    /// Build a row of brand `O` from its fields. The seal is the
+    /// construction authority: only the carrier that owns `O` can produce
+    /// one, so a caller generic over `O` cannot mint a row of a brand it
+    /// does not own, even where inference picks the brand (#3488).
+    pub fn from_parts(_seal: &O::Seal, parts: AliasBackingParts) -> Self {
         let AliasBackingParts {
             start,
             ipa,
@@ -246,73 +323,13 @@ impl<O> AliasBacking<O> {
             owner: core::marker::PhantomData,
         }
     }
+}
 
-    // Setters edit this value only. A registry hands its rows out read-only
-    // (the one exception, test-support `update_newest_matching`, refuses a
-    // scope change and reindexes), and the brand is unchanged, so no setter
-    // can forge or desync a row.
-    pub fn set_start(&mut self, start: u64) {
-        self.start = start;
-    }
-
-    pub fn set_ipa(&mut self, ipa: u64) {
-        self.ipa = ipa;
-    }
-
-    pub fn set_host_addr(&mut self, host_addr: usize) {
-        self.host_addr = host_addr;
-    }
-
-    pub fn set_size(&mut self, size: usize) {
-        self.size = size;
-    }
-
-    pub fn set_physical_ipa(&mut self, physical_ipa: u64) {
-        self.physical_ipa = physical_ipa;
-    }
-
-    pub fn set_physical_host_addr(&mut self, physical_host_addr: usize) {
-        self.physical_host_addr = physical_host_addr;
-    }
-
-    pub fn set_physical_size(&mut self, physical_size: usize) {
-        self.physical_size = physical_size;
-    }
-
-    pub fn set_perms(&mut self, perms: u64) {
-        self.perms = perms;
-    }
-
-    pub fn set_guest_writable(&mut self, guest_writable: bool) {
-        self.guest_writable = guest_writable;
-    }
-
-    pub fn set_sharing(&mut self, sharing: GuestMappingSharing) {
-        self.sharing = sharing;
-    }
-
-    pub fn set_ownership_scope(&mut self, ownership_scope: AliasOwnershipScope) {
-        self.ownership_scope = ownership_scope;
-    }
-
-    pub fn set_inventory_backing(&mut self, inventory_backing: InventoryBackingIdentity) {
-        self.inventory_backing = inventory_backing;
-    }
-
-    pub fn set_shared_key_base(
-        &mut self,
-        shared_key_base: Option<carrick_guest_mem::SharedFutexFileIdentity>,
-    ) {
-        self.shared_key_base = shared_key_base;
-    }
-
-    pub fn set_shared_key_offset(&mut self, shared_key_offset: u64) {
-        self.shared_key_offset = shared_key_offset;
-    }
-
-    pub fn set_owner_generation(&mut self, owner_generation: u64) {
-        self.owner_generation = owner_generation;
-    }
+impl<O> AliasBacking<O> {
+    // No setters: the neutral crate never edits a row in place, and a row
+    // of brand `O` is rebuilt only through [`Self::from_parts`] under `O`'s
+    // seal. A carrier's in-place edits go through its own mutation path built
+    // on [`Self::parts`] and the sealed constructor (#3488).
 
     /// This row's fields, as a plain value.
     pub fn parts(&self) -> AliasBackingParts {
@@ -2239,11 +2256,18 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// [`Self::newest_matching`]; a row is located by (scope, position)
     /// rather than by sequence because a split row's fragments share their
     /// parent's sequence.
+    ///
+    /// The seal is the brand's mutation authority: a row handed out `&mut`
+    /// is one only its carrier may rewrite (#3488).
     pub fn update_newest_matching(
         &mut self,
+        _seal: &O::Seal,
         mut matches: impl FnMut(&AliasBacking<O>) -> bool,
         update: impl FnOnce(&mut AliasBacking<O>),
-    ) -> bool {
+    ) -> bool
+    where
+        O: AliasRowBrand,
+    {
         let mut best: Option<(AliasOwnershipScope, usize, u64)> = None;
         for (scope, bucket) in &self.by_scope {
             for (position, (seq, alias)) in bucket.rows.iter().enumerate() {
@@ -3155,6 +3179,13 @@ pub fn alias_rows_moved() -> u64 {
 mod alias_differential_tests {
     use super::*;
 
+    // The test brand's seal: this module is the only place that mints one.
+    pub struct TestAliasRowSeal(());
+
+    impl AliasRowBrand for u64 {
+        type Seal = TestAliasRowSeal;
+    }
+
     struct SimpleRng(u64);
     impl SimpleRng {
         fn new(seed: u64) -> Self {
@@ -3195,23 +3226,26 @@ mod alias_differential_tests {
     }
 
     fn make_alias(va: u64, ipa: u64, size: usize, scope: AliasOwnershipScope) -> AliasBacking<u64> {
-        AliasBacking::from_parts(AliasBackingParts {
-            start: va,
-            ipa,
-            host_addr: 0x4000_0000 + (va as usize),
-            size,
-            physical_ipa: ipa,
-            physical_host_addr: 0x4000_0000 + (ipa as usize),
-            physical_size: size,
-            perms: 3,
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: scope,
-            inventory_backing: InventoryBackingIdentity::Private(1),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: 1,
-        })
+        AliasBacking::from_parts(
+            &TestAliasRowSeal(()),
+            AliasBackingParts {
+                start: va,
+                ipa,
+                host_addr: 0x4000_0000 + (va as usize),
+                size,
+                physical_ipa: ipa,
+                physical_host_addr: 0x4000_0000 + (ipa as usize),
+                physical_size: size,
+                perms: 3,
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: scope,
+                inventory_backing: InventoryBackingIdentity::Private(1),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 1,
+            },
+        )
     }
 
     #[test]

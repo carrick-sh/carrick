@@ -106,23 +106,26 @@ fn alias(
     physical_size: u64,
     scope: AliasOwnershipScope,
 ) -> AliasBacking {
-    AliasBacking::from_parts(AliasBackingParts {
-        start: va,
-        ipa,
-        host_addr: 0x1_0000_0000 + ipa as usize,
-        size: size as usize,
-        physical_ipa,
-        physical_host_addr: 0x1_0000_0000 + physical_ipa as usize,
-        physical_size: physical_size as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: scope,
-        inventory_backing: InventoryBackingIdentity::Private(1),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 0,
-    })
+    AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: va,
+            ipa,
+            host_addr: 0x1_0000_0000 + ipa as usize,
+            size: size as usize,
+            physical_ipa,
+            physical_host_addr: 0x1_0000_0000 + physical_ipa as usize,
+            physical_size: physical_size as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: scope,
+            inventory_backing: InventoryBackingIdentity::Private(1),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 0,
+        },
+    )
 }
 
 /// The process's live compound, its four 4 KiB fragments (pushed later, so

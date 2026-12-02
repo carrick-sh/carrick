@@ -104,33 +104,39 @@ fn retained_interior_pages_republish_lifetime_edges() {
     let mut row = mapped_region(VA, VA + LEN as u64, ipa);
     row.host_addr = backing.ptr;
     task.mappings.insert(row);
-    let prefix = AliasBacking::from_parts(AliasBackingParts {
-        start: VA,
-        ipa,
-        host_addr: backing.ptr as usize,
-        size: PAGE,
-        physical_ipa: ipa,
-        physical_host_addr: backing.ptr as usize,
-        physical_size: LEN,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::MmRootSlot {
-            base: root.0,
-            size: root.1,
+    let prefix = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: VA,
+            ipa,
+            host_addr: backing.ptr as usize,
+            size: PAGE,
+            physical_ipa: ipa,
+            physical_host_addr: backing.ptr as usize,
+            physical_size: LEN,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: AliasOwnershipScope::MmRootSlot {
+                base: root.0,
+                size: root.1,
+            },
+            inventory_backing: InventoryBackingIdentity::Private(46),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: 0,
         },
-        inventory_backing: InventoryBackingIdentity::Private(46),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: 0,
-    });
+    );
     register_shared_alias(prefix);
-    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-        start: VA + 3 * PAGE as u64,
-        ipa: ipa + 3 * PAGE as u64,
-        host_addr: backing.ptr as usize + 3 * PAGE,
-        ..prefix.parts()
-    }));
+    register_shared_alias(AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: VA + 3 * PAGE as u64,
+            ipa: ipa + 3 * PAGE as u64,
+            host_addr: backing.ptr as usize + 3 * PAGE,
+            ..prefix.parts()
+        },
+    ));
     let mut pt = tables();
     pt.map_aliased(
         VA,

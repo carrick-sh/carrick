@@ -3585,27 +3585,30 @@ fn finish_foreign_cow_publication(
         }
     }
     let semantic_host = unsafe { new_host_ptr.add(old_offset as usize) };
-    let alias = AliasBacking::from_parts(AliasBackingParts {
-        start: span.va,
-        ipa: new_ipa,
-        host_addr: semantic_host as usize,
-        size: span.len,
-        physical_ipa: new_physical_ipa,
-        physical_host_addr: new_host_ptr as usize,
-        physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
-        guest_writable: source_guest_writable,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: alias_ownership_scope(
-            GuestMappingSharing::Private,
-            runtime.mm_root_slot,
-            runtime.container_root,
-        ),
-        inventory_backing: backing,
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation,
-    });
+    let alias = AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: span.va,
+            ipa: new_ipa,
+            host_addr: semantic_host as usize,
+            size: span.len,
+            physical_ipa: new_physical_ipa,
+            physical_host_addr: new_host_ptr as usize,
+            physical_size: CowArmedRanges::COMPOUND_SIZE as usize,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(stage2_perms),
+            guest_writable: source_guest_writable,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: alias_ownership_scope(
+                GuestMappingSharing::Private,
+                runtime.mm_root_slot,
+                runtime.container_root,
+            ),
+            inventory_backing: backing,
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation,
+        },
+    );
     register_shared_alias(alias);
     record_cow_alias_lifecycle(
         CowDiagnosticLifecycleKind::AliasPublished,
@@ -4697,29 +4700,32 @@ pub mod foreign_cow_test_support {
                 ..CarrierForeignMmTransport::new()
             };
             transport.register(snapshot, &state);
-            register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-                start: shape.data_va,
-                ipa: data_key.0,
-                host_addr: data_host,
-                size: shape.data_len as usize,
-                physical_ipa: data_key.0,
-                physical_host_addr: data_host,
-                physical_size: shape.data_len as usize,
-                perms: carrick_aarch64::stage2::stage2_perms_bits(
-                    carrick_hal::MemPerms::ReadWriteExec,
-                ),
-                guest_writable: true,
-                sharing: GuestMappingSharing::Private,
-                ownership_scope: alias_ownership_scope(
-                    GuestMappingSharing::Private,
-                    Some(root_key),
-                    ContainerRootToken::ROOT,
-                ),
-                inventory_backing: data_backing,
-                shared_key_base: None,
-                shared_key_offset: 0,
-                owner_generation: data_generation,
-            }));
+            register_shared_alias(AliasBacking::from_parts(
+                &HVF_ALIAS_ROW_SEAL,
+                AliasBackingParts {
+                    start: shape.data_va,
+                    ipa: data_key.0,
+                    host_addr: data_host,
+                    size: shape.data_len as usize,
+                    physical_ipa: data_key.0,
+                    physical_host_addr: data_host,
+                    physical_size: shape.data_len as usize,
+                    perms: carrick_aarch64::stage2::stage2_perms_bits(
+                        carrick_hal::MemPerms::ReadWriteExec,
+                    ),
+                    guest_writable: true,
+                    sharing: GuestMappingSharing::Private,
+                    ownership_scope: alias_ownership_scope(
+                        GuestMappingSharing::Private,
+                        Some(root_key),
+                        ContainerRootToken::ROOT,
+                    ),
+                    inventory_backing: data_backing,
+                    shared_key_base: None,
+                    shared_key_offset: 0,
+                    owner_generation: data_generation,
+                },
+            ));
             state
                 .cow_armed
                 .lock()
@@ -4966,17 +4972,25 @@ pub mod foreign_cow_test_support {
             let data_key = self.original_extents[1];
             let mut aliases = alias_registry().lock();
             let updated = aliases.update_newest_matching(
+                &HVF_ALIAS_ROW_SEAL,
                 |alias| {
                     alias.start() == self.data_va
                         && (alias.physical_ipa(), alias.physical_size() as u64) == data_key
                 },
                 |alias| {
-                    alias.set_guest_writable(writable);
-                    alias.set_perms(carrick_aarch64::stage2::stage2_perms_bits(if writable {
+                    let perms = carrick_aarch64::stage2::stage2_perms_bits(if writable {
                         carrick_hal::MemPerms::ReadWriteExec
                     } else {
                         carrick_hal::MemPerms::ReadExec
-                    }));
+                    });
+                    *alias = AliasBacking::from_parts(
+                        &HVF_ALIAS_ROW_SEAL,
+                        AliasBackingParts {
+                            guest_writable: writable,
+                            perms,
+                            ..alias.parts()
+                        },
+                    );
                 },
             );
             if !updated {

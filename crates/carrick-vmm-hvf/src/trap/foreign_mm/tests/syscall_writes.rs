@@ -280,27 +280,30 @@ fn native_code_content_syscall_alias_fallback_revokes_original_instruction_read(
         )
         .unwrap();
     authority.set_manager(tables);
-    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
-        start: alias_va,
-        ipa: key.0,
-        host_addr: owner.ptr() as usize,
-        size: OWNER_LEN,
-        physical_ipa: key.0,
-        physical_host_addr: owner.ptr() as usize,
-        physical_size: OWNER_LEN,
-        perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
-        guest_writable: true,
-        sharing: GuestMappingSharing::Private,
-        ownership_scope: alias_ownership_scope(
-            GuestMappingSharing::Private,
-            fixture.task.mm_root_slot,
-            fixture.task.container_root,
-        ),
-        inventory_backing: InventoryBackingIdentity::Private(2010),
-        shared_key_base: None,
-        shared_key_offset: 0,
-        owner_generation: owner.generation(),
-    }));
+    register_shared_alias(AliasBacking::from_parts(
+        &HVF_ALIAS_ROW_SEAL,
+        AliasBackingParts {
+            start: alias_va,
+            ipa: key.0,
+            host_addr: owner.ptr() as usize,
+            size: OWNER_LEN,
+            physical_ipa: key.0,
+            physical_host_addr: owner.ptr() as usize,
+            physical_size: OWNER_LEN,
+            perms: carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+            guest_writable: true,
+            sharing: GuestMappingSharing::Private,
+            ownership_scope: alias_ownership_scope(
+                GuestMappingSharing::Private,
+                fixture.task.mm_root_slot,
+                fixture.task.container_root,
+            ),
+            inventory_backing: InventoryBackingIdentity::Private(2010),
+            shared_key_base: None,
+            shared_key_offset: 0,
+            owner_generation: owner.generation(),
+        },
+    ));
     // No task row for the writable alias: production lookup must use the
     // process-scoped registry and still invalidate the original physical page.
     fixture.write_bytes_raw(alias_va, b"new!").unwrap();
