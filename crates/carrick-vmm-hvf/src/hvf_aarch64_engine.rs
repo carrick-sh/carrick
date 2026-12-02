@@ -522,6 +522,40 @@ pub fn bring_up_with_cpu_count(
         carrick_core_abi::carrier_capabilities::VcpuBudget::new(vcpu_budget),
         carrick_guest_arch::CounterFrequency::new(frequency),
     );
+    publish_el1_carrier_capabilities(&state, image, capabilities)?;
+    if image
+        .regions()
+        .iter()
+        .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
+    {
+        let host = state
+            .host_ptr(
+                carrick_el1_abi::EL1_APERTURE_CONTROL_BASE,
+                core::mem::size_of::<carrick_el1_abi::ApertureControl>(),
+            )
+            .ok_or_else(|| {
+                TrapError::Hypervisor("ARM EL1 aperture control is not mapped".into())
+            })?;
+        // SAFETY: the mapped EL1 region owns aligned aperture ABI storage.
+        let aperture = unsafe { &*host.cast::<carrick_el1_abi::ApertureControl>() };
+        crate::hatch::ArmRingFirstHatch::configure_aperture(aperture, image.arm_ring_first());
+    }
+
+    let vmm = HvfAarch64Vmm {
+        state,
+        host_writes: Default::default(),
+    };
+    Ok(Aarch64EngineCore::from_parts(
+        vmm,
+        HvfAarch64Vcpu::staged(staged),
+    ))
+}
+
+fn publish_el1_carrier_capabilities(
+    state: &HvfVmState,
+    image: &AddressSpace,
+    capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
+) -> Result<(), TrapError> {
     if image
         .regions()
         .iter()
@@ -547,27 +581,8 @@ pub fn bring_up_with_cpu_count(
                 ));
             }
         }
-        let host = state
-            .host_ptr(
-                carrick_el1_abi::EL1_APERTURE_CONTROL_BASE,
-                core::mem::size_of::<carrick_el1_abi::ApertureControl>(),
-            )
-            .ok_or_else(|| {
-                TrapError::Hypervisor("ARM EL1 aperture control is not mapped".into())
-            })?;
-        // SAFETY: the mapped EL1 region owns aligned aperture ABI storage.
-        let aperture = unsafe { &*host.cast::<carrick_el1_abi::ApertureControl>() };
-        crate::hatch::ArmRingFirstHatch::configure_aperture(aperture, image.arm_ring_first());
     }
-
-    let vmm = HvfAarch64Vmm {
-        state,
-        host_writes: Default::default(),
-    };
-    Ok(Aarch64EngineCore::from_parts(
-        vmm,
-        HvfAarch64Vcpu::staged(staged),
-    ))
+    Ok(())
 }
 
 // ─── neutral ⟷ HVF VcpuSnapshot ──────────────────────────────────────────────
@@ -2151,12 +2166,40 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         vcpu: &mut Self::Vcpu,
         new_image: &AddressSpace,
     ) -> Result<(), TrapError> {
+        let prior_capabilities = if new_image
+            .regions()
+            .iter()
+            .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
+        {
+            let zone = self
+                .state
+                .host_ptr(
+                    carrick_el1_abi::EL1_ZONE_BASE,
+                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+                )
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
+                })?;
+            // SAFETY: the predecessor's retained EL1 zone is mapped and aligned.
+            Some(
+                unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() }
+                    .carrier_capabilities()
+                    .ok_or_else(|| {
+                        TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         // Tear down + rebuild the VM around the new image, reset the vCPU to "initial
         // process startup" (zeroed GPRs, EL0 trampoline). Clears the alias registry.
         let plan = GuestMappingPlan::from_address_space(new_image)?;
         let live = vcpu.live_mut()?;
         self.state
             .execve_rebuild(&mut live.inner, &mut live.mailbox, &plan)?;
+        if let Some(capabilities) = prior_capabilities {
+            publish_el1_carrier_capabilities(&self.state, new_image, capabilities)?;
+        }
         live.custody = self.state.carrier_vm_custody();
         live.vm_generation = live.custody.setup_generation();
         Ok(())

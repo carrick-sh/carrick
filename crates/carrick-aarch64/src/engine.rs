@@ -5065,6 +5065,9 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
         // path even after it execve's into a different image. The flag is a plain
         // field on `self`, untouched by the remap.
         self.vm.execve_rebuild(self.vcpu.get_mut(), new_image)?;
+        // The successor can have a new retained zone even when the carrier VM
+        // itself survives. Revalidate its published facts before the first run.
+        self.carrier_capabilities_checked = false;
         // Adopt the replacement's MM authority before reserving its aperture.
         // A backend retaining detached predecessor cleanup keeps the old
         // tables and publisher until that exact MM's retirement proof.
