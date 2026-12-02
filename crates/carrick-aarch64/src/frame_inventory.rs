@@ -1593,6 +1593,79 @@ impl PartialEq<usize> for PendingGlobalFrameRetirementTurnReport {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct TestBrand;
+    struct TestSeal(());
+    impl InventoryOwner for TestBrand {
+        type Seal = TestSeal;
+    }
+    const SEAL: TestSeal = TestSeal(());
+
+    /// The sealed queue keeps the moved queue's order and dedup: one entry
+    /// per item, FIFO by sequence, a popped item requeues once, and
+    /// `complete` drops it whether queued or popped. Distinct, high-bit
+    /// keys so a truncating key would collide.
+    #[test]
+    fn sealed_retirement_queue_keeps_fifo_dedup_and_requeue() {
+        let (a, b, c) = (0xdead_0000_0000_0001_u64, 0x8000_0000_0000_0002, 3);
+        let mut queue = PendingGlobalFrameRetirementQueue::<TestBrand, u64>::new(&SEAL);
+        queue.enqueue(&SEAL, a);
+        queue.enqueue(&SEAL, b);
+        queue.enqueue(&SEAL, a);
+        queue.enqueue(&SEAL, c);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.storage_len(&SEAL), 3);
+        assert_eq!(queue.pop_front(&SEAL), Some(a));
+        // A popped item stays known (dedup) but leaves the order.
+        queue.enqueue(&SEAL, a);
+        assert_eq!(queue.storage_len(&SEAL), 2);
+        queue.requeue(&SEAL, a);
+        queue.requeue(&SEAL, b);
+        assert_eq!(queue.storage_len(&SEAL), 3);
+        queue.complete(&SEAL, b);
+        assert_eq!(queue.pop_front(&SEAL), Some(c));
+        assert_eq!(queue.pop_front(&SEAL), Some(a));
+        assert_eq!(queue.pop_front(&SEAL), None);
+        queue.complete(&SEAL, a);
+        queue.complete(&SEAL, c);
+        assert_eq!(queue.len(), 0);
+    }
+
+    /// The sealed constructors build the state the moved `Default` and
+    /// `with_frames` built, share the registry they are given, and the
+    /// sealed wrapper prints exactly the held value's `Debug`.
+    #[test]
+    fn sealed_inventory_starts_as_the_moved_default_and_shares_its_registry() {
+        let parent = SealedFrameInventory::<TestBrand>::new_default(&SEAL);
+        let mut child =
+            SealedFrameInventory::<TestBrand>::with_frames(&SEAL, parent.frames.clone());
+        assert!(!parent.initialized && parent.extents.is_empty());
+        assert!(parent.alias_staged.is_empty() && parent.declined_leases.is_empty());
+        assert!(parent.alias_reservation.is_none() && parent.exec_commits.is_none());
+        child.frames.lock().edit(&SEAL).references.insert(
+            carrick_hal::FrameId::from_kernel_allocation(
+                core::num::NonZeroU64::new(0x8000_0000_0000_0007).unwrap(),
+            ),
+            2,
+        );
+        assert_eq!(parent.frames.lock().references.len(), 1);
+        child.edit(&SEAL).initialized = true;
+        assert!(child.initialized && !parent.initialized);
+        let owner: Stage2Owner<TestBrand> = Sealed::new(
+            &SEAL,
+            InventoryStage2OwnerIdentity {
+                host_addr: 0xffff_8000_0000_1000,
+                generation: 0x8000_0000_0000_0003,
+            },
+        );
+        assert_eq!(
+            format!("{owner:?}"),
+            format!("{:?}", *owner),
+            "the sealed owner prints exactly the held identity"
+        );
+        assert_eq!(owner.into_inner(&SEAL).generation, 0x8000_0000_0000_0003);
+    }
+
     /// A shared-file frame stays published for later mappers, so a retirement
     /// never leaves it a pending Kernel retirement a new mapping could race.
     #[test]
