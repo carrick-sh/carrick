@@ -441,6 +441,9 @@ pub struct Aarch64EngineCore<V: Aarch64Vmm> {
 
     /// Non-aliasing guest-run time awaiting the exact logical-thread charge.
     pending_guest_run_receipt_ns: u64,
+    /// The carrier record is immutable, so one admission check covers every
+    /// subsequent run on this engine instance.
+    carrier_capabilities_checked: bool,
 
     /// `(far, retries)` of the stale stage-1 fault this task keeps retrying.
     /// A genuine sibling race resolves within one or two retries; a fault the
@@ -816,6 +819,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             mm_generation,
             asid_generation,
             pending_guest_run_receipt_ns: 0,
+            carrier_capabilities_checked: false,
             page_tables,
             protections,
             pending_new_mapping: None,
@@ -1432,6 +1436,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             mm_generation: 1,
             asid_generation: 1,
             pending_guest_run_receipt_ns: 0,
+            carrier_capabilities_checked: false,
             page_tables,
             protections,
             pending_new_mapping: None,
@@ -1556,6 +1561,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             mm_generation: 1,
             asid_generation: 1,
             pending_guest_run_receipt_ns: 0,
+            carrier_capabilities_checked: false,
             page_tables,
             protections,
             pending_new_mapping: None,
@@ -2557,10 +2563,11 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         // A newly loaded root reaches EL0 through a bare `eret` trampoline.
         // Refuse an unstamped EL1 carrier before that first instruction; the
         // guest-side entry check also verifies the physical counter on traps.
-        if self
-            .vm
-            .host_ptr(carrick_mem::memory::LINUX_EL1_KERNEL_BASE, 4)
-            .is_some()
+        if !self.carrier_capabilities_checked
+            && self
+                .vm
+                .host_ptr(carrick_mem::memory::LINUX_EL1_KERNEL_BASE, 4)
+                .is_some()
         {
             let zone = self
                 .vm
@@ -2580,6 +2587,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     "carrier capabilities missing before ARM guest entry".into(),
                 ));
             }
+            self.carrier_capabilities_checked = true;
         }
         // One guest run per call. The loop exists ONLY to re-enter the guest when a
         // kick lands mid-syscall-trap (the `Kicked` arm); every other exit returns.
