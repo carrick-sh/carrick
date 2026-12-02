@@ -79,6 +79,7 @@ struct Process {
     mm: u64,
     served: AtomicU64,
     refused: AtomicU64,
+    no_executor: AtomicU64,
 }
 impl Process {
     fn new(mm: u64) -> Self {
@@ -111,6 +112,7 @@ impl Process {
             mm,
             served: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            no_executor: AtomicU64::new(0),
         }
     }
 }
@@ -293,7 +295,11 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
             .then(|| self.process.slots.get(entry.index() + 1))
             .flatten()
     }
-    fn record_decline(&self, _: LifecycleDecline) {}
+    fn record_decline(&self, reason: LifecycleDecline) {
+        if reason == LifecycleDecline::CloneNoExecutor {
+            self.process.no_executor.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     fn has_scheduler(&self) -> bool {
         true
     }
@@ -684,6 +690,7 @@ pub fn x5_clone_on_a_root_only_carrier_is_eagain() {
         let mut turn = Turn::new(&process, x86);
         assert_eq!(turn.syscall(220, args), dispatch::CompletionRoute::Served);
         assert_eq!(turn.context.result(), -11, "x86={x86}: EAGAIN");
+        assert_eq!(process.no_executor.load(Ordering::Relaxed), 1);
         assert_eq!(turn.words, [71, 72], "x86={x86}: no tid output");
         assert_eq!(process.page.live(), 1);
         assert_eq!(
@@ -729,6 +736,7 @@ pub fn x5_clone_on_an_unstamped_carrier_is_eagain() {
             dispatch::CompletionRoute::Served
         );
         assert_eq!(turn.context.result(), -11, "x86={x86}: EAGAIN");
+        assert_eq!(process.no_executor.load(Ordering::Relaxed), 1);
         assert_eq!(turn.words, [71, 72], "x86={x86}: no tid output");
         assert_eq!(process.page.live(), 1);
         assert_eq!(
