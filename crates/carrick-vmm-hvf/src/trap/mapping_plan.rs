@@ -399,7 +399,7 @@ impl HvfVmState {
             let Ok(len) = usize::try_from(span.len) else {
                 continue;
             };
-            if let Some(protections) = self.protections.legacy() {
+            if let Some(protections) = self.protections().legacy() {
                 protections.set_no_write(span.start, len, true);
             }
         }

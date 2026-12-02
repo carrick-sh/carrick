@@ -160,7 +160,7 @@ pub(super) fn prepare(
     }
     let _coordinator = lease
         .state
-        .mutation_coordinator
+        .mutation_coordinator()
         .try_lock_until(deadline)
         .ok_or(Error::TimedOut)?;
     if !authority.snapshot(deadline)?.has_same_contents(snapshot) {
@@ -168,7 +168,7 @@ pub(super) fn prepare(
     }
     if lease
         .state
-        .protections
+        .protections()
         .legacy()
         .is_none_or(|protections| protections.range_no_access(start.raw(), len))
     {
@@ -176,7 +176,7 @@ pub(super) fn prepare(
     }
     let page_tables = lease
         .state
-        .page_tables
+        .page_tables_lock()
         .try_read_until(deadline)
         .ok_or(Error::TimedOut)?;
     let physical = page_tables.try_with_manager_until(
@@ -255,7 +255,7 @@ pub(super) fn prepare(
     Ok(Box::new(ReadWindow {
         custody: Arc::clone(&lease.custody),
         state: Arc::clone(&lease.state),
-        snapshot: CarrierForeignMmSnapshot::capture(snapshot),
+        snapshot: CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot),
         start,
         len,
         physical,
@@ -282,11 +282,11 @@ impl ForeignMmReadWindow for ReadWindow {
     ) -> Result<(), Error> {
         // Kernel-owned windows authenticate full contents only on preparation.
         // Equal non-reusing authority revisions are necessary on each reuse.
-        if self.snapshot.mm != snapshot.mm()
+        if self.snapshot.mm() != snapshot.mm()
             || self.snapshot.binding() != snapshot.binding()
-            || self.snapshot.backend_revision != snapshot.backend_revision()
-            || self.snapshot.vma_revision != snapshot.vma_revision()
-            || self.snapshot.frame_inventory_revision != snapshot.frame_inventory_revision()
+            || self.snapshot.backend_revision() != snapshot.backend_revision()
+            || self.snapshot.vma_revision() != snapshot.vma_revision()
+            || self.snapshot.frame_inventory_revision() != snapshot.frame_inventory_revision()
             || va.raw() < self.start.raw()
             || va
                 .raw()
@@ -297,7 +297,7 @@ impl ForeignMmReadWindow for ReadWindow {
         }
         let _coordinator = self
             .state
-            .mutation_coordinator
+            .mutation_coordinator()
             .try_lock_until(deadline)
             .ok_or(Error::TimedOut)?;
         if !authority.matches_authenticated_snapshot(&self.snapshot, deadline)? {
@@ -305,11 +305,11 @@ impl ForeignMmReadWindow for ReadWindow {
         }
         if self
             .state
-            .identity
+            .identity_lock()
             .try_read_until(deadline)
             .ok_or(Error::TimedOut)?
             .as_ref()
-            != Some(&(self.snapshot.mm, self.snapshot.binding))
+            != Some(&(self.snapshot.mm(), self.snapshot.binding_coords()))
         {
             return Err(Error::MissingBinding);
         }
@@ -343,7 +343,7 @@ impl ForeignMmReadWindow for ReadWindow {
         }
         if self
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_no_access(va.raw(), dst.len()))
         {
@@ -356,7 +356,7 @@ impl ForeignMmReadWindow for ReadWindow {
         let offset = usize::try_from(physical - self.owner_key.0).map_err(|_| Error::OwnerStale)?;
         let page_tables = self
             .state
-            .page_tables
+            .page_tables_lock()
             .try_read_until(deadline)
             .ok_or(Error::TimedOut)?;
         page_tables.try_with_manager_until(

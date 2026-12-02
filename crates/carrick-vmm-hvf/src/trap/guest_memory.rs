@@ -273,7 +273,7 @@ impl HvfVmState {
         address: u64,
         dst: &mut [u8],
     ) -> Result<(), MemoryError> {
-        let authority = self.protections.clone();
+        let authority = self.protections().clone();
         let _legacy = authority.legacy().ok_or_else(|| {
             MemoryError::HostMap("admitted owner MM requires owner-selected user transfer".into())
         })?;
@@ -286,7 +286,7 @@ impl HvfVmState {
         address: u64,
         length: usize,
     ) -> Result<Vec<u8>, MemoryError> {
-        let handle = self.protections.owner().ok_or_else(|| {
+        let handle = self.protections().owner().ok_or_else(|| {
             MemoryError::HostMap("excluded owner read has no admitted owner".into())
         })?;
         if excluded.key() != handle.mm().raw() {
@@ -521,7 +521,7 @@ impl HvfVmState {
         address: u64,
         bytes: &[u8],
     ) -> Result<(), MemoryError> {
-        let authority = self.protections.clone();
+        let authority = self.protections().clone();
         let _legacy = authority.legacy().ok_or_else(|| {
             MemoryError::HostMap("admitted owner MM requires owner-selected user transfer".into())
         })?;
@@ -564,7 +564,7 @@ impl HvfVmState {
     /// to the same backing region and both its GPA and host pointer advance
     /// linearly. Otherwise the caller must use the already-segmented copy path.
     fn contiguous_guest_host_ptr(&self, address: u64, length: usize) -> Option<*mut u8> {
-        let _legacy = self.protections.legacy()?;
+        let _legacy = self.protections().legacy()?;
         let stripped = strip_pointer_tag(address);
         let mut checked = 0usize;
         let mut first: Option<(u64, u64, u64, usize, u64, *mut u8)> = None;
@@ -675,7 +675,7 @@ impl HvfVmState {
         address: u64,
         length: usize,
     ) -> Result<(), MemoryError> {
-        let authority = self.protections.clone();
+        let authority = self.protections().clone();
         let _legacy = authority.legacy().ok_or_else(|| {
             MemoryError::HostMap("admitted owner MM requires owner-selected user transfer".into())
         })?;
@@ -895,7 +895,7 @@ impl HvfVmState {
         address: u64,
         bytes: &[u8],
     ) -> Result<(), MemoryError> {
-        let authority = self.protections.clone();
+        let authority = self.protections().clone();
         let _legacy = authority.legacy().ok_or_else(|| {
             MemoryError::HostMap("admitted owner MM requires owner-selected user transfer".into())
         })?;
@@ -953,7 +953,7 @@ impl HvfVmState {
         require_guest_writable: bool,
         allow_pristine: bool,
     ) -> Result<(), MemoryError> {
-        let authority = self.protections.clone();
+        let authority = self.protections().clone();
         let _legacy = authority.legacy().ok_or_else(|| {
             MemoryError::HostMap("admitted owner MM requires owner-selected user transfer".into())
         })?;
@@ -968,7 +968,7 @@ impl HvfVmState {
             let mapping = if let Some(mapping) = mapping {
                 mapping
             } else if allow_pristine
-                && !self.protections.legacy().is_none_or(|protections| {
+                && !self.protections().legacy().is_none_or(|protections| {
                     protections.range_write_denied(chunk_address, chunk_len)
                 })
             {
@@ -1010,7 +1010,7 @@ impl HvfVmState {
             };
             if require_guest_writable
                 && (!mapping.guest_writable
-                    || self.protections.legacy().is_none_or(|protections| {
+                    || self.protections().legacy().is_none_or(|protections| {
                         protections.range_write_denied(chunk_address, chunk_len)
                     }))
             {
@@ -1043,7 +1043,7 @@ impl HvfVmState {
             6,
             &format!(
                 "no authenticated mapping: allow_pristine={allow_pristine} denied_now={} mapping_now={} pristine_now={}",
-                self.protections.legacy().is_none_or(
+                self.protections().legacy().is_none_or(
                     |protections| protections.range_write_denied(chunk_address, chunk_len)
                 ),
                 self.mapping_for_range(lookup_address, chunk_len).is_some(),

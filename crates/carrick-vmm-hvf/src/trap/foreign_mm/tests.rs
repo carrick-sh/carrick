@@ -885,10 +885,11 @@ fn install_mm_sparse(
             .insert((data_ipa, data_len as u64), 1);
     }
     let asid = NonZeroU16::new(ordinal as u16).expect("nonzero test ASID");
-    let binding = CarrierForeignMmBinding {
-        asid: carrick_hal::ForeignAsid::from_kernel_allocation(asid),
-        stage1_root: Gpa::new(root),
-    };
+    let binding = CarrierForeignMmBinding::new(
+        &HVF_FOREIGN_MM_SEAL,
+        carrick_hal::ForeignAsid::from_kernel_allocation(asid),
+        Gpa::new(root),
+    );
     let snapshot = TestSnapshot {
         mm: nonzero(ordinal),
         asid,
@@ -920,7 +921,7 @@ fn install_mm_sparse(
         deferred
             .reserve_fresh(GuestVa::new(TEST_VA + data_len as u64), vma_len - data_len)
             .unwrap();
-        *state.deferred_anonymous.write() = Some((
+        *state.deferred_anonymous_lock().write() = Some((
             carrick_hal::ForeignMmId::from_kernel_allocation(nonzero(ordinal)),
             deferred,
         ));
@@ -1046,7 +1047,8 @@ fn prepare_foreign_cow(
         carrick_hal::ForeignMmEndpoint::for_carrier(Arc::new(CarrierForeignMmTransport {
             states: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
                 (
-                    CarrierForeignMmSnapshot::capture(&installed.snapshot).binding,
+                    CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &installed.snapshot)
+                        .binding_coords(),
                     Arc::downgrade(&installed.state),
                 ),
             ]))),
@@ -1289,7 +1291,7 @@ impl carrick_hal::ForeignMmInvalidator for LendingInvalidator {
 }
 
 fn install_test_slots(installed: &InstalledMm, caller: &ModelCallerEl1) {
-    *installed.state.test_descriptor_slots.lock() = Some(caller.slots);
+    *installed.state.test_descriptor_slots_lock().lock() = Some(caller.slots);
 }
 
 #[test]
@@ -1741,7 +1743,7 @@ fn foreign_el1_publisher_authenticates_the_exact_target_before_submission() {
     );
     let tables = target.state.page_tables_authority();
     tables.select_live_descriptor_owner(carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest);
-    let requested = CarrierForeignMmSnapshot::capture(&target.snapshot);
+    let requested = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &target.snapshot);
     let mut lending = LendingInvalidator {
         residency: ModelAsidResidency::default(),
         inner: TestInvalidator {
@@ -1755,19 +1757,30 @@ fn foreign_el1_publisher_authenticates_the_exact_target_before_submission() {
         )),
     };
     // Another MM's root under the target's identity is not the target.
-    let mut wrong_root = requested.binding;
-    wrong_root.stage1_root = Gpa::new(other.owners.0[0].0);
+    let wrong_root = CarrierForeignMmBinding::new(
+        &HVF_FOREIGN_MM_SEAL,
+        requested.binding_coords().asid(),
+        Gpa::new(other.owners.0[0].0),
+    );
     assert!(matches!(
-        ForeignEl1Publisher::authenticate(&mut lending, &target.state, requested.mm, wrong_root),
+        ForeignEl1Publisher::authenticate(
+            &HVF_FOREIGN_MM_SEAL,
+            &mut lending,
+            &*target.state,
+            requested.mm(),
+            wrong_root
+        ),
         Err(carrick_hal::ForeignMmTransportError::MissingBinding)
     ));
     // A host-owned target never publishes through EL1.
     assert!(matches!(
         ForeignEl1Publisher::authenticate(
+            &HVF_FOREIGN_MM_SEAL,
             &mut lending,
-            &other.state,
-            requested.mm,
-            CarrierForeignMmSnapshot::capture(&other.snapshot).binding,
+            &*other.state,
+            requested.mm(),
+            CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &other.snapshot)
+                .binding_coords(),
         ),
         Err(carrick_hal::ForeignMmTransportError::AuthorityUnavailable)
     ));
@@ -1778,7 +1791,7 @@ fn foreign_el1_publisher_authenticates_the_exact_target_before_submission() {
         .select_live_descriptor_owner(carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest);
     let foreign_txn = other_tables
         .prepare_guest_descriptor_txn(
-            NonZeroU64::new(requested.mm.raw_for_probe()).unwrap(),
+            NonZeroU64::new(requested.mm().raw_for_probe()).unwrap(),
             carrick_mmu_core::aarch64::descriptor_txn::DescriptorOp::CowRepoint {
                 access: carrick_mmu_core::aarch64::descriptor_txn::CowRepointAccess::User {
                     writable_pages: 0,
@@ -1797,13 +1810,18 @@ fn foreign_el1_publisher_authenticates_the_exact_target_before_submission() {
         )
         .expect("prepare a transaction on another root");
     let mut publisher = ForeignEl1Publisher::authenticate(
+        &HVF_FOREIGN_MM_SEAL,
         &mut lending,
-        &target.state,
-        requested.mm,
-        requested.binding,
+        &*target.state,
+        requested.mm(),
+        requested.binding_coords(),
     )
     .expect("the exact target authenticates");
-    assert!(publisher.publish(&foreign_txn).is_err());
+    assert!(
+        publisher
+            .publish(&HVF_FOREIGN_MM_SEAL, &foreign_txn)
+            .is_err()
+    );
     other_tables
         .abandon_guest_descriptor_txn(&foreign_txn)
         .unwrap();
@@ -1818,10 +1836,11 @@ fn foreign_el1_publisher_authenticates_the_exact_target_before_submission() {
     };
     assert!(matches!(
         ForeignEl1Publisher::authenticate(
+            &HVF_FOREIGN_MM_SEAL,
             &mut absent,
-            &target.state,
-            requested.mm,
-            requested.binding,
+            &*target.state,
+            requested.mm(),
+            requested.binding_coords(),
         ),
         Err(carrick_hal::ForeignMmTransportError::AuthorityUnavailable)
     ));
@@ -2263,18 +2282,20 @@ fn foreign_cow_write_keeps_the_shared_parent_owner_unchanged() {
     let old_key = child.owners.0[1];
     let mut parent_bytes = [0_u8; 4];
     copy_from_pinned_owner(
-        &RetainedForeignMmBacking {
-            extents: vec![RetainedForeignExtent {
-                key: old_key,
-                owner: RetainedPhysicalOwner::Global {
+        &RetainedForeignMmBacking::new(
+            &HVF_FOREIGN_MM_SEAL,
+            vec![RetainedForeignExtent::new(
+                &HVF_FOREIGN_MM_SEAL,
+                old_key,
+                RetainedPhysicalOwner::Global {
                     pin: global_frame_host_owners().lock()[&old_key]
                         .owner()
                         .pin()
                         .expect("pin shared parent owner"),
                     len: old_key.1 as usize,
                 },
-            }],
-        },
+            )],
+        ),
         old_key.0,
         &mut parent_bytes,
     )
@@ -2430,7 +2451,8 @@ fn rx_ptrace_text_cow_case(guest: bool) {
         carrick_hal::ForeignMmEndpoint::for_carrier(Arc::new(CarrierForeignMmTransport {
             states: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
                 (
-                    CarrierForeignMmSnapshot::capture(&child.snapshot).binding,
+                    CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &child.snapshot)
+                        .binding_coords(),
                     Arc::downgrade(&child.state),
                 ),
             ]))),
@@ -2629,7 +2651,8 @@ fn ptrace_text_cow_rejects_source_alias_shorter_than_authenticated_span() {
         carrick_hal::ForeignMmEndpoint::for_carrier(Arc::new(CarrierForeignMmTransport {
             states: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
                 (
-                    CarrierForeignMmSnapshot::capture(&child.snapshot).binding,
+                    CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &child.snapshot)
+                        .binding_coords(),
                     Arc::downgrade(&child.state),
                 ),
             ]))),
@@ -2776,7 +2799,8 @@ fn ptrace_text_cow_uses_authenticated_span_when_preexisting_arm_differs() {
         carrick_hal::ForeignMmEndpoint::for_carrier(Arc::new(CarrierForeignMmTransport {
             states: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
                 (
-                    CarrierForeignMmSnapshot::capture(&child.snapshot).binding,
+                    CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &child.snapshot)
+                        .binding_coords(),
                     Arc::downgrade(&child.state),
                 ),
             ]))),
@@ -3588,7 +3612,7 @@ fn instruction_fetch_carrier_reads_execute_only_deferred_bytes() {
         carrick_hal::foreign_mm::ForeignInstructionContentStatus::Untracked
     );
     // Losing the recipe must not silently manufacture executable zero bytes.
-    *installed.state.deferred_anonymous.write() = None;
+    *installed.state.deferred_anonymous_lock().write() = None;
     assert!(
         matches!(read_instructions_installed(&transport, &installed, &mut bytes),
         Err(carrick_hal::ForeignMmTransportError::Translation(va))
@@ -3815,7 +3839,7 @@ fn foreign_mm_read_backed_page_without_stage1_or_recipe_reads_zeros() {
     );
     // The fault window materialized the tail: backed, no longer pristine,
     // and stage-1 still only covers the first page.
-    *installed.state.deferred_anonymous.write() = None;
+    *installed.state.deferred_anonymous_lock().write() = None;
 
     let mut dst = vec![0xaa_u8; vma_len];
     let receipt = read_installed(&transport, &installed, &mut dst)
@@ -4112,7 +4136,7 @@ fn foreign_mm_retain_deadline_bounds_directory_inventory_and_owner_contention() 
 
     let state = Arc::clone(&installed.state);
     let holder = hold_lock_then_signal(move |release| {
-        let _guard = state.identity.write();
+        let _guard = state.identity_lock().write();
         release.hold_until_released();
     });
     holder.wait_until_held();
@@ -4160,7 +4184,7 @@ fn foreign_mm_read_deadline_bounds_mutation_coordinator_contention() {
         .expect("retain contended MM");
     let state = Arc::clone(&installed.state);
     let holder = hold_lock_then_signal(move |release| {
-        let _guard = state.mutation_coordinator.lock();
+        let _guard = state.mutation_coordinator().lock();
         release.hold_until_released();
     });
     holder.wait_until_held();
@@ -4207,13 +4231,9 @@ fn structural_backing_owner_lifecycle_and_retained_backing() {
     assert_eq!(retained_owner.len(), size);
     assert_eq!(retained_owner.generation(), epoch.raw());
 
-    let extent = RetainedForeignExtent {
-        key: (ipa, size as u64),
-        owner: retained_owner,
-    };
-    let backing = RetainedForeignMmBacking {
-        extents: vec![extent],
-    };
+    let extent =
+        RetainedForeignExtent::new(&HVF_FOREIGN_MM_SEAL, (ipa, size as u64), retained_owner);
+    let backing = RetainedForeignMmBacking::new(&HVF_FOREIGN_MM_SEAL, vec![extent]);
 
     // Successful read via read_bytes
     let mut read_buf = [0u8; 36];
@@ -7543,27 +7563,32 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
         }
     }
     let mm = carrick_hal::ForeignMmId::from_kernel_allocation(NonZeroU64::new(806).unwrap());
-    let binding = CarrierForeignMmBinding {
-        asid: carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
-        stage1_root: Gpa::new(physical_ipa),
-    };
+    let binding = CarrierForeignMmBinding::new(
+        &HVF_FOREIGN_MM_SEAL,
+        carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
+        Gpa::new(physical_ipa),
+    );
     transport.register_identity(mm, binding, &state);
-    let snapshot = CarrierForeignMmSnapshot {
-        mm,
-        binding,
-        backend_revision: carrick_hal::ForeignBackendRevision::from_authority_raw(1),
-        vma_revision: carrick_hal::ForeignVmaRevision::from_authority_raw(1),
-        frame_inventory_revision: carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(1),
-        mapping_ids,
-        executable_ranges: vec![
-            carrick_hal::ForeignExecutableRange::from_kernel_projection(
-                GuestVa::new(0x0040_0000),
-                GuestVa::new(0x0040_4000),
-            )
-            .unwrap(),
-        ],
-        readable_ranges: Vec::new(),
-    };
+    let snapshot = CarrierForeignMmSnapshot::from_parts(
+        &HVF_FOREIGN_MM_SEAL,
+        CarrierForeignMmSnapshotParts {
+            mm,
+            binding,
+            backend_revision: carrick_hal::ForeignBackendRevision::from_authority_raw(1),
+            vma_revision: carrick_hal::ForeignVmaRevision::from_authority_raw(1),
+            frame_inventory_revision:
+                carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(1),
+            mapping_ids,
+            executable_ranges: vec![
+                carrick_hal::ForeignExecutableRange::from_kernel_projection(
+                    GuestVa::new(0x0040_0000),
+                    GuestVa::new(0x0040_4000),
+                )
+                .unwrap(),
+            ],
+            readable_ranges: Vec::new(),
+        },
+    );
     let retained = carrick_hal::ForeignMmEndpoint::for_carrier(
         Arc::clone(&transport) as Arc<dyn carrick_hal::ForeignMmTransport>
     )
@@ -7603,10 +7628,11 @@ fn copied_fork_child_retain_preserves_borrowed_structural_owner() {
 fn owned_foreign_mm_registration_teardown_is_exact_and_stale_safe() {
     let _guard = FOREIGN_MM_TEST_LOCK.lock();
     let transport = Arc::new(CarrierForeignMmTransport::new());
-    let binding = CarrierForeignMmBinding {
-        asid: carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(9).unwrap()),
-        stage1_root: Gpa::new(0x8800_0040_0000),
-    };
+    let binding = CarrierForeignMmBinding::new(
+        &HVF_FOREIGN_MM_SEAL,
+        carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(9).unwrap()),
+        Gpa::new(0x8800_0040_0000),
+    );
     let make_state = || {
         MmAccessState::new_unbound(
             carrick_aarch64::Stage1Authority::new(),
@@ -7629,16 +7655,20 @@ fn owned_foreign_mm_registration_teardown_is_exact_and_stale_safe() {
     let current = transport.register_owned_identity(new_mm, binding, &new_state);
 
     drop(old);
-    let current_snapshot = CarrierForeignMmSnapshot {
-        mm: new_mm,
-        binding,
-        backend_revision: carrick_hal::ForeignBackendRevision::from_authority_raw(1),
-        vma_revision: carrick_hal::ForeignVmaRevision::from_authority_raw(1),
-        frame_inventory_revision: carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(1),
-        mapping_ids: Vec::new(),
-        executable_ranges: Vec::new(),
-        readable_ranges: Vec::new(),
-    };
+    let current_snapshot = CarrierForeignMmSnapshot::from_parts(
+        &HVF_FOREIGN_MM_SEAL,
+        CarrierForeignMmSnapshotParts {
+            mm: new_mm,
+            binding,
+            backend_revision: carrick_hal::ForeignBackendRevision::from_authority_raw(1),
+            vma_revision: carrick_hal::ForeignVmaRevision::from_authority_raw(1),
+            frame_inventory_revision:
+                carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(1),
+            mapping_ids: Vec::new(),
+            executable_ranges: Vec::new(),
+            readable_ranges: Vec::new(),
+        },
+    );
     assert!(
         Arc::ptr_eq(
             &transport
@@ -8527,12 +8557,12 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         readable_ranges: Vec::new(),
     };
 
-    let child_captured = CarrierForeignMmSnapshot::capture(&child_snapshot);
+    let child_captured = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &child_snapshot);
 
     // Register child identity in carrier foreign MM transport
     carrier_foreign_mm_transport.register_identity(
-        child_captured.mm,
-        child_captured.binding,
+        child_captured.mm(),
+        child_captured.binding_coords(),
         &child_task_state.mm_access,
     );
 
@@ -8552,7 +8582,8 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         bad_asid_res,
         Err(carrick_hal::ForeignMmTransportError::MissingBinding)
     ));
-    let bad_asid_captured = CarrierForeignMmSnapshot::capture(&bad_asid_snapshot);
+    let bad_asid_captured =
+        CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &bad_asid_snapshot);
     let bad_asid_state = carrier_foreign_mm_transport.state_for(&bad_asid_captured, deadline);
     assert!(matches!(
         bad_asid_state,
@@ -8569,7 +8600,8 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         bad_root_res,
         Err(carrick_hal::ForeignMmTransportError::MissingBinding)
     ));
-    let bad_root_captured = CarrierForeignMmSnapshot::capture(&bad_root_snapshot);
+    let bad_root_captured =
+        CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, &bad_root_snapshot);
     let bad_root_state = carrier_foreign_mm_transport.state_for(&bad_root_captured, deadline);
     assert!(matches!(
         bad_root_state,
@@ -8652,7 +8684,11 @@ fn production_copied_fork_structural_backing_retention_and_exact_stage2_lifecycl
         }
     }
     let stale_transport = Arc::new(CarrierForeignMmTransport::new());
-    stale_transport.register_identity(child_captured.mm, child_captured.binding, &stale_mm_access);
+    stale_transport.register_identity(
+        child_captured.mm(),
+        child_captured.binding_coords(),
+        &stale_mm_access,
+    );
     let stale_endpoint = carrick_hal::ForeignMmEndpoint::for_carrier(
         stale_transport as Arc<dyn carrick_hal::ForeignMmTransport>,
     );
@@ -8793,13 +8829,9 @@ fn serial_host_releasable_stage2_lease_lifecycle_and_deterministic_allocator_reu
         len: size,
     };
 
-    let extent1 = RetainedForeignExtent {
-        key: (allocated_ipa, size as u64),
-        owner: holder1,
-    };
-    let backing1 = RetainedForeignMmBacking {
-        extents: vec![extent1],
-    };
+    let extent1 =
+        RetainedForeignExtent::new(&HVF_FOREIGN_MM_SEAL, (allocated_ipa, size as u64), holder1);
+    let backing1 = RetainedForeignMmBacking::new(&HVF_FOREIGN_MM_SEAL, vec![extent1]);
     let mut read_buf = [0u8; 36];
     copy_from_pinned_owner(&backing1, allocated_ipa, &mut read_buf)
         .expect("copy_from_pinned_owner with holder1");
@@ -8841,13 +8873,9 @@ fn serial_host_releasable_stage2_lease_lifecycle_and_deterministic_allocator_reu
     drop(probe2);
 
     // 5. Holder2 still keeps the IPA alive, mapped in stage-2, and readable
-    let extent2 = RetainedForeignExtent {
-        key: (allocated_ipa, size as u64),
-        owner: holder2,
-    };
-    let backing2 = RetainedForeignMmBacking {
-        extents: vec![extent2],
-    };
+    let extent2 =
+        RetainedForeignExtent::new(&HVF_FOREIGN_MM_SEAL, (allocated_ipa, size as u64), holder2);
+    let backing2 = RetainedForeignMmBacking::new(&HVF_FOREIGN_MM_SEAL, vec![extent2]);
     let mut read_buf2 = [0u8; 36];
     copy_from_pinned_owner(&backing2, allocated_ipa, &mut read_buf2)
         .expect("copy_from_pinned_owner with holder2");
@@ -12307,7 +12335,7 @@ fn retained_reuse_fixture(
     let tables = installed.state.page_tables_authority();
     installed
         .state
-        .protections
+        .protections()
         .legacy()
         .expect("legacy retained-reuse fixture")
         .set_unmapped(TEST_VA, OWNER_LEN, true);
@@ -12896,7 +12924,7 @@ mod guest_cow {
             data,
             *b"old!",
         );
-        let resolver = child.state.live_resolver.read().clone().unwrap();
+        let resolver = child.state.live_resolver_lock().read().clone().unwrap();
         child
             .state
             .page_tables_authority()
@@ -12920,7 +12948,7 @@ mod guest_cow {
                     );
                 }
             }
-            let resolver = child.state.live_resolver.read().clone().unwrap();
+            let resolver = child.state.live_resolver_lock().read().clone().unwrap();
             child
                 .state
                 .page_tables_authority()
@@ -13353,13 +13381,14 @@ mod guest_cow {
             engine_authority.live_descriptor_owner(),
             LiveDescriptorOwner::Host
         );
-        assert_eq!(state.protections.pending_owner(), Some(handle));
+        assert_eq!(state.protections().pending_owner(), Some(handle));
         state.install_identity(
             carrick_hal::ForeignMmId::from_kernel_allocation(mm),
-            CarrierForeignMmBinding {
-                asid: carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
-                stage1_root: Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
-            },
+            CarrierForeignMmBinding::new(
+                &HVF_FOREIGN_MM_SEAL,
+                carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
+                Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
+            ),
         );
         assert_eq!(
             engine_authority.live_descriptor_owner(),
@@ -13367,7 +13396,7 @@ mod guest_cow {
             "binding the selected authority completes its pending selection"
         );
         assert!(
-            state.protections.owner() == Some(handle),
+            state.protections().owner() == Some(handle),
             "deferred descriptor promotion must publish the exact user-memory owner"
         );
     }
@@ -13422,10 +13451,11 @@ mod guest_cow {
         };
         let (first, first_tables, first_handle) = make_pending(807);
         let (second, second_tables, second_handle) = make_pending(808);
-        let binding = CarrierForeignMmBinding {
-            asid: carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
-            stage1_root: Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
-        };
+        let binding = CarrierForeignMmBinding::new(
+            &HVF_FOREIGN_MM_SEAL,
+            carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
+            Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
+        );
         first.install_identity(
             carrick_hal::ForeignMmId::from_kernel_allocation(NonZeroU64::new(807).unwrap()),
             binding,
@@ -13436,13 +13466,13 @@ mod guest_cow {
             carrick_hal::ForeignMmId::from_kernel_allocation(NonZeroU64::new(807).unwrap()),
             binding,
         );
-        assert_eq!(first.protections.owner(), Some(first_handle));
+        assert_eq!(first.protections().owner(), Some(first_handle));
         assert_eq!(
             first_tables.live_descriptor_owner(),
             LiveDescriptorOwner::Guest
         );
-        assert_eq!(second.protections.owner(), None);
-        assert_eq!(second.protections.pending_owner(), Some(second_handle));
+        assert_eq!(second.protections().owner(), None);
+        assert_eq!(second.protections().pending_owner(), Some(second_handle));
         assert_eq!(
             second_tables.live_descriptor_owner(),
             LiveDescriptorOwner::Host
@@ -13451,7 +13481,7 @@ mod guest_cow {
             carrick_hal::ForeignMmId::from_kernel_allocation(NonZeroU64::new(808).unwrap()),
             binding,
         );
-        assert_eq!(second.protections.owner(), Some(second_handle));
+        assert_eq!(second.protections().owner(), Some(second_handle));
         assert_eq!(
             second_tables.live_descriptor_owner(),
             LiveDescriptorOwner::Guest
@@ -13883,13 +13913,14 @@ mod guest_cow {
         assert_eq!(pending.live_descriptor_owner(), LiveDescriptorOwner::Host);
         pending_state.install_identity(
             carrick_hal::ForeignMmId::from_kernel_allocation(mm),
-            CarrierForeignMmBinding {
-                asid: carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
-                stage1_root: Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
-            },
+            CarrierForeignMmBinding::new(
+                &HVF_FOREIGN_MM_SEAL,
+                carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(7).unwrap()),
+                Gpa::new(carrick_mem::memory::LINUX_PAGE_TABLES_BASE),
+            ),
         );
         assert_eq!(pending.live_descriptor_owner(), LiveDescriptorOwner::Guest);
-        assert_eq!(pending_state.protections.owner(), Some(handle));
+        assert_eq!(pending_state.protections().owner(), Some(handle));
     }
 
     #[test]
@@ -13914,7 +13945,7 @@ mod guest_cow {
             crate::hvf_aarch64_engine::HostCowStats::default(),
             crate::trap::foreign_mm::LiveBacking::deferred(custody.clone()),
         );
-        assert!(state.identity.read().is_none());
+        assert!(state.identity_lock().read().is_none());
         authority.set_manager(carrick_mmu_core::aarch64::PageTableManager::new(
             carrick_mem::memory::stage1_hvpatch_page_tables(),
             root,
@@ -13932,12 +13963,11 @@ mod guest_cow {
         transport
             .register_closed_initial_identity(
                 carrick_hal::ForeignMmId::from_kernel_allocation(mm),
-                CarrierForeignMmBinding {
-                    asid: carrick_hal::ForeignAsid::from_kernel_allocation(
-                        NonZeroU16::new(1).unwrap(),
-                    ),
-                    stage1_root: Gpa::new(root),
-                },
+                CarrierForeignMmBinding::new(
+                    &HVF_FOREIGN_MM_SEAL,
+                    carrick_hal::ForeignAsid::from_kernel_allocation(NonZeroU16::new(1).unwrap()),
+                    Gpa::new(root),
+                ),
                 &state,
             )
             .expect("closed identity registers while admission guard is held");
@@ -14136,7 +14166,7 @@ fn transfer_pending_grant_refusal_and_unmap_preserve_exact_successor() {
             fault_page: start,
             host_backing: None,
         };
-        installed.state.protections.admit_owner(handle).unwrap();
+        installed.state.protections().admit_owner(handle).unwrap();
         let context = sparse_materialization::PublicationContext::for_transfer(
             installed.state.clone(),
             custody.clone(),
@@ -14426,7 +14456,7 @@ fn transfer_partial_remap_keeps_dirty_neighbor_in_same_compound() {
         fault_page: TEST_VA,
         host_backing: None,
     };
-    installed.state.protections.admit_owner(handle).unwrap();
+    installed.state.protections().admit_owner(handle).unwrap();
     let context = sparse_materialization::PublicationContext::for_transfer(
         installed.state.clone(),
         custody.clone(),
@@ -14599,7 +14629,7 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
         fault_page: start,
         host_backing: None,
     };
-    installed.state.protections.admit_owner(handle).unwrap();
+    installed.state.protections().admit_owner(handle).unwrap();
     let context = sparse_materialization::PublicationContext::for_transfer(
         installed.state.clone(),
         custody.clone(),
@@ -14744,7 +14774,7 @@ fn exercise_retained_import(journal_case: u8) {
         installed.snapshot.stage1_root,
     );
     let tables = installed.state.page_tables_authority();
-    let resolver = installed.state.live_resolver.read().clone().unwrap();
+    let resolver = installed.state.live_resolver_lock().read().clone().unwrap();
     if journal_case == 1 {
         let loader_va = VA + 0x8000;
         let original = tables.with_manager(|manager| manager.translate(loader_va));
@@ -15147,7 +15177,7 @@ fn concurrent_transfer_waits_for_exact_uncommitted_physical_grant() {
         fault_page: start,
         host_backing: None,
     };
-    installed.state.protections.admit_owner(handle).unwrap();
+    installed.state.protections().admit_owner(handle).unwrap();
     let context = sparse_materialization::PublicationContext::for_transfer(
         installed.state.clone(),
         custody.clone(),

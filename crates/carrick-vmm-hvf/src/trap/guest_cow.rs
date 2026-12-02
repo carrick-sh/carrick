@@ -196,7 +196,7 @@ pub(crate) fn refill_guest_cow_pool(
     // split tables; pages refill the MM's elastic batch.
     let batch = if split_tables == 0 {
         state
-            .guest_cow_batch
+            .guest_cow_batch()
             .load(std::sync::atomic::Ordering::Relaxed)
     } else {
         1
@@ -211,7 +211,7 @@ pub(crate) fn refill_guest_cow_pool(
         }
     };
     if split_tables == 0 {
-        state.guest_cow_batch.store(
+        state.guest_cow_batch().store(
             next_guest_cow_batch(batch),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -391,7 +391,7 @@ pub(crate) fn settle_guest_cow_completions(
     if !pool.any_completed() {
         return 0;
     }
-    let _serial = state.guest_cow_settlement.lock();
+    let _serial = state.guest_cow_settlement().lock();
     if pool.claimed_by(excluded) {
         carrick_fatal!(
             "hvpatch::guest_cow",

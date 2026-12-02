@@ -332,7 +332,7 @@ impl HvfTaskState {
         let address = strip_pointer_tag(address);
         if len == 0
             || self
-                .protections
+                .protections()
                 .legacy()
                 .is_none_or(|protections| protections.range_no_access(address, len))
         {
@@ -452,7 +452,7 @@ impl HostWrites {
         for range in ranges {
             let address = strip_pointer_tag(range.guest.raw());
             if task
-                .protections
+                .protections()
                 .legacy()
                 .is_none_or(|protections| protections.range_write_denied(address, range.len))
             {

@@ -1221,7 +1221,7 @@ impl HvfTaskState {
                 // registry so a later mprotect/remap cannot expose the parent's
                 // frame, but there is no live PTE to authenticate at fork.
                 if self
-                    .protections
+                    .protections()
                     .legacy()
                     .is_none_or(|protections| protections.range_no_access(mapping.start, 1))
                     || mapping.is_dynamic_alias
@@ -1551,7 +1551,7 @@ impl HvfTaskState {
         let stage_started = std::time::Instant::now();
         let protections = carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
             MemoryProtections::from_snapshot(
-                self.protections
+                self.protections()
                     .legacy()
                     .ok_or_else(|| {
                         TrapError::Hypervisor("owner MM reached legacy copied-fork path".into())

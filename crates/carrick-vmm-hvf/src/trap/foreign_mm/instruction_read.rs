@@ -7,44 +7,6 @@ use carrick_hal::{ForeignMmReadLease, ForeignMmReadReceipt, ForeignMmSnapshot};
 
 type Error = carrick_hal::ForeignMmTransportError;
 
-#[derive(::core::fmt::Debug)]
-struct InstructionReceipt {
-    read: Box<dyn ForeignMmReadReceipt>,
-    content: Vec<ContentObservation>,
-}
-impl ForeignMmReadReceipt for InstructionReceipt {
-    fn bytes_read(&self) -> usize {
-        self.read.bytes_read()
-    }
-    fn owner_generations(&self) -> &[carrick_hal::ForeignOwnerGeneration] {
-        self.read.owner_generations()
-    }
-    fn authenticates(&self, snapshot: &dyn carrick_hal::ForeignMmSnapshot) -> bool {
-        self.read.authenticates(snapshot)
-    }
-    fn begin_instruction_content(&mut self) -> Result<(), Error> {
-        for index in 0..self.content.len() {
-            if self.content[index].begin_execution().is_err() {
-                self.finish_instruction_content();
-                return Err(Error::Retry);
-            }
-        }
-        Ok(())
-    }
-    fn finish_instruction_content(&mut self) {
-        for observation in &mut self.content {
-            observation.finish_execution();
-        }
-    }
-    fn instruction_content_status(&self) -> ForeignInstructionContentStatus {
-        if self.content.iter().all(ContentObservation::is_current) {
-            ForeignInstructionContentStatus::UnchangedTrackedWrites
-        } else {
-            ForeignInstructionContentStatus::Changed
-        }
-    }
-}
-
 pub(super) fn read(
     lease: &CarrierForeignMmReadLease,
     invocation: &carrick_hal::ForeignMmInvocation,
@@ -68,7 +30,7 @@ pub(super) fn read(
         Err(error) => return Err(error),
     };
     let read = lease.read(invocation, authority, snapshot, va, dst, deadline)?;
-    let receipt = InstructionReceipt { read, content };
+    let receipt = InstructionReceipt::new(&HVF_FOREIGN_MM_SEAL, read, content);
     if receipt.instruction_content_status()
         != ForeignInstructionContentStatus::UnchangedTrackedWrites
     {
@@ -94,7 +56,7 @@ fn observe_resident(
     }
     let _coordinator = lease
         .state
-        .mutation_coordinator
+        .mutation_coordinator()
         .try_lock_until(deadline)
         .ok_or(Error::TimedOut)?;
     if !live_snapshot_matches(authority, &inner.retained, deadline)? {
@@ -116,8 +78,8 @@ fn observe_resident(
             &mut owners,
         )?;
         let extent = inner.backing.extent_for(physical, chunk)?;
-        let within = usize::try_from(physical - extent.key.0).map_err(|_| Error::OwnerStale)?;
-        let tracker = match &extent.owner {
+        let within = usize::try_from(physical - extent.key().0).map_err(|_| Error::OwnerStale)?;
+        let tracker = match extent.owner() {
             RetainedPhysicalOwner::Global { pin, .. } => &pin.owner().mapping.code_content,
             RetainedPhysicalOwner::Structural(owner) => &owner.retained.mapping.code_content,
         };

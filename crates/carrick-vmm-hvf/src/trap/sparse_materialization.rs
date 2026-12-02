@@ -55,7 +55,7 @@ unsafe impl carrick_aarch64::sparse_materialization::SparseMaterializationBrand
         carrick_aarch64::Stage1Authority,
         std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
     )> {
-        let resolver = state.live_resolver.read().clone()?;
+        let resolver = state.live_resolver_lock().read().clone()?;
         Some((state.page_tables_authority(), resolver))
     }
 }
@@ -780,7 +780,7 @@ impl<'a> PublicationContext<'a> {
         // root slot. Authenticate its live owner handle as well as the table
         // base: a later incarnation may reuse that physical root address.
         if !transfer_root_is_current(
-            state.protections.owner(),
+            state.protections().owner(),
             state.page_tables_authority().root_base(),
             target.handle(),
             root,
@@ -822,15 +822,16 @@ impl<'a> PublicationContext<'a> {
             .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?
             .clone()
             .ok_or(carrick_hal::ForeignMmTransportError::MissingBinding)?;
-        if binding.identity.mm != requested.mm.raw_for_probe()
-            || binding.identity.asid != requested.binding.asid.raw_for_probe()
-            || binding.mm_root_slot.map(|r| r.0) != Some(requested.binding.stage1_root.raw())
+        if binding.identity.mm != requested.mm().raw_for_probe()
+            || binding.identity.asid != requested.binding_coords().asid().raw_for_probe()
+            || binding.mm_root_slot.map(|r| r.0)
+                != Some(requested.binding_coords().stage1_root().raw())
             || !binding.persistent_vm_lifecycle
         {
             return Err(carrick_hal::ForeignMmTransportError::MissingBinding);
         }
         Ok(Self {
-            mm_key: std::num::NonZeroU64::new(requested.mm.raw_for_probe())
+            mm_key: std::num::NonZeroU64::new(requested.mm().raw_for_probe())
                 .ok_or(carrick_hal::ForeignMmTransportError::MissingBinding)?,
             state,
             custody,
@@ -954,7 +955,7 @@ pub(super) fn publish_replacing(
     flush_stage1: &mut dyn carrick_aarch64::vmm::Stage1Services,
     retire_previous: &mut dyn FnMut(),
 ) -> Result<PublishedSparseExtent, TrapError> {
-    let _legacy = context.state.protections.legacy().ok_or_else(|| {
+    let _legacy = context.state.protections().legacy().ok_or_else(|| {
         TrapError::Hypervisor("admitted owner MM cannot enter host sparse publication".into())
     })?;
     let guest_lane = context
@@ -1024,46 +1025,43 @@ pub(super) fn publish_replacing(
         // A foreign first write is published user-accessible at once (the
         // host lane's `set_rw`); the grant is its final kernel commit, so the
         // kernel mints the foreign proof with it.
-        let (mut prepared, access) = if context.foreign.is_some() {
-            let semantic = std::num::NonZeroUsize::new(semantic_len).ok_or_else(|| {
-                TrapError::Hypervisor("empty foreign sparse publication".to_owned())
-            })?;
-            (
-                super::cow_engine::GuestPreparedBacking::prepare_owned_foreign(
-                    context.custody.clone(),
-                    context.authority.clone(),
-                    context.state.frame_inventory.ledger.clone(),
-                    reservation,
-                    context.mm_key,
-                    stage,
-                    owner_rollback,
-                    (carrick_guest_mem::GuestVa::new(start), semantic),
-                )?,
-                AliasAccess::User {
-                    writable: true,
-                    executable: context
-                        .state
-                        .protections
-                        .legacy()
-                        .is_some_and(|protections| {
-                            protections.range_executable(start, semantic_len)
-                        }),
-                },
-            )
-        } else {
-            (
-                super::cow_engine::GuestPreparedBacking::prepare_owned(
-                    context.custody.clone(),
-                    context.authority.clone(),
-                    context.state.frame_inventory.ledger.clone(),
-                    reservation,
-                    context.mm_key,
-                    stage,
-                    owner_rollback,
-                )?,
-                AliasAccess::Deferred,
-            )
-        };
+        let (mut prepared, access) =
+            if context.foreign.is_some() {
+                let semantic = std::num::NonZeroUsize::new(semantic_len).ok_or_else(|| {
+                    TrapError::Hypervisor("empty foreign sparse publication".to_owned())
+                })?;
+                (
+                    super::cow_engine::GuestPreparedBacking::prepare_owned_foreign(
+                        context.custody.clone(),
+                        context.authority.clone(),
+                        context.state.frame_inventory.ledger.clone(),
+                        reservation,
+                        context.mm_key,
+                        stage,
+                        owner_rollback,
+                        (carrick_guest_mem::GuestVa::new(start), semantic),
+                    )?,
+                    AliasAccess::User {
+                        writable: true,
+                        executable: context.state.protections().legacy().is_some_and(
+                            |protections| protections.range_executable(start, semantic_len),
+                        ),
+                    },
+                )
+            } else {
+                (
+                    super::cow_engine::GuestPreparedBacking::prepare_owned(
+                        context.custody.clone(),
+                        context.authority.clone(),
+                        context.state.frame_inventory.ledger.clone(),
+                        reservation,
+                        context.mm_key,
+                        stage,
+                        owner_rollback,
+                    )?,
+                    AliasAccess::Deferred,
+                )
+            };
         let backing = prepared.backing()?;
         let tables = context.state.page_tables_authority();
         let mut current = start;
@@ -1117,28 +1115,32 @@ pub(super) fn publish_replacing(
         let foreign_receipt = match (&context.foreign, prepared.take_foreign_proof()) {
             (None, None) => None,
             (Some(requested), Some(proof)) => {
-                let mut mapping_ids = requested.mapping_ids.clone();
+                let mut mapping_ids = requested.mapping_ids().to_vec();
                 mapping_ids.retain(|id| !proof.unmapped.contains(id));
                 mapping_ids.extend(proof.prepared.iter().copied());
                 mapping_ids.sort_unstable();
                 mapping_ids.dedup();
-                let mut snapshot = requested.clone();
-                snapshot.mapping_ids = mapping_ids;
-                snapshot.frame_inventory_revision =
+                let snapshot = requested.with_updated_inventory(
+                    &HVF_FOREIGN_MM_SEAL,
+                    mapping_ids,
                     carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(
                         prepared.revision(),
-                    );
-                Some(CarrierForeignCowReceipt {
-                    snapshot,
-                    start: carrick_guest_mem::GuestVa::new(start),
-                    len: semantic_len,
-                    mapping: prepared.extent.mapping,
-                    frame: prepared.extent.frame,
-                    physical_base: carrick_guest_mem::Gpa::new(physical_ipa),
-                    physical_len,
-                    owner_generation: proof.owner_generation,
-                    kernel_proof: proof.kernel_proof,
-                })
+                    ),
+                );
+                Some(CarrierForeignCowReceipt::from_parts(
+                    &HVF_FOREIGN_MM_SEAL,
+                    carrick_aarch64::foreign_mm::CarrierForeignCowReceiptParts {
+                        snapshot,
+                        start: carrick_guest_mem::GuestVa::new(start),
+                        len: semantic_len,
+                        mapping: prepared.extent.mapping,
+                        frame: prepared.extent.frame,
+                        physical_base: carrick_guest_mem::Gpa::new(physical_ipa),
+                        physical_len,
+                        owner_generation: proof.owner_generation,
+                        kernel_proof: proof.kernel_proof,
+                    },
+                ))
             }
             _ => carrick_fatal!(
                 "hvpatch::sparse_materialization",
@@ -1239,7 +1241,7 @@ pub(super) fn publish_replacing(
                     }
                     if context.foreign.is_some() {
                         editor.set_rw(start, semantic_len,
-                            context.state.protections.legacy().is_some_and(|protections| protections.range_executable(start, semantic_len)))
+                            context.state.protections().legacy().is_some_and(|protections| protections.range_executable(start, semantic_len)))
                     } else {
                         editor.set_prot_none(start, semantic_len)
                     }.map_err(|error| match error {
@@ -1392,7 +1394,7 @@ pub(super) fn publish_replacing(
         }
         let commit = reservation.commit(());
         let foreign_receipt = if let Some(requested) = &context.foreign {
-            let mut mapping_ids = requested.mapping_ids.clone();
+            let mut mapping_ids = requested.mapping_ids().to_vec();
             for event in commit.batch().events() {
                 match *event {
                     carrick_hal::FrameInventoryEvent::UnmapMapping { mapping, .. } => {
@@ -1439,7 +1441,7 @@ pub(super) fn publish_replacing(
             if generation.raw_for_probe() != owner_generation
             || !challenge.authenticate_apply(
                 &receipt,
-                std::num::NonZeroU64::new(requested.mm.raw_for_probe()).unwrap_or_else(|| {
+                std::num::NonZeroU64::new(requested.mm().raw_for_probe()).unwrap_or_else(|| {
                     carrick_fatal!(
                         "hvpatch::sparse_materialization_mm_authority",
                         "foreign-MM snapshot supplied zero MM identity after sparse commit: start=0x{start:x}"
@@ -1456,21 +1458,25 @@ pub(super) fn publish_replacing(
                 inventory_mapping.frame
             );
         }
-            let mut snapshot = requested.clone();
-            snapshot.mapping_ids = mapping_ids;
-            snapshot.frame_inventory_revision =
-                carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(receipt.revision());
-            Some(CarrierForeignCowReceipt {
-                snapshot,
-                start: carrick_guest_mem::GuestVa::new(start),
-                len: semantic_len,
-                mapping: inventory_mapping.mapping,
-                frame: inventory_mapping.frame,
-                physical_base: carrick_guest_mem::Gpa::new(physical_ipa),
-                physical_len,
-                owner_generation: generation,
-                kernel_proof,
-            })
+            let snapshot = requested.with_updated_inventory(
+                &HVF_FOREIGN_MM_SEAL,
+                mapping_ids,
+                carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(receipt.revision()),
+            );
+            Some(CarrierForeignCowReceipt::from_parts(
+                &HVF_FOREIGN_MM_SEAL,
+                carrick_aarch64::foreign_mm::CarrierForeignCowReceiptParts {
+                    snapshot,
+                    start: carrick_guest_mem::GuestVa::new(start),
+                    len: semantic_len,
+                    mapping: inventory_mapping.mapping,
+                    frame: inventory_mapping.frame,
+                    physical_base: carrick_guest_mem::Gpa::new(physical_ipa),
+                    physical_len,
+                    owner_generation: generation,
+                    kernel_proof,
+                },
+            ))
         } else {
             if let Err(error) = context.authority.apply(commit) {
                 carrick_fatal!(
