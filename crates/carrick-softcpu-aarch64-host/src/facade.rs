@@ -3375,12 +3375,10 @@ where
             carrick_guest_arch::CounterFrequency::new(frequency),
         );
         // SAFETY: the boot image owns this retained zone and no guest has run.
-        if let Some(zone) = zone {
-            if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
-                return Err(TrapError::Hypervisor(
-                    "soft carrier capabilities already stamped".into(),
-                ));
-            }
+        if zone.is_some_and(|zone| !unsafe { &*zone }.publish_carrier_capabilities(capabilities)) {
+            return Err(TrapError::Hypervisor(
+                "soft carrier capabilities already stamped".into(),
+            ));
         }
         let mailbox_ptr = stage2
             .host_ptr(

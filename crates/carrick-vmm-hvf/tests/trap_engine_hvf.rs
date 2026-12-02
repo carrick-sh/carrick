@@ -209,7 +209,17 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
 #[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
 fn trap_engine_hvf_bare_to_el1_exec_stamps_successor() {
     in_fresh_process("trap_engine_hvf_bare_to_el1_exec_stamps_successor", || {
-        let bare = exec_segment(0x4000, 0xd4200000_u32.to_le_bytes().to_vec(), 4);
+        // Keep the production executor's carrier mappings while omitting only
+        // the EL1 kernel zone; the old image has no capability record.
+        let bare = exec_segment(0x4000, 0xd4200000_u32.to_le_bytes().to_vec(), 4)
+            .with_el0_trampoline()
+            .and_then(AddressSpace::with_el1_vectors)
+            .and_then(AddressSpace::with_syscall_mailbox_arena)
+            .and_then(AddressSpace::with_carrier_maintenance_root)
+            .and_then(AddressSpace::with_fd_ceiling_control)
+            .and_then(AddressSpace::with_stage1_page_tables)
+            .and_then(|image| image.with_linux_initial_stack(vec!["t"], Vec::<&str>::new()))
+            .expect("bare image with persistent carrier mappings");
         let mut loaded = load_on_executor(&bare);
         loaded.engine.set_persistent_vm_lifecycle(false);
         let successor = probe_image(GETPID_PROBE_CODE, false);
