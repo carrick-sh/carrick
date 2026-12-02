@@ -2890,7 +2890,10 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         }
         let end = address
             .checked_add(len as u64)
-            .ok_or(MemoryError::OutOfBounds { address, length: len })?;
+            .ok_or(MemoryError::OutOfBounds {
+                address,
+                length: len,
+            })?;
         self.load_live_stage1_manager()?;
         let backed = self
             .page_tables
@@ -2933,11 +2936,10 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 .map_err(|error| {
                     MemoryError::HostMap(format!("high-VA first-touch backing: {error}"))
                 })?;
-            let install =
-                self.pt_edit_and_flush_after_adopting(gap_start, gap_len_usize, |mgr| {
-                    mgr.map_aliased(gap_start, gpa, gap_len, UserLeafAccess::READ_ONLY)
-                        .map(|changed| PageTableApplyOutcome::new(changed, changed))
-                });
+            let install = self.pt_edit_and_flush_after_adopting(gap_start, gap_len_usize, |mgr| {
+                mgr.map_aliased(gap_start, gpa, gap_len, UserLeafAccess::READ_ONLY)
+                    .map(|changed| PageTableApplyOutcome::new(changed, changed))
+            });
             if let Err(error) = install {
                 let _ = self.vm.on_unmap(gap_start, gap_len_usize);
                 return Err(error);
