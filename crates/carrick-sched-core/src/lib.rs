@@ -1238,8 +1238,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                 None
             }
             Some(Handback::Woken | Handback::Timeout | Handback::Signal) => {
-                self.handback
-                    .store(Handback::Resumed as u32, Ordering::Release);
+                let _ = self.store_owner_wake(Handback::Resumed, None);
                 Some(self.result())
             }
             _ => Some(self.result()),
