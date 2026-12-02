@@ -137,8 +137,8 @@ fn trap_engine_hvf_bare_image_parks_vcpu_at_entry() {
 #[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
 fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
     in_fresh_process("trap_engine_hvf_policy_cpu_count_is_carrier_fact", || {
-        let host_count = carrick_host::host_facts::logical_cpu_count()
-            .clamp(1, carrick_hal::MAX_GUEST_CPUS);
+        let host_count =
+            carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS);
         let policy_count = if host_count == 1 { 2 } else { 1 };
         let image = probe_image(GETPID_PROBE_CODE, false);
         let engine = new_hvf_trap_engine_with_cpu_count(&image, policy_count)

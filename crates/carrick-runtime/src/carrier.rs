@@ -557,13 +557,10 @@ impl CarrierRuntime {
 
     /// The carrier's guest topology, fixed before the first VM image boots.
     pub(crate) fn guest_cpu_count(&self) -> usize {
-        self.inner
-            .scheduling_policy
-            .lock()
-            .as_ref()
-            .map_or_else(carrick_kernel::kernel::scheduler::default_guest_cpu_count, |policy| {
-                policy.cpu_count()
-            })
+        self.inner.scheduling_policy.lock().as_ref().map_or_else(
+            carrick_kernel::kernel::scheduler::default_guest_cpu_count,
+            |policy| policy.cpu_count(),
+        )
     }
 
     fn allocate(owner_kind: CarrierOwnerKind, retain_implicit: bool) -> Result<Self, RuntimeError> {
