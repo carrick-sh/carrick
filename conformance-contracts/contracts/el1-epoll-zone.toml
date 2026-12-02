@@ -23,6 +23,7 @@ semantic_authority = [
   "man 2 epoll_wait / epoll_pwait: timeout 0 returns at once, -1 blocks until an event or a signal, a finite timeout returns 0 when it expires; EINTR when a signal handler interrupts the wait; the sigmask of epoll_pwait replaces the thread mask for exactly the call; EINVAL for maxevents <= 0 or a non-epoll fd, EBADF for a bad epfd, EFAULT for an unwritable events buffer",
   "man 2 epoll_ctl: EPOLLEXCLUSIVE is allowed on ADD with read/write, edge and wakeup flags, but not with ONESHOT, on MOD, on an epoll target or on modification of an exclusive registration",
   "man 2 epoll_ctl: EEXIST, ENOENT, EBADF, EINVAL (self add); ERR and HUP are reported without being requested",
+  "man 7 epoll: the epoll_event.data value supplied at ADD or MOD is returned with the ready event unchanged, including all 64 bits",
   "man 2 epoll_pwait2: unreadable timeout memory returns EFAULT; a native input owner result must replace the syscall ordinal in the ABI return register",
   "man 7 signal: epoll_wait and epoll_pwait are never restarted after a handler, SA_RESTART or not",
   "man 7 pipe / man 2 eventfd: readiness of the member objects",
@@ -79,7 +80,7 @@ embed = [
   "carrick-vmm-kvm::cpl0_initial_mm::zone_epoll_pwait_blocks_until_child_pipe_write (production CPL0 guest execution; epoll_create1, pipe ADD with u64::MAX data, parent pwait(-1), child write, exact packed readiness cookie, no epoll forwarding or ring refusals)",
   "carrick-vmm-kvm::cpl0_initial_mm::zone_epoll_pwait2_bad_timeout_returns_input_owner_fault (production CPL0 guest execution with a real unmapped timeout; EFAULT reaches rax, no forwarding or ring refusal)",
   "carrick-vmm-kvm::cpl0_initial_mm::native_child_go_netpoller_adds_a_udp_socket_to_epoll (#2418 item 2: production CPL0 guest executes legacy epoll_wait on a native child’s ring epoll after EPOLL_CTL_ADD of its own connected loopback UDP socket)",
-  "carrick-vmm-kvm::cpl0_initial_mm::native_child_host_epoll_wakes_two_parked_waiters (#2418 item 2: two guest threads park on one level-triggered ring epoll before the host sends the datagram; both receive the original cookie, DEL removes the report while the socket is readable)",
+  "carrick-vmm-kvm::cpl0_initial_mm::native_child_host_epoll_wakes_two_parked_waiters (#2418 item 2: two guest threads park on one level-triggered ring epoll before the host sends the datagram; both receive the full-width u64::MAX cookie, DEL removes the report while the socket is readable)",
   "carrick-vmm-kvm::cpl0_initial_mm::native_child_host_epoll_reports_unrequested_hup_and_error (#2418 item 2: a live TCP peer resets the connection after EPOLL_CTL_ADD; the native child receives ERR|HUP and the original cookie even with neither event requested)",
 ]
 docker = [

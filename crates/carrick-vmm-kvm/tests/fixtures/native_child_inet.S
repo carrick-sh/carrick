@@ -1292,7 +1292,7 @@ epoll_waiters:
     mov epoll_wait_output(%rip), %eax
     EXPECT(12, 1)
     mov epoll_wait_output+4(%rip), %rax
-    EXPECT(13, 0x2418)
+    EXPECT(13, -1)               /* full-width opaque epoll user data */
     test %r14, %r14
     jz epoll_waiter_exit
     mov %r14, %rdi
@@ -1433,7 +1433,7 @@ epoll_peer:
     .quad 0
 epoll_in:
     .long 1
-    .quad 0x2418
+    .quad -1
 epoll_ping:
     .byte 1
 epoll_wait_output:
