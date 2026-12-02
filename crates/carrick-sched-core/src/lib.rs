@@ -902,6 +902,15 @@ mod record {
     /// private to this module so every mutation passes through
     /// [`ZoneRecord::store_owner_wake`] or [`ZoneRecord::set_owner_deadline`]
     /// (enforcing the `SERVICE_PARK` owner-untouched invariant in the type).
+    ///
+    /// The public record view cannot publish an owner wake directly:
+    ///
+    /// ```compile_fail
+    /// use carrick_sched_core::{Handback, RecordId, ZoneTables};
+    /// fn external_owner_write(tables: &ZoneTables, id: RecordId) {
+    ///     let _ = tables.record(id).store_owner_wake(Handback::Signal, None);
+    /// }
+    /// ```
     #[repr(C, align(64))]
     pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
         pub(super) claim: AtomicU64,
