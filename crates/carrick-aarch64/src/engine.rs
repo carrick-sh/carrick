@@ -2554,6 +2554,33 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     }
 
     fn run_to_next_syscall(&mut self) -> Result<Option<RawSyscall>, TrapError> {
+        // A newly loaded root reaches EL0 through a bare `eret` trampoline.
+        // Refuse an unstamped EL1 carrier before that first instruction; the
+        // guest-side entry check also verifies the physical counter on traps.
+        if self
+            .vm
+            .host_ptr(carrick_mem::memory::LINUX_EL1_KERNEL_BASE, 4)
+            .is_some()
+        {
+            let zone = self
+                .vm
+                .host_ptr(
+                    carrick_el1_abi::EL1_ZONE_BASE,
+                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+                )
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "carrier capabilities missing before ARM guest entry".into(),
+                    )
+                })?;
+            // SAFETY: the retained EL1 zone is mapped and aligned for this VM.
+            let zone = unsafe { &*zone.cast::<carrick_el1_abi::ZoneTables>() };
+            if zone.carrier_capabilities().is_none() {
+                return Err(TrapError::Hypervisor(
+                    "carrier capabilities missing before ARM guest entry".into(),
+                ));
+            }
+        }
         // One guest run per call. The loop exists ONLY to re-enter the guest when a
         // kick lands mid-syscall-trap (the `Kicked` arm); every other exit returns.
         // A kick absorbed inside Carrick's EL1 code is owed to the next EL0

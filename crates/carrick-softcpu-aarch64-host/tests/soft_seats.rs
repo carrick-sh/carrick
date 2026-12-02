@@ -1983,8 +1983,13 @@ unsafe impl carrick_hal::retained_metadata::RetainedMetadataBacking for Retained
 #[test]
 fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     use carrick_hal::GuestVmBackend as _;
+    use carrick_hal::SyscallTrap as _;
 
-    let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    engine
+        .backend()
+        .write_gpa(CODE_VA, &0xd400_0001_u32.to_le_bytes())
+        .expect("install a guest SVC at the production entry");
     let pointer = engine
         .backend()
         .host_ptr(
@@ -2003,6 +2008,10 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     assert_eq!(capabilities.vcpu_budget().get().get(), 1);
     assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
     assert!(!zone.publish_carrier_capabilities(capabilities));
+    assert!(
+        engine.next_syscall().expect("stamped carrier enters EL0").is_some(),
+        "the guest SVC must reach the production syscall dispatch"
+    );
 }
 
 #[test]
