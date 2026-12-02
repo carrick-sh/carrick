@@ -5586,7 +5586,7 @@ mod host_tests {
     }
 
     #[test]
-    fn service_parked_owner_signal_survives_claimed_handback() {
+    fn host_claim_defers_during_service_park_and_writer_refuses_direct_settlement() {
         let zone = fixture(true);
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
@@ -5669,7 +5669,9 @@ mod host_tests {
             Some(Handback::Signal),
             "public claim_for_host on a queued service-parked record must keep the owner's Signal"
         );
-        // Direct settlement path: settle_claimed_handback itself also refuses non-Cancelled under SERVICE_PARK.
+        // Structural writer guard: public claims above defer before settlement.
+        // Exercise the private settlement routine only to enforce the type's
+        // invariant if a future caller reaches it under SERVICE_PARK.
         rec.settle_claimed_handback(Handback::Control);
         assert_eq!(
             rec.handback(),
