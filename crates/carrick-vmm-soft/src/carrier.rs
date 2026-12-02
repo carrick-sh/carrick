@@ -407,10 +407,10 @@ impl SoftCarrier {
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
-                size_of::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>(),
+                size_of::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>(),
             )
             .ok_or_else(|| fail("soft carrier capability zone backing"))?
-            .cast::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>();
+            .cast::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>();
         // SAFETY: this stopped soft carrier owns the initialized zone.
         if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
             return Err(fail(
@@ -466,7 +466,7 @@ impl SoftCarrier {
         // SAFETY: this carrier retains its initialized zone until drop.
         unsafe {
             self.custody
-                .metadata::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>(
+                .metadata::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>(
                     carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
                 )
         }
