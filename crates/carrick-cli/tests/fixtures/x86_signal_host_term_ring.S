@@ -13,6 +13,8 @@
 # -DBLOCK_NESTED_FAULT_READ enters a non-restarting handler from read. The
 # handler raises SIGSEGV with RAX=-EINTR before making another syscall; its
 # SA_RESTART SIGSEGV handler checks the nested frame kept that RAX value.
+# -DBLOCK_HANDLER_READ enters a handler that reads stdin while SIGTERM is
+# automatically masked; a second SIGTERM must stay pending until it returns.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -133,6 +135,11 @@ handler:
     mov (%r14), %r14                  # synchronously deliver SIGSEGV
     jmp fail
 #else
+#if defined(BLOCK_HANDLER_READ)
+    incq handler_count(%rip)
+    cmpq $2, handler_count(%rip)
+    je handler_second
+#endif
     # write(1, "T\n", 2), then exit_group(0) from the handler.
     mov $1, %rax
     mov $1, %rdi
@@ -141,10 +148,39 @@ handler:
     syscall
 #if defined(BLOCK_RESTART_READ)
     ret
+#elif defined(BLOCK_HANDLER_READ)
+    xor %rax, %rax                   # read(0, byte, 1) while SIGTERM masked
+    xor %rdi, %rdi
+    lea byte(%rip), %rsi
+    mov $1, %rdx
+    syscall
+    cmp $1, %rax
+    jne fail
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_d(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+    ret
 #else
     xor %rdi, %rdi
     jmp exit
 #endif
+#endif
+
+#if defined(BLOCK_HANDLER_READ)
+handler_second:
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_u(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+    xor %rdi, %rdi
+    jmp exit
 #endif
 
 fault_handler:
@@ -177,8 +213,10 @@ msg_r: .ascii "R\n"
 msg_t: .ascii "T\n"
 msg_d: .ascii "D\n"
 msg_n: .ascii "N\n"
+msg_u: .ascii "U\n"
 sigterm_mask: .quad 0x4000
 .bss
 .align 8
 sa_act: .skip 32
 byte: .skip 8
+handler_count: .skip 8

@@ -6396,6 +6396,102 @@ fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
     signal_read_then_complete(command, Some(&run_id), false);
 }
 
+fn signal_handler_read_retains_masked_pending(
+    mut command: std::process::Command,
+    run_id: Option<&str>,
+) {
+    let mut child = ReapChild(
+        command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn handler read"),
+    );
+    let mut stdout = child.stdout.take().expect("handler stdout");
+    let mut marker = [0; 2];
+    for expected in [b"R\n", b"T\n"] {
+        assert!(
+            poll_readable(stdout.as_raw_fd(), 5_000),
+            "handler marker {expected:?}"
+        );
+        stdout.read_exact(&mut marker).expect("read handler marker");
+        assert_eq!(&marker, expected);
+        if expected == b"R\n" {
+            // SAFETY: this test owns the unreaped child process.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        }
+    }
+    if let Some(run_id) = run_id {
+        wait_for_kvm_host_wait(run_id);
+    }
+    // SAFETY: this test owns the unreaped child process.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(
+        !poll_readable(stdout.as_raw_fd(), 200),
+        "masked second SIGTERM interrupted handler read"
+    );
+    assert!(child.try_wait().expect("check handler read").is_none());
+    child
+        .stdin
+        .take()
+        .expect("handler stdin")
+        .write_all(b"X")
+        .expect("complete handler read");
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("wait handler");
+    if status.is_none() {
+        // SAFETY: the test owns this child and bounds the failed witness.
+        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+    }
+    let status = child.wait().expect("reap handler");
+    let mut rest = Vec::new();
+    stdout
+        .read_to_end(&mut rest)
+        .expect("read pending handler output");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("handler stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert_eq!(
+        (status.code(), rest.as_slice()),
+        (Some(0), &b"D\nU\n"[..]),
+        "handler read run_id={run_id:?}; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn mounted_static_x86_signal_handler_read_refreshes_retained_mask() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("handler-masked-read");
+    compile_assembly_with_flags(
+        "x86_signal_host_term_ring.S",
+        &elf,
+        &["-DBLOCK_HANDLER_READ"],
+    );
+    signal_handler_read_retains_masked_pending(std::process::Command::new(&elf), None);
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (command, run_id) = mounted_run_command(
+        &elf,
+        "handler-masked-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    signal_handler_read_retains_masked_pending(command, Some(&run_id));
+}
+
 #[test]
 fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     if skip_without_kvm() {
