@@ -280,7 +280,7 @@ fn native_code_content_syscall_alias_fallback_revokes_original_instruction_read(
         )
         .unwrap();
     authority.set_manager(tables);
-    register_shared_alias(AliasBacking {
+    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
         start: alias_va,
         ipa: key.0,
         host_addr: owner.ptr() as usize,
@@ -300,7 +300,7 @@ fn native_code_content_syscall_alias_fallback_revokes_original_instruction_read(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: owner.generation(),
-    });
+    }));
     // No task row for the writable alias: production lookup must use the
     // process-scoped registry and still invalidate the original physical page.
     fixture.write_bytes_raw(alias_va, b"new!").unwrap();

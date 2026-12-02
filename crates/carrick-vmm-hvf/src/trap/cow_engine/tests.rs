@@ -713,7 +713,7 @@ fn replacement(base: u64, generation: u64) -> super::PendingEl1GrantPublication 
             ready,
         },
         predecessor_leases: std::collections::BTreeSet::from([(0x90_0000_0000, 0x4000)]),
-        alias: AliasBacking {
+        alias: AliasBacking::from_parts(AliasBackingParts {
             start: base,
             ipa: ready.physical_ipa,
             host_addr: 0x1000,
@@ -733,7 +733,7 @@ fn replacement(base: u64, generation: u64) -> super::PendingEl1GrantPublication 
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: generation,
-        },
+        }),
     }
 }
 
@@ -932,7 +932,7 @@ fn el1_frame_grant_rollback_matches_only_the_grants_own_alias() {
             inventory_revision: 4,
         },
     };
-    let alias = AliasBacking {
+    let alias = AliasBacking::from_parts(AliasBackingParts {
         start: grant.semantic_base,
         ipa: grant.ready.physical_ipa,
         host_addr: 0x1_0000_0000,
@@ -952,23 +952,23 @@ fn el1_frame_grant_rollback_matches_only_the_grants_own_alias() {
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: 17,
-    };
+    });
     assert!(is_exactly_el1_frame_grant(&[(1, alias)], grant));
     assert!(!is_exactly_el1_frame_grant(&[], grant), "already retired");
-    let successor = AliasBacking {
+    let successor = AliasBacking::from_parts(AliasBackingParts {
         owner_generation: 18,
-        ..alias
-    };
+        ..alias.parts()
+    });
     assert!(!is_exactly_el1_frame_grant(&[(1, successor)], grant));
-    let fragment = AliasBacking {
+    let fragment = AliasBacking::from_parts(AliasBackingParts {
         size: 0x1000,
-        ..alias
-    };
+        ..alias.parts()
+    });
     assert!(!is_exactly_el1_frame_grant(&[(1, fragment)], grant));
-    let moved = AliasBacking {
-        ipa: alias.ipa + 0x4000,
-        ..alias
-    };
+    let moved = AliasBacking::from_parts(AliasBackingParts {
+        ipa: alias.ipa() + 0x4000,
+        ..alias.parts()
+    });
     assert!(!is_exactly_el1_frame_grant(&[(1, moved)], grant));
     assert!(!is_exactly_el1_frame_grant(
         &[(1, alias), (2, fragment)],

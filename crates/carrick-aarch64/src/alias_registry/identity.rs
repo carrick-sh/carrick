@@ -146,7 +146,7 @@ pub enum InventoryBackingIdentity {
 /// successor incarnation that reused the same extent (or even the same host VA).
 pub type ReplayMappingKey = (u64, usize, usize, u64, u64);
 
-pub fn replay_mapping_key(backing: AliasBacking) -> ReplayMappingKey {
+pub fn replay_mapping_key<O>(backing: AliasBacking<O>) -> ReplayMappingKey {
     (
         backing.physical_ipa,
         backing.physical_size,

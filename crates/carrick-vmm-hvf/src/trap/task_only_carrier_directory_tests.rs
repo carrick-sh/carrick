@@ -753,13 +753,14 @@ fn injected_alias_and_directory_failures_rollback_before_visibility() {
                 .contains_replay(&replay_mapping_key(preimage))
         );
         alias_registry().lock().retain(|entry| {
-            !(entry.ipa == preimage.ipa && entry.ownership_scope == preimage.ownership_scope)
+            !(entry.ipa() == preimage.ipa()
+                && entry.ownership_scope() == preimage.ownership_scope())
         });
     }
 }
 
 fn alias(host: usize, perms: u64) -> AliasBacking {
-    AliasBacking {
+    AliasBacking::from_parts(AliasBackingParts {
         start: 0x7fff_1000_0000,
         ipa: 0x6fff_1000_0000,
         host_addr: host,
@@ -778,7 +779,7 @@ fn alias(host: usize, perms: u64) -> AliasBacking {
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: 7,
-    }
+    })
 }
 
 /// A first-touch fault must not pay for every extent the process already
@@ -815,21 +816,21 @@ fn a_va_window_query_does_not_pay_for_every_materialized_extent() {
     // One wide live row well below the dense run. It legitimately exists
     // (a large file mapping, an arena reservation) and must stay findable.
     let mut wide = alias(0x1000, 3);
-    wide.start = BASE;
-    wide.size = (DENSE_ROWS * PAGE) as usize;
-    wide.ipa = 0x6000_0000_0000;
-    wide.physical_ipa = 0x5000_0000_0000;
-    wide.ownership_scope = scope;
+    wide.set_start(BASE);
+    wide.set_size((DENSE_ROWS * PAGE) as usize);
+    wide.set_ipa(0x6000_0000_0000);
+    wide.set_physical_ipa(0x5000_0000_0000);
+    wide.set_ownership_scope(scope);
     registry.push(wide);
 
     let dense_base = BASE + DENSE_ROWS * PAGE;
     for index in 0..DENSE_ROWS {
         let mut row = alias(0x2000 + index as usize, 3);
-        row.start = dense_base + index * PAGE;
-        row.size = PAGE as usize;
-        row.ipa = 0x6100_0000_0000 + index * PAGE;
-        row.physical_ipa = 0x5100_0000_0000 + index * PAGE;
-        row.ownership_scope = scope;
+        row.set_start(dense_base + index * PAGE);
+        row.set_size(PAGE as usize);
+        row.set_ipa(0x6100_0000_0000 + index * PAGE);
+        row.set_physical_ipa(0x5100_0000_0000 + index * PAGE);
+        row.set_ownership_scope(scope);
         registry.push(row);
     }
 
@@ -844,7 +845,7 @@ fn a_va_window_query_does_not_pay_for_every_materialized_extent() {
     let scanned = alias_state_rows_scanned() - before;
 
     assert_eq!(
-        found.map(|row| row.start),
+        found.map(|row| row.start()),
         Some(probe),
         "the containment query must still find the exact covering row"
     );
@@ -859,7 +860,7 @@ fn a_va_window_query_does_not_pay_for_every_materialized_extent() {
                 ContainerRootToken::ROOT,
                 |_| true,
             )
-            .map(|row| row.start),
+            .map(|row| row.start()),
         Some(BASE),
         "a wide row must still answer a containment query inside it"
     );
@@ -912,10 +913,10 @@ fn window_indexed_lookups_match_a_full_scan() {
     };
     let row = |scope, start: u64, ipa: u64, size: usize| {
         let mut entry = alias(0x7000_0000, 1);
-        entry.ownership_scope = scope;
-        entry.start = start;
-        entry.ipa = ipa;
-        entry.size = size;
+        entry.set_ownership_scope(scope);
+        entry.set_start(start);
+        entry.set_ipa(ipa);
+        entry.set_size(size);
         entry
     };
     // Deliberately overlapping windows, repeated starts and differing
@@ -939,7 +940,7 @@ fn window_indexed_lookups_match_a_full_scan() {
     let check = |registry: &AliasRegistry, stage: &str| {
         for &va in &probes {
             let contains_va = |entry: &AliasBacking| {
-                va >= entry.start && va < entry.start.saturating_add(entry.size as u64)
+                va >= entry.start() && va < entry.start().saturating_add(entry.size() as u64)
             };
             assert_eq!(
                 registry.newest_containing_va(va, contains_va),
@@ -949,7 +950,7 @@ fn window_indexed_lookups_match_a_full_scan() {
         }
         for &ipa in &ipa_probes {
             let contains_ipa = |entry: &AliasBacking| {
-                ipa >= entry.ipa && ipa < entry.ipa.saturating_add(entry.size as u64)
+                ipa >= entry.ipa() && ipa < entry.ipa().saturating_add(entry.size() as u64)
             };
             assert_eq!(
                 registry.newest_containing_ipa(ipa, contains_ipa),
@@ -969,17 +970,17 @@ fn window_indexed_lookups_match_a_full_scan() {
     check(&registry, "upsert replacing an existing key");
     let _ = registry.upsert_by_key(row(scope_a, 0x13_8000, 0x93_8000, 0x2000));
     check(&registry, "upsert of a new key");
-    registry.retain_in_scope(scope_b, |entry| entry.start != 0x12_0000);
+    registry.retain_in_scope(scope_b, |entry| entry.start() != 0x12_0000);
     check(&registry, "retain_in_scope");
     registry.rebuild_scope_rows(scope_a, |rows| {
         rows.into_iter()
             .flat_map(|(seq, entry)| {
                 let mut half = entry;
-                half.size = entry.size / 2;
+                half.set_size(entry.size() / 2);
                 let mut tail = entry;
-                tail.start = entry.start + (entry.size as u64) / 2;
-                tail.ipa = entry.ipa + (entry.size as u64) / 2;
-                tail.size = entry.size / 2;
+                tail.set_start(entry.start() + (entry.size() as u64) / 2);
+                tail.set_ipa(entry.ipa() + (entry.size() as u64) / 2);
+                tail.set_size(entry.size() / 2);
                 [(seq, half), (seq, tail)]
             })
             .collect()
@@ -987,7 +988,7 @@ fn window_indexed_lookups_match_a_full_scan() {
     check(&registry, "rebuild_scope_rows splitting every row");
     registry.retire_scope(scope_a);
     check(&registry, "retire_scope");
-    registry.retain(|entry| entry.ownership_scope == AliasOwnershipScope::Global);
+    registry.retain(|entry| entry.ownership_scope() == AliasOwnershipScope::Global);
     check(&registry, "retain");
 
     registry.reindex();
@@ -1010,9 +1011,9 @@ fn alias_registry_row_total_tracks_its_buckets() {
     };
     let row = |scope, ipa: u64, start: u64| {
         let mut entry = alias(0x7000_0000, 1);
-        entry.ownership_scope = scope;
-        entry.ipa = ipa;
-        entry.start = start;
+        entry.set_ownership_scope(scope);
+        entry.set_ipa(ipa);
+        entry.set_start(start);
         entry
     };
     let check = |registry: &AliasRegistry, stage: &str| {
@@ -1033,7 +1034,7 @@ fn alias_registry_row_total_tracks_its_buckets() {
 
     // Replacing an existing key must not change the total; a new key must.
     let mut replacement = row(scope_a, 0x10_0000, 0x20_0000);
-    replacement.host_addr = replacement.host_addr.saturating_add(0x4000);
+    replacement.set_host_addr(replacement.host_addr().saturating_add(0x4000));
     let _ = registry.upsert_by_key(replacement);
     check(&registry, "upsert replacing an existing key");
     assert_eq!(registry.len(), 4);
@@ -1043,7 +1044,7 @@ fn alias_registry_row_total_tracks_its_buckets() {
 
     assert_eq!(
         registry
-            .retain_in_scope(scope_a, |entry| entry.ipa != 0x11_0000)
+            .retain_in_scope(scope_a, |entry| entry.ipa() != 0x11_0000)
             .len(),
         1
     );
@@ -1078,11 +1079,11 @@ fn alias_registry_keeps_distant_same_ipa_rows_in_one_mm() {
         size: 0x4000,
     };
     let mut first = alias(0x7100_0000, 1);
-    first.ownership_scope = scope;
-    first.start = 0x4000_1000;
-    first.ipa = 0x9b00_4000;
+    first.set_ownership_scope(scope);
+    first.set_start(0x4000_1000);
+    first.set_ipa(0x9b00_4000);
     let mut distant = first;
-    distant.start += 0x10_0000;
+    distant.set_start(distant.start() + 0x10_0000);
 
     let mut registry = AliasRegistry::default();
     assert!(registry.upsert_by_key(first).is_none());
@@ -1095,8 +1096,8 @@ fn alias_registry_keeps_distant_same_ipa_rows_in_one_mm() {
         registry.private_owned_containing_physical(
             Some((0x3100_0000, 0x4000)),
             ContainerRootToken::ROOT,
-            first.physical_ipa,
-            first.physical_size as u64,
+            first.physical_ipa(),
+            first.physical_size() as u64,
         ),
         vec![first, distant],
         "the physical index must preserve both semantic projections of one frame",
@@ -1111,15 +1112,15 @@ fn alias_registry_replace_all_discards_stale_rows_from_every_index() {
         size: 0x4000,
     };
     let mut stale = alias(0x7150_0000, 1);
-    stale.start = 0x4150_0000;
-    stale.ipa = 0x9b15_0000;
-    stale.physical_ipa = 0x5f15_0000_0000;
-    stale.ownership_scope = scope;
+    stale.set_start(0x4150_0000);
+    stale.set_ipa(0x9b15_0000);
+    stale.set_physical_ipa(0x5f15_0000_0000);
+    stale.set_ownership_scope(scope);
     let mut restored = alias(0x7250_0000, 1);
-    restored.start = 0x4250_0000;
-    restored.ipa = 0x9b25_0000;
-    restored.physical_ipa = 0x5f25_0000_0000;
-    restored.ownership_scope = scope;
+    restored.set_start(0x4250_0000);
+    restored.set_ipa(0x9b25_0000);
+    restored.set_physical_ipa(0x5f25_0000_0000);
+    restored.set_ownership_scope(scope);
 
     let mut registry = AliasRegistry::default();
     registry.push(stale);
@@ -1128,12 +1129,12 @@ fn alias_registry_replace_all_discards_stale_rows_from_every_index() {
     assert_eq!(registry.len(), 1, "replacement must reset the row count");
     assert_eq!(registry.ordered(), vec![restored]);
     assert_eq!(
-        registry.newest_containing_va(stale.start, |_| true),
+        registry.newest_containing_va(stale.start(), |_| true),
         None,
         "the VA index retained a row from the state being replaced"
     );
     assert_eq!(
-        registry.newest_containing_ipa(stale.ipa, |_| true),
+        registry.newest_containing_ipa(stale.ipa(), |_| true),
         None,
         "the IPA index retained a row from the state being replaced"
     );
@@ -1142,26 +1143,26 @@ fn alias_registry_replace_all_discards_stale_rows_from_every_index() {
             .private_owned_containing_physical(
                 Some((0x3150_0000, 0x4000)),
                 ContainerRootToken::ROOT,
-                stale.physical_ipa,
-                stale.physical_size as u64,
+                stale.physical_ipa(),
+                stale.physical_size() as u64,
             )
             .is_empty(),
         "the physical index retained a row from the state being replaced"
     );
     assert_eq!(
-        registry.newest_containing_va(restored.start, |_| true),
+        registry.newest_containing_va(restored.start(), |_| true),
         Some(restored)
     );
     assert_eq!(
-        registry.newest_containing_ipa(restored.ipa, |_| true),
+        registry.newest_containing_ipa(restored.ipa(), |_| true),
         Some(restored)
     );
     assert_eq!(
         registry.private_owned_containing_physical(
             Some((0x3150_0000, 0x4000)),
             ContainerRootToken::ROOT,
-            restored.physical_ipa,
-            restored.physical_size as u64,
+            restored.physical_ipa(),
+            restored.physical_size() as u64,
         ),
         vec![restored]
     );
@@ -1182,12 +1183,12 @@ fn alias_registry_batch_removal_matches_rebuilt_state() {
 
     let row = |scope, start: u64, ipa: u64, phys: u64, host: usize, phys_size: usize| {
         let mut entry = alias(host, 1);
-        entry.ownership_scope = scope;
-        entry.start = start;
-        entry.ipa = ipa;
-        entry.physical_ipa = phys;
-        entry.physical_host_addr = host;
-        entry.physical_size = phys_size;
+        entry.set_ownership_scope(scope);
+        entry.set_start(start);
+        entry.set_ipa(ipa);
+        entry.set_physical_ipa(phys);
+        entry.set_physical_host_addr(host);
+        entry.set_physical_size(phys_size);
         entry
     };
 
@@ -1247,26 +1248,29 @@ fn alias_registry_batch_removal_matches_rebuilt_state() {
     let mut from_scratch = registry.clone();
     from_scratch.reindex();
     assert_eq!(
-        registry.exact_first_by_scope,
-        from_scratch.exact_first_by_scope
+        registry.exact_first_by_scope(),
+        from_scratch.exact_first_by_scope()
     );
 
     // Verify secondary indexes
-    assert_eq!(registry.va_classes, from_scratch.va_classes);
-    assert_eq!(registry.ipa_classes, from_scratch.ipa_classes);
-    assert_eq!(registry.by_physical_start, from_scratch.by_physical_start);
+    assert_eq!(registry.va_classes(), from_scratch.va_classes());
+    assert_eq!(registry.ipa_classes(), from_scratch.ipa_classes());
     assert_eq!(
-        registry.by_scope_physical_start,
-        from_scratch.by_scope_physical_start
+        registry.by_physical_start(),
+        from_scratch.by_physical_start()
     );
     assert_eq!(
-        registry.physical_size_counts_by_scope,
-        from_scratch.physical_size_counts_by_scope
+        registry.by_scope_physical_start(),
+        from_scratch.by_scope_physical_start()
+    );
+    assert_eq!(
+        registry.physical_size_counts_by_scope(),
+        from_scratch.physical_size_counts_by_scope()
     );
 
     // Verify row count and revision
     assert_eq!(registry.len(), from_scratch.len());
-    assert_eq!(registry.rows, 7);
+    assert_eq!(registry.len(), 7);
     assert_eq!(registry.revision(), rev_before + 1);
 
     // Also verify removing an absent row does not bump revision or alter state
@@ -1287,17 +1291,17 @@ fn alias_registry_batch_removal_does_not_scan_scope_rows() {
     };
     let mut registry = AliasRegistry::default();
     let mut target = alias(0x7500_0000 + 5000, 1);
-    target.ownership_scope = scope;
-    target.start = 0x4000_0000 + 5000 * 0x4000;
-    target.ipa = 0x6000_0000 + 5000 * 0x4000;
-    target.physical_ipa = 0x8000_0000 + 5000 * 0x4000;
+    target.set_ownership_scope(scope);
+    target.set_start(0x4000_0000 + 5000 * 0x4000);
+    target.set_ipa(0x6000_0000 + 5000 * 0x4000);
+    target.set_physical_ipa(0x8000_0000 + 5000 * 0x4000);
 
     for i in 0..TOTAL_ROWS {
         let mut row = alias(0x7500_0000 + i, 1);
-        row.ownership_scope = scope;
-        row.start = 0x4000_0000 + i as u64 * 0x4000;
-        row.ipa = 0x6000_0000 + i as u64 * 0x4000;
-        row.physical_ipa = 0x8000_0000 + i as u64 * 0x4000;
+        row.set_ownership_scope(scope);
+        row.set_start(0x4000_0000 + i as u64 * 0x4000);
+        row.set_ipa(0x6000_0000 + i as u64 * 0x4000);
+        row.set_physical_ipa(0x8000_0000 + i as u64 * 0x4000);
         registry.push(row);
     }
 
@@ -1329,29 +1333,29 @@ fn cow_retention_physical_index_does_not_scan_foreign_alias_rows() {
     let mut registry = AliasRegistry::default();
     for index in 0..FOREIGN_OWNERS {
         let mut foreign = alias(0x7000_0000 + index, 1);
-        foreign.start = 0x4000_0000 + index as u64 * 0x10_0000;
-        foreign.ipa = physical_ipa;
-        foreign.physical_ipa = physical_ipa;
-        foreign.ownership_scope = AliasOwnershipScope::MmRootSlot {
+        foreign.set_start(0x4000_0000 + index as u64 * 0x10_0000);
+        foreign.set_ipa(physical_ipa);
+        foreign.set_physical_ipa(physical_ipa);
+        foreign.set_ownership_scope(AliasOwnershipScope::MmRootSlot {
             base: 0x5000_0000 + index as u64 * 0x4000,
             size: 0x4000,
-        };
+        });
         registry.push(foreign);
     }
     for offset in [0_u64, 0x20_0000] {
         let mut mine = alias(0x7100_0000, 3);
-        mine.start = 0x6000_0000 + offset;
-        mine.ipa = physical_ipa;
-        mine.physical_ipa = physical_ipa;
-        mine.ownership_scope = scope;
+        mine.set_start(0x6000_0000 + offset);
+        mine.set_ipa(physical_ipa);
+        mine.set_physical_ipa(physical_ipa);
+        mine.set_ownership_scope(scope);
         registry.push(mine);
     }
     let mut global = alias(0x7200_0000, 1);
-    global.start = 0x7000_0000;
-    global.ipa = physical_ipa;
-    global.physical_ipa = physical_ipa;
-    global.sharing = GuestMappingSharing::GlobalShared;
-    global.ownership_scope = AliasOwnershipScope::Global;
+    global.set_start(0x7000_0000);
+    global.set_ipa(physical_ipa);
+    global.set_physical_ipa(physical_ipa);
+    global.set_sharing(GuestMappingSharing::GlobalShared);
+    global.set_ownership_scope(AliasOwnershipScope::Global);
     registry.push(global);
 
     let before = alias_state_rows_scanned();
@@ -1387,12 +1391,12 @@ fn private_cow_retention_query_ignores_global_and_removed_wide_rows() {
     let mut registry = AliasRegistry::default();
 
     let mut removed_wide = alias(0x7300_0000, 1);
-    removed_wide.start = 0x4300_0000;
-    removed_wide.ipa = target - 0x2000_0000;
-    removed_wide.physical_ipa = target - 0x2000_0000;
-    removed_wide.physical_size = 0x4000_0000;
-    removed_wide.size = removed_wide.physical_size;
-    removed_wide.ownership_scope = owned_scope;
+    removed_wide.set_start(0x4300_0000);
+    removed_wide.set_ipa(target - 0x2000_0000);
+    removed_wide.set_physical_ipa(target - 0x2000_0000);
+    removed_wide.set_physical_size(0x4000_0000);
+    removed_wide.set_size(removed_wide.physical_size());
+    removed_wide.set_ownership_scope(owned_scope);
     registry.push(removed_wide);
     assert_eq!(
         registry.retain_in_scope(owned_scope, |row| row != &removed_wide),
@@ -1401,30 +1405,30 @@ fn private_cow_retention_query_ignores_global_and_removed_wide_rows() {
 
     for index in 0..DISTRACTORS {
         let mut nonmatch = alias(0x7400_0000 + index, 1);
-        nonmatch.start = 0x5000_0000 + index as u64 * 0x8000;
-        nonmatch.ipa = target - (index as u64 + 1) * 0x4000;
-        nonmatch.physical_ipa = nonmatch.ipa;
-        nonmatch.physical_size = 0x4000;
-        nonmatch.size = 0x4000;
-        nonmatch.ownership_scope = owned_scope;
+        nonmatch.set_start(0x5000_0000 + index as u64 * 0x8000);
+        nonmatch.set_ipa(target - (index as u64 + 1) * 0x4000);
+        nonmatch.set_physical_ipa(nonmatch.ipa());
+        nonmatch.set_physical_size(0x4000);
+        nonmatch.set_size(0x4000);
+        nonmatch.set_ownership_scope(owned_scope);
         registry.push(nonmatch);
 
         let mut global = nonmatch;
-        global.start += 0x1000_0000;
-        global.ipa = target;
-        global.physical_ipa = target;
-        global.sharing = GuestMappingSharing::GlobalShared;
-        global.ownership_scope = AliasOwnershipScope::Global;
+        global.set_start(global.start() + 0x1000_0000);
+        global.set_ipa(target);
+        global.set_physical_ipa(target);
+        global.set_sharing(GuestMappingSharing::GlobalShared);
+        global.set_ownership_scope(AliasOwnershipScope::Global);
         registry.push(global);
     }
     for offset in [0_u64, 0x20_0000] {
         let mut live = alias(0x7500_0000 + offset as usize, 1);
-        live.start = 0x7000_0000 + offset;
-        live.ipa = target;
-        live.physical_ipa = target;
-        live.physical_size = CowArmedRanges::COMPOUND_SIZE as usize;
-        live.size = live.physical_size;
-        live.ownership_scope = owned_scope;
+        live.set_start(0x7000_0000 + offset);
+        live.set_ipa(target);
+        live.set_physical_ipa(target);
+        live.set_physical_size(CowArmedRanges::COMPOUND_SIZE as usize);
+        live.set_size(live.physical_size());
+        live.set_ownership_scope(owned_scope);
         registry.push(live);
     }
 
@@ -1454,17 +1458,17 @@ fn delayed_old_cow_alias_cleanup_cannot_remove_reused_generation() {
     let physical = (0x5fff_2200_0000_u64, 0x4000_u64);
     let registry = std::sync::Arc::new(parking_lot::Mutex::new(AliasRegistry::default()));
     let mut retired = alias(0x7800_0000, 3);
-    retired.start = 0x7000_0000;
-    retired.ipa = physical.0;
-    retired.physical_ipa = physical.0;
-    retired.physical_size = physical.1 as usize;
-    retired.owner_generation = 41;
+    retired.set_start(0x7000_0000);
+    retired.set_ipa(physical.0);
+    retired.set_physical_ipa(physical.0);
+    retired.set_physical_size(physical.1 as usize);
+    retired.set_owner_generation(41);
     let mut successor = retired;
-    successor.start += 0x8000;
-    successor.ipa = physical.0;
-    successor.host_addr = 0x7900_0000;
-    successor.physical_host_addr = successor.host_addr;
-    successor.owner_generation = 42;
+    successor.set_start(successor.start() + 0x8000);
+    successor.set_ipa(physical.0);
+    successor.set_host_addr(0x7900_0000);
+    successor.set_physical_host_addr(successor.host_addr());
+    successor.set_owner_generation(42);
     registry.lock().push(retired);
     let old_extent = InventoryExtent {
         frame: carrick_hal::FrameId::from_kernel_allocation(std::num::NonZeroU64::new(91).unwrap()),
@@ -1475,8 +1479,8 @@ fn delayed_old_cow_alias_cleanup_cannot_remove_reused_generation() {
         stage2_base: physical.0,
         stage2_length: physical.1,
         stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
-            host_addr: retired.physical_host_addr,
-            generation: retired.owner_generation,
+            host_addr: retired.physical_host_addr(),
+            generation: retired.owner_generation(),
         }),
     };
 
@@ -1520,34 +1524,34 @@ fn delayed_old_cow_alias_cleanup_cannot_remove_reused_generation() {
     );
 
     let region = |host_addr: usize, owner_generation: u64| HvfMappedRegion {
-        start: retired.start,
-        end: retired.start + retired.size as u64,
-        ipa: retired.ipa,
-        physical_ipa: retired.physical_ipa,
+        start: retired.start(),
+        end: retired.start() + retired.size() as u64,
+        ipa: retired.ipa(),
+        physical_ipa: retired.physical_ipa(),
         host_addr: host_addr as *mut u8,
-        size: retired.size,
-        physical_size: retired.physical_size,
+        size: retired.size(),
+        physical_size: retired.physical_size(),
         perms: carrick_hal::MemPerms::ReadWrite,
         memory: None,
         host_mapping: None,
         structural_owner: None,
         stage2_lease: None,
         is_dynamic_alias: true,
-        sharing: retired.sharing,
+        sharing: retired.sharing(),
         guest_writable: true,
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation,
     };
     let mut mappings = vec![
-        region(retired.physical_host_addr, retired.owner_generation),
-        region(successor.physical_host_addr, successor.owner_generation),
+        region(retired.physical_host_addr(), retired.owner_generation()),
+        region(successor.physical_host_addr(), successor.owner_generation()),
     ];
     mappings.retain(|mapping| {
         !mapped_region_matches_retired_inventory_extent(mapping, old_extent.into())
     });
     assert_eq!(mappings.len(), 1);
-    assert_eq!(mappings[0].owner_generation, successor.owner_generation);
+    assert_eq!(mappings[0].owner_generation, successor.owner_generation());
 }
 
 #[test]
@@ -1558,30 +1562,30 @@ fn exact_owner_cleanup_does_not_scan_foreign_physical_extents() {
     let mut registry = AliasRegistry::default();
     for index in 0..FOREIGN_OWNERS {
         let mut foreign = alias(0x7a00_0000 + index, 1);
-        foreign.start = 0x7100_0000 + index as u64 * 0x8000;
-        foreign.ipa = 0x5eee_0000_0000 + index as u64 * 0x4000;
-        foreign.physical_ipa = foreign.ipa;
-        foreign.physical_size = physical.1 as usize;
-        foreign.size = foreign.physical_size;
-        foreign.ownership_scope = AliasOwnershipScope::MmRootSlot {
+        foreign.set_start(0x7100_0000 + index as u64 * 0x8000);
+        foreign.set_ipa(0x5eee_0000_0000 + index as u64 * 0x4000);
+        foreign.set_physical_ipa(foreign.ipa());
+        foreign.set_physical_size(physical.1 as usize);
+        foreign.set_size(foreign.physical_size());
+        foreign.set_ownership_scope(AliasOwnershipScope::MmRootSlot {
             base: 0x4eee_0000_0000 + index as u64 * 0x4000,
             size: 0x4000,
-        };
+        });
         registry.push(foreign);
     }
     let mut retired_alias = alias(0x7b00_0000, 3);
-    retired_alias.ipa = physical.0;
-    retired_alias.physical_ipa = physical.0;
-    retired_alias.physical_size = physical.1 as usize;
-    retired_alias.size = retired_alias.physical_size;
-    retired_alias.owner_generation = 73;
+    retired_alias.set_ipa(physical.0);
+    retired_alias.set_physical_ipa(physical.0);
+    retired_alias.set_physical_size(physical.1 as usize);
+    retired_alias.set_size(retired_alias.physical_size());
+    retired_alias.set_owner_generation(73);
     registry.push(retired_alias);
     let retired = RetiredStage2Projection {
         physical_ipa: physical.0,
         physical_length: physical.1,
         owner: hvf_seal(InventoryStage2OwnerIdentity {
-            host_addr: retired_alias.physical_host_addr,
-            generation: retired_alias.owner_generation,
+            host_addr: retired_alias.physical_host_addr(),
+            generation: retired_alias.owner_generation(),
         }),
     };
 
@@ -1602,7 +1606,7 @@ fn alias_receipts_retire_distant_same_ipa_rows_independently() {
     let directory = HvpatchCarrierTaskStateDirectory::default();
     let first = alias(0x7100_0000, 3);
     let mut distant = first;
-    distant.start += 0x10_0000;
+    distant.set_start(distant.start() + 0x10_0000);
 
     let first_receipt =
         AliasPublicationReceipt::commit(owner_key(&directory, 31, 1), &[first]).unwrap();
@@ -1636,19 +1640,19 @@ fn alias_receipt_batch_cost_scales_with_rows_plus_changes() {
     };
     for index in 0..EXISTING {
         let mut row = alias(0x7600_0000 + index, 1);
-        row.start = 0x6000_0000 + index as u64 * 0x8000;
-        row.ipa = 0x6f00_0000_0000 + index as u64 * 0x4000;
-        row.physical_ipa = 0x5f00_0000_0000 + index as u64 * 0x4000;
-        row.ownership_scope = scope;
+        row.set_start(0x6000_0000 + index as u64 * 0x8000);
+        row.set_ipa(0x6f00_0000_0000 + index as u64 * 0x4000);
+        row.set_physical_ipa(0x5f00_0000_0000 + index as u64 * 0x4000);
+        row.set_ownership_scope(scope);
         register_shared_alias(row);
     }
     let changes = (0..CHANGES)
         .map(|index| {
             let mut row = alias(0x7700_0000 + index, 3);
-            row.start = 0x7000_0000 + index as u64 * 0x8000;
-            row.ipa = 0x6f80_0000_0000 + index as u64 * 0x4000;
-            row.physical_ipa = 0x5f80_0000_0000 + index as u64 * 0x4000;
-            row.ownership_scope = scope;
+            row.set_start(0x7000_0000 + index as u64 * 0x8000);
+            row.set_ipa(0x6f80_0000_0000 + index as u64 * 0x4000);
+            row.set_physical_ipa(0x5f80_0000_0000 + index as u64 * 0x4000);
+            row.set_ownership_scope(scope);
             row
         })
         .collect::<Vec<_>>();
@@ -1691,16 +1695,16 @@ fn retiring_one_owner_does_not_scan_foreign_alias_rows() {
     let mut registry = AliasRegistry::default();
     for index in 0..FOREIGN_OWNERS {
         let mut foreign = alias(0x3000_0000 + index, 1);
-        foreign.ipa = 0x6000_0000_0000 + (index as u64) * 0x4000;
-        foreign.physical_ipa = 0x5000_0000_0000 + (index as u64) * 0x4000;
-        foreign.ownership_scope = AliasOwnershipScope::MmRootSlot {
+        foreign.set_ipa(0x6000_0000_0000 + (index as u64) * 0x4000);
+        foreign.set_physical_ipa(0x5000_0000_0000 + (index as u64) * 0x4000);
+        foreign.set_ownership_scope(AliasOwnershipScope::MmRootSlot {
             base: 0x1000_0000_0000 + (index as u64) * 0x4000,
             size: 0x4000,
-        };
+        });
         registry.push(foreign);
     }
     let mut mine = alias(0x9999_0000, 1);
-    mine.ownership_scope = retiring_scope;
+    mine.set_ownership_scope(retiring_scope);
     registry.push(mine);
 
     let before = alias_state_rows_scanned();
@@ -1720,7 +1724,7 @@ fn retiring_one_owner_does_not_scan_foreign_alias_rows() {
     assert!(
         !registry
             .iter()
-            .any(|entry| entry.ownership_scope == retiring_scope),
+            .any(|entry| entry.ownership_scope() == retiring_scope),
         "the retiring owner's alias row must be gone"
     );
     // The contract: cost is a function of the RETIRING process, not of the
@@ -1757,10 +1761,10 @@ fn exit_cost_is_bounded_by_own_rows() {
             let va = 0x2000_0000 + r * 0x1000;
             let ipa = 0x6000_0000_0000 + s * 0x1000_0000 + r * 0x1000;
             let mut row = alias(0x4000_0000 + (r as usize), 1);
-            row.start = va;
-            row.ipa = ipa;
-            row.physical_ipa = ipa;
-            row.ownership_scope = scope;
+            row.set_start(va);
+            row.set_ipa(ipa);
+            row.set_physical_ipa(ipa);
+            row.set_ownership_scope(scope);
             let key = alias_version_key(&row);
             let rkey = replay_mapping_key(row);
             registry.push(row);
@@ -1768,7 +1772,7 @@ fn exit_cost_is_bounded_by_own_rows() {
                 owner: owner_key(&directory, s + 1, 1),
                 ordinal: r as u32,
             };
-            let bucket = registry.by_scope.get_mut(&scope).unwrap();
+            let bucket = registry.scope_bucket_mut(scope).unwrap();
             bucket.versions.aliases.insert(
                 key,
                 AliasVersionChain {
@@ -1782,7 +1786,7 @@ fn exit_cost_is_bounded_by_own_rows() {
             );
             bucket.versions.alias_version_owner.insert(id, key);
             bucket.versions.replays.insert(
-                row.physical_ipa,
+                row.physical_ipa(),
                 ReplayVersionChain {
                     base: vec![rkey],
                     versions: vec![OwnedReplayVersion {
@@ -1795,7 +1799,7 @@ fn exit_cost_is_bounded_by_own_rows() {
             bucket
                 .versions
                 .replay_version_owner
-                .insert(id, row.physical_ipa);
+                .insert(id, row.physical_ipa());
         }
     }
     let target_slot = target_slot.expect("target slot");
@@ -1819,13 +1823,13 @@ fn exit_cost_is_bounded_by_own_rows() {
         base: target_slot.0,
         size: target_slot.1,
     };
-    assert!(!registry.by_scope.contains_key(&target_scope));
+    assert!(!registry.by_scope().contains_key(&target_scope));
     let other_scope = AliasOwnershipScope::MmRootSlot {
         base: 0x1000_0000_0000,
         size: 0x4000,
     };
-    let other_bucket = registry.by_scope.get(&other_scope).unwrap();
-    assert_eq!(other_bucket.rows.len(), 64);
+    let other_bucket = registry.by_scope().get(&other_scope).unwrap();
+    assert_eq!(other_bucket.rows().len(), 64);
     assert_eq!(other_bucket.replay.len(), 64);
     assert_eq!(other_bucket.versions.aliases.len(), 64);
 }
@@ -1862,7 +1866,7 @@ fn alias_receipt_restores_exact_registry_and_replay_preimages() {
     );
 
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == preimage.ipa && entry.ownership_scope == preimage.ownership_scope)
+        !(entry.ipa() == preimage.ipa() && entry.ownership_scope() == preimage.ownership_scope())
     });
 }
 
@@ -1880,7 +1884,7 @@ fn alias_retirement_never_restores_over_a_later_writer() {
     assert!(alias_registry().lock().contains(&later));
     assert!(!alias_registry().lock().contains(&preimage));
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == later.ipa && entry.ownership_scope == later.ownership_scope)
+        !(entry.ipa() == later.ipa() && entry.ownership_scope() == later.ownership_scope())
     });
 }
 
@@ -1902,7 +1906,7 @@ fn buried_alias_owner_retires_without_clobbering_successor() {
     assert!(alias_registry().lock().contains(&preimage));
     assert!(!alias_registry().lock().contains(&first_value));
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == preimage.ipa && entry.ownership_scope == preimage.ownership_scope)
+        !(entry.ipa() == preimage.ipa() && entry.ownership_scope() == preimage.ownership_scope())
     });
 }
 
@@ -1925,7 +1929,7 @@ fn external_writer_between_owned_versions_becomes_effective_base() {
     second.retire_exact();
     assert!(alias_registry().lock().contains(&external));
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == external.ipa && entry.ownership_scope == external.ownership_scope)
+        !(entry.ipa() == external.ipa() && entry.ownership_scope() == external.ownership_scope())
     });
 }
 
@@ -1939,7 +1943,7 @@ fn repeated_alias_key_exhaustion_is_preflighted_without_partial_publication() {
     {
         let mut registry = alias_registry().lock();
         let key = alias_version_key(&preimage);
-        let bucket = registry.by_scope.get_mut(&key.2).unwrap();
+        let bucket = registry.scope_bucket_mut(key.2).unwrap();
         *bucket.versions.alias_epochs.get_mut(&key).unwrap() = u64::MAX - 1;
     }
     let directory = HvpatchCarrierTaskStateDirectory::default();
@@ -1952,11 +1956,11 @@ fn repeated_alias_key_exhaustion_is_preflighted_without_partial_publication() {
     {
         let mut registry = alias_registry().lock();
         let key = alias_version_key(&preimage);
-        let bucket = registry.by_scope.get_mut(&key.2).unwrap();
+        let bucket = registry.scope_bucket_mut(key.2).unwrap();
         *bucket.versions.alias_epochs.get_mut(&key).unwrap() = 1;
     }
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == preimage.ipa && entry.ownership_scope == preimage.ownership_scope)
+        !(entry.ipa() == preimage.ipa() && entry.ownership_scope() == preimage.ownership_scope())
     });
 }
 
@@ -1967,7 +1971,7 @@ fn unregister_alias_does_not_scan_foreign_owners() {
     clear_replay_mappings();
     const FOREIGN: usize = 512;
     let mine = alias(0x9999_0000, 1);
-    let scope = match mine.ownership_scope {
+    let scope = match mine.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
@@ -1976,22 +1980,22 @@ fn unregister_alias_does_not_scan_foreign_owners() {
         let mut registry = alias_registry().lock();
         for index in 0..FOREIGN {
             let mut row = alias(0x3000_0000 + index, 1);
-            row.start = 0x1000_0000 + index as u64 * 0x4000;
-            row.ipa += index as u64 * 0x4000;
-            row.physical_ipa += (index as u64 + 1) * 0x4000;
-            row.ownership_scope = AliasOwnershipScope::MmRootSlot {
+            row.set_start(0x1000_0000 + index as u64 * 0x4000);
+            row.set_ipa(row.ipa() + index as u64 * 0x4000);
+            row.set_physical_ipa(row.physical_ipa() + (index as u64 + 1) * 0x4000);
+            row.set_ownership_scope(AliasOwnershipScope::MmRootSlot {
                 base: 0x1000_0000_0000 + index as u64 * 0x4000,
                 size: 0x4000,
-            };
+            });
             foreign_rows.push(row);
             registry.push(row);
         }
         registry.push(mine);
     }
     let before = alias_state_rows_scanned();
-    let retired = unregister_alias(mine.start, mine.size, scope, ContainerRootToken::ROOT);
+    let retired = unregister_alias(mine.start(), mine.size(), scope, ContainerRootToken::ROOT);
     let scanned = alias_state_rows_scanned() - before;
-    assert!(retired.contains(&(mine.physical_ipa, mine.physical_size as u64)));
+    assert!(retired.contains(&(mine.physical_ipa(), mine.physical_size() as u64)));
     assert_eq!(alias_registry().lock().len(), FOREIGN);
     for row in foreign_rows {
         assert!(alias_registry().lock().contains(&row));
@@ -2012,29 +2016,32 @@ fn unregister_last_alias_does_not_rebuild_earlier_exact_rows() {
     let mut mine = alias(0x9000_0000, 3);
     for index in 0..PREFIX {
         let mut row = mine;
-        row.start -= (index as u64 + 1) * 0x4000;
-        row.ipa -= (index as u64 + 1) * 0x4000;
-        row.physical_ipa -= (index as u64 + 1) * 0x4000;
+        row.set_start(row.start() - (index as u64 + 1) * 0x4000);
+        row.set_ipa(row.ipa() - (index as u64 + 1) * 0x4000);
+        row.set_physical_ipa(row.physical_ipa() - (index as u64 + 1) * 0x4000);
         registry.push(row);
     }
-    mine.start += 0x100000;
+    mine.set_start(mine.start() + 0x100000);
     registry.push(mine);
-    let scope = match mine.ownership_scope {
+    let scope = match mine.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
     let before = alias_state_rows_scanned();
     unregister_alias_entries(
         &mut registry,
-        mine.start,
-        mine.size,
+        mine.start(),
+        mine.size(),
         scope,
         ContainerRootToken::ROOT,
     );
     let scanned = alias_state_rows_scanned() - before;
     let mut expected = registry.clone();
-    expected.rebuild_exact_scope(mine.ownership_scope);
-    assert_eq!(registry.exact_first_by_scope, expected.exact_first_by_scope);
+    expected.rebuild_exact_scope(mine.ownership_scope());
+    assert_eq!(
+        registry.exact_first_by_scope(),
+        expected.exact_first_by_scope()
+    );
     assert!(
         scanned <= PREFIX as u64 + 16,
         "last-row unmap visited {scanned} rows; prefix scan may remain, full index rebuild must not"
@@ -2074,12 +2081,12 @@ fn unregister_one_alias_costs_the_same_at_any_mm_size() {
     for index in 0..NEIGHBOURS {
         let mut row = template;
         let offset = (index as u64 + 1) * 0x4000;
-        row.start += offset;
-        row.ipa += offset;
-        row.physical_ipa += offset;
+        row.set_start(row.start() + offset);
+        row.set_ipa(row.ipa() + offset);
+        row.set_physical_ipa(row.physical_ipa() + offset);
         registry.push(row);
     }
-    let scope = match victim.ownership_scope {
+    let scope = match victim.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
@@ -2087,17 +2094,18 @@ fn unregister_one_alias_costs_the_same_at_any_mm_size() {
     let before = alias_state_rows_scanned();
     unregister_alias_entries(
         &mut registry,
-        victim.start,
-        victim.size,
+        victim.start(),
+        victim.size(),
         scope,
         ContainerRootToken::ROOT,
     );
     let scanned = alias_state_rows_scanned() - before;
 
     let mut expected = registry.clone();
-    expected.rebuild_exact_scope(victim.ownership_scope);
+    expected.rebuild_exact_scope(victim.ownership_scope());
     assert_eq!(
-        registry.exact_first_by_scope, expected.exact_first_by_scope,
+        registry.exact_first_by_scope(),
+        expected.exact_first_by_scope(),
         "incrementally promoted exact-first index must equal a from-scratch rebuild"
     );
     assert!(
@@ -2123,27 +2131,27 @@ fn unregister_leaves_a_row_that_begins_at_the_unmap_end_untouched() {
     let mut registry = AliasRegistry::default();
     let victim = alias(0x9000_0000, 3);
     let mut neighbour = victim;
-    neighbour.start = victim.start + victim.size as u64;
-    neighbour.ipa += victim.size as u64;
-    neighbour.physical_ipa += victim.size as u64;
+    neighbour.set_start(victim.start() + victim.size() as u64);
+    neighbour.set_ipa(neighbour.ipa() + victim.size() as u64);
+    neighbour.set_physical_ipa(neighbour.physical_ipa() + victim.size() as u64);
     registry.push(victim);
     registry.push(neighbour);
-    let scope = match victim.ownership_scope {
+    let scope = match victim.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
 
     let retired = unregister_alias_entries(
         &mut registry,
-        victim.start,
-        victim.size,
+        victim.start(),
+        victim.size(),
         scope,
         ContainerRootToken::ROOT,
     );
 
     let surviving = registry
-        .by_scope
-        .get(&neighbour.ownership_scope)
+        .by_scope()
+        .get(&neighbour.ownership_scope())
         .map(|rows| rows.iter().map(|&(_, row)| row).collect::<Vec<_>>())
         .unwrap_or_default();
     assert_eq!(
@@ -2152,7 +2160,7 @@ fn unregister_leaves_a_row_that_begins_at_the_unmap_end_untouched() {
         "the row beginning at the unmap end must survive unchanged"
     );
     assert!(
-        !retired.contains(&(neighbour.physical_ipa, neighbour.physical_size as u64)),
+        !retired.contains(&(neighbour.physical_ipa(), neighbour.physical_size() as u64)),
         "the neighbour's frame must not be reported as retired: {retired:?}"
     );
 }
@@ -2163,19 +2171,19 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
     let directory = HvpatchCarrierTaskStateDirectory::default();
     let owner = owner_key(&directory, 88, 1);
     let mut root = alias(0x9000_0000, 3);
-    root.size = 0x4000;
-    let scope = match root.ownership_scope {
+    root.set_size(0x4000);
+    let scope = match root.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
     let mut foreign = root;
-    foreign.start -= 0x100000;
-    foreign.ipa -= 0x100000;
-    foreign.physical_ipa -= 0x100000;
-    foreign.ownership_scope = AliasOwnershipScope::MmRootSlot {
+    foreign.set_start(foreign.start() - 0x100000);
+    foreign.set_ipa(foreign.ipa() - 0x100000);
+    foreign.set_physical_ipa(foreign.physical_ipa() - 0x100000);
+    foreign.set_ownership_scope(AliasOwnershipScope::MmRootSlot {
         base: 0x1234_0000,
         size: 0x4000,
-    };
+    });
     let ranges = [
         (0, 0x4000),
         (0, 0x1000),
@@ -2186,19 +2194,19 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
     ];
     for variant in 0..5 {
         for (offset, len) in ranges {
-            let va = root.start + offset;
+            let va = root.start() + offset;
             let mut rows = vec![root, foreign];
             if variant == 1 || variant == 2 {
                 let mut duplicate = root;
-                duplicate.size = if variant == 1 { 0x1000 } else { 0x8000 };
-                duplicate.physical_ipa += 0x100000;
+                duplicate.set_size(if variant == 1 { 0x1000 } else { 0x8000 });
+                duplicate.set_physical_ipa(duplicate.physical_ipa() + 0x100000);
                 rows.push(duplicate);
             }
             if variant == 3 || variant == 4 {
                 let mut collision = root;
-                collision.start = va + len as u64;
-                collision.ipa += offset + len as u64;
-                collision.physical_ipa += 0x200000;
+                collision.set_start(va + len as u64);
+                collision.set_ipa(collision.ipa() + offset + len as u64);
+                collision.set_physical_ipa(collision.physical_ipa() + 0x200000);
                 if variant == 3 {
                     rows.insert(0, collision);
                 } else {
@@ -2207,19 +2215,19 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
             }
             let mut registry = AliasRegistry::default();
             for (index, row) in rows.into_iter().enumerate() {
-                let scope = row.ownership_scope;
+                let scope = row.ownership_scope();
                 registry.push(row);
                 let key = alias_version_key(&row);
                 let id = AliasPublicationVersionId {
                     owner,
                     ordinal: index as u32,
                 };
-                let bucket = registry.by_scope.get_mut(&scope).unwrap();
+                let bucket = registry.scope_bucket_mut(scope).unwrap();
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     bucket.versions.aliases.entry(key)
                 {
                     let mut preimage = row;
-                    preimage.host_addr += 0x4000;
+                    preimage.set_host_addr(preimage.host_addr() + 0x4000);
                     entry.insert(AliasVersionChain {
                         base: Some(preimage),
                         versions: vec![OwnedAliasVersion {
@@ -2236,7 +2244,7 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
                     ordinal: index as u32 + 100,
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) =
-                    bucket.versions.replays.entry(row.physical_ipa)
+                    bucket.versions.replays.entry(row.physical_ipa())
                 {
                     entry.insert(ReplayVersionChain {
                         base: vec![],
@@ -2246,11 +2254,11 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
                             epoch: 9,
                         }],
                     });
-                    bucket.versions.replay_epochs.insert(row.physical_ipa, 9);
+                    bucket.versions.replay_epochs.insert(row.physical_ipa(), 9);
                     bucket
                         .versions
                         .replay_version_owner
-                        .insert(id, row.physical_ipa);
+                        .insert(id, row.physical_ipa());
                 }
             }
             let mut reference_registry = registry.clone();
@@ -2267,14 +2275,14 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
                 registry.iter().copied().collect::<Vec<_>>(),
                 reference_registry.iter().copied().collect::<Vec<_>>()
             );
-            assert_eq!(registry.by_scope, reference_registry.by_scope);
+            assert_eq!(registry.by_scope(), reference_registry.by_scope());
             let mut reindexed = registry.clone();
-            for scope in registry.by_scope.keys() {
+            for scope in registry.by_scope().keys() {
                 reindexed.rebuild_exact_scope(*scope);
             }
             assert_eq!(
-                registry.exact_first_by_scope,
-                reindexed.exact_first_by_scope
+                registry.exact_first_by_scope(),
+                reindexed.exact_first_by_scope()
             );
             // A checked-add overflow must leave even live receipts untouched.
             let before = registry.clone();
@@ -2288,7 +2296,7 @@ fn unregister_alias_matches_full_snapshot_invalidation() {
                 )
                 .is_empty()
             );
-            assert_eq!(registry.by_scope, before.by_scope);
+            assert_eq!(registry.by_scope(), before.by_scope());
         }
     }
 }
@@ -2301,11 +2309,11 @@ fn external_unregister_and_clear_invalidate_owned_versions() {
     register_shared_alias(preimage);
     let directory = HvpatchCarrierTaskStateDirectory::default();
     let receipt = AliasPublicationReceipt::commit(owner_key(&directory, 8, 1), &[owned]).unwrap();
-    let scope = match owned.ownership_scope {
+    let scope = match owned.ownership_scope() {
         AliasOwnershipScope::MmRootSlot { base, size } => Some((base, size)),
         _ => None,
     };
-    unregister_alias(owned.start, owned.size, scope, ContainerRootToken::ROOT);
+    unregister_alias(owned.start(), owned.size(), scope, ContainerRootToken::ROOT);
     receipt.retire_exact();
     assert!(!alias_registry().lock().contains(&preimage));
     assert!(!alias_registry().lock().contains(&owned));
@@ -2321,7 +2329,7 @@ fn external_unregister_and_clear_invalidate_owned_versions() {
             .lock()
             .all_replay_mappings()
             .iter()
-            .all(|(ipa, _, _, _, _)| *ipa != owned.physical_ipa)
+            .all(|(ipa, _, _, _, _)| *ipa != owned.physical_ipa())
     );
 }
 
@@ -3158,8 +3166,8 @@ fn shared_mm_retires_carrier_before_final_task_authority() {
     assert!(alias_registry().lock().contains(&alias_preimage));
     assert_eq!(rollbacks.load(Ordering::SeqCst), 2);
     alias_registry().lock().retain(|entry| {
-        !(entry.ipa == alias_preimage.ipa
-            && entry.ownership_scope == alias_preimage.ownership_scope)
+        !(entry.ipa() == alias_preimage.ipa()
+            && entry.ownership_scope() == alias_preimage.ownership_scope())
     });
 }
 

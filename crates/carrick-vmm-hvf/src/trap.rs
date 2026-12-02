@@ -824,9 +824,7 @@ pub(crate) fn alias_registry_write_as(
 ) -> AliasRegistryWriteGuard<'static> {
     let site = std::panic::Location::caller();
     let mut guard = alias_registry().lock();
-    guard.writer = writer;
-    guard.writer_actor = actor;
-    guard.writer_site = Some(site);
+    guard.set_writer(writer, actor, site);
     AliasRegistryWriteGuard { guard }
 }
 
@@ -849,9 +847,7 @@ impl std::ops::DerefMut for AliasRegistryWriteGuard<'_> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for AliasRegistryWriteGuard<'_> {
     fn drop(&mut self) {
-        self.guard.writer = AliasRegistryWriter::Unattributed;
-        self.guard.writer_actor = AliasWriterActor::Unknown;
-        self.guard.writer_site = None;
+        self.guard.clear_writer();
     }
 }
 
@@ -4630,11 +4626,11 @@ pub(crate) fn retire_process_aliases_in(
     });
     if !removed_global.is_empty() {
         note_alias_state_rows_scanned(removed_global.len());
-        if let Some(global_bucket) = registry.by_scope.get_mut(&AliasOwnershipScope::Global) {
+        if let Some(global_bucket) = registry.scope_bucket_mut(AliasOwnershipScope::Global) {
             for key in dropped_global_order {
                 let before = dropped_global_first[&key];
                 let after = global_bucket
-                    .rows
+                    .rows()
                     .iter()
                     .find(|(_, a)| alias_version_key(a) == key)
                     .map(|(_, a)| *a);
@@ -4652,7 +4648,7 @@ pub(crate) fn retire_process_aliases_in(
                 for id in reset_alias_chain(&mut global_bucket.versions.aliases, key, after) {
                     global_bucket.versions.alias_version_owner.remove(&id);
                 }
-                let physical_ipa = before.physical_ipa;
+                let physical_ipa = before.physical_ipa();
                 bump_version_epoch(&mut global_bucket.versions.replay_epochs, physical_ipa)
                     .unwrap_or_else(|| {
                         carrick_fatal!(
@@ -4727,9 +4723,9 @@ fn mutate_external_alias_state_in<R>(
             affected_physical_ipas_by_scope
                 .entry(scope)
                 .or_default()
-                .insert(alias.physical_ipa);
+                .insert(alias.physical_ipa());
         }
-        let bucket = registry.by_scope.entry(scope).or_default();
+        let bucket = registry.scope_bucket_entry(scope);
         bump_version_epoch(&mut bucket.versions.alias_epochs, key).unwrap_or_else(|| {
             carrick_fatal!(
                 "hvpatch::host_alias",
@@ -4741,14 +4737,14 @@ fn mutate_external_alias_state_in<R>(
         }
     }
     let all_scopes: std::collections::BTreeSet<_> = registry_before
-        .by_scope
+        .by_scope()
         .keys()
-        .chain(registry.by_scope.keys())
+        .chain(registry.by_scope().keys())
         .copied()
         .collect();
     for scope in all_scopes {
-        let before_replay = registry_before.by_scope.get(&scope).map(|b| &b.replay);
-        let after_replay = registry.by_scope.get(&scope).map(|b| &b.replay);
+        let before_replay = registry_before.by_scope().get(&scope).map(|b| &b.replay);
+        let after_replay = registry.by_scope().get(&scope).map(|b| &b.replay);
         let empty_set = std::collections::BTreeSet::new();
         let before_set = before_replay.unwrap_or(&empty_set);
         let after_set = after_replay.unwrap_or(&empty_set);
@@ -4766,7 +4762,7 @@ fn mutate_external_alias_state_in<R>(
         }
     }
     for (scope, physical_ipas) in affected_physical_ipas_by_scope {
-        let bucket = registry.by_scope.entry(scope).or_default();
+        let bucket = registry.scope_bucket_entry(scope);
         for physical_ipa in physical_ipas {
             let after_rows = replay_rows_for_ipa(&bucket.replay, physical_ipa);
             bump_version_epoch(&mut bucket.versions.replay_epochs, physical_ipa).unwrap_or_else(
@@ -4820,7 +4816,7 @@ fn mutate_known_external_alias_state_in<R>(
     let mut replay_before =
         std::collections::BTreeMap::<(AliasOwnershipScope, u64), Vec<ReplayMappingKey>>::new();
     for &ipa in &replay_ipas {
-        for (&scope, bucket) in &registry.by_scope {
+        for (&scope, bucket) in registry.by_scope() {
             let rows = replay_rows_for_ipa(&bucket.replay, ipa);
             if !rows.is_empty() {
                 replay_before.insert((scope, ipa), rows);
@@ -4834,7 +4830,7 @@ fn mutate_known_external_alias_state_in<R>(
         if alias_before.get(&key).copied().flatten() == after {
             continue;
         }
-        let bucket = registry.by_scope.entry(scope).or_default();
+        let bucket = registry.scope_bucket_entry(scope);
         bump_version_epoch(&mut bucket.versions.alias_epochs, key).unwrap_or_else(|| {
             carrick_fatal!(
                 "hvpatch::host_alias",
@@ -4846,7 +4842,7 @@ fn mutate_known_external_alias_state_in<R>(
         }
     }
     for &physical_ipa in &replay_ipas {
-        for (&scope, bucket) in registry.by_scope.iter_mut() {
+        for (scope, bucket) in registry.scope_buckets_mut() {
             let after = replay_rows_for_ipa(&bucket.replay, physical_ipa);
             let before = replay_before.get(&(scope, physical_ipa));
             if before.is_none() && after.is_empty() {
@@ -4883,7 +4879,7 @@ fn retired_projection_mutation_keys(
         .collect::<Vec<_>>();
     let mut replay_ipas = exact_aliases
         .iter()
-        .map(|alias| alias.physical_ipa)
+        .map(|alias| alias.physical_ipa())
         .collect::<Vec<_>>();
     for retired in retired {
         if retired.owner.host_addr == 0
@@ -4898,9 +4894,9 @@ fn retired_projection_mutation_keys(
                 .physical_start_rows(retired.physical_ipa)
                 .iter()
                 .filter(|(_, alias)| {
-                    (alias.physical_size as u64 == retired.physical_length)
-                        && alias.physical_host_addr == retired.owner.host_addr
-                        && alias.owner_generation == retired.owner.generation
+                    (alias.physical_size() as u64 == retired.physical_length)
+                        && alias.physical_host_addr() == retired.owner.host_addr
+                        && alias.owner_generation() == retired.owner.generation
                 })
                 .map(|(_, alias)| alias_version_key(alias)),
         );
@@ -4924,13 +4920,13 @@ impl AliasPublicationReceipt {
                 .or_insert(0);
             *count = count.checked_add(1).unwrap_or(u64::MAX);
             let count = replay_increments
-                .entry((alias.ownership_scope, alias.physical_ipa))
+                .entry((alias.ownership_scope(), alias.physical_ipa()))
                 .or_insert(0);
             *count = count.checked_add(1).unwrap_or(u64::MAX);
         }
         let alias_exhausted = alias_increments.iter().any(|(key, count)| {
             let current = registry
-                .by_scope
+                .by_scope()
                 .get(&key.2)
                 .and_then(|b| b.versions.alias_epochs.get(key).copied())
                 .unwrap_or(0);
@@ -4938,7 +4934,7 @@ impl AliasPublicationReceipt {
         });
         let replay_exhausted = replay_increments.iter().any(|((scope, ipa), count)| {
             let current = registry
-                .by_scope
+                .by_scope()
                 .get(scope)
                 .and_then(|b| b.versions.replay_epochs.get(ipa).copied())
                 .unwrap_or(0);
@@ -4955,21 +4951,22 @@ impl AliasPublicationReceipt {
                 TrapError::Hypervisor("alias publication ordinal exhausted".to_owned())
             })?;
             let id = AliasPublicationVersionId { owner, ordinal };
-            let scope = alias.ownership_scope;
+            let scope = alias.ownership_scope();
             let alias_key = alias_version_key(alias);
-            let alias_base = registry.find_by_key(alias.start, alias.ipa, alias.ownership_scope);
+            let alias_base =
+                registry.find_by_key(alias.start(), alias.ipa(), alias.ownership_scope());
             let replay_key = replay_mapping_key(*alias);
             let replay_base = registry
-                .by_scope
+                .by_scope()
                 .get(&scope)
-                .map(|b| replay_rows_for_ipa(&b.replay, alias.physical_ipa))
+                .map(|b| replay_rows_for_ipa(&b.replay, alias.physical_ipa()))
                 .unwrap_or_default();
             let _ = registry.upsert_by_key(*alias);
-            let bucket = registry.by_scope.entry(scope).or_default();
+            let bucket = registry.scope_bucket_entry(scope);
             let alias_epoch = bump_version_epoch(&mut bucket.versions.alias_epochs, alias_key)
                 .ok_or_else(|| TrapError::Hypervisor("alias version epoch exhausted".to_owned()))?;
             let replay_epoch =
-                bump_version_epoch(&mut bucket.versions.replay_epochs, alias.physical_ipa)
+                bump_version_epoch(&mut bucket.versions.replay_epochs, alias.physical_ipa())
                     .ok_or_else(|| {
                         TrapError::Hypervisor("replay version epoch exhausted".to_owned())
                     })?;
@@ -4991,7 +4988,7 @@ impl AliasPublicationReceipt {
             bucket
                 .versions
                 .replays
-                .entry(alias.physical_ipa)
+                .entry(alias.physical_ipa())
                 .or_insert_with(|| ReplayVersionChain {
                     base: replay_base,
                     versions: Vec::new(),
@@ -5005,8 +5002,8 @@ impl AliasPublicationReceipt {
             bucket
                 .versions
                 .replay_version_owner
-                .insert(id, alias.physical_ipa);
-            for row in replay_rows_for_ipa(&bucket.replay, alias.physical_ipa) {
+                .insert(id, alias.physical_ipa());
+            for row in replay_rows_for_ipa(&bucket.replay, alias.physical_ipa()) {
                 if row != replay_key {
                     bucket.replay.remove(&row);
                 }
@@ -5023,12 +5020,9 @@ impl AliasPublicationReceipt {
             std::collections::BTreeMap::<AliasVersionKey, Option<AliasBacking>>::new();
         let mut alias_mutations = Vec::<(AliasVersionKey, Option<AliasBacking>)>::new();
         for (scope, id) in self.versions.into_iter().rev() {
-            let AliasRegistry {
-                by_scope,
-                exact_first_by_scope,
-                ..
-            } = &mut *registry;
-            let Some(bucket) = by_scope.get_mut(&scope) else {
+            let Some((bucket, exact_first_by_scope)) =
+                registry.scope_bucket_mut_and_exact_first(scope)
+            else {
                 continue;
             };
             if let Some(chain_key) = bucket.versions.alias_version_owner.remove(&id) {
@@ -6787,7 +6781,7 @@ impl HvfVmState {
                     }
                 };
             if needs_child_alias_authority {
-                let alias = AliasBacking {
+                let alias = AliasBacking::from_parts(AliasBackingParts {
                     start: mapping.start,
                     ipa: mapping.ipa,
                     host_addr: host_addr as usize,
@@ -6807,7 +6801,7 @@ impl HvfVmState {
                     shared_key_base: mapping.shared_key_base,
                     shared_key_offset: mapping.shared_key_offset,
                     owner_generation,
-                };
+                });
                 pending_aliases.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {
@@ -7237,7 +7231,7 @@ impl HvfVmState {
                     }
                 };
             if needs_child_alias_authority {
-                let alias = AliasBacking {
+                let alias = AliasBacking::from_parts(AliasBackingParts {
                     start: mapping.start,
                     ipa: mapping.ipa,
                     host_addr: host_addr as usize,
@@ -7257,7 +7251,7 @@ impl HvfVmState {
                     shared_key_base: mapping.shared_key_base,
                     shared_key_offset: mapping.shared_key_offset,
                     owner_generation,
-                };
+                });
                 aliases_to_publish.push(if mapping.sharing.uses_global_ipa() {
                     alias
                 } else {
@@ -7933,22 +7927,23 @@ impl HvfInner {
                     lookup_live_alias_by_va_any_scope(exit.exception.virtual_address, 1)
                 };
                 if let Some(b) = backing
-                    && alias_remap_limiter.allow(b.physical_ipa)
+                    && alias_remap_limiter.allow(b.physical_ipa())
                 {
                     // SAFETY: `host_addr` is a live MAP_SHARED mmap registered
                     // by add_alias. Only rc=0 proves replay installation.
                     let rc = unsafe { inventory_stage2_map_replay(b) };
                     crate::probes::hv_vm_map_alias(
                         exit.exception.virtual_address,
-                        b.physical_ipa,
-                        b.physical_size as u64,
+                        b.physical_ipa(),
+                        b.physical_size() as u64,
                         rc.raw() as i32,
                         0,
                     );
                     if rc != 0 {
                         return Err(TrapError::Hypervisor(format!(
                             "lazy alias replay hv_vm_map(ipa=0x{:x}, size={}) failed: 0x{rc:x}",
-                            b.physical_ipa, b.physical_size
+                            b.physical_ipa(),
+                            b.physical_size()
                         )));
                     }
                     // Diagnostic-only alias-remap counter+dump, gated behind

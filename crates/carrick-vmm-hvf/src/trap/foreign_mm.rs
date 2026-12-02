@@ -2539,28 +2539,28 @@ pub(crate) fn perform_foreign_cow_transaction(
     let source_alias_guest_writable = alias_registry()
         .lock()
         .newest_matching_for_process(runtime.mm_root_slot, runtime.container_root, |alias| {
-            let semantic_offset = span.va.checked_sub(alias.start);
-            let alias_end = alias.start.checked_add(alias.size as u64);
+            let semantic_offset = span.va.checked_sub(alias.start());
+            let alias_end = alias.start().checked_add(alias.size() as u64);
             alias_matches_process_scope(
-                alias.ownership_scope,
+                alias.ownership_scope(),
                 runtime.mm_root_slot,
                 runtime.container_root,
             ) && semantic_offset.is_some_and(|offset| {
-                offset < alias.size as u64
+                offset < alias.size() as u64
                     && alias_end.is_some_and(|alias_end| span_end <= alias_end)
-                    && alias.ipa.checked_add(offset) == Some(old_ipa)
+                    && alias.ipa().checked_add(offset) == Some(old_ipa)
                     && usize::try_from(offset)
                         .ok()
-                        .and_then(|offset| alias.host_addr.checked_add(offset))
+                        .and_then(|offset| alias.host_addr().checked_add(offset))
                         == usize::try_from(old_offset)
                             .ok()
                             .and_then(|old_offset| (old_host as usize).checked_add(old_offset))
-            }) && alias.physical_ipa == old_extent.key.0
-                && alias.physical_size as u64 == old_extent.key.1
-                && alias.physical_host_addr == old_extent.owner.ptr() as usize
-                && alias.owner_generation == old_extent.owner.generation()
+            }) && alias.physical_ipa() == old_extent.key.0
+                && alias.physical_size() as u64 == old_extent.key.1
+                && alias.physical_host_addr() == old_extent.owner.ptr() as usize
+                && alias.owner_generation() == old_extent.owner.generation()
         })
-        .map(|alias| alias.guest_writable)
+        .map(|alias| alias.guest_writable())
         .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)?;
     let source_guest_writable = source_alias_guest_writable;
     if (!source_guest_writable
@@ -3585,7 +3585,7 @@ fn finish_foreign_cow_publication(
         }
     }
     let semantic_host = unsafe { new_host_ptr.add(old_offset as usize) };
-    let alias = AliasBacking {
+    let alias = AliasBacking::from_parts(AliasBackingParts {
         start: span.va,
         ipa: new_ipa,
         host_addr: semantic_host as usize,
@@ -3605,7 +3605,7 @@ fn finish_foreign_cow_publication(
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation,
-    };
+    });
     register_shared_alias(alias);
     record_cow_alias_lifecycle(
         CowDiagnosticLifecycleKind::AliasPublished,
@@ -4697,7 +4697,7 @@ pub mod foreign_cow_test_support {
                 ..CarrierForeignMmTransport::new()
             };
             transport.register(snapshot, &state);
-            register_shared_alias(AliasBacking {
+            register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
                 start: shape.data_va,
                 ipa: data_key.0,
                 host_addr: data_host,
@@ -4719,7 +4719,7 @@ pub mod foreign_cow_test_support {
                 shared_key_base: None,
                 shared_key_offset: 0,
                 owner_generation: data_generation,
-            });
+            }));
             state
                 .cow_armed
                 .lock()

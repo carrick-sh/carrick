@@ -291,11 +291,11 @@ fn is_exactly_el1_frame_grant(
 ) -> bool {
     matches!(
         aliases,
-        [(_, alias)] if alias.start == grant.semantic_base
-            && alias.size as u64 == grant.len
-            && alias.ipa == grant.ready.physical_ipa
-            && alias.owner_generation == grant.ready.owner_generation
-            && alias.sharing == GuestMappingSharing::Private
+        [(_, alias)] if alias.start() == grant.semantic_base
+            && alias.size() as u64 == grant.len
+            && alias.ipa() == grant.ready.physical_ipa
+            && alias.owner_generation() == grant.ready.owner_generation
+            && alias.sharing() == GuestMappingSharing::Private
     )
 }
 
@@ -396,11 +396,11 @@ impl HvfVmState {
                 .into_iter()
                 .filter(|alias| {
                     keys.contains(&(
-                        alias.start,
-                        alias.ipa,
-                        alias.host_addr,
-                        alias.size,
-                        alias.owner_generation,
+                        alias.start(),
+                        alias.ipa(),
+                        alias.host_addr(),
+                        alias.size(),
+                        alias.owner_generation(),
                     ))
                 })
                 .collect();
@@ -533,24 +533,24 @@ impl HvfVmState {
                 )
                 .into_iter()
                 .filter(|mapping| {
-                    mapping.sharing == GuestMappingSharing::Private
-                        && !is_kernel_only_stage1_range(mapping.start, mapping.size)
+                    mapping.sharing() == GuestMappingSharing::Private
+                        && !is_kernel_only_stage1_range(mapping.start(), mapping.size())
                 })
                 .map(|mapping| {
                     let granule = if is_page_granular(
-                        mapping.start,
-                        mapping.start.saturating_add(mapping.size as u64),
-                        mapping.ipa,
+                        mapping.start(),
+                        mapping.start().saturating_add(mapping.size() as u64),
+                        mapping.ipa(),
                     ) {
                         carrick_aarch64::vmm::CowGranule::Page
                     } else {
                         carrick_aarch64::vmm::CowGranule::Compound
                     };
                     carrick_aarch64::vmm::ForkCowRange {
-                        va: mapping.start,
-                        len: mapping.size,
-                        executable: mapping.perms & 4 != 0,
-                        kernel_only: is_kernel_only_stage1_range(mapping.start, mapping.size),
+                        va: mapping.start(),
+                        len: mapping.size(),
+                        executable: mapping.perms() & 4 != 0,
+                        kernel_only: is_kernel_only_stage1_range(mapping.start(), mapping.size()),
                         granule,
                     }
                 }),
@@ -881,7 +881,7 @@ impl HvfVmState {
         // so the protection commit authenticates only the replacement state.
         self.supersede_cow_receipts("private-repoint", va, len as u64);
         let sharing = GuestMappingSharing::Private;
-        register_shared_alias(AliasBacking {
+        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa: overlay_ipa,
             host_addr,
@@ -897,7 +897,7 @@ impl HvfVmState {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation,
-        });
+        }));
         Ok(())
     }
 
@@ -1119,7 +1119,7 @@ impl HvfVmState {
                             window_end,
                             self.mm_root_slot,
                             self.container_root,
-                            |alias| alias_backing_is_live(alias.physical_host_addr),
+                            |alias| alias_backing_is_live(alias.physical_host_addr()),
                         );
                     window_end = next_local
                         .into_iter()
@@ -1203,7 +1203,7 @@ impl HvfVmState {
                     end,
                     self.mm_root_slot,
                     self.container_root,
-                    |alias| alias_backing_is_live(alias.physical_host_addr),
+                    |alias| alias_backing_is_live(alias.physical_host_addr()),
                 );
             let hole_end = next_local
                 .into_iter()
@@ -1298,8 +1298,8 @@ impl HvfVmState {
             self.container_root,
         );
         let has_non_retirable_alias = overlapping_aliases.iter().any(|(_, alias)| {
-            alias.sharing != GuestMappingSharing::Private
-                || !alias_backing_is_live(alias.physical_host_addr)
+            alias.sharing() != GuestMappingSharing::Private
+                || !alias_backing_is_live(alias.physical_host_addr())
         });
         if has_non_retirable_alias {
             return Ok(false);
@@ -1404,13 +1404,13 @@ impl HvfVmState {
             self.container_root,
         );
         let forbidden_alias = aliases.iter().any(|(_, alias)| {
-            alias.sharing != GuestMappingSharing::Private
+            alias.sharing() != GuestMappingSharing::Private
                 || !global_frame_host_owner_matches_in(
                     self.custody(),
-                    alias.physical_ipa,
-                    alias.physical_size as u64,
-                    alias.physical_host_addr,
-                    alias.owner_generation,
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                    alias.physical_host_addr(),
+                    alias.owner_generation(),
                 )
         });
         // Local rows can outlive this MM's alias while a sibling keeps the
@@ -1431,9 +1431,9 @@ impl HvfVmState {
                         ),
                         aliases.iter().map(|(_, alias)| {
                             (
-                                alias.physical_ipa,
-                                alias.physical_size as u64,
-                                alias.owner_generation,
+                                alias.physical_ipa(),
+                                alias.physical_size() as u64,
+                                alias.owner_generation(),
                             )
                         }),
                     )
@@ -1473,7 +1473,7 @@ impl HvfVmState {
         };
         let replacement_leases: std::collections::BTreeSet<_> = aliases
             .iter()
-            .map(|(_, alias)| (alias.physical_ipa, alias.physical_size as u64))
+            .map(|(_, alias)| (alias.physical_ipa(), alias.physical_size() as u64))
             .chain(
                 overlapping_mappings
                     .iter()
@@ -1492,10 +1492,10 @@ impl HvfVmState {
                 .read_rows
                 .iter()
                 .filter(|row| {
-                    row.start < request.semantic_base
-                        || row.start.saturating_add(row.size as u64) > end
+                    row.start() < request.semantic_base
+                        || row.start().saturating_add(row.size() as u64) > end
                 })
-                .map(|row| (row.physical_ipa, row.physical_size as u64))
+                .map(|row| (row.physical_ipa(), row.physical_size() as u64))
                 .collect();
             if !sparse_materialization::frame_grant_predecessors_are_accounted_for(
                 &replacement_leases,
@@ -1586,8 +1586,8 @@ impl HvfVmState {
         }
         drop(registry);
         let physical_grant = (
-            published.alias.physical_ipa,
-            published.alias.physical_size as u64,
+            published.alias.physical_ipa(),
+            published.alias.physical_size() as u64,
         );
         // EL1 publishes a grant's leaves itself (guest lane), and commits
         // its prepared pages on first touch on either lane, without this
@@ -1843,8 +1843,8 @@ impl HvfVmState {
                 self.container_root,
             );
             let forbidden_alias = aliases.iter().any(|(_, alias)| {
-                alias.sharing != GuestMappingSharing::Private
-                    || !alias_backing_is_live(alias.physical_host_addr)
+                alias.sharing() != GuestMappingSharing::Private
+                    || !alias_backing_is_live(alias.physical_host_addr())
             });
             let forbidden_mapping = self.mappings.iter().any(|mapping| {
                 mapping.start < end
@@ -1895,13 +1895,13 @@ impl HvfVmState {
                 .find(|alias| {
                     global_frame_host_owner_matches_in(
                         self.custody(),
-                        alias.physical_ipa,
-                        alias.physical_size as u64,
-                        alias.physical_host_addr,
-                        alias.owner_generation,
+                        alias.physical_ipa(),
+                        alias.physical_size() as u64,
+                        alias.physical_host_addr(),
+                        alias.owner_generation(),
                     )
                 })
-                .map(|alias| alias.start.saturating_add(alias.size as u64));
+                .map(|alias| alias.start().saturating_add(alias.size() as u64));
             if let Some(alias_end) = live_alias_end {
                 return Ok(alias_end.min(end));
             }
@@ -1933,13 +1933,13 @@ impl HvfVmState {
                 .find(|alias| {
                     global_frame_host_owner_matches_in(
                         self.custody(),
-                        alias.physical_ipa,
-                        alias.physical_size as u64,
-                        alias.physical_host_addr,
-                        alias.owner_generation,
+                        alias.physical_ipa(),
+                        alias.physical_size() as u64,
+                        alias.physical_host_addr(),
+                        alias.owner_generation(),
                     )
                 })
-                .map(|alias| alias.start);
+                .map(|alias| alias.start());
             next_local
                 .into_iter()
                 .chain(next_alias)
@@ -2634,7 +2634,7 @@ impl HvfTaskState {
 
         let semantic_host = unsafe { new_host_ptr.add(physical_offset as usize) };
         let sharing = GuestMappingSharing::Private;
-        register_shared_alias(AliasBacking {
+        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
             start: page_va,
             ipa: new_ipa,
             host_addr: semantic_host as usize,
@@ -2650,7 +2650,7 @@ impl HvfTaskState {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation,
-        });
+        }));
         self.mappings.insert(HvfMappedRegion {
             start: page_va,
             ipa: new_ipa,
@@ -2791,28 +2791,30 @@ impl HvfTaskState {
             let alias = alias_registry()
                 .lock()
                 .newest_matching_for_process(self.mm_root_slot, self.container_root, |alias| {
-                    let alias_end = alias.ipa.checked_add(alias.size as u64);
-                    let phys_end = alias.physical_ipa.checked_add(alias.physical_size as u64);
-                    ((target_ipa >= alias.ipa
+                    let alias_end = alias.ipa().checked_add(alias.size() as u64);
+                    let phys_end = alias
+                        .physical_ipa()
+                        .checked_add(alias.physical_size() as u64);
+                    ((target_ipa >= alias.ipa()
                         && alias_end.is_some_and(|limit| target_end <= limit))
-                        || (target_ipa >= alias.physical_ipa
+                        || (target_ipa >= alias.physical_ipa()
                             && phys_end.is_some_and(|limit| target_end <= limit)))
                         && alias_matches_process_scope(
-                            alias.ownership_scope,
+                            alias.ownership_scope(),
                             self.mm_root_slot,
                             self.container_root,
                         )
                         && (!self.persistent_vm_lifecycle
                             || !is_reusable_global_frame_extent(
-                                alias.physical_ipa,
-                                alias.physical_size as u64,
+                                alias.physical_ipa(),
+                                alias.physical_size() as u64,
                             )
                             || global_frame_host_owner_matches_in(
                                 self.custody(),
-                                alias.physical_ipa,
-                                alias.physical_size as u64,
-                                alias.physical_host_addr,
-                                alias.owner_generation,
+                                alias.physical_ipa(),
+                                alias.physical_size() as u64,
+                                alias.physical_host_addr(),
+                                alias.owner_generation(),
                             ))
                 })
                 .ok_or_else(|| {
@@ -2820,17 +2822,17 @@ impl HvfTaskState {
                         "shared repoint IPA 0x{target_ipa:x} size {len} has no physical owner"
                     ))
                 })?;
-            let perms = carrick_aarch64::stage2::stage2_perms_from_bits(alias.perms)
+            let perms = carrick_aarch64::stage2::stage2_perms_from_bits(alias.perms())
                 .unwrap_or(carrick_hal::MemPerms::ReadWrite);
             (
-                alias.physical_ipa,
-                alias.physical_size,
-                alias.physical_host_addr,
+                alias.physical_ipa(),
+                alias.physical_size(),
+                alias.physical_host_addr(),
                 perms,
-                alias.owner_generation,
-                alias.shared_key_base,
-                alias.shared_key_offset,
-                Some(alias.inventory_backing),
+                alias.owner_generation(),
+                alias.shared_key_base(),
+                alias.shared_key_offset(),
+                Some(alias.inventory_backing()),
             )
         };
 
@@ -2849,13 +2851,13 @@ impl HvfTaskState {
                 registry
                     .physical_start_rows(physical_ipa)
                     .iter()
-                    .find(|(_, alias)| alias.physical_size == physical_size)
-                    .map(|(_, alias)| alias.inventory_backing)
+                    .find(|(_, alias)| alias.physical_size() == physical_size)
+                    .map(|(_, alias)| alias.inventory_backing())
                     .or_else(|| {
                         registry
                             .physical_start_rows(physical_ipa)
                             .first()
-                            .map(|(_, alias)| alias.inventory_backing)
+                            .map(|(_, alias)| alias.inventory_backing())
                     })
             })
             .or_else(|| {
@@ -2891,7 +2893,7 @@ impl HvfTaskState {
         let (shared_key_base, shared_key_offset) =
             advance_shared_key(shared_key_base, shared_key_offset, semantic_offset);
         let sharing = GuestMappingSharing::GlobalShared;
-        register_shared_alias(AliasBacking {
+        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa: target_ipa,
             host_addr,
@@ -2907,7 +2909,7 @@ impl HvfTaskState {
             shared_key_base,
             shared_key_offset,
             owner_generation,
-        });
+        }));
         self.mappings.insert(HvfMappedRegion {
             start: va,
             ipa: target_ipa,
@@ -3035,7 +3037,7 @@ impl HvfTaskState {
             };
             let aliases: Vec<_> = alias_registry()
                 .lock()
-                .by_physical_start
+                .by_physical_start()
                 .get(&key.0)
                 .into_iter()
                 .flatten()
@@ -4437,7 +4439,7 @@ impl HvfTaskState {
         }
 
         let semantic_host = unsafe { new_host_ptr.add(old_offset as usize) };
-        let alias = AliasBacking {
+        let alias = AliasBacking::from_parts(AliasBackingParts {
             start: span.va,
             ipa: new_ipa,
             host_addr: semantic_host as usize,
@@ -4457,7 +4459,7 @@ impl HvfTaskState {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation,
-        };
+        });
         register_shared_alias(alias);
         record_cow_alias_lifecycle(
             CowDiagnosticLifecycleKind::AliasPublished,
@@ -4932,18 +4934,20 @@ impl HvfVmState {
                             .lock()
                             .iter()
                             .filter(|alias| {
-                                let base = alias.physical_ipa;
-                                let end = base.saturating_add(alias.physical_size as u64);
+                                let base = alias.physical_ipa();
+                                let end = base.saturating_add(alias.physical_size() as u64);
                                 ipa >= base
                                     && ipa < end
-                                    && alias.ownership_scope
+                                    && alias.ownership_scope()
                                         != alias_ownership_scope(
                                             GuestMappingSharing::Private,
                                             self.mm_root_slot,
                                             self.container_root,
                                         )
                             })
-                            .map(|alias| (alias.start, alias.physical_ipa, alias.ownership_scope))
+                            .map(|alias| {
+                                (alias.start(), alias.physical_ipa(), alias.ownership_scope())
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -5371,8 +5375,8 @@ impl HvfVmState {
         let rc = unsafe { inventory_stage2_map_replay(b) };
         crate::probes::hv_vm_map_alias(
             va,
-            b.physical_ipa,
-            b.physical_size as u64,
+            b.physical_ipa(),
+            b.physical_size() as u64,
             rc.raw() as i32,
             self.forked_no_exec as i32,
         );
@@ -5650,7 +5654,7 @@ impl HvfVmState {
         // host_addr) and removed on munmap. guest_writable is carried so a
         // PROT_READ file alias still EFAULTs a syscall write via the fallback
         // instead of SIGBUS-ing the host.
-        register_shared_alias(AliasBacking {
+        register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa,
             host_addr: host as usize,
@@ -5666,7 +5670,7 @@ impl HvfVmState {
             shared_key_base,
             shared_key_offset,
             owner_generation,
-        });
+        }));
         self.mappings.insert(HvfMappedRegion {
             start: va,
             ipa,
@@ -6243,7 +6247,7 @@ impl HvfVmState {
                 let plan_rows: Vec<_> = read_rows
                     .iter()
                     .filter(|alias| {
-                        differing.contains(&(alias.physical_ipa, alias.physical_size as u64))
+                        differing.contains(&(alias.physical_ipa(), alias.physical_size() as u64))
                     })
                     .map(compact_alias_row)
                     .collect();
@@ -6594,25 +6598,25 @@ impl HvfVmState {
                 self.mm_root_slot,
                 self.container_root,
                 |alias| {
-                    let alias_end = alias.ipa.checked_add(alias.size as u64);
-                    semantic_end <= alias.start.saturating_add(alias.size as u64)
+                    let alias_end = alias.ipa().checked_add(alias.size() as u64);
+                    semantic_end <= alias.start().saturating_add(alias.size() as u64)
                         && alias
-                            .ipa
-                            .checked_add(semantic_va.saturating_sub(alias.start))
+                            .ipa()
+                            .checked_add(semantic_va.saturating_sub(alias.start()))
                             == Some(ipa)
-                        && ipa >= alias.ipa
+                        && ipa >= alias.ipa()
                         && alias_end.is_some_and(|limit| end <= limit)
                         && (!self.persistent_vm_lifecycle
                             || !is_reusable_global_frame_extent(
-                                alias.physical_ipa,
-                                alias.physical_size as u64,
+                                alias.physical_ipa(),
+                                alias.physical_size() as u64,
                             )
                             || global_frame_host_owner_matches_in(
                                 self.custody(),
-                                alias.physical_ipa,
-                                alias.physical_size as u64,
-                                alias.physical_host_addr,
-                                alias.owner_generation,
+                                alias.physical_ipa(),
+                                alias.physical_size() as u64,
+                                alias.physical_host_addr(),
+                                alias.owner_generation(),
                             ))
                 },
             )
@@ -6890,8 +6894,8 @@ impl HvfTaskState {
                 .into_iter()
                 .rev()
                 .filter(|alias| {
-                    alias.start < compound_end
-                        && compound_va < alias.start.saturating_add(alias.size as u64)
+                    alias.start() < compound_end
+                        && compound_va < alias.start().saturating_add(alias.size() as u64)
                 })
             {
                 total = total.saturating_add(1);
@@ -6906,26 +6910,26 @@ impl HvfTaskState {
             alias_rows.len()
         );
         for alias in alias_rows {
-            let owner_matches = alias.owner_generation != 0
+            let owner_matches = alias.owner_generation() != 0
                 && global_frame_host_owner_identity_in(
                     custody,
-                    alias.physical_ipa,
-                    alias.physical_size as u64,
-                ) == Some((alias.physical_host_addr, alias.owner_generation));
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                ) == Some((alias.physical_host_addr(), alias.owner_generation()));
             eprintln!(
                 "[COW-REFUSAL semantic-alias] va=({:#x},{:#x}) ipa={:#x} affine={} physical=({:#x},{:#x}) host={:#x} owner_generation={} owner_matches={} writable={} sharing={:?} scope={:?}",
-                alias.start,
-                alias.start.saturating_add(alias.size as u64),
-                alias.ipa,
-                affine_translation_matches(alias.start, alias.ipa),
-                alias.physical_ipa,
-                alias.physical_size,
-                alias.physical_host_addr,
-                alias.owner_generation,
+                alias.start(),
+                alias.start().saturating_add(alias.size() as u64),
+                alias.ipa(),
+                affine_translation_matches(alias.start(), alias.ipa()),
+                alias.physical_ipa(),
+                alias.physical_size(),
+                alias.physical_host_addr(),
+                alias.owner_generation(),
                 owner_matches,
-                alias.guest_writable,
-                alias.sharing,
-                alias.ownership_scope,
+                alias.guest_writable(),
+                alias.sharing(),
+                alias.ownership_scope(),
             );
         }
 
@@ -6970,53 +6974,59 @@ impl HvfTaskState {
             self.container_root,
             |alias| {
                 alias_matches_process_scope(
-                    alias.ownership_scope,
+                    alias.ownership_scope(),
                     self.mm_root_slot,
                     self.container_root,
-                ) && alias.start < semantic_end
+                ) && alias.start() < semantic_end
                     && alias
-                        .start
-                        .checked_add(alias.size as u64)
+                        .start()
+                        .checked_add(alias.size() as u64)
                         .is_some_and(|alias_end| semantic_va < alias_end)
-                    && affine_translation_matches(alias.start, alias.ipa)
-                    && physical_ipa >= alias.physical_ipa
+                    && affine_translation_matches(alias.start(), alias.ipa())
+                    && physical_ipa >= alias.physical_ipa()
                     && physical_end
                         <= alias
-                            .physical_ipa
-                            .saturating_add(alias.physical_size as u64)
+                            .physical_ipa()
+                            .saturating_add(alias.physical_size() as u64)
             },
         );
         if let Some(alias) = alias_candidates.into_iter().find(|alias| {
             if self.persistent_vm_lifecycle
-                && is_reusable_global_frame_extent(alias.physical_ipa, alias.physical_size as u64)
+                && is_reusable_global_frame_extent(
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                )
             {
                 global_frame_host_owner_matches_in(
                     custody,
-                    alias.physical_ipa,
-                    alias.physical_size as u64,
-                    alias.physical_host_addr,
-                    alias.owner_generation,
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                    alias.physical_host_addr(),
+                    alias.owner_generation(),
                 )
             } else {
-                alias_backing_is_live(alias.physical_host_addr)
+                alias_backing_is_live(alias.physical_host_addr())
             }
         }) {
-            let offset = usize::try_from(physical_ipa - alias.physical_ipa).ok()?;
+            let offset = usize::try_from(physical_ipa - alias.physical_ipa()).ok()?;
             if self.persistent_vm_lifecycle
-                && is_reusable_global_frame_extent(alias.physical_ipa, alias.physical_size as u64)
+                && is_reusable_global_frame_extent(
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                )
             {
                 if let Some(pin) = pin_exact_live_global_frame_owner_in(
                     custody,
-                    alias.physical_ipa,
-                    alias.physical_size as u64,
-                    alias.physical_host_addr,
-                    alias.owner_generation,
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                    alias.physical_host_addr(),
+                    alias.owner_generation(),
                 ) {
                     return Some(PhysicalCowSource::pinned(pin, offset, physical_ipa));
                 }
             } else {
                 return Some(PhysicalCowSource::unpinned(
-                    unsafe { (alias.physical_host_addr as *mut u8).add(offset) },
+                    unsafe { (alias.physical_host_addr() as *mut u8).add(offset) },
                     physical_ipa,
                 ));
             }
@@ -7333,13 +7343,16 @@ impl HvfTaskState {
         };
         let alias_is_live = |alias: &AliasBacking| {
             !self.persistent_vm_lifecycle
-                || !is_reusable_global_frame_extent(alias.physical_ipa, alias.physical_size as u64)
+                || !is_reusable_global_frame_extent(
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                )
                 || global_frame_host_owner_matches_in(
                     custody,
-                    alias.physical_ipa,
-                    alias.physical_size as u64,
-                    alias.physical_host_addr,
-                    alias.owner_generation,
+                    alias.physical_ipa(),
+                    alias.physical_size() as u64,
+                    alias.physical_host_addr(),
+                    alias.owner_generation(),
                 )
         };
         if let Some(ipa) = stage1_ipa {
@@ -7367,19 +7380,19 @@ impl HvfTaskState {
                         // this MM: copy offsets and sparse-materialization bounds
                         // must come from the requested VA's exact translation.
                         alias_matches_process_scope(
-                            alias.ownership_scope,
+                            alias.ownership_scope(),
                             self.mm_root_slot,
                             self.container_root,
-                        ) && address >= alias.start
+                        ) && address >= alias.start()
                             && address.checked_add(length as u64).is_some_and(|end| {
                                 alias
-                                    .start
-                                    .checked_add(alias.size as u64)
+                                    .start()
+                                    .checked_add(alias.size() as u64)
                                     .is_some_and(|limit| end <= limit)
                             })
-                            && alias.ipa.checked_add(address - alias.start) == Some(ipa)
-                            && ipa >= alias.ipa
-                            && ipa < alias.ipa.saturating_add(alias.size as u64)
+                            && alias.ipa().checked_add(address - alias.start()) == Some(ipa)
+                            && ipa >= alias.ipa()
+                            && ipa < alias.ipa().saturating_add(alias.size() as u64)
                     });
             if let Some(alias) = alias_candidates
                 .into_iter()
@@ -7433,8 +7446,8 @@ impl HvfTaskState {
                         self.container_root,
                         |alias| {
                             alias
-                                .start
-                                .checked_add(alias.size as u64)
+                                .start()
+                                .checked_add(alias.size() as u64)
                                 .is_some_and(|limit| end <= limit)
                         },
                     );
@@ -7450,10 +7463,10 @@ impl HvfTaskState {
                 return true;
             }
             current_registry_projection().is_some_and(|alias: AliasBacking| {
-                alias.physical_ipa == mapping.physical_ipa
-                    && alias.physical_size == mapping.physical_size
-                    && alias.owner_generation == mapping.owner_generation
-                    && alias.ipa.checked_add(address - alias.start)
+                alias.physical_ipa() == mapping.physical_ipa
+                    && alias.physical_size() == mapping.physical_size
+                    && alias.owner_generation() == mapping.owner_generation
+                    && alias.ipa().checked_add(address - alias.start())
                         == mapping.ipa.checked_add(address - mapping.start)
             })
         };

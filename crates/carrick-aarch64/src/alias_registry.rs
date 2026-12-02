@@ -56,10 +56,10 @@ pub fn alias_ownership_scope(
     }
 }
 
-pub fn rebind_inherited_alias_to_process(
-    mut alias: AliasBacking,
+pub fn rebind_inherited_alias_to_process<O>(
+    mut alias: AliasBacking<O>,
     mm_root_slot: (u64, u64),
-) -> AliasBacking {
+) -> AliasBacking<O> {
     alias.ownership_scope = AliasOwnershipScope::MmRootSlot {
         base: mm_root_slot.0,
         size: mm_root_slot.1,
@@ -67,6 +67,9 @@ pub fn rebind_inherited_alias_to_process(
     alias
 }
 
+/// The fields of an [`AliasBacking`], as a plain value: what a carrier
+/// describes when it publishes a row, and what a row reads back as. It
+/// carries no owner brand, so on its own it is not a row (#3488).
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -74,7 +77,7 @@ pub fn rebind_inherited_alias_to_process(
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub struct AliasBacking {
+pub struct AliasBackingParts {
     /// Guest VIRTUAL start of the alias (the syscall-path region key).
     pub start: u64,
     pub ipa: u64,
@@ -101,6 +104,294 @@ pub struct AliasBacking {
     /// against — see [`GlobalFrameHostOwner::generation`]. Without it a row that
     /// outlives its lease silently re-authenticates against the next one.
     pub owner_generation: u64,
+}
+
+/// One alias row, branded with its carrier's publication-version owner `O`.
+///
+/// The brand is the carrier-owned key (#3488): a carrier instantiates its
+/// registry, and so its rows, with its own owner key type, which no other
+/// crate can name. Fields are private, so a row exists only through
+/// [`AliasBacking::from_parts`] under a brand its builder can name, and a
+/// carrier's registry accepts rows of its own brand only.
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::alias_registry::AliasBacking;
+/// // An outside crate cannot build a row field by field.
+/// let _row: AliasBacking<u64> = AliasBacking {
+///     start: 0,
+///     ..todo!()
+/// };
+/// ```
+///
+/// ```compile_fail,E0603
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasBackingParts};
+/// mod carrier {
+///     // The carrier's owner key: private to the carrier, like HVF's
+///     // `HvpatchCarrierTaskStateKey`.
+///     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+///     struct Key;
+/// }
+/// // Outside the carrier, a row of the carrier's brand cannot be named, so
+/// // it cannot be built either.
+/// fn forge(parts: AliasBackingParts) -> AliasBacking<carrier::Key> {
+///     AliasBacking::from_parts(parts)
+/// }
+/// ```
+pub struct AliasBacking<O> {
+    /// Guest VIRTUAL start of the alias (the syscall-path region key).
+    start: u64,
+    ipa: u64,
+    host_addr: usize,
+    /// Exact guest-visible VA/IPA extent. This deliberately excludes any
+    /// host/HVF granule padding retained by `physical_size` below.
+    size: usize,
+    /// The whole HVF-granular stage-2 extent retained behind this semantic
+    /// fragment. Partial Linux unmaps split only the live fields above; VM
+    /// rebuild and frame inventory continue to use this exact physical extent.
+    physical_ipa: u64,
+    physical_host_addr: usize,
+    physical_size: usize,
+    perms: u64,
+    /// Whether the guest may WRITE the alias (a PROT_READ MAP_SHARED file alias
+    /// must EFAULT a syscall write, not SIGBUS the host through the raw pointer).
+    guest_writable: bool,
+    sharing: GuestMappingSharing,
+    ownership_scope: AliasOwnershipScope,
+    inventory_backing: InventoryBackingIdentity,
+    shared_key_base: Option<carrick_guest_mem::SharedFutexFileIdentity>,
+    shared_key_offset: u64,
+    /// Which incarnation of the global-frame lease this row was published
+    /// against — see [`GlobalFrameHostOwner::generation`]. Without it a row that
+    /// outlives its lease silently re-authenticates against the next one.
+    owner_generation: u64,
+    owner: core::marker::PhantomData<fn() -> O>,
+}
+
+// Not derived: a derive would bound every impl on `O`, and the brand is
+// a zero-sized marker. `Debug` prints exactly the fields the derive printed.
+impl<O> ::core::clone::Clone for AliasBacking<O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O> ::core::marker::Copy for AliasBacking<O> {}
+
+impl<O> ::core::cmp::PartialEq for AliasBacking<O> {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl<O> ::core::cmp::Eq for AliasBacking<O> {}
+
+impl<O> ::core::fmt::Debug for AliasBacking<O> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AliasBacking")
+            .field("start", &self.start)
+            .field("ipa", &self.ipa)
+            .field("host_addr", &self.host_addr)
+            .field("size", &self.size)
+            .field("physical_ipa", &self.physical_ipa)
+            .field("physical_host_addr", &self.physical_host_addr)
+            .field("physical_size", &self.physical_size)
+            .field("perms", &self.perms)
+            .field("guest_writable", &self.guest_writable)
+            .field("sharing", &self.sharing)
+            .field("ownership_scope", &self.ownership_scope)
+            .field("inventory_backing", &self.inventory_backing)
+            .field("shared_key_base", &self.shared_key_base)
+            .field("shared_key_offset", &self.shared_key_offset)
+            .field("owner_generation", &self.owner_generation)
+            .finish()
+    }
+}
+
+impl<O> AliasBacking<O> {
+    /// Build a row of brand `O` from its fields.
+    pub fn from_parts(parts: AliasBackingParts) -> Self {
+        let AliasBackingParts {
+            start,
+            ipa,
+            host_addr,
+            size,
+            physical_ipa,
+            physical_host_addr,
+            physical_size,
+            perms,
+            guest_writable,
+            sharing,
+            ownership_scope,
+            inventory_backing,
+            shared_key_base,
+            shared_key_offset,
+            owner_generation,
+        } = parts;
+        Self {
+            start,
+            ipa,
+            host_addr,
+            size,
+            physical_ipa,
+            physical_host_addr,
+            physical_size,
+            perms,
+            guest_writable,
+            sharing,
+            ownership_scope,
+            inventory_backing,
+            shared_key_base,
+            shared_key_offset,
+            owner_generation,
+            owner: core::marker::PhantomData,
+        }
+    }
+
+    // Setters edit this copy only: a registry's rows are reachable read-only,
+    // and the brand is unchanged, so no setter can forge or desync a row.
+    pub fn set_start(&mut self, start: u64) {
+        self.start = start;
+    }
+
+    pub fn set_ipa(&mut self, ipa: u64) {
+        self.ipa = ipa;
+    }
+
+    pub fn set_host_addr(&mut self, host_addr: usize) {
+        self.host_addr = host_addr;
+    }
+
+    pub fn set_size(&mut self, size: usize) {
+        self.size = size;
+    }
+
+    pub fn set_physical_ipa(&mut self, physical_ipa: u64) {
+        self.physical_ipa = physical_ipa;
+    }
+
+    pub fn set_physical_host_addr(&mut self, physical_host_addr: usize) {
+        self.physical_host_addr = physical_host_addr;
+    }
+
+    pub fn set_physical_size(&mut self, physical_size: usize) {
+        self.physical_size = physical_size;
+    }
+
+    pub fn set_perms(&mut self, perms: u64) {
+        self.perms = perms;
+    }
+
+    pub fn set_guest_writable(&mut self, guest_writable: bool) {
+        self.guest_writable = guest_writable;
+    }
+
+    pub fn set_sharing(&mut self, sharing: GuestMappingSharing) {
+        self.sharing = sharing;
+    }
+
+    pub fn set_ownership_scope(&mut self, ownership_scope: AliasOwnershipScope) {
+        self.ownership_scope = ownership_scope;
+    }
+
+    pub fn set_inventory_backing(&mut self, inventory_backing: InventoryBackingIdentity) {
+        self.inventory_backing = inventory_backing;
+    }
+
+    pub fn set_shared_key_base(
+        &mut self,
+        shared_key_base: Option<carrick_guest_mem::SharedFutexFileIdentity>,
+    ) {
+        self.shared_key_base = shared_key_base;
+    }
+
+    pub fn set_shared_key_offset(&mut self, shared_key_offset: u64) {
+        self.shared_key_offset = shared_key_offset;
+    }
+
+    pub fn set_owner_generation(&mut self, owner_generation: u64) {
+        self.owner_generation = owner_generation;
+    }
+
+    /// This row's fields, as a plain value.
+    pub fn parts(&self) -> AliasBackingParts {
+        AliasBackingParts {
+            start: self.start,
+            ipa: self.ipa,
+            host_addr: self.host_addr,
+            size: self.size,
+            physical_ipa: self.physical_ipa,
+            physical_host_addr: self.physical_host_addr,
+            physical_size: self.physical_size,
+            perms: self.perms,
+            guest_writable: self.guest_writable,
+            sharing: self.sharing,
+            ownership_scope: self.ownership_scope,
+            inventory_backing: self.inventory_backing,
+            shared_key_base: self.shared_key_base,
+            shared_key_offset: self.shared_key_offset,
+            owner_generation: self.owner_generation,
+        }
+    }
+
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub fn ipa(&self) -> u64 {
+        self.ipa
+    }
+
+    pub fn host_addr(&self) -> usize {
+        self.host_addr
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn physical_ipa(&self) -> u64 {
+        self.physical_ipa
+    }
+
+    pub fn physical_host_addr(&self) -> usize {
+        self.physical_host_addr
+    }
+
+    pub fn physical_size(&self) -> usize {
+        self.physical_size
+    }
+
+    pub fn perms(&self) -> u64 {
+        self.perms
+    }
+
+    pub fn guest_writable(&self) -> bool {
+        self.guest_writable
+    }
+
+    pub fn sharing(&self) -> GuestMappingSharing {
+        self.sharing
+    }
+
+    pub fn ownership_scope(&self) -> AliasOwnershipScope {
+        self.ownership_scope
+    }
+
+    pub fn inventory_backing(&self) -> InventoryBackingIdentity {
+        self.inventory_backing
+    }
+
+    pub fn shared_key_base(&self) -> Option<carrick_guest_mem::SharedFutexFileIdentity> {
+        self.shared_key_base
+    }
+
+    pub fn shared_key_offset(&self) -> u64 {
+        self.shared_key_offset
+    }
+
+    pub fn owner_generation(&self) -> u64 {
+        self.owner_generation
+    }
 }
 
 pub fn semantic_extent_size(start: u64, end: u64) -> usize {
@@ -141,9 +432,9 @@ pub fn is_kernel_only_stage1_range(start: u64, len: usize) -> bool {
 /// order is still available exactly: several lookups take the LAST matching
 /// row, and that must keep meaning "most recently registered", not "in
 /// whichever scope happens to sort last".
-pub type AliasExactFirstIndex = std::collections::BTreeMap<
+pub type AliasExactFirstIndex<O> = std::collections::BTreeMap<
     AliasOwnershipScope,
-    std::collections::BTreeMap<(u64, u64), (u64, AliasBacking)>,
+    std::collections::BTreeMap<(u64, u64), (u64, AliasBacking<O>)>,
 >;
 
 /// Width-class partitioned start-keyed index for interval containment and overlap queries.
@@ -156,15 +447,9 @@ pub type AliasExactFirstIndex = std::collections::BTreeMap<
 /// against the few rows in that class. Candidate selection is O(log n + answers)
 /// across active classes (<= 40 classes), eliminating full scans across thousands
 /// of irrelevant rows.
-#[derive(
-    ::core::fmt::Debug,
-    ::core::default::Default,
-    ::core::clone::Clone,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
-pub struct AliasClassIndex {
-    pub by_class_start: std::collections::BTreeMap<(u32, u64), Vec<(u64, AliasBacking)>>,
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::core::cmp::Eq)]
+pub struct AliasClassIndex<O> {
+    pub by_class_start: std::collections::BTreeMap<(u32, u64), Vec<(u64, AliasBacking<O>)>>,
     pub class_counts: std::collections::BTreeMap<u32, usize>,
     /// Which window of a row this index keys: its semantic window (`size`
     /// bytes from the caller's start key) or its physical stage-2 extent.
@@ -192,7 +477,18 @@ pub enum AliasWindowDomain {
     Physical,
 }
 
-impl AliasClassIndex {
+// Not derived: see `AliasVersionRegistry`'s `Default`.
+impl<O> ::core::default::Default for AliasClassIndex<O> {
+    fn default() -> Self {
+        Self {
+            by_class_start: Default::default(),
+            class_counts: Default::default(),
+            domain: Default::default(),
+        }
+    }
+}
+
+impl<O> AliasClassIndex<O> {
     /// An index over rows' physical stage-2 extents.
     pub fn physical() -> Self {
         Self {
@@ -202,7 +498,7 @@ impl AliasClassIndex {
     }
 
     /// The width of `alias`'s window in this index's domain.
-    pub fn width(&self, alias: &AliasBacking) -> u64 {
+    pub fn width(&self, alias: &AliasBacking<O>) -> u64 {
         match self.domain {
             AliasWindowDomain::Semantic => alias.size as u64,
             AliasWindowDomain::Physical => alias.physical_size as u64,
@@ -232,7 +528,7 @@ impl AliasClassIndex {
         }
     }
 
-    pub fn insert(&mut self, start_key: u64, seq: u64, alias: AliasBacking) {
+    pub fn insert(&mut self, start_key: u64, seq: u64, alias: AliasBacking<O>) {
         let class = Self::class(self.width(&alias));
         self.by_class_start
             .entry((class, start_key))
@@ -241,7 +537,7 @@ impl AliasClassIndex {
         *self.class_counts.entry(class).or_default() += 1;
     }
 
-    pub fn remove(&mut self, start_key: u64, seq: u64, alias: AliasBacking) {
+    pub fn remove(&mut self, start_key: u64, seq: u64, alias: AliasBacking<O>) {
         let class = Self::class(self.width(&alias));
         if let Some(rows) = self.by_class_start.get_mut(&(class, start_key)) {
             if let Some(at) = rows.iter().position(|row| *row == (seq, alias)) {
@@ -267,7 +563,7 @@ impl AliasClassIndex {
     }
 
     /// Exact rows matching `start_key` and `size`.
-    pub fn rows_at(&self, start_key: u64, size: u64) -> &[(u64, AliasBacking)] {
+    pub fn rows_at(&self, start_key: u64, size: u64) -> &[(u64, AliasBacking<O>)] {
         let class = Self::class(size);
         self.by_class_start
             .get(&(class, start_key))
@@ -278,7 +574,7 @@ impl AliasClassIndex {
     }
 
     /// Every row beginning at `start_key` across all active classes.
-    pub fn rows_at_start(&self, start_key: u64) -> impl Iterator<Item = &(u64, AliasBacking)> {
+    pub fn rows_at_start(&self, start_key: u64) -> impl Iterator<Item = &(u64, AliasBacking<O>)> {
         self.class_counts.keys().copied().flat_map(move |class| {
             self.by_class_start
                 .get(&(class, start_key))
@@ -295,7 +591,7 @@ impl AliasClassIndex {
         &self,
         start: u64,
         end: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
     ) -> Option<u64> {
         if start >= end {
             return None;
@@ -336,7 +632,7 @@ impl AliasClassIndex {
         &self,
         start: u64,
         end: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
     ) -> bool {
         for &class in self.class_counts.keys().rev() {
             let radius = Self::class_radius(class);
@@ -370,7 +666,7 @@ impl AliasClassIndex {
         &self,
         start: u64,
         end: u64,
-    ) -> impl Iterator<Item = &(u64, AliasBacking)> + '_ {
+    ) -> impl Iterator<Item = &(u64, AliasBacking<O>)> + '_ {
         self.class_counts
             .keys()
             .copied()
@@ -390,8 +686,8 @@ impl AliasClassIndex {
     pub fn newest_containing(
         &self,
         probe: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.newest_containing_with_seq(probe, matches)
             .map(|(_, alias)| alias)
     }
@@ -400,9 +696,9 @@ impl AliasClassIndex {
     pub fn newest_containing_with_seq(
         &self,
         probe: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<(u64, AliasBacking)> {
-        let mut newest: Option<(u64, AliasBacking)> = None;
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<(u64, AliasBacking<O>)> {
+        let mut newest: Option<(u64, AliasBacking<O>)> = None;
         for class in self.class_counts.keys() {
             let radius = Self::class_radius(*class);
             let lower = probe.saturating_sub(radius.saturating_sub(1));
@@ -435,8 +731,8 @@ impl AliasClassIndex {
     pub fn containing_candidates(
         &self,
         probe: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
         let mut found = self.containing_candidates_with_seq(probe, matches);
         found.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
         found.into_iter().map(|(_, alias)| alias).collect()
@@ -447,9 +743,9 @@ impl AliasClassIndex {
     pub fn containing_candidates_with_seq(
         &self,
         probe: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<(u64, AliasBacking)> {
-        let mut found: Vec<(u64, AliasBacking)> = Vec::new();
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<(u64, AliasBacking<O>)> {
+        let mut found: Vec<(u64, AliasBacking<O>)> = Vec::new();
         for class in self.class_counts.keys() {
             let radius = Self::class_radius(*class);
             let lower = probe.saturating_sub(radius.saturating_sub(1));
@@ -477,9 +773,9 @@ impl AliasClassIndex {
         &self,
         start: u64,
         end: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<(u64, AliasBacking)> {
-        let mut found: Vec<(u64, u64, AliasBacking)> = Vec::new();
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<(u64, AliasBacking<O>)> {
+        let mut found: Vec<(u64, u64, AliasBacking<O>)> = Vec::new();
         if start >= end {
             return Vec::new();
         }
@@ -512,9 +808,9 @@ impl AliasClassIndex {
     pub fn oldest_containing(
         &self,
         probe: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
-        let mut oldest: Option<(u64, AliasBacking)> = None;
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
+        let mut oldest: Option<(u64, AliasBacking<O>)> = None;
         for class in self.class_counts.keys() {
             let radius = Self::class_radius(*class);
             let lower = probe.saturating_sub(radius.saturating_sub(1));
@@ -536,19 +832,22 @@ impl AliasClassIndex {
     }
 }
 
-#[derive(
-    ::core::clone::Clone,
-    ::core::fmt::Debug,
-    ::core::default::Default,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub struct RetiredRows {
-    pub aliases: Vec<AliasBacking>,
+#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
+pub struct RetiredRows<O> {
+    pub aliases: Vec<AliasBacking<O>>,
 }
 
-impl RetiredRows {
-    pub fn new(aliases: Vec<AliasBacking>) -> Self {
+// Not derived: see `AliasVersionRegistry`'s `Default`.
+impl<O> ::core::default::Default for RetiredRows<O> {
+    fn default() -> Self {
+        Self {
+            aliases: Vec::new(),
+        }
+    }
+}
+
+impl<O> RetiredRows<O> {
+    pub fn new(aliases: Vec<AliasBacking<O>>) -> Self {
         Self { aliases }
     }
 
@@ -562,22 +861,22 @@ impl RetiredRows {
         self.aliases.is_empty()
     }
 
-    pub fn into_vec(self) -> Vec<AliasBacking> {
+    pub fn into_vec(self) -> Vec<AliasBacking<O>> {
         self.aliases
     }
 }
 
-impl std::ops::Deref for RetiredRows {
-    type Target = [AliasBacking];
+impl<O> std::ops::Deref for RetiredRows<O> {
+    type Target = [AliasBacking<O>];
 
     fn deref(&self) -> &Self::Target {
         &self.aliases
     }
 }
 
-impl IntoIterator for RetiredRows {
-    type Item = AliasBacking;
-    type IntoIter = std::vec::IntoIter<AliasBacking>;
+impl<O> IntoIterator for RetiredRows<O> {
+    type Item = AliasBacking<O>;
+    type IntoIter = std::vec::IntoIter<AliasBacking<O>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.aliases.into_iter()
@@ -586,7 +885,7 @@ impl IntoIterator for RetiredRows {
 
 #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
 pub struct AliasScopeBucket<O> {
-    pub rows: Vec<(u64, AliasBacking)>,
+    rows: Vec<(u64, AliasBacking<O>)>,
     pub replay: std::collections::BTreeSet<ReplayMappingKey>,
     pub versions: AliasVersionRegistry<O>,
 }
@@ -602,8 +901,37 @@ impl<O> ::core::default::Default for AliasScopeBucket<O> {
     }
 }
 
+impl<O> AliasScopeBucket<O> {
+    pub fn rows(&self) -> &[(u64, AliasBacking<O>)] {
+        &self.rows
+    }
+
+    fn edit(&mut self) -> AliasScopeBucketMut<'_, O> {
+        AliasScopeBucketMut {
+            rows: &self.rows,
+            replay: &mut self.replay,
+            versions: &mut self.versions,
+        }
+    }
+}
+
+/// A carrier's write view of one scope bucket: its replay set and publication
+/// versions are editable, its rows are not. Rows change only through the
+/// registry's own methods, which keep every derived index in step (#3488).
+pub struct AliasScopeBucketMut<'bucket, O> {
+    rows: &'bucket [(u64, AliasBacking<O>)],
+    pub replay: &'bucket mut std::collections::BTreeSet<ReplayMappingKey>,
+    pub versions: &'bucket mut AliasVersionRegistry<O>,
+}
+
+impl<O> AliasScopeBucketMut<'_, O> {
+    pub fn rows(&self) -> &[(u64, AliasBacking<O>)] {
+        self.rows
+    }
+}
+
 impl<O> std::ops::Deref for AliasScopeBucket<O> {
-    type Target = [(u64, AliasBacking)];
+    type Target = [(u64, AliasBacking<O>)];
 
     fn deref(&self) -> &Self::Target {
         &self.rows
@@ -776,10 +1104,10 @@ pub enum AliasUnmapCommit {
 /// strictly fewer of them; that is the restart bound.
 pub fn alias_unmap_footprint<O: AliasVersionOwner>(
     registry: &AliasRegistry<O>,
-    window_rows: &[AliasBacking],
+    window_rows: &[AliasBacking<O>],
     mm_root_slot: Option<(u64, u64)>,
     container_root: ContainerRootToken,
-) -> Vec<AliasBacking> {
+) -> Vec<AliasBacking<O>> {
     registry.visible_extent_rows(
         window_rows
             .iter()
@@ -791,7 +1119,7 @@ pub fn alias_unmap_footprint<O: AliasVersionOwner>(
 
 /// One alias row in a fatal-report-sized form: semantic span, physical
 /// extent, owner incarnation and scope.
-pub fn compact_alias_row(alias: &AliasBacking) -> String {
+pub fn compact_alias_row<O>(alias: &AliasBacking<O>) -> String {
     let scope = match alias.ownership_scope {
         AliasOwnershipScope::MmRootSlot { base, .. } => format!("mm{base:x}"),
         AliasOwnershipScope::ContainerRoot(token) => format!("ct{}", token.raw()),
@@ -869,41 +1197,68 @@ impl AliasVisibleRevisions {
 
 /// Generic over its publication-version owner `O`: the carrier instantiates
 /// it with its own directory key, which only that carrier can mint (#3352).
+///
+/// Its rows and every derived index are private (#3488). Rows change only
+/// through methods that keep the indexes in step; an outside crate reads the
+/// indexes and cannot write them, nor drive the raw index maintenance:
+///
+/// ```compile_fail,E0616
+/// use carrick_aarch64::alias_registry::AliasRegistry;
+/// let mut registry = AliasRegistry::<u64>::default();
+/// registry.by_physical_start.clear();
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasRegistry};
+/// fn desync(registry: &mut AliasRegistry<u64>, row: AliasBacking<u64>) {
+///     registry.index_insert(0, row);
+/// }
+/// ```
+///
+/// A carrier edits a bucket's replay set and versions through
+/// [`AliasScopeBucketMut`], which offers its rows read-only:
+///
+/// ```compile_fail,E0616
+/// use carrick_aarch64::alias_registry::{AliasOwnershipScope, AliasRegistry};
+/// let mut registry = AliasRegistry::<u64>::default();
+/// let bucket = registry.scope_bucket_entry(AliasOwnershipScope::Global);
+/// let _ = bucket.rows;
+/// ```
 #[derive(::core::fmt::Debug, ::core::clone::Clone)]
 pub struct AliasRegistry<O> {
-    pub by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasScopeBucket<O>>,
+    by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasScopeBucket<O>>,
     /// First row for each exact semantic key inside a scope: insertion sequence
     /// and value. Receipt publication asks exactly this question for every row;
     /// locating it through the scope `Vec` made a k-row publication O(k * rows-in-mm).
-    pub exact_first_by_scope: AliasExactFirstIndex,
-    pub next_seq: u64,
+    exact_first_by_scope: AliasExactFirstIndex<O>,
+    next_seq: u64,
     /// Monotonic semantic-mutation revision used only to prove that a fork
     /// snapshot and delayed retirement observed one coherent alias view.
-    pub revision: u64,
+    revision: u64,
     /// Per-scope monotonic revision. A fork cache keyed on the process-visible
     /// scopes avoids invalidation when a DIFFERENT scope (e.g. a child's
     /// `MmRootSlot`) is the only one that mutated. The global `revision` is
     /// still bumped on every mutation for consumers that need a carrier-wide
     /// epoch (retirement coherence).
-    pub scope_revisions: std::collections::BTreeMap<AliasOwnershipScope, u64>,
+    scope_revisions: std::collections::BTreeMap<AliasOwnershipScope, u64>,
     /// Maintained total of every bucket's length; see [`Self::len`].
-    pub rows: usize,
+    rows: usize,
     /// Exact physical stage-2 start index used by delayed owner retirement.
     /// The retired owner identity supplies the exact length/host/generation;
     /// this keeps candidate selection O(log n + rows at that physical start)
     /// instead of walking every live process in the carrier.
-    pub by_physical_start: std::collections::BTreeMap<u64, Vec<(u64, AliasBacking)>>,
+    by_physical_start: std::collections::BTreeMap<u64, Vec<(u64, AliasBacking<O>)>>,
     /// Per-scope physical stage-2 window index. COW retention asks whether
     /// another semantic VA in this exact mm still projects the source frame;
     /// indexing by `(scope, physical_ipa)` keeps that question bounded to the
     /// two visible scopes and to rows capable of containing the compound.
-    pub by_scope_physical_start:
-        std::collections::BTreeMap<(AliasOwnershipScope, u64), Vec<(u64, AliasBacking)>>,
+    by_scope_physical_start:
+        std::collections::BTreeMap<(AliasOwnershipScope, u64), Vec<(u64, AliasBacking<O>)>>,
     /// Live physical window sizes per scope. The largest key is the exact
     /// lower-bound radius for that scope's containment query; unlike a global
     /// ever-grown maximum, removing a huge row shrinks the search again and a
     /// foreign process can never widen another mm's lookup.
-    pub physical_size_counts_by_scope:
+    physical_size_counts_by_scope:
         std::collections::BTreeMap<AliasOwnershipScope, std::collections::BTreeMap<u64, usize>>,
     /// The VA-window and IPA-window rows, bucketed by window SIZE CLASS.
     ///
@@ -914,24 +1269,24 @@ pub struct AliasRegistry<O> {
     /// against the few rows in that class. This makes interval containment
     /// queries O(log n + answers) across active classes (<= 40 classes),
     /// eliminating carrier CPU hotspots in futex resolution and alias lookup.
-    pub va_classes: AliasClassIndex,
-    pub ipa_classes: AliasClassIndex,
+    va_classes: AliasClassIndex<O>,
+    ipa_classes: AliasClassIndex<O>,
     /// `va_classes`, partitioned by ownership scope. A question one process
     /// asks about one of its guest VAs is answered from the (at most two)
     /// scopes it can see: fork siblings hold rows at numerically identical
     /// VAs, and the carrier-wide index would offer every one of them.
-    pub va_classes_by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex>,
+    va_classes_by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex<O>>,
     /// Each scope's rows keyed by physical stage-2 start and classified by
     /// physical extent width, so "which of this mm's rows contains this
     /// physical page" is a lookup even when one scope holds a very wide
     /// extent beside many narrow ones.
-    pub physical_classes_by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex>,
+    physical_classes_by_scope: std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex<O>>,
     /// The writer holding the lock now; see [`AliasRegistryWriter`].
-    pub writer: AliasRegistryWriter,
-    pub writer_actor: AliasWriterActor,
-    pub writer_site: Option<&'static std::panic::Location<'static>>,
+    writer: AliasRegistryWriter,
+    writer_actor: AliasWriterActor,
+    writer_site: Option<&'static std::panic::Location<'static>>,
     /// Row-changing mutations, attributed to their writer.
-    pub mutation_log: AliasRegistryMutationLog,
+    mutation_log: AliasRegistryMutationLog,
 }
 
 // Not derived: see `AliasVersionRegistry`'s `Default`.
@@ -960,7 +1315,7 @@ impl<O> ::core::default::Default for AliasRegistry<O> {
 }
 
 impl<O: AliasVersionOwner> AliasRegistry<O> {
-    pub fn bump_revision(&mut self) {
+    pub(crate) fn bump_revision(&mut self) {
         self.revision = self.revision.checked_add(1).unwrap_or_else(|| {
             carrick_fatal!(
                 "hvpatch::host_alias",
@@ -974,11 +1329,293 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         self.revision
     }
 
+    /// The scope buckets, read-only. A bucket's rows are mirrored by every
+    /// derived index below, so only this registry's own methods may change
+    /// them (#3488); carriers reach a bucket's replay set and publication
+    /// versions through [`AliasScopeBucketMut`].
+    pub fn by_scope(
+        &self,
+    ) -> &std::collections::BTreeMap<AliasOwnershipScope, AliasScopeBucket<O>> {
+        &self.by_scope
+    }
+
+    /// `scope`'s bucket, for a replay or version edit. `None` when the scope
+    /// holds no bucket.
+    pub fn scope_bucket_mut(
+        &mut self,
+        scope: AliasOwnershipScope,
+    ) -> Option<AliasScopeBucketMut<'_, O>> {
+        self.by_scope.get_mut(&scope).map(AliasScopeBucket::edit)
+    }
+
+    /// `scope`'s bucket for a version edit, beside the exact-first index read
+    /// in the same pass (receipt retirement compares a chain's top against the
+    /// row live now).
+    pub fn scope_bucket_mut_and_exact_first(
+        &mut self,
+        scope: AliasOwnershipScope,
+    ) -> Option<(AliasScopeBucketMut<'_, O>, &AliasExactFirstIndex<O>)> {
+        let Self {
+            by_scope,
+            exact_first_by_scope,
+            ..
+        } = self;
+        by_scope
+            .get_mut(&scope)
+            .map(|bucket| (bucket.edit(), &*exact_first_by_scope))
+    }
+
+    /// `scope`'s bucket, created empty when absent, for a replay or version
+    /// edit.
+    pub fn scope_bucket_entry(&mut self, scope: AliasOwnershipScope) -> AliasScopeBucketMut<'_, O> {
+        self.by_scope.entry(scope).or_default().edit()
+    }
+
+    /// Every bucket, in scope order, for a replay or version edit.
+    pub fn scope_buckets_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (AliasOwnershipScope, AliasScopeBucketMut<'_, O>)> {
+        self.by_scope
+            .iter_mut()
+            .map(|(&scope, bucket)| (scope, bucket.edit()))
+    }
+
+    /// Name the writer that holds the carrier's registry lock now; every
+    /// row-changing mutation until [`Self::clear_writer`] is attributed to it.
+    pub fn set_writer(
+        &mut self,
+        writer: AliasRegistryWriter,
+        actor: AliasWriterActor,
+        site: &'static std::panic::Location<'static>,
+    ) {
+        self.writer = writer;
+        self.writer_actor = actor;
+        self.writer_site = Some(site);
+    }
+
+    /// Drop the writer attribution when the carrier releases its lock.
+    pub fn clear_writer(&mut self) {
+        self.writer = AliasRegistryWriter::Unattributed;
+        self.writer_actor = AliasWriterActor::Unknown;
+        self.writer_site = None;
+    }
+
+    pub fn writer(&self) -> AliasRegistryWriter {
+        self.writer
+    }
+
+    pub fn writer_actor(&self) -> AliasWriterActor {
+        self.writer_actor
+    }
+
+    pub fn writer_site(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.writer_site
+    }
+
+    pub fn mutation_log(&self) -> &AliasRegistryMutationLog {
+        &self.mutation_log
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn exact_first_by_scope(&self) -> &AliasExactFirstIndex<O> {
+        &self.exact_first_by_scope
+    }
+
+    pub fn by_physical_start(
+        &self,
+    ) -> &std::collections::BTreeMap<u64, Vec<(u64, AliasBacking<O>)>> {
+        &self.by_physical_start
+    }
+
+    pub fn by_scope_physical_start(
+        &self,
+    ) -> &std::collections::BTreeMap<(AliasOwnershipScope, u64), Vec<(u64, AliasBacking<O>)>> {
+        &self.by_scope_physical_start
+    }
+
+    pub fn physical_size_counts_by_scope(
+        &self,
+    ) -> &std::collections::BTreeMap<AliasOwnershipScope, std::collections::BTreeMap<u64, usize>>
+    {
+        &self.physical_size_counts_by_scope
+    }
+
+    pub fn va_classes(&self) -> &AliasClassIndex<O> {
+        &self.va_classes
+    }
+
+    pub fn ipa_classes(&self) -> &AliasClassIndex<O> {
+        &self.ipa_classes
+    }
+
+    pub fn va_classes_by_scope(
+        &self,
+    ) -> &std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex<O>> {
+        &self.va_classes_by_scope
+    }
+
+    pub fn physical_classes_by_scope(
+        &self,
+    ) -> &std::collections::BTreeMap<AliasOwnershipScope, AliasClassIndex<O>> {
+        &self.physical_classes_by_scope
+    }
+
+    /// Split every row of `overlapping` (the guest-VA window query's answer
+    /// for `[va, end)`, `end > va`) around that range: the part below `va`
+    /// survives as a head fragment and the part at or above `end` as a tail,
+    /// each keeping the row's sequence. Every derived index, both revisions
+    /// and the exact-first keys follow in the same call.
+    ///
+    /// Moved from `carrick-vmm-hvf`'s `unregister_alias_entries` (#3488) so
+    /// the raw index mutators it drives stay private to this registry; the
+    /// body is unchanged apart from `registry` becoming `self`.
+    pub fn split_rows_around_unmap(
+        &mut self,
+        overlapping: &[(u64, AliasBacking<O>)],
+        touched_scopes: std::collections::BTreeSet<AliasOwnershipScope>,
+        va: u64,
+        end: u64,
+    ) {
+        for scope in touched_scopes {
+            let mut mutations = Vec::new();
+            let mut removed_count = 0usize;
+            let mut inserted_count = 0usize;
+            let mut touched_keys: std::collections::BTreeSet<(u64, u64)> =
+                std::collections::BTreeSet::new();
+            {
+                let Some(bucket) = self.by_scope.get_mut(&scope) else {
+                    continue;
+                };
+                let rows = &mut bucket.rows;
+                // The rows this unmap splits are already known: `overlapping` is
+                // the bounded guest-VA window query above, and it is exact for
+                // this predicate (`va_window_rows` visits, per live size class,
+                // every start in `[va - (class radius - 1), end)`, and a row of
+                // that class beginning below that bound ends at or before `va`).
+                // Walking the scope's whole row vector to rediscover them made
+                // every `munmap` cost O(rows in the mm); with the retired suffix
+                // rebuild it was 60% of the carrier's user CPU on
+                // `cpython-compile`
+                // (docs/perf-results/2026-09-08-cpython-compile-per-fault-cost.md).
+                //
+                // A row's position is a binary search on its sequence, because a
+                // scope bucket is ordered by sequence — `place_in_scope_bucket` is
+                // what makes that true of the planner's staged registry as well as
+                // this one, and `unmap_row_selection_agrees_between_the_scope_scan_
+                // and_the_window_query` is the differential test that holds the two
+                // selections equal. `claimed` keeps two rows that are equal in
+                // every field from resolving to one position.
+                let mut to_process = Vec::new();
+                let mut claimed: std::collections::BTreeSet<usize> =
+                    std::collections::BTreeSet::new();
+                for &(seq, alias) in overlapping {
+                    if alias.ownership_scope != scope {
+                        continue;
+                    }
+                    if let Some(pos) = Self::bucket_position_in(rows, seq, &alias, Some(&claimed)) {
+                        claimed.insert(pos);
+                        to_process.push((pos, seq, alias));
+                    }
+                }
+                if to_process.is_empty() {
+                    continue;
+                }
+                to_process.sort_unstable_by_key(|&(pos, _, _)| pos);
+
+                let inserted_count_est: usize = to_process
+                    .iter()
+                    .map(|&(_, _, entry)| {
+                        let has_head = entry.start < va;
+                        let has_tail = entry.start.saturating_add(entry.size as u64) > end;
+                        usize::from(has_head) + usize::from(has_tail)
+                    })
+                    .sum();
+                let exact_capacity = rows
+                    .len()
+                    .saturating_sub(to_process.len())
+                    .saturating_add(inserted_count_est);
+                let mut new_rows = Vec::with_capacity(exact_capacity);
+                let mut last_copied = 0;
+
+                for (pos, seq, entry) in to_process {
+                    let entry_end = entry.start.saturating_add(entry.size as u64);
+                    let mut fragments = Vec::with_capacity(2);
+                    if entry.start < va {
+                        let head = AliasBacking {
+                            size: usize::try_from(va - entry.start).unwrap_or_default(),
+                            ..entry
+                        };
+                        fragments.push((seq, head));
+                    }
+                    if entry_end > end {
+                        let delta = end.saturating_sub(entry.start);
+                        let (shared_key_base, shared_key_offset) = advance_shared_key(
+                            entry.shared_key_base,
+                            entry.shared_key_offset,
+                            delta,
+                        );
+                        let tail = AliasBacking {
+                            start: end,
+                            ipa: entry.ipa.saturating_add(delta),
+                            host_addr: entry.host_addr.saturating_add(delta as usize),
+                            size: usize::try_from(entry_end - end).unwrap_or_default(),
+                            shared_key_base,
+                            shared_key_offset,
+                            ..entry
+                        };
+                        fragments.push((seq, tail));
+                    }
+                    removed_count = removed_count.saturating_add(1);
+                    inserted_count = inserted_count.saturating_add(fragments.len());
+                    bucket.replay.remove(&replay_mapping_key(entry));
+                    for (_, frag) in &fragments {
+                        bucket.replay.insert(replay_mapping_key(*frag));
+                    }
+                    if pos > last_copied {
+                        new_rows.extend_from_slice(&rows[last_copied..pos]);
+                    }
+                    new_rows.extend(fragments.iter().copied());
+                    last_copied = pos.saturating_add(1);
+                    mutations.push((seq, entry, fragments));
+                }
+                if last_copied < rows.len() {
+                    new_rows.extend_from_slice(&rows[last_copied..]);
+                }
+                note_alias_rows_moved(new_rows.len());
+                *rows = new_rows;
+            }
+            for (seq, entry, fragments) in mutations {
+                // Every exact key this mutation can disturb: the row's own key, and
+                // each fragment's. `refresh_exact_scope_suffix` used to answer this
+                // by rebuilding the whole `rows[first_changed..]` suffix — the
+                // `Vec::from_iter` that held 36% of the carrier's user CPU on
+                // `cpython-compile` (docs/perf-results/2026-09-08-cpython-compile-per-fault-cost.md).
+                touched_keys.insert((entry.start, entry.ipa));
+                self.index_remove(seq, entry);
+                for (frag_seq, frag_entry) in fragments {
+                    touched_keys.insert((frag_entry.start, frag_entry.ipa));
+                    self.index_insert(frag_seq, frag_entry);
+                }
+            }
+            self.rows = self
+                .rows
+                .saturating_sub(removed_count)
+                .saturating_add(inserted_count);
+            self.bump_revision();
+            self.bump_scope_revision(scope);
+            self.promote_exact_first_keys(scope, &touched_keys);
+            self.drop_empty_scope(scope);
+        }
+    }
+
     /// Bump the per-scope revision for `scope`. Called alongside
     /// `bump_revision()` at every mutation site that knows which scope
     /// changed. `clear()` bumps ALL live scope revisions since it drains
     /// every bucket.
-    pub fn bump_scope_revision(&mut self, scope: AliasOwnershipScope) {
+    pub(crate) fn bump_scope_revision(&mut self, scope: AliasOwnershipScope) {
         let entry = self.scope_revisions.entry(scope).or_insert(0);
         *entry = entry.checked_add(1).unwrap_or_else(|| {
             carrick_fatal!(
@@ -1009,7 +1646,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         extents: impl IntoIterator<Item = (u64, u64)>,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-    ) -> Vec<AliasBacking> {
+    ) -> Vec<AliasBacking<O>> {
         let extents: std::collections::BTreeSet<_> = extents.into_iter().collect();
         let mut rows = Vec::new();
         for (physical_ipa, physical_size) in extents {
@@ -1068,9 +1705,9 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// equal keys walk the equal-seq run. Probes are instrumented with
     /// [`note_alias_state_rows_scanned`].
     pub fn bucket_position_in(
-        rows: &[(u64, AliasBacking)],
+        rows: &[(u64, AliasBacking<O>)],
         seq: u64,
-        alias: &AliasBacking,
+        alias: &AliasBacking<O>,
         removed_positions: Option<&std::collections::BTreeSet<usize>>,
     ) -> Option<usize> {
         let Ok(pos) = rows.binary_search_by(|r| {
@@ -1111,7 +1748,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// performs, and the reason this scope's row order no longer has to be
     /// rescanned. Cost is O(touched keys * rows sharing that guest VA), never
     /// O(rows in the mm).
-    pub fn promote_exact_first_keys(
+    pub(crate) fn promote_exact_first_keys(
         &mut self,
         scope: AliasOwnershipScope,
         keys: &std::collections::BTreeSet<(u64, u64)>,
@@ -1147,7 +1784,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         }
     }
 
-    pub fn index_insert(&mut self, seq: u64, alias: AliasBacking) {
+    pub(crate) fn index_insert(&mut self, seq: u64, alias: AliasBacking<O>) {
         self.va_classes.insert(alias.start, seq, alias);
         self.ipa_classes.insert(alias.ipa, seq, alias);
         self.va_classes_by_scope
@@ -1174,7 +1811,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
             .or_default() += 1;
     }
 
-    pub fn index_remove(&mut self, seq: u64, alias: AliasBacking) {
+    pub(crate) fn index_remove(&mut self, seq: u64, alias: AliasBacking<O>) {
         self.index_remove_carrier_wide(seq, alias);
         let scope = alias.ownership_scope;
         if let Some(index) = self.va_classes_by_scope.get_mut(&scope) {
@@ -1218,7 +1855,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// Remove one row from the indexes shared by every scope. A row's own
     /// scope indexes are removed by [`Self::index_remove`], or dropped whole
     /// when the scope retires ([`Self::retire_scope`]).
-    fn index_remove_carrier_wide(&mut self, seq: u64, alias: AliasBacking) {
+    fn index_remove_carrier_wide(&mut self, seq: u64, alias: AliasBacking<O>) {
         self.va_classes.remove(alias.start, seq, alias);
         self.ipa_classes.remove(alias.ipa, seq, alias);
         if let Some(rows) = self.by_physical_start.get_mut(&alias.physical_ipa) {
@@ -1232,6 +1869,26 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// A registry holding exactly `buckets`, indexed, whose next row takes
+    /// sequence `next_seq`. Test reference models build their expected
+    /// registry from another's buckets with this.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_scope_buckets(
+        next_seq: u64,
+        buckets: impl IntoIterator<Item = (AliasOwnershipScope, AliasScopeBucket<O>)>,
+    ) -> Self {
+        let mut registry = Self {
+            next_seq,
+            ..Self::default()
+        };
+        for (scope, bucket) in buckets {
+            registry.rows = registry.rows.saturating_add(bucket.rows.len());
+            registry.by_scope.insert(scope, bucket);
+        }
+        registry.reindex();
+        registry
+    }
+
     /// Rebuild all window indexes from the buckets. Used where a registry is
     /// constructed directly rather than through the mutators.
     pub fn reindex(&mut self) {
@@ -1243,7 +1900,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         self.by_scope_physical_start.clear();
         self.physical_size_counts_by_scope.clear();
         self.exact_first_by_scope.clear();
-        let rows: Vec<(u64, AliasBacking)> = self
+        let rows: Vec<(u64, AliasBacking<O>)> = self
             .by_scope
             .values()
             .flat_map(|rows| rows.iter().copied())
@@ -1273,7 +1930,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         &self,
         start: u64,
         end: u64,
-    ) -> impl Iterator<Item = &(u64, AliasBacking)> + '_ {
+    ) -> impl Iterator<Item = &(u64, AliasBacking<O>)> + '_ {
         self.va_classes.window_rows(start, end)
     }
 
@@ -1287,7 +1944,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         end: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
     ) -> bool {
         self.process_va_indexes(mm_root_slot, container_root)
             .any(|index| index.any_window_row(start, end, &mut matches))
@@ -1298,8 +1955,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn newest_containing_va(
         &self,
         va: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.va_classes.newest_containing(va, matches)
     }
 
@@ -1308,8 +1965,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn oldest_containing_ipa(
         &self,
         ipa: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.ipa_classes.oldest_containing(ipa, matches)
     }
 
@@ -1318,8 +1975,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn newest_containing_ipa(
         &self,
         ipa: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.ipa_classes.newest_containing(ipa, matches)
     }
 
@@ -1328,8 +1985,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn containing_ipa_candidates(
         &self,
         ipa: u64,
-        matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
+        matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
         self.ipa_classes.containing_candidates(ipa, matches)
     }
 
@@ -1344,7 +2001,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         container_root: ContainerRootToken,
         physical_ipa: u64,
         physical_len: u64,
-    ) -> Vec<AliasBacking> {
+    ) -> Vec<AliasBacking<O>> {
         let Some(physical_end) = physical_ipa.checked_add(physical_len) else {
             return Vec::new();
         };
@@ -1389,14 +2046,14 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// source indices yield them, and only this placement makes the staged
     /// bucket agree with the live one. Ties keep insertion order, so a split
     /// row's head still precedes its tail.
-    pub fn place_in_scope_bucket(&mut self, seq: u64, alias: AliasBacking) {
+    pub(crate) fn place_in_scope_bucket(&mut self, seq: u64, alias: AliasBacking<O>) {
         let bucket = self.by_scope.entry(alias.ownership_scope).or_default();
         let at = bucket.rows.partition_point(|&(row_seq, _)| row_seq <= seq);
         bucket.rows.insert(at, (seq, alias));
         bucket.replay.insert(replay_mapping_key(alias));
     }
 
-    pub fn push(&mut self, alias: AliasBacking) {
+    pub fn push(&mut self, alias: AliasBacking<O>) {
         self.bump_revision();
         self.bump_scope_revision(alias.ownership_scope);
         let seq = self.next_seq;
@@ -1413,13 +2070,13 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
 
     #[cfg(any(test, feature = "test-support"))]
     /// Replace every row, in the given order, with fresh sequences.
-    pub fn replace_all(&mut self, aliases: impl IntoIterator<Item = AliasBacking>) {
+    pub fn replace_all(&mut self, aliases: impl IntoIterator<Item = AliasBacking<O>>) {
         self.clear();
         self.extend(aliases);
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn extend(&mut self, aliases: impl IntoIterator<Item = AliasBacking>) {
+    pub fn extend(&mut self, aliases: impl IntoIterator<Item = AliasBacking<O>>) {
         for alias in aliases {
             self.push(alias);
         }
@@ -1476,14 +2133,14 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     }
 
     /// Rows of one scope, oldest first.
-    pub fn scope_rows(&self, scope: AliasOwnershipScope) -> &[(u64, AliasBacking)] {
+    pub fn scope_rows(&self, scope: AliasOwnershipScope) -> &[(u64, AliasBacking<O>)] {
         self.by_scope.get(&scope).map_or(&[], |b| b.rows.as_slice())
     }
 
     /// Rows whose physical stage-2 extent starts exactly at `physical_ipa`.
     /// Owner retirement authenticates length/host/generation separately.
-    pub fn physical_start_rows(&self, physical_ipa: u64) -> &[(u64, AliasBacking)] {
-        let rows: &[(u64, AliasBacking)] = self
+    pub fn physical_start_rows(&self, physical_ipa: u64) -> &[(u64, AliasBacking<O>)] {
+        let rows: &[(u64, AliasBacking<O>)] = self
             .by_physical_start
             .get(&physical_ipa)
             .map_or(&[], Vec::as_slice);
@@ -1505,8 +2162,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// Every row in GLOBAL insertion order, oldest first. O(n log n); use
     /// [`Self::scope_rows`] when the question is scoped.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn ordered(&self) -> Vec<AliasBacking> {
-        let mut rows: Vec<(u64, AliasBacking)> = self
+    pub fn ordered(&self) -> Vec<AliasBacking<O>> {
+        let mut rows: Vec<(u64, AliasBacking<O>)> = self
             .by_scope
             .values()
             .flat_map(|b| b.rows.iter().copied())
@@ -1533,7 +2190,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// carrier CPU (`AliasRegistry::ordered`), because these lookups are hot;
     /// the ordering primitives below are single passes with no allocation, so
     /// they cost exactly what the old flat `Vec` scan cost.
-    pub fn iter(&self) -> impl Iterator<Item = &AliasBacking> {
+    pub fn iter(&self) -> impl Iterator<Item = &AliasBacking<O>> {
         self.by_scope
             .values()
             .flat_map(|b| b.rows.iter().map(|(_, alias)| alias))
@@ -1549,8 +2206,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn oldest_matching(
         &self,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.by_scope
             .values()
             .flat_map(|b| &b.rows)
@@ -1564,8 +2221,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn newest_matching(
         &self,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         self.by_scope
             .values()
             .flat_map(|b| &b.rows)
@@ -1582,8 +2239,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// parent's sequence.
     pub fn update_newest_matching(
         &mut self,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-        update: impl FnOnce(&mut AliasBacking),
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+        update: impl FnOnce(&mut AliasBacking<O>),
     ) -> bool {
         let mut best: Option<(AliasOwnershipScope, usize, u64)> = None;
         for (scope, bucket) in &self.by_scope {
@@ -1632,8 +2289,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         &self,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
         Self::process_visible_scopes(mm_root_slot, container_root)
             .into_iter()
             .flat_map(|scope| {
@@ -1652,7 +2309,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         &self,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-    ) -> impl Iterator<Item = &AliasClassIndex> + '_ {
+    ) -> impl Iterator<Item = &AliasClassIndex<O>> + '_ {
         Self::process_visible_scopes(mm_root_slot, container_root)
             .into_iter()
             .filter_map(|scope| self.va_classes_by_scope.get(&scope))
@@ -1664,7 +2321,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// position -- ascending when `ties_newest_last` is false, descending when
     /// true. Equal sequences only occur within one scope. Ties are rare and
     /// each costs one binary search of that scope's bucket.
-    pub fn order_newest_first(&self, found: &mut [(u64, AliasBacking)], ties_newest_last: bool) {
+    pub fn order_newest_first(&self, found: &mut [(u64, AliasBacking<O>)], ties_newest_last: bool) {
         found.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
         let mut run = 0;
         while run < found.len() {
@@ -1674,7 +2331,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
                 end += 1;
             }
             if end - run > 1 {
-                let position = |alias: &AliasBacking| {
+                let position = |alias: &AliasBacking<O>| {
                     Self::bucket_position_in(
                         self.scope_rows(alias.ownership_scope),
                         seq,
@@ -1708,10 +2365,10 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         len: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
         let end = va.saturating_add(len.max(1));
-        let mut found: Vec<(u64, AliasBacking)> = Vec::new();
+        let mut found: Vec<(u64, AliasBacking<O>)> = Vec::new();
         for index in self.process_va_indexes(mm_root_slot, container_root) {
             for &(seq, alias) in index.window_rows(va, end) {
                 if alias.start < end
@@ -1735,13 +2392,13 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         scope: AliasOwnershipScope,
         physical_ipa: u64,
         physical_end: u64,
-    ) -> Vec<AliasBacking> {
+    ) -> Vec<AliasBacking<O>> {
         let Some(index) = self.physical_classes_by_scope.get(&scope) else {
             return Vec::new();
         };
-        let mut found: Vec<(u64, AliasBacking)> = Vec::new();
+        let mut found: Vec<(u64, AliasBacking<O>)> = Vec::new();
         for class in index.class_counts.keys() {
-            let radius = AliasClassIndex::class_radius(*class);
+            let radius = AliasClassIndex::<O>::class_radius(*class);
             let lower = physical_ipa.saturating_sub(radius.saturating_sub(1));
             for (&(_class, start_key), rows) in index
                 .by_class_start
@@ -1762,14 +2419,14 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn contains(&self, alias: &AliasBacking) -> bool {
+    pub fn contains(&self, alias: &AliasBacking<O>) -> bool {
         self.scope_rows(alias.ownership_scope)
             .iter()
             .any(|(_, row)| row == alias)
     }
 
     #[allow(dead_code)]
-    pub fn retain(&mut self, mut keep: impl FnMut(&AliasBacking) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&AliasBacking<O>) -> bool) {
         let mut dropped = Vec::new();
         let scopes = self.by_scope.keys().copied().collect::<Vec<_>>();
         for scope in scopes {
@@ -1809,7 +2466,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     ///
     /// Retiring a scope drops its bucket (rows, replay set, and version chains)
     /// in O(rows in scope) time, without visiting any foreign scopes.
-    pub fn retire_scope(&mut self, scope: AliasOwnershipScope) -> RetiredRows {
+    pub fn retire_scope(&mut self, scope: AliasOwnershipScope) -> RetiredRows<O> {
         let Some(bucket) = self.by_scope.remove(&scope) else {
             return RetiredRows::default();
         };
@@ -1848,8 +2505,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn retain_in_scope(
         &mut self,
         scope: AliasOwnershipScope,
-        mut keep: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
+        mut keep: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
         let mut dropped = Vec::new();
         if let Some(bucket) = self.by_scope.get_mut(&scope) {
             bucket.rows.retain(|row| {
@@ -1886,7 +2543,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     pub fn rebuild_scope_rows(
         &mut self,
         scope: AliasOwnershipScope,
-        rebuild: impl FnOnce(Vec<(u64, AliasBacking)>) -> Vec<(u64, AliasBacking)>,
+        rebuild: impl FnOnce(Vec<(u64, AliasBacking<O>)>) -> Vec<(u64, AliasBacking<O>)>,
     ) {
         let Some(previous) = self
             .by_scope
@@ -1928,7 +2585,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         self.drop_empty_scope(scope);
     }
 
-    pub fn drop_empty_scope(&mut self, scope: AliasOwnershipScope) {
+    pub(crate) fn drop_empty_scope(&mut self, scope: AliasOwnershipScope) {
         if self.by_scope.get(&scope).is_some_and(|b| b.rows.is_empty()) {
             self.by_scope.remove(&scope);
         }
@@ -1945,7 +2602,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         start: u64,
         ipa: u64,
         scope: AliasOwnershipScope,
-    ) -> Option<AliasBacking> {
+    ) -> Option<AliasBacking<O>> {
         let found = self
             .exact_first_by_scope
             .get(&scope)
@@ -1960,7 +2617,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// Same first-occurrence semantics as [`Self::find_by_key`]; a replaced
     /// row keeps its sequence, so it keeps its place in the global order
     /// exactly as an in-place `Vec` write did.
-    pub fn upsert_by_key(&mut self, alias: AliasBacking) -> Option<AliasBacking> {
+    pub fn upsert_by_key(&mut self, alias: AliasBacking<O>) -> Option<AliasBacking<O>> {
         let scope = alias.ownership_scope;
         let exact = self
             .exact_first_by_scope
@@ -2039,7 +2696,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// sequence after the rows that survived.
     pub fn replace_exact_keys_in_batch(
         &mut self,
-        replacements: &[(AliasVersionKey, Option<AliasBacking>)],
+        replacements: &[(AliasVersionKey, Option<AliasBacking<O>>)],
     ) {
         let mut keys_by_scope = std::collections::BTreeMap::<
             AliasOwnershipScope,
@@ -2083,12 +2740,15 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// owner generation. Retiring k captured rows touches only the k rows in
     /// the secondary indexes and updates the scope bucket and exact-first index
     /// in O(k log N) without rebuilding the scope from scratch.
-    pub fn remove_exact_values_in_batch(&mut self, expected: &[AliasBacking]) -> Vec<AliasBacking> {
+    pub fn remove_exact_values_in_batch(
+        &mut self,
+        expected: &[AliasBacking<O>],
+    ) -> Vec<AliasBacking<O>> {
         if expected.is_empty() {
             return Vec::new();
         }
         let mut expected_by_scope =
-            std::collections::BTreeMap::<AliasOwnershipScope, Vec<AliasBacking>>::new();
+            std::collections::BTreeMap::<AliasOwnershipScope, Vec<AliasBacking<O>>>::new();
         for &alias in expected {
             expected_by_scope
                 .entry(alias.ownership_scope)
@@ -2240,8 +2900,8 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         &self,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-    ) -> Vec<AliasBacking> {
-        let mut rows: Vec<(u64, AliasBacking)> =
+    ) -> Vec<AliasBacking<O>> {
+        let mut rows: Vec<(u64, AliasBacking<O>)> =
             Self::process_visible_scopes(mm_root_slot, container_root)
                 .into_iter()
                 .flat_map(|scope| self.scope_rows(scope).iter().copied())
@@ -2259,7 +2919,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         len: usize,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-    ) -> Vec<(u64, AliasBacking)> {
+    ) -> Vec<(u64, AliasBacking<O>)> {
         if len == 0 {
             return Vec::new();
         }
@@ -2289,7 +2949,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         end: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
     ) -> Option<u64> {
         self.process_va_indexes(mm_root_slot, container_root)
             .filter_map(|index| index.first_matching_start_between(start, end, &mut matches))
@@ -2305,9 +2965,9 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         end: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
-        let mut found: Vec<(u64, u64, AliasBacking)> = Vec::new();
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
+        let mut found: Vec<(u64, u64, AliasBacking<O>)> = Vec::new();
         for index in self.process_va_indexes(mm_root_slot, container_root) {
             found.extend(
                 index
@@ -2327,9 +2987,9 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         va: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
-        let mut newest: Option<(u64, AliasBacking)> = None;
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Option<AliasBacking<O>> {
+        let mut newest: Option<(u64, AliasBacking<O>)> = None;
         for index in self.process_va_indexes(mm_root_slot, container_root) {
             if let Some((seq, alias)) = index.newest_containing_with_seq(va, |alias| {
                 va >= alias.start
@@ -2350,9 +3010,9 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
         va: u64,
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Vec<AliasBacking> {
-        let mut found: Vec<(u64, AliasBacking)> = Vec::new();
+        mut matches: impl FnMut(&AliasBacking<O>) -> bool,
+    ) -> Vec<AliasBacking<O>> {
+        let mut found: Vec<(u64, AliasBacking<O>)> = Vec::new();
         for index in self.process_va_indexes(mm_root_slot, container_root) {
             found.extend(index.containing_candidates_with_seq(va, |alias| {
                 va >= alias.start
@@ -2373,7 +3033,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// The sequence is an EXISTING row's, so it may be lower than one already
     /// staged; `place_in_scope_bucket` is what keeps the staged bucket in the
     /// same sequence order the live one is in.
-    pub fn insert_indexed_row(&mut self, seq: u64, alias: AliasBacking) {
+    pub(crate) fn insert_indexed_row(&mut self, seq: u64, alias: AliasBacking<O>) {
         self.place_in_scope_bucket(seq, alias);
         self.exact_first_by_scope
             .entry(alias.ownership_scope)
@@ -2398,7 +3058,7 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// sequence order.
     pub fn staged_unmap_registry(
         &self,
-        overlapping: &[(u64, AliasBacking)],
+        overlapping: &[(u64, AliasBacking<O>)],
         mm_root_slot: Option<(u64, u64)>,
         container_root: ContainerRootToken,
     ) -> Self {
@@ -2511,11 +3171,11 @@ mod alias_differential_tests {
     }
 
     fn reference_newest_containing(
-        index: &std::collections::BTreeMap<u64, Vec<(u64, AliasBacking)>>,
+        index: &std::collections::BTreeMap<u64, Vec<(u64, AliasBacking<u64>)>>,
         widest: u64,
         probe: u64,
-        mut matches: impl FnMut(&AliasBacking) -> bool,
-    ) -> Option<AliasBacking> {
+        mut matches: impl FnMut(&AliasBacking<u64>) -> bool,
+    ) -> Option<AliasBacking<u64>> {
         index
             .range(probe.saturating_sub(widest)..=probe)
             .flat_map(|(_, rows)| rows)
@@ -2524,8 +3184,8 @@ mod alias_differential_tests {
             .map(|(_, alias)| *alias)
     }
 
-    fn make_alias(va: u64, ipa: u64, size: usize, scope: AliasOwnershipScope) -> AliasBacking {
-        AliasBacking {
+    fn make_alias(va: u64, ipa: u64, size: usize, scope: AliasOwnershipScope) -> AliasBacking<u64> {
+        AliasBacking::from_parts(AliasBackingParts {
             start: va,
             ipa,
             host_addr: 0x4000_0000 + (va as usize),
@@ -2541,7 +3201,7 @@ mod alias_differential_tests {
             shared_key_base: None,
             shared_key_offset: 0,
             owner_generation: 1,
-        }
+        })
     }
 
     #[test]
@@ -2573,7 +3233,7 @@ mod alias_differential_tests {
 
         let mut registry = AliasRegistry::<u64>::default();
         let mut reference_index =
-            std::collections::BTreeMap::<u64, Vec<(u64, AliasBacking)>>::new();
+            std::collections::BTreeMap::<u64, Vec<(u64, AliasBacking<u64>)>>::new();
         let mut row_endpoints = Vec::new();
         let mut max_width = 0u64;
 
@@ -2614,7 +3274,7 @@ mod alias_differential_tests {
         probes.push(u64::MAX);
 
         for probe in probes {
-            let contains_ipa = |alias: &AliasBacking| {
+            let contains_ipa = |alias: &AliasBacking<u64>| {
                 probe >= alias.ipa && probe < alias.ipa.saturating_add(alias.size as u64)
             };
             let reference =
@@ -2653,7 +3313,7 @@ mod alias_differential_tests {
         let probe = small_base + target_small_idx * (small_size as u64) + 64;
 
         let before = alias_state_rows_scanned();
-        let contains_ipa = |alias: &AliasBacking| {
+        let contains_ipa = |alias: &AliasBacking<u64>| {
             probe >= alias.ipa && probe < alias.ipa.saturating_add(alias.size as u64)
         };
         let found = registry.newest_containing_ipa(probe, contains_ipa);

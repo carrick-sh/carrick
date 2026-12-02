@@ -30,7 +30,7 @@ pub struct AliasPublicationVersionId<O> {
 #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
 pub struct OwnedAliasVersion<O> {
     pub id: AliasPublicationVersionId<O>,
-    pub value: AliasBacking,
+    pub value: AliasBacking<O>,
     pub epoch: u64,
 }
 
@@ -38,13 +38,13 @@ pub struct OwnedAliasVersion<O> {
 pub struct AliasVersionChain<O> {
     // The `(start, ipa, scope)` tuple is the map key; it is deliberately not
     // duplicated into the value, so the key and the row can never disagree.
-    pub base: Option<AliasBacking>,
+    pub base: Option<AliasBacking<O>>,
     pub versions: Vec<OwnedAliasVersion<O>>,
 }
 
 pub type AliasVersionKey = (u64, u64, AliasOwnershipScope);
 
-pub fn alias_version_key(alias: &AliasBacking) -> AliasVersionKey {
+pub fn alias_version_key<O>(alias: &AliasBacking<O>) -> AliasVersionKey {
     (alias.start, alias.ipa, alias.ownership_scope)
 }
 
@@ -237,7 +237,7 @@ pub fn replay_rows_for_ipa(
 pub fn reset_alias_chain<O>(
     chains: &mut std::collections::BTreeMap<AliasVersionKey, AliasVersionChain<O>>,
     key: AliasVersionKey,
-    base: Option<AliasBacking>,
+    base: Option<AliasBacking<O>>,
 ) -> Vec<AliasPublicationVersionId<O>> {
     match chains.get_mut(&key) {
         Some(chain) => {
@@ -273,7 +273,7 @@ pub fn reset_replay_chain<O>(
 /// epochs with the same lock order and the same chain-reset semantics.
 pub fn scoped_alias_epoch_update<O: AliasVersionOwner>(
     versions: &mut AliasVersionRegistry<O>,
-    alias_change: Option<(AliasVersionKey, Option<AliasBacking>)>,
+    alias_change: Option<(AliasVersionKey, Option<AliasBacking<O>>)>,
     replay_ipas: &[u64],
     replay: &std::collections::BTreeSet<ReplayMappingKey>,
 ) {

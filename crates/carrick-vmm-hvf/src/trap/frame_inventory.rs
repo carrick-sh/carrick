@@ -71,7 +71,10 @@ pub(crate) type CowInventorySplit =
 pub(crate) type InventoryLeaseRetirement =
     carrick_aarch64::frame_inventory::InventoryLeaseRetirement<HvfInventoryBrand>;
 pub(crate) type PreparedProcessAliasRetirement =
-    carrick_aarch64::frame_inventory::PreparedProcessAliasRetirement<HvfInventoryBrand>;
+    carrick_aarch64::frame_inventory::PreparedProcessAliasRetirement<
+        HvfInventoryBrand,
+        super::HvpatchCarrierTaskStateKey,
+    >;
 pub(crate) type DeclinedLeaseRemainder =
     carrick_aarch64::frame_inventory::DeclinedLeaseRemainder<HvfInventoryBrand>;
 pub(crate) type RetiredStage2Projection =
@@ -194,10 +197,10 @@ pub(crate) fn authenticated_cow_retention_aliases_in(
     authenticate_cow_retention_aliases(candidates, |alias| {
         global_frame_host_owner_matches_in(
             custody,
-            alias.physical_ipa,
-            alias.physical_size as u64,
-            alias.physical_host_addr,
-            alias.owner_generation,
+            alias.physical_ipa(),
+            alias.physical_size() as u64,
+            alias.physical_host_addr(),
+            alias.owner_generation(),
         )
     })
 }
@@ -210,19 +213,20 @@ pub(crate) fn authenticate_cow_retention_aliases(
     candidates
         .into_iter()
         .filter(|alias| {
-            if alias.sharing != GuestMappingSharing::Private || alias.owner_generation == 0 {
+            if alias.sharing() != GuestMappingSharing::Private || alias.owner_generation() == 0 {
                 return false;
             }
-            let Some(semantic_physical_offset) = alias.ipa.checked_sub(alias.physical_ipa) else {
+            let Some(semantic_physical_offset) = alias.ipa().checked_sub(alias.physical_ipa())
+            else {
                 return false;
             };
             let Ok(semantic_physical_offset) = usize::try_from(semantic_physical_offset) else {
                 return false;
             };
             if alias
-                .physical_host_addr
+                .physical_host_addr()
                 .checked_add(semantic_physical_offset)
-                != Some(alias.host_addr)
+                != Some(alias.host_addr())
             {
                 return false;
             }
@@ -2496,12 +2500,12 @@ impl HvfVmState {
             task.container_root,
             &retired_projections,
             |alias| {
-                let key = (alias.physical_ipa, alias.physical_size as u64);
+                let key = (alias.physical_ipa(), alias.physical_size() as u64);
                 let retired_exact_owner = superseded_owners.get(&key).is_some_and(|owner| {
-                    owner.host_addr == alias.physical_host_addr
-                        && owner.generation == alias.owner_generation
+                    owner.host_addr == alias.physical_host_addr()
+                        && owner.generation == alias.owner_generation()
                 });
-                !extents.contains(&(alias.physical_ipa, alias.physical_size))
+                !extents.contains(&(alias.physical_ipa(), alias.physical_size()))
                     && !retired_exact_owner
             },
         );

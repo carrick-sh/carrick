@@ -4458,11 +4458,11 @@ pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
     let mut candidate_scopes: std::collections::BTreeSet<AliasOwnershipScope> = registry
         .physical_start_rows(ipa)
         .iter()
-        .filter(|(_, alias)| alias.physical_size == size)
-        .map(|(_, alias)| alias.ownership_scope)
+        .filter(|(_, alias)| alias.physical_size() == size)
+        .map(|(_, alias)| alias.ownership_scope())
         .collect();
     if candidate_scopes.is_empty() {
-        for (scope, bucket) in &registry.by_scope {
+        for (scope, bucket) in registry.by_scope() {
             if bucket
                 .replay
                 .range((ipa, 0, 0, 0, 0)..=(ipa, usize::MAX, usize::MAX, u64::MAX, u64::MAX))
@@ -4473,7 +4473,7 @@ pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
         }
     }
     for scope in candidate_scopes {
-        if let Some(bucket) = registry.by_scope.get_mut(&scope) {
+        if let Some(mut bucket) = registry.scope_bucket_mut(scope) {
             let doomed: Vec<ReplayMappingKey> = bucket
                 .replay
                 .range((ipa, 0, 0, 0, 0)..=(ipa, usize::MAX, usize::MAX, u64::MAX, u64::MAX))
@@ -4494,7 +4494,7 @@ pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn clear_replay_mappings() {
     let mut registry = alias_registry().lock();
-    for bucket in registry.by_scope.values_mut() {
+    for bucket in registry.scope_buckets_mut().map(|(_, bucket)| bucket) {
         bucket.replay.clear();
     }
 }
@@ -4525,7 +4525,7 @@ pub(crate) fn register_shared_alias_if_vacant(
 ) -> bool {
     let mut registry = alias_registry_write(AliasRegistryWriter::SharedAliasRegistration);
     if !registry
-        .overlapping_process_aliases(b.start, b.size, root, container)
+        .overlapping_process_aliases(b.start(), b.size(), root, container)
         .is_empty()
     {
         return false;
@@ -4535,15 +4535,15 @@ pub(crate) fn register_shared_alias_if_vacant(
 }
 
 fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
-    let scope = b.ownership_scope;
+    let scope = b.ownership_scope();
     let key = replay_mapping_key(b);
-    let bucket = registry.by_scope.entry(scope).or_default();
+    let bucket = registry.scope_bucket_entry(scope);
     let replay_rows_changed = {
         let mut had_other = false;
         let mut had_exact = false;
         for row in bucket.replay.range(
-            (b.physical_ipa, 0, 0, 0, 0)
-                ..=(b.physical_ipa, usize::MAX, usize::MAX, u64::MAX, u64::MAX),
+            (b.physical_ipa(), 0, 0, 0, 0)
+                ..=(b.physical_ipa(), usize::MAX, usize::MAX, u64::MAX, u64::MAX),
         ) {
             if *row == key {
                 had_exact = true;
@@ -4554,7 +4554,7 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
         had_other || !had_exact
     };
     if replay_rows_changed {
-        for row in replay_rows_for_ipa(&bucket.replay, b.physical_ipa) {
+        for row in replay_rows_for_ipa(&bucket.replay, b.physical_ipa()) {
             bucket.replay.remove(&row);
         }
         bucket.replay.insert(key);
@@ -4563,15 +4563,15 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
     let entry_changed = old_entry != Some(b);
     let mut replay_ipas: Vec<u64> = Vec::new();
     if replay_rows_changed || entry_changed {
-        replay_ipas.push(b.physical_ipa);
+        replay_ipas.push(b.physical_ipa());
     }
     if entry_changed
         && let Some(old) = old_entry
-        && old.physical_ipa != b.physical_ipa
+        && old.physical_ipa() != b.physical_ipa()
     {
-        replay_ipas.push(old.physical_ipa);
+        replay_ipas.push(old.physical_ipa());
     }
-    let bucket = registry.by_scope.entry(scope).or_default();
+    let mut bucket = registry.scope_bucket_entry(scope);
     scoped_alias_epoch_update(
         &mut bucket.versions,
         entry_changed.then_some((alias_version_key(&b), Some(b))),
@@ -4621,16 +4621,16 @@ pub(crate) fn remove_rows_for_retired_stage2_projections(
     let mut remove_aliases = Vec::new();
     for (&(physical_ipa, physical_length), owners) in &owners_by_extent {
         for &(_, alias) in registry.physical_start_rows(physical_ipa) {
-            if alias.physical_size as u64 != physical_length {
+            if alias.physical_size() as u64 != physical_length {
                 continue;
             }
-            if owners.contains(&(alias.physical_host_addr, alias.owner_generation)) {
+            if owners.contains(&(alias.physical_host_addr(), alias.owner_generation())) {
                 remove_aliases.push(alias);
             } else {
                 cleanup.preserved_reused_aliases.push(alias);
             }
         }
-        for bucket in registry.by_scope.values_mut() {
+        for bucket in registry.scope_buckets_mut().map(|(_, bucket)| bucket) {
             let mut removed_from_scope = Vec::new();
             for row in replay_rows_for_ipa(&bucket.replay, physical_ipa) {
                 if row.1 as u64 != physical_length {

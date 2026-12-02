@@ -54,14 +54,14 @@ impl MappingView {
     /// offset math a real region uses.
     pub(crate) fn from_alias(b: &AliasBacking) -> Self {
         MappingView {
-            start: b.start,
-            end: b.start.saturating_add(b.size as u64),
-            ipa: b.ipa,
-            host_addr: b.host_addr as *mut u8,
-            guest_writable: b.guest_writable,
-            sharing: b.sharing,
-            shared_key_base: b.shared_key_base,
-            shared_key_offset: b.shared_key_offset,
+            start: b.start(),
+            end: b.start().saturating_add(b.size() as u64),
+            ipa: b.ipa(),
+            host_addr: b.host_addr() as *mut u8,
+            guest_writable: b.guest_writable(),
+            sharing: b.sharing(),
+            shared_key_base: b.shared_key_base(),
+            shared_key_offset: b.shared_key_offset(),
         }
     }
 
@@ -424,17 +424,14 @@ pub(crate) unsafe fn inventory_stage2_map_replay(backing: AliasBacking) -> Stage
         }
         let result = unsafe {
             inventory_stage2_map(
-                backing.physical_host_addr as *mut std::ffi::c_void,
-                backing.physical_ipa,
-                backing.physical_size,
-                backing.perms,
+                backing.physical_host_addr() as *mut std::ffi::c_void,
+                backing.physical_ipa(),
+                backing.physical_size(),
+                backing.perms(),
             )
         };
         if result.is_success() {
-            let bucket = registry
-                .by_scope
-                .entry(backing.ownership_scope)
-                .or_default();
+            let bucket = registry.scope_bucket_entry(backing.ownership_scope());
             bucket.replay.insert(key);
         }
         result

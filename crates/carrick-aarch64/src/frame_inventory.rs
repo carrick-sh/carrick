@@ -464,12 +464,12 @@ pub struct InventoryExtent<O: InventoryOwner> {
 /// Metadata half of lane reuse eligibility. Callers must additionally hold
 /// quiescence/topology, authenticate the owner and kernel mapping, and prove
 /// exclusive frame/stage-2 references before writing any byte.
-pub fn cow_lane_is_unpublished<O: InventoryOwner>(
+pub fn cow_lane_is_unpublished<O: InventoryOwner, A>(
     key: (u64, u64),
     extent: InventoryExtent<O>,
     scope: AliasOwnershipScope,
     offset: u64,
-    aliases: &[AliasBacking],
+    aliases: &[AliasBacking<A>],
 ) -> bool {
     const PAGE: u64 = 0x1000;
     if key.1 != 4 * PAGE
@@ -491,25 +491,25 @@ pub fn cow_lane_is_unpublished<O: InventoryOwner>(
         return false;
     };
     aliases.iter().all(|alias| {
-        let Some(start) = alias.ipa.checked_sub(key.0) else {
+        let Some(start) = alias.ipa().checked_sub(key.0) else {
             return false;
         };
-        let Some(end) = start.checked_add(alias.size as u64) else {
+        let Some(end) = start.checked_add(alias.size() as u64) else {
             return false;
         };
-        alias.sharing == GuestMappingSharing::Private
-            && alias.ownership_scope == scope
-            && alias.inventory_backing == extent.backing
-            && alias.physical_ipa == key.0
-            && alias.physical_size as u64 == key.1
-            && alias.physical_host_addr == extent.stage2_owner.host_addr
-            && alias.owner_generation == extent.stage2_owner.generation
-            && extent.stage2_owner.host_addr.checked_add(start as usize) == Some(alias.host_addr)
+        alias.sharing() == GuestMappingSharing::Private
+            && alias.ownership_scope() == scope
+            && alias.inventory_backing() == extent.backing
+            && alias.physical_ipa() == key.0
+            && alias.physical_size() as u64 == key.1
+            && alias.physical_host_addr() == extent.stage2_owner.host_addr
+            && alias.owner_generation() == extent.stage2_owner.generation
+            && extent.stage2_owner.host_addr.checked_add(start as usize) == Some(alias.host_addr())
             && start % PAGE == 0
-            && alias.size > 0
-            && alias.size as u64 % PAGE == 0
+            && alias.size() > 0
+            && alias.size() as u64 % PAGE == 0
             && end <= key.1
-            && (alias.ipa >= lane_end || end <= offset)
+            && (alias.ipa() >= lane_end || end <= offset)
     })
 }
 
@@ -650,7 +650,7 @@ pub struct CowInventorySplit<O: InventoryOwner> {
 ///     }
 ///     pub fn select(_leases: &std::collections::BTreeSet<AuthenticatedLease<Brand>>) {}
 /// }
-/// fn attack(row: &AliasBacking) {
+/// fn attack(row: &AliasBacking<Mine>) {
 ///     let lease = AuthenticatedLease::<Mine>::of_alias(&MySeal, row);
 ///     carrier::select(&std::collections::BTreeSet::from([lease]));
 /// }
@@ -659,7 +659,7 @@ pub struct CowInventorySplit<O: InventoryOwner> {
 /// ```compile_fail,E0061
 /// use carrick_aarch64::alias_registry::AliasBacking;
 /// use carrick_aarch64::frame_inventory::{AuthenticatedLease, InventoryOwner};
-/// fn forge<O: InventoryOwner>(row: &AliasBacking) -> AuthenticatedLease<O> {
+/// fn forge<O: InventoryOwner>(row: &AliasBacking<O>) -> AuthenticatedLease<O> {
 ///     AuthenticatedLease::of_alias(row)
 /// }
 /// ```
@@ -692,10 +692,10 @@ impl<O: InventoryOwner> AuthenticatedLease<O> {
     /// The lease `alias` holds, under the incarnation it was published with.
     /// Authenticating a row is `O`'s carrier's act, so it takes `O`'s seal,
     /// and the lease is branded `O`: it selects only `O`'s extents.
-    pub fn of_alias(_seal: &O::Seal, alias: &AliasBacking) -> Self {
+    pub fn of_alias<A>(_seal: &O::Seal, alias: &AliasBacking<A>) -> Self {
         Self {
-            lease: (alias.physical_ipa, alias.physical_size as u64),
-            owner_generation: alias.owner_generation,
+            lease: (alias.physical_ipa(), alias.physical_size() as u64),
+            owner_generation: alias.owner_generation(),
             owner: core::marker::PhantomData,
         }
     }
@@ -723,10 +723,10 @@ impl<O: InventoryOwner> AuthenticatedLease<O> {
 
     /// The leases in `planned` that `rows` hold, each under every incarnation
     /// a row names. A planned lease no row names retires nothing.
-    pub fn from_rows(
+    pub fn from_rows<A>(
         seal: &O::Seal,
         planned: &std::collections::BTreeSet<(u64, u64)>,
-        rows: &[AliasBacking],
+        rows: &[AliasBacking<A>],
     ) -> std::collections::BTreeSet<Self> {
         rows.iter()
             .map(|row| Self::of_alias(seal, row))
@@ -759,7 +759,7 @@ impl<O: InventoryOwner> InventoryLeaseRetirement<O> {
     }
 }
 
-pub struct PreparedProcessAliasRetirement<O: InventoryOwner> {
+pub struct PreparedProcessAliasRetirement<O: InventoryOwner, A> {
     pub planned_leases: std::collections::BTreeSet<(u64, u64)>,
     /// The process-visible registry revisions the plan read; `None` for a
     /// grant whose alias was never registered.
@@ -768,8 +768,8 @@ pub struct PreparedProcessAliasRetirement<O: InventoryOwner> {
     /// read them. Writers outside the MM guard only remove such rows, so a
     /// restarted plan must read strictly fewer (the restart bound), and a
     /// fatal report names the co-holder that vanished.
-    pub read_rows: Vec<AliasBacking>,
-    pub diagnostic_before: Vec<AliasBacking>,
+    pub read_rows: Vec<AliasBacking<A>>,
+    pub diagnostic_before: Vec<AliasBacking<A>>,
     pub disarm_spans: Vec<CowArmedSpan>,
     pub inventory: Option<InventoryLeaseRetirement<O>>,
     pub reservation: Option<carrick_hal::FrameInventoryReservation>,
@@ -931,7 +931,7 @@ pub struct InventoryExtentMap<O: InventoryOwner> {
 
 impl<O: InventoryOwner> InventoryExtentMap<O> {
     fn class(length: u64) -> u32 {
-        AliasClassIndex::class(length)
+        AliasClassIndex::<()>::class(length)
     }
 
     pub fn insert(
@@ -1003,7 +1003,7 @@ impl<O: InventoryOwner> InventoryExtentMap<O> {
     pub fn containing(&self, ipa: u64) -> Option<(&(u64, u64), &InventoryExtent<O>)> {
         let mut first: Option<(u64, u64)> = None;
         for &class in self.class_counts.keys() {
-            let radius = AliasClassIndex::class_radius(class);
+            let radius = AliasClassIndex::<()>::class_radius(class);
             let lower = ipa.saturating_sub(radius.saturating_sub(1));
             for &(_, start, length) in self
                 .by_class
@@ -1531,11 +1531,11 @@ pub fn cow_source_has_retained_sibling(
 /// stage-2 owner generation. This function independently requires the live
 /// stage-1 leaf to preserve the exact affine IPA relation, so an old registry
 /// row cannot retain inventory after its PTE was repointed.
-pub fn cow_source_has_retained_projection(
+pub fn cow_source_has_retained_projection<A>(
     span: CowArmedSpan,
     old_ipa: u64,
     old_physical_ipa: u64,
-    aliases: &[AliasBacking],
+    aliases: &[AliasBacking<A>],
     mut retained_translation: impl FnMut(u64) -> Option<u64>,
 ) -> bool {
     const PAGE_SIZE: u64 = 4 * 1024;
@@ -1556,7 +1556,7 @@ pub fn cow_source_has_retained_projection(
     };
 
     aliases.iter().any(|alias| {
-        let Some(alias_ipa_end) = alias.ipa.checked_add(alias.size as u64) else {
+        let Some(alias_ipa_end) = alias.ipa().checked_add(alias.size() as u64) else {
             return false;
         };
         (0..CowArmedRanges::COMPOUND_SIZE)
@@ -1565,12 +1565,12 @@ pub fn cow_source_has_retained_projection(
                 let Some(expected_ipa) = old_physical_ipa.checked_add(offset) else {
                     return false;
                 };
-                if expected_ipa < alias.ipa || expected_ipa >= alias_ipa_end {
+                if expected_ipa < alias.ipa() || expected_ipa >= alias_ipa_end {
                     return false;
                 }
                 let Some(candidate_va) = alias
-                    .start
-                    .checked_add(expected_ipa.saturating_sub(alias.ipa))
+                    .start()
+                    .checked_add(expected_ipa.saturating_sub(alias.ipa()))
                 else {
                     return false;
                 };

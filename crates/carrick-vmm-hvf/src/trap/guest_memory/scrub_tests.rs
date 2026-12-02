@@ -104,7 +104,7 @@ fn retained_interior_pages_republish_lifetime_edges() {
     let mut row = mapped_region(VA, VA + LEN as u64, ipa);
     row.host_addr = backing.ptr;
     task.mappings.insert(row);
-    let prefix = AliasBacking {
+    let prefix = AliasBacking::from_parts(AliasBackingParts {
         start: VA,
         ipa,
         host_addr: backing.ptr as usize,
@@ -123,14 +123,14 @@ fn retained_interior_pages_republish_lifetime_edges() {
         shared_key_base: None,
         shared_key_offset: 0,
         owner_generation: 0,
-    };
+    });
     register_shared_alias(prefix);
-    register_shared_alias(AliasBacking {
+    register_shared_alias(AliasBacking::from_parts(AliasBackingParts {
         start: VA + 3 * PAGE as u64,
         ipa: ipa + 3 * PAGE as u64,
         host_addr: backing.ptr as usize + 3 * PAGE,
-        ..prefix
-    });
+        ..prefix.parts()
+    }));
     let mut pt = tables();
     pt.map_aliased(
         VA,
@@ -171,7 +171,7 @@ fn retained_interior_pages_republish_lifetime_edges() {
         assert!(
             entries
                 .iter()
-                .any(|entry| entry.start == VA + page * PAGE as u64 && entry.size == PAGE),
+                .any(|entry| entry.start() == VA + page * PAGE as u64 && entry.size() == PAGE),
             "missing retained page {page} lifetime edge"
         );
     }

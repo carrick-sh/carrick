@@ -289,7 +289,7 @@ impl ForkTranslationOverlayIndex {
             let rows = registry.scope_rows(scope);
             note_alias_state_rows_scanned(rows.len());
             for (_, alias) in rows {
-                aliases.push((alias.start, alias.size, alias.ipa));
+                aliases.push((alias.start(), alias.size(), alias.ipa()));
             }
         }
         Self(
@@ -441,29 +441,30 @@ impl HvfTaskState {
             let window_lo = debug_va.saturating_sub(0x20_0000);
             let window_hi = debug_va.saturating_add(0x20_0000);
             for alias in aliases.iter().filter(|alias| {
-                alias.start < window_hi && alias.start.saturating_add(alias.size as u64) > window_lo
+                alias.start() < window_hi
+                    && alias.start().saturating_add(alias.size() as u64) > window_lo
             }) {
                 eprintln!(
                     "[UNIONDBG pid={:?}] alias [{:#x}+{:#x}) ipa={:#x} host={:#x} \
                      phys=({:#x}+{:#x}) scope={:?} in_scope={} sharing={:?} writable={} \
                      covers_va={}",
                     self.cow_identity.map(|identity| identity.linux_pid),
-                    alias.start,
-                    alias.size,
-                    alias.ipa,
-                    alias.host_addr,
-                    alias.physical_ipa,
-                    alias.physical_size,
-                    alias.ownership_scope,
+                    alias.start(),
+                    alias.size(),
+                    alias.ipa(),
+                    alias.host_addr(),
+                    alias.physical_ipa(),
+                    alias.physical_size(),
+                    alias.ownership_scope(),
                     alias_matches_process_scope(
-                        alias.ownership_scope,
+                        alias.ownership_scope(),
                         self.mm_root_slot,
                         self.container_root,
                     ),
-                    alias.sharing,
-                    alias.guest_writable,
-                    alias.start <= debug_va
-                        && debug_va < alias.start.saturating_add(alias.size as u64),
+                    alias.sharing(),
+                    alias.guest_writable(),
+                    alias.start() <= debug_va
+                        && debug_va < alias.start().saturating_add(alias.size() as u64),
                 );
             }
             for mapping in self
@@ -536,7 +537,7 @@ impl HvfTaskState {
             // mm root-slot scope above and require its retained host owner to be live, but
             // do not require a valid stage-1 leaf: a live PROT_NONE alias is
             // intentionally invalid in stage-1 and still must survive fork.
-            if alias_backing_is_live(alias.host_addr)
+            if alias_backing_is_live(alias.host_addr())
                 && let Some(mapping) =
                     ThreadMappingDesc::from_alias_with_structural_owner(alias, &source_mappings)
             {
