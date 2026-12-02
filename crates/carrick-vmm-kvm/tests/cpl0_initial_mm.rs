@@ -6408,10 +6408,13 @@ fn assert_zone_epoll_pipe_wake(flags: &[&str]) {
             .sum::<u64>(),
         0
     );
-    assert_eq!(
-        counters.forwarded[22].load(std::sync::atomic::Ordering::Acquire),
-        0
-    );
+    for ordinal in [20, 21, 22] {
+        assert_eq!(
+            counters.forwarded[ordinal].load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "epoll_create1, epoll_ctl, and epoll_pwait stay in ring"
+        );
+    }
 }
 
 #[test]

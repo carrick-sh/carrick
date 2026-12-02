@@ -4681,7 +4681,7 @@ mod nested_epoll_readiness_tests {
     }
 
     #[test]
-    fn epoll_user_data_roundtrip_arbitrary_u64_both_layouts_host_venue() {
+    fn epoll_user_data_roundtrip_arbitrary_u64_both_layouts_zone() {
         let mut tokens = vec![
             0u64,
             1u64,
