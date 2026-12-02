@@ -89,11 +89,7 @@ fn publish_carrier_facts(
     ram: &GuestRam,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), TrapError> {
-    if image
-        .regions()
-        .iter()
-        .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
-    {
+    if has_el1_zone(image) {
         let ptr = ram
             .host_ptr(
                 carrick_el1_abi::EL1_ZONE_BASE,
@@ -115,6 +111,13 @@ fn publish_carrier_facts(
         }
     }
     Ok(())
+}
+
+fn has_el1_zone(image: &AddressSpace) -> bool {
+    image
+        .regions()
+        .iter()
+        .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
 }
 
 // ─── impl Aarch64Vcpu for KvmVcpu ────────────────────────────────────────────
@@ -521,6 +524,32 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         vcpu: &mut Self::Vcpu,
         new_image: &AddressSpace,
     ) -> Result<(), TrapError> {
+        if has_el1_zone(new_image) {
+            let ptr = self
+                .ram
+                .host_ptr(
+                    carrick_el1_abi::EL1_ZONE_BASE,
+                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+                )
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "KVM ARM predecessor carrier facts missing at exec".into(),
+                    )
+                })?;
+            // SAFETY: the stopped predecessor owns its aligned retained zone.
+            let prior = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+                .carrier_capabilities()
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "KVM ARM predecessor carrier facts missing at exec".into(),
+                    )
+                })?;
+            if prior != self.capabilities {
+                return Err(TrapError::Hypervisor(
+                    "KVM ARM predecessor carrier facts conflict at exec".into(),
+                ));
+            }
+        }
         // In-place image replacement on the LIVE VM (no teardown, unlike HVF which
         // rebuilds the VM). Mirrors the HVF structure: build the new layout up
         // front, remap the slots, reprogram the registers.
