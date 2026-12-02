@@ -4714,16 +4714,13 @@ mod nested_epoll_readiness_tests {
             let ev_out = 0x1100u64;
 
             for (idx, &token) in tokens.iter().enumerate() {
-                let canonical = LinuxEpollEvent::new(
-                    LINUX_EPOLLIN,
-                    carrick_abi::EpollUserData::from_guest(token),
-                );
-                let encoded: Vec<u8> = match abi {
-                    carrick_abi::LinuxGuestAbi::Aarch64 => canonical.encode_aarch64().to_vec(),
-                    carrick_abi::LinuxGuestAbi::X86_64 => {
-                        LinuxX8664EpollEvent::encode_event(canonical).to_vec()
-                    }
+                let (stride, data_offset) = match abi {
+                    carrick_abi::LinuxGuestAbi::Aarch64 => (16, 8),
+                    carrick_abi::LinuxGuestAbi::X86_64 => (12, 4),
                 };
+                let mut encoded = vec![0u8; stride];
+                encoded[..4].copy_from_slice(&LINUX_EPOLLIN.to_le_bytes());
+                encoded[data_offset..data_offset + 8].copy_from_slice(&token.to_le_bytes());
                 guest_mem.write_bytes(ev_in, &encoded).unwrap();
                 let op = if idx == 0 {
                     LINUX_EPOLL_CTL_ADD
@@ -4754,17 +4751,13 @@ mod nested_epoll_readiness_tests {
                     DispatchOutcome::Returned { value: 1 }
                 );
 
-                let decoded = match abi {
-                    carrick_abi::LinuxGuestAbi::Aarch64 => {
-                        let b = guest_mem.read_bytes(ev_out, 16).unwrap();
-                        LinuxEpollEvent::decode_aarch64(b.try_into().unwrap())
-                    }
-                    carrick_abi::LinuxGuestAbi::X86_64 => {
-                        let b = guest_mem.read_bytes(ev_out, 12).unwrap();
-                        LinuxX8664EpollEvent::decode_event(b.try_into().unwrap())
-                    }
-                };
-                assert_eq!(decoded.data.raw(), token, "abi={abi:?} idx={idx}");
+                let output = guest_mem.read_bytes(ev_out, stride).unwrap();
+                assert_eq!(&output[..4], &LINUX_EPOLLIN.to_le_bytes());
+                assert_eq!(
+                    &output[data_offset..data_offset + 8],
+                    &token.to_le_bytes(),
+                    "abi={abi:?} idx={idx}"
+                );
             }
         }
     }
