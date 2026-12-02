@@ -215,6 +215,16 @@ fn set_x(cpu: &mut CpuState, n: u8, v: u64) {
 
 /// The frame describes `getpid` (aarch64 nr 172 in x8) by SVC #0 from EL0.
 fn enter(elf: &[u8]) -> (CpuState, Pages) {
+    let (mut cpu, mut memory) = enter_unstamped(elf);
+    carrick_softcpu_aarch64_host::stamp_soft_boot_carrier_capabilities(&mut cpu, |gpa, bytes| {
+        memory.load(gpa, bytes);
+        Ok(())
+    })
+    .expect("stamp soft carrier capabilities before EL1 boot");
+    (cpu, memory)
+}
+
+fn enter_unstamped(elf: &[u8]) -> (CpuState, Pages) {
     let mut memory = Pages::default();
     for page in (LINUX_EL1_KERNEL_BASE..LINUX_EL1_KERNEL_BASE + LINUX_EL1_KERNEL_SIZE)
         .step_by(PAGE as usize)
@@ -1042,6 +1052,28 @@ fn production_el1_image_boot_probe() {
     assert_sentinel_return(&cpu, &strict);
 }
 
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the rebuilt production EL1 ELF"]
+fn unstamped_el1_image_boot_probe_fails_closed_with_hvc3() {
+    let path = std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF");
+    let elf = std::fs::read(path).expect("read the production EL1 ELF");
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    const BUDGET: u64 = 1_000_000;
+
+    let (mut cpu, mut memory) = enter_unstamped(&elf);
+    let report = probe(&mut cpu, &mut memory, &mut runner, BUDGET);
+    assert!(
+        matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(exit),
+                ..
+            } if exit.immediate.value() == 3
+        ),
+        "unstamped EL1 boot must fail closed with HVC #3 (CarrierCapabilitiesMissing), got {report}"
+    );
+}
+
 const USER_HELLO_ELF: &[u8] =
     include_bytes!("../../carrick-vmm-kvm/fixtures/hello-aarch64/hello-aarch64");
 
@@ -1132,6 +1164,11 @@ fn enter_carrier(el1_elf: &[u8], user_entry: u64) -> (CpuState, Pages) {
     cpu.named.ttbr1 = SystemValue(root.ttbr1);
     cpu.el1.sctlr = Sctlr(root.sctlr);
     cpu.el1.cntkctl = SystemValue(root.cntkctl_el1);
+    carrick_softcpu_aarch64_host::stamp_soft_boot_carrier_capabilities(&mut cpu, |gpa, bytes| {
+        memory.load(gpa, bytes);
+        Ok(())
+    })
+    .expect("stamp soft carrier capabilities before EL1 carrier boot");
     (cpu, memory)
 }
 

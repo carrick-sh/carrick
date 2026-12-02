@@ -573,15 +573,7 @@ fn publish_el1_carrier_capabilities(
             .cast::<carrick_el1_abi::ZoneTables>();
         // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
         let zone = unsafe { &*zone };
-        match zone.carrier_capabilities() {
-            None if zone.publish_carrier_capabilities(capabilities) => {}
-            Some(existing) if existing == capabilities => {}
-            _ => {
-                return Err(TrapError::Hypervisor(
-                    "carrier capabilities conflict at EL1 boot".into(),
-                ));
-            }
-        }
+        carrick_aarch64::stamp_el1_carrier_capabilities(zone, capabilities)?;
     }
     Ok(())
 }
