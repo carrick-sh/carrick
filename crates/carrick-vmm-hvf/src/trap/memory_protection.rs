@@ -51,8 +51,8 @@ const _: fn() = || {
     trait NotDefault<A> {
         fn check() {}
     }
-    impl<T: ?Sized> NotDefault<()> for T {}
-    impl<T: ?Sized + Default> NotDefault<u8> for T {}
+    impl<T> NotDefault<()> for T {}
+    impl<T: Default> NotDefault<u8> for T {}
     <HvfAliasRowSeal as NotDefault<_>>::check();
 };
 
