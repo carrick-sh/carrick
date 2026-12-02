@@ -5462,6 +5462,11 @@ mod host_tests {
     /// owner's wake state, whose native entry resumes the service.
     #[test]
     fn owner_wake_writer_refuses_non_cancelled_and_deadline_under_service_park() {
+        const OWNER_RESULT: u64 = 0x9a6d_13c7_e4b2_05f1;
+        const REFUSED_WOKEN_RESULT: u64 = 0xd381_74ae_6c29_f05b;
+        const REFUSED_RESUMED_RESULT: u64 = 0xb52f_84d1_39a7_c06e;
+        const DEADLINE: u64 = 0xe319_5b70_8c42_d6af;
+        const REFUSED_DEADLINE: u64 = 0xa57d_0c93_f1e4_2b68;
         let zone = fixture(true);
         let record = switched_in_expired_operation(&zone);
         let rec = zone.record(record);
@@ -5469,10 +5474,11 @@ mod host_tests {
         // SAFETY: the test owns the switched-in context.
         assert!(unsafe { rec.take_object_operation() }.is_some());
         assert_eq!(
-            rec.store_owner_wake(Handback::Signal, Some(0x5a5a)),
+            rec.store_owner_wake(Handback::Signal, Some(OWNER_RESULT)),
             crate::OwnerWake::Written
         );
-        assert_eq!(rec.set_owner_deadline(999), crate::OwnerWake::Written);
+        zone.set_deadline(record, DEADLINE);
+        assert_eq!(rec.deadline(), Some(DEADLINE));
         let key = ObjectWaitKey::native_service(record_ref).unwrap();
         zone.bind_object_wait(key, &SpinForever, &|owned| {
             let _ = owned.into_parts();
@@ -5498,23 +5504,23 @@ mod host_tests {
         zone.clear_current(SLOT);
         assert!(rec.service_parked());
         assert_eq!(
-            rec.store_owner_wake(Handback::Woken, Some(0x1111)),
+            rec.store_owner_wake(Handback::Woken, Some(REFUSED_WOKEN_RESULT)),
             crate::OwnerWake::ServiceParked
         );
         assert_eq!(
-            rec.store_owner_wake(Handback::Resumed, Some(0x2222)),
+            rec.store_owner_wake(Handback::Resumed, Some(REFUSED_RESUMED_RESULT)),
             crate::OwnerWake::ServiceParked
         );
-        assert_eq!(rec.set_owner_deadline(0), crate::OwnerWake::ServiceParked);
+        zone.set_deadline(record, REFUSED_DEADLINE);
         assert_eq!(rec.handback(), Some(Handback::Signal));
-        assert_eq!(rec.result(), 0x5a5a);
-        assert_eq!(rec.deadline(), Some(999));
+        assert_eq!(rec.result(), OWNER_RESULT);
+        assert_eq!(rec.deadline(), Some(DEADLINE));
         assert_eq!(
             rec.store_owner_wake(Handback::Cancelled, None),
             crate::OwnerWake::Written
         );
         assert_eq!(rec.handback(), Some(Handback::Cancelled));
-        assert_eq!(rec.result(), 0x5a5a);
+        assert_eq!(rec.result(), OWNER_RESULT);
     }
 
     #[test]

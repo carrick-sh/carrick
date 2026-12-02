@@ -911,6 +911,13 @@ mod record {
     ///     let _ = tables.record(id).store_owner_wake(Handback::Signal, None);
     /// }
     /// ```
+    ///
+    /// ```compile_fail
+    /// use carrick_sched_core::{RecordId, ZoneTables};
+    /// fn external_deadline_write(tables: &ZoneTables, id: RecordId) {
+    ///     let _ = tables.record(id).set_owner_deadline(0xe319_5b70_8c42_d6af);
+    /// }
+    /// ```
     #[repr(C, align(64))]
     pub struct ZoneRecord<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
         pub(super) claim: AtomicU64,
