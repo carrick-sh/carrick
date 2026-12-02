@@ -516,23 +516,53 @@ fn add_vcpu_reuses_seat_after_sibling_drop() {
                 .expect("seat sibling vCPU within SOFT_VCPU_MEMBERS"),
         );
     }
-    assert!(engine.backend_mut_for_persistent_factory().add_vcpu().is_err());
+    assert_eq!(
+        engine.backend().seated_arbiter_count(),
+        carrick_softmmu::SOFT_VCPU_MEMBERS
+    );
+    assert!(
+        engine
+            .backend_mut_for_persistent_factory()
+            .add_vcpu()
+            .is_err()
+    );
 
     // Run one sibling, then drop it (modeling ThreadExit) to free its seat.
     let mut departing = seated.remove(2);
     program_idle_wait(&mut departing, root, 0, 1);
-    assert!(matches!(departing.run().expect("run departing"), Aarch64Exit::Halt));
+    assert!(matches!(
+        departing.run().expect("run departing"),
+        Aarch64Exit::Halt
+    ));
     let freed_mpidr = departing.get_reg(Reg::X(0)).unwrap();
+    assert_ne!(freed_mpidr, 0x8000_0000, "sibling must not read root MPIDR");
     drop(departing);
+    assert_eq!(
+        engine.backend().seated_arbiter_count(),
+        carrick_softmmu::SOFT_VCPU_MEMBERS - 1,
+        "dropped sibling must unseat from arbiter"
+    );
 
     let mut reused = engine
         .backend_mut_for_persistent_factory()
         .add_vcpu()
         .expect("freed sibling seat must be reusable after drop");
+    assert_eq!(
+        engine.backend().seated_arbiter_count(),
+        carrick_softmmu::SOFT_VCPU_MEMBERS
+    );
     program_idle_wait(&mut reused, root, 0, 1);
-    assert!(matches!(reused.run().expect("run reused"), Aarch64Exit::Halt));
+    assert!(matches!(
+        reused.run().expect("run reused"),
+        Aarch64Exit::Halt
+    ));
     assert_eq!(reused.get_reg(Reg::X(0)).unwrap(), freed_mpidr);
-    assert!(engine.backend_mut_for_persistent_factory().add_vcpu().is_err());
+    assert!(
+        engine
+            .backend_mut_for_persistent_factory()
+            .add_vcpu()
+            .is_err()
+    );
     drop(reused);
     drop(seated);
 }
@@ -2426,4 +2456,77 @@ fn soft_handoff_forced_probe_and_dtrace_script_are_wired() {
             );
         }
     }
+}
+
+#[derive(Clone)]
+struct FailNextSpawnExecutor {
+    fail_next: Arc<AtomicBool>,
+}
+
+impl ExecuteBlock for FailNextSpawnExecutor {
+    type Error = String;
+    type Code = ();
+    fn prepare(&mut self, block: &TranslatedBlock) -> Result<Self::Code, Self::Error> {
+        TerminatorExecutor.prepare(block)
+    }
+    fn execute(
+        &mut self,
+        block: &TranslatedBlock,
+        code: &Self::Code,
+        cpu: &mut CpuState,
+    ) -> Result<usize, Self::Error> {
+        TerminatorExecutor.execute(block, code, cpu)
+    }
+}
+
+impl SpawnExecutor for FailNextSpawnExecutor {
+    type Spawner = Arc<AtomicBool>;
+    fn spawner(&self) -> Self::Spawner {
+        Arc::clone(&self.fail_next)
+    }
+    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+        if spawner.swap(false, Ordering::AcqRel) {
+            return Err("injected spawn failure".into());
+        }
+        Ok(Self {
+            fail_next: Arc::clone(spawner),
+        })
+    }
+}
+
+#[test]
+fn add_vcpu_spawn_failure_releases_reserved_seat_slot() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let wait = [A64_HVC_IDLE];
+    let mut engine = bring_up_with_idle_wait_on(
+        &wait,
+        FailNextSpawnExecutor {
+            fail_next: Arc::clone(&fail_next),
+        },
+    );
+    let mut seated = Vec::with_capacity(carrick_softmmu::SOFT_VCPU_MEMBERS - 2);
+    for _ in 1..(carrick_softmmu::SOFT_VCPU_MEMBERS - 1) {
+        seated.push(
+            engine
+                .backend_mut_for_persistent_factory()
+                .add_vcpu()
+                .expect("seat sibling within capacity"),
+        );
+    }
+    fail_next.store(true, Ordering::Release);
+    let err = match engine.backend_mut_for_persistent_factory().add_vcpu() {
+        Ok(_) => panic!("injected spawn failure must fail add_vcpu"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("injected spawn failure"),
+        "{err:?}"
+    );
+    let last = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("failed spawn must release reserved seat slot");
+    drop(last);
+    drop(seated);
 }
