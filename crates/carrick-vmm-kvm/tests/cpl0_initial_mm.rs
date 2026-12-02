@@ -4381,9 +4381,20 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
             .expect("root retirement")
             .exit;
         match exit {
-            CarrierRunExit::PhysicalDoorbell { .. } => lease
-                .service_physical_doorbell(task, &exit, |_, _| {})
-                .expect("service root retirement"),
+            CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                if port == carrick_core_abi::NATIVE_ROOT_EXIT_PORT {
+                    assert!(
+                        lease
+                            .loaded_ring_owner_control(task)
+                            .expect("authenticate stopped exit boundary")
+                            .is_none(),
+                        "retired record cannot receive ingress before host exit service"
+                    );
+                }
+                lease
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("service root retirement")
+            }
             CarrierRunExit::Kick => None,
             other => panic!("unexpected exit during root retirement: {other:?}"),
         }
