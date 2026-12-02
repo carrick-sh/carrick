@@ -1285,6 +1285,7 @@ surfaces = [
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.el1.guest-scheduler" },
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.el1.ipc-two-process" },
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.el1.metadata-allocation" },
+  { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-sched-core/src/lib.rs", contract = "kernel.scheduler.runnable-progress" },

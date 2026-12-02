@@ -787,6 +787,20 @@ pub enum ParkedContextRead<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadC
     Unauthenticated,
 }
 
+/// Authenticated proof that a retained [`RecordRef`] still names the live
+/// incarnation of its [`ZoneRecord`].
+///
+/// Constructed only by [`ZoneRecord::authenticate_live_incarnation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRecordIncarnation(RecordRef);
+
+impl LiveRecordIncarnation {
+    /// The authenticated scheduler record reference.
+    pub const fn record(self) -> RecordRef {
+        self.0
+    }
+}
+
 /// The identity a parked thread carries so the host can find its kernel
 /// thread and EL1 can publish it as the running task after a switch.
 #[derive(
@@ -949,6 +963,19 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
 
     pub fn incarnation(&self) -> u64 {
         self.incarnation.load(Ordering::Acquire)
+    }
+
+    /// Authenticate a retained [`RecordRef`] against this record's live
+    /// incarnation. Every production writer (`admit` at boot/fork/clone and
+    /// `rebind_exec_owned` at exec) updates a live `ZoneRecord`'s
+    /// `ThreadIdentity` (including execution generation) atomically with
+    /// `CurrentTask` before any stopped boundary, and retirement revokes the
+    /// handle by advancing `incarnation` in `free_record`.
+    pub fn authenticate_live_incarnation(
+        &self,
+        expected: RecordRef,
+    ) -> Option<LiveRecordIncarnation> {
+        (self.incarnation() == expected.incarnation).then_some(LiveRecordIncarnation(expected))
     }
 
     pub fn identity(&self) -> ThreadIdentity {
