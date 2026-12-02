@@ -186,7 +186,7 @@ pub fn schedule(slot: SlotId) -> ! {
                         )
                         .map_err(|_| NativeFailure::Quarantined.run_failure_reason().at_caller())?;
                         let mut machine =
-                            crate::linux_personality::X86SignalMachine::new(state.address);
+                            crate::linux_personality::X86SignalMachine::new(state.address, current);
                         match deliver_signal_on_syscall_return(
                             current,
                             entry,
@@ -300,7 +300,7 @@ pub fn schedule(slot: SlotId) -> ! {
                     )
                     .unwrap_or_else(|_| fatal_boot!());
                     let mut machine =
-                        crate::linux_personality::X86SignalMachine::new(state.address);
+                        crate::linux_personality::X86SignalMachine::new(state.address, current);
                     if let Some(route) = deliver_signal_on_syscall_return(
                         current,
                         &mut entry,

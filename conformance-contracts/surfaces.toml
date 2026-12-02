@@ -1863,6 +1863,7 @@ surfaces = [
   { path = "crates/carrick-x86-cpl0/src/linux_personality.rs", contract = "process.exec.native-exe-link" },
   { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "kernel.el1.ipc-two-process" },
+  { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "kernel.native.entropy" },
   { path = "crates/carrick-x86-cpl0/src/native_execution.rs", contract = "kernel.time.native-routing" },

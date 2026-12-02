@@ -458,24 +458,27 @@ pub fn complete_root_exit(task: &CurrentTask, status: LinuxWaitStatus) -> ! {
 /// The x86 frame carries its own syscall position (`NativeFrame`'s
 /// `syscall_position`, #2900): a rerun, a handler entry and a parked copy
 /// all read and write it there.
-pub(crate) struct X86SignalMachine {
+pub(crate) struct X86SignalMachine<'a> {
     backend: carrick_el1_linux::x86_signal::LinuxX86Backend,
     address: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+    task: &'a CurrentTask,
 }
 
-impl X86SignalMachine {
+impl<'a> X86SignalMachine<'a> {
     pub(crate) fn new(
         address: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+        task: &'a CurrentTask,
     ) -> Self {
         Self {
             backend: carrick_el1_linux::x86_signal::LinuxX86Backend,
             address,
+            task,
         }
     }
 }
 
 impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::ParkedContextWords>
-    for X86SignalMachine
+    for X86SignalMachine<'_>
 {
     type Backend = carrick_el1_linux::x86_signal::LinuxX86Backend;
 
@@ -493,6 +496,24 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
         original: &carrick_sched_core::ParkedContextWords,
     ) -> bool {
         carrick_guest_arch::rerun_interrupted_syscall(frame, original)
+    }
+
+    fn restart_forwarded(&mut self, frame: &mut NativeFrame) -> Option<bool> {
+        use carrick_guest_arch::{SyscallReturnFrame, SyscallReturnRegisters};
+        let ordinal = self.task.take_forwarded_interrupted_ordinal()?;
+        let canonical = carrick_syscall_abi::syscall_x86_64::canonical_x86_64(
+            carrick_syscall_abi::NativeNr(ordinal.raw()),
+        )?;
+        if frame.rax != carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
+            || !carrick_signal_core::is_native_restartable_syscall(canonical.raw())
+        {
+            return None;
+        }
+        if frame.rewind_to_syscall().is_none() {
+            return Some(false);
+        }
+        frame.set_entry_word(ordinal.raw());
+        Some(true)
     }
 
     fn group_exit_custody(
@@ -673,7 +694,7 @@ pub fn signal_user_return(
             &mut process,
             frame,
             xsave,
-            &mut X86SignalMachine::new(address),
+            &mut X86SignalMachine::new(address, task),
         ) {
             if route != carrick_el1_linux::signal_delivery::SignalReturnRoute::Suspended {
                 fatal_boot!(route);
@@ -763,7 +784,7 @@ pub fn signal_irq_return(
             &mut process,
             &mut returned,
             xsave,
-            &mut X86SignalMachine::new(runtime_address),
+            &mut X86SignalMachine::new(runtime_address, task),
         ) {
             if route != carrick_el1_linux::signal_delivery::SignalReturnRoute::Suspended {
                 fatal_boot!(route);
@@ -1742,6 +1763,7 @@ impl Personality for LinuxPersonality {
         cx: &mut ExecutionContext<'_>,
     ) -> ControlFlow<Self::Return, Self::Continuation> {
         let task = cx.task;
+        task.publish_forwarded_interrupted_ordinal(None);
         let binding = cx.binding;
         let counters = cx.counters;
         let frame = &mut *cx.frame;
@@ -2189,7 +2211,7 @@ impl Personality for LinuxPersonality {
                     &mut process,
                     frame,
                     early_xstate,
-                    &mut X86SignalMachine::new(address),
+                    &mut X86SignalMachine::new(address, task),
                 )
             {
                 route = r.completion_route();
