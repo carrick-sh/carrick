@@ -8270,17 +8270,6 @@ fn an_unmap_retirement_racing_a_sibling_unmap_carries_the_conditional_retire() {
     );
 }
 
-/// A shared-file frame stays published for later mappers, so a retirement
-/// never leaves it a pending Kernel retirement a new mapping could race.
-#[test]
-fn a_shared_file_frame_never_carries_a_conditional_retire() {
-    assert!(!carries_conditional_retire(1, 1, Some(2), false));
-    assert!(carries_conditional_retire(1, 1, Some(2), true));
-    assert!(!carries_conditional_retire(2, 1, Some(2), true));
-    assert!(!carries_conditional_retire(1, 1, Some(1), true));
-    assert!(!carries_conditional_retire(1, 1, None, true));
-}
-
 /// The Kernel frame-inventory rules the retirement race depends on, run
 /// against real backend commits: exact mapping liveness, VM-wide counts,
 /// `RetireFrame` only beside the last unmap, and `RetireFrameIfLastUnmap`

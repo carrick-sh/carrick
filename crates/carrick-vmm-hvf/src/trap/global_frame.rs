@@ -4015,103 +4015,6 @@ pub(crate) fn retry_pending_global_frame_retirements_in_using(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const PENDING_GLOBAL_FRAME_RETIREMENTS_PER_IDLE_TURN: usize = 32;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const PENDING_GLOBAL_FRAME_RETIREMENTS_PER_CLASS_PER_IDLE_TURN: usize =
-    PENDING_GLOBAL_FRAME_RETIREMENTS_PER_IDLE_TURN / 2;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct PendingGlobalFrameRetirementQueue<K: Copy + Ord> {
-    next_sequence: u64,
-    by_sequence: std::collections::BTreeMap<u64, K>,
-    by_item: std::collections::BTreeMap<K, Option<u64>>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl<K: Copy + Ord> Default for PendingGlobalFrameRetirementQueue<K> {
-    fn default() -> Self {
-        Self {
-            next_sequence: 1,
-            by_sequence: std::collections::BTreeMap::new(),
-            by_item: std::collections::BTreeMap::new(),
-        }
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
-    fn allocate_sequence(&mut self) -> u64 {
-        loop {
-            let sequence = self.next_sequence;
-            self.next_sequence = self.next_sequence.wrapping_add(1);
-            if !self.by_sequence.contains_key(&sequence) {
-                return sequence;
-            }
-        }
-    }
-
-    pub(crate) fn enqueue(&mut self, item: K) {
-        if !self.by_item.contains_key(&item) {
-            let sequence = self.allocate_sequence();
-            self.by_sequence.insert(sequence, item);
-            self.by_item.insert(item, Some(sequence));
-        }
-    }
-
-    fn pop_front(&mut self) -> Option<K> {
-        let (_, item) = self.by_sequence.pop_first()?;
-        self.by_item.insert(item, None);
-        Some(item)
-    }
-
-    fn requeue(&mut self, item: K) {
-        if self.by_item.get(&item) == Some(&None) {
-            let sequence = self.allocate_sequence();
-            self.by_sequence.insert(sequence, item);
-            self.by_item.insert(item, Some(sequence));
-        }
-    }
-
-    fn complete(&mut self, item: K) {
-        if let Some(Some(sequence)) = self.by_item.remove(&item) {
-            self.by_sequence.remove(&sequence);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.by_item.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn storage_len(&self) -> usize {
-        self.by_sequence.len()
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::default::Default,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) struct PendingGlobalFrameRetirementTurnReport {
-    pub(crate) remaining: usize,
-    pub(crate) inspected_directory: usize,
-    pub(crate) inspected_detached: usize,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl PartialEq<usize> for PendingGlobalFrameRetirementTurnReport {
-    fn eq(&self, other: &usize) -> bool {
-        self.remaining == *other
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn retain_pending_global_frame_owner(
     custody: &CarrierVmCustody,
     owner: std::sync::Arc<GlobalFrameHostOwner>,
@@ -4407,16 +4310,6 @@ pub(crate) fn copy_from_global_frame_owner_in(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn is_reusable_global_frame_extent(ipa: u64, length: u64) -> bool {
-    let base = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE;
-    let end = base.saturating_add(carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_SIZE);
-    ipa >= base
-        && ipa
-            .checked_add(length)
-            .is_some_and(|extent_end| extent_end <= end)
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn mapped_region_stage2_owner_identity(
     mapping: &HvfMappedRegion,
 ) -> Option<InventoryStage2OwnerIdentity> {
@@ -4685,31 +4578,6 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
         &replay_ipas,
         &bucket.replay,
     );
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) struct RetiredStage2Projection {
-    pub(crate) physical_ipa: u64,
-    pub(crate) physical_length: u64,
-    pub(crate) owner: InventoryStage2OwnerIdentity,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl From<InventoryExtent> for RetiredStage2Projection {
-    fn from(extent: InventoryExtent) -> Self {
-        Self {
-            physical_ipa: extent.stage2_base,
-            physical_length: extent.stage2_length,
-            owner: extent.stage2_owner,
-        }
-    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
