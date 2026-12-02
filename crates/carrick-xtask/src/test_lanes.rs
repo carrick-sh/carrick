@@ -219,7 +219,7 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
                 let in_src_bin = src_path_str.contains("/src/bin/")
                     || src_path_str.ends_with("/src/bin")
                     || src_path.components().any(|c| c.as_os_str() == "bin");
-                if in_src_bin && bin_target_has_tests(src_path) {
+                if in_src_bin && unit_target_has_tests(src_path) {
                     errors.push(format!(
                         "{name}::{target_name}: bin target contains #[test]; move tests to tests/ or src/lib.rs"
                     ));
@@ -303,13 +303,12 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
     (targets, errors)
 }
 
-fn bin_target_has_tests(src_path: &Path) -> bool {
+fn unit_target_has_tests(src_path: &Path) -> bool {
     target_tree_has_tests(src_path, &mut BTreeSet::new(), true)
 }
 
-/// A bin's tests may live in `mod worker;` beside `src/main.rs`, not in the
-/// bin root. Follow only modules that the target declares: scanning the whole
-/// `src` directory would also credit a different bin's tests to this target.
+/// Tests can live beside a crate root in a module or an included file.
+/// Follow that target's references so adjacent targets keep separate tests.
 fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>, target_root: bool) -> bool {
     if !seen.insert(src_path.to_path_buf()) {
         return false;
@@ -387,13 +386,6 @@ fn module_items_have_tests(
         .iter()
         .any(|path| target_tree_has_tests(path, seen, false))
     })
-}
-
-fn file_has_test_attr(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    source_has_test_attr(&content)
 }
 
 /// Detect Rust unit-test attributes in source text while ignoring `//` line
@@ -741,93 +733,38 @@ pub struct UnitTestPackage {
     pub bin: Option<String>,
 }
 
-fn dir_has_test_attr_excluding(dir: &Path, excluded: &BTreeSet<PathBuf>) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if excluded.contains(&path) {
+/// Workspace lib and bin targets containing unit tests, sorted by package.
+pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
+    let mut found = Vec::new();
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let Some(name) = package["name"].as_str() else {
             continue;
-        }
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "bin") {
+        };
+        for target in package["targets"].as_array().into_iter().flatten() {
+            if target["test"].as_bool() == Some(false) {
                 continue;
             }
-            if dir_has_test_attr_excluding(&path, excluded) {
-                return true;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") && file_has_test_attr(&path) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Workspace packages that have a `lib` or `bin` target containing unit tests,
-/// sorted by package name.
-pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
-    let packages = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut found = Vec::new();
-    for package in packages {
-        let name = package.get("name").and_then(Value::as_str).unwrap_or("");
-        let targets = package
-            .get("targets")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let bins: Vec<_> = targets
-            .iter()
-            .filter(|target| target["test"].as_bool() != Some(false))
-            .filter(|target| {
-                target["kind"]
-                    .as_array()
-                    .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
-            })
-            .filter_map(|target| {
-                Some((
-                    target["name"].as_str()?,
-                    PathBuf::from(target["src_path"].as_str()?),
-                ))
-            })
-            .collect();
-        let bin_paths = bins.iter().map(|(_, path)| path.clone()).collect();
-        let lib_src = targets.iter().find_map(|target| {
-            if target["test"].as_bool() == Some(false) {
-                return None;
-            }
-            let is_lib = target
-                .get("kind")
-                .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|k| k == "lib"));
-            is_lib
-                .then(|| target.get("src_path").and_then(Value::as_str))
-                .flatten()
-                .map(PathBuf::from)
-        });
-        if let Some(src_path) = lib_src {
-            let dir = src_path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if file_has_test_attr(&src_path) || dir_has_test_attr_excluding(dir, &bin_paths) {
+            let Some(kinds) = target["kind"].as_array() else {
+                continue;
+            };
+            let bin = if kinds.iter().any(|kind| kind == "bin") {
+                let Some(bin) = target["name"].as_str() else {
+                    continue;
+                };
+                Some(bin.to_owned())
+            } else if kinds.iter().any(|kind| kind == "lib") {
+                None
+            } else {
+                continue;
+            };
+            let Some(src_path) = target["src_path"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            if unit_target_has_tests(&src_path) {
                 found.push(UnitTestPackage {
                     package: name.to_owned(),
                     src_path,
-                    bin: None,
-                });
-            }
-        }
-        for (bin, src_path) in bins {
-            if bin_target_has_tests(&src_path) {
-                found.push(UnitTestPackage {
-                    package: name.to_owned(),
-                    src_path,
-                    bin: Some(bin.to_owned()),
+                    bin,
                 });
             }
         }
@@ -2334,7 +2271,7 @@ docker = "pending oracle"
         )
         .unwrap();
 
-        // 2. Bin-only package with two binaries where only `alpha` has unit tests.
+        // 2. Only alpha has enabled tests. Its sibling targets share src/.
         let multi_dir = root.join("crates/multi-bin");
         std::fs::create_dir_all(multi_dir.join("src")).unwrap();
         std::fs::write(
@@ -2353,6 +2290,7 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::write(multi_dir.join("src/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(multi_dir.join("src/lib.rs"), "pub fn api() {}\n").unwrap();
         std::fs::write(
             multi_dir.join("src/disabled.rs"),
             "#[test] fn unit() {}\nfn main() {}\n",
