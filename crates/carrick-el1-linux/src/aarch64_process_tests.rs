@@ -7664,21 +7664,32 @@ fn an_unavailable_fault_selection_names_and_counts_its_step() {
         spsr: 0x3c0,
         ..Default::default()
     };
-    let action = carrick_el1::fault::dispatch_fault_with_prepared(
-        &mut frame,
-        counters,
-        core::slice::from_ref(&fixture.task),
-        crate::sched::object_wait::space_access(fixture.zone, fixture.slot),
-        crate::cow_resolver::native_fault_supply(true, GrantMailboxes::own(&mailbox), &supply),
-        Some(PreparedFaultPath {
-            residency,
-            resolver: &mut NoopPreparedResolver,
-            roots: Some(fixture.region.table()),
-            file_slots: Some(portal),
-        }),
-        &mut NoopCowResolver,
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        carrick_el1::fault::dispatch_fault_with_prepared(
+            &mut frame,
+            counters,
+            core::slice::from_ref(&fixture.task),
+            crate::sched::object_wait::space_access(fixture.zone, fixture.slot),
+            crate::cow_resolver::native_fault_supply(true, GrantMailboxes::own(&mailbox), &supply),
+            Some(PreparedFaultPath {
+                residency,
+                resolver: &mut NoopPreparedResolver,
+                roots: Some(fixture.region.table()),
+                file_slots: Some(portal),
+            }),
+            &mut NoopCowResolver,
+        )
+    }))
+    .expect_err("missing carrier on native owner fault selection is a broken invariant (#3424)");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("FaultSupplyNoCarrier"),
+        "unexpected panic message: {message}"
     );
-    assert_eq!(action, carrick_el1_abi::Action::Forward);
     assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Unavailable);
     assert_eq!(
         supply.verdict(),

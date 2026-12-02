@@ -387,7 +387,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 super::editor_hold::carrier_work(execution.binding);
                 carrier_work_supplied(demand)
             }
-            ServiceOperation::Fault(_) => {
+            ServiceOperation::Fault(fault) => {
                 // The selection travels in the request's own reply slot, bound
                 // there before the ring released its CPU: the claiming CPU's
                 // lane is never read (#3393, #3326).
@@ -442,9 +442,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         owner_wait = wait;
                         supplied
                     }
-                    // No physical supply was selected (including an inaccessible
-                    // backing): the shared copyout owner returns EFAULT or prefix.
-                    _ => false,
+                    // A fault that still awaits physical supply must never
+                    // fall through unselected to a guest SIGSEGV (#3424).
+                    _ => resolve_unselected_fault_supply(fault)?,
                 }
             }
             _ => return Err(fail("unsupported CPL0 native service operation")),
@@ -861,6 +861,23 @@ mod stopped_completion_tests {
     }
 }
 
+fn resolve_unselected_fault_supply(
+    fault: carrick_guest_arch::FaultInfo,
+) -> Result<bool, TrapError> {
+    use carrick_core_abi::service::refusal::{ServiceRefusal, unselected_fault_supply_refusal};
+    match unselected_fault_supply_refusal(fault) {
+        ServiceRefusal::Broken(reason) => Err(fail(format!(
+            "native fault supply unselected: {reason:?} at {:#x}",
+            fault.address.raw()
+        ))),
+        ServiceRefusal::Guest(_) => Ok(false),
+        ServiceRefusal::NotNow(_) | ServiceRefusal::Rerun => Err(fail(format!(
+            "unexpected unselected fault supply refusal at {:#x}",
+            fault.address.raw()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod carrier_work_tests {
     use carrick_core_abi::service::{CarrierDemand, CarrierWorkReply, ServiceResult};
@@ -892,5 +909,25 @@ mod carrier_work_tests {
             reply(CarrierDemand::ThreadStock),
             Some(CarrierWorkReply::Unstockable)
         );
+    }
+
+    #[test]
+    fn unselected_translation_fault_is_host_error_not_guest_sigsegv() {
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, SegvCause, UserVa};
+        let translation = FaultInfo {
+            address: UserVa::new(0x4000),
+            access: Access::Read,
+            cause: FaultCause::Translation,
+        };
+        let err = super::resolve_unselected_fault_supply(translation)
+            .expect_err("unselected translation fault must fail the host run");
+        assert!(err.to_string().contains("FaultSupplyUnselected"), "{err}");
+
+        let declined = FaultInfo {
+            address: UserVa::new(0x4000),
+            access: Access::Read,
+            cause: FaultCause::Declined(SegvCause::Unmapped),
+        };
+        assert!(!super::resolve_unselected_fault_supply(declined).unwrap());
     }
 }
