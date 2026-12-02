@@ -2465,22 +2465,20 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
 
 /// Run `tests/fixtures/read_only_alias.rs` in `shape` as the soft root
 /// through production dispatch, and natively when the host is Linux arm64
-/// (the oracle), and assert both print Linux's line: the store faults
-/// `SIGSEGV`/`SEGV_ACCERR` (code 2) at the target, the mapping sits at its
-/// free high hint, and the byte the store aimed at is unchanged (`before`).
+/// (the oracle), and assert both run the `SIGSEGV` handler and print Linux's
+/// line: the store faults `SIGSEGV`/`SEGV_ACCERR` (code 2) at the target, the
+/// mapping sits at its free high hint, and the byte the store aimed at is
+/// unchanged (`before`).
 fn run_read_only_alias(shape: &str, before: u8) {
     run_alias_fixture(
         shape,
         &format!("{shape} placed=hint signo=11 code=2 at_target=1 value={before}\n"),
-        true,
     );
 }
 
 /// Run `read_only_alias.rs` in `shape` natively (on Linux arm64) and as the
-/// soft root, and assert both print `expected` and exit 0. When
-/// `may_end_on_the_fault`, the soft root may instead end on a `SIGSEGV`
-/// with `SEGV_ACCERR` at the hint without running the handler (#3305).
-fn run_alias_fixture(shape: &str, expected: &str, may_end_on_the_fault: bool) {
+/// soft root, and assert both print `expected` and exit 0.
+fn run_alias_fixture(shape: &str, expected: &str) {
     let _carrier_lock = lock_soft_carrier_test();
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
@@ -2524,28 +2522,15 @@ fn run_alias_fixture(shape: &str, expected: &str, may_end_on_the_fault: bool) {
         String::from_utf8_lossy(&run.stderr),
         run.counted_enosys
     );
-    // Linux runs the handler. The soft root today ends on the same fault
-    // without running it (#3305): accept exactly that fault, a SIGSEGV with
-    // SEGV_ACCERR at the target and nothing printed, so this witness holds
-    // #3299's claim (the store faults and does not land) apart from #3305.
-    let handled = run.exit_code == 0 && run.terminating_fault.is_none() && run.stdout == expected;
-    let terminated_on_the_fault = may_end_on_the_fault
-        && run.exit_code == 139
-        && run.stdout.is_empty()
-        && run.terminating_fault.as_ref().is_some_and(|fault| {
-            (fault.signum, fault.si_code, fault.fault_addr) == (11, 2, READ_ONLY_ALIAS_HINT)
-        });
     assert!(
-        handled || terminated_on_the_fault,
-        "read-only alias {shape}: soft disagrees with Linux (exit {}, fault {:?}, stdout {:?})",
+        run.exit_code == 0 && run.terminating_fault.is_none() && run.stdout == expected,
+        "read-only alias {shape}: soft disagrees with Linux (exit {}, fault {:?}, stdout {:?}, expected {:?})",
         run.exit_code,
         run.terminating_fault,
-        String::from_utf8_lossy(&run.stdout)
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&expected)
     );
 }
-
-/// `HINT` in `tests/fixtures/read_only_alias.rs`: the page every shape stores to.
-const READ_ONLY_ALIAS_HINT: u64 = 0x2100_0000_0000;
 
 /// #3299 converse: a shared `PROT_READ` alias widened by
 /// `mprotect(PROT_READ|PROT_WRITE)` takes the store and reads it back, as
@@ -2557,8 +2542,140 @@ fn soft_cpu_store_after_shared_read_only_alias_upgrade_lands() {
     run_alias_fixture(
         "shared-upgrade",
         "shared-upgrade placed=hint stored value=90\n",
-        false,
     );
+}
+
+/// #3305: a caught `SIGSEGV` on a downgraded shared host-alias page invokes
+/// the `SA_SIGINFO` handler with `SEGV_ACCERR` at the fault address, widens
+/// the page via `mprotect`, returns through `rt_sigreturn`, and lands the
+/// retried store.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_caught_sigsegv_shared_downgrade_alias_resumes_after_mprotect() {
+    run_alias_fixture(
+        "shared-downgrade-resume",
+        "shared-downgrade-resume placed=hint caught=1 signo=11 code=2 at_target=1 value=90\n",
+    );
+}
+
+/// #3305: a caught `SIGSEGV` on a `PROT_NONE` shared host-alias page upgrades
+/// the stage-1 translation fault to `SEGV_ACCERR`, invokes the handler,
+/// widens the page via `mprotect`, and resumes through `rt_sigreturn`.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_caught_sigsegv_shared_prot_none_alias_reports_accerr_and_resumes() {
+    run_alias_fixture(
+        "shared-prot-none-resume",
+        "shared-prot-none-resume placed=hint caught=1 signo=11 code=2 at_target=1 value=90\n",
+    );
+}
+
+/// #3305: a caught `SIGSEGV` on an unmapped high-VA host-alias address
+/// delivers `SEGV_MAPERR` (not `SEGV_ACCERR`), maps the page inside the
+/// handler, and resumes through `rt_sigreturn`.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_caught_sigsegv_unmapped_high_alias_reports_maperr_and_resumes() {
+    run_alias_fixture(
+        "shared-unmapped-maperr-resume",
+        "shared-unmapped-maperr-resume placed=hint caught=1 signo=11 code=1 at_target=1 value=90\n",
+    );
+}
+
+/// Run `read_only_alias.rs` in a `*-default` shape (no `SIGSEGV` handler) both
+/// natively (on Linux arm64) and as the soft root through production EL1, and
+/// assert default-action termination with `SIGSEGV` (`exit_code == 139`) and
+/// the expected `si_code` at `HINT`.
+fn run_default_sigsegv_alias_fixture(shape: &str, expected_si_code: i32) {
+    use std::os::unix::process::ExitStatusExt;
+
+    const HINT: u64 = 0x2100_0000_0000;
+    const SIGSEGV: i32 = 11;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let user_elf = compile_static_musl_fixture("read_only_alias.rs", &format!("roa-{shape}"));
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        let dir = tempfile::tempdir().expect("native oracle directory");
+        let path = dir.path().join("read-only-alias");
+        carrick_test_support::executable::write_executable_mode(&path, &user_elf, 0o755);
+        let native = std::process::Command::new(&path)
+            .arg(shape)
+            .output()
+            .expect("run the native oracle");
+        println!(
+            "read-only alias {shape}: native status={} signal={:?} stdout={:?}",
+            native.status,
+            native.status.signal(),
+            String::from_utf8_lossy(&native.stdout)
+        );
+        assert_eq!(
+            (native.status.signal(), native.stdout.as_slice()),
+            (Some(SIGSEGV), b"".as_slice()),
+            "read-only alias {shape}: the native oracle did not terminate with SIGSEGV"
+        );
+    }
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &user_elf,
+        executable_path: "/read-only-alias",
+        argv: vec![b"/read-only-alias".to_vec(), shape.as_bytes().to_vec()],
+        envp: Vec::new(),
+        rootfs_dir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 4096,
+    };
+    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+        .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
+    println!(
+        "read-only alias {shape}: exit={} fault={:?} stdout={:?} stderr={:?} counted_enosys={:?}",
+        run.exit_code,
+        run.terminating_fault,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+        run.counted_enosys
+    );
+    assert_eq!(
+        run.exit_code,
+        128 + SIGSEGV,
+        "read-only alias {shape}: expected default SIGSEGV exit 139"
+    );
+    assert!(
+        run.stdout.is_empty(),
+        "read-only alias {shape}: expected empty stdout on default SIGSEGV, got {:?}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let fault = run
+        .terminating_fault
+        .expect("default SIGSEGV must record SoftFaultTermination");
+    assert_eq!(fault.signum, SIGSEGV, "expected SIGSEGV");
+    assert_eq!(
+        fault.si_code, expected_si_code,
+        "expected si_code {expected_si_code} for {shape}"
+    );
+    assert_eq!(
+        fault.fault_addr, HINT,
+        "expected fault_addr at high-VA hint for {shape}"
+    );
+}
+
+/// #3305: an uncaught `SIGSEGV` on a downgraded shared host-alias page flows
+/// through the production EL1 native signal owner and retires with default
+/// `SIGSEGV` (`exit_code == 139`, `SEGV_ACCERR`).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_default_sigsegv_shared_downgrade_alias_terminates() {
+    run_default_sigsegv_alias_fixture("shared-downgrade-default", 2);
+}
+
+/// #3305: an uncaught `SIGSEGV` on a `PROT_NONE` shared host-alias page
+/// upgrades the stage-1 translation fault to `SEGV_ACCERR`, flows through the
+/// production EL1 native signal owner, and retires with default `SIGSEGV`
+/// (`exit_code == 139`, `SEGV_ACCERR`).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_default_sigsegv_shared_prot_none_alias_terminates_with_accerr() {
+    run_default_sigsegv_alias_fixture("shared-prot-none-default", 2);
 }
 
 /// One #3299 witness per shared shape of `tests/fixtures/read_only_alias.rs`
