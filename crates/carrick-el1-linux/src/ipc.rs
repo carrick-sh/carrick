@@ -3808,7 +3808,7 @@ mod tests {
                 member,
                 0x51,
                 EPOLL_IN,
-                data,
+                carrick_abi::EpollUserData::from_guest(data),
                 &HostWait,
             )
             .unwrap();
@@ -5606,7 +5606,7 @@ mod tests {
                 e2,
                 0x52,
                 EPOLL_IN,
-                0xbeef,
+                carrick_abi::EpollUserData::from_guest(0xbeef),
                 &HostWait,
             )
             .unwrap();
@@ -6274,7 +6274,8 @@ mod tests {
                 0x2418,
                 EpollReport {
                     events: EPOLL_IN,
-                    data: 0x2418,
+                    data: carrick_abi::EpollUserData::from_guest(0x2418),
+                    set_word: 0,
                 },
                 EPOLL_IN,
                 &HostWait,
@@ -6360,7 +6361,8 @@ mod tests {
                 0x1051_0000 + fd as u64,
                 EpollReport {
                     events: requested,
-                    data: word.to_raw(),
+                    data: carrick_abi::EpollUserData::ZERO,
+                    set_word: word.to_raw(),
                 },
                 level,
                 &HostWait,
@@ -6444,7 +6446,7 @@ mod tests {
     #[test]
     fn readiness_set_replayed_answer_keeps_carrier_socket_bits() {
         let w = world();
-        let epoll = w.region.create_epoll(&HostWait).unwrap();
+        let epoll = w.region.create_transient_epoll(&HostWait).unwrap().object();
         set_host_socket(&w, epoll, 3, SELECT_INTERESTS[0], EPOLL_IN);
         // Selected for writing, but not writable: never in the answer.
         set_host_socket(&w, epoll, 4, SELECT_INTERESTS[1], EPOLL_IN);

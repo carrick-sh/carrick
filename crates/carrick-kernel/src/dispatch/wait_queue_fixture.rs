@@ -310,7 +310,7 @@ fn epoll() -> WaitQueueFixture {
                     LinuxEpollEvent {
                         events: carrick_abi::LINUX_EPOLLIN,
                         _pad: 0,
-                        data: 7,
+                        data: carrick_abi::EpollUserData::from_guest(7),
                     },
                 ));
             }

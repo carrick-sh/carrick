@@ -563,7 +563,8 @@ impl NativeSocketEpolls {
             };
             let report = EpollReport {
                 events: entry.events,
-                data: entry.data,
+                data: carrick_abi::EpollUserData::ZERO,
+                set_word: entry.data,
             };
             let added_member = Added::SetMember {
                 level: member.level,
@@ -770,7 +771,8 @@ impl super::SyscallDispatcher {
         let epfd = fd::Fd(header.fd);
         let report = EpollReport {
             events: header.flags,
-            data,
+            data: carrick_abi::EpollUserData::from_guest(data),
+            set_word: 0,
         };
         owner
             .with_pinned_ofd(table, epfd, |_, epoll| {
