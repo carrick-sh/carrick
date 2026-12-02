@@ -27,7 +27,6 @@ vm_free = [
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused",
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel",
-  "carrick-softcpu-aarch64-host::soft_dispatch_witness::soft_runner_retires_unclosed_open_before_successor_carrier",
 ]
 [bindings.unresolved]
 embed_structural = "Director-owned full signed regression gate; the production non-Linux binding follows in F1b/F4."
