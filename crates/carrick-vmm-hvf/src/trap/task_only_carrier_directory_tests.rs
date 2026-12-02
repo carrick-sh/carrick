@@ -408,7 +408,7 @@ fn an_unmap_supersedes_the_cow_receipts_naming_its_range_first() {
         .find("self.supersede_cow_receipts(")
         .expect("an unmap must void the deferred-COW receipts naming its range");
     for teardown in [
-        "self.cow_armed.lock().disarm(",
+        "self.cow_armed.lock().hvf_mut().disarm(",
         "unregister_alias(",
         "self.split_local_rows_for_unmap(",
     ] {
