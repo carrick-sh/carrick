@@ -2602,7 +2602,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     /// Consume host retirement receipts when a sibling next enters the ring.
     /// HostRetiring records the exit path before the shared entry is reaped;
     /// the exact receipt arrives only after kernel and runtime withdrawal.
-    fn fold_host_receipts(&self, runtime: &Arc<NativeProcessRuntime<'a, M, C>>, process: TaskKey) {
+    pub(super) fn fold_host_receipts(
+        &self,
+        runtime: &NativeProcessRuntime<'a, M, C>,
+        process: TaskKey,
+    ) {
         let carrier = core::ptr::from_ref(runtime.zone).addr();
         let mut state = self.state.lock();
         let Some((_, keys)) = state.by_process.get(&(carrier, process)) else {
@@ -8587,18 +8591,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         .map_err(|_| NativeFailure::Quarantined)?;
         self.service.release_terminal_space(self.source);
-        carrick_core::lifecycle::retire_cancelled_pool_member(
-            page,
-            entry,
-            self.control,
-            membership,
-        )
-        .map_err(|_| NativeFailure::Quarantined)?;
-        self.runtime
-            .graph
-            .lock()
-            .pending
-            .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
+        let host_receipt = member_host_identity(page, self.control)?;
+        {
+            let mut graph = self.runtime.graph.lock();
+            carrick_core::lifecycle::retire_cancelled_pool_member(
+                page,
+                entry,
+                self.control,
+                membership,
+            )
+            .map_err(|_| NativeFailure::Quarantined)?;
+            // Publish the exact retirement receipt under the graph lock
+            // alongside `live_members` decrement so a winning exec thread
+            // waking from `park_exec_closing` can fold this member before
+            // validating sole membership (#3435).
+            page.publish_exact_host_retirement(self.control, host_receipt.retirement());
+            graph
+                .pending
+                .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
+        }
         self.retire_thread_verdict(custody.into_verdict(page));
         self.current
             .linux
@@ -8961,6 +8972,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         .linux
                         .mark_native_terminal_work(self.source.slot);
                     self.retire_thread_identity(self.calling_tid);
+                    // Wake a closing exec owner waiting for this entryless
+                    // member to drain (`into_verdict` only notifies when
+                    // `page.live() == 0`, while exec keeps its caller live,
+                    // #3435).
+                    self.lifecycle_admission_settled()
+                        .map_err(|_| NativeFailure::Quarantined)?;
                     self.handoff = Some(receipt);
                     return Ok(Some(LifecycleOutcome::Transferred {
                         progress: carrick_core::Served::Idle,
@@ -11780,9 +11797,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let mut graph = self.runtime.graph.lock();
         let mut retired = Vec::new();
         if let Ok(task) = graph.owner.task_mut(self.key) {
-            if tid == task.metadata().namespace_pid {
-                return;
-            }
+            // `remove_thread` keeps the thread-group leader's visible TID
+            // entry in `row.threads` while retiring its live execution member
+            // from `resources.members` and the registry so a surviving
+            // non-leader can adopt an exec successor (#3435).
             task.remove_thread(tid);
             task.native_mut()
                 .resources_mut()
@@ -11803,13 +11821,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 let resources = task.native_mut().resources_mut();
                 let now = live_cpu_now(resources.zone);
                 resources.retire_record_cpu(*record, now);
-                if *record == self.record
-                    && let Some(tick) = now
-                {
-                    self.source.zone.cpu_leave_slot(self.source.slot, tick);
-                }
                 resources.interrupted_child_waits.remove(record);
                 resources.pending_signal_deliveries.remove(record);
+            }
+            if tid == self.calling_tid
+                && let Some(tick) = live_cpu_now(task.native().resources().zone)
+            {
+                self.source.zone.cpu_leave_slot(self.source.slot, tick);
             }
         }
         if !retired.is_empty() {

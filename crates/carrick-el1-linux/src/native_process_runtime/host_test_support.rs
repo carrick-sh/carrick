@@ -3232,17 +3232,26 @@ fn refused_exec_case_for<
                 &mut service,
             )
             .unwrap();
-        assert!(matches!(
-            entry.begin_exec_service(
-                test_exec_payload(b"/bin/static"),
-                None,
-                NativeServiceCall::new(
-                    carrick_guest_arch::NativeOrdinal::new(221),
-                    &carrick_el1_abi::Counters::new()
-                )
+        let r = entry.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            NativeServiceCall::new(
+                carrick_guest_arch::NativeOrdinal::new(221),
+                &carrick_el1_abi::Counters::new(),
             ),
-            Ok(NativeResume::Left(None))
-        ));
+        );
+        assert!(
+            matches!(r, Ok(NativeResume::Left(None))),
+            "begin_exec_service failed: {}",
+            match r {
+                Ok(NativeResume::Left(_)) => "left".into(),
+                Ok(NativeResume::NoPending) => "nopending".into(),
+                Ok(NativeResume::Returned(v)) => format!("returned {v:?}"),
+                Ok(NativeResume::Invalid) => "invalid".into(),
+                Ok(_) => "other".into(),
+                Err(e) => format!("err {e:?}"),
+            }
+        );
         assert!(entry.take_handoff_receipt().is_some());
     }
     let successor_mm = publish_test_exec_reply_with(
@@ -5841,6 +5850,363 @@ fn native_exec_drains_a_spinning_sibling_without_reentering_el0() {
 #[test]
 fn native_exec_drains_a_sibling_parked_in_an_owned_read() {
     exec_after_sibling_drain(true);
+}
+
+/// #3435: a ring-born non-leader (`generation = 0` -> `NativeThreadIdentity::Born`)
+/// winning `execve` drains the thread-group leader and adopts the successor cleanly.
+#[cfg(test)]
+#[test]
+fn native_non_leader_exec_adopts_after_leader_drain() {
+    let fixture = native_exec_fixture();
+    let sibling = add_exec_sibling(&fixture, false);
+    let sibling_source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: sibling.slot,
+    };
+
+    let mut sibling_service = fixture.service();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                sibling_source,
+                sibling.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let successor_mm = publish_test_exec_reply_for(
+        &fixture,
+        sibling.task,
+        sibling.control,
+        sibling.slot,
+        71,
+        0xa0_0000,
+        false,
+    );
+
+    let selected = fixture
+        .zone
+        .switch_in_full(sibling.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, sibling.record.id);
+    // SAFETY: sibling record was selected by this lane and remains retained
+    // until `resume_checkpoint` parks it in `park_exec_closing`.
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                sibling_source,
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_none());
+    }
+    assert!(fixture.control.host_exit_requested());
+    assert!(fixture.zone.slot(sibling.slot).current().is_none());
+
+    // The thread-group leader observes the exec drain and retires through
+    // production `resume_pending_lifecycle` -> `retire_entryless_member` ->
+    // `retire_thread_identity`.
+    let leader_source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    struct EntrylessModeGuard(EntrylessRetirement);
+    impl Drop for EntrylessModeGuard {
+        fn drop(&mut self) {
+            ENTRYLESS_RETIREMENT.with(|mode| mode.set(self.0));
+        }
+    }
+    let _ring_entryless = EntrylessModeGuard(
+        ENTRYLESS_RETIREMENT.with(|mode| mode.replace(EntrylessRetirement::Ring)),
+    );
+    let mut leader_service = fixture.service();
+    {
+        let mut leader_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                leader_source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut leader_service,
+            )
+            .unwrap();
+        // SAFETY: leader record is current on its slot before lifecycle resume.
+        unsafe {
+            fixture
+                .zone
+                .record(fixture.record.id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+        assert!(matches!(
+            leader_entry.resume_pending_lifecycle(),
+            Some(LifecycleOutcome::Transferred { .. })
+        ));
+        assert!(leader_entry.take_run_failure().is_none());
+    }
+
+    // Non-leader resumes after leader drain and adopts the successor.
+    let resume_slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+        .unwrap_or_else(|| {
+            panic!(
+                "no queued exec owner: live={} slot0=({:?},{}) slot1=({:?},{}) sibling_state={:?}",
+                fixture.control.host_retirement().is_some(),
+                fixture.zone.slot(fixture.slot).current(),
+                fixture.zone.slot(fixture.slot).queued(),
+                fixture.zone.slot(sibling.slot).current(),
+                fixture.zone.slot(sibling.slot).queued(),
+                fixture.zone.record(sibling.record.id).claim(),
+            )
+        });
+    let selected = fixture
+        .zone
+        .switch_in_full(resume_slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, sibling.record.id);
+    let resumed_source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: resume_slot,
+    };
+    // SAFETY: exit wait selected the retained sibling continuation once.
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            resumed_source,
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut sibling_service,
+        )
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    assert!(
+        matches!(resumed, Ok(NativeResume::NoPending)),
+        "non-leader exec owner must adopt successor"
+    );
+    assert_eq!(entry.calling_tid(), 41);
+    assert_eq!(sibling.control.visible_tid(), Some(41));
+    assert_eq!(
+        sibling.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw()
+    );
+    let graph = fixture.runtime.graph.lock();
+    let resources = graph.owner.task(entry.key).unwrap().native().resources();
+    assert_eq!(resources.members.len(), 1);
+    assert_eq!(resources.record, sibling.record);
+    assert!(core::ptr::eq(resources.control, sibling.control));
+}
+
+/// #3435: when a winning exec thread is already past `enter_registered` and
+/// observes `ready_or_record == true` in `park_exec_closing` immediately after
+/// a drained sibling publishes `host_retirement` under the graph lock—before
+/// the losing vCPU finishes `retire_thread_identity`—`complete_exec_prepared`
+/// folds the sibling receipt before validating sole membership.
+#[cfg(test)]
+#[test]
+fn native_exec_folds_drained_sibling_receipt_before_validation() {
+    let fixture = native_exec_fixture();
+    let sibling = add_exec_sibling(&fixture, false);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+    }
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 71, 0xa0_0000);
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, fixture.record.id);
+    // SAFETY: leader record was selected by this lane and remains retained
+    // until `resume_checkpoint` enters `start_exec_closing`.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::Left(None))
+        ));
+    }
+
+    // Hook inside `retire_thread_verdict` (after `retire_cancelled_pool_member`
+    // + `publish_exact_host_retirement` under the graph lock, and BEFORE
+    // `retire_thread_identity`). The winning leader enters `enter_registered`
+    // BEFORE the sibling starts retiring—so `enter_registered` cannot fold the
+    // receipt—and then runs `resume_checkpoint` inside the hook so only
+    // `complete_exec_prepared` can fold it before `validate_exec_successor`.
+    // Move the parked leader back onto `fixture.slot` and enter it BEFORE the
+    // sibling retires (modeling a leader vCPU already inside `enter_registered`
+    // when the sibling decrements `live_members`).
+    {
+        let graph = fixture.runtime.graph.lock();
+        let channel = graph.pending.exit(&graph.root_key).unwrap().channel.clone();
+        drop(graph);
+        let address = WaitChannel::address(&channel);
+        let guard = fixture.zone.short_lock(
+            ZoneTables::<ParkedContextWords>::bucket_of_with_context(channel.mm, address),
+            &carrick_sched_core::ShortLockSpin,
+        );
+        let mut effects = carrick_sched_core::WakeEffects::default();
+        let woke = fixture.zone.wake_placed(
+            guard,
+            channel.mm,
+            address,
+            u32::MAX,
+            1,
+            fixture.slot,
+            &mut effects,
+        );
+        assert_eq!(woke, 1);
+    }
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record, fixture.record.id);
+    // SAFETY: leader record was selected on `fixture.slot`.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut leader_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+
+    let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel();
+    let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel();
+    *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(move || {
+        hook_entered_tx.send(()).unwrap();
+        hook_release_rx.recv().unwrap();
+    }));
+
+    std::thread::scope(|scope| {
+        let sibling_thread = scope.spawn(|| {
+            let sibling_source = BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling.slot,
+            };
+            let mut sibling_service = fixture.service();
+            let mut sibling_entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    sibling_source,
+                    sibling.task,
+                    fixture.address,
+                    &words(fixture.address),
+                    &mut sibling_service,
+                )
+                .unwrap();
+            // SAFETY: sibling record is current on its slot before lifecycle resume.
+            unsafe {
+                fixture
+                    .zone
+                    .record(sibling.record.id)
+                    .publish_owner_continuation(OwnerEntry::Syscall);
+            }
+            assert!(matches!(
+                sibling_entry.resume_pending_lifecycle(),
+                Some(LifecycleOutcome::Transferred { .. })
+            ));
+            assert!(sibling_entry.take_run_failure().is_none());
+        });
+
+        // Wait until the sibling has committed `retire_cancelled_pool_member`
+        // + `publish_exact_host_retirement` under the graph lock and paused
+        // BEFORE `retire_thread_identity`.
+        hook_entered_rx.recv().unwrap();
+        let resumed = leader_entry.resume_checkpoint(|_| Ok(None));
+        hook_release_tx.send(()).unwrap();
+        sibling_thread.join().unwrap();
+
+        assert!(
+            matches!(resumed, Ok(NativeResume::NoPending)),
+            "exec owner must fold drained sibling receipt before validation"
+        );
+        assert_eq!(
+            fixture.task.mm.key.load(Ordering::Acquire),
+            successor_mm.raw()
+        );
+    });
 }
 
 #[cfg(test)]

@@ -1656,6 +1656,56 @@ fn mounted_static_x86_concurrent_thread_exec_matches_native() {
     );
 }
 
+/// #3435: a cloned non-leader member of a fork child unconditionally calls
+/// execve while the thread-group leader spins, proving non-leader exec drains
+/// the leader and adopts the successor cleanly.
+#[test]
+fn mounted_static_x86_non_leader_thread_exec_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("non-leader-thread-exec");
+    let successor = dir.path().join("successor");
+    let fixture = "x86_concurrent_thread_exec.S";
+    compile_assembly_with_flags(fixture, &elf, &["-DNON_LEADER_ONLY"]);
+    compile_assembly_with_flags(fixture, &successor, &["-DSUCCESSOR"]);
+
+    let native = Command::new(&elf)
+        .arg(&successor)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native non-leader thread exec oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(
+        native.stdout,
+        b"exec successor
+",
+        "native oracle"
+    );
+    assert!(native.stderr.is_empty(), "native oracle: {native:?}");
+
+    let (guest, _) = run_mounted_binary_in_archive(
+        &elf,
+        "non-leader-thread-exec",
+        false,
+        &image_archive_with_executable(Some(&successor)),
+    );
+    assert_eq!(
+        (
+            guest.status.code(),
+            guest.stdout.as_slice(),
+            guest.stderr.as_slice()
+        ),
+        (
+            native.status.code(),
+            native.stdout.as_slice(),
+            native.stderr.as_slice()
+        ),
+        "non-leader thread exec guest: {guest:?}",
+    );
+}
+
 /// #3204: four fork children of a small root exec a static image with
 /// 256 MiB of zero fill at once, for two rounds. Each exec successor's CPL0
 /// build kept one publication record per page in a doubling `Vec` (64 Ki

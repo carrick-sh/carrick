@@ -152,11 +152,16 @@ impl ExecClaim {
     }
 
     /// [`Self::predecessor_is`], and the claim names `execution`'s exact
-    /// task, thread and execution generation: what an adoption must name.
+    /// thread and execution generation: what an adoption must name.
+    ///
+    /// `birth.process.id` is the thread-group leader's task key, whereas
+    /// `execution.binding.task` is the calling thread's task key (which
+    /// differs from the leader whenever a cloned non-leader thread calls
+    /// `execve`, #3435). `birth.thread` uniquely identifies the calling
+    /// thread within the exact MM incarnation and execution generation.
     pub fn names_execution(&self, carrier: NonZeroU64, execution: GrantExecution) -> bool {
         let birth = self.identity.birth;
         self.predecessor_is(carrier, execution)
-            && birth.process.id.raw() as u64 == execution.binding.task.raw()
             && self.identity.execution == execution.binding.generation
             && birth.thread == execution.binding.thread_generation
     }

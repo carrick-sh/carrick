@@ -4440,6 +4440,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // exact OnCpu ownership make the following stores one non-refusing
         // publication sequence.
         let resources = row.native_mut().resources_mut();
+        resources.record = self.record;
+        resources.control = self.control;
         resources.mm = successor.mm.clone();
         resources.address = successor.address;
         resources.interrupted_child_waits.clear();
@@ -4543,6 +4545,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if old_member.process != self.key || old_member.record != self.record {
             return Err(NativeFailure::Stale);
         }
+        let (old_group, keys) = state
+            .by_process
+            .get(&(old_key.carrier, self.key))
+            .ok_or(NativeFailure::Stale)?;
+        if keys.as_slice() != [old_key]
+            || self.control.visible_tid() != Some(self.calling_tid)
+            // The record names its task key, the entry's own binding task;
+            // the calling tid is the namespace view, another domain.
+            || self.source.zone.record(self.record.id).identity().tid != self.binding.task.raw()
+        {
+            return Err(NativeFailure::Stale);
+        }
+        let graph = self.runtime.graph.lock();
+        let row = graph
+            .owner
+            .task(self.key)
+            .map_err(|_| NativeFailure::Stale)?;
+        let resources = row.native().resources();
         let next_generation = old_key
             .task
             .issued()
@@ -4564,24 +4584,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if old_key != new_key && state.members.contains_key(&new_key) {
             return Err(NativeFailure::Stale);
         }
-        let (old_group, keys) = state
-            .by_process
-            .get(&(old_key.carrier, self.key))
-            .ok_or(NativeFailure::Stale)?;
-        if keys.as_slice() != [old_key]
-            || self.control.visible_tid() != Some(self.calling_tid)
-            // The record names its task key, the entry's own binding task;
-            // the calling tid is the namespace view, another domain.
-            || self.source.zone.record(self.record.id).identity().tid != self.binding.task.raw()
-        {
-            return Err(NativeFailure::Stale);
-        }
-        let graph = self.runtime.graph.lock();
-        let row = graph
-            .owner
-            .task(self.key)
-            .map_err(|_| NativeFailure::Stale)?;
-        let resources = row.native().resources();
         if resources.members.len() != 1
             || resources.members[0].record != self.record
             || resources.address != self.caller_address
@@ -4754,6 +4756,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
         };
+        // Fold any exact host-retirement receipts published by drained
+        // siblings under the graph lock before validating sole membership
+        // (#3435).
+        if let Some(registry) = self.runtime.registry.get() {
+            registry.fold_host_receipts(self.runtime, self.key);
+        }
         let validated = match self.validate_exec_successor(expected_address) {
             Ok(validated) => validated,
             Err(error) => {
