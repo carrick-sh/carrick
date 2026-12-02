@@ -26368,6 +26368,9 @@ fn arm_root_shell_redirect_then_clone_serves_child_stdout_fstat_and_write() {
         asid(1),
         root_table_key,
     )));
+    fixture
+        .page
+        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
 
     let map = unsafe {
         &*fixture
@@ -26516,6 +26519,15 @@ fn arm_root_shell_redirect_then_clone_serves_child_stdout_fstat_and_write() {
     let child_identity = fixture.zone.record(child_binding.record.id).identity();
     let selected = activate_target(source, &fixture.task, &child_binding);
     assert_eq!(selected.record, child_binding.record.id);
+    let child_page_address = fixture.task.metadata.lifecycle_page.load(Ordering::Acquire);
+    // SAFETY: the production fork retained this page in the fixture's stock
+    // loan, and activation published its exact address before this read.
+    let child_page = unsafe { &*(child_page_address as *const ThreadLifecyclePage) };
+    assert_eq!(
+        child_page.thread_executors(),
+        carrick_el1_abi::ThreadExecutors::Siblings,
+        "fork child retains its carrier's executor mode"
+    );
 
     let child_table = crate::ipc::native_table(&venue, &fixture.task)
         .expect("fork child owns a published ring descriptor table");
