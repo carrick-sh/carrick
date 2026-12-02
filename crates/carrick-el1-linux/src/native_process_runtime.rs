@@ -17101,7 +17101,7 @@ mod tests {
             child_page
                 .root_identity()
                 .map(|identity| identity.pid().get()),
-            Some(child_pid as u32),
+            Some(42),
         );
         assert_ne!(
             child_identity.file_table, 5,

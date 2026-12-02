@@ -511,31 +511,31 @@ pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
         carrick_core_abi::carrier_capabilities::VcpuBudget::new(vcpu_budget),
         carrick_guest_arch::CounterFrequency::new(frequency),
     );
-    let zone = state
-        .host_ptr(
-            carrick_el1_abi::EL1_ZONE_BASE,
-            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-        )
-        .ok_or_else(|| {
-            TrapError::Hypervisor("carrier capability zone unavailable before EL1 boot".into())
-        })?
-        .cast::<carrick_el1_abi::ZoneTables>();
-    // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
-    let zone = unsafe { &*zone };
-    match zone.carrier_capabilities() {
-        None if zone.publish_carrier_capabilities(capabilities) => {}
-        Some(existing) if existing == capabilities => {}
-        _ => {
-            return Err(TrapError::Hypervisor(
-                "carrier capabilities conflict at EL1 boot".into(),
-            ));
-        }
-    }
     if image
         .regions()
         .iter()
         .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
     {
+        let zone = state
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .ok_or_else(|| {
+                TrapError::Hypervisor("carrier capability zone unavailable before EL1 boot".into())
+            })?
+            .cast::<carrick_el1_abi::ZoneTables>();
+        // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
+        let zone = unsafe { &*zone };
+        match zone.carrier_capabilities() {
+            None if zone.publish_carrier_capabilities(capabilities) => {}
+            Some(existing) if existing == capabilities => {}
+            _ => {
+                return Err(TrapError::Hypervisor(
+                    "carrier capabilities conflict at EL1 boot".into(),
+                ));
+            }
+        }
         let host = state
             .host_ptr(
                 carrick_el1_abi::EL1_APERTURE_CONTROL_BASE,

@@ -6,11 +6,9 @@
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+#[cfg(target_os = "none")]
 fn carrier_fatal(reason: carrick_el1_abi::EntryBindingFatalReason) -> ! {
-    #[cfg(target_os = "none")]
     carrick_el1::substrate::sched::hw::fatal_entry_binding(reason);
-    #[cfg(not(target_os = "none"))]
-    carrick_fatal::carrick_fatal!("el1::carrier_capabilities", "{reason:?}")
 }
 
 #[cfg(target_os = "none")]
