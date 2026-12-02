@@ -654,6 +654,14 @@ pub enum FrameCowWriteIntent {
 pub trait Aarch64Vmm: Sized + GuestVmBackend {
     type Vcpu: Aarch64Vcpu;
 
+    /// Physical counter rate the backend exposes to guest EL1. A carrier
+    /// with an EL1 image must answer before its first guest run.
+    fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
+        Err(TrapError::Hypervisor(
+            "carrier counter frequency unavailable before ARM guest entry".into(),
+        ))
+    }
+
     /// The instruction-cache authority for an EL0-executable publication of
     /// guest physical `[output, output + len)`: make the frame's instruction
     /// cache coherent with its contents before the descriptor is stored

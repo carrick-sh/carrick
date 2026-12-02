@@ -62,6 +62,7 @@ surfaces = [
   { path = "crates/carrick-aarch64/src/user_transfer/staging.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-aarch64/src/user_transfer/staging.rs", contract = "kernel.mm.carrier-window-isolation" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.el1.stage1-publication" },
+  { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.mm.syscall-code-write" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.vcpu.kick-el0-boundary" },
