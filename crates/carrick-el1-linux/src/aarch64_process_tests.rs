@@ -24981,9 +24981,9 @@ fn arm_root_ring_epoll_aliases_share_one_host_half() {
         );
         let got = arm_root_poll_now(call, alias);
         if got != (1, vec![ADD_COOKIE]) {
-            mismatches.borrow_mut().push(format!(
-                "wait after ADD before MOD: got {got:x?}"
-            ));
+            mismatches
+                .borrow_mut()
+                .push(format!("wait after ADD before MOD: got {got:x?}"));
         }
         expect(
             "MOD the socket through the dup",
@@ -25625,8 +25625,8 @@ fn arm_root_socketpair_end_fioclex_sets_and_clears_cloexec() {
 fn arm_root_socketpair_ends_are_ring_epoll_members() {
     use ArmCaller::Root;
     use carrick_abi::{
-        LINUX_EEXIST, LINUX_EPOLL_CTL_ADD, LINUX_EPOLL_CTL_DEL, LINUX_EPOLL_CTL_MOD, LINUX_EPOLLIN, LINUX_EPOLLRDHUP,
-        LINUX_O_CLOEXEC, LINUX_SHUT_WR,
+        LINUX_EEXIST, LINUX_EPOLL_CTL_ADD, LINUX_EPOLL_CTL_DEL, LINUX_EPOLL_CTL_MOD, LINUX_EPOLLIN,
+        LINUX_EPOLLRDHUP, LINUX_O_CLOEXEC, LINUX_SHUT_WR,
     };
     use carrick_personality_linux::crossing::nr as sys;
     use carrick_test_support::GuestUserBuffer;
@@ -25695,12 +25695,19 @@ fn arm_root_socketpair_ends_are_ring_epoll_members() {
         let parent_mod = epoll_event_buffer(watch, MOD_COOKIE);
         expect.served(
             "MOD the ring member after ADD readiness",
-            call(Root, ctl, [epoll, LINUX_EPOLL_CTL_MOD, parent, parent_mod.arg(), 0, 0]),
+            call(
+                Root,
+                ctl,
+                [epoll, LINUX_EPOLL_CTL_MOD, parent, parent_mod.arg(), 0, 0],
+            ),
             0,
         );
         let got = arm_root_poll_now(call, epoll);
         if got != (1, vec![MOD_COOKIE]) {
-            expect.0.borrow_mut().push(format!("wait after ring MOD: got {got:x?}"));
+            expect
+                .0
+                .borrow_mut()
+                .push(format!("wait after ring MOD: got {got:x?}"));
         }
         let events = GuestUserBuffer::zeroed(16 * 4);
         expect.served(
