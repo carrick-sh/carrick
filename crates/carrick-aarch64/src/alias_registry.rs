@@ -1453,6 +1453,9 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// Summing the buckets makes this O(live processes), and it is read on
     /// every generic mutation; that showed up as `AliasRegistry::len` at 4.2%
     /// of carrier CPU once the bigger scans were gone.
+    // `len` was crate-private in carrick-vmm-hvf, where this lint does not
+    // fire; the move (#3352) keeps the body and adds no unused `is_empty`.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.rows
     }

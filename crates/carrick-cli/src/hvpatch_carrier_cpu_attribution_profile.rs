@@ -1795,9 +1795,9 @@ mod tests {
         ];
         let alias_remove = executor_stack(
             &[
-                "carrick_vmm_hvf::trap::memory_protection::AliasClassIndex::remove+0x394 (in carrick)",
-                "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::index_remove+0xf8 (in carrick)",
-                "carrick_vmm_hvf::trap::memory_protection::AliasRegistry::retire_scope+0x2e8 (in carrick)",
+                "carrick_aarch64::alias_registry::AliasClassIndex::remove+0x394 (in carrick)",
+                "carrick_aarch64::alias_registry::AliasRegistry<O>::index_remove+0xf8 (in carrick)",
+                "carrick_aarch64::alias_registry::AliasRegistry<O>::retire_scope+0x2e8 (in carrick)",
                 "carrick_vmm_hvf::trap::retire_process_aliases+0xdc (in carrick)",
                 "carrick_vmm_hvf::trap::frame_inventory::<impl carrick_vmm_hvf::trap::HvfVmState>::retire_task_state_process_mappings_inner+0x16e4 (in carrick)",
                 "carrick_vmm_hvf::hvf_aarch64_engine::retire_detached_task_only_engine_with_root_proof+0xe8 (in carrick)",

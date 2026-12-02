@@ -80,13 +80,13 @@ pid$target:carrick:*HvfVmState?GT???retire_task_state_process_mappings*:return
     self->backend += vtimestamp - self->backend_t;
 }
 
-pid$target:carrick:*AliasRegistry??retire_scope??h*:entry
+pid$target:carrick:*AliasRegistry?LT?O?GT???retire_scope??h*:entry
 /self->rd/
 {
     self->scope_t = vtimestamp;
 }
 
-pid$target:carrick:*AliasRegistry??retire_scope??h*:return
+pid$target:carrick:*AliasRegistry?LT?O?GT???retire_scope??h*:return
 /self->rd && self->scope_t/
 {
     self->scope += vtimestamp - self->scope_t;
