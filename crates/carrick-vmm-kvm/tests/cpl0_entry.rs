@@ -6068,3 +6068,55 @@ fn compile_static_c_witness(c_src: &str) -> Vec<u8> {
     );
     std::fs::read(&out).expect("read compiled witness ELF")
 }
+
+/// #2725 x86 ISA witness: `munmap` of an ELF `.text` page succeeds (returning 0)
+/// on the shared `carrick-kernel` path and retires the mapping so a subsequent
+/// call into that page faults with `SIGSEGV`.
+#[test]
+fn production_munmap_elf_text_unmaps_and_faults_on_fetch() {
+    let asm = r#"
+.global _start
+.text
+_start:
+    /* Prove the second .text page is mapped and executable. */
+    call helper_page
+
+    /* munmap(helper_page, 4096) — x86_64 syscall 11. */
+    lea helper_page(%rip), %rdi
+    mov $0x1000, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail_munmap
+
+    /* Jumping into the unmapped .text page must fault SIGSEGV. */
+    call helper_page
+
+    mov $91, %edi
+    jmp die
+
+fail_munmap:
+    /* Return -errno (e.g. 22 for -EINVAL) as exit code so failures are explicit. */
+    neg %rax
+    mov %eax, %edi
+die:
+    mov $231, %eax
+    syscall
+    ud2
+
+.balign 4096
+helper_page:
+    ret
+.balign 4096
+"#;
+
+    let elf = compile_static_gas_witness(asm);
+    let outcome = run_pool_fixture(&elf, 16);
+    assert_eq!(
+        outcome.run.terminating_signal,
+        Some(libc::SIGSEGV),
+        "expected SIGSEGV after munmap of ELF .text (exit_code={})",
+        outcome.run.exit_code
+    );
+    assert_eq!(outcome.run.exit_code, 128 + libc::SIGSEGV);
+}
