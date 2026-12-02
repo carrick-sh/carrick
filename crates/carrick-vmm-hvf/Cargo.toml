@@ -22,7 +22,7 @@ debug-stats = []
 # Narrow host-test seam for composing the real carrier foreign-MM transport
 # with carrick-runtime's private kernel authority. It exports no production
 # constructors and is enabled only by the runtime's dev-dependency.
-foreign-cow-test-support = []
+foreign-cow-test-support = ["carrick-aarch64/test-support"]
 # Deterministic signed metadata request owner/participant interleaving.
 metadata-grant-test-support = []
 # Signed production-save fault injection; absent from product builds.

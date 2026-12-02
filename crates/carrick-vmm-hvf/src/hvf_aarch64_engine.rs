@@ -3379,7 +3379,7 @@ mod task_only_materializer_tests {
         // The child binding is the HAL's child-kernel token, re-exported just
         // before the carrier's directory key.
         let child_token_shape = include_str!("trap.rs")
-            .split("struct HvpatchCarrierTaskStateKey")
+            .split("use carrick_aarch64::task_only::HvpatchCarrierTaskStateKey")
             .next()
             .and_then(|head| head.rsplit("pub use carrick_hal::").next())
             .expect("exact child kernel binding shape");
@@ -3400,10 +3400,10 @@ mod task_only_materializer_tests {
                 "identity lacks {required}"
             );
         }
-        let key_shape = include_str!("trap.rs")
-            .split("struct HvpatchCarrierTaskStateKey")
+        let key_shape = include_str!("../../carrick-aarch64/src/task_only.rs")
+            .split("pub struct HvpatchCarrierTaskStateKey")
             .nth(1)
-            .and_then(|tail| tail.split("enum HvpatchCarrierTaskState").next())
+            .and_then(|tail| tail.split("impl HvpatchCarrierTaskStateKey").next())
             .expect("strict scheduler key shape");
         for required in [
             "task_serial: u64",

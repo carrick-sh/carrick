@@ -421,13 +421,13 @@ fn exec_predecessor_authority_test_fixture() -> (
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     task.registration = Some(HvpatchTaskRegistration {
         directory: std::sync::Arc::clone(&directory),
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: directory.instance,
-            task_serial: 41,
-            thread_serial: 73,
-            execution_generation: 1,
-            nonce: std::num::NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            directory.instance,
+            41,
+            73,
+            1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 41,
             thread_serial: 73,
@@ -2650,7 +2650,7 @@ fn a_stale_alias_row_never_retires_the_recycled_lease_successor() {
         perms: 3,
         guest_writable: true,
         sharing: GuestMappingSharing::Private,
-        ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken(2)),
+        ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::from_raw(2)),
         inventory_backing: InventoryBackingIdentity::Private(5190),
         shared_key_base: None,
         shared_key_offset: 0,

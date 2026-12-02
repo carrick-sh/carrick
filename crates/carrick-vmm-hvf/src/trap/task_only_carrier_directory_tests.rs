@@ -244,13 +244,13 @@ fn runtime_task_receipt_copy_drains_without_discharging_mm_authority() {
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     let registration = HvpatchTaskRegistration {
         directory: Arc::clone(&directory),
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: directory.instance,
-            task_serial: 223,
-            thread_serial: 224,
-            execution_generation: 1,
-            nonce: std::num::NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            directory.instance,
+            223,
+            224,
+            1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 223,
             thread_serial: 224,
@@ -681,13 +681,13 @@ fn owner_key(
     generation: u64,
     nonce: u64,
 ) -> HvpatchCarrierTaskStateKey {
-    HvpatchCarrierTaskStateKey {
-        directory_instance: directory.instance,
-        task_serial: 41,
-        thread_serial: 73,
-        execution_generation: generation,
-        nonce: std::num::NonZeroU64::new(nonce).unwrap(),
-    }
+    HvpatchCarrierTaskStateKey::new(
+        directory.instance,
+        41,
+        73,
+        generation,
+        std::num::NonZeroU64::new(nonce).unwrap(),
+    )
 }
 
 #[test]

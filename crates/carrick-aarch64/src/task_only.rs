@@ -1110,3 +1110,59 @@ mod tests {
         );
     }
 }
+
+/// One published carrier task state's directory key: the directory instance,
+/// the task/thread execution identity and the directory's publication nonce.
+/// Moved from `carrick-vmm-hvf`'s `trap.rs` (#3352 S3-P2a) so the neutral
+/// alias registry can name a publication version's owner. The fields stay
+/// private: the carrier directory mints a key through [`Self::new`].
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::Ord,
+    ::core::cmp::PartialEq,
+    ::core::cmp::PartialOrd,
+)]
+pub struct HvpatchCarrierTaskStateKey {
+    directory_instance: core::num::NonZeroU64,
+    task_serial: u64,
+    thread_serial: u64,
+    execution_generation: u64,
+    nonce: core::num::NonZeroU64,
+}
+
+impl HvpatchCarrierTaskStateKey {
+    pub const fn new(
+        directory_instance: core::num::NonZeroU64,
+        task_serial: u64,
+        thread_serial: u64,
+        execution_generation: u64,
+        nonce: core::num::NonZeroU64,
+    ) -> Self {
+        Self {
+            directory_instance,
+            task_serial,
+            thread_serial,
+            execution_generation,
+            nonce,
+        }
+    }
+
+    pub const fn directory_instance(&self) -> core::num::NonZeroU64 {
+        self.directory_instance
+    }
+
+    pub const fn task_serial(&self) -> u64 {
+        self.task_serial
+    }
+
+    pub const fn thread_serial(&self) -> u64 {
+        self.thread_serial
+    }
+
+    pub const fn execution_generation(&self) -> u64 {
+        self.execution_generation
+    }
+}

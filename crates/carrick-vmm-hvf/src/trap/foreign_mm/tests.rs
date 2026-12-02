@@ -4431,13 +4431,13 @@ fn copied_fork_child_activation_publishes_exact_foreign_mm_binding() {
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     let mut registration = HvpatchTaskRegistration {
         directory,
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: NonZeroU64::new(1).unwrap(),
-            task_serial: 102,
-            thread_serial: 102,
-            execution_generation: 1,
-            nonce: NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            NonZeroU64::new(1).unwrap(),
+            102,
+            102,
+            1,
+            NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 102,
             thread_serial: 102,
@@ -4617,13 +4617,13 @@ fn production_manager_bound_through_runtime_task_state_grows_extension_arenas() 
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     let registration = HvpatchTaskRegistration {
         directory,
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: NonZeroU64::new(1).unwrap(),
-            task_serial: 102,
-            thread_serial: 102,
-            execution_generation: 1,
-            nonce: NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            NonZeroU64::new(1).unwrap(),
+            102,
+            102,
+            1,
+            NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 102,
             thread_serial: 102,
@@ -4776,13 +4776,13 @@ fn production_resolver_under_manager_lock_does_not_deadlock_on_multi_arena_sync(
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     let registration = HvpatchTaskRegistration {
         directory,
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: NonZeroU64::new(1).unwrap(),
-            task_serial: 103,
-            thread_serial: 103,
-            execution_generation: 1,
-            nonce: NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            NonZeroU64::new(1).unwrap(),
+            103,
+            103,
+            1,
+            NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 103,
             thread_serial: 103,
@@ -4972,13 +4972,13 @@ fn child_fork_replicates_multi_arena_stage1_page_tables() {
     let (_, child_token_verifier) = carrick_hal::HvpatchChildTokenIssuer::new_pair();
     let registration = HvpatchTaskRegistration {
         directory,
-        key: HvpatchCarrierTaskStateKey {
-            directory_instance: NonZeroU64::new(1).unwrap(),
-            task_serial: 104,
-            thread_serial: 104,
-            execution_generation: 1,
-            nonce: NonZeroU64::new(1).unwrap(),
-        },
+        key: HvpatchCarrierTaskStateKey::new(
+            NonZeroU64::new(1).unwrap(),
+            104,
+            104,
+            1,
+            NonZeroU64::new(1).unwrap(),
+        ),
         expected_identity: carrick_aarch64::task_only::CarrierTaskIdentity {
             task_serial: 104,
             thread_serial: 104,
