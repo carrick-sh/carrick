@@ -1690,7 +1690,7 @@ pub struct CurrentTask {
 /// Atomic, optional native syscall identity retained across a host forward.
 /// Zero means empty; every valid ordinal is stored one greater than its value.
 #[repr(transparent)]
-#[derive(Debug)]
+#[derive(::core::fmt::Debug)]
 struct ForwardedInterruptedOrdinal(AtomicU64);
 
 impl ForwardedInterruptedOrdinal {

@@ -4353,6 +4353,45 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
     .expect("peer worker ownership transfer");
 }
 
+/// Production KVM authenticates the retained native control against the
+/// scheduler record at every stopped boundary. Retirement revokes that
+/// record before a later host signal can treat the old control as a target.
+#[test]
+fn production_retained_signal_owner_authenticates_live_then_retired_root() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_retained_signal_owner.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut lease = factory.claim(0).expect("root executor");
+    let task = root.binding().task();
+    lease.cpu_mut().load(root).expect("load root");
+    run_to_marker(&mut lease, task, 1, &factory);
+    let live = lease
+        .loaded_ring_owner_control(task)
+        .expect("authenticate stopped live owner");
+    assert!(live.is_some(), "live root has an authenticated native owner");
+
+    let terminal = (0..32).find_map(|_| {
+        let exit = lease.fixture_run_loaded(task).expect("root retirement").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { .. } => lease
+                .service_physical_doorbell(task, &exit, |_, _| {})
+                .expect("service root retirement"),
+            CarrierRunExit::Kick => None,
+            other => panic!("unexpected exit during root retirement: {other:?}"),
+        }
+    });
+    assert!(terminal.is_some(), "root must retire through the real boundary");
+    assert!(
+        lease
+            .loaded_ring_owner_control(task)
+            .expect("authenticate stopped retired owner")
+            .is_none(),
+        "retired scheduler record must not authenticate as the signal owner"
+    );
+}
+
 fn image() -> PathBuf {
     PathBuf::from(env!("CARRICK_X86_CPL0_FIXTURE_IMAGE"))
 }
