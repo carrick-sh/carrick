@@ -597,11 +597,17 @@ impl Service {
         child_mm: MmGeneration,
     ) -> Result<(UnpublishedEl1Child<X86Mmu>, Mm), NativeProcessError> {
         let abandon = |error| abandon_loan(&loan, None, error);
+        let parent_page = self
+            .task
+            .lifecycle_refs()
+            .ok_or_else(|| abandon(NativeProcessError::Stale))?
+            .0;
         // SAFETY: the physical owner loaned zero exclusive cold metadata.
         // Guest shared records alone initialize census and issue identities.
         unsafe {
-            ThreadLifecyclePage::initialize_at(
-                loan.lifecycle.page.raw() as *mut ThreadLifecyclePage
+            ThreadLifecyclePage::initialize_fork_child_at(
+                loan.lifecycle.page.raw() as *mut ThreadLifecyclePage,
+                parent_page,
             );
             let controls = loan.lifecycle.controls.raw() as *mut ThreadControlSlot;
             for index in 0..=carrick_el1_abi::THREAD_POOL_ENTRIES {

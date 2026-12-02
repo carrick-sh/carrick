@@ -1732,6 +1732,22 @@ impl ThreadLifecyclePage {
         unsafe { core::ptr::copy_nonoverlapping(&raw const TEMPLATE, storage, 1) };
     }
 
+    /// Initialize a fork child's own page and carry only the parent's
+    /// carrier-wide execution lane. Process identity is issued afresh when
+    /// the child is admitted; it is never copied from the parent.
+    ///
+    /// # Safety
+    /// `storage` is exclusive, aligned storage for a page distinct from
+    /// `parent`, and no guest can observe it before this call returns.
+    #[inline(never)]
+    pub unsafe fn initialize_fork_child_at(storage: *mut Self, parent: &Self) {
+        // SAFETY: the caller holds the exclusive unpublished child storage.
+        unsafe { Self::initialize_at(storage) };
+        // SAFETY: initialization completed above, and publication happens
+        // before any child task can read the page.
+        unsafe { &*storage }.publish_thread_executors(parent.thread_executors());
+    }
+
     /// [`Self::new`] with the services `hatches` allows.
     pub const fn with_hatches(hatches: LifecycleHatches) -> Self {
         Self {
