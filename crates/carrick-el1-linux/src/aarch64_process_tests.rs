@@ -14859,7 +14859,10 @@ fn activate_target_in_queue_order_preserves_pending_wake_handback() {
         let (fixture, source, sibling, target) = make_queued_handback_and_target_pair(kind);
         let switched_sibling = activate_target(source, &fixture.task, &sibling);
         assert_eq!(switched_sibling.record, sibling.record.id);
-        assert!(switched_sibling.result.is_some(), "{kind:?} wake must be delivered");
+        assert!(
+            switched_sibling.result.is_some(),
+            "{kind:?} wake must be delivered"
+        );
         assert_eq!(
             fixture.zone.record(sibling.record.id).handback(),
             Some(carrick_sched_core::Handback::Resumed),
