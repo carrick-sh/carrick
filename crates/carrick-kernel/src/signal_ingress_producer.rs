@@ -111,6 +111,12 @@ impl HostIngressTarget {
         owner: RingOwnerControl<'_>,
         loaded_generation: crate::kernel::objects::ExecutionGeneration,
     ) -> Option<Self> {
+        // A stopped CPL0 guest owns a separate control slot. Clear stale
+        // readiness first; only the authenticated retained owner may publish
+        // its native pending snapshot to this host thread.
+        context
+            .thread()
+            .set_retained_native_pending_mirror(carrick_el1_abi::PendingSignals(0));
         if !context.lifecycle_page().gate().serves_ring() {
             return None;
         }
@@ -124,9 +130,13 @@ impl HostIngressTarget {
         {
             return None;
         }
+        let record = owner.control.zone_record()?;
+        context
+            .thread()
+            .set_retained_native_pending_mirror(owner.control.pending().load());
         Some(Self {
             binding: owner.binding,
-            record: owner.control.zone_record()?,
+            record,
             bridge_thread: context.thread().registry_id(),
             process_id: carrick_core_abi::EntryTaskKey::from_raw(
                 context.task().key().id.raw() as u64
@@ -337,6 +347,73 @@ mod tests {
     use carrick_personality_linux::signal::policy::Signal;
     use carrick_sched_core::{RecordId, RecordRef, process::TaskSerial};
     use core::num::NonZeroU64;
+
+    #[test]
+    fn serial_retained_cpl0_pending_kill_wakes_production_owner_wait() {
+        use crate::kernel::continuation::test_support::{bootstrap, capture, publish};
+        use crate::kernel::continuation::{
+            BlockedContinuation, CarrierWaitService, ContinuationEvent, OwnerWaitCancellation,
+            ZoneWait,
+        };
+        use crate::kernel::scheduler::Scheduler;
+        use carrick_personality_linux::abi::thread::{NativePendingCustody, ThreadControlSlot};
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        let (kernel, context) = bootstrap(15_466);
+        let generation = publish(&context, 0x466);
+        let host = context.thread().control_slot();
+        let host_custody = carrick_core::lifecycle::MemberControlCustody::retain(host).unwrap();
+        host_custody.commit_registration();
+        host_custody.commit_native_signal_owner();
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let retained_ptr = region.as_mut_ptr().cast::<ThreadControlSlot>();
+        // SAFETY: TestEl1Region is aligned, large enough, and lives through the
+        // retained control custody and this enrollment witness.
+        unsafe { retained_ptr.write(ThreadControlSlot::new()) };
+        // SAFETY: the initialized slot is owned by this test region.
+        let retained = unsafe { &*retained_ptr };
+        retained.bind_zone_record(RecordRef {
+            id: RecordId::from_raw(7).unwrap(),
+            incarnation: 1,
+        });
+        let custody =
+            Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(retained).unwrap());
+        custody.commit_registration();
+        custody.commit_native_signal_owner();
+        let native = NativePendingCustody::try_admit(Arc::clone(&custody)).unwrap();
+        let kill = carrick_el1_abi::PendingSignals(1u64 << (carrick_abi::LINUX_SIGKILL - 1));
+        native.replace_from_locked_queue(kill);
+        assert_eq!(host.pending().load().0, 0, "host slot must remain distinct");
+
+        let binding = context_binding(&context).unwrap();
+        assert!(
+            HostIngressTarget::for_retained_ring_owner(
+                &context,
+                RingOwnerControl::from_parts(binding, retained),
+                generation,
+            )
+            .is_some()
+        );
+        let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+        let continuation =
+            BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
+        let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+        let mut registration = service.prepare_registration(&continuation);
+        let token = registration.wake_token();
+        service.enroll(&mut registration).unwrap();
+        let mut event = Box::pin(service.event(token));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            event.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(ContinuationEvent::OwnerCancelled(
+                OwnerWaitCancellation::NativeFatal
+            ))),
+            "retained pending SIGKILL must cancel the enrolled owner wait",
+        );
+    }
 
     #[test]
     fn host_target_requires_native_signal_domain_after_zone_binding() {
