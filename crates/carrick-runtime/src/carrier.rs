@@ -555,6 +555,17 @@ impl CarrierRuntime {
         Ok(())
     }
 
+    /// The carrier's guest topology, fixed before the first VM image boots.
+    pub(crate) fn guest_cpu_count(&self) -> usize {
+        self.inner
+            .scheduling_policy
+            .lock()
+            .as_ref()
+            .map_or_else(carrick_kernel::kernel::scheduler::default_guest_cpu_count, |policy| {
+                policy.cpu_count()
+            })
+    }
+
     fn allocate(owner_kind: CarrierOwnerKind, retain_implicit: bool) -> Result<Self, RuntimeError> {
         let generation = NEXT_CARRIER_GENERATION
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -1948,6 +1959,7 @@ pub(crate) mod tests {
         carrier
             .install_scheduling_policy(Arc::clone(&four))
             .expect("first install");
+        assert_eq!(carrier.guest_cpu_count(), 4);
         // The same policy twice is the same answer, so it is idempotent.
         carrier
             .install_scheduling_policy(Arc::clone(&four))

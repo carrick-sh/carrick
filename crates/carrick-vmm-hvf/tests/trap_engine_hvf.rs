@@ -31,7 +31,7 @@
 use carrick_aarch64::persistent::Aarch64ExecutorFactory as _;
 use carrick_aarch64::persistent::Aarch64PersistentCarrier as _;
 use carrick_guest_mem::GuestMemory;
-use carrick_hal::{SyscallTrap, ThreadedEngine};
+use carrick_hal::{GuestVmBackend as _, SyscallTrap, ThreadedEngine};
 use carrick_mem::elf::SegmentPerms;
 use carrick_mem::memory::{
     AddressSpace, IDENTITY_OFF_PID, IDENTITY_OFF_SHIM_ENABLED, LINUX_IDENTITY_PAGE_BASE,
@@ -41,6 +41,7 @@ use carrick_vmm_hvf::hvf_aarch64_engine::{
 };
 use carrick_vmm_hvf::trap::{
     HvfTrapEngine, TrapBackend, TrapError, hvf_capabilities, new_hvf_trap_engine,
+    new_hvf_trap_engine_with_cpu_count,
 };
 use std::process::Command;
 
@@ -129,6 +130,36 @@ fn trap_engine_hvf_bare_image_parks_vcpu_at_entry() {
         let engine = engine(&image);
         assert_eq!(hvf_capabilities().backend, TrapBackend::HypervisorFramework);
         assert_eq!(engine.program_counter().unwrap(), 0x4000);
+    });
+}
+
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
+fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
+    in_fresh_process("trap_engine_hvf_policy_cpu_count_is_carrier_fact", || {
+        let host_count = carrick_host::host_facts::logical_cpu_count()
+            .clamp(1, carrick_hal::MAX_GUEST_CPUS);
+        let policy_count = if host_count == 1 { 2 } else { 1 };
+        let image = probe_image(GETPID_PROBE_CODE, false);
+        let engine = new_hvf_trap_engine_with_cpu_count(&image, policy_count)
+            .expect("production HVF bring-up with installed guest topology");
+        let ptr = engine
+            .backend()
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .expect("retained EL1 zone");
+        // SAFETY: this test owns the stopped VM and its aligned EL1 zone.
+        let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+        assert_eq!(
+            zone.carrier_capabilities()
+                .expect("boot stamp")
+                .cpu_count()
+                .get()
+                .get() as usize,
+            policy_count,
+        );
     });
 }
 
