@@ -1856,6 +1856,84 @@ mod forward_execution_tests {
     }
 
     #[test]
+    fn service_run_failure_decodes_maintenance_root_report() {
+        use carrick_core_abi::{NativeRunFailure, NativeRunFailureCause, NativeRunFailureReason};
+        use carrick_mmu_core::x86::descriptor_txn::{PRESENT, WRITE};
+        let mut fixture = ForwardVenueFixture::with_pod();
+        let cpu_id = carrick_guest_arch::CpuId::new(0);
+        let task = fixture.custody.0.task(cpu_id);
+        let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+        let stack_gpa = 0xa000_u64;
+        let stack_va = super::DIRECT_VA + stack_gpa;
+        // SAFETY: `fixture.custody` is exclusively borrowed and `BINDING_OFFSET`
+        // holds the initialized `CpuBinding` for CPU 0.
+        unsafe { fixture.custody.metadata_mut::<CpuBinding>(BINDING_OFFSET) }.kernel_stack =
+            stack_va + 4096;
+        let maintenance_gpa = 0x6000_u64;
+        let maintenance_root = RootGpa::page_aligned(FrameGpa::new(maintenance_gpa)).unwrap();
+        fixture.custody.0.maintenance_root = Some(maintenance_root);
+        let ram = Arc::clone(&fixture.custody.0.ram);
+        let write_u64 = |gpa: u64, val: u64| unsafe {
+            ram.host_ptr(gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .write_unaligned(val);
+        };
+        let pml4_idx = (stack_va >> 39) & 0x1ff;
+        let pdpt_idx = (stack_va >> 30) & 0x1ff;
+        let pd_idx = (stack_va >> 21) & 0x1ff;
+        let pt_idx = (stack_va >> 12) & 0x1ff;
+        write_u64(maintenance_gpa + pml4_idx * 8, 0x7000 | PRESENT | WRITE);
+        write_u64(0x7000 + pdpt_idx * 8, 0x8000 | PRESENT | WRITE);
+        write_u64(0x8000 + pd_idx * 8, 0x9000 | PRESENT | WRITE);
+        write_u64(0x9000 + pt_idx * 8, stack_gpa | PRESENT | WRITE);
+        let record = NativeRunFailure::new(
+            binding,
+            NativeRunFailureCause {
+                reason: NativeRunFailureReason::NativeStale,
+                location: core::panic::Location::caller(),
+            },
+        );
+        unsafe {
+            ram.host_ptr(stack_gpa, core::mem::size_of::<NativeRunFailure>())
+                .unwrap()
+                .cast::<NativeRunFailure>()
+                .write_unaligned(record);
+        }
+        let mut image = context_with_root(1, maintenance_root).hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
+        let mut lease_io = TestIo { image };
+        let lease = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut lease_io,
+        };
+        let report = fixture
+            .custody
+            .0
+            .service_run_failure(&lease)
+            .expect("maintenance_root decodes run failure");
+        assert_eq!(report.reason, NativeRunFailureReason::NativeStale);
+
+        let unregistered_root = RootGpa::page_aligned(FrameGpa::new(0xc000)).unwrap();
+        let mut bad_image = context_with_root(1, unregistered_root).hardware_image();
+        bad_image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
+        let mut bad_io = TestIo { image: bad_image };
+        let bad_lease = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut bad_io,
+        };
+        assert!(
+            fixture
+                .custody
+                .0
+                .service_run_failure(&bad_lease)
+                .unwrap_err()
+                .to_string()
+                .contains("stopped forward execution mismatch")
+        );
+    }
+
+    #[test]
     fn prepared_fault_selection_serves_and_cancels_through_host_crossing() {
         let mut fixture = ForwardVenueFixture::with_pod();
         fixture.custody.0.bind_grant_portal().unwrap();

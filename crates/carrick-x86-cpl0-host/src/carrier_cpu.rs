@@ -835,7 +835,8 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                     port: carrick_x86::cpl0_entry::WORK_PORT
                         | carrick_el1_abi::NATIVE_EXEC_PORT
                         | carrick_el1_abi::NATIVE_SPACE_RETIRED_PORT
-                        | carrick_x86::cpl0_entry::FATAL_PORT,
+                        | carrick_x86::cpl0_entry::FATAL_PORT
+                        | carrick_core_abi::NATIVE_RUN_FAILURE_PORT,
                     ..
                 }
             )
@@ -1430,6 +1431,29 @@ pub(crate) mod tests {
             stopped.exit,
             CarrierRunExit::PhysicalDoorbell {
                 port: carrick_x86::cpl0_entry::WORK_PORT,
+                data: vec![0, 0, 0, 0],
+            }
+        );
+    }
+
+    #[test]
+    fn maintenance_root_run_failure_does_not_require_a_task_root() {
+        let root = context(1);
+        let maintenance = context(2);
+        let mut cpu = CarrierCpu::new(ChildRetireIo {
+            image: root.hardware_image(),
+            child_image: maintenance.hardware_image(),
+            port: carrick_core_abi::NATIVE_RUN_FAILURE_PORT,
+        })
+        .unwrap();
+        cpu.maintenance_root = Some(maintenance.binding().context().root);
+        cpu.load(root.clone()).unwrap();
+        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        assert!(stopped.state.is_none());
+        assert_eq!(
+            stopped.exit,
+            CarrierRunExit::PhysicalDoorbell {
+                port: carrick_core_abi::NATIVE_RUN_FAILURE_PORT,
                 data: vec![0, 0, 0, 0],
             }
         );
