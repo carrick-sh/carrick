@@ -2857,6 +2857,95 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             .map_err(|error| MemoryError::HostMap(format!("HVPatch frame COW: {error}")))
     }
 
+    /// True when `[address, address + len)` is a page-aligned high-VA range
+    /// (>= `LINUX_HIGH_VA_THRESHOLD`, < 2^48) on a non-sparse, host-owned
+    /// stage-1 backend that materializes high-VA root reservations on first
+    /// touch through its alias arena (soft AArch64).
+    fn first_touch_high_va(&self, address: u64, len: usize) -> bool {
+        len > 0
+            && self.vm.backs_high_va_first_touch()
+            && !self.vm.sparse_mmap_arena_enabled()
+            && self.page_tables.live_descriptor_owner() != LiveDescriptorOwner::Guest
+            && address.is_multiple_of(4096)
+            && len.is_multiple_of(4096)
+            && carrick_mem::memory::is_high_va(address)
+            && address
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= (1u64 << 48))
+    }
+
+    /// Materialize private zeroed alias backing for every unbacked gap inside
+    /// `[address, address + len)` before stage-1 publishes an accessible
+    /// protection. Existing backed leaves (e.g. a `PROT_NONE` retained output
+    /// or a pre-installed `MapHostAlias`) are left untouched. If stage-1
+    /// installation fails after `add_alias`, the stage-2 alias is immediately
+    /// retired via `on_unmap` so no alias GPA is leaked.
+    fn ensure_high_va_first_touch_backing(
+        &mut self,
+        address: u64,
+        len: usize,
+    ) -> Result<(), MemoryError> {
+        if !self.first_touch_high_va(address, len) {
+            return Ok(());
+        }
+        let end = address
+            .checked_add(len as u64)
+            .ok_or(MemoryError::OutOfBounds { address, length: len })?;
+        self.load_live_stage1_manager()?;
+        let backed = self
+            .page_tables
+            .with_manager(|manager| manager.backed_terminal_spans(address, len))
+            .ok_or_else(|| MemoryError::HostMap("stage-1 image absent".to_owned()))?
+            .map_err(|error| {
+                MemoryError::HostMap(format!("high-VA backed-terminal walk: {error}"))
+            })?;
+        let mut gaps = Vec::new();
+        let mut cursor = address;
+        for span in backed {
+            let span_start = span.start.max(address);
+            let span_end = span.end.min(end);
+            if span_start > cursor {
+                gaps.push((cursor, span_start - cursor));
+            }
+            if span_end > cursor {
+                cursor = span_end;
+            }
+        }
+        if cursor < end {
+            gaps.push((cursor, end - cursor));
+        }
+        for (gap_start, gap_len) in gaps {
+            let gap_len_usize = usize::try_from(gap_len).map_err(|_| MemoryError::OutOfBounds {
+                address: gap_start,
+                length: usize::MAX,
+            })?;
+            let (gpa, _writable) = self
+                .vm
+                .add_alias(
+                    gap_start,
+                    gap_start,
+                    gap_len,
+                    &[],
+                    carrick_hal::HostAliasBacking::Anonymous {
+                        sharing: carrick_hal::HostAliasSharing::Private,
+                    },
+                )
+                .map_err(|error| {
+                    MemoryError::HostMap(format!("high-VA first-touch backing: {error}"))
+                })?;
+            let install =
+                self.pt_edit_and_flush_after_adopting(gap_start, gap_len_usize, |mgr| {
+                    mgr.map_aliased(gap_start, gpa, gap_len, UserLeafAccess::READ_ONLY)
+                        .map(|changed| PageTableApplyOutcome::new(changed, changed))
+                });
+            if let Err(error) = install {
+                let _ = self.vm.on_unmap(gap_start, gap_len_usize);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn publish_protection(
         &mut self,
         address: u64,
@@ -2869,6 +2958,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         // sparse host backing here would create a second owner for them.
         if !owner_reserved && prot & (LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC) != 0 {
             self.ensure_sparse_mmap_backing(address, len)?;
+            self.ensure_high_va_first_touch_backing(address, len)?;
         }
         let armed_cow = if prot & LINUX_PROT_WRITE != 0 {
             self.vm.armed_frame_cow_ranges(address, len)
@@ -3157,6 +3247,39 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     ),
                 );
                 return Err(MemoryError::OutOfBounds { address, length });
+            }
+            if self.first_touch_high_va(page, 4096)
+                && live.is_none_or(host_buffer_leaf_has_no_live_output)
+                && let Some(authority) = self.vm.frame_cow_authority()
+            {
+                let permitted = !checked
+                    || authority
+                        .host_untouched_page_permits(
+                            page,
+                            carrick_mmu_core::aarch64::LeafAccess::Write,
+                        )
+                        .map_err(|error| {
+                            MemoryError::HostMap(format!(
+                                "host high-VA write prevalidation: {error}"
+                            ))
+                        })?;
+                if !permitted {
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
+                let committed = authority
+                    .commit_host_first_touch(page, &mut |page, prot| {
+                        <Self as GuestMemory>::protect_range(self, page, 4096, prot)
+                            .map_err(|error| error.to_string())
+                    })
+                    .map_err(|error| match error.downcast::<MemoryError>() {
+                        Ok(error) => *error,
+                        Err(error) => {
+                            MemoryError::HostMap(format!("host high-VA first touch: {error}"))
+                        }
+                    })?;
+                if !committed {
+                    return Err(MemoryError::OutOfBounds { address, length });
+                }
             }
             if prepared {
                 let authority = self.vm.frame_cow_authority().ok_or_else(|| {
@@ -3994,6 +4117,10 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             let bytes = match self.vm.translated_read(va, ipa.raw(), chunk_len) {
                 Ok(bytes) => bytes,
                 Err(error) => {
+                    if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
+                        copied += zero;
+                        continue;
+                    }
                     let deferred = match self.vm.deferred_anonymous_state() {
                         Some(state) => state
                             .copy_pristine_file(
@@ -4059,6 +4186,11 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 self.vm
                     .translated_read_into(va, ipa.raw(), &mut dst[copied..copied + chunk_len])
             {
+                if let Some(zero) = self.fresh_zero_chunk(address, copied, length) {
+                    dst[copied..copied + zero].fill(0);
+                    copied += zero;
+                    continue;
+                }
                 let deferred = match self.vm.deferred_anonymous_state() {
                     Some(state) => state
                         .copy_pristine_file(GuestVa::new(va), &mut dst[copied..copied + chunk_len])
@@ -4404,6 +4536,16 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 length: len,
             }));
         };
+        if self.first_touch_high_va(address, len) {
+            self.retire_stage1_range(address, len, true)
+                .map_err(|error| RepointPrivateError::indeterminate(error.into_memory_error()))?;
+            self.vm.on_unmap(address, len).map_err(|error| {
+                RepointPrivateError::indeterminate(MemoryError::HostMap(format!(
+                    "retire high-VA backing after MADV_DONTNEED: {error}"
+                )))
+            })?;
+            return Ok(true);
+        }
         let in_sparse_range = (address >= carrick_mem::memory::LINUX_MMAP_BASE
             && end
                 <= carrick_mem::memory::LINUX_MMAP_BASE
@@ -4473,6 +4615,14 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             // HVPatch sparse arena retires private frames at munmap and allocates
             // pristine zeroed compounds on demand on first touch/fault.
             // Skipping the eager physical scrub keeps mmap service latency O(1).
+            return Ok(());
+        }
+        if sharing == MappingSharing::Private && self.first_touch_high_va(address, len) {
+            self.retire_stage1_range(address, len, true)
+                .map_err(MappingRetirementError::into_memory_error)?;
+            self.vm.on_unmap(address, len).map_err(|error| {
+                MemoryError::HostMap(format!("retire high-VA backing for reuse: {error}"))
+            })?;
             return Ok(());
         }
         self.zero_backing(address, len)
@@ -4694,13 +4844,14 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         // Only then retire process-shared backend lookup metadata. If the page-
         // table/TLBI operation fails, the alias registry remains an exact owner
         // of the still-published backing instead of becoming a dangling absence.
-        if self.vm.sparse_mmap_arena_enabled()
+        if (self.vm.sparse_mmap_arena_enabled()
             && ((address >= carrick_mem::memory::LINUX_MMAP_BASE
                 && address.checked_add(len as u64).is_some_and(|end| {
                     end <= carrick_mem::memory::LINUX_MMAP_BASE
                         .saturating_add(carrick_mem::memory::mmap_arena_size())
                 }))
-                || carrick_mem::memory::is_high_va(address))
+                || carrick_mem::memory::is_high_va(address)))
+            || self.first_touch_high_va(address, len)
         {
             self.retire_stage1_range(address, len, true)?;
         } else {
