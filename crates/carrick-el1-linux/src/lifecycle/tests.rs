@@ -140,6 +140,14 @@ struct World {
 
 impl World {
     fn new(hatches: LifecycleHatches) -> Self {
+        let world = Self::new_unstamped(hatches);
+        world
+            .page()
+            .publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
+        world
+    }
+
+    fn new_unstamped(hatches: LifecycleHatches) -> Self {
         let zone = zone();
         // The executor loads the leader and publishes the slot.
         zone.drive(
@@ -827,7 +835,7 @@ fn clone_on_a_root_only_carrier_returns_counted_eagain_before_any_effect() {
 
 #[test]
 fn clone_on_an_unstamped_carrier_returns_counted_eagain_before_any_effect() {
-    let mut w = World::new(LifecycleHatches::ON);
+    let mut w = World::new_unstamped(LifecycleHatches::ON);
     let entry = w.venue.stock(0, CHILD_TID, CHILD_VISIBLE);
     let word = GuestUserValue::new(0xaaaa_u32);
     let (action, frame) = w.syscall(SYS_CLONE, &clone_args(GLIBC_FLAGS, word.arg(), word.arg()));
