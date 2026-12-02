@@ -938,14 +938,17 @@ fn shell_tokens(segment: &str) -> Vec<&str> {
     tokens
 }
 
-fn cargo_test_only_lists(args: &[&str]) -> bool {
-    args.iter()
-        .position(|arg| *arg == "--")
-        .is_some_and(|index| {
-            args[index + 1..]
-                .iter()
-                .any(|arg| matches!(*arg, "--list" | "--help" | "-h" | "--ignored"))
-        })
+fn cargo_test_does_not_run_all(args: &[&str]) -> bool {
+    args.contains(&"--no-run")
+        || args.contains(&"--doc")
+        || args
+            .iter()
+            .position(|arg| *arg == "--")
+            .is_some_and(|index| {
+                args[index + 1..]
+                    .iter()
+                    .any(|arg| matches!(*arg, "--list" | "--help" | "-h" | "--ignored" | "--skip"))
+            })
 }
 
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
@@ -957,7 +960,7 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if cargo_test_only_lists(args) {
+        if cargo_test_does_not_run_all(args) {
             continue;
         }
         let mut has_pkg = false;
@@ -1045,7 +1048,7 @@ fn cargo_test_covers_unit(line: &str, package: &str, target: UnitTargetKind<'_>)
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
-        if cargo_test_only_lists(args) {
+        if cargo_test_does_not_run_all(args) {
             continue;
         }
         let mut has_pkg = false;
@@ -1332,7 +1335,7 @@ fn load_platform_closure(
                 let Some(args) = cargo_test_args_in_segment(&tokens) else {
                     continue;
                 };
-                if cargo_test_only_lists(args)
+                if cargo_test_does_not_run_all(args)
                     || !args.contains(&"--lib")
                     || !args.contains(&"--bins")
                 {
@@ -2219,6 +2222,7 @@ docker = "pending oracle"
             "test-kvm:\n    cargo test -p demo --test integration\n",
             "test-kvm:\n    cargo test -p demo --tests\n",
             "test-kvm:\n    cargo test -p demo --lib -- --list\n",
+            "test-kvm:\n    cargo test -p demo --lib -- --skip .\n",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2237,6 +2241,7 @@ docker = "pending oracle"
             "cargo test -p demo --doc",
             "cargo test -p demo --test integration",
             "cargo test -p demo --lib -- --list",
+            "cargo test -p demo --lib -- --skip .",
         ] {
             let errs = unit_test_errors(
                 temp_dir.path(),
@@ -2356,7 +2361,7 @@ docker = "pending oracle"
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-cfg --lib -- --skip .\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         std::fs::write(
@@ -2599,6 +2604,27 @@ docker = "pending oracle"
             &mut out,
         )
         .expect("both Linux platform closures and the explicit CLI bin are covered");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --no-run --lib --bins",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a build-only Linux command runs no unit tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
             root.join("justfile"),
