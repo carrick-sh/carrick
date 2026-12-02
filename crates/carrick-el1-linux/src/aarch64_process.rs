@@ -2555,7 +2555,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             return Err(NativeProcessError::Stale);
         }
         let parent_page = self.task.lifecycle_refs().map(|(page, _)| page);
-        #[cfg(test)]
+        #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
         let parent_page = parent_page.or_else(|| {
             // Host fixtures pin their page on the test heap rather than in
             // the EL1 metadata aperture checked by `lifecycle_refs`.
