@@ -22,6 +22,7 @@ vm_free = [
   "carrick-kernel::dispatch::mem::delegated_tests::post_exec_native_fork_reserves_loaded_image_source_custody",
   "carrick-kernel::dispatch::mem::host_backing::tests::fork_source_custody_bounds_identity_work_for_many_sources",
   "carrick-vmm-hvf::trap::process_plan::tests::untouched_private_alias_repoints_retained_leaf_without_making_it_valid",
+  "carrick-aarch64::process_plan::tests::{overlay_owner_index_disambiguates_same_start_and_delta_and_excludes_candidate,translation_overlay_index_matches_both_mappings_and_aliases}",
 ]
 embed = [
   "carrick-embed::fork_mappings_contract",
