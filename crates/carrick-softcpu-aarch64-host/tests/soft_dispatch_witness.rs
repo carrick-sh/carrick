@@ -626,6 +626,36 @@ fn soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel() {
         tv_sec > 0 || tv_nsec > 0,
         "expected positive CLOCK_MONOTONIC timespec, got ({tv_sec}, {tv_nsec})"
     );
+
+    // The first production entry opened and closed a host file. A later
+    // carrier must never inherit its open-lifetime slot, including a lease
+    // whose recall worker releases after this run returned.
+    let after_first = carrick_kernel::el1_delegation::open_lifetime_census();
+    let successor_elf = build_witness_elf(&[A64_SVC_0], &[]);
+    let successor_mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let successor = SequenceHvc2Executor {
+        mailbox: Arc::clone(&successor_mailbox),
+        calls: vec![(NR_EXIT_GROUP, [0; 6])],
+        returns: Arc::new(Mutex::new(Vec::new())),
+        next_seq: 1,
+    };
+    let successor_config = SoftSingleProcessConfig::new(&successor_elf, "/successor");
+    let successor_run =
+        run_single_process_with_executor_and_setup(&successor_config, successor, |engine| {
+            install_hvc2_bridge(engine, &successor_mailbox)
+        })
+        .expect("successor carrier exits through the production soft entry");
+    assert_eq!(successor_run.exit_code, 0);
+    assert_eq!(
+        after_first,
+        carrick_kernel::el1_delegation::OpenLifetimeCensus::default(),
+        "first carrier left host open-lifetime custody for its successor"
+    );
+    assert_eq!(
+        carrick_kernel::el1_delegation::open_lifetime_census(),
+        carrick_kernel::el1_delegation::OpenLifetimeCensus::default(),
+        "successor carrier left host open-lifetime custody"
+    );
 }
 
 /// The production soft entry publishes what the ring needs before the root's
