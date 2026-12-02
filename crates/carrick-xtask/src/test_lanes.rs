@@ -991,7 +991,9 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
     if is_lib {
         return cargo_test_covers_unit(line, package, UnitTargetKind::Lib);
     }
-    for segment in shell_command_segments(line) {
+    // A later segment may be guarded by `true ||` or `false &&`; only the
+    // first command is guaranteed to be reached when this recipe line runs.
+    for segment in shell_command_segments(line).into_iter().take(1) {
         let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
@@ -1079,7 +1081,7 @@ enum UnitTargetKind<'a> {
 }
 
 fn cargo_test_covers_unit(line: &str, package: &str, target: UnitTargetKind<'_>) -> bool {
-    for segment in shell_command_segments(line) {
+    for segment in shell_command_segments(line).into_iter().take(1) {
         let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
@@ -1370,7 +1372,7 @@ fn load_platform_closure(
         let mut macos_skip_serial = false;
         let mut macos_only_serial = false;
         for line in unit_workspace.lines() {
-            for segment in shell_command_segments(line) {
+            for segment in shell_command_segments(line).into_iter().take(1) {
                 let tokens = shell_tokens(segment);
                 let Some(args) = cargo_test_args_in_segment(&tokens) else {
                     continue;
@@ -2418,7 +2420,7 @@ docker = "pending oracle"
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    cargo test -p uncovered-tokio#other --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-cfg --lib -- --skip .\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    # cargo test -p uncovered-tokio --lib\n    echo cargo test -p uncovered-tokio --lib\n    true || cargo test -p uncovered-tokio --lib\n    false && cargo test -p uncovered-cfg --lib\n    cargo test -p uncovered-tokio#other --lib\n    cargo build -p uncovered-cfg --lib\n    cargo test -p uncovered-cfg --lib -- --list\n    cargo test -p uncovered-cfg --lib -- --skip .\n    cargo test -p uncovered-bin --lib\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         std::fs::write(
@@ -2513,7 +2515,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    true || cargo test -p multi-bin --bin alpha\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2745,6 +2747,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("a listing pass plus a serial-only pass misses ordinary tests");
+        assert!(err.to_string().contains("linux=false"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "true || cargo test $pkgs --lib --bins",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("an unreachable Linux command runs no unit tests");
         assert!(err.to_string().contains("linux=false"), "{err}");
 
         std::fs::write(
