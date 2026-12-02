@@ -169,6 +169,14 @@ impl<T, S: HandoffSeat> SeatArbiter<T, S> {
             .push(Arc::clone(seat));
     }
 
+    /// Remove a retired execution seat so dropped vCPUs do not leak seats.
+    pub fn unseat(&self, seat: &Arc<S>) {
+        self.seats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|existing| !Arc::ptr_eq(existing, seat));
+    }
+
     /// Lock and return the registered seats.
     pub fn seats(&self) -> MutexGuard<'_, Vec<Arc<S>>> {
         self.seats.lock().unwrap_or_else(|p| p.into_inner())

@@ -2148,6 +2148,10 @@ pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     code: Option<DispatchCache<X::Code>>,
     stage2: Arc<ExclusiveStage2>,
     seat: Arc<SoftRunSeat>,
+    seat_lease: Option<(
+        usize,
+        Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>>,
+    )>,
     mailbox: Option<MailboxSlot>,
     actlr_el1: u64,
     cpacr_el1: u64,
@@ -2945,6 +2949,10 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         executor: X,
         stage2: Arc<ExclusiveStage2>,
         seat: Arc<SoftRunSeat>,
+        seat_lease: Option<(
+            usize,
+            Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>>,
+        )>,
         mailbox: Option<MailboxSlot>,
         boot_count: u64,
     ) -> Self {
@@ -2955,6 +2963,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             code: default_handoff_cache(),
             stage2,
             seat,
+            seat_lease,
             mailbox,
             actlr_el1: 0,
             cpacr_el1: 0,
@@ -2970,6 +2979,16 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             tenure: Tenure::new(default_handoff_rule()),
             handoffs: HandoffCensus::default(),
             ran: false,
+        }
+    }
+}
+
+impl<X: ExecuteBlock> Drop for SoftAarch64Vcpu<X> {
+    fn drop(&mut self) {
+        if let Some((slot, seat_slots)) = self.seat_lease.take() {
+            self.stage2.arbiter.unseat(&self.seat);
+            let mut slots = seat_slots.lock().unwrap_or_else(|p| p.into_inner());
+            slots[slot] = false;
         }
     }
 }
@@ -3271,6 +3290,12 @@ fn retire_host_alias_range(
 }
 
 /// Soft AArch64 VM backend implementing [`Aarch64Vmm`] over [`SoftStage2`].
+fn initial_seat_slots() -> Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>> {
+    let mut slots = [false; carrick_softmmu::SOFT_VCPU_MEMBERS];
+    slots[0] = true;
+    Arc::new(Mutex::new(slots))
+}
+
 pub struct SoftAarch64Vmm<X: SpawnExecutor = HostBlockRunner> {
     stage2: Arc<ExclusiveStage2>,
     protections: Arc<MemoryProtections>,
@@ -3281,7 +3306,7 @@ pub struct SoftAarch64Vmm<X: SpawnExecutor = HostBlockRunner> {
     staged_alias_va: Option<u64>,
     kernel_inventory: Option<(std::sync::Weak<Kernel>, MmId)>,
     spawner: Mutex<X::Spawner>,
-    next_slot: u64,
+    seat_slots: Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>>,
     boot_count: u64,
 }
 
@@ -3346,6 +3371,7 @@ where
             executor,
             Arc::clone(&stage2),
             Arc::clone(&seat),
+            None,
             mailbox,
             boot_count,
         );
@@ -3364,7 +3390,7 @@ where
             staged_alias_va: None,
             kernel_inventory: None,
             spawner,
-            next_slot: 1,
+            seat_slots: initial_seat_slots(),
             boot_count,
         };
         Ok(Aarch64EngineCore::from_parts(vmm, vcpu))
@@ -4125,28 +4151,52 @@ where
     }
 
     fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
-        let n = self.next_slot;
-        if n >= carrick_softmmu::SOFT_VCPU_MEMBERS as u64 {
-            return Err(TrapError::Hypervisor(
-                "soft carrier: every vCPU slot is seated".into(),
-            ));
+        struct ReservedSeatGuard {
+            slot: usize,
+            slots: Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>>,
+            armed: bool,
         }
+        impl Drop for ReservedSeatGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+                    slots[self.slot] = false;
+                }
+            }
+        }
+        let slot = {
+            let mut slots = self.seat_slots.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = (1..carrick_softmmu::SOFT_VCPU_MEMBERS)
+                .find(|&idx| !slots[idx])
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft carrier: every vCPU slot is seated".into())
+                })?;
+            slots[slot] = true;
+            slot
+        };
+        let mut guard = ReservedSeatGuard {
+            slot,
+            slots: Arc::clone(&self.seat_slots),
+            armed: true,
+        };
         let executor = {
             let spawner = self.spawner.lock().unwrap_or_else(|p| p.into_inner());
             X::spawn(&*spawner)
         }
         .map_err(|e| TrapError::Hypervisor(format!("spawn sibling executor: {e:?}")))?;
+        let n = slot as u64;
         let seat = Arc::new(SoftRunSeat::new(slot_mpidr(n)));
         self.stage2.arbiter.seat(&seat);
+        guard.armed = false;
         let vcpu = SoftAarch64Vcpu::new_seated(
             boot_cpu(n, self.boot_count),
             executor,
             Arc::clone(&self.stage2),
             seat,
+            Some((slot, Arc::clone(&self.seat_slots))),
             None,
             self.boot_count,
         );
-        self.next_slot += 1;
         Ok(vcpu)
     }
 
@@ -4609,7 +4659,7 @@ mod tests {
             staged_alias_va: None,
             kernel_inventory: None,
             spawner: Mutex::new(()),
-            next_slot: 1,
+            seat_slots: initial_seat_slots(),
             boot_count: 1,
         };
         vmm.bind_kernel_frame_inventory(&kernel, mm);
