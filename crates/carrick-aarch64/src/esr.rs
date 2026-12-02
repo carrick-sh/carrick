@@ -116,12 +116,28 @@ pub fn el0_fault_signal(esr: u64) -> Option<(i32, i32)> {
     }
 }
 
+/// Map an EL0 synchronous illegal-instruction / undefined-instruction `ESR_EL1`
+/// to the Linux `(SIGILL, si_code)` the kernel would deliver, or `None` if it
+/// isn't an illegal-instruction class.
+#[must_use]
+pub fn el0_illegal_instruction_signal(esr: u64) -> Option<(i32, i32)> {
+    const SIGILL: i32 = 4;
+    const ILL_ILLOPC: i32 = 1;
+    let ec = carrick_hal::aarch64::aarch64_exception_class(esr);
+    match ec {
+        0x00 | 0x0e => Some((SIGILL, ILL_ILLOPC)), // Unknown (UDF/unallocated) or Illegal Execution state
+        _ => None,
+    }
+}
+
 /// Lower a raw AArch64 `EL0Fault` (`ESR_EL1` + `elr`/`far`) to the ISA-neutral
 /// resolved signal triple `(signum, si_code, fault_addr)`, or `None` for an
 /// untranslated class.
 #[must_use]
 pub fn lower_el0_fault(esr: u64, elr: u64, far: u64) -> Option<(i32, i32, u64)> {
     if let Some((signum, si_code)) = el0_debug_signal(esr) {
+        Some((signum, si_code, elr))
+    } else if let Some((signum, si_code)) = el0_illegal_instruction_signal(esr) {
         Some((signum, si_code, elr))
     } else {
         el0_fault_signal(esr).map(|(signum, si_code)| (signum, si_code, far))
@@ -273,5 +289,17 @@ mod tests {
             lower_el0_fault(esr(0x3c), 0x0040_0020, 0),
             Some((SIGTRAP, TRAP_BRKPT, 0x0040_0020))
         );
+        // EC=0x00 (Unknown / UDF) and EC=0x0e (Illegal Execution state) lower
+        // to SIGILL/ILL_ILLOPC carrying ELR (not FAR, which is UNKNOWN).
+        assert_eq!(
+            lower_el0_fault(esr(0x00) | (1 << 25), 0x0040_0004, 0x0060_0000_0000),
+            Some((4, 1, 0x0040_0004))
+        );
+        assert_eq!(
+            lower_el0_fault(esr(0x0e), 0x0040_0008, 0x0060_0000_0000),
+            Some((4, 1, 0x0040_0008))
+        );
+        // Untranslated class (e.g., SVC) remains None.
+        assert_eq!(lower_el0_fault(esr(0x15), 0x0040_000c, 0), None);
     }
 }

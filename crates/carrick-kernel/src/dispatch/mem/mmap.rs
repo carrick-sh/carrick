@@ -2868,7 +2868,12 @@ impl<'a> MemView<'a> {
                 }
                 return Ok(DispatchOutcome::Returned { value: 0 });
             }
-            if !owner_proposal && !range_within(address.0, length, layout.mmap_base, layout.mmap_size) {
+            if !owner_proposal
+                && !address
+                    .0
+                    .checked_add(aligned_len)
+                    .is_some_and(|end| end <= user_ceiling.exclusive_end())
+            {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             }
             let Ok(len_usize) = usize::try_from(aligned_len) else {
@@ -2894,7 +2899,12 @@ impl<'a> MemView<'a> {
                 );
             }
             if let Some(arena) = mem.host_arena_mut() {
-                arena.release(address.0, aligned_len);
+                let arena_end = layout.mmap_base.saturating_add(layout.mmap_size);
+                let rel_start = address.0.max(layout.mmap_base);
+                let rel_end = address.0.saturating_add(aligned_len).min(arena_end);
+                if rel_start < rel_end {
+                    arena.release(rel_start, rel_end - rel_start);
+                }
             }
             drop(mem);
             if had_vma {

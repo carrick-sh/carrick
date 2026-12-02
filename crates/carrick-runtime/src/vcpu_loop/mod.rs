@@ -6556,8 +6556,11 @@ pub(crate) mod tests {
             Some((SIGBUS, BUS_ADRALN, far))
         );
 
-        // Unclassified → None (caller terminates by SIGSEGV).
-        assert_eq!(lower_el0_fault(esr(0x00), elr, far), None);
+        // Unknown / UDF (EC=0x00) → SIGILL/ILL_ILLOPC, si_addr = elr (not far).
+        assert_eq!(lower_el0_fault(esr(0x00), elr, far), Some((4, 1, elr)));
+
+        // Unclassified (e.g. SVC) → None.
+        assert_eq!(lower_el0_fault(esr(0x15), elr, far), None);
     }
 }
 
