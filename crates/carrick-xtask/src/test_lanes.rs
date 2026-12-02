@@ -546,9 +546,9 @@ fn recipe_text(root: &Path, justfile: &str, recipe: &str) -> Option<String> {
         }
     }
     let subrecipes: BTreeSet<String> = text
-        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-        .filter(|token| token.starts_with("_test-"))
-        .map(str::to_owned)
+        .lines()
+        .filter_map(invoked_test_recipe)
+        .filter(|sub| sub.starts_with("_test-"))
         .collect();
     for sub in subrecipes {
         if sub != recipe
@@ -725,8 +725,8 @@ pub fn linux_lib_errors(
     errors
 }
 
-/// Top-level justfile recipes (expanded via `recipe_text` alongside every
-/// `_test-unit-*` subrecipe) whose `-p <pkg> --lib` selections gate unit tests:
+/// Top-level justfile recipes (expanded via `recipe_text` through their
+/// invoked subrecipes) whose `-p <pkg> --lib` selections gate unit tests:
 /// - `test`: `linux-unit-arm` (`ubuntu-24.04-arm`), `linux-unit-x86` (`ubuntu-latest`) via `just test-shard-{a,b,c,d}`, and `macos-unit-{a,b}` (`macos-15`)
 /// - `test-kvm`: `x86-kvm-dispatch.yml` and `kernel-runtime.yml` (`kvm` profile)
 /// - `test-kernel-semantics`: `portable` (`ubuntu-latest`) and `kernel-linux-native` (`ubuntu-24.04-arm`)
@@ -834,21 +834,6 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
     }
     found.sort();
     found
-}
-
-fn justfile_unit_subrecipes(justfile: &str) -> BTreeSet<&str> {
-    justfile
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix('@').unwrap_or(line);
-            if !line.starts_with("_test-unit-") {
-                return None;
-            }
-            let name = line.split([':', ' ', '\t']).next()?;
-            let rest = &line[name.len()..];
-            (rest.starts_with(':') || (rest.starts_with(' ') && rest.contains(':'))).then_some(name)
-        })
-        .collect()
 }
 
 /// True iff a shell command line actually executes `cargo test` for `package`'s
@@ -987,6 +972,9 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
+        if args.contains(&"--list") {
+            continue;
+        }
         let mut has_pkg = false;
         let mut has_matching_test = false;
         let mut has_tests = false;
@@ -1066,6 +1054,9 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool 
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
+        if args.contains(&"--list") {
+            continue;
+        }
         let mut has_pkg = false;
         let mut has_lib = false;
         let mut has_bin = false;
@@ -1154,10 +1145,8 @@ pub fn unit_test_errors(
     platform_closure: &BTreeSet<String>,
     exempt: &BTreeSet<String>,
 ) -> Vec<String> {
-    let mut recipes: BTreeSet<&str> = UNIT_TEST_RECIPES.iter().copied().collect();
-    recipes.extend(justfile_unit_subrecipes(justfile));
-    let recipe_bodies: Vec<String> = recipes
-        .into_iter()
+    let recipe_bodies: Vec<String> = UNIT_TEST_RECIPES
+        .iter()
         .filter_map(|recipe| recipe_text(root, justfile, recipe))
         .collect();
     let x86_commands = x86_job_commands(workflow).unwrap_or_default();
@@ -1211,30 +1200,23 @@ fn lib_exemptions(metadata: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn invoked_test_recipe(line: &str) -> Option<String> {
+    let line = line.trim();
+    let tokens = shell_tokens(line);
+    match tokens.as_slice() {
+        ["{{_admit}}", "{{_xtask}}", "test-batch", recipe, ..]
+        | ["just", "--justfile", "{{justfile()}}", recipe, ..]
+        | ["just", recipe, ..] => Some((*recipe).to_owned()),
+        _ => None,
+    }
+}
+
 /// The unsharded recipe anchors check-test-shards, and shard B is the
 /// workspace invocation used by CI. A definition alone provides no coverage.
 fn runs_workspace_units(root: &Path, justfile: &str, recipe: &str) -> bool {
     recipe_text(root, justfile, recipe).is_some_and(|body| {
-        body.lines().any(|line| {
-            let tokens = shell_tokens(line.trim());
-            matches!(
-                tokens.as_slice(),
-                [
-                    "{{_admit}}",
-                    "{{_xtask}}",
-                    "test-batch",
-                    "_test-unit-workspace",
-                    ..
-                ] | ["just", "_test-unit-workspace", ..]
-                    | [
-                        "just",
-                        "--justfile",
-                        "{{justfile()}}",
-                        "_test-unit-workspace",
-                        ..
-                    ]
-            )
-        })
+        body.lines()
+            .any(|line| invoked_test_recipe(line).as_deref() == Some("_test-unit-workspace"))
     })
 }
 
@@ -1378,12 +1360,23 @@ fn x86_job_commands(workflow: &str) -> Result<Vec<String>, String> {
         .as_vec()
         .into_iter()
         .flatten()
+        .filter(|step| step["if"].is_badvalue())
         .filter_map(|step| step["run"].as_str())
-        .flat_map(str::lines)
-        .filter(|line| {
-            let uncommented = line.split('#').next().unwrap_or("").trim();
-            uncommented.contains("cargo") && uncommented.contains("test")
+        // The x86 job's test step is a sequence of plain Cargo invocations.
+        // Control flow or multiline quoted text cannot certify test coverage.
+        .filter(|script| {
+            script.lines().map(str::trim).all(|line| {
+                line.is_empty()
+                    || line.starts_with('#')
+                    || (line.starts_with("cargo test ")
+                        && ![";", "&", "|", "<<", "$(", "`"]
+                            .iter()
+                            .any(|op| line.contains(op)))
+            })
         })
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with("cargo test "))
         .map(str::to_owned)
         .collect())
 }
