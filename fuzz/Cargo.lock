@@ -263,6 +263,7 @@ dependencies = [
 name = "carrick-el1-abi"
 version = "0.1.0"
 dependencies = [
+ "carrick-abi",
  "carrick-core-abi",
  "carrick-el1-control-abi",
  "carrick-fd-core",
