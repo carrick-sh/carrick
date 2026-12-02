@@ -905,14 +905,14 @@ mod record {
     ///
     /// The public record view cannot publish an owner wake directly:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0624
     /// use carrick_sched_core::{Handback, RecordId, ZoneTables};
     /// fn external_owner_write(tables: &ZoneTables, id: RecordId) {
     ///     let _ = tables.record(id).store_owner_wake(Handback::Signal, None);
     /// }
     /// ```
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0624
     /// use carrick_sched_core::{RecordId, ZoneTables};
     /// fn external_deadline_write(tables: &ZoneTables, id: RecordId) {
     ///     let _ = tables.record(id).set_owner_deadline(0xe319_5b70_8c42_d6af);
@@ -2515,17 +2515,17 @@ pub enum Waker {
 /// `-D warnings`:
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use carrick_sched_core::{RecordId, SlotId, ZoneTables};
-/// fn enqueue(zone: &ZoneTables, slot: SlotId, record: RecordId) {
-///     zone.requeue_preempted(slot, record);
+/// use carrick_sched_core::{OwedPasses, RecordId, SlotId, ZoneTables};
+/// fn enqueue(zone: &ZoneTables, slot: SlotId, record: RecordId, passes: &OwedPasses) {
+///     zone.requeue_preempted(slot, record, passes);
 /// }
 /// ```
 /// Handling it does:
 /// ```
 /// #![deny(unused_must_use)]
-/// use carrick_sched_core::{RecordId, SlotId, ZoneTables};
-/// fn enqueue(zone: &ZoneTables, slot: SlotId, record: RecordId) -> bool {
-///     zone.requeue_preempted(slot, record).is_queued()
+/// use carrick_sched_core::{OwedPasses, RecordId, SlotId, ZoneTables};
+/// fn enqueue(zone: &ZoneTables, slot: SlotId, record: RecordId, passes: &OwedPasses) -> bool {
+///     zone.requeue_preempted(slot, record, passes).is_queued()
 /// }
 /// ```
 #[must_use = "a refused requeue leaves the record on no run queue"]
