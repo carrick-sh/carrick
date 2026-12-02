@@ -4572,13 +4572,8 @@ fn production_host_object_write_crossing_restarts_after_eintr() {
 
             let dir = tempfile::tempdir().expect("oracle tempdir");
             let bin = dir.path().join("guest");
-            std::fs::write(&bin, &elf).expect("write oracle binary");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod oracle binary");
-            }
+            carrick_test_support::executable::write_executable(&bin, &elf)
+                .expect("write oracle binary");
 
             let client_raw = client.as_raw_fd();
             let mut cmd = Command::new(&bin);
