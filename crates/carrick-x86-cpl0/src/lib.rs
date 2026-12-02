@@ -20,6 +20,65 @@ mod native_stage;
 
 use carrick_el1_abi::Action;
 
+#[cfg(any(
+    test,
+    all(feature = "test-support", target_os = "none", target_arch = "x86_64")
+))]
+mod bank_window_hold {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    pub(crate) const BANK_HELD: u8 = 2;
+    pub(crate) const BANK_CLOSED_AFTER_PARK: u8 = 3;
+    pub(crate) static BANK_HOLD: AtomicU8 = AtomicU8::new(0);
+    /// The holding slot, plus one (0: none).
+    pub(crate) static BANK_HOLD_SLOT: AtomicU8 = AtomicU8::new(0);
+    pub(crate) static BANK_HOLD_WAITER: carrick_el1::lock::SpinLock<
+        Option<carrick_sched_core::RecordRef>,
+    > = carrick_el1::lock::SpinLock::new(None);
+
+    /// Publish the terminal hold state before invoking `close_window`, which
+    /// drops the bank-window guard and wakes the parked waiter on another vCPU
+    /// (#3426). Storing `BANK_HOLD` after `close_window` lets the woken waiter
+    /// finish `mmap` and observe `BANK_HELD` instead of `BANK_CLOSED_AFTER_PARK`.
+    pub(crate) fn finish<W>(closed: u8, window: W) {
+        *BANK_HOLD_WAITER.lock() = None;
+        BANK_HOLD_SLOT.store(0, Ordering::Release);
+        BANK_HOLD.store(closed, Ordering::Release);
+        drop(window);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bank_window_hold_publishes_closed_state_before_closing_window() {
+            struct ObserveOnDrop<'a>(&'a mut u8, &'a mut u8);
+            impl Drop for ObserveOnDrop<'_> {
+                fn drop(&mut self) {
+                    *self.0 = BANK_HOLD.load(Ordering::Acquire);
+                    *self.1 = BANK_HOLD_SLOT.load(Ordering::Acquire);
+                }
+            }
+
+            BANK_HOLD.store(BANK_HELD, Ordering::Release);
+            BANK_HOLD_SLOT.store(2, Ordering::Release);
+            let mut observed_state = 0_u8;
+            let mut observed_slot = u8::MAX;
+            finish(
+                BANK_CLOSED_AFTER_PARK,
+                ObserveOnDrop(&mut observed_state, &mut observed_slot),
+            );
+            assert_eq!(
+                observed_state, BANK_CLOSED_AFTER_PARK,
+                "woken waiter must observe BANK_CLOSED_AFTER_PARK as soon as window closes (#3426)"
+            );
+            assert_eq!(observed_slot, 0);
+            BANK_HOLD.store(0, Ordering::Release);
+        }
+    }
+}
+
 #[cfg(all(feature = "test-support", target_os = "none", target_arch = "x86_64"))]
 mod test_support {
     use core::sync::atomic::Ordering;
@@ -1653,17 +1712,14 @@ mod test_support {
     /// End the hold without a park: a witness whose call never parks (main's
     /// forward) still exits instead of spinning out the hold's bound.
     pub const INJECT_CANCEL_BANK_WINDOW_HOLD: u64 = 0xffff_ffff_ffff_fe6f;
+    use super::bank_window_hold::{
+        BANK_CLOSED_AFTER_PARK, BANK_HELD, BANK_HOLD, BANK_HOLD_SLOT, BANK_HOLD_WAITER,
+        finish as finish_bank_window_hold,
+    };
     const BANK_ARMED: u8 = 1;
-    const BANK_HELD: u8 = 2;
-    const BANK_CLOSED_AFTER_PARK: u8 = 3;
     const BANK_CLOSED_BY_CANCEL: u8 = 4;
-    static BANK_HOLD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     static BANK_HOLD_CANCEL: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
-    /// The holding slot, plus one (0: none).
-    static BANK_HOLD_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-    static BANK_HOLD_WAITER: carrick_el1::lock::SpinLock<Option<carrick_sched_core::RecordRef>> =
-        carrick_el1::lock::SpinLock::new(None);
     /// About seconds of spinning: a member that never parks or cancels fails
     /// the run instead of hanging it.
     const BANK_HOLD_SPINS: u64 = 1 << 32;
@@ -1697,10 +1753,9 @@ mod test_support {
             }
             let waiter = *BANK_HOLD_WAITER.lock();
             if let Some(record) = waiter
-                && matches!(
-                    source.zone.record(record.id).claim(),
-                    carrick_sched_core::Claim::Parked { .. }
-                )
+                && source.zone.live(record).is_some_and(|rec| {
+                    matches!(rec.claim(), carrick_sched_core::Claim::Parked { .. })
+                })
             {
                 break BANK_CLOSED_AFTER_PARK;
             }
@@ -1710,12 +1765,10 @@ mod test_support {
             }
             core::hint::spin_loop();
         };
-        // The holder's real close: the flag clears, then `Metadata` is
-        // published to every live space through the zone venue.
-        drop(window);
-        *BANK_HOLD_WAITER.lock() = None;
-        BANK_HOLD_SLOT.store(0, Ordering::Release);
-        BANK_HOLD.store(closed, Ordering::Release);
+        // Publish the terminal hold state before `drop(window)` wakes the
+        // parked waiter on another vCPU (#3426), so the woken waiter's
+        // `INJECT_BANK_WINDOW_STATE` read never races ahead of the store.
+        finish_bank_window_hold(closed, window);
     }
 
     /// #3260: hold the next owed-return settlement doorbell an anonymous edit

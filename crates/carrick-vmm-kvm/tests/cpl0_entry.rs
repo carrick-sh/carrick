@@ -6003,7 +6003,7 @@ void _start(void) {
     assert_eq!(
         outcome.run.exit_code,
         7,
-        "38 = the staged-file adapter's ENOSYS for a forwarded call: {}",
+        "38 = staged-file adapter ENOSYS, 96 = bank-window state not BANK_CLOSED_AFTER_PARK after wake (#3426): {}",
         String::from_utf8_lossy(&outcome.run.stderr)
     );
     assert_eq!(outcome.run.terminating_signal, None);
