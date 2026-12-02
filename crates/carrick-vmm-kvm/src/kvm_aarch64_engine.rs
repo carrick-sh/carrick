@@ -57,8 +57,61 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         ram,
         entry: _,
     } = ram_bring_up(image).map_err(|e| TrapError::Hypervisor(e.to_string()))?;
-    let vmm = KvmAarch64Vmm { vm, ram };
+    let frequency =
+        std::num::NonZeroU64::new(crate::guest_setup::host_cntfrq_el0()).ok_or_else(|| {
+            TrapError::Hypervisor("KVM ARM counter frequency absent or zero before boot".into())
+        })?;
+    let cpu_count = u8::try_from(
+        carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS),
+    )
+    .map_err(|_| TrapError::Hypervisor("KVM ARM CPU count exceeds ABI".into()))?;
+    let cpu_count = std::num::NonZeroU8::new(cpu_count)
+        .ok_or_else(|| TrapError::Hypervisor("KVM ARM CPU count is zero".into()))?;
+    let budget = std::num::NonZeroU32::new(u32::from(cpu_count.get()))
+        .ok_or_else(|| TrapError::Hypervisor("KVM ARM vCPU budget is zero".into()))?;
+    let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
+        carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
+        carrick_guest_arch::carrier_capabilities::CpuCount::new(cpu_count),
+        carrick_guest_arch::carrier_capabilities::VcpuBudget::new(budget),
+        carrick_guest_arch::CounterFrequency::new(frequency),
+    );
+    publish_carrier_facts(image, &ram, capabilities)?;
+    let vmm = KvmAarch64Vmm {
+        vm,
+        ram,
+        capabilities,
+    };
     Ok(Aarch64EngineCore::from_parts(vmm, vcpu))
+}
+
+fn publish_carrier_facts(
+    image: &AddressSpace,
+    ram: &GuestRam,
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+) -> Result<(), TrapError> {
+    if image
+        .regions()
+        .iter()
+        .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
+    {
+        let ptr = ram
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .ok_or_else(|| {
+                TrapError::Hypervisor("KVM ARM carrier capability zone missing before boot".into())
+            })?;
+        // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
+        if !unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+            .publish_carrier_capabilities(capabilities)
+        {
+            return Err(TrapError::Hypervisor(
+                "KVM ARM carrier capabilities already stamped before boot".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ─── impl Aarch64Vcpu for KvmVcpu ────────────────────────────────────────────
@@ -243,6 +296,7 @@ pub struct KvmAarch64Vmm {
     /// alive for the new vCPU to run.
     vm: KvmVm,
     ram: GuestRam,
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 }
 
 impl GuestVmBackend for KvmAarch64Vmm {
@@ -272,6 +326,16 @@ impl GuestVmBackend for KvmAarch64Vmm {
 }
 
 impl Aarch64Vmm for KvmAarch64Vmm {
+    fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
+        let frequency = std::num::NonZeroU64::new(crate::guest_setup::host_cntfrq_el0())
+            .ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "KVM ARM counter frequency absent or zero before guest entry".into(),
+                )
+            })?;
+        Ok(carrick_guest_arch::CounterFrequency::new(frequency))
+    }
+
     /// KVM AArch64 has no owner frame-grant custody: a lazy file grant
     /// reaching it fails the run, never a declined fault and a wrong signal.
     fn prepare_owner_frame_grant(
@@ -465,6 +529,7 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         //    old image). `build_for_image` refuses any window that would back the
         //    unmapped SENTINEL_GPA, so the sentinel hole stays a stage-2 MMIO fault.
         let new_ram = GuestRam::build_for_image(new_image).map_err(os_to_trap)?;
+        publish_carrier_facts(new_image, &new_ram, self.capabilities)?;
 
         // 2. Unregister EVERY currently-registered KVM memory slot on the LIVE VM
         //    (`KVM_SET_USER_MEMORY_REGION` with memory_size = 0). Slot ids are dense
@@ -542,6 +607,7 @@ impl Aarch64Vmm for KvmAarch64Vmm {
             vm: self.vm.vm_handle(),
             windows: self.ram.shared_windows(),
             protections: self.ram.shared_protections(),
+            capabilities: self.capabilities,
             // Reserve the sibling's VCPU_LIVE slot NOW — this runs while the parent
             // is suspended at the trapped clone, BEFORE the guest can race ahead
             // into execve, closing the materialization blind window (9/60
@@ -566,7 +632,14 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         // parent frees it at process exit). It SHARES the parent's PROT_NONE
         // bookkeeping so cross-thread mprotect is coherent.
         let ram = GuestRam::from_shared_windows(builder.windows, Arc::clone(&builder.protections));
-        Ok((Self { vm, ram }, vcpu))
+        Ok((
+            Self {
+                vm,
+                ram,
+                capabilities: builder.capabilities,
+            },
+            vcpu,
+        ))
     }
 
     fn set_guest_sp(&self, vcpu: &Self::Vcpu, sp: u64) -> Result<(), TrapError> {
@@ -608,6 +681,7 @@ pub struct KvmAarch64SiblingBuilder {
     /// syscall-path access checks observe the parent's (and every sibling's)
     /// `mprotect(PROT_NONE)`. Carried into the sibling's `GuestRam`.
     protections: Arc<MemoryProtections>,
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
     /// The sibling's reserved `VCPU_LIVE` slot, acquired HERE (synchronously with
     /// the trapped clone) so the execve drain can see the sibling before its host
     /// thread constructs a vCPU. Consumed at materialization; dropped-unmaterialized
