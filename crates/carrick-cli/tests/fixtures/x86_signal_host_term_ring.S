@@ -10,6 +10,9 @@
 # parent supplies a byte: read must not return EINTR for the masked signal.
 # -DBLOCK_RESTART_READ installs SA_RESTART. Its handler returns, so a signal
 # after enrollment must run the handler and then resume the same read.
+# -DBLOCK_NESTED_FAULT_READ enters a non-restarting handler from read. The
+# handler raises SIGILL with RAX=-EINTR before making another syscall; its
+# SA_RESTART SIGILL handler checks the nested frame kept that RAX value.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -35,6 +38,20 @@ _start:
     syscall
     test %rax, %rax
     jnz fail
+
+#if defined(BLOCK_NESTED_FAULT_READ)
+    lea fault_handler(%rip), %rax
+    mov %rax, sa_act(%rip)
+    movq $0x14000000, sa_act+8(%rip)
+    mov $13, %rax                     # rt_sigaction(SIGILL)
+    mov $4, %rdi
+    lea sa_act(%rip), %rsi
+    xor %rdx, %rdx
+    mov $8, %r10
+    syscall
+    test %rax, %rax
+    jnz fail
+#endif
 
 #if defined(BLOCK_MASK_READ)
     # rt_sigprocmask(SIG_BLOCK, {SIGTERM}, NULL, 8)
@@ -78,7 +95,7 @@ spin:
     jne fail
     xor %rdi, %rdi
     jmp exit
-#elif defined(BLOCK_READ)
+#elif defined(BLOCK_READ) || defined(BLOCK_NESTED_FAULT_READ)
     xor %rax, %rax                        # read(0, byte, 1)
     xor %rdi, %rdi
     lea byte(%rip), %rsi
@@ -109,6 +126,11 @@ spin:
     jmp spin
 
 handler:
+#if defined(BLOCK_NESTED_FAULT_READ)
+    mov $-4, %rax                     # no syscall before the nested fault
+    ud2                               # synchronously deliver SIGILL
+    jmp fail
+#else
     # write(1, "T\n", 2), then exit_group(0) from the handler.
     mov $1, %rax
     mov $1, %rdi
@@ -121,6 +143,21 @@ handler:
     xor %rdi, %rdi
     jmp exit
 #endif
+#endif
+
+fault_handler:
+    # ucontext.uc_mcontext.rax = 40 + 13*8 = 144 (x86 Linux ABI).
+    cmpq $-4, 144(%rdx)
+    jne fail
+    mov $1, %rax
+    mov $1, %rdi
+    lea msg_n(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    cmp $2, %rax
+    jne fail
+    xor %rdi, %rdi
+    jmp exit
 
 restorer:
     mov $15, %rax
@@ -137,6 +174,7 @@ exit:
 msg_r: .ascii "R\n"
 msg_t: .ascii "T\n"
 msg_d: .ascii "D\n"
+msg_n: .ascii "N\n"
 sigterm_mask: .quad 0x4000
 .bss
 .align 8
