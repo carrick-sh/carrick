@@ -1219,7 +1219,16 @@ pub(crate) fn unregister_alias_entries(
         touched_scopes.insert(entry.ownership_scope());
     }
 
-    registry.split_rows_around_unmap(&overlapping, touched_scopes, va, end);
+    // Every selected row overlaps `[va, end)` by the window query and filter
+    // above, so a refusal here is this carrier's own broken invariant.
+    if let Err(refusal) =
+        registry.split_rows_around_unmap(&HVF_ALIAS_ROW_SEAL, &overlapping, touched_scopes, va, end)
+    {
+        carrick_fatal!(
+            "hvpatch::host_alias",
+            "unmap split refused the carrier's own selection: {refusal:?}"
+        );
+    }
 
     let scopes = AliasRegistry::process_visible_scopes(mm_root_slot, container_root);
     candidates.retain(|candidate| {
