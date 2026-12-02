@@ -26367,6 +26367,9 @@ fn arm_root_shell_redirect_then_clone_serves_child_stdout_fstat_and_write() {
         asid(1),
         root_table_key,
     )));
+    fixture
+        .page
+        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
 
     let map = unsafe {
         &*fixture
@@ -26521,7 +26524,7 @@ fn arm_root_shell_redirect_then_clone_serves_child_stdout_fstat_and_write() {
     let child_page = unsafe { &*(child_page_address as *const ThreadLifecyclePage) };
     assert_eq!(
         child_page.thread_executors(),
-        carrick_el1_abi::ThreadExecutors::Siblings,
+        carrick_el1_abi::ThreadExecutors::RingScheduled,
         "fork child retains its carrier's executor mode"
     );
 
