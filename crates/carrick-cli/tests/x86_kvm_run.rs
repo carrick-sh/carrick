@@ -6426,7 +6426,7 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     signal_read_then_complete(command, Some(&run_id), true);
 }
 
-/// A non-restarting read handler raises SIGILL before another syscall can
+/// A non-restarting read handler raises SIGSEGV before another syscall can
 /// clear its interrupted-call marker. The nested SA_RESTART signal must keep
 /// the handler's RAX=-EINTR in its saved ucontext on both native Linux and KVM.
 #[test]

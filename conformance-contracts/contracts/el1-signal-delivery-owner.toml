@@ -137,7 +137,7 @@ vm_free = [
 ]
 
 embed = [
-  "carrick-cli::x86_kvm_run::mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers (native and production KVM: a nested synchronous SIGILL before another syscall must preserve the first handler's RAX after a non-restarting read; stale forwarded restart custody must be consumed)",
+  "carrick-cli::x86_kvm_run::mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers (native and production KVM: a nested synchronous SIGSEGV before another syscall must preserve the first handler's RAX after a non-restarting read; stale forwarded restart custody must be consumed)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN and BLOCK_PAUSE in KVM_RUN, and held-stdin BLOCK_READ only after a live debug capture observes its enrolled HostWait continuation; six-way loaded population checks prompt completion)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending (production KVM carrier and native Linux: block SIGTERM, capture the enrolled read, send the host signal, verify read remains blocked, then complete read and unblock to deliver the pending handler)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read (production KVM carrier and native Linux: after an enrolled pipe read catches host SIGTERM, the SA_RESTART handler returns and the same read completes when its byte arrives)",

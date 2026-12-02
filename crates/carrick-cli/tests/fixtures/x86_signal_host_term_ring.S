@@ -11,8 +11,8 @@
 # -DBLOCK_RESTART_READ installs SA_RESTART. Its handler returns, so a signal
 # after enrollment must run the handler and then resume the same read.
 # -DBLOCK_NESTED_FAULT_READ enters a non-restarting handler from read. The
-# handler raises SIGILL with RAX=-EINTR before making another syscall; its
-# SA_RESTART SIGILL handler checks the nested frame kept that RAX value.
+# handler raises SIGSEGV with RAX=-EINTR before making another syscall; its
+# SA_RESTART SIGSEGV handler checks the nested frame kept that RAX value.
 # Expected stdout: R\nT\n; expected exit: 0.
 .global _start
 .text
@@ -43,8 +43,8 @@ _start:
     lea fault_handler(%rip), %rax
     mov %rax, sa_act(%rip)
     movq $0x14000000, sa_act+8(%rip)
-    mov $13, %rax                     # rt_sigaction(SIGILL)
-    mov $4, %rdi
+    mov $13, %rax                     # rt_sigaction(SIGSEGV)
+    mov $11, %rdi
     lea sa_act(%rip), %rsi
     xor %rdx, %rdx
     mov $8, %r10
@@ -128,7 +128,8 @@ spin:
 handler:
 #if defined(BLOCK_NESTED_FAULT_READ)
     mov $-4, %rax                     # no syscall before the nested fault
-    ud2                               # synchronously deliver SIGILL
+    xor %r14, %r14
+    mov (%r14), %r14                  # synchronously deliver SIGSEGV
     jmp fail
 #else
     # write(1, "T\n", 2), then exit_group(0) from the handler.
