@@ -1283,6 +1283,23 @@ impl MemState {
         )
     }
 
+    /// True when the active host venue is a root `Move` proposal whose
+    /// `source` covers `page`: `relocate_contents` reads untouched pages of
+    /// that source as fresh zero without materializing frames for them (#3294).
+    pub(in crate::dispatch::mem) fn venue_move_source_covers(&self, page: u64) -> bool {
+        let AnonymousAuthority::Delegated(delegated) = &self.anonymous else {
+            return false;
+        };
+        matches!(
+            delegated.venue.as_ref().and_then(HostVenue::request),
+            Some(request)
+                if request.operation == ReservationOperation::Move
+                    && request
+                        .source
+                        .is_some_and(|src| src.start() <= page && page < src.end())
+        )
+    }
+
     /// The retained private file source the root takes with the row
     /// `[start, end)`, if any: the one rule for every import of a private
     /// file row into the root (admission and the host-row mirror; mmap asks
@@ -2544,16 +2561,11 @@ impl MemView<'_> {
         };
         // Linux shrinks before it asks for one mapping (#3171, the native
         // oracle on #3165): a shrink, or a same-size call, needs only a
-        // mapping at `old_address`, so only that page decides the venue.
+        // mapping at `old_address`. Decide the venue from the root's own
+        // mappings rather than `layout.mmap_base..+mmap_size`, because a
+        // high-VA root reservation (`PLACED_OUTSIDE_LAYOUT`) lives outside
+        // that window (#3294).
         let shrinks = !move_fixed && !dontunmap && new_size <= old_size;
-        let decided = if shrinks {
-            old_size.min(LINUX_PAGE_SIZE)
-        } else {
-            old_size
-        };
-        if !range_within(old_address, decided, layout.mmap_base, layout.mmap_size) {
-            return Ok(None);
-        }
         let mappings = MemState::root_mappings(root, old_address, old_end);
         // A retained private file node is root-editable too: the root moves
         // it with its source offset, and no host row describes it (#1124).
@@ -2899,7 +2911,14 @@ impl MemView<'_> {
         let moved_source = file_node
             .then(|| self.private_file_source(source.start(), source.end()))
             .flatten();
-        if !dontunmap {
+        if dontunmap {
+            // `KeepZeroed` may discard private anonymous leaves (HVF sparse,
+            // soft high-VA): clear stale residency so the next touch of the
+            // retained source gets a fresh-zero first-touch plan (#3294).
+            self.mem()
+                .lock()
+                .retire_stale_first_touch(&[(source.start(), source.end())]);
+        } else {
             self.remove_mapping_metadata(source.start(), source.len());
         }
         if let Some(mut entry) = moved_source {

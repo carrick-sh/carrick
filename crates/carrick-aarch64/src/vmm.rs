@@ -800,6 +800,15 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
         false
     }
 
+    /// Whether this non-sparse backend materializes private anonymous backing
+    /// for a high-VA (>= `LINUX_HIGH_VA_THRESHOLD`) root reservation on first
+    /// accessible protection through its alias arena (`add_alias` / `on_unmap`).
+    /// Only the soft AArch64 backend overrides this to `true`; HVF sparse uses
+    /// `ensure_sparse_mmap_backing` and KVM/mature-HVF keep `false`.
+    fn backs_high_va_first_touch(&self) -> bool {
+        false
+    }
+
     /// Host mapping granule whose low address bits must match the file offset
     /// for a deferred private file view. Backends without a direct immutable
     /// file-view mapping return `None` and never advertise this lazy lane.

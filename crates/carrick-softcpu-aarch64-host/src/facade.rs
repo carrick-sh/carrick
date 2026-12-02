@@ -3313,6 +3313,7 @@ pub struct SoftAarch64Vmm<X: SpawnExecutor = HostBlockRunner> {
     pending_alias_inventory: Option<PendingAliasInventory>,
     staged_alias_va: Option<u64>,
     kernel_inventory: Option<(std::sync::Weak<Kernel>, MmId)>,
+    frame_cow_authority: Option<Arc<dyn carrick_hal::FrameCowAuthority>>,
     spawner: Mutex<X::Spawner>,
     seat_slots: Arc<Mutex<[bool; carrick_softmmu::SOFT_VCPU_MEMBERS]>>,
     boot_count: u64,
@@ -3428,6 +3429,7 @@ where
             pending_alias_inventory: None,
             staged_alias_va: None,
             kernel_inventory: None,
+            frame_cow_authority: None,
             spawner,
             seat_slots: initial_seat_slots(),
             boot_count,
@@ -3443,6 +3445,30 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     #[must_use]
     pub fn carrier(&self) -> CarrierId {
         self.stage2.carrier
+    }
+
+    pub(crate) fn set_frame_cow_authority(
+        &mut self,
+        authority: Arc<dyn carrick_hal::FrameCowAuthority>,
+    ) {
+        self.frame_cow_authority = Some(authority);
+    }
+
+    /// Number of live stage-2 host alias windows currently registered.
+    #[must_use]
+    pub fn live_host_alias_count(&self) -> usize {
+        self.host_aliases.len()
+    }
+
+    /// Resolve a guest VA to its stage-2 alias GPA when `ipa == va` and
+    /// `[va, va + len)` lies inside a live `host_aliases` entry.
+    fn resolve_alias_gpa(&self, va: u64, ipa: u64, len: usize) -> Option<u64> {
+        if ipa != va || len == 0 || self.host_aliases.is_empty() {
+            return None;
+        }
+        let end = va.checked_add(len as u64)?;
+        let (&entry_start, alias) = self.host_aliases.range(..=va).next_back()?;
+        (end <= alias.va_end).then_some(alias.gpa_start + (va - entry_start))
     }
 
     /// Total stage-2 GPA bytes currently occupied in the soft alias arena.
@@ -3867,6 +3893,14 @@ where
         )))
     }
 
+    fn frame_cow_authority(&self) -> Option<Arc<dyn carrick_hal::FrameCowAuthority>> {
+        self.frame_cow_authority.clone()
+    }
+
+    fn backs_high_va_first_touch(&self) -> bool {
+        true
+    }
+
     fn translated_read(&self, va: u64, ipa: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
         let mut out = vec![0u8; len];
         self.translated_read_into(va, ipa, &mut out)?;
@@ -3874,10 +3908,11 @@ where
     }
 
     fn translated_read_into(&self, va: u64, ipa: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        let gpa = self.resolve_alias_gpa(va, ipa, dst.len()).unwrap_or(ipa);
         self.stage2
             .arbiter
             .borrow_when_released()
-            .read_gpa_bytes(ipa, dst)
+            .read_gpa_bytes(gpa, dst)
             .map_err(|_| MemoryError::OutOfBounds {
                 address: va,
                 length: dst.len(),
@@ -3885,10 +3920,11 @@ where
     }
 
     fn translated_write(&mut self, va: u64, ipa: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        let gpa = self.resolve_alias_gpa(va, ipa, bytes.len()).unwrap_or(ipa);
         self.stage2
             .arbiter
             .borrow_when_released()
-            .write_gpa_bytes(ipa, bytes)
+            .write_gpa_bytes(gpa, bytes)
             .map_err(|_| MemoryError::OutOfBounds {
                 address: va,
                 length: bytes.len(),
@@ -3901,9 +3937,19 @@ where
 
     fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
         let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        let host_aliases = &self.host_aliases;
         zero_range_chunked(address, len, |addr, zeros| {
+            let gpa = if !host_aliases.is_empty()
+                && let Some(end) = addr.checked_add(zeros.len() as u64)
+                && let Some((&entry_start, alias)) = host_aliases.range(..=addr).next_back()
+                && end <= alias.va_end
+            {
+                alias.gpa_start + (addr - entry_start)
+            } else {
+                addr
+            };
             stage2
-                .write_gpa_bytes(addr, zeros)
+                .write_gpa_bytes(gpa, zeros)
                 .map_err(|_| MemoryError::OutOfBounds {
                     address: addr,
                     length: zeros.len(),
@@ -4706,6 +4752,7 @@ mod tests {
             pending_alias_inventory: None,
             staged_alias_va: None,
             kernel_inventory: None,
+            frame_cow_authority: None,
             spawner: Mutex::new(()),
             seat_slots: initial_seat_slots(),
             boot_count: 1,

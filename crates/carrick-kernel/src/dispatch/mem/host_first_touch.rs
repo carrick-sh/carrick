@@ -515,20 +515,164 @@ impl SyscallDispatcher {
         let page = page_floor(page, self.linux_page_size());
         let mem_authority = self.mem();
         let mem = mem_authority.lock();
-        match mem.try_first_touch_owner(page) {
-            Ok(FirstTouchOwner::Root(mapping, incarnation)) => mem
-                .root_armed_prot(&mapping, incarnation, page)
-                .is_some_and(|prot| {
-                    prot.contains(match access {
-                        carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
-                        carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
-                        carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
-                    })
-                }),
-            Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped)
-            | Err(RootAccessRefusal::Busy(_)) => false,
-            Err(refusal) => super::anonymous::broken_root("a first-touch observation", refusal),
+        mem_untouched_page_permits(&mem, page, access)
+    }
+
+    /// Exact-MM first-touch authority for a single-carrier host-owned stage-1
+    /// backend (soft AArch64): authenticates untouched root-owned pages for
+    /// host reads (`fresh_zero_chunk`) and commits high-VA first-touch backing
+    /// for host copyouts (`read(2)`, etc.).
+    pub fn single_carrier_first_touch_authority(
+        &self,
+    ) -> std::sync::Arc<dyn carrick_hal::FrameCowAuthority> {
+        std::sync::Arc::new(SingleCarrierFirstTouchAuthority {
+            mm: self.mem_view().mm_authority(),
+            page_size: self.linux_page_size(),
+        })
+    }
+}
+
+fn mem_untouched_page_permits(
+    mem: &super::MemState,
+    page: u64,
+    access: carrick_mmu_core::aarch64::LeafAccess,
+) -> bool {
+    match mem.try_first_touch_owner(page) {
+        Ok(FirstTouchOwner::Root(mapping, incarnation)) => mem
+            .root_armed_prot(&mapping, incarnation, page)
+            .is_some_and(|prot| {
+                prot.contains(match access {
+                    carrick_mmu_core::aarch64::LeafAccess::Read => LinuxProtFlags::READ,
+                    carrick_mmu_core::aarch64::LeafAccess::Write => LinuxProtFlags::WRITE,
+                    carrick_mmu_core::aarch64::LeafAccess::Execute => LinuxProtFlags::EXEC,
+                })
+            }),
+        Ok(FirstTouchOwner::Host)
+            if access == carrick_mmu_core::aarch64::LeafAccess::Read
+                && mem.venue_move_source_covers(page) =>
+        {
+            true
         }
+        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped)
+        | Err(RootAccessRefusal::Busy(_)) => false,
+        Err(refusal) => super::anonymous::broken_root("a first-touch observation", refusal),
+    }
+}
+
+struct SingleCarrierFirstTouchAuthority {
+    mm: std::sync::Arc<super::super::DispatchMmAuthority>,
+    page_size: u64,
+}
+
+impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
+    fn quiesce(
+        &self,
+    ) -> Result<
+        Box<dyn carrick_hal::FrameCowQuiesce>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-carrier first-touch authority has no frame-COW quiesce",
+        )))
+    }
+
+    fn reserve(
+        &self,
+        _frames: usize,
+        _mappings: usize,
+        _replaces: usize,
+    ) -> Result<
+        carrick_hal::FrameInventoryReservation,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-carrier first-touch authority has no frame-COW inventory",
+        )))
+    }
+
+    fn apply(
+        &self,
+        _commit: carrick_hal::FrameInventoryCommit<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-carrier first-touch authority has no frame-COW inventory",
+        )))
+    }
+
+    fn mapping_is_live(
+        &self,
+        _mapping: carrick_core_abi::MappingId,
+        _frame: carrick_hal::FrameId,
+        _gpa: carrick_guest_mem::Gpa,
+        _length: carrick_hal::FrameLength,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-carrier first-touch authority has no frame-COW inventory",
+        )))
+    }
+
+    fn frame_mapping_count(
+        &self,
+        _frame: carrick_hal::FrameId,
+    ) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-carrier first-touch authority has no frame-COW inventory",
+        )))
+    }
+
+    fn host_untouched_page_permits(
+        &self,
+        page: u64,
+        access: carrick_mmu_core::aarch64::LeafAccess,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let page = page_floor(page, self.page_size);
+        let mem = self.mm.lock();
+        Ok(mem_untouched_page_permits(&mem, page, access))
+    }
+
+    fn commit_host_first_touch(
+        &self,
+        address: u64,
+        protect: &mut dyn FnMut(u64, u64) -> Result<(), String>,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let page = page_floor(address, self.page_size);
+        let Some(end) = page.checked_add(self.page_size) else {
+            return Ok(false);
+        };
+        let (prot, incarnation) = {
+            let mem = self.mm.lock();
+            match mem.try_first_touch_owner(page) {
+                Ok(FirstTouchOwner::Root(mapping, incarnation)) => {
+                    let Some(prot) = mem.root_armed_prot(&mapping, incarnation, page) else {
+                        return Ok(false);
+                    };
+                    (prot.bits(), incarnation)
+                }
+                Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) => return Ok(false),
+                Err(RootAccessRefusal::Busy(_)) => {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "root reservation busy during single-carrier host first touch",
+                    )));
+                }
+                Err(refusal) => super::anonymous::broken_root("a host first-touch commit", refusal),
+            }
+        };
+        protect(page, prot).map_err(std::io::Error::other)?;
+        if let Some(range) =
+            carrick_vfs::GuestMemoryRange::new(GuestVa::new(page), GuestVa::new(end))
+        {
+            let mut mem = self.mm.lock();
+            mem.resident
+                .insert(range, super::fault::ResidencyOwner::Root(incarnation));
+            mem.resident_fault_ranges.disarm(range);
+        }
+        Ok(true)
     }
 }
 

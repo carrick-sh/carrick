@@ -1132,6 +1132,9 @@ where
         executor,
     )
     .map_err(|e| format!("SoftAarch64Vmm bring-up: {e}"))?;
+    engine
+        .vm_mut()
+        .set_frame_cow_authority(dispatcher.single_carrier_first_touch_authority());
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)
         .map_err(|e| format!("stamp identity page: {e}"))?;

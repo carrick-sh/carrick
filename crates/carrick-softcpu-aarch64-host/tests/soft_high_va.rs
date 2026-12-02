@@ -80,6 +80,7 @@ enum GuestOp {
         nr: u64,
         args: [u64; 6],
         expect: Option<u64>,
+        save_slot: Option<usize>,
     },
     /// Store `val` at `va` using a real guest `str x2, [x1]` instruction
     /// (exercises stage-1 translation, EL0 first-touch fault, and stage-2 write).
@@ -87,9 +88,6 @@ enum GuestOp {
     /// Load from `va` using a real guest `ldr x3, [x1]` instruction and assert
     /// the loaded 64-bit word equals `expect`.
     Load { va: u64, expect: u64 },
-    /// Save the previous syscall's return value (`x0`) into `slot` (0..4).
-    /// Also asserts it is non-error (`(x0 as i64) >= 0`).
-    SaveRet { slot: usize },
     /// Load from `saved[slot] + offset` and assert it equals `expect`.
     LoadSaved { slot: usize, offset: u64, expect: u64 },
     /// Call `mremap(src, old_len, new_len, flags, saved[dst_slot])` and assert
@@ -115,7 +113,6 @@ fn op_word(op: GuestOp) -> u32 {
         | GuestOp::ReadPipe { .. } => A64_SVC_0,
         GuestOp::Store { .. } => A64_STR_X2_X1,
         GuestOp::Load { .. } | GuestOp::LoadSaved { .. } => A64_LDR_X3_X1,
-        GuestOp::SaveRet { .. } => A64_NOP,
     }
 }
 
@@ -126,12 +123,14 @@ struct StepExecutor {
     saved: [u64; 4],
     next_seq: u64,
     pending_check: Option<PendingCheck>,
+    last_step_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
 enum PendingCheck {
     SyscallRet(u64),
     SyscallRetSaved(usize),
+    SaveRetSlot(usize),
     LoadWord(u64),
 }
 
@@ -255,6 +254,16 @@ impl StepExecutor {
                         ));
                     }
                 }
+                PendingCheck::SaveRetSlot(slot) => {
+                    let got = rx(cpu, 0);
+                    if (got as i64) < 0 {
+                        return Err(format!(
+                            "step {step_index}: syscall returned error {}",
+                            got as i64
+                        ));
+                    }
+                    self.saved[slot] = got;
+                }
             }
         }
 
@@ -262,10 +271,17 @@ impl StepExecutor {
             return Err(format!("unexpected user PC {:#x} (step {step_index})", cpu.pc.0));
         };
         match op {
-            GuestOp::Syscall { nr, args, expect } => {
+            GuestOp::Syscall {
+                nr,
+                args,
+                expect,
+                save_slot,
+            } => {
                 Self::set_call(cpu, nr, args);
                 if let Some(expected) = expect {
                     self.pending_check = Some(PendingCheck::SyscallRet(expected));
+                } else if let Some(slot) = save_slot {
+                    self.pending_check = Some(PendingCheck::SaveRetSlot(slot));
                 }
             }
             GuestOp::Store { va, val } => {
@@ -275,16 +291,6 @@ impl StepExecutor {
             GuestOp::Load { va, expect } => {
                 wx(cpu, 1, va);
                 self.pending_check = Some(PendingCheck::LoadWord(expect));
-            }
-            GuestOp::SaveRet { slot } => {
-                let got = rx(cpu, 0);
-                if (got as i64) < 0 {
-                    return Err(format!(
-                        "step {step_index}: SaveRet saw error {}",
-                        got as i64
-                    ));
-                }
-                self.saved[slot] = got;
             }
             GuestOp::LoadSaved {
                 slot,
@@ -387,28 +393,26 @@ impl ExecuteBlock for StepExecutor {
 
 impl StepExecutor {
     fn step_user_pc_checked(&mut self, cpu: &mut CpuState) -> Result<(), String> {
-        // When a Load or Store takes a first-touch fault, the soft CPU returns
-        // to the SAME PC via ERET. Detect that by checking whether the current
-        // step is a Load/Store whose `pending_check` is already set for it.
         let step_index = ((cpu.pc.0 - CODE_VA) / 4) as usize;
-        if let Some(&op) = self.ops.get(step_index) {
-            match (op, self.pending_check) {
-                (GuestOp::Load { va, .. }, Some(PendingCheck::LoadWord(_))) => {
-                    wx(cpu, 1, va);
-                    return Ok(());
+        if self.last_step_index == Some(step_index) {
+            // Fault retry at the exact same PC: re-establish address/value
+            // registers without consuming `pending_check`.
+            if let Some(&op) = self.ops.get(step_index) {
+                match op {
+                    GuestOp::Load { va, .. } => wx(cpu, 1, va),
+                    GuestOp::LoadSaved { slot, offset, .. } => {
+                        wx(cpu, 1, self.saved[slot] + offset);
+                    }
+                    GuestOp::Store { va, val } => {
+                        wx(cpu, 1, va);
+                        wx(cpu, 2, val);
+                    }
+                    _ => {}
                 }
-                (GuestOp::LoadSaved { slot, offset, .. }, Some(PendingCheck::LoadWord(_))) => {
-                    wx(cpu, 1, self.saved[slot] + offset);
-                    return Ok(());
-                }
-                (GuestOp::Store { va, val }, None) => {
-                    wx(cpu, 1, va);
-                    wx(cpu, 2, val);
-                    return Ok(());
-                }
-                _ => {}
             }
+            return Ok(());
         }
+        self.last_step_index = Some(step_index);
         self.step_user_pc(cpu)
     }
 }
@@ -432,6 +436,7 @@ impl SpawnExecutor for StepExecutor {
             saved: [0; 4],
             next_seq: 1,
             pending_check: None,
+            last_step_index: None,
         })
     }
 }
@@ -487,6 +492,7 @@ fn run_ops(name: &str, ops: Vec<GuestOp>) -> Result<SoftProcessRun<StepExecutor>
         saved: [0; 4],
         next_seq: 1,
         pending_check: None,
+        last_step_index: None,
     };
     let config = SoftSingleProcessConfig::new(&elf, name);
     let mb = Arc::clone(&mailbox_slot);
@@ -516,6 +522,15 @@ fn run_ops(name: &str, ops: Vec<GuestOp>) -> Result<SoftProcessRun<StepExecutor>
     })
 }
 
+fn syscall(nr: u64, args: [u64; 6], expect: Option<u64>) -> GuestOp {
+    GuestOp::Syscall {
+        nr,
+        args,
+        expect,
+        save_slot: None,
+    }
+}
+
 /// #3294 witness: a high-hint (> 1 TiB) private anonymous RW mapping, a
 /// `PROT_NONE` reservation committed by `mprotect(PROT_RW)`, a `PROT_NONE`
 /// round-trip preserving bytes, and `write(1, high_va, 8)` reading through
@@ -530,11 +545,11 @@ fn soft_high_va_rw_reserve_mprotect_and_stdout_write() {
 
     let ops = vec![
         // 1. High-hint RW private anonymous mmap.
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT_RW, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT_RW),
-        },
+        syscall(
+            NR_MMAP,
+            [HINT_RW, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT_RW),
+        ),
         GuestOp::Store {
             va: HINT_RW,
             val: VAL_A,
@@ -544,15 +559,11 @@ fn soft_high_va_rw_reserve_mprotect_and_stdout_write() {
             expect: VAL_A,
         },
         // Host syscall read from soft high-VA alias.
-        GuestOp::Syscall {
-            nr: NR_WRITE,
-            args: [1, HINT_RW, 8, 0, 0, 0],
-            expect: Some(8),
-        },
+        syscall(NR_WRITE, [1, HINT_RW, 8, 0, 0, 0], Some(8)),
         // 2. High-hint PROT_NONE reservation committed by mprotect(PROT_RW).
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [
+        syscall(
+            NR_MMAP,
+            [
                 HINT_RES,
                 0x2000,
                 PROT_NONE,
@@ -560,42 +571,22 @@ fn soft_high_va_rw_reserve_mprotect_and_stdout_write() {
                 !0,
                 0,
             ],
-            expect: Some(HINT_RES),
-        },
-        GuestOp::Syscall {
-            nr: NR_MPROTECT,
-            args: [HINT_RES, 0x1000, PROT_RW, 0, 0, 0],
-            expect: Some(0),
-        },
+            Some(HINT_RES),
+        ),
+        syscall(NR_MPROTECT, [HINT_RES, 0x1000, PROT_RW, 0, 0, 0], Some(0)),
         GuestOp::Store {
             va: HINT_RES,
             val: VAL_B,
         },
         // PROT_NONE -> PROT_RW round-trip preserves bytes.
-        GuestOp::Syscall {
-            nr: NR_MPROTECT,
-            args: [HINT_RES, 0x1000, PROT_NONE, 0, 0, 0],
-            expect: Some(0),
-        },
-        GuestOp::Syscall {
-            nr: NR_MPROTECT,
-            args: [HINT_RES, 0x1000, PROT_RW, 0, 0, 0],
-            expect: Some(0),
-        },
+        syscall(NR_MPROTECT, [HINT_RES, 0x1000, PROT_NONE, 0, 0, 0], Some(0)),
+        syscall(NR_MPROTECT, [HINT_RES, 0x1000, PROT_RW, 0, 0, 0], Some(0)),
         GuestOp::Load {
             va: HINT_RES,
             expect: VAL_B,
         },
-        GuestOp::Syscall {
-            nr: NR_WRITE,
-            args: [1, HINT_RES, 8, 0, 0, 0],
-            expect: Some(8),
-        },
-        GuestOp::Syscall {
-            nr: NR_EXIT_GROUP,
-            args: [0; 6],
-            expect: None,
-        },
+        syscall(NR_WRITE, [1, HINT_RES, 8, 0, 0, 0], Some(8)),
+        syscall(NR_EXIT_GROUP, [0; 6], None),
     ];
 
     let run = run_ops("/soft-high-va-rw", ops)
@@ -613,7 +604,8 @@ fn soft_high_va_rw_reserve_mprotect_and_stdout_write() {
 }
 
 /// #3294 witness: `MADV_DONTNEED`, `MAP_FIXED` over a written high page, and
-/// `munmap` all produce fresh zero on next touch.
+/// `munmap` all produce fresh zero on next touch and reclaim soft stage-2
+/// alias backing (zero leaked aliases after unmap).
 #[test]
 fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
     let _guard = lock_soft_carrier_test();
@@ -623,21 +615,17 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
     const SENTINEL_3: u64 = 0x9999_9999_aaaa_aaaa;
 
     let ops = vec![
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT),
-        },
+        syscall(
+            NR_MMAP,
+            [HINT, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT),
+        ),
         GuestOp::Store {
             va: HINT,
             val: SENTINEL_1,
         },
         // MADV_DONTNEED -> next load must see zero.
-        GuestOp::Syscall {
-            nr: NR_MADVISE,
-            args: [HINT, 0x1000, MADV_DONTNEED, 0, 0, 0],
-            expect: Some(0),
-        },
+        syscall(NR_MADVISE, [HINT, 0x1000, MADV_DONTNEED, 0, 0, 0], Some(0)),
         GuestOp::Load {
             va: HINT,
             expect: 0,
@@ -647,9 +635,9 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
             va: HINT,
             val: SENTINEL_2,
         },
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [
+        syscall(
+            NR_MMAP,
+            [
                 HINT,
                 0x1000,
                 PROT_RW,
@@ -657,8 +645,8 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
                 !0,
                 0,
             ],
-            expect: Some(HINT),
-        },
+            Some(HINT),
+        ),
         GuestOp::Load {
             va: HINT,
             expect: 0,
@@ -668,30 +656,18 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
             va: HINT,
             val: SENTINEL_3,
         },
-        GuestOp::Syscall {
-            nr: NR_MUNMAP,
-            args: [HINT, 0x1000, 0, 0, 0, 0],
-            expect: Some(0),
-        },
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT),
-        },
+        syscall(NR_MUNMAP, [HINT, 0x1000, 0, 0, 0, 0], Some(0)),
+        syscall(
+            NR_MMAP,
+            [HINT, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT),
+        ),
         GuestOp::Load {
             va: HINT,
             expect: 0,
         },
-        GuestOp::Syscall {
-            nr: NR_MUNMAP,
-            args: [HINT, 0x1000, 0, 0, 0, 0],
-            expect: Some(0),
-        },
-        GuestOp::Syscall {
-            nr: NR_EXIT_GROUP,
-            args: [0; 6],
-            expect: None,
-        },
+        syscall(NR_MUNMAP, [HINT, 0x1000, 0, 0, 0, 0], Some(0)),
+        syscall(NR_EXIT_GROUP, [0; 6], None),
     ];
 
     let run = run_ops("/soft-high-va-lifecycle", ops)
@@ -702,11 +678,17 @@ fn soft_high_va_dontneed_map_fixed_and_munmap_reclaim_backing() {
         run.terminating_fault
     );
     assert!(run.terminating_fault.is_none());
+    assert_eq!(
+        run.engine.backend().live_host_alias_count(),
+        0,
+        "munmap must retire soft stage-2 alias backing with zero leaked windows"
+    );
 }
 
 /// #3294 witness: `mremap` of a partially touched 2-page high-VA root mapping
 /// with `MREMAP_DONTUNMAP` and `MREMAP_FIXED` preserves touched page 0, copies
-/// untouched page 1 as zero, and leaves the `MREMAP_DONTUNMAP` source zeroed.
+/// untouched page 1 as zero, leaves the `MREMAP_DONTUNMAP` source zeroed, and
+/// reclaims the source's soft stage-2 alias on move.
 #[test]
 fn soft_high_va_mremap_partial_touched_and_dontunmap() {
     let _guard = lock_soft_carrier_test();
@@ -716,11 +698,11 @@ fn soft_high_va_mremap_partial_touched_and_dontunmap() {
 
     let ops = vec![
         // Map 2 pages at high hint; write ONLY page 0, leave page 1 untouched.
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT, 0x2000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT),
-        },
+        syscall(
+            NR_MMAP,
+            [HINT, 0x2000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT),
+        ),
         GuestOp::Store {
             va: HINT,
             val: VAL_1,
@@ -730,8 +712,8 @@ fn soft_high_va_mremap_partial_touched_and_dontunmap() {
             nr: NR_MREMAP,
             args: [HINT, 0x2000, 0x2000, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, 0, 0],
             expect: None,
+            save_slot: Some(0),
         },
-        GuestOp::SaveRet { slot: 0 },
         GuestOp::LoadSaved {
             slot: 0,
             offset: 0,
@@ -769,11 +751,7 @@ fn soft_high_va_mremap_partial_touched_and_dontunmap() {
             offset: 0x1000,
             expect: 0,
         },
-        GuestOp::Syscall {
-            nr: NR_EXIT_GROUP,
-            args: [0; 6],
-            expect: None,
-        },
+        syscall(NR_EXIT_GROUP, [0; 6], None),
     ];
 
     let run = run_ops("/soft-high-va-mremap", ops)
@@ -784,6 +762,11 @@ fn soft_high_va_mremap_partial_touched_and_dontunmap() {
         run.terminating_fault
     );
     assert!(run.terminating_fault.is_none());
+    assert_eq!(
+        run.engine.backend().live_host_alias_count(),
+        0,
+        "mremap move out of high VA must retire source stage-2 alias backing"
+    );
 }
 
 /// #3294 witness: host syscalls (`write` / `read` through a pipe) reading from
@@ -798,21 +781,17 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
     const VAL: u64 = 0xabcd_ef01_2345_6789;
 
     let ops = vec![
-        GuestOp::Syscall {
-            nr: NR_PIPE2,
-            args: [DATA_VA, 0, 0, 0, 0, 0],
-            expect: Some(0),
-        },
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT_SRC, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT_SRC),
-        },
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [HINT_DST, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
-            expect: Some(HINT_DST),
-        },
+        syscall(NR_PIPE2, [DATA_VA, 0, 0, 0, 0, 0], Some(0)),
+        syscall(
+            NR_MMAP,
+            [HINT_SRC, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT_SRC),
+        ),
+        syscall(
+            NR_MMAP,
+            [HINT_DST, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            Some(HINT_DST),
+        ),
         // write(pipe_w, UNTOUCHED HINT_SRC, 8) -> writes 8 zero bytes.
         GuestOp::WritePipe {
             buf: HINT_SRC,
@@ -839,9 +818,9 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
             len: 8,
             expect: 8,
         },
-        GuestOp::Syscall {
-            nr: NR_MMAP,
-            args: [
+        syscall(
+            NR_MMAP,
+            [
                 HINT_DST2,
                 0x1000,
                 PROT_RW,
@@ -849,8 +828,8 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
                 !0,
                 0,
             ],
-            expect: Some(HINT_DST2),
-        },
+            Some(HINT_DST2),
+        ),
         GuestOp::ReadPipe {
             buf: HINT_DST2,
             len: 8,
@@ -860,11 +839,7 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
             va: HINT_DST2,
             expect: VAL,
         },
-        GuestOp::Syscall {
-            nr: NR_EXIT_GROUP,
-            args: [0; 6],
-            expect: None,
-        },
+        syscall(NR_EXIT_GROUP, [0; 6], None),
     ];
 
     let run = run_ops("/soft-high-va-pipe", ops)
