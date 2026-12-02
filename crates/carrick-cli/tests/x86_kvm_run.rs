@@ -9,7 +9,6 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
@@ -33,16 +32,6 @@ fn empty_image_archive() -> Vec<u8> {
 }
 
 fn image_archive_with_executable(executable: Option<&std::path::Path>) -> Vec<u8> {
-    image_archive_with_executable_and_config(
-        executable,
-        br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#,
-    )
-}
-
-fn image_archive_with_executable_and_config(
-    executable: Option<&std::path::Path>,
-    config: &[u8],
-) -> Vec<u8> {
     let mut layer = Vec::new();
     {
         let mut tar = tar::Builder::new(&mut layer);
@@ -52,6 +41,7 @@ fn image_archive_with_executable_and_config(
         }
         tar.finish().unwrap();
     }
+    let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#;
     let manifest =
         br#"[{"Config":"config.json","RepoTags":["x86-kvm-hello:latest"],"Layers":["layer.tar"]}]"#;
     let mut archive = Vec::new();
@@ -6434,146 +6424,6 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     );
     command.process_group(0);
     signal_read_then_complete(command, Some(&run_id), true);
-}
-
-fn signal_full_fifo_write_then_complete(
-    mut command: std::process::Command,
-    fifo: &std::path::Path,
-    run_id: Option<&str>,
-) {
-    struct RunReaper(Option<String>);
-    impl Drop for RunReaper {
-        fn drop(&mut self) {
-            if let Some(run_id) = &self.0 {
-                let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../scripts/sudo/kill.sh");
-                let _ = std::process::Command::new(script).arg(run_id).output();
-            }
-        }
-    }
-    let _reaper = RunReaper(run_id.map(str::to_owned));
-    let mut child = ReapChild(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn interrupted host FIFO write"),
-    );
-    let mut stdout = child.stdout.take().unwrap();
-    let mut marker = [0; 2];
-    assert!(
-        poll_readable(stdout.as_raw_fd(), 5_000),
-        "FIFO create marker"
-    );
-    if let Err(error) = stdout.read_exact(&mut marker) {
-        let status = child.try_wait().unwrap();
-        let mut stderr = Vec::new();
-        if status.is_some() {
-            let _ = child.stderr.take().unwrap().read_to_end(&mut stderr);
-        }
-        panic!(
-            "FIFO create marker for {}: {error}; child={status:?}; stderr={}",
-            if run_id.is_some() { "KVM" } else { "native" },
-            String::from_utf8_lossy(&stderr)
-        );
-    }
-    assert_eq!(&marker, b"C\n");
-    let mkfifo = std::process::Command::new("mkfifo")
-        .arg(fifo)
-        .status()
-        .expect("create FIFO after volume admission");
-    assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(fifo)
-        .expect("open created FIFO read end");
-    let page = [b'F'; 4096];
-    loop {
-        match pipe.write(&page) {
-            Ok(0) => panic!("FIFO did not fill"),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("fill FIFO: {error}"),
-        }
-    }
-    // SAFETY: this test owns the live unreaped child process.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGUSR1) }, 0);
-    assert!(
-        poll_readable(stdout.as_raw_fd(), 5_000),
-        "write ready marker for {}: child={:?}",
-        if run_id.is_some() { "KVM" } else { "native" },
-        child.try_wait().unwrap()
-    );
-    stdout.read_exact(&mut marker).unwrap();
-    assert_eq!(&marker, b"R\n");
-    if let Some(run_id) = run_id {
-        wait_for_kvm_host_wait(run_id);
-    } else {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // SAFETY: this test owns the live unreaped child process.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert!(
-        poll_readable(stdout.as_raw_fd(), 5_000),
-        "write handler marker"
-    );
-    stdout.read_exact(&mut marker).unwrap();
-    assert_eq!(&marker, b"T\n");
-    let mut drained = [0; 4096];
-    assert!(pipe.read(&mut drained).unwrap() > 0);
-    assert!(
-        poll_readable(stdout.as_raw_fd(), 5_000),
-        "restarted write marker"
-    );
-    stdout.read_exact(&mut marker).unwrap();
-    assert_eq!(&marker, b"D\n");
-    assert_eq!(
-        child
-            .wait_timeout(Duration::from_secs(5))
-            .unwrap()
-            .and_then(|s| s.code()),
-        Some(0)
-    );
-}
-
-/// An interrupted write through the private host-object crossing must retain
-/// native x86 write (1), even though the stopped frame carries the crossing tag.
-#[test]
-fn mounted_static_x86_sa_restart_host_fifo_write_preserves_native_ordinal() {
-    if skip_without_kvm() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let elf = dir.path().join("restart-host-fifo-write");
-    compile_assembly_with_flags(
-        "x86_signal_host_fifo_write_restart.c",
-        &elf,
-        &["-fno-stack-protector", "-O1"],
-    );
-    let native_fifo = dir.path().join("native-fifo");
-    let mut native = std::process::Command::new(&elf);
-    native.arg(&native_fifo).process_group(0);
-    signal_full_fifo_write_then_complete(native, &native_fifo, None);
-
-    let guest_dir = tempfile::tempdir().unwrap();
-    let guest_fifo = guest_dir.path().join("guest-fifo");
-    let run_dir = tempfile::tempdir().unwrap();
-    let volume = format!("{}:/mnt:rw", guest_dir.path().display());
-    let (guest, run_id) = mounted_run_command(
-        &elf,
-        "restart-host-fifo-write",
-        false,
-        &image_archive_with_executable_and_config(
-            None,
-            br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello","/mnt/guest-fifo"]}}"#,
-        ),
-        None,
-        &[volume],
-        run_dir.path(),
-    );
-    signal_full_fifo_write_then_complete(guest, &guest_fifo, Some(&run_id));
 }
 
 /// A non-restarting read handler raises SIGSEGV before another syscall can

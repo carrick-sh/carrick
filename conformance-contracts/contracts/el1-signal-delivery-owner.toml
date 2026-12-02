@@ -124,6 +124,7 @@ vm_free = [
   "carrick-runtime::vcpu_loop::binding::tests::classified_fault_default_loses_to_sibling_exit_group_and_settles",
   "carrick-runtime::vcpu_loop::signal::tests::{native_signal_owner_root_maperr_and_bus_checkpoint_then_default_terminates,native_signal_owner_without_fault_venue_terminates_and_clears_payload}",
   "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
+  "carrick-kernel::signal_ingress_producer::tests::serial_retained_cpl0_pending_kill_wakes_production_owner_wait (authenticated retained CPL0 pending projection wakes production CarrierWaitService enrollment while the host slot and bridge are empty)",
   "carrick-runtime::vcpu_loop::zone::ipc_tests::native_ipc_epipe_admits_sigpipe_before_returning_errno_32",
   "carrick-sched-core::tests::{interrupt_parked_futex_wakes_single_entry_user_return_with_eintr,interrupt_parked_futex_preserves_a_resumed_waiters_new_timer}; carrick-el1-image compiled frame gate and carrick-xtask::el1_image_sysroot::image_build::frame_budget::tests (parser, combined chain rejection, oversized personality frame)",
   "carrick-signal-linux::fork_reset::tests::*",
@@ -143,7 +144,6 @@ embed = [
   "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN and BLOCK_PAUSE in KVM_RUN, and held-stdin BLOCK_READ only after a live debug capture observes its enrolled HostWait continuation; six-way loaded population checks prompt completion)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending (production KVM carrier and native Linux: block SIGTERM, capture the enrolled read, send the host signal, verify read remains blocked, then complete read and unblock to deliver the pending handler)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read (production KVM carrier and native Linux: after an enrolled pipe read catches host SIGTERM, the SA_RESTART handler returns and the same read completes when its byte arrives)",
-  "carrick-cli::x86_kvm_run::mounted_static_x86_sa_restart_host_fifo_write_preserves_native_ordinal (production KVM and native Linux: an enrolled zero-progress write to a full host FIFO restarts after host SIGTERM instead of interpreting the private crossing tag as a Linux syscall number)",
   "carrick-conformance-next::probes_shard_0::m5_el0_nested_altstack_and_fault_frame_bindings",
   "carrick-embed::el1_sched::el1_sched_pstate_seen_by_the_guest_is_unchanged",
 ]

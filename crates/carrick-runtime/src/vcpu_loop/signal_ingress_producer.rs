@@ -27,13 +27,6 @@ pub(crate) fn cpl0_host_ingress_target(
         retained_ring_owner_control(owner),
         loaded_generation,
     );
-    context.thread().set_retained_native_pending_mirror(
-        target
-            .as_ref()
-            .map_or(carrick_el1_abi::PendingSignals(0), |_| {
-                owner.control().pending().load()
-            }),
-    );
     if target.is_some() {
         // The native guest updates retained control while it runs. The host
         // wait service samples this separate arena slot; copy eligibility at
