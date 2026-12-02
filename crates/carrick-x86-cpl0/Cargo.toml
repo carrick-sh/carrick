@@ -12,6 +12,7 @@ test-support = ["carrick-core/test-support", "carrick-el1/test-support"]
 carrick-abi = { path = "../carrick-abi" }
 carrick-core-abi = { path = "../carrick-core-abi" }
 carrick-sched-core = { path = "../carrick-sched-core" }
+carrick-signal-core = { path = "../carrick-signal-core" }
 carrick-el1 = { path = "../carrick-el1" }
 carrick-el1-linux = { path = "../carrick-el1-linux" }
 carrick-el1-abi = { path = "../carrick-el1-abi" }
