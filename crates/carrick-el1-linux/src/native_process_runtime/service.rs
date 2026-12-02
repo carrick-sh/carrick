@@ -4446,11 +4446,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Err(NativeFailure::Stale);
         }
         let mut member = old_member.clone();
+        let new_control_custody = if !core::ptr::eq(row.native().resources().control, self.control)
+        {
+            Some(
+                carrick_core::lifecycle::MemberControlCustody::retain(self.control)
+                    .map_err(|_| NativeFailure::Stale)?,
+            )
+        } else {
+            None
+        };
 
         // All lookups and equality checks are complete.  The closed gate and
         // exact OnCpu ownership make the following stores one non-refusing
         // publication sequence.
         let resources = row.native_mut().resources_mut();
+        let old_control_custody = new_control_custody
+            .map(|custody| core::mem::replace(&mut resources._control_custody, custody));
+        resources.record = self.record;
+        resources.control = self.control;
+        resources.execution_generation = next_generation;
         resources.mm = successor.mm.clone();
         resources.address = successor.address;
         resources.interrupted_child_waits.clear();
@@ -4535,6 +4549,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         self.calling_tid = validated.leader_tid;
         self.caller_address = successor.address;
         self.words = successor.words;
+        drop(graph);
+        drop(state);
+        drop(old_control_custody);
         Ok(effects)
     }
 
@@ -4552,27 +4569,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let old_key = *state.records.get(&record_key).ok_or(NativeFailure::Stale)?;
         let old_member = state.members.get(&old_key).ok_or(NativeFailure::Stale)?;
         if old_member.process != self.key || old_member.record != self.record {
-            return Err(NativeFailure::Stale);
-        }
-        let next_generation = old_key
-            .task
-            .issued()
-            .and_then(|issued| issued.generation.raw().checked_add(1))
-            .filter(|generation| *generation != 0)
-            .map(carrick_core_abi::SnapshotGeneration::from_raw)
-            .ok_or(NativeFailure::Exhausted)?;
-        let new_key = NativeExecutionKey {
-            carrier: old_key.carrier,
-            task: NativeThreadIdentity::Issued(IssuedExecution {
-                id: self.key.id,
-                generation: next_generation,
-            }),
-            thread_generation: old_key.thread_generation,
-            mm: address.mm.raw().get(),
-            root: address.root.address().raw(),
-            address_generation: address.generation.raw().get(),
-        };
-        if old_key != new_key && state.members.contains_key(&new_key) {
             return Err(NativeFailure::Stale);
         }
         let (old_group, keys) = state
@@ -4593,6 +4589,38 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .task(self.key)
             .map_err(|_| NativeFailure::Stale)?;
         let resources = row.native().resources();
+        // A cloned non-leader may hold an earlier (or unissued) generation
+        // than the thread-group leader it is promoting into; advance
+        // monotonically from the process's highest issued generation (#3435).
+        let current_generation =
+            old_key
+                .task
+                .issued()
+                .map_or(resources.execution_generation.raw(), |issued| {
+                    issued
+                        .generation
+                        .raw()
+                        .max(resources.execution_generation.raw())
+                });
+        let next_generation = current_generation
+            .checked_add(1)
+            .filter(|generation| *generation != 0)
+            .map(carrick_core_abi::SnapshotGeneration::from_raw)
+            .ok_or(NativeFailure::Exhausted)?;
+        let new_key = NativeExecutionKey {
+            carrier: old_key.carrier,
+            task: NativeThreadIdentity::Issued(IssuedExecution {
+                id: self.key.id,
+                generation: next_generation,
+            }),
+            thread_generation: old_key.thread_generation,
+            mm: address.mm.raw().get(),
+            root: address.root.address().raw(),
+            address_generation: address.generation.raw().get(),
+        };
+        if old_key != new_key && state.members.contains_key(&new_key) {
+            return Err(NativeFailure::Stale);
+        }
         if resources.members.len() != 1
             || resources.members[0].record != self.record
             || resources.address != self.caller_address
@@ -4765,6 +4793,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
         };
+        // Fold any exact host-retirement receipts published by drained
+        // siblings under the graph lock before validating sole membership
+        // (#3435).
+        if let Some(registry) = self.runtime.registry.get() {
+            registry.fold_host_receipts(self.runtime, self.key);
+        }
         let validated = match self.validate_exec_successor(expected_address) {
             Ok(validated) => validated,
             Err(error) => {

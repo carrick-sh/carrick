@@ -6067,6 +6067,9 @@ fn non_leader_exec_adopts_after_leader_drain_for<
         .switch_in_full(resume_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     assert_eq!(selected.record, sibling.record.id);
+    if fixture.zone.installed_space(resume_slot) != 1 {
+        fixture.zone.install_space(resume_slot, 1).unwrap();
+    }
     let resumed_source = BornInZoneSource {
         zone: fixture.zone,
         slot: resume_slot,
