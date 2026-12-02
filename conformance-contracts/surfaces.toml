@@ -1130,6 +1130,7 @@ surfaces = [
   { path = "crates/carrick-personality-linux/tests/x86_wave2/dispatch.rs", contract = "kernel.el1.files" },
   { path = "crates/carrick-personality-linux/tests/x86_wave2/dispatch.rs", contract = "kernel.el1.inotify" },
   { path = "crates/carrick-personality-linux/tests/x86_wave2/lifecycle.rs", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-runtime/src/carrier.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-runtime/src/carrier.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-runtime/src/deadline_driver.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-runtime/src/el1_census.rs", contract = "diagnostics.syscall-refusal" },
@@ -1146,6 +1147,7 @@ surfaces = [
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.el1.gic" },
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.el1.signal-delivery-owner" },
   # Fixture-only injection ownership for executor activation and rollback tests.
+  { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.fs.directory-copyout" },
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "kernel.mm.syscall-code-write" },
@@ -1564,6 +1566,7 @@ surfaces = [
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.el1.guest-run-queue" },
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.el1.guest-scheduler" },
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.el1.stage1-publication" },
+  { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.transport.exit-overhead" },
   { path = "crates/carrick-vmm-hvf/src/trap.rs", contract = "kernel.vcpu.kick-el0-boundary" },
@@ -1645,6 +1648,7 @@ surfaces = [
   { path = "crates/carrick-vmm-hvf/src/trap/vcpu_topology.rs", contract = "kernel.vcpu.vm-lifetime" },
   { path = "crates/carrick-vmm-hvf/src/vcpu_kick.rs", contract = "kernel.timer.delivery-gate" },
   { path = "crates/carrick-vmm-hvf/tests/support/shutdown_kick.rs", contract = "kernel.vcpu.shutdown-entry" },
+  { path = "crates/carrick-vmm-hvf/tests/trap_engine_hvf.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-vmm-hvf/tests/trap_engine_hvf.rs", contract = "kernel.vcpu.shutdown-entry" },
   # Build-time CPL0 image budget reader for the image recipe below and its test (#3005); no guest-visible behaviour.
   { path = "crates/carrick-vmm-kvm/cpl0_budget.rs", contracts = [] },
