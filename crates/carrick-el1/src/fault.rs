@@ -1398,7 +1398,9 @@ impl FaultVerdict {
             Self::CowSupplyUnselected(Some(step)) => Some(step.refusal(outcome)),
             Self::CowSupplyUnselected(None) => Some(Refusal::Broken(Broken::FaultSupplyUnselected)),
             Self::EditorBusy | Self::RootBusy => Some(not_now_or(Broken::FaultSupplyNoWaitSource)),
-            Self::ProtectionForwarded => Some(Refusal::Rerun),
+            Self::ProtectionForwarded => {
+                Some(Refusal::Guest(GuestRefusal::Fault(SegvCause::Access)))
+            }
             Self::RootUnavailable => Some(Refusal::Broken(Broken::FaultSupplyRootRefused)),
             Self::WindowRefused | Self::BackingWindowRefused(_) | Self::PreparedCommitRefused => {
                 Some(Refusal::Broken(Broken::FaultSupplyWindow))
@@ -1421,12 +1423,12 @@ impl FaultVerdict {
                 ) => Refusal::Broken(Broken::FaultSupplyWindow),
                 None => Refusal::Broken(Broken::FaultSupplyUnselected),
             }),
+            Self::NoTask | Self::NoMm | Self::NoSpace => {
+                Some(Refusal::Broken(Broken::FaultSupplyNoRoots))
+            }
             Self::Undecided
             | Self::Selected
             | Self::NotTranslation
-            | Self::NoTask
-            | Self::NoMm
-            | Self::NoSpace
             | Self::RootDeclined
             | Self::RootUnmapped
             | Self::WindowHole
@@ -1712,12 +1714,9 @@ where
     Context: Copy + Send + Sync + zerocopy::FromZeros,
 {
     use crate::memory::SettlementProbe;
-    let unavailable = || {
-        owner.outcome.set(OwnerFaultSupplyOutcome::Unavailable);
-        Action::Forward
-    };
+    use carrick_core_abi::service::refusal::BrokenReason;
     let (Some(ring), Some(roots), Some(task)) = (owner.settlement, roots, current_task) else {
-        return unavailable();
+        fault_supply_broken(BrokenReason::FaultSupplyNoRoots)
     };
     let mm_key = task.mm.key.load(Ordering::Acquire);
     let settled = supply.contend(spaces, mm_key, || {
@@ -1743,7 +1742,8 @@ where
         }
         // Parked: the contention recorded the owner wait.
         None if matches!(owner.outcome(), OwnerFaultSupplyOutcome::Wait(_)) => Action::Forward,
-        _ => unavailable(),
+        None => fault_supply_broken(BrokenReason::FaultSupplyNoWaitSource),
+        Some(false) => fault_supply_broken(BrokenReason::FaultSupplyRootRefused),
     }
 }
 
@@ -1913,17 +1913,14 @@ fn dispatch_classified_fault<
     counters.fault_taken.fetch_add(1, Ordering::Relaxed);
     if fault == FaultClass::WritePermission {
         let Some(task) = current_task else {
-            supply.note(FaultVerdict::NoTask);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::NoTask);
         };
         let mm_key = task.mm.key.load(Ordering::Acquire);
         if mm_key == 0 {
-            supply.note(FaultVerdict::NoMm);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::NoMm);
         };
         let Some(index) = spaces.find(mm_key) else {
-            supply.note(FaultVerdict::NoSpace);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::NoSpace);
         };
         if supply.owner().is_some() {
             match supply
@@ -2134,13 +2131,11 @@ fn dispatch_classified_fault<
         return Action::Forward;
     };
     let Some(task) = current_task else {
-        supply.note(FaultVerdict::NoTask);
-        return Action::Forward;
+        return apply_owner_verdict(supply, FaultVerdict::NoTask);
     };
     let mm_key = task.mm.key.load(Ordering::Acquire);
     if mm_key == 0 {
-        supply.note(FaultVerdict::NoMm);
-        return Action::Forward;
+        return apply_owner_verdict(supply, FaultVerdict::NoMm);
     }
 
     if prepared
@@ -2189,8 +2184,7 @@ fn dispatch_classified_fault<
             _ => {}
         }
         let Some(index) = spaces.find(mm_key) else {
-            supply.note(FaultVerdict::NoSpace);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::NoSpace);
         };
         let roots = prepared.as_ref().and_then(|path| path.roots);
         let Some(_editor) = supply.editor(spaces, roots, index, mm_key, slot) else {
@@ -3202,32 +3196,34 @@ mod tests {
             roots: Some(&roots),
             file_slots: None,
         });
-        let action = if x86 {
-            dispatch_x86_fault_with_prepared(
-                carrick_guest_arch::CpuId::new(0),
-                carrick_guest_arch::FaultInfo {
-                    address: carrick_guest_arch::UserVa::new(VA),
-                    access: carrick_guest_arch::Access::Write,
-                    cause: carrick_guest_arch::FaultCause::Translation,
-                },
-                &Counters::default(),
-                &task,
-                SpaceAccess::source_free(&spaces),
-                FaultSupply::Owner(&supply),
-                prepared,
-                &mut NoopCowResolver,
-            )
-        } else {
-            dispatch_fault_with_prepared(
-                &mut write_translation_fault(0, VA),
-                &Counters::default(),
-                &[task],
-                SpaceAccess::source_free(&spaces),
-                FaultSupply::Owner(&supply),
-                prepared,
-                &mut NoopCowResolver,
-            )
-        };
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if x86 {
+                dispatch_x86_fault_with_prepared(
+                    carrick_guest_arch::CpuId::new(0),
+                    carrick_guest_arch::FaultInfo {
+                        address: carrick_guest_arch::UserVa::new(VA),
+                        access: carrick_guest_arch::Access::Write,
+                        cause: carrick_guest_arch::FaultCause::Translation,
+                    },
+                    &Counters::default(),
+                    &task,
+                    SpaceAccess::source_free(&spaces),
+                    FaultSupply::Owner(&supply),
+                    prepared,
+                    &mut NoopCowResolver,
+                )
+            } else {
+                dispatch_fault_with_prepared(
+                    &mut write_translation_fault(0, VA),
+                    &Counters::default(),
+                    &[task],
+                    SpaceAccess::source_free(&spaces),
+                    FaultSupply::Owner(&supply),
+                    prepared,
+                    &mut NoopCowResolver,
+                )
+            }
+        }));
         assert_eq!(
             rings.get(),
             1,
@@ -3246,13 +3242,29 @@ mod tests {
         );
         match answer {
             SettleAnswer::Settled | SettleAnswer::Holder => {
-                assert_eq!(action, Action::Served, "the settled MM reruns the access");
+                assert_eq!(
+                    run.expect("settled MM must not panic"),
+                    Action::Served,
+                    "the settled MM reruns the access"
+                );
             }
-            // With no owner handle, contention has no release to enrol on
-            // in this VM-free fixture; it and a gone MM are unavailable.
-            SettleAnswer::Editor | SettleAnswer::Stale => {
-                assert_eq!(action, Action::Forward);
-                assert_eq!(supply.outcome(), OwnerFaultSupplyOutcome::Unavailable);
+            SettleAnswer::Editor => {
+                let panic = run.expect_err("missing wait source must break invariant");
+                let msg = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or_default();
+                assert!(msg.contains("FaultSupplyNoWaitSource"), "{msg}");
+            }
+            SettleAnswer::Stale => {
+                let panic = run.expect_err("stale settlement must break invariant");
+                let msg = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or_default();
+                assert!(msg.contains("FaultSupplyRootRefused"), "{msg}");
             }
         }
     }
@@ -5675,8 +5687,8 @@ mod tests {
     }
 
     #[test]
-    fn owner_protection_fault_allowed_by_root_reruns_instead_of_unselected_forward() {
-        let (action, _, _) = dispatch_owner_fault_for_test(
+    fn owner_protection_fault_declines_with_access_instead_of_unselected_forward_or_rerun() {
+        let (action, outcome, verdict) = dispatch_owner_fault_for_test(
             FaultClass::Protection(LeafAccess::Read),
             true,
             true,
@@ -5684,7 +5696,120 @@ mod tests {
             NoopPreparedResolver,
             NoopCowResolver,
         );
-        assert_eq!(action, Action::Served);
+        assert_eq!(action, Action::Forward);
+        assert_eq!(
+            outcome,
+            OwnerFaultSupplyOutcome::PolicyDeclined(SegvCause::Access)
+        );
+        assert_eq!(verdict, FaultVerdict::ProtectionForwarded);
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyWindow")]
+    fn owner_prepared_commit_refused_is_a_broken_invariant() {
+        use crate::cow::test_support::{ROOT, VA};
+        use carrick_el1_abi::FrameGrantResidencyTable;
+        struct RefusingPreparedResolver;
+        impl PreparedPageResolver for RefusingPreparedResolver {
+            fn commit_prepared(
+                &mut self,
+                _ttbr0: u64,
+                _page_va: u64,
+                _expected_ipa: u64,
+                _access: LeafAccess,
+            ) -> Result<GuestPreparedCommit, GuestPreparedCommitError> {
+                Err(GuestPreparedCommitError::WrongBacking)
+            }
+            fn select_backing_window(
+                &mut self,
+                _ttbr0: u64,
+                window: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<
+                carrick_el1_abi::PortalGrantWindow,
+                carrick_mmu_core::descriptor_refusal::DescriptorRefusal,
+            > {
+                Ok(window)
+            }
+        }
+        let mm = 77;
+        let spaces = published_space(mm, ROOT);
+        let roots = admitted_root(&spaces, mm, &[(VA, 4096, 3)]);
+        let task = CurrentTask::default();
+        task.mm.key.store(mm, Ordering::Release);
+        let resident_ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<FrameGrantResidencyTable>())
+        };
+        assert!(!resident_ptr.is_null());
+        let residency = unsafe { Box::from_raw(resident_ptr.cast::<FrameGrantResidencyTable>()) };
+        assert!(
+            residency
+                .publish(carrick_el1_abi::FrameGrantResidencyIdentity {
+                    mm_key: mm,
+                    semantic_base: VA,
+                    physical_ipa: 0x5000_0000,
+                    len: 4096,
+                    mapping_id: 11,
+                    frame_id: 22,
+                    owner_generation: 33,
+                    inventory_revision: 44,
+                })
+                .is_some()
+        );
+        let portal_ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(!portal_ptr.is_null());
+        let portal = unsafe { Box::from_raw(portal_ptr.cast::<carrick_el1_abi::MmPortalSlots>()) };
+        portal.bind_carrier(NonZeroU64::MIN);
+        let supply = OwnerFaultSupply::new(&portal);
+        let mut resolver = RefusingPreparedResolver;
+        let mut cow = NoopCowResolver;
+        let _ = dispatch_classified_fault(
+            0,
+            VA,
+            FaultClass::Translation {
+                access: LeafAccess::Read,
+                grant_access: 1,
+            },
+            &Counters::default(),
+            Some(&task),
+            SpaceAccess::source_free(&spaces),
+            FaultSupply::Owner(&supply),
+            Some(PreparedFaultPath {
+                residency: &residency,
+                resolver: &mut resolver,
+                roots: Some(&*roots),
+                file_slots: None,
+            }),
+            &mut cow,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "FaultSupplyNoRoots")]
+    fn owner_missing_task_on_translation_fault_is_a_broken_invariant() {
+        let spaces = published_space(77, crate::cow::test_support::ROOT);
+        let portal_ptr = unsafe {
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(!portal_ptr.is_null());
+        let portal = unsafe { Box::from_raw(portal_ptr.cast::<carrick_el1_abi::MmPortalSlots>()) };
+        let supply = OwnerFaultSupply::new(&portal);
+        let mut cow = NoopCowResolver;
+        let _ = dispatch_classified_fault(
+            0,
+            0x2000_0000,
+            FaultClass::Translation {
+                access: LeafAccess::Read,
+                grant_access: 1,
+            },
+            &Counters::default(),
+            None,
+            SpaceAccess::source_free(&spaces),
+            FaultSupply::Owner(&supply),
+            None::<PreparedFaultPath<'_, NoopPreparedResolver>>,
+            &mut cow,
+        );
     }
 
     #[test]
