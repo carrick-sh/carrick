@@ -5745,6 +5745,9 @@ fn arm_clone_tid_output_waits_for_sibling_in_flight_grant_publication() {
             carrick_el1_abi::LifecycleHatches::ON,
         ))),
     )));
+    fixture
+        .page
+        .publish_thread_executors(carrick_el1_abi::ThreadExecutors::Siblings);
     // `VA + 4096` is reserved in the VMA tree (`VA..VA + 8192`), but its
     // Stage-1 leaf is not yet resident while sibling B's grant is in flight.
     fixture.tables.words[1536 + 1].store(0, Ordering::Relaxed);
