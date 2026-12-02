@@ -35,6 +35,7 @@ _start:
     test %rax, %rax
     js fail
 
+    mov $1024, %r13                   # bounded even if output is captured
 fill:
     mov $1, %rax
     mov %r12, %rdi
@@ -42,7 +43,11 @@ fill:
     mov $4096, %rdx
     syscall
     cmp $4096, %rax
-    je fill
+    jne 1f
+    dec %r13
+    jz fail
+    jmp fill
+1:
     cmp $-11, %rax                    # EAGAIN: host pipe is full
     jne fail
 
