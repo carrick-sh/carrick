@@ -6426,6 +6426,66 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
     signal_read_then_complete(command, Some(&run_id), true);
 }
 
+/// A non-restarting read handler raises SIGILL before another syscall can
+/// clear its interrupted-call marker. The nested SA_RESTART signal must keep
+/// the handler's RAX=-EINTR in its saved ucontext on both native Linux and KVM.
+#[test]
+fn mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("nested-fault-read");
+    compile_assembly_with_flags(
+        "x86_signal_host_term_ring.S",
+        &elf,
+        &["-DBLOCK_NESTED_FAULT_READ"],
+    );
+    let mut native = std::process::Command::new(&elf);
+    native
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (status, stdout, stderr) =
+        signal_once_ready(native, b"R\n", libc::SIGTERM, Duration::from_secs(5));
+    assert_eq!(
+        (status.and_then(|status| status.code()), stdout.as_slice()),
+        (Some(0), &b"R\nN\n"[..]),
+        "native stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let run_dir = tempfile::tempdir().unwrap();
+    let (mut command, run_id) = mounted_run_command(
+        &elf,
+        "nested-fault-read",
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        run_dir.path(),
+    );
+    command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (status, stdout, stderr) = signal_once_ready_after(
+        command,
+        b"R\n",
+        libc::SIGTERM,
+        Duration::from_secs(5),
+        || wait_for_kvm_host_wait(&run_id),
+    );
+    assert_eq!(
+        (status.and_then(|status| status.code()), stdout.as_slice()),
+        (Some(0), &b"R\nN\n"[..]),
+        "KVM run_id={run_id}; stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
 /// #3258: a signal the host sends a process whose thread stays in system
 /// calls carrick serves in ring (`getppid`) reaches it. The fixture catches
 /// SIGTERM, writes `R`, then calls `getppid` forever; the test sends SIGTERM

@@ -168,6 +168,10 @@ pub trait SignalMachine<C> {
     ) -> Option<bool> {
         None
     }
+    /// A handler that declines SA_RESTART consumes the interrupted crossing
+    /// without changing its return frame. Otherwise a nested signal could
+    /// mistake the handler's registers for the interrupted syscall's.
+    fn discard_forwarded_restart(&mut self) {}
     fn group_exit_custody(&self, task: &CurrentTask) -> SignalReturnRoute;
     /// Reflect the successfully published frame in a saved execution context.
     fn published_stack(&mut self, _sp: UserVa) {}
@@ -410,6 +414,9 @@ where
                 };
             }
             policy::Disposition::Handler(_) => {
+                if !action.flags.restart {
+                    machine.discard_forwarded_restart();
+                }
                 let restarted = if carrick_signal_core::wait::interrupted_wait(
                     carrick_signal_core::wait::RestartClass::IfSaRestart,
                     carrick_signal_core::wait::WaitProgress::Blocked,

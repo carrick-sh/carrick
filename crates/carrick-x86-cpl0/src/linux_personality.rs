@@ -516,6 +516,10 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
         Some(true)
     }
 
+    fn discard_forwarded_restart(&mut self) {
+        let _ = self.task.take_forwarded_interrupted_ordinal();
+    }
+
     fn group_exit_custody(
         &self,
         task: &CurrentTask,
