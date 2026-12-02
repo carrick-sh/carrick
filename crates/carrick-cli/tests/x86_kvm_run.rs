@@ -6104,6 +6104,9 @@ fn signal_sequence_once_ready(
     deadline: Duration,
 ) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
     let mut child = command.spawn().expect("spawn the signalled run");
+    // wait-timeout drops Child.stdin before waiting. Keep the writer alive so
+    // BLOCK_READ can be ended by the signal instead of an accidental EOF.
+    let _held_stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();

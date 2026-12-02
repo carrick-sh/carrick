@@ -12,8 +12,11 @@ pub(crate) use carrick_kernel::signal_ingress_producer::{
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) fn retained_ring_owner_control<'a>(
     owner: carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
+    loaded_generation: carrick_kernel::kernel::objects::ExecutionGeneration,
 ) -> RingOwnerControl<'a> {
-    RingOwnerControl::from_parts(owner.binding(), owner.control())
+    let mut binding = owner.binding();
+    binding.generation = carrick_el1_abi::SnapshotGeneration::from_raw(loaded_generation.raw());
+    RingOwnerControl::from_parts(binding, owner.control())
 }
 
 #[cfg(test)]
