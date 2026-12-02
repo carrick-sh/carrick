@@ -332,23 +332,35 @@ fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>, target_r
     } else {
         parent.join(stem)
     };
-    module_items_have_tests(file.items, &module_dir, parent, seen)
+    module_items_have_tests(file.items, &module_dir, parent, parent, seen)
 }
 
 fn module_items_have_tests(
     items: Vec<syn::Item>,
     module_dir: &Path,
     explicit_base: &Path,
+    source_dir: &Path,
     seen: &mut BTreeSet<PathBuf>,
 ) -> bool {
     items.into_iter().any(|item| {
+        if let syn::Item::Macro(item) = &item
+            && item
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "include")
+            && let Ok(path) = syn::parse2::<syn::LitStr>(item.mac.tokens.clone())
+        {
+            return target_tree_has_tests(&source_dir.join(path.value()), seen, true);
+        }
         let syn::Item::Mod(module) = item else {
             return false;
         };
         let module_name = module.ident.to_string();
         if let Some((_, nested)) = module.content {
             let nested_dir = module_dir.join(&module_name);
-            return module_items_have_tests(nested, &nested_dir, &nested_dir, seen);
+            return module_items_have_tests(nested, &nested_dir, &nested_dir, source_dir, seen);
         }
         let explicit = module.attrs.iter().find_map(|attr| {
             if !attr.path().is_ident("path") {
@@ -770,6 +782,7 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
             .unwrap_or_default();
         let bins: Vec<_> = targets
             .iter()
+            .filter(|target| target["test"].as_bool() != Some(false))
             .filter(|target| {
                 target["kind"]
                     .as_array()
@@ -784,6 +797,9 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
             .collect();
         let bin_paths = bins.iter().map(|(_, path)| path.clone()).collect();
         let lib_src = targets.iter().find_map(|target| {
+            if target["test"].as_bool() == Some(false) {
+                return None;
+            }
             let is_lib = target
                 .get("kind")
                 .and_then(Value::as_array)
@@ -881,16 +897,93 @@ fn cargo_test_args_in_segment<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]
     }
 }
 
+fn shell_command_segments(line: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch == '#'
+                && (index == 0
+                    || line[..index].chars().next_back().is_some_and(|prior| {
+                        prior.is_whitespace() || matches!(prior, ';' | '&' | '|')
+                    }))
+            {
+                segments.push(&line[start..index]);
+                return segments;
+            } else if matches!(ch, ';' | '&' | '|') {
+                segments.push(&line[start..index]);
+                start = index + ch.len_utf8();
+            }
+        }
+    }
+    if quote.is_none() && !escaped {
+        segments.push(&line[start..]);
+    }
+    segments
+}
+
+/// Keep quoted assignment values as one token. Splitting on whitespace would
+/// turn `NOTE='x cargo test -p demo --lib y' true` into a fake cargo command.
+fn shell_tokens(segment: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in segment.char_indices() {
+        if start.is_none() && !ch.is_whitespace() {
+            start = Some(index);
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+        } else if quote.is_none() {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch.is_whitespace()
+                && let Some(begin) = start.take()
+            {
+                tokens.push(&segment[begin..index]);
+            }
+        }
+    }
+    if quote.is_some() || escaped {
+        return Vec::new();
+    }
+    if let Some(begin) = start {
+        tokens.push(&segment[begin..]);
+    }
+    tokens
+}
+
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
     if is_lib {
         return cargo_test_covers_unit(line, package, None);
     }
-    let uncommented = line.split('#').next().unwrap_or("").trim();
-    if uncommented.is_empty() {
-        return false;
-    }
-    for segment in uncommented.split([';', '&', '|']) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
+    for segment in shell_command_segments(line) {
+        let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
@@ -968,12 +1061,8 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
 }
 
 fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool {
-    let uncommented = line.split('#').next().unwrap_or("").trim();
-    if uncommented.is_empty() {
-        return false;
-    }
-    for segment in uncommented.split([';', '&', '|']) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
+    for segment in shell_command_segments(line) {
+        let tokens = shell_tokens(segment);
         let Some(args) = cargo_test_args_in_segment(&tokens) else {
             continue;
         };
@@ -1122,13 +1211,43 @@ fn lib_exemptions(metadata: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The unsharded recipe anchors check-test-shards, and shard B is the
+/// workspace invocation used by CI. A definition alone provides no coverage.
+fn runs_workspace_units(root: &Path, justfile: &str, recipe: &str) -> bool {
+    recipe_text(root, justfile, recipe).is_some_and(|body| {
+        body.lines().any(|line| {
+            let tokens = shell_tokens(line.trim());
+            matches!(
+                tokens.as_slice(),
+                [
+                    "{{_admit}}",
+                    "{{_xtask}}",
+                    "test-batch",
+                    "_test-unit-workspace",
+                    ..
+                ] | ["just", "_test-unit-workspace", ..]
+                    | [
+                        "just",
+                        "--justfile",
+                        "{{justfile()}}",
+                        "_test-unit-workspace",
+                        ..
+                    ]
+            )
+        })
+    })
+}
+
 fn load_platform_closure(
     root: &Path,
     justfile_path: &Path,
     justfile: &str,
 ) -> Result<BTreeSet<String>, TestLanesError> {
     let mut covered = BTreeSet::new();
-    if recipe_text(root, justfile, "_test-unit-workspace").is_none() {
+    if !["test", "test-shard-b"]
+        .into_iter()
+        .all(|recipe| runs_workspace_units(root, justfile, recipe))
+    {
         return Ok(covered);
     }
     for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
