@@ -3828,6 +3828,7 @@ struct Issue2725Executor {
 #[derive(Clone, Copy)]
 enum Issue2725Mode {
     MunmapElfText,
+    MunmapCarrierWindowsAndHoles,
     ExecMmapProtNone,
     ExecMprotectProtNone,
     ExecAfterMunmapProtNone,
@@ -3946,6 +3947,144 @@ impl ExecuteBlock for Issue2725Executor {
                     }
                     // Jump back into the unmapped ELF text page 1: must fault SEGV_MAPERR.
                     wx(cpu, 3, CODE_VA + GUEST_PAGE_BYTES);
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 0) => {
+                    // Guest attempts to unmap EL1 exception vectors: carrier must ignore
+                    // carrier-owned windows and return 0, leaving EL1 vectors intact.
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [LINUX_EL1_VECTORS_BASE, GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 1) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(LINUX_EL1_VECTORS_BASE) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [
+                            carrick_el1_abi::EL1_REGION_BASE,
+                            GUEST_PAGE_BYTES,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 2) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(EL1_REGION_BASE) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [
+                            carrick_mem::memory::LINUX_GIC_WINDOW_BASE,
+                            GUEST_PAGE_BYTES,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 3) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(LINUX_GIC_WINDOW_BASE) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [
+                            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+                            GUEST_PAGE_BYTES,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 4) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(AARCH64_STAGE1_TABLE_POOL_BASE) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    // Unmapped hole below the mmap arena must return 0 (Linux semantics).
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [0x5000_0000, GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 5) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(unmapped hole 0x5000_0000) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    // Map one page, then munmap two pages spanning the mapping + adjacent hole.
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MMAP,
+                        [
+                            0,
+                            GUEST_PAGE_BYTES,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS,
+                            u64::MAX,
+                            0,
+                        ],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 6) => {
+                    if (x0 as i64) <= 0 || !x0.is_multiple_of(GUEST_PAGE_BYTES) {
+                        return Err(format!("mmap after hole munmap failed: {x0:#x}"));
+                    }
+                    ScriptedHvc2Executor::set_call(
+                        cpu,
+                        NR_MUNMAP,
+                        [x0, 2 * GUEST_PAGE_BYTES, 0, 0, 0, 0],
+                    );
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 7) => {
+                    if x0 != 0 {
+                        return Err(format!(
+                            "munmap(mapped + adjacent hole) returned {}, expected 0",
+                            x0 as i64
+                        ));
+                    }
+                    ScriptedHvc2Executor::set_call(cpu, NR_GETPID, [0; 6]);
+                    self.step += 1;
+                }
+                (Issue2725Mode::MunmapCarrierWindowsAndHoles, 8) => {
+                    if (x0 as i64) <= 0 {
+                        return Err(format!("getpid returned {}", x0 as i64));
+                    }
+                    ScriptedHvc2Executor::set_call(cpu, NR_EXIT_GROUP, [7, 0, 0, 0, 0, 0]);
                     self.step += 1;
                 }
                 (Issue2725Mode::ExecMmapProtNone, 0)
@@ -4098,6 +4237,37 @@ fn soft_single_process_munmap_elf_text_unmaps_and_faults_on_fetch() {
     assert_eq!(fault.si_code, 1, "expected SEGV_MAPERR");
     assert_eq!(fault.fault_addr, CODE_VA + GUEST_PAGE_BYTES);
     assert_eq!(fault.elr, CODE_VA + GUEST_PAGE_BYTES);
+}
+
+#[test]
+fn soft_single_process_munmap_carrier_windows_and_holes_keep_carrier_alive() {
+    let _test_guard = lock_soft_carrier_test();
+    // 9 syscalls: munmap(vectors), munmap(el1), munmap(gic), munmap(table_pool),
+    // munmap(hole), mmap(1 page), munmap(mapped + hole), getpid, exit_group(7).
+    let elf = build_witness_elf(&[A64_SVC_0; 9], &[]);
+    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
+    let executor = Issue2725Executor {
+        bridge: SequenceHvc2Executor {
+            mailbox: Arc::clone(&mailbox),
+            calls: Vec::new(),
+            returns: Arc::new(Mutex::new(Vec::new())),
+            next_seq: 1,
+        },
+        mode: Issue2725Mode::MunmapCarrierWindowsAndHoles,
+        step: 0,
+        target_va: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let config = SoftSingleProcessConfig::new(&elf, "/munmap-carrier-windows");
+    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        install_hvc2_bridge(engine, &mailbox)
+    })
+    .expect("munmap of carrier windows and holes must keep carrier alive and return 0");
+
+    assert_eq!(run.exit_code, 7, "guest must exit normally with status 7");
+    assert_eq!(
+        run.terminating_fault, None,
+        "guest must not fault after munmap of carrier windows or holes"
+    );
 }
 
 #[test]
