@@ -16,7 +16,7 @@ fn el1_partial_discard_peer_retention_three_scales() {
         let observer = El1FrameGrantObserver::new(&custody);
         let mut parent = HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL);
         let mut child = hvf_seal(carrick_aarch64::frame_inventory::HvpatchFrameInventory {
-            frames: std::sync::Arc::clone(&parent.frames),
+            frames: parent.frames.clone(),
             ..HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL).hvf_into()
         });
         let mut physical = Vec::new();
@@ -176,7 +176,7 @@ fn lease_retirement_visits_only_the_selected_extents() {
         let before = hot_path_rows_scanned(HotPathScan::FrameExtents);
         let retirement = HvfVmState::inventory_lease_retirement_shape(
             &inventory,
-            &std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
+            &std::collections::BTreeSet::from([AuthenticatedLease::new(
                 &HVF_INVENTORY_SEAL,
                 target,
                 0,
@@ -1515,9 +1515,9 @@ fn serial_host_exec_predecessor_backing_stays_live_until_detached_cleanup() {
         .into_iter()
         .collect(),
         predecessor_aliases: Vec::new(),
-        frames: std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: task.mm_root_slot,
         mm_access: None,
         predecessor_identity,
@@ -1545,9 +1545,9 @@ fn shared_exec_predecessor_cleanup_retains_and_emits_exact_classification() {
         mappings: TaskMappingIndex::new(),
         extents: std::collections::BTreeMap::new(),
         predecessor_aliases: Vec::new(),
-        frames: std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: task.mm_root_slot,
         mm_access: None,
         predecessor_identity,
@@ -1602,9 +1602,8 @@ fn exec_predecessor_cleanup_rechecks_a_republished_stage2_reference() {
     // Exec selected this extent while it was unreferenced. Before deferred
     // cleanup runs, another MM publishes a reference into the shared backend
     // registry. The stale selection must not drop that MM's physical lease.
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     frames
         .lock()
         .hvf_mut()
@@ -1755,9 +1754,9 @@ fn exec_predecessor_cleanup_rejects_a_recycled_owner_generation() {
             })
             .collect(),
         predecessor_aliases: Vec::new(),
-        frames: std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: task.mm_root_slot,
         mm_access: None,
         predecessor_identity,
@@ -1863,9 +1862,9 @@ fn exec_cleanup_after_owner_release_keeps_same_scope_reused_successor() {
         .into_iter()
         .collect(),
         predecessor_aliases: vec![old_alias],
-        frames: std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: task.mm_root_slot,
         mm_access: None,
         predecessor_identity,
@@ -2687,7 +2686,7 @@ fn a_stale_alias_row_never_retires_the_recycled_lease_successor() {
     let planned = std::collections::BTreeSet::from([lease]);
     let only_owner = |_frame| Ok(Some(1usize));
 
-    let stale = AuthenticatedLease::from_rows(&planned, &[row(5083)]);
+    let stale = AuthenticatedLease::from_rows(&HVF_INVENTORY_SEAL, &planned, &[row(5083)]);
     let shape =
         HvfVmState::inventory_lease_retirement_shape(&inventory, &stale, &only_owner).unwrap();
     assert!(
@@ -2695,14 +2694,15 @@ fn a_stale_alias_row_never_retires_the_recycled_lease_successor() {
         "a row of retired incarnation 5083 retired the successor at the recycled IPA: {shape:?}"
     );
 
-    let current = AuthenticatedLease::from_rows(&planned, &[row(5083), row(5169)]);
+    let current =
+        AuthenticatedLease::from_rows(&HVF_INVENTORY_SEAL, &planned, &[row(5083), row(5169)]);
     let shape =
         HvfVmState::inventory_lease_retirement_shape(&inventory, &current, &only_owner).unwrap();
     assert_eq!(shape.mappings, vec![(lease, successor)]);
     assert_eq!(shape.stage2_leases, planned);
 
     // A planned lease that no retiring row names retires nothing.
-    assert!(AuthenticatedLease::from_rows(&planned, &[]).is_empty());
+    assert!(AuthenticatedLease::from_rows(&HVF_INVENTORY_SEAL, &planned, &[]).is_empty());
 }
 
 #[test]
@@ -2738,11 +2738,8 @@ fn lease_retirement_waits_for_the_last_global_stage2_reference() {
             .insert((frame, lease.0 + 0x4000, 0x4000), 1);
         registry.hvf_mut().stage2_references.insert(lease, 3);
     }
-    let leases = std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
-        &HVF_INVENTORY_SEAL,
-        lease,
-        0,
-    )]);
+    let leases =
+        std::collections::BTreeSet::from([AuthenticatedLease::new(&HVF_INVENTORY_SEAL, lease, 0)]);
     let authority_agrees = |_frame| Ok(Some(2usize));
     let shared =
         HvfVmState::inventory_lease_retirement_shape(&inventory, &leases, &authority_agrees)
@@ -3210,9 +3207,9 @@ fn exec_predecessor_returns_proof_for_a_root_omitted_from_retirement_candidates(
         mappings: std::mem::take(&mut task.mappings),
         extents: std::collections::BTreeMap::new(),
         predecessor_aliases: Vec::new(),
-        frames: std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: Some(root_slot),
         mm_access: Some(std::sync::Arc::clone(&task.mm_access)),
         predecessor_identity,
@@ -3288,7 +3285,7 @@ fn carrier_drop_preserves_a_zero_backend_ref_lease_retained_by_kernel_authority(
         );
     }
     register_carrier_lease(GlobalFrameStage2Lease::fixed(key.0, key.1), 0x1000);
-    let frames = std::sync::Arc::clone(&task.frame_inventory.lock().frames);
+    let frames = task.frame_inventory.lock().frames.clone();
 
     HvfVmState::retire_task_state_process_mappings(&mut task)
         .expect("retire the backend's final known row");
@@ -3303,7 +3300,7 @@ fn carrier_drop_preserves_a_zero_backend_ref_lease_retained_by_kernel_authority(
     }
     drop(HvpatchCarrierMmAuthority::LeaseTest {
         stage2_lease_keys: vec![key],
-        frames: std::sync::Arc::clone(&frames),
+        frames: frames.clone(),
     });
     assert!(
         carrier_stage2_leases().lock().contains_key(&key),
@@ -3472,7 +3469,7 @@ fn process_retirement_does_not_combine_counts_from_different_populations() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
     let (mut task, frame, _, key, _guard) =
         process_retirement_task(TestFrameMappingCount::Exact(1));
-    let frames = std::sync::Arc::clone(&task.frame_inventory.lock().frames);
+    let frames = task.frame_inventory.lock().frames.clone();
     {
         let mut registry = frames.lock();
         // The sibling has staged its reference but not yet published to the
@@ -4859,14 +4856,14 @@ fn cow_split_keeps_stage2_when_the_authority_keeps_the_old_frame_live() {
         !stage2_retired.load(std::sync::atomic::Ordering::SeqCst),
         "physical stage-2 retirement must follow authoritative frame retirement",
     );
-    let frames = std::sync::Arc::clone(&inventory.frames);
+    let frames = inventory.frames.clone();
     assert!(
         !frames.lock().stage2_references.contains_key(&old_key),
         "the COW split must remove its last backend reference",
     );
     drop(HvpatchCarrierMmAuthority::LeaseTest {
         stage2_lease_keys: vec![old_key],
-        frames: std::sync::Arc::clone(&frames),
+        frames: frames.clone(),
     });
     assert!(
         carrier_stage2_leases().lock().contains_key(&old_key),
@@ -4911,14 +4908,10 @@ fn alias_retirement_keeps_carrier_lease_when_kernel_population_is_incomplete() {
         frames.hvf_mut().stage2_references.insert(key, 1);
     }
     register_carrier_lease(GlobalFrameStage2Lease::fixed(key.0, key.1), 0x1000);
-    let frames = std::sync::Arc::clone(&inventory.frames);
+    let frames = inventory.frames.clone();
     let retirement = HvfVmState::inventory_lease_retirement_shape(
         &inventory,
-        &std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
-            &HVF_INVENTORY_SEAL,
-            key,
-            0,
-        )]),
+        &std::collections::BTreeSet::from([AuthenticatedLease::new(&HVF_INVENTORY_SEAL, key, 0)]),
         &|_| Ok(Some(2)),
     )
     .expect("plan alias retirement with an out-of-population Kernel mapping");
@@ -4932,7 +4925,7 @@ fn alias_retirement_keeps_carrier_lease_when_kernel_population_is_incomplete() {
     );
     drop(HvpatchCarrierMmAuthority::LeaseTest {
         stage2_lease_keys: vec![key],
-        frames: std::sync::Arc::clone(&frames),
+        frames: frames.clone(),
     });
     assert!(
         carrier_stage2_leases().lock().contains_key(&key),
@@ -4954,9 +4947,8 @@ fn alias_retirement_keeps_carrier_lease_when_kernel_population_is_incomplete() {
 #[test]
 fn stale_stage2_retirement_candidate_rechecks_under_the_publication_lock() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let candidate = (0xa100_0000_0000, CowArmedRanges::COMPOUND_SIZE);
     frames
         .lock()
@@ -4977,7 +4969,7 @@ fn stale_stage2_retirement_candidate_rechecks_under_the_publication_lock() {
     assert!(!retired.load(std::sync::atomic::Ordering::SeqCst));
 
     frames.lock().hvf_mut().stage2_references.remove(&candidate);
-    let frames_in_callback = std::sync::Arc::clone(&frames);
+    let frames_in_callback = frames.clone();
     assert!(
         HvfVmState::retire_stage2_candidate_if_unreferenced(&frames, candidate, move || {
             assert!(
@@ -4993,16 +4985,15 @@ fn stale_stage2_retirement_candidate_rechecks_under_the_publication_lock() {
 #[test]
 fn final_carrier_mm_drop_keeps_a_backend_referenced_stage2_lease_live() {
     let _allocator_test_guard = global_frame_allocator_test_lock().lock();
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let lease = GlobalFrameStage2Lease::reserve(0x4000, 0x4000).unwrap();
     let key = lease.key();
     register_carrier_lease(lease, 0x1000);
     frames.lock().hvf_mut().stage2_references.insert(key, 1);
     drop(HvpatchCarrierMmAuthority::LeaseTest {
         stage2_lease_keys: vec![key],
-        frames: std::sync::Arc::clone(&frames),
+        frames: frames.clone(),
     });
 
     assert!(
@@ -5032,9 +5023,8 @@ fn final_carrier_mm_drop_keeps_a_backend_referenced_stage2_lease_live() {
 #[test]
 fn final_carrier_mm_drop_requests_then_safe_point_releases_stage2_once() {
     let _allocator_test_guard = global_frame_allocator_test_lock().lock();
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let lease = GlobalFrameStage2Lease::reserve(0x4000, 0x4000).unwrap();
     let key = lease.key();
     register_carrier_lease(lease, 0x1000);
@@ -5248,7 +5238,7 @@ fn directory_failpoint_rolls_back_inventory_before_final_carrier_drop() {
             .insert((frame, key.0, key.1), 1);
         frames.hvf_mut().stage2_references.insert(key, 1);
     }
-    let frames = std::sync::Arc::clone(&inventory.frames);
+    let frames = inventory.frames.clone();
     let ledger = std::sync::Arc::new(parking_lot::Mutex::new(inventory));
     let task_mm = std::sync::Arc::new(HvpatchTaskMmAuthority {
         mappings: Vec::new(),
@@ -5530,7 +5520,7 @@ fn cow_stage2_recycle_holds_the_publication_lock() {
             backend_frame_references_complete: true,
         },
     };
-    let frames = std::sync::Arc::clone(&inventory.frames);
+    let frames = inventory.frames.clone();
 
     assert!(
         HvfVmState::commit_cow_inventory_split(&mut inventory, &split, || {
@@ -5583,11 +5573,8 @@ fn lease_retirement_defers_to_a_sibling_mm_still_mapping_the_frame() {
             .insert((frame, lease.0, 0x4000), 1);
         registry.hvf_mut().stage2_references.insert(lease, 1);
     }
-    let leases = std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
-        &HVF_INVENTORY_SEAL,
-        lease,
-        0,
-    )]);
+    let leases =
+        std::collections::BTreeSet::from([AuthenticatedLease::new(&HVF_INVENTORY_SEAL, lease, 0)]);
 
     // Two mms map the frame; this transaction unmaps one of them.
     let sibling_still_maps = |_frame| Ok(Some(2usize));
@@ -7660,7 +7647,7 @@ fn exit_task_holding_owned_lease(
     frame: u64,
     mapping: u64,
     kernel: &std::sync::Arc<PerFrameKernel>,
-    frames: &std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+    frames: &HvfSharedFrameRegistry,
 ) -> (HvfTaskState, (u64, u64), u64, carrick_hal::FrameId) {
     let mut lease =
         GlobalFrameStage2Lease::reserve(0x4000, 0x4000).expect("reserve global frame IPA");
@@ -7704,7 +7691,7 @@ fn exit_task_holding_owned_lease(
     task.mappings = TaskMappingIndex::from_region(region);
     {
         let mut inventory = task.frame_inventory.lock();
-        inventory.hvf_mut().frames = std::sync::Arc::clone(frames);
+        inventory.hvf_mut().frames = frames.clone();
         inventory.hvf_mut().initialized = true;
         inventory.hvf_mut().extents.insert(
             key,
@@ -7756,14 +7743,14 @@ fn fork_sibling_of(
     let (key, extent, frames) = {
         let inventory = owner_task.frame_inventory.lock();
         let (&key, &extent) = inventory.extents.iter().next().expect("one extent");
-        (key, extent, std::sync::Arc::clone(&inventory.frames))
+        (key, extent, inventory.frames.clone())
     };
     let mut task = hvpatch_task_state_test_fixture(mm, key.0, mm as i32);
     task.cow_authority = Some(std::sync::Arc::new(TestFrameMappingCount::PerFrame(
         std::sync::Arc::clone(kernel),
     )));
     let mut inventory = task.frame_inventory.lock();
-    inventory.hvf_mut().frames = std::sync::Arc::clone(&frames);
+    inventory.hvf_mut().frames = frames.clone();
     inventory.hvf_mut().initialized = true;
     inventory.hvf_mut().extents.insert(
         key,
@@ -7894,9 +7881,8 @@ fn sequential_container_roots_return_their_final_pooled_arena() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let base = pool.base_ipa();
     let mut unfinished = Vec::new();
     let mut predecessor = None;
@@ -7948,9 +7934,8 @@ fn final_parked_pin_returns_pooled_arena_after_owner_retirement() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut task, _, _, _) =
         exit_task_holding_owned_lease(820, 0x4000, 820, 821, &kernel, &frames);
     let base = pool.base_ipa();
@@ -7983,9 +7968,8 @@ fn two_live_mm_exec_successor_keeps_predecessor_table_retirement_custody() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut old, _, _, _) = exit_task_holding_owned_lease(713, 0x4000, 713, 714, &kernel, &frames);
     let (mut new, _, _, _) = exit_task_holding_owned_lease(715, 0x8000, 715, 716, &kernel, &frames);
     let base = pool.base_ipa();
@@ -8049,9 +8033,8 @@ fn two_live_mm_bootstrap_retirement_releases_only_its_published_root_slot() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut first, _, _, _) =
         exit_task_holding_owned_lease(701, 0x4000, 701, 702, &kernel, &frames);
     let (mut second, _, _, _) =
@@ -8103,9 +8086,8 @@ fn final_rootless_shared_inventory_retires_exact_slot_before_sequential_root() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut first, _, _, _) =
         exit_task_holding_owned_lease(721, 0x4000, 721, 722, &kernel, &frames);
     let (mut peer, _, _, _) =
@@ -8157,9 +8139,8 @@ fn two_live_mm_pinned_table_retirement_cannot_return_physical_capacity() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut first, key, generation, _) =
         exit_task_holding_owned_lease(705, 0x4000, 705, 706, &kernel, &frames);
     let (mut second, _, _, _) =
@@ -8223,9 +8204,8 @@ fn two_live_mm_empty_inventory_releases_already_terminal_table_capacity() {
     ));
     let _pool_fixture = BootstrapRetirementPoolFixture::install(custody, pool.clone());
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut first, key, generation, _) =
         exit_task_holding_owned_lease(709, 0x4000, 709, 710, &kernel, &frames);
     let (mut second, _, _, _) =
@@ -8275,9 +8255,9 @@ fn fork_siblings_retiring_together_retire_the_shared_grant_in_either_apply_order
         let observer = El1FrameGrantObserver::new(legacy_test_carrier_vm_custody());
         let before = observer.snapshot();
         let kernel = std::sync::Arc::new(PerFrameKernel::default());
-        let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
+        let frames = hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        )));
+        );
         let (mut parent, key, generation, frame) =
             exit_task_holding_owned_lease(12, 0x40_0000, 41, 42, &kernel, &frames);
         let mut child = fork_sibling_of(&parent, 13, 43, &kernel);
@@ -8329,9 +8309,8 @@ fn fork_siblings_retiring_together_retire_the_shared_grant_in_either_apply_order
 fn a_declined_remainder_never_retires_a_successor_owner_at_the_same_lease() {
     let _allocator_test_guard = global_frame_allocator_test_lock().lock();
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut holder, key, generation, frame) =
         exit_task_holding_owned_lease(14, 0x40_0000, 61, 62, &kernel, &frames);
     kernel.counts.lock().insert(frame, 2);
@@ -8349,9 +8328,8 @@ fn a_declined_remainder_never_retires_a_successor_owner_at_the_same_lease() {
         outcome,
         GlobalFrameRetirementOutcome::RetiredUnmapped { .. }
     ));
-    let other_frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let other_frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (_successor, successor_key, successor_generation, _) =
         exit_task_holding_owned_lease(15, 0x80_0000, 71, 72, &kernel, &other_frames);
     assert_eq!(successor_key, key, "the allocator reuses the retired lease");
@@ -8379,14 +8357,13 @@ fn an_unmap_retirement_racing_a_sibling_unmap_carries_the_conditional_retire() {
     let observer = El1FrameGrantObserver::new(legacy_test_carrier_vm_custody());
     let before = observer.snapshot();
     let kernel = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (unmapping, key, generation, frame) =
         exit_task_holding_owned_lease(16, 0x40_0000, 81, 82, &kernel, &frames);
     let retirement = HvfVmState::inventory_lease_retirement_shape(
         &unmapping.frame_inventory.lock(),
-        &std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
+        &std::collections::BTreeSet::from([AuthenticatedLease::new(
             &HVF_INVENTORY_SEAL,
             key,
             generation,
@@ -8643,9 +8620,8 @@ fn a_sibling_exit_cannot_decide_between_an_unmap_apply_and_its_backend_decrement
     let observer = El1FrameGrantObserver::new(legacy_test_carrier_vm_custody());
     let before = observer.snapshot();
     let counts = std::sync::Arc::new(PerFrameKernel::default());
-    let frames = std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-    )));
+    let frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry::default());
     let (mut unmapping, key, generation, frame) =
         exit_task_holding_owned_lease(17, 0x40_0000, 91, 92, &counts, &frames);
     let sibling = fork_sibling_of(&unmapping, 18, 93, &counts);
@@ -8672,7 +8648,7 @@ fn a_sibling_exit_cannot_decide_between_an_unmap_apply_and_its_backend_decrement
         let inventory = unmapping.frame_inventory.lock();
         HvfVmState::inventory_lease_retirement_shape(
             &inventory,
-            &std::collections::BTreeSet::from([AuthenticatedLease::new::<HvfInventoryBrand>(
+            &std::collections::BTreeSet::from([AuthenticatedLease::new(
                 &HVF_INVENTORY_SEAL,
                 key,
                 generation,

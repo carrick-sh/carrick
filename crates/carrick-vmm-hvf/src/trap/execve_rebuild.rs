@@ -17,7 +17,7 @@ pub(crate) struct PendingExecStage2Cleanup {
     /// row that happens to carry the same broad scope later.
     pub(crate) predecessor_aliases: Vec<AliasBacking>,
     /// Shared backend reference authority rechecked immediately before recycle.
-    pub(crate) frames: std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+    pub(crate) frames: HvfSharedFrameRegistry,
     /// Semantic alias ownership of the address space replaced by exec.
     pub(crate) mm_root_slot: Option<(u64, u64)>,
     /// Exact predecessor MM authority retained independently of its frame
@@ -2121,7 +2121,7 @@ impl HvfVmState {
             } else {
                 Some(std::sync::Arc::clone(&self.mm_access))
             };
-            let predecessor_frames = std::sync::Arc::clone(&self.frame_inventory.lock().frames);
+            let predecessor_frames = self.frame_inventory.lock().frames.clone();
             let predecessor_extents = retired_physical_extents
                 .iter()
                 .map(|&(ipa, size)| {

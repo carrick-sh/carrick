@@ -642,7 +642,7 @@ impl carrick_aarch64::fork::PhysicalForkBuilder<ProcessSpec> for OwnerPhysicalFo
         let frame_inventory = {
             let mut parent = self.inventory.lock();
             let mut child =
-                HvpatchFrameInventory::with_frames(&HVF_INVENTORY_SEAL, Arc::clone(&parent.frames));
+                HvpatchFrameInventory::with_frames(&HVF_INVENTORY_SEAL, parent.frames.clone());
             child.hvf_mut().process_reservation = parent.hvf_mut().process_reservation.take();
             Arc::new(parking_lot::Mutex::new(child))
         };

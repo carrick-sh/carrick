@@ -62,6 +62,10 @@ pub(crate) type CowInventoryReplacementStage =
     carrick_aarch64::frame_inventory::CowInventoryReplacementStage<HvfInventoryBrand>;
 pub(crate) type InventoryMappingStage =
     carrick_aarch64::frame_inventory::InventoryMappingStage<HvfInventoryBrand>;
+pub(crate) type AuthenticatedLease =
+    carrick_aarch64::frame_inventory::AuthenticatedLease<HvfInventoryBrand>;
+pub(crate) type ArmedSpanCandidate =
+    carrick_aarch64::frame_inventory::ArmedSpanCandidate<HvfInventoryBrand>;
 pub(crate) type CowInventorySplit =
     carrick_aarch64::frame_inventory::CowInventorySplit<HvfInventoryBrand>;
 pub(crate) type InventoryLeaseRetirement =
@@ -91,6 +95,8 @@ pub(crate) const fn hvf_seal<T>(value: T) -> Sealed<HvfInventoryBrand, T> {
 /// This carrier's edit and unwrap of its own sealed inventory values.
 pub(crate) trait HvfSealed<T> {
     fn hvf_mut(&mut self) -> &mut T;
+    // Only tests take a sealed value apart.
+    #[cfg(test)]
     fn hvf_into(self) -> T;
 }
 
@@ -99,8 +105,42 @@ impl<T> HvfSealed<T> for Sealed<HvfInventoryBrand, T> {
         self.edit(&HVF_INVENTORY_SEAL)
     }
 
+    // Only tests take a sealed value apart.
+    #[cfg(test)]
     fn hvf_into(self) -> T {
         self.into_inner(&HVF_INVENTORY_SEAL)
+    }
+}
+
+/// This carrier's process-shared frame registry handle. A clone shares the
+/// registry but grants no edit outside this carrier (#3490).
+pub(crate) type HvfSharedFrameRegistry = SharedFrameRegistry<HvfInventoryBrand>;
+
+/// A fresh process-shared frame registry holding `registry`, under this
+/// carrier's seal.
+#[cfg(test)]
+pub(crate) fn hvf_shared_registry(
+    registry: carrick_aarch64::frame_inventory::InventoryFrameRegistry,
+) -> HvfSharedFrameRegistry {
+    SharedFrameRegistry::new(&HVF_INVENTORY_SEAL, registry)
+}
+
+/// This carrier's edit of a locked frame registry.
+pub(crate) trait HvfRegistryGuard {
+    /// The locked registry, for an edit.
+    fn hvf_mut(&mut self) -> &mut carrick_aarch64::frame_inventory::InventoryFrameRegistry;
+    /// The locked registry as this carrier's sealed value, for a function
+    /// that takes `&mut InventoryFrameRegistry`.
+    fn hvf_sealed(&mut self) -> &mut InventoryFrameRegistry;
+}
+
+impl HvfRegistryGuard for FrameRegistryGuard<'_, HvfInventoryBrand> {
+    fn hvf_mut(&mut self) -> &mut carrick_aarch64::frame_inventory::InventoryFrameRegistry {
+        self.edit(&HVF_INVENTORY_SEAL)
+    }
+
+    fn hvf_sealed(&mut self) -> &mut InventoryFrameRegistry {
+        self.sealed_mut(&HVF_INVENTORY_SEAL)
     }
 }
 
@@ -785,9 +825,9 @@ impl HvfVmState {
         inventory: &mut HvpatchFrameInventory,
         retirement: &InventoryLeaseRetirement,
     ) -> Result<(), TrapError> {
-        let frames = std::sync::Arc::clone(&inventory.frames);
+        let frames = inventory.frames.clone();
         let mut registry = frames.lock();
-        Self::commit_inventory_lease_retirement_in(inventory, &mut registry, retirement)
+        Self::commit_inventory_lease_retirement_in(inventory, registry.hvf_sealed(), retirement)
     }
 
     fn commit_inventory_lease_retirement_in(
@@ -875,13 +915,15 @@ impl HvfVmState {
         apply: impl FnOnce(carrick_hal::FrameInventoryCommit<()>) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
         let mut inventory = ledger.lock();
-        let frames = std::sync::Arc::clone(&inventory.frames);
+        let frames = inventory.frames.clone();
         let mut registry = frames.lock();
         Self::stage_conditional_lease_retirement(&registry, &mut reservation, retirement)?;
         let applied = apply(reservation.commit(()))?;
-        if let Err(error) =
-            Self::commit_inventory_lease_retirement_in(&mut inventory, &mut registry, retirement)
-        {
+        if let Err(error) = Self::commit_inventory_lease_retirement_in(
+            &mut inventory,
+            registry.hvf_sealed(),
+            retirement,
+        ) {
             carrick_fatal!(
                 "hvpatch::frame_inventory",
                 "commit HVPatch lease retirement backend ledger after its Kernel apply: {error}"
@@ -939,7 +981,7 @@ impl HvfVmState {
     /// frame: that holder's own retirement carries it from there.
     pub(crate) fn settle_declined_lease_remainders(
         custody: &CarrierVmCustody,
-        frames: &std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+        frames: &HvfSharedFrameRegistry,
         authority: &dyn carrick_hal::FrameCowAuthority,
         remainders: Vec<DeclinedLeaseRemainder>,
         _registry: &crate::fork_quiesce::FrameRegistryGuard<'_>,
@@ -1211,7 +1253,7 @@ impl HvfVmState {
     }
 
     pub(crate) fn retire_stage2_candidate_if_unreferenced(
-        frames: &std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+        frames: &HvfSharedFrameRegistry,
         candidate: (u64, u64),
         retire: impl FnOnce() -> Result<(), TrapError>,
     ) -> Result<bool, TrapError> {
@@ -1986,7 +2028,7 @@ impl HvfVmState {
         let (frames, remainders) = {
             let mut inventory = task.frame_inventory.lock();
             (
-                std::sync::Arc::clone(&inventory.frames),
+                inventory.frames.clone(),
                 std::mem::take(&mut inventory.hvf_mut().declined_leases),
             )
         };
@@ -2300,7 +2342,7 @@ impl HvfVmState {
                 }
             }
 
-            let frames = std::sync::Arc::clone(&inventory.frames);
+            let frames = inventory.frames.clone();
             let mut reservation = inventory.hvf_mut().retirement_reservation.take().unwrap_or_else(|| {
                 carrick_fatal!(
                     "hvpatch::frame_inventory",

@@ -3447,7 +3447,7 @@ enum HvpatchCarrierMmAuthority {
     Live {
         stage2_logical_leases: Vec<CarrierStage2LogicalLease>,
         custody: std::sync::Weak<CarrierVmCustody>,
-        frames: std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+        frames: HvfSharedFrameRegistry,
         _vm: applevisor::vm::VirtualMachineInstance<applevisor::vm::GicDisabled>,
     },
     #[cfg(test)]
@@ -3457,7 +3457,7 @@ enum HvpatchCarrierMmAuthority {
     #[cfg(test)]
     LeaseTest {
         stage2_lease_keys: Vec<(u64, u64)>,
-        frames: std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+        frames: HvfSharedFrameRegistry,
     },
 }
 
@@ -3496,7 +3496,7 @@ fn carrier_stage2_logical_leases(
 fn request_carrier_stage2_record_retirements(
     stage2_logical_leases: &mut Vec<CarrierStage2LogicalLease>,
     custody: &std::sync::Weak<CarrierVmCustody>,
-    frames: &std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+    frames: &HvfSharedFrameRegistry,
 ) {
     let Some(custody) = custody.upgrade() else {
         stage2_logical_leases.clear();
@@ -3783,11 +3783,9 @@ impl HvpatchTaskInventoryAuthority {
         }
     }
 
-    fn shared_frame_registry(
-        &self,
-    ) -> Option<std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>> {
+    fn shared_frame_registry(&self) -> Option<HvfSharedFrameRegistry> {
         self.shared_runtime_ledger()
-            .map(|ledger| std::sync::Arc::clone(&ledger.lock().frames))
+            .map(|ledger| ledger.lock().frames.clone())
     }
 
     fn apply_process_inventory(
@@ -6130,7 +6128,7 @@ impl HvpatchCarrierTaskStateDirectory {
                         _vm: vm,
                         stage2_logical_leases: Vec::new(),
                         custody: std::sync::Arc::downgrade(&carrier_custody),
-                        frames: std::sync::Arc::clone(
+                        frames: HvfSharedFrameRegistry::clone(
                             carrier_frames.as_ref().unwrap_or_else(|| {
                                 carrick_fatal!(
                                     "hvpatch::frame_inventory",
@@ -6149,7 +6147,7 @@ impl HvpatchCarrierTaskStateDirectory {
                         _vm: vm,
                         stage2_logical_leases: Vec::new(),
                         custody: std::sync::Arc::downgrade(&carrier_custody),
-                        frames: std::sync::Arc::clone(
+                        frames: HvfSharedFrameRegistry::clone(
                             carrier_frames.as_ref().unwrap_or_else(|| {
                                 carrick_fatal!(
                                     "hvpatch::frame_inventory",
@@ -6204,7 +6202,7 @@ impl HvpatchCarrierTaskStateDirectory {
                             &stage2_record_identities,
                         ),
                         custody: std::sync::Arc::downgrade(&carrier_custody),
-                        frames: std::sync::Arc::clone(
+                        frames: HvfSharedFrameRegistry::clone(
                             carrier_frames.as_ref().unwrap_or_else(|| {
                                 carrick_fatal!(
                                     "hvpatch::frame_inventory",
@@ -6259,7 +6257,7 @@ impl HvpatchCarrierTaskStateDirectory {
                                     .map(|snapshot| (snapshot.ipa, snapshot.len as u64))
                             })
                             .collect(),
-                        frames: std::sync::Arc::clone(
+                        frames: HvfSharedFrameRegistry::clone(
                             carrier_frames
                                 .as_ref()
                                 .unwrap_or_else(|| ::std::process::abort()),

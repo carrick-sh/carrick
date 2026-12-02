@@ -3870,9 +3870,9 @@ fn retained_old_token_drop_only_enqueues_before_the_executor_safe_point() {
         mappings: TaskMappingIndex::new(),
         extents,
         predecessor_aliases: Vec::new(),
-        frames: Arc::new(parking_lot::Mutex::new(hvf_seal(
+        frames: hvf_shared_registry(
             carrick_aarch64::frame_inventory::InventoryFrameRegistry::default(),
-        ))),
+        ),
         mm_root_slot: None,
         mm_access: None,
         predecessor_identity: carrick_hal::ExecPredecessorIdentity {
@@ -10931,8 +10931,8 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
         host_addr: sentinel_host.as_ptr() as usize,
         generation: 0,
     });
-    let sentinel_frames = Arc::new(parking_lot::Mutex::new(hvf_seal(
-        carrick_aarch64::frame_inventory::InventoryFrameRegistry {
+    let sentinel_frames =
+        hvf_shared_registry(carrick_aarch64::frame_inventory::InventoryFrameRegistry {
             shared: std::collections::BTreeMap::from([(sentinel_backing, sentinel_frame)]),
             references: std::collections::BTreeMap::from([(sentinel_frame, 3)]),
             extent_references: std::collections::BTreeMap::from([(
@@ -10947,8 +10947,7 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
                 sentinel_ipa,
                 sentinel_len,
             )]),
-        },
-    )));
+        });
     let inventory_shared = Arc::new(parking_lot::Mutex::new(hvf_seal(
         carrick_aarch64::frame_inventory::HvpatchFrameInventory {
             initialized: true,
