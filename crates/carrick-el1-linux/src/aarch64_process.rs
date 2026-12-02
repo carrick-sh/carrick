@@ -2554,9 +2554,29 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         if loan.lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
             return Err(NativeProcessError::Stale);
         }
+        let parent_page = self.task.lifecycle_refs().map(|(page, _)| page);
+        #[cfg(test)]
+        let parent_page = parent_page.or_else(|| {
+            // Host fixtures pin their page on the test heap rather than in
+            // the EL1 metadata aperture checked by `lifecycle_refs`.
+            let address = self.task.metadata.lifecycle_page.load(Ordering::Acquire);
+            // SAFETY: every host fixture owns and retains this live page for
+            // the service call; zero denotes an unbound task.
+            (address != 0).then(|| unsafe { &*(address as *const ThreadLifecyclePage) })
+        });
+        let parent_page = parent_page.ok_or_else(|| {
+            abandon_loan(
+                &self.crossing,
+                self.worker(),
+                &loan,
+                None,
+                NativeProcessError::Stale,
+            )
+        })?;
         unsafe {
-            ThreadLifecyclePage::initialize_at(
-                loan.lifecycle.page.raw() as *mut ThreadLifecyclePage
+            ThreadLifecyclePage::initialize_fork_child_at(
+                loan.lifecycle.page.raw() as *mut ThreadLifecyclePage,
+                parent_page,
             );
             let controls = loan.lifecycle.controls.raw() as *mut ThreadControlSlot;
             for index in 0..=carrick_el1_abi::THREAD_POOL_ENTRIES {
