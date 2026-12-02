@@ -84,9 +84,14 @@ pub enum BrokenReason {
     OwedReturnUnreadable = 11,
     /// An owed return's journaled range is unaligned or overflows.
     OwedReturnBadRange = 12,
+    /// A fault that still awaits physical supply reached host service or an
+    /// untyped owner fallback without a selected supply window (#3424).
+    FaultSupplyUnselected = 9,
     /// A retired terminal changed between the settlement's observation and
     /// its clear, under the exclusion that forbids it.
     OwedReturnChangedUnderExclusion = 13,
+    /// Copy-on-write resolution failed with an internal ring/residency error.
+    FaultSupplyCowRefused = 14,
 }
 
 impl BrokenReason {
@@ -105,13 +110,31 @@ impl BrokenReason {
             6 => Some(Self::FaultSupplyWindow),
             7 => Some(Self::FaultSupplyNoLane),
             8 => Some(Self::FaultSupplyLaneOccupied),
-            // Code 9 (FaultSupplyUnselected) is retired.
+            9 => Some(Self::FaultSupplyUnselected),
             10 => Some(Self::OwedReturnLiveTerminal),
             11 => Some(Self::OwedReturnUnreadable),
             12 => Some(Self::OwedReturnBadRange),
             13 => Some(Self::OwedReturnChangedUnderExclusion),
+            14 => Some(Self::FaultSupplyCowRefused),
             _ => None,
         }
+    }
+}
+
+/// Classify a native guest fault that reached host fault supply without a
+/// selected supply request (`ServiceFaultSupply`).
+///
+/// A fault that still awaits supply (`FaultCause::awaits_supply()`, i.e. a
+/// translation fault) is a broken ring invariant (`FaultSupplyUnselected`),
+/// never a guest `SIGSEGV`. A declined or non-supply fault declines to the
+/// guest with its policy cause (`fault.cause.segv()`).
+pub const fn unselected_fault_supply_refusal(
+    fault: carrick_guest_arch::FaultInfo,
+) -> ServiceRefusal {
+    if fault.cause.awaits_supply() {
+        ServiceRefusal::Broken(BrokenReason::FaultSupplyUnselected)
+    } else {
+        ServiceRefusal::Guest(GuestRefusal::Fault(fault.cause.segv()))
     }
 }
 
@@ -140,14 +163,48 @@ mod tests {
             BrokenReason::FaultSupplyWindow,
             BrokenReason::FaultSupplyNoLane,
             BrokenReason::FaultSupplyLaneOccupied,
+            BrokenReason::FaultSupplyUnselected,
             BrokenReason::OwedReturnLiveTerminal,
             BrokenReason::OwedReturnUnreadable,
             BrokenReason::OwedReturnBadRange,
             BrokenReason::OwedReturnChangedUnderExclusion,
+            BrokenReason::FaultSupplyCowRefused,
         ];
         for reason in all {
             assert_eq!(BrokenReason::from_code(reason.code()), Some(reason));
         }
-        assert_eq!(BrokenReason::from_code(9), None);
+        assert_eq!(BrokenReason::from_code(15), None);
+    }
+
+    #[test]
+    fn unselected_fault_supply_is_broken_when_awaiting_supply_and_guest_when_declined() {
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, SegvCause, UserVa};
+        let translation = FaultInfo {
+            address: UserVa::new(0x1000),
+            access: Access::Read,
+            cause: FaultCause::Translation,
+        };
+        assert_eq!(
+            unselected_fault_supply_refusal(translation),
+            ServiceRefusal::Broken(BrokenReason::FaultSupplyUnselected)
+        );
+        let declined_unmapped = FaultInfo {
+            address: UserVa::new(0x1000),
+            access: Access::Read,
+            cause: FaultCause::Declined(SegvCause::Unmapped),
+        };
+        assert_eq!(
+            unselected_fault_supply_refusal(declined_unmapped),
+            ServiceRefusal::Guest(GuestRefusal::Fault(SegvCause::Unmapped))
+        );
+        let declined_access = FaultInfo {
+            address: UserVa::new(0x1000),
+            access: Access::Write,
+            cause: FaultCause::Declined(SegvCause::Access),
+        };
+        assert_eq!(
+            unselected_fault_supply_refusal(declined_access),
+            ServiceRefusal::Guest(GuestRefusal::Fault(SegvCause::Access))
+        );
     }
 }

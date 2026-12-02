@@ -1218,7 +1218,14 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
             Some(carrick_core_abi::service::ServiceFaultSupply::Prepared(window)) => {
                 return self.supply_prepared(window);
             }
-            None => return self.refuse(),
+            None => {
+                if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
+                    self.request().operation
+                {
+                    return resolve_unselected_fault_supply(fault, || self.refuse());
+                }
+                return self.refuse();
+            }
         };
         let custody = Arc::clone(&self.custody);
         let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
@@ -2057,6 +2064,24 @@ pub(super) fn retain_reply<T>(
     retain_ring_record(custody, region, address).map_err(|_| stale())
 }
 
+fn resolve_unselected_fault_supply<T>(
+    fault: carrick_guest_arch::FaultInfo,
+    refuse: impl FnOnce() -> Result<T, TrapError>,
+) -> Result<T, TrapError> {
+    use carrick_core_abi::service::refusal::{ServiceRefusal, unselected_fault_supply_refusal};
+    match unselected_fault_supply_refusal(fault) {
+        ServiceRefusal::Broken(reason) => Err(TrapError::Hypervisor(format!(
+            "native fault supply unselected: {reason:?} at {:#x}",
+            fault.address.raw()
+        ))),
+        ServiceRefusal::Guest(_) => refuse(),
+        ServiceRefusal::NotNow(_) | ServiceRefusal::Rerun => Err(TrapError::Hypervisor(format!(
+            "unexpected unselected fault supply refusal at {:#x}",
+            fault.address.raw()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod intake_tests {
     use super::*;
@@ -2523,5 +2548,34 @@ mod intake_tests {
             cell.consume(request.identity),
             Ok(carrick_core_abi::service::ServiceResult::Cancelled)
         );
+    }
+
+    #[test]
+    fn unselected_translation_fault_is_hypervisor_error_not_guest_sigsegv() {
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, SegvCause, UserVa};
+        let translation = FaultInfo {
+            address: UserVa::new(0x4000),
+            access: Access::Read,
+            cause: FaultCause::Translation,
+        };
+        let err = resolve_unselected_fault_supply(translation, || -> Result<(), TrapError> {
+            panic!("unselected translation fault must not call refuse() / SIGSEGV")
+        })
+        .expect_err("unselected translation fault must return a broken-invariant error");
+        assert!(err.to_string().contains("FaultSupplyUnselected"), "{err}");
+
+        let declined = FaultInfo {
+            address: UserVa::new(0x4000),
+            access: Access::Write,
+            cause: FaultCause::Declined(SegvCause::Access),
+        };
+        let mut refused = false;
+        let outcome = resolve_unselected_fault_supply(declined, || {
+            refused = true;
+            Ok(42usize)
+        })
+        .expect("declined non-supply fault refuses to the guest");
+        assert!(refused);
+        assert_eq!(outcome, 42);
     }
 }

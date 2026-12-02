@@ -1359,6 +1359,109 @@ fn fault_supply_broken(reason: carrick_core_abi::service::refusal::BrokenReason)
     panic!("fault supply invariant broken: {reason:?}")
 }
 
+impl FaultVerdict {
+    /// Typed service refusal for a native owner (`FaultSupply::Owner`) whose
+    /// fault took this verdict without selecting physical supply (#3424).
+    ///
+    /// Returns `None` for verdicts that already succeeded (`Selected`),
+    /// already settled/declined (`RootDeclined`, `RootUnmapped`, `WindowHole`,
+    /// `WindowDenied`, `OwedReturn`), or are non-owner/pre-task exits.
+    pub fn owner_refusal(
+        self,
+        outcome: OwnerFaultSupplyOutcome,
+    ) -> Option<carrick_core_abi::service::refusal::ServiceRefusal> {
+        use carrick_core_abi::service::refusal::{
+            BrokenReason as Broken, GuestRefusal, ServiceRefusal as Refusal, ServiceWait,
+        };
+        use carrick_el1_abi::CowDecline;
+        use carrick_el1_abi::FaultSelectionStep as Step;
+        let not_now_or = |broken: Broken| match outcome {
+            OwnerFaultSupplyOutcome::Wait(wait) => Refusal::NotNow(ServiceWait(wait)),
+            _ => Refusal::Broken(broken),
+        };
+        match self {
+            Self::CowRefused(Some(CowDecline::Unmapped)) => Some(Refusal::Rerun),
+            Self::CowRefused(Some(CowDecline::NotCowArmed | CowDecline::NoWriteIntent)) => {
+                Some(Refusal::Guest(GuestRefusal::Fault(SegvCause::Access)))
+            }
+            Self::CowRefused(
+                Some(
+                    CowDecline::NotEl1Private
+                    | CowDecline::Unreachable
+                    | CowDecline::PoolEmpty
+                    | CowDecline::EditorBusy
+                    | CowDecline::Refused
+                    | CowDecline::Executable,
+                )
+                | None,
+            ) => Some(Refusal::Broken(Broken::FaultSupplyCowRefused)),
+            Self::CowSupplyUnselected(Some(step)) => Some(step.refusal(outcome)),
+            Self::CowSupplyUnselected(None) => Some(Refusal::Broken(Broken::FaultSupplyUnselected)),
+            Self::EditorBusy | Self::RootBusy => Some(not_now_or(Broken::FaultSupplyNoWaitSource)),
+            Self::ProtectionForwarded => Some(Refusal::Rerun),
+            Self::RootUnavailable => Some(Refusal::Broken(Broken::FaultSupplyRootRefused)),
+            Self::WindowRefused | Self::BackingWindowRefused(_) | Self::PreparedCommitRefused => {
+                Some(Refusal::Broken(Broken::FaultSupplyWindow))
+            }
+            Self::SelectionUnavailable(step) => Some(match step {
+                Some(Step::Roots | Step::Mm | Step::Space) => {
+                    Refusal::Broken(Broken::FaultSupplyNoRoots)
+                }
+                Some(Step::Editor) => not_now_or(Broken::FaultSupplyNoWaitSource),
+                Some(Step::Root) => not_now_or(Broken::FaultSupplyRootRefused),
+                Some(Step::Carrier) => Refusal::Broken(Broken::FaultSupplyNoCarrier),
+                Some(Step::Slot | Step::InheritedSlot) => {
+                    Refusal::Broken(Broken::FaultSupplyNoLane)
+                }
+                Some(Step::Publish | Step::InheritedPublish) => {
+                    Refusal::Broken(Broken::FaultSupplyLaneOccupied)
+                }
+                Some(
+                    Step::Protection | Step::Path | Step::InheritedSource | Step::InheritedRange,
+                ) => Refusal::Broken(Broken::FaultSupplyWindow),
+                None => Refusal::Broken(Broken::FaultSupplyUnselected),
+            }),
+            Self::Undecided
+            | Self::Selected
+            | Self::NotTranslation
+            | Self::NoTask
+            | Self::NoMm
+            | Self::NoSpace
+            | Self::RootDeclined
+            | Self::RootUnmapped
+            | Self::WindowHole
+            | Self::WindowDenied
+            | Self::OwedReturn => None,
+        }
+    }
+}
+
+/// Apply a typed `FaultVerdict` refusal for `FaultSupply::Owner`. Host-owned
+/// `FaultSupply::Mailbox` faults keep forwarding unchanged.
+fn apply_owner_verdict(supply: FaultSupply<'_>, verdict: FaultVerdict) -> Action {
+    use carrick_core_abi::service::refusal::{BrokenReason, GuestRefusal, ServiceRefusal};
+    supply.note(verdict);
+    let FaultSupply::Owner(owner) = supply else {
+        return Action::Forward;
+    };
+    let Some(refusal) = verdict.owner_refusal(owner.outcome()) else {
+        return Action::Forward;
+    };
+    match refusal {
+        // The owner's wait is already recorded in `owner.outcome`.
+        ServiceRefusal::NotNow(_) => Action::Forward,
+        ServiceRefusal::Rerun => Action::Served,
+        ServiceRefusal::Guest(GuestRefusal::Fault(cause)) => {
+            supply.decline(cause);
+            Action::Forward
+        }
+        ServiceRefusal::Guest(GuestRefusal::Errno(_)) => {
+            fault_supply_broken(BrokenReason::FaultSupplyWindow)
+        }
+        ServiceRefusal::Broken(reason) => fault_supply_broken(reason),
+    }
+}
+
 /// The ISA's crossing that asks the carrier to settle this MM's owed
 /// returns (#1369 slice 3): ARM's `HVC`, x86's CPL0 doorbell.
 pub type ReturnSettlementRing<'a> = &'a dyn Fn(&mut carrick_el1_abi::ReturnSettlementDoorbell);
@@ -1843,8 +1946,7 @@ fn dispatch_classified_fault<
             {
                 RootFaultAdmission::Allowed => {}
                 RootFaultAdmission::Busy => {
-                    supply.note(FaultVerdict::RootBusy);
-                    return Action::Forward;
+                    return apply_owner_verdict(supply, FaultVerdict::RootBusy);
                 }
                 RootFaultAdmission::Declined => {
                     supply.decline(SegvCause::Access);
@@ -1857,8 +1959,7 @@ fn dispatch_classified_fault<
                     return Action::Forward;
                 }
                 _ if supply.is_owner() => {
-                    supply.note(FaultVerdict::RootUnavailable);
-                    return Action::Forward;
+                    return apply_owner_verdict(supply, FaultVerdict::RootUnavailable);
                 }
                 _ => {}
             }
@@ -1870,15 +1971,13 @@ fn dispatch_classified_fault<
         let roots = prepared.as_ref().and_then(|path| path.roots);
         let Some(_editor) = supply.editor(spaces, roots, index, mm_key, slot) else {
             cow_resolver.editor_busy();
-            supply.note(FaultVerdict::EditorBusy);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::EditorBusy);
         };
         let grant = _editor.grant();
         match cow_resolver.resolve_cow_outcome(grant.ttbr0, mm_key, far) {
             CowResolution::Resolved => return Action::Served,
             CowResolution::Refused(reason) => {
-                supply.note(FaultVerdict::CowRefused(reason));
-                return Action::Forward;
+                return apply_owner_verdict(supply, FaultVerdict::CowRefused(reason));
             }
             // Nothing changed. The table grows outside the MM editor, and
             // the faulting instruction's rerun takes the copy-on-write
@@ -1888,8 +1987,7 @@ fn dispatch_classified_fault<
                 if cow_resolver.grow_residency() {
                     return Action::Served;
                 }
-                supply.note(FaultVerdict::CowRefused(None));
-                return Action::Forward;
+                return apply_owner_verdict(supply, FaultVerdict::CowRefused(None));
             }
             CowResolution::NeedsSupply => {
                 supply.note(FaultVerdict::CowSupplyUnselected(None));
@@ -2014,8 +2112,15 @@ fn dispatch_classified_fault<
                     supply.decline(SegvCause::Unmapped);
                     supply.note(FaultVerdict::RootUnmapped);
                 }
-                RootFaultAdmission::Busy => supply.note(FaultVerdict::RootBusy),
-                _ => supply.note(FaultVerdict::ProtectionForwarded),
+                RootFaultAdmission::Busy => {
+                    return apply_owner_verdict(supply, FaultVerdict::RootBusy);
+                }
+                RootFaultAdmission::Unavailable => {
+                    return apply_owner_verdict(supply, FaultVerdict::RootUnavailable);
+                }
+                _ => {
+                    return apply_owner_verdict(supply, FaultVerdict::ProtectionForwarded);
+                }
             }
         }
         return Action::Forward;
@@ -2076,12 +2181,10 @@ fn dispatch_classified_fault<
                 return Action::Forward;
             }
             RootFaultAdmission::Busy => {
-                supply.note(FaultVerdict::RootBusy);
-                return Action::Forward;
+                return apply_owner_verdict(supply, FaultVerdict::RootBusy);
             }
             RootFaultAdmission::Unavailable => {
-                supply.note(FaultVerdict::RootUnavailable);
-                return Action::Forward;
+                return apply_owner_verdict(supply, FaultVerdict::RootUnavailable);
             }
             _ => {}
         }
@@ -2091,8 +2194,7 @@ fn dispatch_classified_fault<
         };
         let roots = prepared.as_ref().and_then(|path| path.roots);
         let Some(_editor) = supply.editor(spaces, roots, index, mm_key, slot) else {
-            supply.note(FaultVerdict::EditorBusy);
-            return Action::Forward;
+            return apply_owner_verdict(supply, FaultVerdict::EditorBusy);
         };
         let grant = _editor.grant();
         let path = prepared.as_mut().expect("prepared grant path");
@@ -2132,8 +2234,7 @@ fn dispatch_classified_fault<
                 Err(GuestPreparedCommitError::NotPrepared)
                     if matches!(supply, FaultSupply::Owner(_)) => {}
                 Err(_) if matches!(supply, FaultSupply::Owner(_)) => {
-                    supply.note(FaultVerdict::PreparedCommitRefused);
-                    return Action::Forward;
+                    return apply_owner_verdict(supply, FaultVerdict::PreparedCommitRefused);
                 }
                 Err(_) => {}
             }
@@ -2297,10 +2398,15 @@ fn dispatch_classified_fault<
                 if owner.verdict() == FaultVerdict::SelectionUnavailable(None)
                     && owner.outcome() == OwnerFaultSupplyOutcome::Unavailable =>
             {
-                supply.note(FaultVerdict::SelectionUnavailable(Some(step)));
                 counters.capacity.record_fault_selection(step);
+                return apply_owner_verdict(supply, FaultVerdict::SelectionUnavailable(Some(step)));
             }
-            Err(_) => {}
+            Err(_) => {
+                let verdict = owner.verdict();
+                if owner.outcome() == OwnerFaultSupplyOutcome::Unavailable {
+                    return apply_owner_verdict(supply, verdict);
+                }
+            }
         }
         return Action::Forward;
     }
