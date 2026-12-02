@@ -6592,7 +6592,9 @@ fn mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers() {
         b"R\n",
         libc::SIGTERM,
         Duration::from_secs(5),
-        || wait_for_kvm_host_wait(&run_id),
+        || {
+            let _ = wait_for_kvm_host_wait(&run_id);
+        },
     );
     assert_eq!(
         (status.and_then(|status| status.code()), stdout.as_slice()),
