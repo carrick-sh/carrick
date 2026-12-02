@@ -1,0 +1,6 @@
+carrick: image docker.io/library/ubuntu:24.04@sha256:77eb101c607d6e3d4f5ad0c8a02c2136c689b98aba1f359e6502ba517e5c57ec (linux/amd64) — pulling…
+E: Dynamic MMap ran out of room. Please increase the size of APT::Cache-Start. Current value: 27262976. (man 5 apt.conf)
+E: Dynamic MMap ran out of room. Please increase the size of APT::Cache-Start. Current value: 27262976. (man 5 apt.conf)
+E: Error occurred while processing librust-prometheus+reqwest-dev (NewVersion2)
+E: Problem with MergeList /var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_noble_universe_binary-amd64_Packages.lz4
+E: The package lists or status file could not be parsed or opened.

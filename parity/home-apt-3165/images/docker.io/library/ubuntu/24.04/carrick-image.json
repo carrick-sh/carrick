@@ -1,0 +1,14 @@
+{
+  "image": "docker.io/library/ubuntu:24.04@sha256:77eb101c607d6e3d4f5ad0c8a02c2136c689b98aba1f359e6502ba517e5c57ec",
+  "digest": "sha256:77eb101c607d6e3d4f5ad0c8a02c2136c689b98aba1f359e6502ba517e5c57ec",
+  "image_dir": "/var/tmp/C6/apt/parity/home-apt-3165/images/docker.io/library/ubuntu/24.04",
+  "config_size": 2051,
+  "layers": [
+    {
+      "digest": "sha256:26538842dfbfed820e62531e047bc6cfd3359a7e0a52f59c1a951ccc6ca787fe",
+      "media_type": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "size": 29793223,
+      "path": "/var/tmp/C6/apt/parity/home-apt-3165/blobs/sha256/26538842dfbfed820e62531e047bc6cfd3359a7e0a52f59c1a951ccc6ca787fe"
+    }
+  ]
+}

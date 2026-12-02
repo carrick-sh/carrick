@@ -1,0 +1,8 @@
+ROW shell run=1 rc=100 secs=78 to=900 isa=x86_64
+ROOT shell run=1 isa=x86_64 E: Error occurred while processing librust-prometheus+reqwest-dev (NewVersion2)
+REFUSED shell run=1 isa=x86_64 rank=1 syscall=prctl nr=157 caller=native_child count=168
+REFUSED shell run=1 isa=x86_64 rank=2 syscall=rseq nr=334 caller=native_child count=59
+REFUSED shell run=1 isa=x86_64 rank=3 syscall=openat nr=257 caller=native_child count=44
+CENSUS shell run=1 isa=x86_64 status=ok
+REAPER pkill parity-apt-3165-shell-1 rc=1
+DONE-ROWS

@@ -1,0 +1,15 @@
+runs: 1 (0 with incomplete refusal evidence); refused syscalls: 9
+
+| rank | syscall | isa | native nr | canonical nr | caller | unrouted ENOSYS | carrier refused | total | allowlisted |
+|---:|---|---|---:|---:|---|---:|---:|---:|---|
+| 1 | prctl | x86_64 | 157 | 167 | native_child | 168 | 0 | 168 | no |
+| 2 | rseq | x86_64 | 334 | 293 | native_child | 59 | 0 | 59 | no |
+| 3 | openat | x86_64 | 257 | 56 | native_child | 0 | 44 | 44 | yes |
+| 4 | socket | x86_64 | 41 | 198 | native_child | 20 | 0 | 20 | no |
+| 5 | nr21 | x86_64 | 21 | - | native_child | 0 | 8 | 8 | no |
+| 6 | lseek | x86_64 | 8 | 62 | native_child | 1 | 0 | 1 | yes |
+| 7 | mremap | x86_64 | 25 | 216 | native_child | 1 | 0 | 1 | no |
+| 8 | rseq | x86_64 | 334 | 293 | root | 1 | 0 | 1 | no |
+| 9 | clone3 | x86_64 | 435 | 435 | native_child | 1 | 0 | 1 | no |
+
+## refused calls
