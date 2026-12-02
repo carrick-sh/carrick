@@ -304,20 +304,77 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
 }
 
 fn bin_target_has_tests(src_path: &Path) -> bool {
-    if !src_path.exists() {
+    target_tree_has_tests(src_path, &mut BTreeSet::new(), true)
+}
+
+/// A bin's tests may live in `mod worker;` beside `src/main.rs`, not in the
+/// bin root. Follow only modules that the target declares: scanning the whole
+/// `src` directory would also credit a different bin's tests to this target.
+fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>, target_root: bool) -> bool {
+    if !seen.insert(src_path.to_path_buf()) {
         return false;
     }
-    if file_has_test_attr(src_path) {
+    let Ok(source) = std::fs::read_to_string(src_path) else {
+        return false;
+    };
+    if source_has_test_attr(&source) {
         return true;
     }
-    let stem = src_path.file_stem();
-    if let (Some(parent), Some(stem)) = (src_path.parent(), stem) {
-        let sub_dir = parent.join(stem);
-        if sub_dir.is_dir() && dir_has_test_attr(&sub_dir) {
-            return true;
+    let Ok(file) = syn::parse_file(&source) else {
+        return false;
+    };
+    let Some(parent) = src_path.parent() else {
+        return false;
+    };
+    let stem = src_path.file_stem().unwrap_or_default();
+    let module_dir = if target_root || matches!(stem.to_str(), Some("lib" | "main" | "mod")) {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    module_items_have_tests(file.items, &module_dir, parent, seen)
+}
+
+fn module_items_have_tests(
+    items: Vec<syn::Item>,
+    module_dir: &Path,
+    explicit_base: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+) -> bool {
+    items.into_iter().any(|item| {
+        let syn::Item::Mod(module) = item else {
+            return false;
+        };
+        let module_name = module.ident.to_string();
+        if let Some((_, nested)) = module.content {
+            let nested_dir = module_dir.join(&module_name);
+            return module_items_have_tests(nested, &nested_dir, &nested_dir, seen);
         }
-    }
-    false
+        let explicit = module.attrs.iter().find_map(|attr| {
+            if !attr.path().is_ident("path") {
+                return None;
+            }
+            let syn::Meta::NameValue(value) = &attr.meta else {
+                return None;
+            };
+            let syn::Expr::Lit(value) = &value.value else {
+                return None;
+            };
+            let syn::Lit::Str(path) = &value.lit else {
+                return None;
+            };
+            Some(explicit_base.join(path.value()))
+        });
+        if let Some(path) = explicit {
+            return target_tree_has_tests(&path, seen, false);
+        }
+        [
+            module_dir.join(format!("{module_name}.rs")),
+            module_dir.join(&module_name).join("mod.rs"),
+        ]
+        .iter()
+        .any(|path| target_tree_has_tests(path, seen, false))
+    })
 }
 
 fn file_has_test_attr(path: &Path) -> bool {
@@ -398,23 +455,6 @@ fn attr_is_test(inner: &str) -> bool {
             }
         }
         if arg_index > 0 && attr_is_test(&rest[start..]) {
-            return true;
-        }
-    }
-    false
-}
-
-fn dir_has_test_attr(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if dir_has_test_attr(&path) {
-                return true;
-            }
-        } else if path.extension().is_some_and(|ext| ext == "rs") && file_has_test_attr(&path) {
             return true;
         }
     }
@@ -654,7 +694,7 @@ pub fn linux_lib_errors(
     for (package, src) in libs {
         let in_kvm = kvm
             .lines()
-            .any(|line| cargo_test_covers_unit(line, package, false));
+            .any(|line| cargo_test_covers_unit(line, package, None));
         let in_portable = linux_portable.iter().any(|step| {
             step.program == "cargo"
                 && step.args.first() == Some(&"test")
@@ -680,14 +720,13 @@ pub fn linux_lib_errors(
 /// - `test-kernel-semantics`: `portable` (`ubuntu-latest`) and `kernel-linux-native` (`ubuntu-24.04-arm`)
 pub const UNIT_TEST_RECIPES: &[&str] = &["test", "test-kvm", "test-kernel-semantics"];
 
-/// One workspace package whose `lib` or `bin` targets contain unit tests.
+/// One workspace lib or named bin target containing unit tests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnitTestPackage {
     pub package: String,
     pub src_path: PathBuf,
-    /// True when the package's unit tests live only in `bin` target(s), so
-    /// `cargo test -p <pkg> --lib` does not execute them (#3383).
-    pub bin_only: bool,
+    /// Cargo's target name for a binary. A library is selected by `--lib`.
+    pub bin: Option<String>,
 }
 
 fn dir_has_test_attr_excluding(dir: &Path, excluded: &BTreeSet<PathBuf>) -> bool {
@@ -729,17 +768,21 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let bin_paths: BTreeSet<PathBuf> = targets
+        let bins: Vec<_> = targets
             .iter()
             .filter(|target| {
-                target
-                    .get("kind")
-                    .and_then(Value::as_array)
+                target["kind"]
+                    .as_array()
                     .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
             })
-            .filter_map(|target| target.get("src_path").and_then(Value::as_str))
-            .map(PathBuf::from)
+            .filter_map(|target| {
+                Some((
+                    target["name"].as_str()?,
+                    PathBuf::from(target["src_path"].as_str()?),
+                ))
+            })
             .collect();
+        let bin_paths = bins.iter().map(|(_, path)| path.clone()).collect();
         let lib_src = targets.iter().find_map(|target| {
             let is_lib = target
                 .get("kind")
@@ -750,39 +793,27 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
                 .flatten()
                 .map(PathBuf::from)
         });
-        let lib_has_tests = lib_src.as_ref().is_some_and(|src_path| {
-            let dir = match src_path.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir,
-                _ => Path::new("."),
-            };
-            file_has_test_attr(src_path) || dir_has_test_attr_excluding(dir, &bin_paths)
-        });
-        if lib_has_tests {
-            if let Some(src_path) = lib_src {
+        if let Some(src_path) = lib_src {
+            let dir = src_path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if file_has_test_attr(&src_path) || dir_has_test_attr_excluding(dir, &bin_paths) {
                 found.push(UnitTestPackage {
                     package: name.to_owned(),
                     src_path,
-                    bin_only: false,
+                    bin: None,
                 });
             }
-            continue;
         }
-        let bin_with_tests = bin_paths.iter().find(|src_path| {
-            if bin_target_has_tests(src_path) {
-                return true;
+        for (bin, src_path) in bins {
+            if bin_target_has_tests(&src_path) {
+                found.push(UnitTestPackage {
+                    package: name.to_owned(),
+                    src_path,
+                    bin: Some(bin.to_owned()),
+                });
             }
-            lib_src.is_none()
-                && src_path
-                    .parent()
-                    .filter(|dir| !dir.as_os_str().is_empty())
-                    .is_some_and(dir_has_test_attr)
-        });
-        if let Some(src_path) = bin_with_tests {
-            found.push(UnitTestPackage {
-                package: name.to_owned(),
-                src_path: src_path.clone(),
-                bin_only: true,
-            });
         }
     }
     found.sort();
@@ -852,7 +883,7 @@ fn cargo_test_args_in_segment<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]
 
 fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: bool) -> bool {
     if is_lib {
-        return cargo_test_covers_unit(line, package, false);
+        return cargo_test_covers_unit(line, package, None);
     }
     let uncommented = line.split('#').next().unwrap_or("").trim();
     if uncommented.is_empty() {
@@ -936,7 +967,7 @@ fn cargo_test_covers_x86_root(line: &str, package: &str, target: &str, is_lib: b
     false
 }
 
-fn cargo_test_covers_unit(line: &str, package: &str, bin_only: bool) -> bool {
+fn cargo_test_covers_unit(line: &str, package: &str, bin: Option<&str>) -> bool {
     let uncommented = line.split('#').next().unwrap_or("").trim();
     if uncommented.is_empty() {
         return false;
@@ -949,6 +980,7 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin_only: bool) -> bool {
         let mut has_pkg = false;
         let mut has_lib = false;
         let mut has_bin = false;
+        let mut matches_bin = false;
         let mut has_other_target = false;
         let mut has_all_targets = false;
         let mut disqualified = false;
@@ -990,13 +1022,20 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin_only: bool) -> bool {
                     has_other_target = true;
                 }
                 "--lib" => has_lib = true,
-                "--bins" => has_bin = true,
+                "--bins" => {
+                    has_bin = true;
+                    matches_bin = true;
+                }
                 "--bin" => {
                     has_bin = true;
+                    matches_bin |= bin.is_some_and(|name| args.get(i + 1) == Some(&name));
                     i += 2;
                     continue;
                 }
-                t if t.starts_with("--bin=") => has_bin = true,
+                t if t.starts_with("--bin=") => {
+                    has_bin = true;
+                    matches_bin |= bin == t.strip_prefix("--bin=");
+                }
                 "--all-targets" => has_all_targets = true,
                 _ => {}
             }
@@ -1005,8 +1044,8 @@ fn cargo_test_covers_unit(line: &str, package: &str, bin_only: bool) -> bool {
         if disqualified || !has_pkg {
             continue;
         }
-        let target_matches = if bin_only {
-            has_bin || has_all_targets || (!has_lib && !has_other_target)
+        let target_matches = if bin.is_some() {
+            matches_bin || has_all_targets || (!has_bin && !has_lib && !has_other_target)
         } else {
             has_lib || has_all_targets || (!has_bin && !has_other_target)
         };
@@ -1039,15 +1078,19 @@ pub fn unit_test_errors(
         let in_closure = platform_closure.contains(package);
         let in_recipe = recipe_bodies.iter().any(|text| {
             text.lines()
-                .any(|line| cargo_test_covers_unit(line, package, unit.bin_only))
+                .any(|line| cargo_test_covers_unit(line, package, unit.bin.as_deref()))
         });
         let in_x86 = x86_commands
             .iter()
-            .any(|line| cargo_test_covers_unit(line, package, unit.bin_only));
+            .any(|line| cargo_test_covers_unit(line, package, unit.bin.as_deref()));
         let is_exempt = exempt.contains(package);
         if !in_closure && !in_recipe && !in_x86 && !is_exempt {
+            let target = unit.bin.as_ref().map_or_else(
+                || "lib/bin unit tests".to_owned(),
+                |name| format!("bin `{name}` unit tests"),
+            );
             errors.push(format!(
-                "{package}: has lib/bin unit tests ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `lib-lane` manual exemption",
+                "{package}: has {target} ({}) that no lane runs: not in the carrick-cli platform closure, no recipe line `-p {package} --lib`, not in ci.yml `{X86_HOST_JOB}`, and no `lib-lane` manual exemption",
                 unit.src_path.display()
             ));
         }
@@ -1082,36 +1125,60 @@ fn lib_exemptions(metadata: &Value) -> BTreeMap<String, String> {
 fn load_platform_closure(
     root: &Path,
     justfile_path: &Path,
+    justfile: &str,
 ) -> Result<BTreeSet<String>, TestLanesError> {
-    let mut command = Command::new("just");
-    command
-        .current_dir(root)
-        .arg("--justfile")
-        .arg(justfile_path)
-        .arg("_platform_crates");
-    if std::env::var_os("CARRICK_XTASK_BIN").is_none()
-        && let Ok(exe) = std::env::current_exe()
-    {
-        command.env("CARRICK_XTASK_BIN", exe);
+    let mut covered = BTreeSet::new();
+    if recipe_text(root, justfile, "_test-unit-workspace").is_none() {
+        return Ok(covered);
     }
-    let output = command.output().map_err(|source| TestLanesError::Io {
-        path: PathBuf::from("just"),
-        source,
-    })?;
-    if !output.status.success() {
-        return Err(TestLanesError::Check(format!(
-            "just _platform_crates failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let records = crate::test_shards::linux_unit_records(root, justfile_path, target).map_err(
+            |error| TestLanesError::Check(format!("{target} unit lane capture: {error}")),
+        )?;
+        let mut parallel = BTreeSet::new();
+        let mut serial = BTreeSet::new();
+        for record in &records {
+            // Records start with compilation unit, threads, stack and cwd,
+            // followed by Cargo argv. The split passes must both select a package.
+            let Some(test) = record[4..].iter().position(|arg| arg == "test") else {
+                continue;
+            };
+            let mut args = record[test + 5..].iter().map(String::as_str);
+            let mut selected = BTreeSet::new();
+            let mut lib = false;
+            let mut bins = false;
+            let pass = loop {
+                match args.next() {
+                    Some("-p" | "--package") => {
+                        if let Some(package) = args.next() {
+                            selected.insert(package.to_owned());
+                        }
+                    }
+                    Some("--features" | "--target") => {
+                        args.next();
+                    }
+                    Some("--lib") => lib = true,
+                    Some("--bins") => bins = true,
+                    Some("--locked" | "--offline" | "--no-default-features" | "--no-fail-fast") => {
+                    }
+                    Some("--") if args.by_ref().eq(["--skip", "serial_host"]) => {
+                        break Some(&mut parallel);
+                    }
+                    Some("serial_host") if args.next().is_none() => break Some(&mut serial),
+                    None => break Some(&mut covered),
+                    _ => break None,
+                }
+            };
+            if lib
+                && bins
+                && let Some(pass) = pass
+            {
+                pass.extend(selected);
+            }
+        }
+        covered.extend(parallel.intersection(&serial).cloned());
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let tokens: Vec<&str> = stdout.split_whitespace().collect();
-    Ok(tokens
-        .windows(2)
-        .filter(|w| w[0] == "-p")
-        .map(|w| w[1].to_owned())
-        .collect())
+    Ok(covered)
 }
 
 /// The CI job that runs x86_64-only host tests (#1269): every other host-lane
@@ -1410,7 +1477,7 @@ pub fn run(
                 })?;
             errors.extend(x86_root_errors(&workflow, &x86_roots));
             let unit_packages = unit_test_packages(&metadata);
-            let platform_closure = load_platform_closure(root, &path)?;
+            let platform_closure = load_platform_closure(root, &path, &text)?;
             let lib_exempt = lib_exemptions(&metadata);
             let exempt_names: BTreeSet<String> = lib_exempt.keys().cloned().collect();
             errors.extend(unit_test_errors(
@@ -1790,7 +1857,7 @@ docker = "pending oracle"
             vec![UnitTestPackage {
                 package: "demo".to_owned(),
                 src_path: lib_path.clone(),
-                bin_only: false,
+                bin: None,
             }]
         );
 
@@ -1894,7 +1961,7 @@ docker = "pending oracle"
             vec![UnitTestPackage {
                 package: "tested".to_owned(),
                 src_path: tested_path,
-                bin_only: false,
+                bin: None,
             }]
         );
     }
@@ -1932,12 +1999,12 @@ docker = "pending oracle"
                 UnitTestPackage {
                     package: "binonly".to_owned(),
                     src_path: bin_path,
-                    bin_only: true,
+                    bin: Some("binonly".to_owned()),
                 },
                 UnitTestPackage {
                     package: "demo".to_owned(),
                     src_path: lib_path,
-                    bin_only: false,
+                    bin: None,
                 },
             ]
         );
@@ -2107,11 +2174,12 @@ docker = "pending oracle"
         )
         .expect_err("run(Check) must reject every false-negative coverage case");
         let msg = err.to_string();
-        for pkg in ["uncovered-tokio", "uncovered-cfg", "uncovered-bin"] {
-            assert!(
-                msg.contains(&format!("{pkg}: has lib/bin unit tests")),
-                "missing expected error for {pkg} in:\n{msg}"
-            );
+        for expected in [
+            "uncovered-tokio: has lib/bin unit tests",
+            "uncovered-cfg: has lib/bin unit tests",
+            "uncovered-bin: has bin `uncovered-bin` unit tests",
+        ] {
+            assert!(msg.contains(expected), "missing {expected} in:\n{msg}");
         }
     }
 
@@ -2137,18 +2205,23 @@ docker = "pending oracle"
 
         // 2. Bin-only package with two binaries where only `alpha` has unit tests.
         let multi_dir = root.join("crates/multi-bin");
-        std::fs::create_dir_all(multi_dir.join("src/bin")).unwrap();
+        std::fs::create_dir_all(multi_dir.join("src")).unwrap();
         std::fs::write(
             multi_dir.join("Cargo.toml"),
-            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"alpha\"\npath = \"src/alpha.rs\"\n\n[[bin]]\nname = \"beta\"\npath = \"src/beta.rs\"\n",
         )
         .unwrap();
         std::fs::write(
-            multi_dir.join("src/bin/alpha.rs"),
-            "#[test]\nfn alpha_unit() {}\nfn main() {}\n",
+            multi_dir.join("src/alpha.rs"),
+            "mod alpha_test;\nfn main() {}\n",
         )
         .unwrap();
-        std::fs::write(multi_dir.join("src/bin/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            multi_dir.join("src/alpha_test.rs"),
+            "#[test]\nfn alpha_unit() {}\n",
+        )
+        .unwrap();
+        std::fs::write(multi_dir.join("src/beta.rs"), "fn main() {}\n").unwrap();
 
         std::fs::write(
             root.join("Cargo.toml"),
@@ -2156,6 +2229,7 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
         std::fs::write(
             root.join(".github/workflows/ci.yml"),
             "jobs:\n  x86-host-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          true\n",
@@ -2168,18 +2242,9 @@ docker = "pending oracle"
             "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
-        let mut out = Vec::new();
-        let err = run(
-            root,
-            TestLanesArgs {
-                metadata: None,
-                action: TestLanesAction::Check {
-                    justfile: PathBuf::from("justfile"),
-                },
-            },
-            &mut out,
-        )
-        .expect_err("run(Check) must reject uncovered bin targets in lib+bin and multi-bin crates");
+        let err = check_fixture(root).expect_err(
+            "run(Check) must reject uncovered bin targets in lib+bin and multi-bin crates",
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("both-targets: has bin `both-targets` unit tests"),
@@ -2244,6 +2309,7 @@ carrick-linux-unit = { path = "../carrick-linux-unit" }
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
         std::fs::write(root.join(".github/workflows/ci.yml"), "jobs: {}\n").unwrap();
         let lock = Command::new("cargo")
             .arg("generate-lockfile")
@@ -2257,7 +2323,7 @@ carrick-linux-unit = { path = "../carrick-linux-unit" }
             String::from_utf8_lossy(&lock.stderr)
         );
         let justfile = r#"
-_platform_target := "--target=aarch64-apple-darwin"
+_platform_target := "--target=" + env("CARRICK_TEST_CAPTURE_LINUX_TARGET", "aarch64-apple-darwin")
 _platform_features := ""
 _platform_crates:
     @cargo tree --locked -p carrick-cli {{_platform_target}} {{_platform_features}} --prefix none | sed -E 's/^([^ ]+).*/-p \1/'

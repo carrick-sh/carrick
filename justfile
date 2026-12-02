@@ -40,6 +40,10 @@ _platform_features := if os() == "macos" { "" \
 } else if os() == "netbsd" { "--no-default-features --features platform-netbsd" \
 } else { "UNSUPPORTED-HOST" }
 
+# Only the unit-lane audit resolves Cargo trees for a different CI target.
+_capture_linux_target := if env("CARRICK_TEST_CAPTURE", "") != "" { env("CARRICK_TEST_CAPTURE_LINUX_TARGET", "") } else { "" }
+_platform_tree_flags := if _capture_linux_target == "" { _platform_features } else { "--target " + quote(_capture_linux_target) + " --no-default-features --features syscall-shim,platform-linux" }
+
 # Show the recipe list (default).
 default:
     @just --list
@@ -56,7 +60,7 @@ default:
 _platform_crates:
     #!/usr/bin/env bash
     set -euo pipefail
-    pkgs="$({{_admit}} {{_cargo}} tree -p carrick-cli {{_platform_features}} --prefix none | grep -oE '^carrick-[a-z0-9-]+' | sort -u | sed 's/^/-p /' | tr '\n' ' ')"
+    pkgs="$({{_admit}} {{_cargo}} tree -p carrick-cli {{_platform_tree_flags}} --prefix none | grep -oE '^carrick-[a-z0-9-]+' | sort -u | sed 's/^/-p /' | tr '\n' ' ')"
     case " $pkgs " in
         *" -p carrick-cli "*) ;;
         *) echo "platform package discovery omitted carrick-cli" >&2; exit 1 ;;
