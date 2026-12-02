@@ -2406,7 +2406,10 @@ where
                     HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
                         return Ok(Aarch64Exit::MaintenanceDone);
                     }
-                    HvcImmediateKind::Kick => return Ok(Aarch64Exit::Kicked),
+                    HvcImmediateKind::Kick => {
+                        self.take_el0_kick_boundary()?;
+                        return Ok(Aarch64Exit::Kicked);
+                    }
                     HvcImmediateKind::Idle => return Ok(Aarch64Exit::Halt),
                     HvcImmediateKind::MetadataGrant
                         if self.read_gpr(0)? == carrick_el1_abi::GRANT_OP_ROOT_EXIT =>
@@ -2541,6 +2544,33 @@ where
 }
 
 impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
+    /// Decode the EL1 vector's `hvc #4` kick boundary as HVF does: EL1 has
+    /// left its IRQ or signal-check hook with ELR/SPSR_EL1 holding the
+    /// interrupted EL0 state, so the kick is served (withdrawn) and that EL0
+    /// state becomes the live PC and PSTATE. Left at the vector, the engine
+    /// absorbs it as a kick landed inside EL1, re-pends the kick IRQ, and the
+    /// guest re-takes it into the same hook and `hvc #4`: a livelock (#3506).
+    fn take_el0_kick_boundary(&mut self) -> Result<(), TrapError> {
+        let pstate = Pstate::restore(self.cpu.el1.spsr).ok_or_else(|| {
+            TrapError::Hypervisor(format!(
+                "hvc #4 kick boundary with illegal SPSR_EL1 {:#x} at PC={:#x}",
+                self.cpu.el1.spsr.0, self.cpu.pc.0
+            ))
+        })?;
+        if pstate.el != carrick_softcpu_aarch64::state::ExceptionLevel::El0 {
+            return Err(TrapError::Hypervisor(format!(
+                "hvc #4 kick boundary with a non-EL0 SPSR_EL1 {:#x} at PC={:#x}",
+                self.cpu.el1.spsr.0, self.cpu.pc.0
+            )));
+        }
+        self.cpu
+            .gic
+            .set_pending(carrick_el1_abi::GIC_KICK_INTID, false);
+        self.cpu.pc = self.cpu.el1.elr;
+        self.cpu.pstate = pstate;
+        Ok(())
+    }
+
     /// Make pending in this seat's redistributor the SGIs other seats sent
     /// it ([`SoftRunSeat::raise_sgi`]).
     fn absorb_sgis(&mut self) {

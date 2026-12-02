@@ -3034,3 +3034,67 @@ fn a_host_alias_map_fixed_replacement_under_stage2_contention_succeeds_not_enome
         "replaced host alias must round-trip SECOND_SENTINEL"
     );
 }
+
+/// `hvc #4` (the EL1 vector's IRQ / signal-check hook boundary).
+const A64_HVC_KICK: u32 = 0xd400_0082;
+/// An EL0 resume point and PSTATE (EL0t, NZCV = 0b0110) the hook leaves in
+/// ELR/SPSR_EL1; distinct high bits so a truncated or dropped word shows.
+const KICK_EL0_PC: u64 = 0x0000_8c00_0123_4568;
+const KICK_EL0_SPSR: u64 = 0x6000_0000;
+
+/// Park the root vCPU at EL1 on an `hvc #4` with the interrupted EL0 state in
+/// ELR/SPSR_EL1, as the EL1 IRQ and signal-check hooks leave it.
+fn program_el1_kick_boundary(engine: &mut SoftAarch64Engine<TerminatorExecutor>) {
+    let root = engine.backend().carrier_maintenance_root().unwrap().raw();
+    let vcpu = engine.vcpu_mut();
+    program_idle_wait(vcpu, root, 0, 0);
+    vcpu.set_reg(Reg::ElrEl1, KICK_EL0_PC).unwrap();
+    vcpu.set_reg(Reg::SpsrEl1, KICK_EL0_SPSR).unwrap();
+}
+
+/// #3506: the soft carrier decodes the EL1 hook's `hvc #4` as HVF does: the
+/// interrupted EL0 state in ELR/SPSR_EL1 becomes the live PC and PSTATE.
+/// Red on main: the exit stays at the EL1 vector, so the shared engine
+/// absorbs it as a kick inside EL1 and re-pends the kick IRQ.
+#[test]
+fn soft_hvc4_kick_boundary_resumes_the_interrupted_el0_state() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+
+    let exit = engine.vcpu_mut().run().expect("run to the hvc #4 boundary");
+    assert!(
+        matches!(exit, Aarch64Exit::Kicked),
+        "expected Kicked, got {exit:?}"
+    );
+    let vcpu = engine.vcpu();
+    assert_eq!(vcpu.get_reg(Reg::Pc).unwrap(), KICK_EL0_PC);
+    let pstate = vcpu.get_reg(Reg::Pstate).unwrap();
+    assert_eq!(pstate & 0xf, 0, "EL0t, got PSTATE {pstate:#x}");
+    assert_eq!(pstate & 0xf000_0000, 0x6000_0000, "PSTATE {pstate:#x}");
+}
+
+/// #3506 through the production engine loop: an `hvc #4` hook boundary is a
+/// kick at EL0 that `next_syscall` reports (`Ok(None)`) so the runner serves
+/// its host work, never a kick it re-arms into the same hook forever (the
+/// four hosted production-dispatch hangs). The bound only decides a failure.
+#[test]
+fn soft_hvc4_kick_boundary_returns_to_the_runner() {
+    use carrick_hal::SyscallTrap as _;
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = engine.next_syscall().map_err(|e| format!("{e:?}"));
+        let pc = engine.vcpu().get_reg(Reg::Pc).unwrap();
+        let _ = tx.send((result, pc));
+        engine
+    });
+    let (result, pc) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("next_syscall livelocked on the hvc #4 kick boundary");
+    assert_eq!(result, Ok(None));
+    assert_eq!(pc, KICK_EL0_PC);
+}
