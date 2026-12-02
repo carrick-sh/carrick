@@ -2546,6 +2546,30 @@ mod forward_execution_tests {
         );
     }
 
+    #[test]
+    fn x86_cpl0_image_abi_pins_carrier_and_identity_layouts() {
+        assert_eq!(
+            carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+            [1, 16, 8, 0, 1, 4, 8, 1, 2, 3]
+        );
+        assert_eq!(
+            carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            [1, 24, 8, 0, 8, 16]
+        );
+        assert_eq!(
+            carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+            [1, 8, 4, 0, 4]
+        );
+        validate_layout_hash(carrick_el1_abi::EL1_ABI_LAYOUT_HASH)
+            .expect("current CPL0 layout hash is accepted");
+        let stale = carrick_el1_abi::EL1_ABI_LAYOUT_HASH ^ 1;
+        assert!(matches!(
+            validate_layout_hash(stale),
+            Err(TrapError::ImageAbiMismatch { expected, found })
+                if expected == carrick_el1_abi::EL1_ABI_LAYOUT_HASH && found == stale
+        ));
+    }
+
     /// #2142: after a root `execve`, the forward leader rule names the run
     /// root's TID for the successor MM only; the predecessor MM is no longer
     /// the root's, and a stale predecessor cannot rebind it again.

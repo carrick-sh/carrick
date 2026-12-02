@@ -1923,6 +1923,7 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
 
 /// Zero is the unstamped state. The writer owns state 1 until it publishes
 /// state 2; readers acquire that publication before decoding either word.
+#[repr(C)]
 struct CarrierCapabilitiesSlot {
     state: AtomicU32,
     facts: AtomicU64,
@@ -1939,6 +1940,16 @@ pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 6] = [
     core::mem::offset_of!(CarrierCapabilitiesSlot, facts) as u64,
     core::mem::offset_of!(CarrierCapabilitiesSlot, frequency) as u64,
 ];
+
+// Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
+#[cfg(not(feature = "loom"))]
+const _: () = {
+    assert!(core::mem::size_of::<CarrierCapabilitiesSlot>() == 24);
+    assert!(core::mem::align_of::<CarrierCapabilitiesSlot>() == 8);
+    assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, state) == 0);
+    assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, facts) == 8);
+    assert!(core::mem::offset_of!(CarrierCapabilitiesSlot, frequency) == 16);
+};
 
 impl CarrierCapabilitiesSlot {
     fn publish(
@@ -7964,5 +7975,26 @@ mod layout_manifest {
         field!(ZoneRecord, native_owned, AtomicU32, 116, 4, 4);
         field!(ZoneRecord, ctx, UnsafeCell<ThreadCtx>, 192, 832, 16);
         field!(ZoneRecord, wake, WakeLink, 1024, 24, 8);
+    }
+
+    #[test]
+    fn carrier_capabilities_slot() {
+        assert_eq!(
+            (
+                size_of::<CarrierCapabilitiesSlot>(),
+                align_of::<CarrierCapabilitiesSlot>()
+            ),
+            (24, 8)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |CarrierCapabilitiesSlot {
+                     state: _,
+                     facts: _,
+                     frequency: _,
+                 }: CarrierCapabilitiesSlot| {};
+        field!(CarrierCapabilitiesSlot, state, AtomicU32, 0, 4, 4);
+        field!(CarrierCapabilitiesSlot, facts, AtomicU64, 8, 8, 8);
+        field!(CarrierCapabilitiesSlot, frequency, AtomicU64, 16, 8, 8);
+        assert_eq!(CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS, [1, 24, 8, 0, 8, 16]);
     }
 }

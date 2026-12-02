@@ -1339,6 +1339,32 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
     ])
 };
 
+#[cfg(not(feature = "loom"))]
+const _: () = {
+    const fn eq_words<const N: usize>(actual: &[u64; N], expected: &[u64; N]) -> bool {
+        let mut i = 0;
+        while i < N {
+            if actual[i] != expected[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    assert!(eq_words(
+        &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+        &[1, 16, 8, 0, 1, 4, 8, 1, 2, 3],
+    ));
+    assert!(eq_words(
+        &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+        &[1, 24, 8, 0, 8, 16],
+    ));
+    assert!(eq_words(
+        &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+        &[1, 8, 4, 0, 4],
+    ));
+};
+
 /// Host/image protocol facts no record layout shows: encodings, reply
 /// states and crossing ports whose meaning one side must share with the
 /// other. Hashed into [`EL1_ABI_LAYOUT_HASH`], so a host and an image that
@@ -7524,6 +7550,89 @@ mod layout_manifest {
             8,
             8
         );
+    }
+
+    #[test]
+    fn carrier_capabilities_and_root_identity() {
+        use carrick_core_abi::carrier_capabilities::{
+            CARRIER_CAPABILITIES_LAYOUT_FACTS, CarrierCapabilities, ROOT_IDENTITY_LAYOUT_FACTS,
+            RootIdentity,
+        };
+        assert_eq!(
+            (
+                size_of::<CarrierCapabilities>(),
+                align_of::<CarrierCapabilities>()
+            ),
+            (16, 8)
+        );
+        assert_eq!(
+            CARRIER_CAPABILITIES_LAYOUT_FACTS,
+            [1, 16, 8, 0, 1, 4, 8, 1, 2, 3]
+        );
+        assert_eq!(
+            (size_of::<RootIdentity>(), align_of::<RootIdentity>()),
+            (8, 4)
+        );
+        assert_eq!(ROOT_IDENTITY_LAYOUT_FACTS, [1, 8, 4, 0, 4]);
+    }
+
+    #[cfg(not(feature = "loom"))]
+    #[test]
+    fn carrier_capabilities_slot() {
+        assert_eq!(
+            carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            [1, 24, 8, 0, 8, 16]
+        );
+    }
+
+    #[cfg(not(feature = "loom"))]
+    #[test]
+    fn arm_el1_image_abi_pins_carrier_and_identity_layouts() {
+        extern crate std;
+        assert_eq!(
+            carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+            [1, 16, 8, 0, 1, 4, 8, 1, 2, 3]
+        );
+        assert_eq!(
+            carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            [1, 24, 8, 0, 8, 16]
+        );
+        assert_eq!(
+            carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+            [1, 8, 4, 0, 4]
+        );
+
+        let mut image = std::vec![0u8; 64];
+        image[0..4].copy_from_slice(&IMAGE_MAGIC);
+        image[4..8].copy_from_slice(&IMAGE_VERSION.to_le_bytes());
+        image[24..32].copy_from_slice(&40u64.to_le_bytes());
+        image[40..48].copy_from_slice(&EL1_ABI_LAYOUT_HASH.to_le_bytes());
+        assert!(check_image_abi(&image).is_ok());
+
+        let baseline = hash_layout_facts(&[
+            &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+            &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+        ]);
+        let mut reordered_slot = carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS;
+        reordered_slot.swap(3, 4);
+        assert_ne!(
+            baseline,
+            hash_layout_facts(&[
+                &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+                &reordered_slot,
+                &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+            ])
+        );
+        let stale_hash = EL1_ABI_LAYOUT_HASH ^ 1;
+        image[40..48].copy_from_slice(&stale_hash.to_le_bytes());
+        assert!(matches!(
+            check_image_abi(&image),
+            Err(ImageAbiError::LayoutMismatch {
+                expected,
+                found,
+            }) if expected == EL1_ABI_LAYOUT_HASH && found == stale_hash
+        ));
     }
 }
 

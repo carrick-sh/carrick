@@ -146,3 +146,94 @@ pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
     core::mem::offset_of!(RootIdentity, namespace_pid) as u64,
     core::mem::offset_of!(RootIdentity, tid) as u64,
 ];
+
+// Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
+const _: () = {
+    assert!(core::mem::size_of::<CarrierCapabilities>() == 16);
+    assert!(core::mem::align_of::<CarrierCapabilities>() == 8);
+    assert!(core::mem::offset_of!(CarrierCapabilities, executors) == 0);
+    assert!(core::mem::offset_of!(CarrierCapabilities, cpu_count) == 1);
+    assert!(core::mem::offset_of!(CarrierCapabilities, vcpu_budget) == 4);
+    assert!(core::mem::offset_of!(CarrierCapabilities, counter_frequency) == 8);
+    assert!(ThreadExecutors::Siblings as u64 == 1);
+    assert!(ThreadExecutors::RingScheduled as u64 == 2);
+    assert!(ThreadExecutors::RootOnly as u64 == 3);
+
+    assert!(core::mem::size_of::<RootIdentity>() == 8);
+    assert!(core::mem::align_of::<RootIdentity>() == 4);
+    assert!(core::mem::offset_of!(RootIdentity, namespace_pid) == 0);
+    assert!(core::mem::offset_of!(RootIdentity, tid) == 4);
+};
+
+#[cfg(test)]
+mod layout_manifest {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+
+    macro_rules! field {
+        ($record:ty, $field:ident, $ty:ty, $offset:literal, $size:literal, $align:literal) => {
+            // Type-check the manifest's field type without constructing a record.
+            let _ = |record: &$record| {
+                let _: &$ty = &record.$field;
+            };
+            assert_eq!(
+                (
+                    offset_of!($record, $field),
+                    size_of::<$ty>(),
+                    align_of::<$ty>()
+                ),
+                ($offset, $size, $align),
+                concat!(stringify!($record), "::", stringify!($field))
+            );
+        };
+    }
+
+    #[test]
+    fn carrier_capabilities() {
+        assert_eq!(
+            (
+                size_of::<CarrierCapabilities>(),
+                align_of::<CarrierCapabilities>()
+            ),
+            (16, 8)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |CarrierCapabilities {
+                     executors: _,
+                     cpu_count: _,
+                     vcpu_budget: _,
+                     counter_frequency: _,
+                 }: CarrierCapabilities| {};
+        field!(CarrierCapabilities, executors, ThreadExecutors, 0, 1, 1);
+        field!(CarrierCapabilities, cpu_count, CpuCount, 1, 1, 1);
+        field!(CarrierCapabilities, vcpu_budget, VcpuBudget, 4, 4, 4);
+        field!(
+            CarrierCapabilities,
+            counter_frequency,
+            CounterFrequency,
+            8,
+            8,
+            8
+        );
+        assert_eq!(
+            CARRIER_CAPABILITIES_LAYOUT_FACTS,
+            [1, 16, 8, 0, 1, 4, 8, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn root_identity() {
+        assert_eq!(
+            (size_of::<RootIdentity>(), align_of::<RootIdentity>()),
+            (8, 4)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |RootIdentity {
+                     namespace_pid: _,
+                     tid: _,
+                 }: RootIdentity| {};
+        field!(RootIdentity, namespace_pid, NonZeroU32, 0, 4, 4);
+        field!(RootIdentity, tid, NonZeroU32, 4, 4, 4);
+        assert_eq!(ROOT_IDENTITY_LAYOUT_FACTS, [1, 8, 4, 0, 4]);
+    }
+}
