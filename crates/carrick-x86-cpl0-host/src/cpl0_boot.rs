@@ -1545,6 +1545,19 @@ mod forward_execution_tests {
             InitialTaskBinding,
             RootGpa,
         ) {
+            let (authority, mut custody, initial, root_gpa) = Self::unbound_initial(with_pod);
+            custody.bind_initial_task_identity(initial).unwrap();
+            (authority, custody, initial, root_gpa)
+        }
+
+        fn unbound_initial(
+            with_pod: bool,
+        ) -> (
+            Arc<FrameInventoryAuthority>,
+            BootstrapCustody<MemoryTestIo>,
+            InitialTaskBinding,
+            RootGpa,
+        ) {
             let nz = |v| NonZeroU64::new(v).unwrap();
             let mut ram = GuestRam::new();
             ram.add_window(0, 0x2_0000, WindowKind::Private).unwrap();
@@ -1632,7 +1645,7 @@ mod forward_execution_tests {
             } else {
                 Vec::new()
             };
-            let mut custody = BootstrapCustody::new(
+            let custody = BootstrapCustody::new(
                 memory,
                 ram,
                 None,
@@ -1663,7 +1676,6 @@ mod forward_execution_tests {
                 visible: VisibleRootIdentity::of_namespace(Some(1), Some(1))
                     .expect("root namespace identity"),
             };
-            custody.bind_initial_task_identity(initial).unwrap();
             (authority, custody, initial, root_gpa)
         }
 
@@ -2505,6 +2517,32 @@ mod forward_execution_tests {
             ),
             (Some(1), Some(1)),
             "bind_execution keeps the root's namespace view"
+        );
+    }
+
+    #[test]
+    fn refused_initial_stdio_admission_can_retry_without_stale_root_identity() {
+        let (_authority, mut custody, initial, _) = ForwardVenueFixture::unbound_initial(false);
+        let execution = Arc::clone(&custody.0.files.execution);
+        let held = execution.read();
+        assert!(
+            custody.bind_initial_task_identity(initial).is_err(),
+            "stopped stdio custody must refuse while a reader holds it"
+        );
+        // SAFETY: the stopped fixture retains the initialized bootstrap page.
+        assert_eq!(
+            unsafe { custody.metadata::<ThreadLifecyclePage>(0) }.root_identity(),
+            None,
+            "a refused bind must not publish the write-once root identity"
+        );
+        drop(held);
+        custody
+            .bind_initial_task_identity(initial)
+            .expect("root admission succeeds after custody is released");
+        // SAFETY: the stopped fixture retains the initialized bootstrap page.
+        assert_eq!(
+            unsafe { custody.metadata::<ThreadLifecyclePage>(0) }.root_identity(),
+            Some(initial.visible)
         );
     }
 
