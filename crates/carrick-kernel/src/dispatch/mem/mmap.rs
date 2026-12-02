@@ -342,6 +342,37 @@ fn overlaps_clock_stub(address: u64, length: u64) -> Result<bool, LinuxErrno> {
     Ok(super::overlaps_el0_clock_stub(address, length))
 }
 
+fn unmap_guest_spans<M: CurrentMmMemory>(
+    memory: &mut M,
+    spans: &[super::vma::GuestUnmapSpan],
+) -> Result<(), LinuxErrno> {
+    for span in spans {
+        let len_usize = usize::try_from(span.len()).map_err(|_| LINUX_ENOMEM)?;
+        if memory.unmap_range(span.start().raw(), len_usize).is_err() {
+            return Err(LINUX_ENOMEM);
+        }
+        mark_range_unmapped(memory, span.start().raw(), len_usize);
+    }
+    Ok(())
+}
+
+fn unmap_guest_alias_spans<M: CurrentMmMemory>(
+    memory: &mut M,
+    spans: &[super::vma::GuestUnmapSpan],
+) -> Result<(), LinuxErrno> {
+    for span in spans {
+        let len_usize = usize::try_from(span.len()).map_err(|_| LINUX_ENOMEM)?;
+        if memory
+            .unmap_alias_range(span.start().raw(), len_usize)
+            .is_err()
+        {
+            return Err(LINUX_ENOMEM);
+        }
+        mark_range_unmapped(memory, span.start().raw(), len_usize);
+    }
+    Ok(())
+}
+
 impl<'a> MemView<'a> {
     define_syscall! {
         mm_mutation fn mmap_served(this, cx, requested: GuestPtr, length: u64, prot: u64, flags: u64, fd: Fd, offset: u64) {
@@ -2711,9 +2742,10 @@ impl<'a> MemView<'a> {
             let mut host_alias_dispatch = this.begin_conditional_vma_dispatch(&permit);
             let page_size = this.linux_page_size();
             // Linux munmap EINVAL edges (__vm_munmap): the address must be
-            // page-aligned and the length non-zero. LTP munmap03 munmaps the
-            // address of a BSS global (8-aligned, not page-aligned) and that
-            // address + 8, expecting EINVAL — carrick lacked the alignment gate.
+            // page-aligned, the length non-zero, and the range within the
+            // guest ABI's user VA ceiling. LTP munmap03 munmaps the address of
+            // a BSS global (8-aligned, not page-aligned) and that address + 8,
+            // expecting EINVAL.
             if !address.0.is_multiple_of(page_size) {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             }
@@ -2728,8 +2760,21 @@ impl<'a> MemView<'a> {
                 Ok(true) => return Ok(DispatchOutcome::errno(LINUX_EPERM)),
                 Err(errno) => return Ok(DispatchOutcome::errno(errno)),
             }
-            let had_vma = guest_vma_overlaps_locked(&this.mem().lock(), address.0, aligned_len);
+            if address
+                .0
+                .checked_add(aligned_len)
+                .is_none_or(|end| end > user_ceiling.exclusive_end())
+            {
+                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+            }
+            // Intersect the requested range with the caller's live guest VMA
+            // rows only (excluding all carrier-owned windows and unmapped
+            // holes). Every stage-1 invalidation below operates exclusively on
+            // these typed `GuestUnmapSpan`s, so guest `munmap` can never name
+            // or unmap a carrier window (EL1 vectors/region, page-table pool,
+            // GIC, etc.) and unmapping a hole returns 0 per Linux semantics.
             let (
+                unmap_spans,
                 shared_owned,
                 shared_carvable,
                 shared_preview,
@@ -2738,7 +2783,14 @@ impl<'a> MemView<'a> {
             ) = {
                 let mem_authority_17 = this.mem();
                 let mem = mem_authority_17.lock();
+                let spans = super::vma::GuestUnmapSpan::intersect_guest_vmas(
+                    &mem,
+                    address.0,
+                    aligned_len,
+                    page_size,
+                );
                 (
+                    spans,
                     mem.shared.guest_range_has_owner(address.0, aligned_len),
                     mem.shared.guest_range_is_carvable(address.0, aligned_len),
                     mem.shared.guest_range_fragments(address.0, aligned_len),
@@ -2747,17 +2799,16 @@ impl<'a> MemView<'a> {
                         .source_range_is_carvable(address.0, aligned_len, None),
                 )
             };
+            if unmap_spans.is_empty() {
+                return Ok(DispatchOutcome::Returned { value: 0 });
+            }
             if shared_owned && !shared_carvable || overlay_owned && !overlay_carvable {
                 return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
             }
             if !shared_owned && overlay_owned {
-                let Ok(len_usize) = usize::try_from(aligned_len) else {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
-                };
-                if cx.memory.unmap_range(address.0, len_usize).is_err() {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
+                if let Err(errno) = unmap_guest_spans(&mut *cx.memory, &unmap_spans) {
+                    return Ok(DispatchOutcome::errno(errno));
                 }
-                mark_range_unmapped(&mut *cx.memory, address.0, len_usize);
                 this.remove_mapping_metadata(address.0, aligned_len);
                 if this.mem()
                     .lock()
@@ -2770,18 +2821,13 @@ impl<'a> MemView<'a> {
                         "overlay carve_source_range failed during private overlay munmap"
                     );
                 }
-                if had_vma {
-                    this.mark_vma_dispatch(&mut host_alias_dispatch);
-                }
+                this.mark_vma_dispatch(&mut host_alias_dispatch);
                 return Ok(DispatchOutcome::Returned { value: 0 });
             }
             if shared_owned {
                 // SharedFile fragments write their exact dirty intervals back;
                 // SharedAnon removes are pure bookkeeping. The aperture stays
                 // stage-2 mapped — no hv_vm_unmap.
-                let Ok(len_usize) = usize::try_from(aligned_len) else {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
-                };
                 let Some(shared_preview) = shared_preview else {
                     return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
                 };
@@ -2791,10 +2837,9 @@ impl<'a> MemView<'a> {
                     .iter()
                     .map(|alloc| this.snapshot_shared_writeback(&mut *cx.memory, alloc))
                     .collect::<Vec<_>>();
-                if cx.memory.unmap_range(address.0, len_usize).is_err() {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
+                if let Err(errno) = unmap_guest_spans(&mut *cx.memory, &unmap_spans) {
+                    return Ok(DispatchOutcome::errno(errno));
                 }
-                mark_range_unmapped(&mut *cx.memory, address.0, len_usize);
                 this.remove_mapping_metadata(address.0, aligned_len);
                 let displaced_shared = {
                     let mem_authority_18 = this.mem();
@@ -2824,9 +2869,7 @@ impl<'a> MemView<'a> {
                 }
                 drop(displaced_shared);
                 drop(shared_preview);
-                if had_vma {
-                    this.mark_vma_dispatch(&mut host_alias_dispatch);
-                }
+                this.mark_vma_dispatch(&mut host_alias_dispatch);
                 return Ok(DispatchOutcome::Returned { value: 0 });
             }
             // A canonical alias-window guest VA is a dynamic alias mapping:
@@ -2839,52 +2882,28 @@ impl<'a> MemView<'a> {
             // must succeed. Best-effort stage-1 invalidate so use-after-munmap
             // faults; arm64 HVF has no stage-2 unmap, so the alias IPA + any dup
             // fd are reclaimed at process teardown.
-            // Misaligned addresses (e.g. RLIM_INFINITY, which LTP munmap03 passes
-            // to assert EINVAL) are already rejected by the alignment gate above;
-            // addresses outside the guest user VA range stay EINVAL below.
             let layout = this.mem().lock().layout;
             let owner_proposal = this.mem().lock().has_owner_proposal();
             if !owner_proposal && (this.range_is_alias_vma(address.0, length)
                 || mmap_address_uses_alias(address.0, length, layout, user_ceiling))
             {
-                let Ok(len_usize) = usize::try_from(aligned_len) else {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
-                };
                 // Alias teardown: invalidate AND reclaim the now-empty per-
                 // alias stage-1 sub-table (each MAP_SHARED file mapping took
                 // its own 2 MiB block + L3 table) — else the spare pool leaks
                 // one table per alias and a churning guest hits OutOfTables.
-                if cx
-                    .memory
-                    .unmap_alias_range(address.0, len_usize)
-                    .is_err()
-                {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
+                if let Err(errno) = unmap_guest_alias_spans(&mut *cx.memory, &unmap_spans) {
+                    return Ok(DispatchOutcome::errno(errno));
                 }
-                mark_range_unmapped(&mut *cx.memory, address.0, len_usize);
                 this.remove_mapping_metadata(address.0, aligned_len);
-                if had_vma {
-                    this.mark_vma_dispatch(&mut host_alias_dispatch);
-                }
+                this.mark_vma_dispatch(&mut host_alias_dispatch);
                 return Ok(DispatchOutcome::Returned { value: 0 });
             }
-            if !owner_proposal
-                && address
-                    .0
-                    .checked_add(aligned_len)
-                    .is_none_or(|end| end > user_ceiling.exclusive_end())
-            {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+            // Invalidate the covered guest VMA spans before removing any
+            // dispatcher VMA metadata or returning arena sub-ranges to the
+            // allocator.
+            if let Err(errno) = unmap_guest_spans(&mut *cx.memory, &unmap_spans) {
+                return Ok(DispatchOutcome::errno(errno));
             }
-            let Ok(len_usize) = usize::try_from(aligned_len) else {
-                return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
-            };
-            // Invalidate the freed range before removing any dispatcher VMA
-            // metadata or returning it to the allocator.
-            if cx.memory.unmap_range(address.0, len_usize).is_err() {
-                return Ok(DispatchOutcome::errno(LINUX_ENOMEM));
-            }
-            mark_range_unmapped(&mut *cx.memory, address.0, len_usize);
             this.remove_mapping_metadata(address.0, aligned_len);
             let mem_authority_19 = this.mem();
             let mut mem = mem_authority_19.lock();
@@ -2900,16 +2919,16 @@ impl<'a> MemView<'a> {
             }
             if let Some(arena) = mem.host_arena_mut() {
                 let arena_end = layout.mmap_base.saturating_add(layout.mmap_size);
-                let rel_start = address.0.max(layout.mmap_base);
-                let rel_end = address.0.saturating_add(aligned_len).min(arena_end);
-                if rel_start < rel_end {
-                    arena.release(rel_start, rel_end - rel_start);
+                for span in &unmap_spans {
+                    let rel_start = span.start().raw().max(layout.mmap_base);
+                    let rel_end = span.end().min(arena_end);
+                    if rel_start < rel_end {
+                        arena.release(rel_start, rel_end - rel_start);
+                    }
                 }
             }
             drop(mem);
-            if had_vma {
-                this.mark_vma_dispatch(&mut host_alias_dispatch);
-            }
+            this.mark_vma_dispatch(&mut host_alias_dispatch);
             Ok(DispatchOutcome::Returned { value: 0 })
         }
 

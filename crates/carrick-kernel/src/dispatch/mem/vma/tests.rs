@@ -689,3 +689,82 @@ fn vma_map_mutation_complexity_is_logarithmic_plus_affected() {
         "remove visited {remove_visits} entries; expected <= {MAX_VISITS_BOUND} (O(log N + affected))"
     );
 }
+
+#[test]
+fn guest_unmap_span_intersects_only_guest_vmas_and_excludes_carrier_windows() {
+    let mut mem = MemState::new();
+    let page = 0x1000u64;
+    let elf_text = ProcMapsEntry {
+        start: 0x40_0000,
+        end: 0x40_2000,
+        read: true,
+        write: false,
+        execute: true,
+        sharing: ProcMapSharing::Private,
+        path: "/bin/app".to_owned(),
+    };
+    // Even if a boot region overlaps a carrier window, GuestUnmapSpan must never name it.
+    let carrier_hole = ProcMapsEntry {
+        start: crate::memory::LINUX_EL1_VECTORS_BASE,
+        end: crate::memory::LINUX_EL1_VECTORS_BASE + crate::memory::LINUX_EL1_VECTORS_SIZE,
+        read: true,
+        write: true,
+        execute: true,
+        sharing: ProcMapSharing::Private,
+        path: String::new(),
+    };
+    mem.address_space_regions = Some(vec![elf_text, carrier_hole]);
+    // Also inject a synthetic dynamic map straddling the GIC window to verify
+    // defense-in-depth subtraction of carrier-only windows.
+    let gic_base = crate::memory::LINUX_GIC_WINDOW_BASE;
+    let gic_end = gic_base + crate::memory::LINUX_GIC_WINDOW_SIZE;
+    mem.dynamic_maps.push(ProcMapsEntry {
+        start: gic_base - page,
+        end: gic_end + page,
+        read: true,
+        write: true,
+        execute: false,
+        sharing: ProcMapSharing::Private,
+        path: String::new(),
+    });
+
+    // Unmapped hole yields no spans.
+    assert!(GuestUnmapSpan::intersect_guest_vmas(&mem, 0x5000_0000, page, page).is_empty());
+
+    // Carrier-only windows yield no spans.
+    for carrier_va in [
+        crate::memory::LINUX_EL1_VECTORS_BASE,
+        crate::memory::LINUX_EL1_KERNEL_BASE,
+        carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+        carrick_el1_abi::EL1_IPC_BASE,
+        gic_base,
+        carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+    ] {
+        assert!(
+            GuestUnmapSpan::intersect_guest_vmas(&mem, carrier_va, page, page).is_empty(),
+            "carrier window {carrier_va:#x} must never produce a GuestUnmapSpan"
+        );
+    }
+
+    // Superset request spanning hole + ELF text + hole returns only the ELF text.
+    let spans = GuestUnmapSpan::intersect_guest_vmas(&mem, 0x3f_f000, 4 * page, page);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        (spans[0].start().raw(), spans[0].len()),
+        (0x40_0000, 2 * page)
+    );
+
+    // Straddling the GIC window splits cleanly around the carrier window.
+    let split = GuestUnmapSpan::intersect_guest_vmas(
+        &mem,
+        gic_base - page,
+        crate::memory::LINUX_GIC_WINDOW_SIZE + 2 * page,
+        page,
+    );
+    assert_eq!(split.len(), 2);
+    assert_eq!(
+        (split[0].start().raw(), split[0].len()),
+        (gic_base - page, page)
+    );
+    assert_eq!((split[1].start().raw(), split[1].len()), (gic_end, page));
+}

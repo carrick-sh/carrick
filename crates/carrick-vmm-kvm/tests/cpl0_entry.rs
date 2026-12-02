@@ -6123,10 +6123,10 @@ helper_page:
     assert_eq!(outcome.run.exit_code, 128 + libc::SIGSEGV);
 }
 
-/// #2725 x86 ISA witness: `munmap` of an unmapped hole (`0x5000_0000`) and
-/// carrier-owned windows (`X86_KERNEL_WINDOW_BASE` `0x1000_0000`,
-/// `LINUX_EL1_VECTORS_BASE` `0x2d_0001_0000`) must return 0 (Linux semantics)
-/// and leave the carrier and subsequent syscalls alive.
+/// #2725 x86 regression coverage: `munmap` of an unmapped hole (`0x5000_0000`)
+/// and x86's low carrier window (`X86_KERNEL_WINDOW_BASE` `0x1000_0000`) must
+/// return 0 (Linux semantics) and leave the carrier and subsequent syscalls
+/// alive.
 #[test]
 fn production_munmap_hole_and_carrier_window_return_zero_and_keep_carrier_alive() {
     let asm = r#"
@@ -6149,14 +6149,6 @@ _start:
     test %rax, %rax
     jnz fail_x86_window
 
-    /* munmap(0x2d_0001_0000, 4096) — LINUX_EL1_VECTORS_BASE, must return 0. */
-    movabs $0x2d00010000, %rdi
-    mov $0x1000, %esi
-    mov $11, %eax
-    syscall
-    test %rax, %rax
-    jnz fail_arm_window
-
     /* Subsequent syscall (getpid = 39) must still succeed. */
     mov $39, %eax
     syscall
@@ -6167,13 +6159,14 @@ _start:
     jmp die
 
 fail_hole:
-    mov $21, %edi
+    neg %rax
+    add $100, %rax
+    mov %eax, %edi
     jmp die
 fail_x86_window:
-    mov $22, %edi
-    jmp die
-fail_arm_window:
-    mov $23, %edi
+    neg %rax
+    add $150, %rax
+    mov %eax, %edi
     jmp die
 fail_getpid:
     mov $24, %edi
