@@ -9425,7 +9425,12 @@ pub fn prepare_boot(
         )
         .map_err(|e| fail(e.to_string()))?;
     } else {
-        ram.add_window(0, RAM_SIZE, WindowKind::Private)
+        let zone_end =
+            META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET + size_of::<X86Cpl0Zone>() as u64;
+        let fixture_bytes = usize::try_from(zone_end.next_multiple_of(4096))
+            .map_err(|_| fail("fixture carrier zone exceeds host address space"))?
+            .max(RAM_SIZE);
+        ram.add_window(0, fixture_bytes, WindowKind::Private)
             .map_err(|e| fail(e.to_string()))?;
         if interrupts {
             ram.add_window(
