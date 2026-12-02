@@ -1578,12 +1578,12 @@ impl HvfTaskState {
         let mut child_cow_armed = self.cow_armed.lock().clone();
         child_cow_armed.hvf_mut().arm(cow_ranges);
         disarm_projected_fork_omissions(
-            &mut child_cow_armed.hvf_mut(),
+            child_cow_armed.hvf_mut(),
             request.shares_mm(),
             &projection_ranges,
         )?;
         disarm_independent_fork_mappings(
-            &mut child_cow_armed.hvf_mut(),
+            child_cow_armed.hvf_mut(),
             request.shares_mm(),
             &mappings,
         );
