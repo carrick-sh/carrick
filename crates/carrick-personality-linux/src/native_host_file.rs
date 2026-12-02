@@ -3221,7 +3221,9 @@ pub fn restarts_after_interrupt(record: &[u8]) -> bool {
     {
         return false;
     }
-    carrick_signal_core::is_native_restartable_syscall(canonical)
+    carrick_signal_core::is_native_restartable_syscall(carrick_syscall_abi::CanonicalNr::new(
+        canonical,
+    ))
 }
 
 /// Stamp a staged record whose call may wait with a deadline (a `Poll`,

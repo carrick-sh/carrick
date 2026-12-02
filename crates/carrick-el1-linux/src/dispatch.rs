@@ -2463,7 +2463,7 @@ pub(super) fn native_service_user_return(
                 && matches!(operation,
                     Some(carrick_core_abi::service::ServiceOperation::Crossing { ordinal })
                     if ordinal.raw() == frame.x[8]
-                        && carrick_signal_core::is_native_restartable_syscall(ordinal.raw()))
+                        && carrick_signal_core::is_native_restartable_syscall(carrick_syscall_abi::CanonicalNr::new(ordinal.raw())))
             {
                 frame.far = frame.x[0];
                 frame.esr = 0xfffe;
