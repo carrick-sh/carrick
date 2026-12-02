@@ -2938,7 +2938,7 @@ where
     /// The kick SGI [`Self::set_pending_irq`] makes pending is taken at the
     /// first EL0 instruction with `PSTATE.I` clear, through EL1's lower-EL
     /// IRQ vector into its `hvc #4` kick boundary
-    /// ([`Self::take_el0_kick_boundary`]), as on HVF's GIC. A kick absorbed
+    /// (`take_el0_kick_boundary`), as on HVF's GIC. A kick absorbed
     /// inside EL1 may therefore unmask the EL0 return state: left masked
     /// (Carrick's EL0 runs `DAIF` masked), a spinning EL0 never takes it and
     /// the owed kick is lost (#3368).
