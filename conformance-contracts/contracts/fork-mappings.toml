@@ -22,7 +22,7 @@ vm_free = [
   "carrick-kernel::dispatch::mem::delegated_tests::post_exec_native_fork_reserves_loaded_image_source_custody",
   "carrick-kernel::dispatch::mem::host_backing::tests::fork_source_custody_bounds_identity_work_for_many_sources",
   "carrick-vmm-hvf::trap::process_plan::tests::untouched_private_alias_repoints_retained_leaf_without_making_it_valid",
-  "carrick-aarch64::process_plan::tests::{overlay_owner_index_disambiguates_same_start_and_delta_and_excludes_candidate,translation_overlay_index_matches_both_mappings_and_aliases}",
+  "carrick-aarch64::process_plan::tests::{overlay_owner_index_disambiguates_same_start_and_delta_and_excludes_candidate,translation_overlay_index_matches_both_mappings_and_aliases,fork_repoints_untouched_alias_inside_invalid_parent_block,fork_keeps_inventoried_overlay_when_older_alias_row_is_visited_later,fork_repoint_refuses_second_uninventoried_compound_before_editing,inventory_compound_grain_is_the_cow_compound}",
 ]
 embed = [
   "carrick-embed::fork_mappings_contract",
