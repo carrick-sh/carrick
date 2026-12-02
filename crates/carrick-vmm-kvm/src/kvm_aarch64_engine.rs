@@ -103,12 +103,15 @@ fn publish_carrier_facts(
                 TrapError::Hypervisor("KVM ARM carrier capability zone missing before boot".into())
             })?;
         // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
-        if !unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
-            .publish_carrier_capabilities(capabilities)
-        {
-            return Err(TrapError::Hypervisor(
-                "KVM ARM carrier capabilities already stamped before boot".into(),
-            ));
+        let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+        match zone.carrier_capabilities() {
+            None if zone.publish_carrier_capabilities(capabilities) => {}
+            Some(existing) if existing == capabilities => {}
+            _ => {
+                return Err(TrapError::Hypervisor(
+                    "KVM ARM carrier capabilities conflict before boot".into(),
+                ));
+            }
         }
     }
     Ok(())
