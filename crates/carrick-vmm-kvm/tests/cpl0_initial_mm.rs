@@ -4572,8 +4572,7 @@ fn production_host_object_write_crossing_restarts_after_eintr() {
 
             let dir = tempfile::tempdir().expect("oracle tempdir");
             let bin = dir.path().join("guest");
-            carrick_test_support::executable::write_executable(&bin, &elf)
-                .expect("write oracle binary");
+            carrick_test_support::executable::write_executable(&bin, &elf);
 
             let client_raw = client.as_raw_fd();
             let mut cmd = Command::new(&bin);
