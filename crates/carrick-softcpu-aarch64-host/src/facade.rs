@@ -2983,6 +2983,14 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     }
 }
 
+impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn seated_arbiter_count(&self) -> usize {
+        self.stage2.arbiter.seats().len()
+    }
+}
+
 impl<X: ExecuteBlock> Drop for SoftAarch64Vcpu<X> {
     fn drop(&mut self) {
         if let Some((slot, seat_slots)) = self.seat_lease.take() {
