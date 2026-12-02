@@ -1719,7 +1719,7 @@ impl HvfTaskState {
                 protections: protections.clone(),
                 process_asid: None,
             }
-            .shares_exact_mm_authority(&self.page_tables_authority(), &self.protections)
+            .shares_exact_mm_authority(&self.page_tables_authority(), self.protections())
     }
 
     fn publish_pending_fork_frame_receipts_with(
@@ -1884,7 +1884,7 @@ impl HvfTaskState {
 
     fn audit_neutral(&self) -> Result<(), TrapError> {
         let protections = self
-            .protections
+            .protections()
             .legacy()
             .ok_or_else(|| TrapError::Hypervisor("owner MM cannot be neutral task state".into()))?
             .snapshot_all();
@@ -1983,7 +1983,7 @@ impl HvfTaskState {
             let frames = self.frame_inventory.lock().frames.clone();
             self.mm_access = MmAccessState::new_unbound(
                 self.page_tables_authority(),
-                self.protections.clone(),
+                self.protections().clone(),
                 std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::with_frames(
                     &HVF_INVENTORY_SEAL,
                     frames,
@@ -2244,7 +2244,7 @@ impl HvfVmState {
                     )
                 }),
         );
-        let mut binding = self.mm_access.deferred_anonymous.write();
+        let mut binding = self.mm_access.deferred_anonymous_lock().write();
         if let Some((bound_mm, bound_state)) = binding.as_ref()
             && (*bound_mm != mm || !std::sync::Arc::ptr_eq(bound_state, &state))
         {
@@ -2263,7 +2263,7 @@ impl HvfVmState {
             self.cow_identity?.mm,
         )?);
         self.mm_access
-            .deferred_anonymous
+            .deferred_anonymous_lock()
             .read()
             .as_ref()
             .filter(|(bound_mm, _)| *bound_mm == mm)
@@ -2298,10 +2298,11 @@ impl HvfVmState {
         ) {
             self.carrier_foreign_mm_transport.register_identity(
                 carrick_hal::ForeignMmId::from_kernel_allocation(mm),
-                CarrierForeignMmBinding {
-                    asid: carrick_hal::ForeignAsid::from_kernel_allocation(asid),
-                    stage1_root: carrick_guest_mem::Gpa::new(stage1_root),
-                },
+                CarrierForeignMmBinding::new(
+                    &HVF_FOREIGN_MM_SEAL,
+                    carrick_hal::ForeignAsid::from_kernel_allocation(asid),
+                    carrick_guest_mem::Gpa::new(stage1_root),
+                ),
                 &self.task.mm_access,
             );
         }
@@ -5415,10 +5416,11 @@ impl HvpatchTaskRegistration {
             .ok_or_else(|| TrapError::Hypervisor("copied child has zero ASID".to_owned()))?;
         self.foreign_mm_registration = Some(transport.register_owned_identity(
             mm,
-            CarrierForeignMmBinding {
+            CarrierForeignMmBinding::new(
+                &HVF_FOREIGN_MM_SEAL,
                 asid,
-                stage1_root: carrick_guest_mem::Gpa::new(stage1_root),
-            },
+                carrick_guest_mem::Gpa::new(stage1_root),
+            ),
             &task.mm_access,
         ));
         Ok(())
@@ -6437,7 +6439,7 @@ pub(crate) use guest_memory::*;
 impl HvfVmState {
     /// The process-wide PROT_NONE bookkeeping (the engine's EFAULT gate).
     pub(crate) fn protections_ref(&self) -> Option<carrick_guest_mem::LegacyProtectionRead<'_>> {
-        self.protections.legacy()
+        self.protections().legacy()
     }
 
     /// A `Send`/`Sync` kick handle for THIS thread's live vCPU. The engine's

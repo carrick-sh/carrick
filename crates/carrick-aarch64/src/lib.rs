@@ -30,6 +30,7 @@ pub mod code_content;
 pub mod descriptor_drain;
 pub mod engine;
 pub mod esr;
+pub mod foreign_mm;
 pub mod fork;
 pub mod frame_inventory;
 #[cfg(test)]

@@ -1695,7 +1695,7 @@ fn retain_fork_custody_rows(
     // runs under the fork stock's lock, so the parent was classified before.
     let source_authority = parent_root_state
         .filter(|state| {
-            state.protections.owner().is_some_and(|owner| {
+            state.protections().owner().is_some_and(|owner| {
                 owner.carrier() == request.operation.carrier
                     && owner.mm() == request.operation.mm
                     && owner.incarnation() == request.operation.incarnation

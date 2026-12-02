@@ -1110,8 +1110,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::deferred_materialization_binding",
-      "owner": "carrick_vmm_hvf::trap::foreign_mm::MmAccessState::bind_cow_runtime",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::foreign_mm::MmAccessCore<B>::register_deferred_anonymous",
+      "lane": "shared",
       "ceiling": 2
     },
     {
@@ -1726,8 +1726,8 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::mm_authority",
-      "owner": "carrick_vmm_hvf::trap::foreign_mm::MmAccessState::finish_foreign_cow_restore",
-      "lane": "hvf",
+      "owner": "carrick_aarch64::foreign_mm::MmAccessCore<B>::finish_foreign_cow_restore",
+      "lane": "shared",
       "ceiling": 1
     },
     {

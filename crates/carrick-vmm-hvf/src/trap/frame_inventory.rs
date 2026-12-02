@@ -1950,7 +1950,7 @@ impl HvfVmState {
     }
 
     pub(crate) fn task_protections_authority(&self) -> carrick_guest_mem::UserMemoryAuthority {
-        self.protections.clone()
+        self.protections().clone()
     }
 
     /// Tell `manager` whether THIS thread's edit is exclusive, before an

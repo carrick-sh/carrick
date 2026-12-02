@@ -1910,10 +1910,11 @@ impl Aarch64Vmm for HvfAarch64Vmm {
             .carrier_foreign_mm_transport
             .register_closed_initial_identity(
                 mm,
-                crate::trap::CarrierForeignMmBinding {
+                crate::trap::CarrierForeignMmBinding::new(
+                    &crate::trap::HVF_FOREIGN_MM_SEAL,
                     asid,
-                    stage1_root: carrick_guest_mem::Gpa::new(token.ttbr0() & 0x0000_ffff_ffff_f000),
-                },
+                    carrick_guest_mem::Gpa::new(token.ttbr0() & 0x0000_ffff_ffff_f000),
+                ),
                 &backing,
             )?;
         backing.prepare_first_load_owner_backing(authority, protections, token)
@@ -2224,17 +2225,20 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         &mut self,
         authority: carrick_guest_mem::UserMemoryAuthority,
     ) -> Result<(), TrapError> {
-        if self.state.protections.same_authority(&authority) {
+        if self.state.protections().same_authority(&authority) {
             return Ok(());
         }
         let handle = authority.owner().ok_or_else(|| {
             TrapError::Hypervisor("cannot replace a live root with a legacy mirror".into())
         })?;
-        self.state.protections.admit_owner(handle).map_err(|error| {
-            TrapError::Hypervisor(format!(
-                "backend user-memory admission refused before execution: {error:?}"
-            ))
-        })
+        self.state
+            .protections()
+            .admit_owner(handle)
+            .map_err(|error| {
+                TrapError::Hypervisor(format!(
+                    "backend user-memory admission refused before execution: {error:?}"
+                ))
+            })
     }
 
     fn exec_protections(&self) -> Option<carrick_guest_mem::UserMemoryAuthority> {

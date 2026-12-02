@@ -68,10 +68,8 @@ impl UserTransferCustody {
     ) -> Result<sparse_materialization::PendingImport<'a>, TrapError> {
         let invalid = || TrapError::Hypervisor("import target is not bound".into());
         let transport = self.transport.as_ref().ok_or_else(invalid)?;
-        let binding = CarrierForeignMmBinding {
-            asid: target.asid(),
-            stage1_root: target.stage1_root(),
-        };
+        let binding =
+            CarrierForeignMmBinding::new(&HVF_FOREIGN_MM_SEAL, target.asid(), target.stage1_root());
         let state = transport
             .states
             .read()
@@ -241,10 +239,11 @@ impl TransferCustody for UserTransferCustody {
             );
             return Ok(carrick_aarch64::user_transfer::TransferPreparation::Declined);
         };
-        let binding = CarrierForeignMmBinding {
-            asid: carrick_hal::ForeignAsid::from_kernel_allocation(asid),
-            stage1_root: carrick_guest_mem::Gpa::new(target.ttbr0() & 0x0000_ffff_ffff_f000),
-        };
+        let binding = CarrierForeignMmBinding::new(
+            &HVF_FOREIGN_MM_SEAL,
+            carrick_hal::ForeignAsid::from_kernel_allocation(asid),
+            carrick_guest_mem::Gpa::new(target.ttbr0() & 0x0000_ffff_ffff_f000),
+        );
         let state = transport
             .states
             .read()

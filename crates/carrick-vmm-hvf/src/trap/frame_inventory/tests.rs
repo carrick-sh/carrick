@@ -6178,18 +6178,18 @@ fn foreign_mm_binding_stage1_tables_preserves_the_exact_shared_mm_access_arc() {
             .page_tables_authority()
             .shares_exact_authority(&page_tables)
     );
-    assert!(owner.runtime_authorities_match(&sibling_mm_access, &page_tables, &owner.protections,));
+    assert!(owner.runtime_authorities_match(&sibling_mm_access, &page_tables, owner.protections()));
 
     let distinct_state = MmAccessState::new_unbound(
         page_tables.clone(),
-        owner.protections.clone(),
+        owner.protections().clone(),
         owner.frame_inventory.shared_ledger(),
         std::sync::Arc::clone(&owner.cow_armed),
         std::sync::Arc::clone(&owner.cow_deferred_publications),
         crate::hvf_aarch64_engine::HostCowStats::default(),
     );
     assert!(
-        !owner.runtime_authorities_match(&distinct_state, &page_tables, &owner.protections,),
+        !owner.runtime_authorities_match(&distinct_state, &page_tables, owner.protections()),
         "matching component Arcs must not authenticate a distinct MM access state",
     );
 }
@@ -7919,7 +7919,7 @@ fn relocate_exit_fixture_root(task: &mut HvfTaskState, base: u64) -> CarrierStag
     let tables = carrick_aarch64::Stage1Authority::new_with_manager(Some(manager));
     task.mm_access = MmAccessState::new(
         tables.clone(),
-        task.protections.clone(),
+        task.protections().clone(),
         task.frame_inventory.shared_ledger(),
         task.cow_armed.clone(),
         task.cow_deferred_publications.clone(),
@@ -8194,7 +8194,6 @@ fn final_rootless_shared_inventory_retires_exact_slot_before_sequential_root() {
 
 #[test]
 fn two_live_mm_pinned_table_retirement_cannot_return_physical_capacity() {
-    use carrick_aarch64::stage1_authority::TableArenaPublisher;
     let _guard = crate::trap::foreign_mm_tests::global_state_test_lock();
     let _stage2_stub = ScopedStage2MapTestStub::enable();
     let custody = legacy_test_carrier_vm_custody_arc();
@@ -8213,7 +8212,12 @@ fn two_live_mm_pinned_table_retirement_cannot_return_physical_capacity() {
     let record = relocate_exit_fixture_root(&mut first, base);
     let other = relocate_exit_fixture_root(&mut second, base + 0x20_0000);
     let pin = custody.pin_stage2_record(record).unwrap();
-    let publisher = first.mm_access.arena_publisher.read().clone().unwrap();
+    let publisher = first
+        .mm_access
+        .arena_publisher_lock()
+        .read()
+        .clone()
+        .unwrap();
     let result = publisher.retire_raw_table_arena(base);
     let kept_owner = first
         .mm_access

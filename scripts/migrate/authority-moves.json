@@ -2,6 +2,16 @@
   "schema": 1,
   "authority_debt": [
     {
+      "from": "carrick_vmm_hvf::trap::foreign_mm::MmAccessState::bind_cow_runtime",
+      "to": "carrick_aarch64::foreign_mm::MmAccessCore<B>::register_deferred_anonymous",
+      "issue": 3499
+    },
+    {
+      "from": "carrick_vmm_hvf::trap::foreign_mm::MmAccessState::finish_foreign_cow_restore",
+      "to": "carrick_aarch64::foreign_mm::MmAccessCore<B>::finish_foreign_cow_restore",
+      "issue": 3499
+    },
+    {
       "from": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor as PersistentExecutor>::audit_boundary",
       "to": "carrick_runtime::vcpu_loop::executor::backend::<HvpatchPersistentExecutor<V> as PersistentExecutor>::audit_boundary",
       "issue": 3368

@@ -2399,15 +2399,17 @@ mod carrier_vm_custody_tests {
             .owner()
             .pin()
             .expect("retain the final foreign-MM owner pin");
-        let mut backing = super::RetainedForeignMmBacking {
-            extents: vec![super::RetainedForeignExtent {
+        let mut backing = super::RetainedForeignMmBacking::new(
+            &super::HVF_FOREIGN_MM_SEAL,
+            vec![super::RetainedForeignExtent::new(
+                &super::HVF_FOREIGN_MM_SEAL,
                 key,
-                owner: super::RetainedPhysicalOwner::Global {
+                super::RetainedPhysicalOwner::Global {
                     pin,
                     len: key.1 as usize,
                 },
-            }],
-        };
+            )],
+        );
         let mut unmap_calls = 0_u32;
         assert!(matches!(
             super::retire_global_frame_host_owner_if_generation_in_using(
@@ -2424,9 +2426,9 @@ mod carrier_vm_custody_tests {
         ));
         assert_eq!(unmap_calls, 0);
 
-        backing.extents.clear();
+        backing.clear(&super::HVF_FOREIGN_MM_SEAL);
         custody.request_global_frame_retirement_retry();
-        assert!(backing.extents.is_empty());
+        assert!(backing.extents().is_empty());
         assert_eq!(unmap_calls, 0, "pin release/Drop must not call the backend");
         assert!(custody.global_frame_host_owners.lock()[&key].is_pending());
 

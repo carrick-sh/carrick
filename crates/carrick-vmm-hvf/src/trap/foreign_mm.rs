@@ -7,17 +7,16 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use super::*;
+use carrick_aarch64::foreign_mm::{
+    CarrierForeignCowReceiptParts, CarrierForeignMmSnapshotParts, CarrierForeignWriteReceiptParts,
+    ForeignEl1Target, ForeignMmBrand, MmAccessCore, PinnedPhysicalOwner as _,
+};
 
 mod current_read;
-mod el1_publication;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod instruction_read;
-pub(crate) use el1_publication::{ForeignEl1Publisher, ForeignStage1Services};
 
-/// Carrier-owned index of live HVPatch address spaces available to foreign-MM
-/// operations. Entries retain only weak references: the kernel token keeps the
-/// MM alive, while backend teardown remains the owner of its access state.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Carrier brand for HVF's foreign-MM values, proofs, receipts, and core state.
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -26,102 +25,57 @@ pub(crate) use el1_publication::{ForeignEl1Publisher, ForeignStage1Services};
     ::core::hash::Hash,
     ::core::cmp::PartialEq,
 )]
-pub(crate) struct CarrierForeignMmBinding {
-    pub(crate) asid: carrick_hal::ForeignAsid,
-    pub(crate) stage1_root: carrick_guest_mem::Gpa,
+pub enum HvfForeignMmBrand {}
+
+/// Crate-private seal required to mint or mutate HVF-branded foreign-MM values.
+pub struct HvfForeignMmSeal {
+    _private: (),
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
-pub(crate) struct CarrierForeignMmSnapshot {
-    pub(crate) mm: carrick_hal::ForeignMmId,
-    pub(crate) binding: CarrierForeignMmBinding,
-    pub(crate) backend_revision: carrick_hal::ForeignBackendRevision,
-    pub(crate) vma_revision: carrick_hal::ForeignVmaRevision,
-    pub(crate) frame_inventory_revision: carrick_hal::ForeignFrameInventoryRevision,
-    pub(crate) mapping_ids: Vec<carrick_hal::MappingId>,
-    pub(crate) executable_ranges: Vec<carrick_hal::ForeignExecutableRange>,
-    pub(crate) readable_ranges: Vec<carrick_hal::ForeignReadableRange>,
+/// The single HVF foreign-MM seal value; no outside crate can construct one.
+pub(crate) const HVF_FOREIGN_MM_SEAL: HvfForeignMmSeal = HvfForeignMmSeal { _private: () };
+
+impl ForeignMmBrand for HvfForeignMmBrand {
+    type Seal = HvfForeignMmSeal;
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl CarrierForeignMmSnapshot {
-    pub(crate) fn capture(snapshot: &dyn carrick_hal::ForeignMmSnapshot) -> Self {
-        Self {
-            mm: snapshot.mm(),
-            binding: CarrierForeignMmBinding {
-                asid: snapshot.binding().asid(),
-                stage1_root: snapshot.binding().stage1_root(),
-            },
-            backend_revision: snapshot.backend_revision(),
-            vma_revision: snapshot.vma_revision(),
-            frame_inventory_revision: snapshot.frame_inventory_revision(),
-            mapping_ids: snapshot.mapping_ids().to_vec(),
-            executable_ranges: snapshot.executable_ranges().to_vec(),
-            readable_ranges: snapshot.readable_ranges().to_vec(),
-        }
+// The seal must have no zero-argument public constructor, or a caller generic
+// over the brand could conjure one (`B::Seal: Default`). This fails to compile
+// (E0283, ambiguous impl) if `HvfForeignMmSeal` ever implements `Default`.
+const _: fn() = || {
+    trait NotDefault<A> {
+        fn check() {}
     }
+    impl<T> NotDefault<()> for T {}
+    impl<T: Default> NotDefault<u8> for T {}
+    <HvfForeignMmSeal as NotDefault<_>>::check();
+};
 
-    pub(crate) fn matches(&self, snapshot: &dyn carrick_hal::ForeignMmSnapshot) -> bool {
-        *self == Self::capture(snapshot)
-    }
-
-    pub(crate) fn readable_range(
-        &self,
-        va: carrick_guest_mem::GuestVa,
-    ) -> Option<carrick_hal::ForeignReadableRange> {
-        self.readable_ranges
-            .iter()
-            .copied()
-            .find(|range| range.contains(va))
-    }
-
-    // This transport resolves backing for kernel-authorized data reads and
-    // instruction fetches. The kernel separately checks the requested access;
-    // executable permission here must never become guest-readable permission.
-    fn deferred_backing_remaining(&self, va: carrick_guest_mem::GuestVa) -> Option<usize> {
-        self.readable_range(va)
-            .map(|range| (range.end().raw() - va.raw()) as usize)
-            .or_else(|| {
-                self.executable_ranges
-                    .iter()
-                    .find(|range| range.start().raw() <= va.raw() && va.raw() < range.end().raw())
-                    .map(|range| (range.end().raw() - va.raw()) as usize)
-            })
-    }
-
-    pub(crate) fn is_readable(&self, va: carrick_guest_mem::GuestVa) -> bool {
-        self.readable_range(va).is_some()
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_hal::ForeignMmSnapshot for CarrierForeignMmSnapshot {
-    fn mm(&self) -> carrick_hal::ForeignMmId {
-        self.mm
-    }
-    fn binding(&self) -> carrick_hal::ForeignMmBinding {
-        carrick_hal::ForeignMmBinding::for_aarch64(self.binding.asid, self.binding.stage1_root)
-    }
-    fn backend_revision(&self) -> carrick_hal::ForeignBackendRevision {
-        self.backend_revision
-    }
-    fn vma_revision(&self) -> carrick_hal::ForeignVmaRevision {
-        self.vma_revision
-    }
-    fn frame_inventory_revision(&self) -> carrick_hal::ForeignFrameInventoryRevision {
-        self.frame_inventory_revision
-    }
-    fn mapping_ids(&self) -> &[carrick_hal::MappingId] {
-        &self.mapping_ids
-    }
-    fn executable_ranges(&self) -> &[carrick_hal::ForeignExecutableRange] {
-        &self.executable_ranges
-    }
-    fn readable_ranges(&self) -> &[carrick_hal::ForeignReadableRange] {
-        &self.readable_ranges
-    }
-}
+pub(crate) type CarrierForeignMmBinding =
+    carrick_aarch64::foreign_mm::CarrierForeignMmBinding<HvfForeignMmBrand>;
+pub(crate) type CarrierForeignMmSnapshot =
+    carrick_aarch64::foreign_mm::CarrierForeignMmSnapshot<HvfForeignMmBrand>;
+pub type HvpatchMmRootRetirementProof =
+    carrick_aarch64::foreign_mm::MmRootRetirementProof<HvfForeignMmBrand>;
+pub(crate) use carrick_aarch64::foreign_mm::{
+    LiveBackingBinding, copy_from_pinned_owner, foreign_stage1_translate, live_snapshot_matches,
+};
+pub(crate) type RetainedForeignExtent =
+    carrick_aarch64::foreign_mm::RetainedForeignExtent<HvfForeignMmBrand, RetainedPhysicalOwner>;
+pub(crate) type RetainedForeignMmBacking =
+    carrick_aarch64::foreign_mm::RetainedForeignMmBacking<HvfForeignMmBrand, RetainedPhysicalOwner>;
+pub(crate) type CarrierForeignMmReceipt =
+    carrick_aarch64::foreign_mm::CarrierForeignMmReceipt<HvfForeignMmBrand>;
+pub(crate) type CarrierForeignCowReceipt =
+    carrick_aarch64::foreign_mm::CarrierForeignCowReceipt<HvfForeignMmBrand>;
+pub(crate) type CarrierForeignWriteReceipt =
+    carrick_aarch64::foreign_mm::CarrierForeignWriteReceipt<HvfForeignMmBrand>;
+pub(crate) type InstructionReceipt =
+    carrick_aarch64::foreign_mm::InstructionReceipt<HvfForeignMmBrand>;
+pub(crate) type ForeignEl1Publisher<'a> =
+    carrick_aarch64::foreign_mm::ForeignEl1Publisher<'a, HvfForeignMmBrand>;
+pub(crate) type ForeignStage1Services<'a> =
+    carrick_aarch64::foreign_mm::ForeignStage1Services<'a, HvfForeignMmBrand>;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(::core::clone::Clone, ::core::default::Default, ::core::fmt::Debug)]
@@ -157,11 +111,14 @@ impl CarrierForeignMmTransport {
         snapshot: &dyn carrick_hal::ForeignMmSnapshot,
         state: &std::sync::Arc<MmAccessState>,
     ) {
-        let snapshot = CarrierForeignMmSnapshot::capture(snapshot);
-        state.install_identity(snapshot.mm, snapshot.binding);
+        let snapshot = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
+        state.install_identity(
+            carrick_hal::ForeignMmSnapshot::mm(&snapshot),
+            snapshot.binding_coords(),
+        );
         self.states
             .write()
-            .insert(snapshot.binding, std::sync::Arc::downgrade(state));
+            .insert(snapshot.binding_coords(), std::sync::Arc::downgrade(state));
     }
 
     pub(crate) fn register_identity(
@@ -187,7 +144,7 @@ impl CarrierForeignMmTransport {
     ) -> Result<(), TrapError> {
         // Existing registration takes the state identity before the transport
         // map; preserve that lock order while committing both edges.
-        let mut identity = state.identity.write();
+        let mut identity = state.identity_lock().write();
         if identity.is_some_and(|current| current != (mm, binding)) {
             return Err(TrapError::Hypervisor(
                 "closed initial root conflicts with bound MM identity".into(),
@@ -231,7 +188,8 @@ impl CarrierForeignMmTransport {
             .zip(registration.state.upgrade())
             .is_some_and(|(published, owned)| {
                 std::sync::Arc::ptr_eq(&published, &owned)
-                    && *owned.identity.read() == Some((registration.mm, registration.binding))
+                    && *owned.identity_lock().read()
+                        == Some((registration.mm, registration.binding))
             });
         if exact {
             states.remove(&registration.binding);
@@ -248,15 +206,20 @@ impl CarrierForeignMmTransport {
             .try_read_until(deadline)
             .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?;
         let state = states
-            .get(&snapshot.binding)
+            .get(&snapshot.binding_coords())
             .and_then(std::sync::Weak::upgrade)
             .ok_or(carrick_hal::ForeignMmTransportError::MissingBinding)?;
         drop(states);
         let identity = state
-            .identity
+            .identity_lock()
             .try_read_until(deadline)
             .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?;
-        if identity.as_ref() != Some(&(snapshot.mm, snapshot.binding)) {
+        if identity.as_ref()
+            != Some(&(
+                carrick_hal::ForeignMmSnapshot::mm(snapshot),
+                snapshot.binding_coords(),
+            ))
+        {
             return Err(carrick_hal::ForeignMmTransportError::MissingBinding);
         }
         drop(identity);
@@ -328,38 +291,6 @@ impl MmRootStage2Authority {
     }
 }
 
-/// Sealed VMM proof that the exact structural stage-2 record covering one
-/// reusable stage-1 root slot is terminal. The runtime may authenticate these
-/// coordinates against its one-shot allocator ticket; it cannot construct or
-/// clone this proof itself.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub struct HvpatchMmRootRetirementProof {
-    root_slot: (u64, u64),
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl HvpatchMmRootRetirementProof {
-    pub fn root_slot_base(&self) -> u64 {
-        self.root_slot.0
-    }
-
-    pub fn root_slot_size(&self) -> u64 {
-        self.root_slot.1
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-// SAFETY: this sealed proof is minted only after exact stage-2 terminal custody.
-unsafe impl carrick_core::mm::retirement::TerminalRootProof for HvpatchMmRootRetirementProof {
-    fn base(&self) -> u64 {
-        self.root_slot_base()
-    }
-    fn size(&self) -> u64 {
-        self.root_slot_size()
-    }
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct RetiredMmRootStage2 {
     pub(crate) proof: HvpatchMmRootRetirementProof,
@@ -374,23 +305,11 @@ pub struct MmAccessState {
     native_activation_leaf_checks: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "foreign-cow-test-support"))]
     copy_owner_pins: std::sync::atomic::AtomicU64,
-    pub(crate) deferred_anonymous: parking_lot::RwLock<
-        Option<(
-            carrick_hal::ForeignMmId,
-            std::sync::Arc<carrick_guest_mem::DeferredAnonymousState>,
-        )>,
-    >,
-    pub(crate) identity:
-        parking_lot::RwLock<Option<(carrick_hal::ForeignMmId, CarrierForeignMmBinding)>>,
-    /// How binding a stage-1 authority to the live backing treats its manager.
-    pub(crate) backing_binding: LiveBackingBinding,
-    pub(crate) live_resolver: parking_lot::RwLock<
-        Option<std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>>,
-    >,
-    /// Installed on every stage-1 authority bound to this state's backing.
-    pub(crate) arena_publisher: parking_lot::RwLock<Option<std::sync::Arc<MmArenaPublisher>>>,
-    pub(crate) page_tables: parking_lot::RwLock<carrick_aarch64::Stage1Authority>,
-    pub(crate) protections: carrick_guest_mem::UserMemoryAuthority,
+    /// Neutral MM access core (identity, stage-1 authority, protections,
+    /// deferred-anonymous binding, live resolver, arena publisher, and
+    /// mutation/settlement locks). Placed here to preserve exact drop order
+    /// ahead of the custody-bound fields below.
+    pub(crate) core: MmAccessCore<HvfForeignMmBrand>,
     pub(crate) frame_inventory: HvpatchFrameInventoryState,
     pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
     pub(crate) cow_deferred_publications:
@@ -399,24 +318,23 @@ pub struct MmAccessState {
         std::collections::BTreeMap<(u64, usize), std::sync::Arc<StructuralBackingOwner>>,
     >,
     pub(crate) mm_root_stage2: parking_lot::Mutex<Option<MmRootStage2Authority>>,
-    pub(crate) mutation_coordinator: parking_lot::Mutex<()>,
     /// First-touch producers held only through synchronous descriptor
     /// publication and completion (see `PendingEl1GrantPublication`).
     pub(crate) el1_grant_publications: parking_lot::Mutex<PendingEl1GrantPublications>,
     pub(crate) cow_runtime: parking_lot::RwLock<Option<MmCowRuntimeBinding>>,
-    pub(crate) cow_rollback_scratch:
-        parking_lot::Mutex<Option<carrick_mmu_core::aarch64::PageTableManager>>,
-    /// Serializes settlement of this MM's guest COW completions: two host
-    /// exclusions of the MM (a pause and a mutation guard) may overlap.
-    pub(crate) guest_cow_settlement: parking_lot::Mutex<()>,
-    /// Grants the next empty-pool refill provisions for this MM.
-    pub(crate) guest_cow_batch: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) foreign_cow_failpoint: std::sync::atomic::AtomicU8,
-    /// Host-only unit tests have no EL1 region; they supply its slots here.
-    #[cfg(test)]
-    pub(crate) test_descriptor_slots:
-        parking_lot::Mutex<Option<&'static carrick_el1_abi::DescriptorTxnSlots>>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl ForeignEl1Target for MmAccessState {
+    fn page_tables_authority(&self) -> carrick_aarch64::Stage1Authority {
+        self.core.page_tables_authority()
+    }
+
+    fn descriptor_txn_slots(&self) -> Option<&'static carrick_el1_abi::DescriptorTxnSlots> {
+        self.core.descriptor_txn_slots()
+    }
 }
 
 /// Publishes the stage-1 extension arenas a guest descriptor transaction of
@@ -784,28 +702,78 @@ impl LiveBacking {
     }
 }
 
-/// How binding a stage-1 authority to its live backing treats the manager.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
-pub(crate) enum LiveBackingBinding {
-    /// The manager becomes live on the resolver at once (exec and fork
-    /// children, whose tables and arenas are published before binding).
-    Immediate,
-    /// The resolver is recorded but the manager stays the host's owned copy
-    /// until a guest lane selection makes it live: the initial process
-    /// carves its mmap arena and apertures with host edits that allocate
-    /// extension arenas the resolver cannot yet resolve, and the host lane
-    /// keeps editing that copy for the process's whole life.
-    Deferred,
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl MmAccessState {
+    pub(crate) fn identity_lock(
+        &self,
+    ) -> &parking_lot::RwLock<Option<(carrick_hal::ForeignMmId, CarrierForeignMmBinding)>> {
+        self.core.identity_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn page_tables_lock(
+        &self,
+    ) -> &parking_lot::RwLock<carrick_aarch64::Stage1Authority> {
+        self.core.page_tables_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn protections(&self) -> &carrick_guest_mem::UserMemoryAuthority {
+        self.core.protections()
+    }
+
+    pub(crate) fn deferred_anonymous_lock(
+        &self,
+    ) -> &parking_lot::RwLock<
+        Option<(
+            carrick_hal::ForeignMmId,
+            std::sync::Arc<carrick_guest_mem::DeferredAnonymousState>,
+        )>,
+    > {
+        self.core.deferred_anonymous_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn live_resolver_lock(
+        &self,
+    ) -> &parking_lot::RwLock<
+        Option<std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>>,
+    > {
+        self.core.live_resolver_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn arena_publisher_lock(
+        &self,
+    ) -> &parking_lot::RwLock<
+        Option<std::sync::Arc<dyn carrick_aarch64::stage1_authority::TableArenaPublisher>>,
+    > {
+        self.core.arena_publisher_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn mutation_coordinator(&self) -> &parking_lot::Mutex<()> {
+        self.core.mutation_coordinator(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn cow_rollback_scratch(
+        &self,
+    ) -> &parking_lot::Mutex<Option<carrick_mmu_core::aarch64::PageTableManager>> {
+        self.core.cow_rollback_scratch(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn guest_cow_settlement(&self) -> &parking_lot::Mutex<()> {
+        self.core.guest_cow_settlement(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    pub(crate) fn guest_cow_batch(&self) -> &std::sync::atomic::AtomicUsize {
+        self.core.guest_cow_batch(&HVF_FOREIGN_MM_SEAL)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_descriptor_slots_lock(
+        &self,
+    ) -> &parking_lot::Mutex<Option<&'static carrick_el1_abi::DescriptorTxnSlots>> {
+        self.core.test_descriptor_slots_lock(&HVF_FOREIGN_MM_SEAL)
+    }
+
     /// An MM's backend state, bound to its live backing from birth: the
     /// carrier's resolver is installed before anything can bind a stage-1
     /// authority to it. `bind_live_backing` (and so the completion of a
@@ -834,10 +802,13 @@ impl MmAccessState {
             host_cow_stats,
             backing.binding,
         );
-        *state.arena_publisher.write() = Some(std::sync::Arc::new(MmArenaPublisher {
-            state: std::sync::Arc::downgrade(&state),
-            custody: std::sync::Arc::clone(&backing.custody),
-        }));
+        state.core.set_arena_publisher(
+            &HVF_FOREIGN_MM_SEAL,
+            std::sync::Arc::new(MmArenaPublisher {
+                state: std::sync::Arc::downgrade(&state),
+                custody: std::sync::Arc::clone(&backing.custody),
+            }),
+        );
         let resolver = MmAccessLiveResolver::new(&state, backing.custody);
         state.set_live_resolver(resolver);
         state
@@ -878,48 +849,37 @@ impl MmAccessState {
         backing_binding: LiveBackingBinding,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            backing_binding,
             host_cow_stats,
             #[cfg(any(test, feature = "foreign-cow-test-support"))]
             native_activation_leaf_checks: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "foreign-cow-test-support"))]
             copy_owner_pins: std::sync::atomic::AtomicU64::new(0),
-            identity: parking_lot::RwLock::new(None),
-            live_resolver: parking_lot::RwLock::new(None),
-            arena_publisher: parking_lot::RwLock::new(None),
-            page_tables: parking_lot::RwLock::new(page_tables),
-            protections,
+            core: MmAccessCore::new(
+                &HVF_FOREIGN_MM_SEAL,
+                page_tables,
+                protections,
+                backing_binding,
+                super::guest_cow::GUEST_COW_FIRST_BATCH,
+            ),
             frame_inventory: HvpatchFrameInventoryState::new(frame_inventory),
             cow_armed,
             cow_deferred_publications,
             structural_owners: parking_lot::RwLock::new(std::collections::BTreeMap::new()),
             mm_root_stage2: parking_lot::Mutex::new(None),
-            mutation_coordinator: parking_lot::Mutex::new(()),
             el1_grant_publications: parking_lot::Mutex::new(PendingEl1GrantPublications::default()),
             cow_runtime: parking_lot::RwLock::new(None),
-            deferred_anonymous: parking_lot::RwLock::new(None),
-            cow_rollback_scratch: parking_lot::Mutex::new(None),
-            guest_cow_settlement: parking_lot::Mutex::new(()),
-            guest_cow_batch: std::sync::atomic::AtomicUsize::new(
-                super::guest_cow::GUEST_COW_FIRST_BATCH,
-            ),
             #[cfg(test)]
             foreign_cow_failpoint: std::sync::atomic::AtomicU8::new(0),
-            #[cfg(test)]
-            test_descriptor_slots: parking_lot::Mutex::new(None),
         })
     }
 
     /// The EL1 region's descriptor-transaction slots this MM's guest
     /// publications are submitted through.
+    #[allow(dead_code)]
     pub(crate) fn descriptor_txn_slots(
         &self,
     ) -> Option<&'static carrick_el1_abi::DescriptorTxnSlots> {
-        #[cfg(test)]
-        if let Some(slots) = *self.test_descriptor_slots.lock() {
-            return Some(slots);
-        }
-        carrick_el1_abi::descriptor_txn_slots_host()
+        self.core.descriptor_txn_slots()
     }
 
     #[cfg(test)]
@@ -937,10 +897,10 @@ impl MmAccessState {
         snapshot: &dyn carrick_hal::ForeignMmSnapshot,
     ) -> std::sync::Arc<Self> {
         assert_eq!(
-            binding.asid.raw_for_probe(),
+            binding.asid().raw_for_probe(),
             snapshot.binding().asid().raw_for_probe()
         );
-        assert_eq!(binding.stage1_root, snapshot.binding().stage1_root());
+        assert_eq!(binding.stage1_root(), snapshot.binding().stage1_root());
         let state = Self::new_unbound(
             page_tables,
             protections,
@@ -949,8 +909,11 @@ impl MmAccessState {
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             crate::hvf_aarch64_engine::HostCowStats::default(),
         );
-        let snapshot = CarrierForeignMmSnapshot::capture(snapshot);
-        state.install_identity(snapshot.mm, snapshot.binding);
+        let snapshot = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
+        state.install_identity(
+            carrick_hal::ForeignMmSnapshot::mm(&snapshot),
+            snapshot.binding_coords(),
+        );
         let resolver =
             MmAccessLiveResolver::new(&state, legacy_test_carrier_vm_custody_arc().clone());
         state.set_live_resolver(resolver);
@@ -968,20 +931,14 @@ impl MmAccessState {
         mm: carrick_hal::ForeignMmId,
         binding: CarrierForeignMmBinding,
     ) {
-        *self.identity.write() = Some((mm, binding));
-        // The initial runner may have recorded backing before the kernel
-        // publishes its exact MM identity. Revisit only the same pending
-        // admission once both are present.
-        if let Some(resolver) = self.live_resolver.read().clone() {
-            let authority = self.page_tables.read().clone();
-            // SAFETY: this resolver was authenticated at installation.
-            let promoted = unsafe { self.bind_backing(&authority, resolver) };
-            self.record_guest_lane_promotion(promoted);
-        }
+        let promoted = self
+            .core
+            .install_identity(&HVF_FOREIGN_MM_SEAL, mm, binding);
+        self.record_guest_lane_promotion(promoted);
     }
 
     pub(crate) fn page_tables_authority(&self) -> carrick_aarch64::Stage1Authority {
-        self.page_tables.read().clone()
+        self.core.page_tables_authority()
     }
 
     /// A live binding that completed a deferred guest lane selection is a
@@ -1004,66 +961,9 @@ impl MmAccessState {
         &self,
         resolver: std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
     ) {
-        *self.live_resolver.write() = Some(std::sync::Arc::clone(&resolver));
-        // SAFETY: `resolver` is authenticated by the caller/live state.
-        let promoted = unsafe { self.bind_backing(&self.page_tables.read(), resolver) };
+        let promoted = self.core.set_live_resolver(&HVF_FOREIGN_MM_SEAL, resolver);
         self.record_guest_lane_promotion(promoted);
         self.sample_host_lane(carrick_aarch64::stage1_authority::GuestLaneSite::InitialBind);
-    }
-
-    /// Bind `authority` to the live backing as [`LiveBackingBinding`] says.
-    ///
-    /// # Safety
-    /// `resolver` must be authenticated for `authority`'s arenas.
-    unsafe fn bind_backing(
-        &self,
-        authority: &carrick_aarch64::Stage1Authority,
-        resolver: std::sync::Arc<dyn carrick_mmu_core::aarch64::HostArenaResolver + Send + Sync>,
-    ) -> bool {
-        if let Some(publisher) = self.arena_publisher.read().clone() {
-            authority.set_arena_publisher(publisher);
-        }
-        // A pending descriptor selection has no authority to publish until
-        // this state names the exact MM and live root the owner admitted.
-        let pending = self.protections.pending_owner();
-        let exact = pending.is_some_and(|handle| {
-            self.identity.read().as_ref().is_some_and(|(mm, binding)| {
-                mm.raw_for_probe() == handle.mm().raw()
-                    && authority.root_base() == Some(binding.stage1_root.raw())
-            })
-        });
-        if let Some(handle) = pending.filter(|_| exact) {
-            let promoted = self.protections.promote_pending_with(handle, || {
-                match self.backing_binding {
-                    // SAFETY: forwarded authenticated resolver contract.
-                    LiveBackingBinding::Immediate => unsafe {
-                        authority.bind_live_backing(std::sync::Arc::clone(&resolver))
-                    },
-                    LiveBackingBinding::Deferred if authority.is_none() => false,
-                    // SAFETY: forwarded authenticated resolver contract.
-                    LiveBackingBinding::Deferred => unsafe {
-                        authority.record_live_backing(std::sync::Arc::clone(&resolver))
-                    },
-                }
-            });
-            if let Ok(promoted) = promoted {
-                return promoted;
-            }
-        }
-        match self.backing_binding {
-            // SAFETY: forwarded authenticated resolver contract.
-            LiveBackingBinding::Immediate => unsafe {
-                authority.bind_live_backing_without_promotion(resolver);
-            },
-            // A placeholder manager must not become live through a copied
-            // predecessor; the real authority is bound later.
-            LiveBackingBinding::Deferred if authority.is_none() => {}
-            // SAFETY: forwarded authenticated resolver contract.
-            LiveBackingBinding::Deferred => unsafe {
-                authority.record_live_backing_without_promotion(resolver);
-            },
-        }
-        false
     }
 
     pub(crate) fn prepare_first_load_owner_backing(
@@ -1072,75 +972,19 @@ impl MmAccessState {
         protections: &carrick_guest_mem::UserMemoryAuthority,
         token: carrick_el1_abi::PortalClosedRootBind,
     ) -> Result<(), TrapError> {
-        let root = token.ttbr0() & 0x0000_ffff_ffff_f000;
-        let identity = *self.identity.read();
-        let Some((mm, binding)) = identity else {
-            return Err(TrapError::Hypervisor(
-                "first-load backing has no published MM identity".into(),
-            ));
-        };
-        if mm.raw_for_probe() != token.mm().raw() {
-            return Err(TrapError::Hypervisor(
-                "first-load backing MM generation differs from closed root".into(),
-            ));
-        }
-        if u64::from(binding.asid.raw_for_probe()) != token.ttbr0() >> 48 {
-            return Err(TrapError::Hypervisor(
-                "first-load backing ASID differs from closed root".into(),
-            ));
-        }
-        if binding.stage1_root.raw() != root {
-            return Err(TrapError::Hypervisor(
-                "first-load backing stage-1 root differs from closed root".into(),
-            ));
-        }
-        if authority.root_base() != Some(root) {
-            return Err(TrapError::Hypervisor(
-                "first-load stage-1 authority names another root".into(),
-            ));
-        }
-        if !self
-            .page_tables_authority()
-            .shares_exact_authority(authority)
-        {
-            return Err(TrapError::Hypervisor(
-                "first-load backend and engine stage-1 authorities differ".into(),
-            ));
-        }
-        if !self.protections.same_authority(protections) {
-            return Err(TrapError::Hypervisor(
-                "first-load backend and engine user-memory authorities differ".into(),
-            ));
-        }
-        let resolver = self.live_resolver.read().clone().ok_or_else(|| {
-            TrapError::Hypervisor("first-load backing has no retained live resolver".into())
-        })?;
-        match self.backing_binding {
-            // SAFETY: the stored resolver was authenticated for this exact
-            // state, and the MM/root/authority identity was checked above.
-            LiveBackingBinding::Immediate => unsafe {
-                authority.bind_live_backing_without_promotion(resolver);
-            },
-            // Keep the initial owned image until the guarded owner selection
-            // makes it live. This is the existing deferred binding policy.
-            // SAFETY: same authenticated resolver and exact authority.
-            LiveBackingBinding::Deferred => unsafe {
-                authority.record_live_backing_without_promotion(resolver);
-            },
-        }
-        Ok(())
+        self.core.prepare_first_load_owner_backing(
+            &HVF_FOREIGN_MM_SEAL,
+            authority,
+            protections,
+            token,
+        )
     }
 
     pub(crate) fn bind_page_tables_authority(&self, page_tables: carrick_aarch64::Stage1Authority) {
-        let previous = {
-            let mut slot = self.page_tables.write();
-            std::mem::replace(&mut *slot, page_tables.clone())
-        };
-        page_tables.adopt_unshared_predecessor(&previous);
-        if let Some(ref resolver) = *self.live_resolver.read() {
-            // SAFETY: `resolver` was authenticated when stored in `self.live_resolver`.
-            let promoted =
-                unsafe { self.bind_backing(&page_tables, std::sync::Arc::clone(resolver)) };
+        let (previous, promoted) = self
+            .core
+            .bind_page_tables_authority(&HVF_FOREIGN_MM_SEAL, page_tables.clone());
+        if self.live_resolver_lock().read().is_some() {
             self.record_guest_lane_promotion(promoted);
             self.sample_host_lane(carrick_aarch64::stage1_authority::GuestLaneSite::InitialBind);
         }
@@ -1159,28 +1003,8 @@ impl MmAccessState {
 
     pub(crate) fn bind_cow_runtime(&self, binding: MmCowRuntimeBinding) {
         if let Some(state) = binding.authority.deferred_anonymous_state() {
-            let mm = carrick_hal::ForeignMmId::from_kernel_allocation(
-                std::num::NonZeroU64::new(binding.identity.mm).unwrap_or_else(|| {
-                    carrick_fatal!(
-                        "hvpatch::deferred_materialization_binding",
-                        "COW runtime binding supplied zero MM identity: asid={} tid={}",
-                        binding.identity.asid,
-                        binding.identity.linux_tid
-                    );
-                }),
-            );
-            let mut slot = self.deferred_anonymous.write();
-            if slot.as_ref().is_some_and(|(old_mm, old_state)| {
-                *old_mm != mm || !std::sync::Arc::ptr_eq(old_state, &state)
-            }) {
-                carrick_fatal!(
-                    "hvpatch::deferred_materialization_binding",
-                    "MM access state rebound to different MM or authority while prior binding live: mm={:?} asid={}",
-                    mm,
-                    binding.identity.asid
-                );
-            }
-            *slot = Some((mm, state));
+            self.core
+                .register_deferred_anonymous(&HVF_FOREIGN_MM_SEAL, &binding.identity, state);
         }
         crate::probes::hvpatch_cow_runtime_bind(
             binding.identity.mm,
@@ -1205,16 +1029,8 @@ impl MmAccessState {
         preimage: &mut Option<carrick_mmu_core::aarch64::PageTableManager>,
         site: u32,
     ) -> Option<carrick_mmu_core::aarch64::PageTableManager> {
-        match restored {
-            Ok(recycled) => recycled,
-            Err(error) => {
-                *self.cow_rollback_scratch.lock() = preimage.take();
-                carrick_fatal!(
-                    "hvpatch::mm_authority",
-                    "foreign COW rollback could not restore retained stage-1 backing at site {site}: {error}"
-                );
-            }
-        }
+        self.core
+            .finish_foreign_cow_restore(&HVF_FOREIGN_MM_SEAL, restored, preimage, site)
     }
 
     /// Drop this mm's retained authority over a retired structural extent and,
@@ -1332,7 +1148,7 @@ impl MmAccessState {
         // Keep the authority identity and its descriptor-access guard alive
         // through backend retirement and pool release. A cached owner Arc keeps
         // storage resident, but does not stop a pooled slot being reissued.
-        let page_tables = self.page_tables.read();
+        let page_tables = self.page_tables_lock().read();
         let mut retire = |manager: Option<&carrick_mmu_core::aarch64::PageTableManager>| {
             // Descriptor publication records the root high-water mark while
             // holding this authority, then takes mm_root_stage2. Match that
@@ -1412,9 +1228,7 @@ impl MmAccessState {
                 structural_owners.remove(&key);
             }
             Ok(RetiredMmRootStage2 {
-                proof: HvpatchMmRootRetirementProof {
-                    root_slot: expected_root_slot,
-                },
+                proof: HvpatchMmRootRetirementProof::mint(&HVF_FOREIGN_MM_SEAL, expected_root_slot),
                 physical_extent: key,
                 owner,
             })
@@ -1442,10 +1256,11 @@ impl MmAccessState {
             .ledger
             .try_lock_until(deadline)
             .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?;
+        let snapshot_mapping_ids = carrick_hal::ForeignMmSnapshot::mapping_ids(snapshot);
         let retained_extents: Vec<_> = inventory
             .extents
             .iter()
-            .filter(|(_, extent)| snapshot.mapping_ids.contains(&extent.mapping))
+            .filter(|(_, extent)| snapshot_mapping_ids.contains(&extent.mapping))
             .map(|(&key, extent)| {
                 (
                     key,
@@ -1460,8 +1275,7 @@ impl MmAccessState {
             .iter()
             .map(|(_, mapping, _, _)| *mapping)
             .collect();
-        if snapshot
-            .mapping_ids
+        if snapshot_mapping_ids
             .iter()
             .any(|mapping| !retained_mapping_ids.contains(mapping))
         {
@@ -1519,12 +1333,13 @@ impl MmAccessState {
             #[cfg(any(test, feature = "foreign-cow-test-support"))]
             self.copy_owner_pins
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            extents.push(RetainedForeignExtent {
-                key: owner_key,
+            extents.push(RetainedForeignExtent::new(
+                &HVF_FOREIGN_MM_SEAL,
+                owner_key,
                 owner,
-            });
+            ));
         }
-        Ok(RetainedForeignMmBacking { extents })
+        Ok(RetainedForeignMmBacking::new(&HVF_FOREIGN_MM_SEAL, extents))
     }
 }
 
@@ -1570,251 +1385,26 @@ impl RetainedPhysicalOwner {
                 .load(std::sync::atomic::Ordering::Acquire),
         }
     }
-
-    pub(crate) fn ptr_for_offset(&self, offset: usize, requested_len: usize) -> Option<*mut u8> {
-        if self.generation() == 0 || self.is_retired() {
-            return None;
-        }
-        if offset.checked_add(requested_len)? > self.len() {
-            return None;
-        }
-        let ptr = self.ptr();
-        if (ptr as usize + offset) % 8 != 0 {
-            return None;
-        }
-        Some(unsafe { ptr.add(offset) })
-    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct RetainedForeignExtent {
-    pub(crate) key: (u64, u64),
-    pub(crate) owner: RetainedPhysicalOwner,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct RetainedForeignMmBacking {
-    pub(crate) extents: Vec<RetainedForeignExtent>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl RetainedForeignMmBacking {
-    pub(crate) fn extent_for(
-        &self,
-        ipa: u64,
-        len: usize,
-    ) -> Result<&RetainedForeignExtent, carrick_hal::ForeignMmTransportError> {
-        let end = ipa
-            .checked_add(len as u64)
-            .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)?;
-        self.extents
-            .iter()
-            .find(|extent| extent.key.0 <= ipa && end <= extent.key.0.saturating_add(extent.key.1))
-            .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)
+// SAFETY: live pinned global-frame and structural backing owners keep `[ptr, ptr + len)`
+// mapped and readable while `generation() != 0 && !is_retired()`.
+unsafe impl carrick_aarch64::foreign_mm::PinnedPhysicalOwner for RetainedPhysicalOwner {
+    fn ptr(&self) -> *mut u8 {
+        RetainedPhysicalOwner::ptr(self)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn read_bytes(
-        &self,
-        physical_ipa: u64,
-        offset: usize,
-        buf: &mut [u8],
-    ) -> Result<usize, TrapError> {
-        let extent = self
-            .extent_for(physical_ipa, buf.len())
-            .map_err(|_| TrapError::Hypervisor("extent not retained".to_owned()))?;
-        if offset
-            .checked_add(buf.len())
-            .is_some_and(|end| end <= extent.owner.len())
-        {
-            unsafe {
-                let src = extent.owner.ptr().add(offset);
-                std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len());
-            }
-            Ok(buf.len())
-        } else {
-            Err(TrapError::Hypervisor("read_bytes out of bounds".to_owned()))
-        }
+    fn len(&self) -> usize {
+        RetainedPhysicalOwner::len(self)
     }
-}
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn copy_from_pinned_owner(
-    backing: &RetainedForeignMmBacking,
-    ipa: u64,
-    dst: &mut [u8],
-) -> Result<carrick_hal::ForeignOwnerGeneration, carrick_hal::ForeignMmTransportError> {
-    let extent = backing.extent_for(ipa, dst.len())?;
-    let key = extent.key;
-    let offset = ipa
-        .checked_sub(key.0)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)?;
-    let owner = &extent.owner;
-    let generation = owner.generation();
-    if generation == 0
-        || offset
-            .checked_add(dst.len())
-            .is_none_or(|end| end > owner.len())
-    {
-        return Err(carrick_hal::ForeignMmTransportError::OwnerStale);
+    fn generation(&self) -> u64 {
+        RetainedPhysicalOwner::generation(self)
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(owner.ptr().add(offset), dst.as_mut_ptr(), dst.len());
-    }
-    std::num::NonZeroU64::new(generation)
-        .map(carrick_hal::ForeignOwnerGeneration::from_backend_counter)
-        .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)
-}
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn foreign_stage1_translate(
-    backing: &RetainedForeignMmBacking,
-    stage1_root: carrick_guest_mem::Gpa,
-    va: carrick_guest_mem::GuestVa,
-    owner_generations: &mut Vec<carrick_hal::ForeignOwnerGeneration>,
-) -> Result<u64, carrick_hal::ForeignMmTransportError> {
-    const VALID: u64 = 1;
-    const TABLE_OR_PAGE: u64 = 2;
-    const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
-    const SHIFTS: [u32; 4] = [39, 30, 21, 12];
-
-    let mut table = stage1_root.raw();
-    for (level, shift) in SHIFTS.into_iter().enumerate() {
-        let index = (va.raw() >> shift) & 0x1ff;
-        let descriptor_ipa = table
-            .checked_add(index * 8)
-            .ok_or(carrick_hal::ForeignMmTransportError::Translation(va))?;
-        let mut bytes = [0_u8; 8];
-        owner_generations.push(copy_from_pinned_owner(backing, descriptor_ipa, &mut bytes)?);
-        let descriptor = u64::from_le_bytes(bytes);
-        if descriptor & VALID == 0 {
-            return Err(carrick_hal::ForeignMmTransportError::Translation(va));
-        }
-        if level == 3 {
-            if descriptor & TABLE_OR_PAGE == 0 {
-                return Err(carrick_hal::ForeignMmTransportError::Translation(va));
-            }
-            return Ok((descriptor & ADDRESS_MASK) | (va.raw() & 0xfff));
-        }
-        if descriptor & TABLE_OR_PAGE != 0 {
-            table = descriptor & ADDRESS_MASK;
-            continue;
-        }
-        let block_size = 1_u64 << shift;
-        let output = descriptor & ADDRESS_MASK & !(block_size - 1);
-        return Ok(output | (va.raw() & (block_size - 1)));
-    }
-    Err(carrick_hal::ForeignMmTransportError::Translation(va))
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct CarrierForeignMmReceipt {
-    pub(crate) snapshot: CarrierForeignMmSnapshot,
-    pub(crate) bytes_read: usize,
-    pub(crate) owner_generations: Vec<carrick_hal::ForeignOwnerGeneration>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct CarrierForeignCowReceipt {
-    pub(crate) snapshot: CarrierForeignMmSnapshot,
-    pub(crate) start: carrick_guest_mem::GuestVa,
-    pub(crate) len: usize,
-    pub(crate) mapping: carrick_hal::MappingId,
-    pub(crate) frame: carrick_hal::FrameId,
-    pub(crate) physical_base: carrick_guest_mem::Gpa,
-    pub(crate) physical_len: u64,
-    pub(crate) owner_generation: carrick_hal::ForeignOwnerGeneration,
-    pub(crate) kernel_proof: carrick_hal::ForeignCowKernelProof,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_hal::ForeignCowReceipt for CarrierForeignCowReceipt {
-    fn mm(&self) -> carrick_hal::ForeignMmId {
-        self.snapshot.mm
-    }
-    fn range_start(&self) -> carrick_guest_mem::GuestVa {
-        self.start
-    }
-    fn range_len(&self) -> usize {
-        self.len
-    }
-    fn backend_revision(&self) -> carrick_hal::ForeignBackendRevision {
-        self.snapshot.backend_revision
-    }
-    fn vma_revision(&self) -> carrick_hal::ForeignVmaRevision {
-        self.snapshot.vma_revision
-    }
-    fn frame_inventory_revision(&self) -> carrick_hal::ForeignFrameInventoryRevision {
-        self.snapshot.frame_inventory_revision
-    }
-    fn mapping(&self) -> carrick_hal::MappingId {
-        self.mapping
-    }
-    fn frame(&self) -> carrick_hal::FrameId {
-        self.frame
-    }
-    fn physical_base(&self) -> carrick_guest_mem::Gpa {
-        self.physical_base
-    }
-    fn physical_len(&self) -> u64 {
-        self.physical_len
-    }
-    fn owner_generation(&self) -> carrick_hal::ForeignOwnerGeneration {
-        self.owner_generation
-    }
-    fn kernel_proof(&self) -> &carrick_hal::ForeignCowKernelProof {
-        &self.kernel_proof
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-pub(crate) struct CarrierForeignWriteReceipt {
-    pub(crate) snapshot: CarrierForeignMmSnapshot,
-    pub(crate) start: carrick_guest_mem::GuestVa,
-    pub(crate) len: usize,
-    pub(crate) mapping: carrick_hal::MappingId,
-    pub(crate) frame: carrick_hal::FrameId,
-    pub(crate) owner_generation: carrick_hal::ForeignOwnerGeneration,
-    pub(crate) bytes_written: usize,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_hal::ForeignMmWriteReceipt for CarrierForeignWriteReceipt {
-    fn mm(&self) -> carrick_hal::ForeignMmId {
-        self.snapshot.mm
-    }
-    fn range_start(&self) -> carrick_guest_mem::GuestVa {
-        self.start
-    }
-    fn range_len(&self) -> usize {
-        self.len
-    }
-    fn bytes_written(&self) -> usize {
-        self.bytes_written
-    }
-    fn backend_revision(&self) -> carrick_hal::ForeignBackendRevision {
-        self.snapshot.backend_revision
-    }
-    fn vma_revision(&self) -> carrick_hal::ForeignVmaRevision {
-        self.snapshot.vma_revision
-    }
-    fn frame_inventory_revision(&self) -> carrick_hal::ForeignFrameInventoryRevision {
-        self.snapshot.frame_inventory_revision
-    }
-    fn mapping(&self) -> carrick_hal::MappingId {
-        self.mapping
-    }
-    fn frame(&self) -> carrick_hal::FrameId {
-        self.frame
-    }
-    fn owner_generation(&self) -> carrick_hal::ForeignOwnerGeneration {
-        self.owner_generation
+    fn is_retired(&self) -> bool {
+        RetainedPhysicalOwner::is_retired(self)
     }
 }
 
@@ -1878,21 +1468,6 @@ impl carrick_hal::ForeignMmPreparedWrite for CarrierForeignPreparedWrite<'_> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_hal::ForeignMmReadReceipt for CarrierForeignMmReceipt {
-    fn bytes_read(&self) -> usize {
-        self.bytes_read
-    }
-
-    fn owner_generations(&self) -> &[carrick_hal::ForeignOwnerGeneration] {
-        &self.owner_generations
-    }
-
-    fn authenticates(&self, snapshot: &dyn carrick_hal::ForeignMmSnapshot) -> bool {
-        self.snapshot.matches(snapshot)
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) struct CarrierLeaseState {
     pub(crate) retained: CarrierForeignMmSnapshot,
     pub(crate) backing: RetainedForeignMmBacking,
@@ -1918,22 +1493,9 @@ impl std::fmt::Debug for CarrierForeignMmReadLease {
 impl Drop for CarrierForeignMmReadLease {
     fn drop(&mut self) {
         let inner = self.inner.get_mut();
-        inner.backing.extents.clear();
+        inner.backing.clear(&HVF_FOREIGN_MM_SEAL);
         self.custody.request_global_frame_retirement_retry();
     }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn live_snapshot_matches(
-    authority: &dyn carrick_hal::ForeignMmLiveAuthority,
-    expected: &CarrierForeignMmSnapshot,
-    deadline: std::time::Instant,
-) -> Result<bool, carrick_hal::ForeignMmTransportError> {
-    if std::time::Instant::now() >= deadline {
-        return Err(carrick_hal::ForeignMmTransportError::TimedOut);
-    }
-    let observed = authority.snapshot(deadline)?;
-    Ok(expected.matches(observed.as_ref()))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2022,7 +1584,7 @@ pub(crate) fn attest_foreign_identity_write_receipt(
     if !guest_writable
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_write_denied(page_va, PAGE as usize))
     {
@@ -2079,7 +1641,7 @@ pub(crate) fn attest_foreign_identity_write_receipt(
         .attest_foreign_identity_write(
             carrick_guest_mem::GuestVa::new(page_va),
             semantic_len,
-            requested.frame_inventory_revision.raw_for_probe(),
+            requested.frame_inventory_revision().raw_for_probe(),
             mapping,
             frame,
             carrick_guest_mem::Gpa::new(extent_key.0),
@@ -2089,17 +1651,20 @@ pub(crate) fn attest_foreign_identity_write_receipt(
     if owner_generation.raw_for_probe() != extent_generation {
         return Err(carrick_hal::ForeignMmTransportError::OwnerStale);
     }
-    Ok(CarrierForeignCowReceipt {
-        snapshot: requested.clone(),
-        start: carrick_guest_mem::GuestVa::new(page_va),
-        len: PAGE as usize,
-        mapping,
-        frame,
-        physical_base: carrick_guest_mem::Gpa::new(extent_key.0),
-        physical_len: extent_key.1,
-        owner_generation,
-        kernel_proof,
-    })
+    Ok(CarrierForeignCowReceipt::from_parts(
+        &HVF_FOREIGN_MM_SEAL,
+        CarrierForeignCowReceiptParts {
+            snapshot: requested.clone(),
+            start: carrick_guest_mem::GuestVa::new(page_va),
+            len: PAGE as usize,
+            mapping,
+            frame,
+            physical_base: carrick_guest_mem::Gpa::new(extent_key.0),
+            physical_len: extent_key.1,
+            owner_generation,
+            kernel_proof,
+        },
+    ))
 }
 
 pub(crate) struct ForeignWriteRequest {
@@ -2135,12 +1700,12 @@ pub(crate) fn materialize_foreign_pristine_write(
             .is_none_or(|limit| limit > end)
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_no_access(start, PAGE))
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_write_denied(start, PAGE))
         || !deferred.covers_pristine(carrick_guest_mem::GuestVa::new(start), PAGE)
@@ -2154,8 +1719,13 @@ pub(crate) fn materialize_foreign_pristine_write(
         requested,
         deadline,
     )?;
-    let mut stage1 =
-        ForeignStage1Services::for_target(invalidator, &lease.state, requested, deadline)?;
+    let mut stage1 = ForeignStage1Services::for_target(
+        &HVF_FOREIGN_MM_SEAL,
+        invalidator,
+        &*lease.state,
+        requested,
+        deadline,
+    )?;
     let transition = deferred
         .begin_materialization(carrick_guest_mem::GuestVa::new(start), PAGE)
         .map_err(|_| carrick_hal::ForeignMmTransportError::MutationFailed)?;
@@ -2173,7 +1743,7 @@ pub(crate) fn materialize_foreign_pristine_write(
             "foreign sparse publication completed without foreign-MM receipt: va=0x{start:x}"
         );
     });
-    let key = (receipt.physical_base.raw(), receipt.physical_len);
+    let key = (receipt.physical_base().raw(), receipt.physical_len());
     let owner = lease
         .custody
         .global_frame_host_owners
@@ -2189,12 +1759,12 @@ pub(crate) fn materialize_foreign_pristine_write(
                 key.1
             );
         });
-    if owner.generation() != receipt.owner_generation.raw_for_probe() {
+    if owner.generation() != receipt.owner_generation().raw_for_probe() {
         carrick_fatal!(
             "hvpatch::foreign_sparse_materialization",
             "global owner generation mismatch before foreign lease retention: owner_gen={} receipt_gen={} gpa=0x{:x}",
             owner.generation(),
-            receipt.owner_generation.raw_for_probe(),
+            receipt.owner_generation().raw_for_probe(),
             key.0
         );
     }
@@ -2205,13 +1775,17 @@ pub(crate) fn materialize_foreign_pristine_write(
             key.0
         );
     });
-    lease_guard.backing.extents.push(RetainedForeignExtent {
-        key,
-        owner: RetainedPhysicalOwner::Global {
-            pin,
-            len: key.1 as usize,
-        },
-    });
+    lease_guard.backing.push(
+        &HVF_FOREIGN_MM_SEAL,
+        RetainedForeignExtent::new(
+            &HVF_FOREIGN_MM_SEAL,
+            key,
+            RetainedPhysicalOwner::Global {
+                pin,
+                len: key.1 as usize,
+            },
+        ),
+    );
     for mut region in published.extension_regions {
         let owner = region.structural_owner.take().unwrap_or_else(|| {
             carrick_fatal!(
@@ -2221,12 +1795,16 @@ pub(crate) fn materialize_foreign_pristine_write(
                 region.physical_ipa
             );
         });
-        lease_guard.backing.extents.push(RetainedForeignExtent {
-            key: (owner.physical_ipa, owner.physical_size as u64),
-            owner: RetainedPhysicalOwner::Structural(owner),
-        });
+        lease_guard.backing.push(
+            &HVF_FOREIGN_MM_SEAL,
+            RetainedForeignExtent::new(
+                &HVF_FOREIGN_MM_SEAL,
+                (owner.physical_ipa, owner.physical_size as u64),
+                RetainedPhysicalOwner::Structural(owner),
+            ),
+        );
     }
-    lease_guard.retained = receipt.snapshot.clone();
+    lease_guard.retained = receipt.snapshot().clone();
     transition.commit();
     Ok(receipt)
 }
@@ -2260,19 +1838,24 @@ pub(crate) fn materialize_foreign_private_file_write(
             .is_none_or(|limit| limit > end)
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_no_access(start, PAGE))
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_write_denied(start, PAGE))
     {
         return Err(carrick_hal::ForeignMmTransportError::MutationFailed);
     }
-    let mut stage1 =
-        ForeignStage1Services::for_target(invalidator, &lease.state, requested, deadline)?;
+    let mut stage1 = ForeignStage1Services::for_target(
+        &HVF_FOREIGN_MM_SEAL,
+        invalidator,
+        &*lease.state,
+        requested,
+        deadline,
+    )?;
     let transition = deferred
         .begin_private_file_materialization(va)
         .ok_or(carrick_hal::ForeignMmTransportError::MutationFailed)?;
@@ -2301,7 +1884,7 @@ pub(crate) fn materialize_foreign_private_file_write(
             "foreign private-file publication completed without required foreign-MM receipt"
         )
     });
-    let key = (receipt.physical_base.raw(), receipt.physical_len);
+    let key = (receipt.physical_base().raw(), receipt.physical_len());
     let owner = lease
         .custody
         .global_frame_host_owners
@@ -2315,7 +1898,7 @@ pub(crate) fn materialize_foreign_private_file_write(
                 "newly committed private-file sparse frame disappeared from global owner registry before lease retention"
             )
         });
-    if owner.generation() != receipt.owner_generation.raw_for_probe() {
+    if owner.generation() != receipt.owner_generation().raw_for_probe() {
         carrick_fatal!(
             "hvpatch::foreign_file_materialization",
             "global owner generation mismatch for committed private-file sparse receipt"
@@ -2327,13 +1910,17 @@ pub(crate) fn materialize_foreign_private_file_write(
             "failed to pin newly committed private-file sparse owner before foreign lease retention"
         )
     });
-    lease_guard.backing.extents.push(RetainedForeignExtent {
-        key,
-        owner: RetainedPhysicalOwner::Global {
-            pin,
-            len: key.1 as usize,
-        },
-    });
+    lease_guard.backing.push(
+        &HVF_FOREIGN_MM_SEAL,
+        RetainedForeignExtent::new(
+            &HVF_FOREIGN_MM_SEAL,
+            key,
+            RetainedPhysicalOwner::Global {
+                pin,
+                len: key.1 as usize,
+            },
+        ),
+    );
     for mut region in published.extension_regions {
         let owner = region.structural_owner.take().unwrap_or_else(|| {
             carrick_fatal!(
@@ -2341,12 +1928,16 @@ pub(crate) fn materialize_foreign_private_file_write(
                 "stage-1 extension for private-file materialization missing structural owner"
             )
         });
-        lease_guard.backing.extents.push(RetainedForeignExtent {
-            key: (owner.physical_ipa, owner.physical_size as u64),
-            owner: RetainedPhysicalOwner::Structural(owner),
-        });
+        lease_guard.backing.push(
+            &HVF_FOREIGN_MM_SEAL,
+            RetainedForeignExtent::new(
+                &HVF_FOREIGN_MM_SEAL,
+                (owner.physical_ipa, owner.physical_size as u64),
+                RetainedPhysicalOwner::Structural(owner),
+            ),
+        );
     }
-    lease_guard.retained = receipt.snapshot.clone();
+    lease_guard.retained = receipt.snapshot().clone();
     transition
         .commit_range(carrick_guest_mem::GuestVa::new(start), PAGE)
         .map_err(|_| carrick_hal::ForeignMmTransportError::MutationFailed)?;
@@ -2382,8 +1973,8 @@ pub(crate) fn perform_foreign_cow_transaction(
         .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?
         .clone()
         .ok_or(carrick_hal::ForeignMmTransportError::AuthorityUnavailable)?;
-    if runtime.identity.mm != requested.mm.raw_for_probe()
-        || runtime.identity.asid != requested.binding.asid.raw_for_probe()
+    if runtime.identity.mm != requested.mm().raw_for_probe()
+        || runtime.identity.asid != requested.binding_coords().asid().raw_for_probe()
     {
         return Err(carrick_hal::ForeignMmTransportError::MissingBinding);
     }
@@ -2423,10 +2014,10 @@ pub(crate) fn perform_foreign_cow_transaction(
                 None => {
                     let deferred = lease
                         .state
-                        .deferred_anonymous
+                        .deferred_anonymous_lock()
                         .read()
                         .as_ref()
-                        .filter(|(mm, _)| *mm == requested.mm)
+                        .filter(|(mm, _)| *mm == requested.mm())
                         .map(|(_, state)| std::sync::Arc::clone(state));
                     if let Some(deferred) = deferred.as_ref()
                         && deferred.covers_pristine(va, len)
@@ -2529,10 +2120,10 @@ pub(crate) fn perform_foreign_cow_transaction(
         .backing
         .extent_for(old_physical_ipa, CowArmedRanges::COMPOUND_SIZE as usize)?;
     let source_compound_offset = old_physical_ipa
-        .checked_sub(old_extent.key.0)
+        .checked_sub(old_extent.key().0)
         .and_then(|offset| usize::try_from(offset).ok())
         .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)?;
-    let old_host = unsafe { old_extent.owner.ptr().add(source_compound_offset) };
+    let old_host = unsafe { old_extent.owner().ptr().add(source_compound_offset) };
     let old_offset = old_ipa
         .checked_sub(old_physical_ipa)
         .ok_or(carrick_hal::ForeignMmTransportError::MutationFailed)?;
@@ -2555,10 +2146,10 @@ pub(crate) fn perform_foreign_cow_transaction(
                         == usize::try_from(old_offset)
                             .ok()
                             .and_then(|old_offset| (old_host as usize).checked_add(old_offset))
-            }) && alias.physical_ipa() == old_extent.key.0
-                && alias.physical_size() as u64 == old_extent.key.1
-                && alias.physical_host_addr() == old_extent.owner.ptr() as usize
-                && alias.owner_generation() == old_extent.owner.generation()
+            }) && alias.physical_ipa() == old_extent.key().0
+                && alias.physical_size() as u64 == old_extent.key().1
+                && alias.physical_host_addr() == old_extent.owner().ptr() as usize
+                && alias.owner_generation() == old_extent.owner().generation()
         })
         .map(|alias| alias.guest_writable())
         .ok_or(carrick_hal::ForeignMmTransportError::OwnerStale)?;
@@ -2566,7 +2157,7 @@ pub(crate) fn perform_foreign_cow_transaction(
     if (!source_guest_writable
         || lease
             .state
-            .protections
+            .protections()
             .legacy()
             .is_none_or(|protections| protections.range_write_denied(va.raw(), len)))
         && !executable_authorized
@@ -2652,7 +2243,7 @@ pub(crate) fn perform_foreign_cow_transaction(
         .authority
         .reserve(1, mapping_candidates, event_count)
         .map_err(|_| carrick_hal::ForeignMmTransportError::MutationFailed)?;
-    lease_guard.backing.extents.reserve(1);
+    lease_guard.backing.reserve(&HVF_FOREIGN_MM_SEAL, 1);
     foreign_cow_failpoint(&lease.state, 1)?;
     let new_host = crate::host_mapping::OwnedHostMapping::map_shared_anon(
         CowArmedRanges::COMPOUND_SIZE as usize,
@@ -2730,16 +2321,16 @@ pub(crate) fn perform_foreign_cow_transaction(
     let page_table_host_ptr = {
         let page_table_extent = lease_guard
             .backing
-            .extent_for(requested.binding.stage1_root.raw(), 1)?;
+            .extent_for(requested.binding_coords().stage1_root().raw(), 1)?;
         let offset = usize::try_from(
             requested
-                .binding
-                .stage1_root
+                .binding_coords()
+                .stage1_root()
                 .raw()
-                .saturating_sub(page_table_extent.key.0),
+                .saturating_sub(page_table_extent.key().0),
         )
         .map_err(|_| carrick_hal::ForeignMmTransportError::OwnerStale)?;
-        unsafe { page_table_extent.owner.ptr().add(offset) }
+        unsafe { page_table_extent.owner().ptr().add(offset) }
     };
     #[derive(::core::marker::Copy, ::core::clone::Clone)]
     struct ForeignMmPageTableResolver<'a> {
@@ -2756,8 +2347,8 @@ pub(crate) fn perform_foreign_cow_transaction(
                 .extent_for(base, needed)
                 .ok()
                 .and_then(|extent| {
-                    let offset = usize::try_from(base.saturating_sub(extent.key.0)).ok()?;
-                    Some(unsafe { extent.owner.ptr().add(offset) })
+                    let offset = usize::try_from(base.saturating_sub(extent.key().0)).ok()?;
+                    Some(unsafe { extent.owner().ptr().add(offset) })
                 })
                 .or_else(|| {
                     (base == self.root_ipa
@@ -2789,8 +2380,8 @@ pub(crate) fn perform_foreign_cow_transaction(
                     len,
                     |ipa, size| {
                         let extent = self.backing.extent_for(ipa, size).ok()?;
-                        let offset = usize::try_from(ipa.checked_sub(extent.key.0)?).ok()?;
-                        Some(unsafe { extent.owner.ptr().add(offset) })
+                        let offset = usize::try_from(ipa.checked_sub(extent.key().0)?).ok()?;
+                        Some(unsafe { extent.owner().ptr().add(offset) })
                     },
                     |_, _| None,
                 )
@@ -2801,10 +2392,10 @@ pub(crate) fn perform_foreign_cow_transaction(
     let resolve_page_table_host = ForeignMmPageTableResolver {
         custody: &lease.custody,
         backing: &lease_guard.backing,
-        root_ipa: requested.binding.stage1_root.raw(),
+        root_ipa: requested.binding_coords().stage1_root().raw(),
         root_host: page_table_host_ptr,
     };
-    let mut recycled = lease.state.cow_rollback_scratch.lock().take();
+    let mut recycled = lease.state.cow_rollback_scratch().lock().take();
     let mut rollback = None;
     let page_table_result = page_tables_authority.try_edit_until(
         deadline,
@@ -2831,7 +2422,7 @@ pub(crate) fn perform_foreign_cow_transaction(
                 if source_guest_writable
                     && !lease
                         .state
-                        .protections
+                        .protections()
                         .legacy()
                         .is_none_or(|protections| protections.range_write_denied(page_va, 1))
                 {
@@ -2870,7 +2461,7 @@ pub(crate) fn perform_foreign_cow_transaction(
                 let expected_ap = if source_guest_writable
                     && !lease
                         .state
-                        .protections
+                        .protections()
                         .legacy()
                         .is_none_or(|protections| protections.range_write_denied(page_va, 1))
                 {
@@ -2893,8 +2484,8 @@ pub(crate) fn perform_foreign_cow_transaction(
         },
     );
     let binding = carrick_hal::ForeignMmBinding::for_aarch64(
-        requested.binding.asid,
-        requested.binding.stage1_root,
+        requested.binding_coords().asid(),
+        requested.binding_coords().stage1_root(),
     );
     if let Err(error) = page_table_result {
         if rollback.is_some() {
@@ -2909,7 +2500,7 @@ pub(crate) fn perform_foreign_cow_transaction(
                 lease
                     .state
                     .finish_foreign_cow_restore(restored, &mut rollback, 8);
-            *lease.state.cow_rollback_scratch.lock() = recycled_manager.or(recycled);
+            *lease.state.cow_rollback_scratch().lock() = recycled_manager.or(recycled);
             if invalidator
                 .invalidate_exact_asid(binding, deadline)
                 .is_err()
@@ -2920,7 +2511,7 @@ pub(crate) fn perform_foreign_cow_transaction(
                 );
             }
         } else {
-            *lease.state.cow_rollback_scratch.lock() = recycled;
+            *lease.state.cow_rollback_scratch().lock() = recycled;
         }
         return Err(error);
     }
@@ -2937,7 +2528,7 @@ pub(crate) fn perform_foreign_cow_transaction(
         let recycled_manager = lease
             .state
             .finish_foreign_cow_restore(restored, &mut rollback, 9);
-        *lease.state.cow_rollback_scratch.lock() = recycled_manager.or(recycled);
+        *lease.state.cow_rollback_scratch().lock() = recycled_manager.or(recycled);
         if invalidator
             .invalidate_exact_asid(binding, deadline)
             .is_err()
@@ -2956,7 +2547,7 @@ pub(crate) fn perform_foreign_cow_transaction(
         let recycled_manager = lease
             .state
             .finish_foreign_cow_restore(restored, &mut rollback, 10);
-        *lease.state.cow_rollback_scratch.lock() = recycled_manager.or(recycled);
+        *lease.state.cow_rollback_scratch().lock() = recycled_manager.or(recycled);
         if invalidator
             .invalidate_exact_asid(binding, deadline)
             .is_err()
@@ -2968,9 +2559,9 @@ pub(crate) fn perform_foreign_cow_transaction(
         }
         return Err(error);
     }
-    *lease.state.cow_rollback_scratch.lock() = rollback;
+    *lease.state.cow_rollback_scratch().lock() = rollback;
     let commit = reservation.commit(());
-    let mut committed_mapping_ids = requested.mapping_ids.clone();
+    let mut committed_mapping_ids = requested.mapping_ids().to_vec();
     for event in commit.batch().events() {
         match *event {
             carrick_hal::FrameInventoryEvent::UnmapMapping { mapping, .. } => {
@@ -3041,7 +2632,7 @@ pub(crate) fn perform_foreign_cow_transaction(
         Err(_error) => {
             let rollback = lease
                 .state
-                .cow_rollback_scratch
+                .cow_rollback_scratch()
                 .lock()
                 .take()
                 .unwrap_or_else(|| {
@@ -3062,7 +2653,7 @@ pub(crate) fn perform_foreign_cow_transaction(
                 lease
                     .state
                     .finish_foreign_cow_restore(restored, &mut rollback, 11);
-            *lease.state.cow_rollback_scratch.lock() = recycled_manager;
+            *lease.state.cow_rollback_scratch().lock() = recycled_manager;
             if invalidator
                 .invalidate_exact_asid(binding, deadline)
                 .is_err()
@@ -3082,7 +2673,7 @@ pub(crate) fn perform_foreign_cow_transaction(
         );
     }
     let expected_mm =
-        std::num::NonZeroU64::new(requested.mm.raw_for_probe()).unwrap_or_else(|| {
+        std::num::NonZeroU64::new(requested.mm().raw_for_probe()).unwrap_or_else(|| {
             carrick_fatal!(
                 "hvpatch::mm_authority",
                 "zero MM identity in foreign MM request during challenge authentication"
@@ -3170,13 +2761,14 @@ fn perform_foreign_guest_cow(
     } = cow;
     let tables = lease.state.page_tables_authority();
     let mut publisher = ForeignEl1Publisher::authenticate(
+        &HVF_FOREIGN_MM_SEAL,
         invalidator,
-        &lease.state,
-        requested.mm,
-        requested.binding,
+        &*lease.state,
+        requested.mm(),
+        requested.binding_coords(),
     )?;
     let mm =
-        std::num::NonZeroU64::new(requested.mm.raw_for_probe()).ok_or(Error::MissingBinding)?;
+        std::num::NonZeroU64::new(requested.mm().raw_for_probe()).ok_or(Error::MissingBinding)?;
     let mapping_candidates = fragments.len().saturating_add(1);
     let event_count = 1usize
         .saturating_add(mapping_candidates.saturating_mul(2))
@@ -3189,7 +2781,7 @@ fn perform_foreign_guest_cow(
         .authority
         .reserve(1, 1, 2)
         .map_err(|_| Error::MutationFailed)?;
-    lease_guard.backing.extents.reserve(1);
+    lease_guard.backing.reserve(&HVF_FOREIGN_MM_SEAL, 1);
     foreign_cow_failpoint(&lease.state, 1)?;
     // EL1 copies the source into this destination; the host never does.
     let new_host = crate::host_mapping::OwnedHostMapping::map_shared_anon(
@@ -3287,9 +2879,13 @@ fn perform_foreign_guest_cow(
         let mut writable_pages = 0_u8;
         for index in 0..(span.len as u64 / 0x1000) {
             if source_guest_writable
-                && !lease.state.protections.legacy().is_none_or(|protections| {
-                    protections.range_write_denied(span.va + index * 0x1000, 1)
-                })
+                && !lease
+                    .state
+                    .protections()
+                    .legacy()
+                    .is_none_or(|protections| {
+                        protections.range_write_denied(span.va + index * 0x1000, 1)
+                    })
             {
                 writable_pages |= 1 << index;
             }
@@ -3313,7 +2909,7 @@ fn perform_foreign_guest_cow(
         .map_err(|_| Error::MutationFailed)?;
     // A clean EL1 refusal left nothing live: returning drops `grant`, which
     // rolls the kernel grant, ledger and owner back. Anything else is unknown.
-    let verified = match publisher.publish(&txn) {
+    let verified = match publisher.publish(&HVF_FOREIGN_MM_SEAL, &txn) {
         Ok(verified) => verified,
         Err(error) => {
             let _refusal = error.into_clean_refusal().unwrap_or_else(|error| {
@@ -3341,7 +2937,7 @@ fn perform_foreign_guest_cow(
         runtime.identity.linux_tid,
     );
     let commit = reservation.commit(());
-    let mut committed_mapping_ids = requested.mapping_ids.clone();
+    let mut committed_mapping_ids = requested.mapping_ids().to_vec();
     committed_mapping_ids.push(split.new_extent.mapping);
     for event in commit.batch().events() {
         match *event {
@@ -3664,18 +3260,22 @@ fn finish_foreign_cow_publication(
         owner_rollback.commit();
     }
     lease.state.cow_armed.lock().hvf_mut().disarm(span);
-    let committed = CarrierForeignMmSnapshot {
-        mm: requested.mm,
-        binding: requested.binding,
-        backend_revision: requested.backend_revision,
-        vma_revision: requested.vma_revision,
-        frame_inventory_revision: carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(
-            apply_receipt.revision(),
-        ),
-        mapping_ids: committed_mapping_ids,
-        executable_ranges: requested.executable_ranges.clone(),
-        readable_ranges: requested.readable_ranges.clone(),
-    };
+    let committed = CarrierForeignMmSnapshot::from_parts(
+        &HVF_FOREIGN_MM_SEAL,
+        CarrierForeignMmSnapshotParts {
+            mm: requested.mm(),
+            binding: requested.binding_coords(),
+            backend_revision: requested.backend_revision(),
+            vma_revision: requested.vma_revision(),
+            frame_inventory_revision:
+                carrick_hal::ForeignFrameInventoryRevision::from_authority_raw(
+                    apply_receipt.revision(),
+                ),
+            mapping_ids: committed_mapping_ids,
+            executable_ranges: requested.executable_ranges().to_vec(),
+            readable_ranges: requested.readable_ranges().to_vec(),
+        },
+    );
     let new_owner_arc = lease
         .custody
         .global_frame_host_owners
@@ -3695,13 +3295,17 @@ fn finish_foreign_cow_publication(
             "pinning newly published global owner failed after inventory and kernel publication committed"
         )
     });
-    lease_guard.backing.extents.push(RetainedForeignExtent {
-        key: (new_physical_ipa, CowArmedRanges::COMPOUND_SIZE),
-        owner: RetainedPhysicalOwner::Global {
-            pin: new_owner_pin,
-            len: CowArmedRanges::COMPOUND_SIZE as usize,
-        },
-    });
+    lease_guard.backing.push(
+        &HVF_FOREIGN_MM_SEAL,
+        RetainedForeignExtent::new(
+            &HVF_FOREIGN_MM_SEAL,
+            (new_physical_ipa, CowArmedRanges::COMPOUND_SIZE),
+            RetainedPhysicalOwner::Global {
+                pin: new_owner_pin,
+                len: CowArmedRanges::COMPOUND_SIZE as usize,
+            },
+        ),
+    );
     lease_guard.retained = committed.clone();
     if host_resolved {
         lease
@@ -3709,17 +3313,20 @@ fn finish_foreign_cow_publication(
             .host_cow_stats
             .record_host_cow_resolution(crate::hvf_aarch64_engine::HostCowPath::ForeignPublication);
     }
-    CarrierForeignCowReceipt {
-        snapshot: committed,
-        start: carrick_guest_mem::GuestVa::new(span.va),
-        len: span.len,
-        mapping: split.new_extent.mapping,
-        frame: split.new_extent.frame,
-        physical_base: carrick_guest_mem::Gpa::new(new_physical_ipa),
-        physical_len: CowArmedRanges::COMPOUND_SIZE,
-        owner_generation: authenticated_owner_generation,
-        kernel_proof,
-    }
+    CarrierForeignCowReceipt::from_parts(
+        &HVF_FOREIGN_MM_SEAL,
+        CarrierForeignCowReceiptParts {
+            snapshot: committed,
+            start: carrick_guest_mem::GuestVa::new(span.va),
+            len: span.len,
+            mapping: split.new_extent.mapping,
+            frame: split.new_extent.frame,
+            physical_base: carrick_guest_mem::Gpa::new(new_physical_ipa),
+            physical_len: CowArmedRanges::COMPOUND_SIZE,
+            owner_generation: authenticated_owner_generation,
+            kernel_proof,
+        },
+    )
 }
 
 struct CarrierPinnedCowRange {
@@ -3794,21 +3401,24 @@ unsafe impl carrick_hal::ForeignNativeDataSpan for CarrierNativeDataSpan {
         // span's COW receipt, and checks its own retained snapshot before/after
         // activation. Compare all authority revisions here without rescanning
         // every VMA or mapping. This comparison cannot authenticate new contents.
-        if self.range.snapshot.mm != snapshot.mm()
+        if self.range.snapshot.mm() != snapshot.mm()
             || carrick_hal::ForeignMmSnapshot::binding(&self.range.snapshot) != snapshot.binding()
-            || self.range.snapshot.backend_revision != snapshot.backend_revision()
-            || self.range.snapshot.vma_revision != snapshot.vma_revision()
-            || self.range.snapshot.frame_inventory_revision != snapshot.frame_inventory_revision()
+            || self.range.snapshot.backend_revision() != snapshot.backend_revision()
+            || self.range.snapshot.vma_revision() != snapshot.vma_revision()
+            || self.range.snapshot.frame_inventory_revision() != snapshot.frame_inventory_revision()
         {
             return Err(Error::LeaseStale);
         }
         if self
             .state
-            .identity
+            .identity_lock()
             .try_read_until(deadline)
             .ok_or(Error::TimedOut)?
             .as_ref()
-            != Some(&(self.range.snapshot.mm, self.range.snapshot.binding))
+            != Some(&(
+                self.range.snapshot.mm(),
+                self.range.snapshot.binding_coords(),
+            ))
         {
             return Err(Error::MissingBinding);
         }
@@ -3845,7 +3455,7 @@ unsafe impl carrick_hal::ForeignNativeDataSpan for CarrierNativeDataSpan {
         ) {
             return Err(Error::OwnerStale);
         }
-        if self.state.protections.legacy().is_none_or(|protections| {
+        if self.state.protections().legacy().is_none_or(|protections| {
             protections.range_write_denied(self.range.start.raw(), self.range.len)
         }) {
             return Err(Error::MutationFailed);
@@ -3860,7 +3470,7 @@ unsafe impl carrick_hal::ForeignNativeDataSpan for CarrierNativeDataSpan {
         // Fork can rearm read-only leaves without changing the VMA revision.
         let page_tables = self
             .state
-            .page_tables
+            .page_tables_lock()
             .try_read_until(deadline)
             .ok_or(Error::TimedOut)?;
         let validated_generation = page_tables.try_with_manager_generation_until(
@@ -3955,7 +3565,7 @@ impl CarrierForeignMmReadLease {
         len: usize,
         deadline: std::time::Instant,
     ) -> Result<CarrierPinnedCowRange, carrick_hal::ForeignMmTransportError> {
-        let requested = CarrierForeignMmSnapshot::capture(snapshot);
+        let requested = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
         let inner = self
             .inner
             .try_lock_until(deadline)
@@ -3964,11 +3574,11 @@ impl CarrierForeignMmReadLease {
             return Err(carrick_hal::ForeignMmTransportError::LeaseStale);
         }
         if !live_snapshot_matches(authority, &requested, deadline)?
-            || cow.mm() != requested.mm
-            || cow.backend_revision() != requested.backend_revision
-            || cow.vma_revision() != requested.vma_revision
-            || cow.frame_inventory_revision() != requested.frame_inventory_revision
-            || !requested.mapping_ids.contains(&cow.mapping())
+            || cow.mm() != requested.mm()
+            || cow.backend_revision() != requested.backend_revision()
+            || cow.vma_revision() != requested.vma_revision()
+            || cow.frame_inventory_revision() != requested.frame_inventory_revision()
+            || !requested.mapping_ids().contains(&cow.mapping())
             // A COPIED compound is always compound-sized; an IDENTITY receipt
             // names the extent that already contains the page, whatever its
             // size. Both shapes are pinned exactly by the ledger and owner
@@ -4033,7 +3643,7 @@ impl CarrierForeignMmReadLease {
         let mut owner_generations = Vec::new();
         let initial_physical = foreign_stage1_translate(
             &inner.backing,
-            requested.binding.stage1_root,
+            requested.binding_coords().stage1_root(),
             va,
             &mut owner_generations,
         )?;
@@ -4043,7 +3653,7 @@ impl CarrierForeignMmReadLease {
             let current_va = carrick_guest_mem::GuestVa::new(cursor);
             let leaf_physical = foreign_stage1_translate(
                 &inner.backing,
-                requested.binding.stage1_root,
+                requested.binding_coords().stage1_root(),
                 current_va,
                 &mut owner_generations,
             )?;
@@ -4139,7 +3749,7 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
         deadline: std::time::Instant,
     ) -> Result<Box<dyn carrick_hal::ForeignMmReadReceipt>, carrick_hal::ForeignMmTransportError>
     {
-        let requested = CarrierForeignMmSnapshot::capture(snapshot);
+        let requested = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
         let inner = self
             .inner
             .try_lock_until(deadline)
@@ -4148,22 +3758,22 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
             let retained = &inner.retained;
             tracing::debug!(
                 target: "carrick::foreign_mm",
-                mm = requested.mm != retained.mm,
-                binding = requested.binding != retained.binding,
-                backend_revision = requested.backend_revision != retained.backend_revision,
-                vma_revision = requested.vma_revision != retained.vma_revision,
+                mm = requested.mm() != retained.mm(),
+                binding = requested.binding_coords() != retained.binding_coords(),
+                backend_revision = requested.backend_revision() != retained.backend_revision(),
+                vma_revision = requested.vma_revision() != retained.vma_revision(),
                 frame_inventory_revision =
-                    requested.frame_inventory_revision != retained.frame_inventory_revision,
-                mapping_ids = requested.mapping_ids != retained.mapping_ids,
-                executable_ranges = requested.executable_ranges != retained.executable_ranges,
-                readable_ranges = requested.readable_ranges != retained.readable_ranges,
+                    requested.frame_inventory_revision() != retained.frame_inventory_revision(),
+                mapping_ids = requested.mapping_ids() != retained.mapping_ids(),
+                executable_ranges = requested.executable_ranges() != retained.executable_ranges(),
+                readable_ranges = requested.readable_ranges() != retained.readable_ranges(),
                 "foreign read lease snapshot drifted from the retained one (fields that differ)"
             );
             return Err(carrick_hal::ForeignMmTransportError::LeaseStale);
         }
         let _read_coordinator = self
             .state
-            .mutation_coordinator
+            .mutation_coordinator()
             .try_lock_until(deadline)
             .ok_or(carrick_hal::ForeignMmTransportError::TimedOut)?;
         if !live_snapshot_matches(authority, &requested, deadline)? {
@@ -4179,7 +3789,7 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
             let current_va = carrick_guest_mem::GuestVa::new(cursor);
             let ipa = match foreign_stage1_translate(
                 &inner.backing,
-                requested.binding.stage1_root,
+                requested.binding_coords().stage1_root(),
                 current_va,
                 &mut owner_generations,
             ) {
@@ -4214,10 +3824,10 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
                         .min(dst.len() - completed);
                     let deferred = self
                         .state
-                        .deferred_anonymous
+                        .deferred_anonymous_lock()
                         .read()
                         .as_ref()
-                        .filter(|(mm, _)| *mm == requested.mm)
+                        .filter(|(mm, _)| *mm == requested.mm())
                         .map(|(_, state)| std::sync::Arc::clone(state));
                     let copied_from_deferred = deferred.as_ref().is_some_and(|state| {
                         state
@@ -4280,11 +3890,12 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
         }
         owner_generations.sort_unstable();
         owner_generations.dedup();
-        Ok(Box::new(CarrierForeignMmReceipt {
-            snapshot: requested,
-            bytes_read: completed,
+        Ok(Box::new(CarrierForeignMmReceipt::new(
+            &HVF_FOREIGN_MM_SEAL,
+            requested,
+            completed,
             owner_generations,
-        }))
+        )))
     }
 
     fn break_cow(
@@ -4297,7 +3908,7 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
         executable: Option<&carrick_hal::ForeignPtraceTextCowPlan>,
         deadline: std::time::Instant,
     ) -> Result<Box<dyn carrick_hal::ForeignCowReceipt>, carrick_hal::ForeignMmTransportError> {
-        let requested = CarrierForeignMmSnapshot::capture(snapshot);
+        let requested = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
         let mut lease_guard = self
             .inner
             .try_lock_until(deadline)
@@ -4335,21 +3946,24 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
         Box<dyn carrick_hal::ForeignMmPreparedWrite + 'a>,
         carrick_hal::ForeignMmTransportError,
     > {
-        let requested = CarrierForeignMmSnapshot::capture(snapshot);
+        let requested = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
         if !publication.authenticates(&requested, va, src.len()) {
             return Err(carrick_hal::ForeignMmTransportError::MutationFailed);
         }
         let publish_instruction = publication.is_required();
         let range = self.pin_cow_range(authority, snapshot, cow, va, src.len(), deadline)?;
-        let receipt = Box::new(CarrierForeignWriteReceipt {
-            snapshot: range.snapshot,
-            start: va,
-            len: src.len(),
-            mapping: range.mapping,
-            frame: range.frame,
-            owner_generation: range.owner_generation,
-            bytes_written: src.len(),
-        });
+        let receipt = Box::new(CarrierForeignWriteReceipt::from_parts(
+            &HVF_FOREIGN_MM_SEAL,
+            CarrierForeignWriteReceiptParts {
+                snapshot: range.snapshot,
+                start: va,
+                len: src.len(),
+                mapping: range.mapping,
+                frame: range.frame,
+                owner_generation: range.owner_generation,
+                bytes_written: src.len(),
+            },
+        ));
         Ok(Box::new(CarrierForeignPreparedWrite {
             _owner_pin: range._owner_pin,
             dst_ptr: range.ptr,
@@ -4377,7 +3991,7 @@ impl carrick_hal::ForeignMmReadLease for CarrierForeignMmReadLease {
         if len == 0
             || self
                 .state
-                .protections
+                .protections()
                 .legacy()
                 .is_none_or(|protections| protections.range_write_denied(start.raw(), len))
         {
@@ -4433,7 +4047,7 @@ impl carrick_hal::ForeignMmTransport for CarrierForeignMmTransport {
         if std::time::Instant::now() >= deadline {
             return Err(carrick_hal::ForeignMmTransportError::TimedOut);
         }
-        let retained = CarrierForeignMmSnapshot::capture(snapshot);
+        let retained = CarrierForeignMmSnapshot::capture(&HVF_FOREIGN_MM_SEAL, snapshot);
         let state = self.state_for(&retained, deadline)?;
         let backing = state.retain_physical_backing_in(&self.custody, &retained, deadline)?;
         Ok(std::sync::Arc::new(CarrierForeignMmReadLease {
@@ -4846,7 +4460,7 @@ pub mod foreign_cow_test_support {
                     },
                 ),
                 1 => {
-                    if let Some(protections) = self.state.protections.legacy() {
+                    if let Some(protections) = self.state.protections().legacy() {
                         protections.set_no_write(start, 0x1000, true);
                     }
                     Ok(())
@@ -4908,7 +4522,7 @@ pub mod foreign_cow_test_support {
                             .edit(|| Err("absent"), |_| Ok(()))
                             .map_err(str::to_owned)?;
                     }
-                    *self.state.page_tables.write() = replacement;
+                    *self.state.page_tables_lock().write() = replacement;
                     Ok(())
                 }
                 5 => self.state.page_tables_authority().edit(
@@ -4941,7 +4555,7 @@ pub mod foreign_cow_test_support {
                     Ok(())
                 }
                 7 => {
-                    if let Some(protections) = self.state.protections.legacy() {
+                    if let Some(protections) = self.state.protections().legacy() {
                         protections.set_no_access(start, 0x1000, true);
                     }
                     Ok(())
