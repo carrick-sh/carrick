@@ -1220,30 +1220,47 @@ impl AliasVisibleRevisions {
     }
 }
 
-/// Why [`AliasRegistry::split_rows_around_unmap`] refused a selection. Each
-/// is a caller bug: the carrier's own window query selects only rows that
-/// overlap the unmap, so a carrier treats a refusal as a broken invariant
-/// (#3488). Nothing is split when the selection is refused.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub enum AliasUnmapSplitRefusal {
-    /// `[va, end)` is empty or inverted.
-    EmptyRange { va: u64, end: u64 },
-    /// A selected row's extent wraps the guest address space.
-    RowExtentOverflows { start: u64, size: usize },
-    /// A selected row does not overlap `[va, end)`: splitting it would
-    /// widen it instead of shrinking it.
-    RowOutsideRange {
-        start: u64,
-        size: usize,
-        va: u64,
-        end: u64,
-    },
+/// The rows one guest unmap of `[va, end)` splits, as the registry's own
+/// guest-VA window query selected them. Every row overlaps `[va, end)`: the
+/// fields are private and [`AliasRegistry::unmap_selection`] is the only
+/// constructor, so [`AliasRegistry::split_rows_around_unmap`] can only ever
+/// shrink a row, never widen it (#3488).
+///
+/// A caller cannot hand the split a row of its choosing:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::alias_registry::{AliasBacking, AliasUnmapSelection};
+/// fn forge<O>(row: AliasBacking<O>) -> AliasUnmapSelection<O> {
+///     AliasUnmapSelection {
+///         rows: vec![(0, row)],
+///         touched_scopes: [row.ownership_scope()].into_iter().collect(),
+///         va: 0,
+///         end: 1,
+///     }
+/// }
+/// ```
+pub struct AliasUnmapSelection<O> {
+    rows: AliasRows<O>,
+    touched_scopes: std::collections::BTreeSet<AliasOwnershipScope>,
+    va: u64,
+    end: u64,
+}
+
+impl<O> AliasUnmapSelection<O> {
+    /// The selected rows with their sequences, each overlapping the range.
+    pub fn rows(&self) -> &[(u64, AliasBacking<O>)] {
+        &self.rows
+    }
+
+    /// The scopes the selected rows belong to.
+    pub fn touched_scopes(&self) -> &std::collections::BTreeSet<AliasOwnershipScope> {
+        &self.touched_scopes
+    }
+
+    /// The unmapped range `[va, end)`.
+    pub fn range(&self) -> (u64, u64) {
+        (self.va, self.end)
+    }
 }
 
 /// Generic over its publication-version owner `O`: the carrier instantiates
@@ -1521,58 +1538,35 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
     /// the raw index mutators it drives stay private to this registry.
     ///
     /// The split rebuilds rows of brand `O`, so it takes `O`'s seal like
-    /// every other row edit. It only ever shrinks a row: every selected row
-    /// must overlap `[va, end)`, and a selection that does not is refused
-    /// whole, before anything changes, rather than producing a head or tail
-    /// wider than the row it came from.
+    /// every other row edit. It only ever shrinks a row: it takes an
+    /// [`AliasUnmapSelection`], which only [`Self::unmap_selection`] builds
+    /// and whose every row overlaps `[va, end)`.
     ///
     /// Without the seal, a caller holding one row of a brand it does not
     /// own cannot use a fresh registry to derive an altered row of it:
     ///
     /// ```compile_fail,E0061
     /// use carrick_aarch64::alias_registry::{
-    ///     AliasBacking, AliasRegistry, AliasRowBrand, AliasVersionOwner,
+    ///     AliasBacking, AliasRegistry, AliasRowBrand, AliasVersionOwner, ContainerRootToken,
     /// };
-    /// fn widen<O: AliasVersionOwner + AliasRowBrand>(row: AliasBacking<O>) -> Vec<AliasBacking<O>> {
+    /// fn shrink<O: AliasVersionOwner + AliasRowBrand>(row: AliasBacking<O>) -> Vec<AliasBacking<O>> {
     ///     let mut registry = AliasRegistry::<O>::default();
     ///     registry.push(row);
-    ///     let scopes = [row.ownership_scope()].into_iter().collect();
-    ///     let end = row.start() + row.size() as u64 + 0x2000;
-    ///     let _ = registry.split_rows_around_unmap(&[(0, row)], scopes, end - 0x1000, end);
+    ///     let va = row.start();
+    ///     let selection = registry
+    ///         .unmap_selection(None, ContainerRootToken::ROOT, va, va + 1)
+    ///         .unwrap();
+    ///     registry.split_rows_around_unmap(&selection);
     ///     registry.scope_rows(row.ownership_scope()).iter().map(|&(_, r)| r).collect()
     /// }
     /// ```
-    pub fn split_rows_around_unmap(
-        &mut self,
-        _seal: &O::Seal,
-        overlapping: &[(u64, AliasBacking<O>)],
-        touched_scopes: std::collections::BTreeSet<AliasOwnershipScope>,
-        va: u64,
-        end: u64,
-    ) -> Result<(), AliasUnmapSplitRefusal>
+    pub fn split_rows_around_unmap(&mut self, _seal: &O::Seal, selection: &AliasUnmapSelection<O>)
     where
         O: AliasRowBrand,
     {
-        if end <= va {
-            return Err(AliasUnmapSplitRefusal::EmptyRange { va, end });
-        }
-        for &(_, alias) in overlapping {
-            let Some(alias_end) = alias.start.checked_add(alias.size as u64) else {
-                return Err(AliasUnmapSplitRefusal::RowExtentOverflows {
-                    start: alias.start,
-                    size: alias.size,
-                });
-            };
-            if alias.start >= end || alias_end <= va {
-                return Err(AliasUnmapSplitRefusal::RowOutsideRange {
-                    start: alias.start,
-                    size: alias.size,
-                    va,
-                    end,
-                });
-            }
-        }
-        for scope in touched_scopes {
+        let overlapping = selection.rows();
+        let (va, end) = selection.range();
+        for scope in selection.touched_scopes().iter().copied() {
             let mut mutations = Vec::new();
             let mut removed_count = 0usize;
             let mut inserted_count = 0usize;
@@ -1702,7 +1696,49 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
             self.promote_exact_first_keys(scope, &touched_keys);
             self.drop_empty_scope(scope);
         }
-        Ok(())
+    }
+
+    /// Select the rows a guest unmap of `[va, end)` splits, from the scopes
+    /// one process can see: the bounded guest-VA window query, kept to rows
+    /// that overlap the range. `None` when the range is empty or no row
+    /// overlaps it.
+    ///
+    /// Moved from `carrick-vmm-hvf`'s `unregister_alias_entries` (#3488), so
+    /// the split's only input is a selection this registry made.
+    pub fn unmap_selection(
+        &self,
+        mm_root_slot: Option<(u64, u64)>,
+        container_root: ContainerRootToken,
+        va: u64,
+        end: u64,
+    ) -> Option<AliasUnmapSelection<O>> {
+        if end <= va {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for &(seq, alias) in self
+            .process_va_indexes(mm_root_slot, container_root)
+            .flat_map(|index| index.window_rows(va, end))
+        {
+            // The window query yields only starts below `end`; the start
+            // check states that here rather than trusting the index.
+            if alias.start < end && alias.start.saturating_add(alias.size as u64) > va {
+                rows.push((seq, alias));
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let touched_scopes = rows
+            .iter()
+            .map(|(_, alias)| alias.ownership_scope)
+            .collect();
+        Some(AliasUnmapSelection {
+            rows,
+            touched_scopes,
+            va,
+            end,
+        })
     }
 
     /// Bump the per-scope revision for `scope`. Called alongside
@@ -3460,68 +3496,91 @@ mod alias_differential_tests {
     // does not overlap `[va, end)` used to come back widened: a head sized
     // `va - start` past the row's end, or a tail starting at `end` below the
     // row's start.
+    const SPLIT_SLOT: (u64, u64) = (0x5000_0000, 0x4000);
+
     fn split_scope() -> AliasOwnershipScope {
         AliasOwnershipScope::MmRootSlot {
-            base: 0x5000_0000,
-            size: 0x4000,
+            base: SPLIT_SLOT.0,
+            size: SPLIT_SLOT.1,
         }
     }
 
-    fn split_once(
-        row: AliasBacking<u64>,
+    fn registry_of(rows: &[AliasBacking<u64>]) -> AliasRegistry<u64> {
+        let mut registry = AliasRegistry::<u64>::default();
+        for &row in rows {
+            registry.push(row);
+        }
+        registry
+    }
+
+    /// The production unmap path: the registry's own selection, then the
+    /// sealed split. Returns the rows the selection held and the rows after.
+    fn unmap(
+        registry: &mut AliasRegistry<u64>,
         va: u64,
         end: u64,
-    ) -> (Result<(), AliasUnmapSplitRefusal>, Vec<AliasBacking<u64>>) {
-        let mut registry = AliasRegistry::<u64>::default();
-        registry.push(row);
-        let selected = [(0u64, row)];
-        let scopes = [row.ownership_scope()].into_iter().collect();
-        let outcome =
-            registry.split_rows_around_unmap(&TestAliasRowSeal(()), &selected, scopes, va, end);
-        (outcome, registry.ordered())
+    ) -> (Vec<AliasBacking<u64>>, Vec<AliasBacking<u64>>) {
+        let selected =
+            match registry.unmap_selection(Some(SPLIT_SLOT), ContainerRootToken::ROOT, va, end) {
+                Some(selection) => {
+                    registry.split_rows_around_unmap(&TestAliasRowSeal(()), &selection);
+                    selection.rows().iter().map(|&(_, row)| row).collect()
+                }
+                None => Vec::new(),
+            };
+        (selected, registry.ordered())
     }
 
     #[test]
     fn split_never_widens_a_row_that_ends_below_the_unmap() {
-        let row = make_alias(0x1000, 0x1000, 0x1000, split_scope());
-        let (outcome, after) = split_once(row, 0x3000, 0x4000);
-        assert_eq!(after, vec![row], "a row ending below va was altered");
-        assert_eq!(
-            outcome,
-            Err(AliasUnmapSplitRefusal::RowOutsideRange {
-                start: 0x1000,
-                size: 0x1000,
-                va: 0x3000,
-                end: 0x4000,
-            })
-        );
+        // 0x1001 bytes rounds to the 0x2000 size class, so the window query
+        // for [0x2100, 0x3000) visits this row's start; only the overlap
+        // check keeps it out of the split, where it would grow a 0x1100 head.
+        let below = make_alias(0x1000, 0x1000, 0x1001, split_scope());
+        let mut registry = registry_of(&[below]);
+        let (selected, after) = unmap(&mut registry, 0x2100, 0x3000);
+        assert!(selected.is_empty(), "a row ending at va was selected");
+        assert_eq!(after, vec![below], "a row ending at va was altered");
     }
 
     #[test]
     fn split_never_widens_a_row_that_starts_above_the_unmap() {
-        let row = make_alias(0x5000, 0x5000, 0x1000, split_scope());
-        let (outcome, after) = split_once(row, 0x1000, 0x2000);
+        let above = make_alias(0x5000, 0x5000, 0x1000, split_scope());
+        let mut registry = registry_of(&[above]);
+        let (selected, after) = unmap(&mut registry, 0x1000, 0x5000);
+        assert!(selected.is_empty(), "a row starting at end was selected");
+        assert_eq!(after, vec![above], "a row starting at end was altered");
+    }
+
+    #[test]
+    fn split_shrinks_only_the_overlapping_row_among_neighbours() {
+        let below = make_alias(0x1000, 0x1000, 0x1000, split_scope());
+        let spanning = make_alias(0x2800, 0x9800, 0x2000, split_scope());
+        let above = make_alias(0x5000, 0x5000, 0x1000, split_scope());
+        let mut registry = registry_of(&[below, spanning, above]);
+        let (selected, after) = unmap(&mut registry, 0x3000, 0x4000);
+        assert_eq!(selected, vec![spanning]);
+        let extents: Vec<_> = after
+            .iter()
+            .map(|alias| (alias.start(), alias.ipa(), alias.size()))
+            .collect();
         assert_eq!(
-            after,
-            vec![row],
-            "a row starting at or above end was altered"
-        );
-        assert_eq!(
-            outcome,
-            Err(AliasUnmapSplitRefusal::RowOutsideRange {
-                start: 0x5000,
-                size: 0x1000,
-                va: 0x1000,
-                end: 0x2000,
-            })
+            extents,
+            vec![
+                (0x1000, 0x1000, 0x1000),
+                (0x2800, 0x9800, 0x800),
+                (0x4000, 0xb000, 0x800),
+                (0x5000, 0x5000, 0x1000),
+            ]
         );
     }
 
     #[test]
     fn split_keeps_head_and_tail_of_an_interior_unmap() {
         let row = make_alias(0x1000, 0x9000, 0x3000, split_scope());
-        let (outcome, after) = split_once(row, 0x2000, 0x3000);
-        assert_eq!(outcome, Ok(()));
+        let mut registry = registry_of(&[row]);
+        let (selected, after) = unmap(&mut registry, 0x2000, 0x3000);
+        assert_eq!(selected, vec![row]);
         let extents: Vec<_> = after
             .iter()
             .map(|alias| (alias.start(), alias.ipa(), alias.size()))
@@ -3533,39 +3592,11 @@ mod alias_differential_tests {
     }
 
     #[test]
-    fn split_refuses_an_empty_range_and_leaves_the_row() {
+    fn unmap_selection_of_an_empty_range_is_none() {
         let row = make_alias(0x1000, 0x1000, 0x1000, split_scope());
-        let (outcome, after) = split_once(row, 0x1800, 0x1800);
-        assert_eq!(
-            outcome,
-            Err(AliasUnmapSplitRefusal::EmptyRange {
-                va: 0x1800,
-                end: 0x1800,
-            })
-        );
+        let mut registry = registry_of(&[row]);
+        let (selected, after) = unmap(&mut registry, 0x1800, 0x1800);
+        assert!(selected.is_empty());
         assert_eq!(after, vec![row]);
-    }
-
-    #[test]
-    fn split_refuses_a_mixed_selection_whole() {
-        let inside = make_alias(0x2000, 0x2000, 0x2000, split_scope());
-        let outside = make_alias(0x8000, 0x8000, 0x1000, split_scope());
-        let mut registry = AliasRegistry::<u64>::default();
-        registry.push(inside);
-        registry.push(outside);
-        let selected = [(0u64, inside), (1u64, outside)];
-        let scopes = [split_scope()].into_iter().collect();
-        let outcome = registry.split_rows_around_unmap(
-            &TestAliasRowSeal(()),
-            &selected,
-            scopes,
-            0x3000,
-            0x4000,
-        );
-        assert!(matches!(
-            outcome,
-            Err(AliasUnmapSplitRefusal::RowOutsideRange { start: 0x8000, .. })
-        ));
-        assert_eq!(registry.ordered(), vec![inside, outside]);
     }
 }
