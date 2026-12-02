@@ -423,10 +423,14 @@ impl GuestRamKvmExt for GuestRam {
             }
             let base = align_down_slot(region.start);
             let end = align_up_slot(region.end)?;
+            let el1_shared = base == carrick_mem::memory::LINUX_EL1_KERNEL_BASE
+                && region.end
+                    <= carrick_mem::memory::LINUX_EL1_KERNEL_BASE
+                        + carrick_mem::memory::LINUX_EL1_KERNEL_SIZE;
             debug_assert_eq!(
                 region.shared,
-                va_in_shared_aperture(base, end - base),
-                "region.shared / shared-aperture address mismatch at 0x{base:x}"
+                va_in_shared_aperture(base, end - base) || el1_shared,
+                "region.shared / shared-aperture or EL1 address mismatch at 0x{base:x}"
             );
             let kind = if region.shared {
                 WindowKind::Shared
