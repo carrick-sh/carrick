@@ -676,13 +676,21 @@ impl CarrierWaitServiceInner {
     }
 
     fn publish_signal_for_thread(&self, thread: ThreadKey) -> bool {
+        self.publish_signal_matching(|candidate| candidate == thread)
+    }
+
+    fn publish_host_signal(&self) -> bool {
+        self.publish_signal_matching(|_| true)
+    }
+
+    fn publish_signal_matching(&self, matches_thread: impl Fn(ThreadKey) -> bool) -> bool {
         let candidates: Vec<(ContinuationWakeToken, SignalReadinessProbe)> = {
             let state = self.state.lock();
             state
                 .entries
                 .values()
                 .filter(|entry| {
-                    entry.token.thread == thread
+                    matches_thread(entry.token.thread)
                         && matches!(
                             entry.state,
                             RegistrationState::Prepared | RegistrationState::Enrolled
@@ -1862,6 +1870,10 @@ impl CarrierWaitService {
 
     pub fn publish_signal_for_thread(&self, thread: ThreadKey) -> bool {
         self.inner.publish_signal_for_thread(thread)
+    }
+
+    pub fn publish_host_signal(&self) -> bool {
+        self.inner.publish_host_signal()
     }
 
     pub fn event(&self, token: ContinuationWakeToken) -> ContinuationEventFuture {
