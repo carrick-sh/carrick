@@ -501,6 +501,42 @@ fn add_vcpu_refuses_past_soft_vcpu_members() {
     drop(seated);
 }
 
+#[test]
+fn add_vcpu_reuses_seat_after_sibling_drop() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let wait = [mrs(0, MPIDR_EL1), A64_HVC_IDLE];
+    let mut engine = bring_up_with_idle_wait_on(&wait, TerminatorExecutor);
+    let root = engine.backend().carrier_maintenance_root().unwrap().raw();
+    let mut seated = Vec::with_capacity(carrick_softmmu::SOFT_VCPU_MEMBERS - 1);
+    for _ in 1..carrick_softmmu::SOFT_VCPU_MEMBERS {
+        seated.push(
+            engine
+                .backend_mut_for_persistent_factory()
+                .add_vcpu()
+                .expect("seat sibling vCPU within SOFT_VCPU_MEMBERS"),
+        );
+    }
+    assert!(engine.backend_mut_for_persistent_factory().add_vcpu().is_err());
+
+    // Run one sibling, then drop it (modeling ThreadExit) to free its seat.
+    let mut departing = seated.remove(2);
+    program_idle_wait(&mut departing, root, 0, 1);
+    assert!(matches!(departing.run().expect("run departing"), Aarch64Exit::Halt));
+    let freed_mpidr = departing.get_reg(Reg::X(0)).unwrap();
+    drop(departing);
+
+    let mut reused = engine
+        .backend_mut_for_persistent_factory()
+        .add_vcpu()
+        .expect("freed sibling seat must be reusable after drop");
+    program_idle_wait(&mut reused, root, 0, 1);
+    assert!(matches!(reused.run().expect("run reused"), Aarch64Exit::Halt));
+    assert_eq!(reused.get_reg(Reg::X(0)).unwrap(), freed_mpidr);
+    assert!(engine.backend_mut_for_persistent_factory().add_vcpu().is_err());
+    drop(reused);
+    drop(seated);
+}
+
 // --- Part (b): the stage-2 borrow's holder, the run-to-run hand-off, the
 // exclusive monitor across it, cross-seat SGIs and the shared affinity
 // layout (#3368 c7263091704; #3385, #3388). Each witness runs two live seats
