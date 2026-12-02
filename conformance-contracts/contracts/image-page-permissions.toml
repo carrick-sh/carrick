@@ -59,7 +59,10 @@ claimed.
 # carrick-mem::memory::loader_tests::fresh_image_data_bss_and_stack_are_not_executable
 # and carrick-mmu-core::aarch64::tests::alias_leaves_carry_exactly_the_named_access
 # confirm image page permissions and leaf access invariants remain intact.
+# #3515: inherited invalid-alias repointing keeps the retained leaf
+# inaccessible and queries the child inventory at the COW compound grain.
 vm_free = [
+  "carrick-aarch64::process_plan::tests::{fork_repoints_untouched_alias_inside_invalid_parent_block,fork_keeps_inventoried_overlay_when_older_alias_row_is_visited_later,fork_repoint_refuses_second_uninventoried_compound_before_editing,inventory_compound_grain_is_the_cow_compound}",
   "carrick-mem::memory::loader_tests::fresh_image_data_bss_and_stack_are_not_executable",
   "carrick-mmu-core::aarch64::tests::alias_leaves_carry_exactly_the_named_access",
   "carrick-conformance-contract::personality_boundary::tests::executable_publication_has_one_neutral_owner",
