@@ -304,13 +304,13 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
 }
 
 fn bin_target_has_tests(src_path: &Path) -> bool {
-    target_tree_has_tests(src_path, &mut BTreeSet::new())
+    target_tree_has_tests(src_path, &mut BTreeSet::new(), true)
 }
 
 /// A bin's tests may live in `mod worker;` beside `src/main.rs`, not in the
 /// bin root. Follow only modules that the target declares: scanning the whole
 /// `src` directory would also credit a different bin's tests to this target.
-fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool {
+fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>, target_root: bool) -> bool {
     if !seen.insert(src_path.to_path_buf()) {
         return false;
     }
@@ -327,7 +327,7 @@ fn target_tree_has_tests(src_path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool 
         return false;
     };
     let stem = src_path.file_stem().unwrap_or_default();
-    let module_dir = if matches!(stem.to_str(), Some("lib" | "main" | "mod")) {
+    let module_dir = if target_root || matches!(stem.to_str(), Some("lib" | "main" | "mod")) {
         parent.to_path_buf()
     } else {
         parent.join(stem)
@@ -367,14 +367,16 @@ fn module_items_have_tests(
         });
         let paths = explicit.into_iter().collect::<Vec<_>>();
         if !paths.is_empty() {
-            return paths.iter().any(|path| target_tree_has_tests(path, seen));
+            return paths
+                .iter()
+                .any(|path| target_tree_has_tests(path, seen, false));
         }
         [
             module_dir.join(format!("{module_name}.rs")),
             module_dir.join(&module_name).join("mod.rs"),
         ]
         .iter()
-        .any(|path| target_tree_has_tests(path, seen))
+        .any(|path| target_tree_has_tests(path, seen, false))
     })
 }
 
@@ -773,7 +775,7 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
         });
         let has_lib_tests = lib_src
             .as_ref()
-            .is_some_and(|src_path| target_tree_has_tests(src_path, &mut BTreeSet::new()));
+            .is_some_and(|src_path| target_tree_has_tests(src_path, &mut BTreeSet::new(), true));
         let mut bin_targets = Vec::new();
         for (bin_name, src_path) in bins {
             if bin_target_has_tests(&src_path) {
@@ -796,21 +798,6 @@ pub fn unit_test_packages(metadata: &Value) -> Vec<UnitTestPackage> {
     }
     found.sort();
     found
-}
-
-fn justfile_unit_subrecipes(justfile: &str) -> BTreeSet<&str> {
-    justfile
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix('@').unwrap_or(line);
-            if !line.starts_with("_test-unit-") {
-                return None;
-            }
-            let name = line.split([':', ' ', '\t']).next()?;
-            let rest = &line[name.len()..];
-            (rest.starts_with(':') || (rest.starts_with(' ') && rest.contains(':'))).then_some(name)
-        })
-        .collect()
 }
 
 /// True iff a shell command line actually executes `cargo test` for `package`'s
@@ -1192,10 +1179,9 @@ pub fn unit_test_errors(
     platform_closure: &BTreeSet<String>,
     exempt: &BTreeSet<String>,
 ) -> Vec<String> {
-    let mut recipes: BTreeSet<&str> = UNIT_TEST_RECIPES.iter().copied().collect();
-    recipes.extend(justfile_unit_subrecipes(justfile));
-    let recipe_bodies: Vec<String> = recipes
-        .into_iter()
+    let recipe_bodies: Vec<String> = UNIT_TEST_RECIPES
+        .iter()
+        .copied()
         .filter_map(|recipe| recipe_text(root, justfile, recipe))
         .collect();
     let x86_commands = x86_job_commands(workflow).unwrap_or_default();
@@ -1364,6 +1350,22 @@ fn load_platform_closure(
             })?;
         let unit_workspace = recipe_text(root, &justfile, "_test-unit-workspace")
             .ok_or_else(|| TestLanesError::Check("missing _test-unit-workspace recipe".into()))?;
+        // The Linux selection is derived from `_platform_crates` and removes
+        // only the three serial packages, which have dedicated recipes. A
+        // changed `$pkgs` filter must be audited before this closure can
+        // claim coverage for every Linux dependency.
+        let expected_pkgs = "pkgs=\"$(just --justfile {{justfile()}} _platform_crates | sed -E 's/-p carrick-(cli|runtime|host) //g')\"";
+        let assignments: Vec<&str> = unit_workspace
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("pkgs="))
+            .collect();
+        if assignments.len() != 1 || assignments[0] != expected_pkgs {
+            return Err(TestLanesError::Check(
+                "_test-unit-workspace must derive $pkgs from _platform_crates while removing only cli/runtime/host"
+                    .into(),
+            ));
+        }
         let mut macos_excluded = BTreeSet::new();
         let mut linux_full = false;
         let mut linux_skip_serial = false;
@@ -2523,6 +2525,7 @@ docker = "pending oracle"
             "[package]\nname = \"multi-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
              [[bin]]\nname = \"alpha\"\npath = \"src/alpha.rs\"\n\n\
              [[bin]]\nname = \"beta\"\npath = \"src/beta.rs\"\n\n\
+             [[bin]]\nname = \"gamma\"\npath = \"src/gamma.rs\"\n\n\
              [[bin]]\nname = \"disabled\"\npath = \"src/bin/disabled.rs\"\ntest = false\n",
         )
         .unwrap();
@@ -2532,6 +2535,16 @@ docker = "pending oracle"
         )
         .unwrap();
         std::fs::write(multi_dir.join("src/beta.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            multi_dir.join("src/gamma.rs"),
+            "mod checks;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            multi_dir.join("src/checks.rs"),
+            "#[test]\nfn gamma_unit() {}\n",
+        )
+        .unwrap();
         std::fs::write(
             multi_dir.join("src/bin/disabled.rs"),
             "#[test]\nfn never_built_as_a_test() {}\nfn main() {}\n",
@@ -2554,7 +2567,7 @@ docker = "pending oracle"
         // Incomplete coverage: only `--lib` for `both-targets`, wrong `--bin beta` for `multi-bin`.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    true || cargo test -p multi-bin --bin alpha\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib\n    cargo test -p multi-bin --bin beta\n    true || cargo test -p multi-bin --bin alpha\n    echo 'before; cargo test -p both-targets --bin both-targets; after'\n    echo \"before && cargo test -p multi-bin --bin alpha && after\"\n    NOTE='x cargo test -p both-targets --bin both-targets y' true\n\n_test-unit-orphan:\n    cargo test -p multi-bin --bin gamma\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2577,6 +2590,10 @@ docker = "pending oracle"
         assert!(
             msg.contains("multi-bin: has bin `alpha` unit tests"),
             "expected uncovered bin error for multi-bin alpha in:\n{msg}"
+        );
+        assert!(
+            msg.contains("multi-bin: has bin `gamma` unit tests"),
+            "named bin root and unused recipe must not hide gamma in:\n{msg}"
         );
 
         std::fs::write(
@@ -2604,7 +2621,7 @@ docker = "pending oracle"
         // Complete coverage: add `--bin both-targets` and `--bin alpha` -> check passes.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha --bin gamma\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
         let mut out = Vec::new();
@@ -2676,7 +2693,7 @@ docker = "pending oracle"
             root.join("justfile"),
             "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
              test:\n    x test-lanes args --lane host\n\n\
-             _test-unit-workspace:\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
+             _test-unit-workspace:\n    pkgs=\"$(just --justfile {{justfile()}} _platform_crates | sed -E 's/-p carrick-(cli|runtime|host) //g')\"\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n",
         )
         .unwrap();
@@ -2709,7 +2726,7 @@ docker = "pending oracle"
         );
         let covered_justfile = "_platform_crates:\n    @printf '%s\\n' '-p carrick-cli'\n\n\
              test:\n    x test-lanes args --lane host\n    cargo test -p carrick-cli --bin hidden\n\n\
-             _test-unit-workspace:\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
+             _test-unit-workspace:\n    pkgs=\"$(just --justfile {{justfile()}} _platform_crates | sed -E 's/-p carrick-(cli|runtime|host) //g')\"\n    cargo test $pkgs --lib --bins\n    cargo test --workspace --exclude carrick-cli --lib --bins\n\n\
              test-kvm:\n    x test-lanes args --lane kvm\n";
         std::fs::write(root.join("justfile"), covered_justfile).unwrap();
         let mut out = Vec::new();
@@ -2724,6 +2741,27 @@ docker = "pending oracle"
             &mut out,
         )
         .expect("both Linux platform closures and the explicit CLI bin are covered");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "s/-p carrick-(cli|runtime|host) //g",
+                "s/-p carrick-(cli|runtime|host|arm-linux) //g",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("a filtered Linux package must not inherit closure coverage");
+        assert!(err.to_string().contains("derive $pkgs"), "{err}");
 
         std::fs::write(
             root.join("justfile"),
