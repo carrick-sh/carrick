@@ -19,6 +19,13 @@
 .global _start
 .text
 _start:
+    # Pre-fault the user stack page before the ready marker so signal frame
+    # delivery inside the handler does not exit through a demand-zero fault
+    # before the handler's read(0, ...) enrolls its host wait.
+    sub $4096, %rsp
+    movq $0, (%rsp)
+    add $4096, %rsp
+
     # struct sigaction: handler, SA_RESTORER (0x04000000), restorer, mask 0.
     lea handler(%rip), %rax
     mov %rax, sa_act(%rip)
