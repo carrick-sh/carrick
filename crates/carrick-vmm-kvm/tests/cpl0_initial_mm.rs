@@ -4412,6 +4412,115 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
     );
 }
 
+/// Production KVM maps an interrupted `HostObjectWriteCrossing` (emitted when
+/// `write` targets a duplicated host object such as `dup2(1, 10)`) back to the
+/// native x86 write ordinal inside `ProductionCpuLease::complete_forward`.
+/// Delivering SIGTERM with `SA_RESTART` on the first crossing must run the
+/// handler and re-execute the exact `HostObjectWriteCrossing` instead of
+/// surfacing `-EINTR`.
+#[test]
+fn production_host_object_write_crossing_restarts_after_eintr() {
+    use carrick_core_abi::EntryEventIdentity;
+    use carrick_el1_abi::{
+        ExternalSignalRecord, ExternalSignalSource, HostObjectBinding, HostObjectWriteCrossing,
+    };
+    use carrick_guest_mem::GuestMemory;
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_host_object_write_restart.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut lease = factory.claim(0).expect("root executor");
+    let task = root.binding().task();
+    lease.cpu_mut().load(root).expect("load root");
+
+    let mut crossings = 0usize;
+    let mut terminal = None;
+    for _ in 0..128 {
+        let exit = lease
+            .fixture_run_loaded(task)
+            .expect("host-object write restart progress")
+            .exit;
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                let (bytes, token) = lease
+                    .capture_forward(task, |venue, frame| {
+                        assert_eq!(
+                            frame.rax,
+                            HostObjectWriteCrossing::NUMBER,
+                            "duplicated stdout write must cross via HostObjectWriteCrossing"
+                        );
+                        assert_eq!(frame.rcx, HostObjectWriteCrossing::FRAME_TAG);
+                        assert_eq!(frame.rdi, HostObjectBinding::STDOUT.encoded() as u64);
+                        assert_eq!(frame.rdx, 1);
+                        Ok(venue.read_bytes_raw(frame.rsi, 1).expect("payload byte"))
+                    })
+                    .expect("capture HostObjectWriteCrossing");
+                assert_eq!(bytes, [0x57]);
+                crossings += 1;
+                if crossings == 1 {
+                    let owner = lease
+                        .loaded_ring_owner_control(task)
+                        .expect("authenticate stopped live owner")
+                        .expect("live root must own signals");
+                    let binding = owner.binding();
+                    let record = owner
+                        .control()
+                        .zone_record()
+                        .expect("live owner must carry zone record");
+                    let queue = lease.signal_ingress().expect("signal ingress queue");
+                    let generation = queue
+                        .issue_event_generation()
+                        .expect("issue signal event generation");
+                    let sigterm = carrick_personality_linux::signal::policy::Signal::from_number(
+                        carrick_abi::LINUX_SIGTERM,
+                    )
+                    .expect("SIGTERM");
+                    queue
+                        .admit(ExternalSignalRecord::new(
+                            EntryEventIdentity::from_binding(binding),
+                            binding,
+                            record,
+                            generation,
+                            sigterm,
+                            ExternalSignalSource::Terminal,
+                        ))
+                        .expect("admit SIGTERM into ingress queue");
+                    lease
+                        .complete_forward(task, token, carrick_abi::LINUX_EINTR.guest_retval())
+                        .expect("complete first HostObjectWriteCrossing with EINTR");
+                } else {
+                    lease
+                        .complete_forward(task, token, 1)
+                        .expect("complete restarted HostObjectWriteCrossing with 1 byte");
+                }
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                if let Some(status) = lease
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("service physical doorbell")
+                {
+                    terminal = Some(status);
+                    break;
+                }
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected exit during host-object write restart: {other:?}"),
+        }
+    }
+    assert_eq!(
+        crossings, 2,
+        "SA_RESTART must re-issue the interrupted HostObjectWriteCrossing"
+    );
+    assert_eq!(
+        terminal,
+        Some(carrick_vmm_kvm::cpl0_boot::PhysicalProcessExit::Exited(
+            carrick_sched_core::process::TerminationStatus::exited(0),
+        )),
+        "guest must observe restarted write==1 and handler_ran==1"
+    );
+}
+
 fn image() -> PathBuf {
     PathBuf::from(env!("CARRICK_X86_CPL0_FIXTURE_IMAGE"))
 }
