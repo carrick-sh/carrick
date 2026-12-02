@@ -2662,6 +2662,8 @@ mod intake_tests {
         );
 
         // 2. Unselected Translation fault must fail with FaultSupplyUnselected, never Refused.
+        let mut translation_identity = thread_identity;
+        translation_identity.generation = 2;
         let translation_req = cell
             .publish_with_reply(
                 birth,
@@ -2685,7 +2687,7 @@ mod intake_tests {
                 },
                 ServiceSelector::from(translation_req.identity),
                 NonZeroU64::MIN,
-                thread_identity,
+                translation_identity,
             )
         }
         .unwrap();
