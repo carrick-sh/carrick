@@ -663,10 +663,10 @@ mod tests {
     fn fork_child_page_inherits_the_parents_thread_executors() {
         use carrick_el1_abi::ThreadExecutors;
         let parent = ThreadLifecycleLease::new();
-        assert_eq!(parent.thread_executors(), ThreadExecutors::Siblings);
+        assert_eq!(parent.thread_executors(), ThreadExecutors::RootOnly);
         assert_eq!(
             parent.for_fork().thread_executors(),
-            ThreadExecutors::Siblings
+            ThreadExecutors::RootOnly
         );
         parent.publish_thread_executors(ThreadExecutors::RootOnly);
         let child = parent.for_fork();

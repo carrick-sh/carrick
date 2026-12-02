@@ -44,6 +44,7 @@ pub use seqlock::*;
 
 pub mod successor_image;
 
+pub mod carrier_capabilities;
 pub mod clock;
 pub mod host_file;
 pub mod service;

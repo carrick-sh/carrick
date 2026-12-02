@@ -82,6 +82,14 @@ struct Process {
 }
 impl Process {
     fn new(mm: u64) -> Self {
+        let process = Self::new_unstamped(mm);
+        process
+            .page
+            .publish_thread_executors(ThreadExecutors::Siblings);
+        process
+    }
+
+    fn new_unstamped(mm: u64) -> Self {
         // SAFETY: the shared zone's documented empty representation is zero;
         // allocation is aligned, uniquely owned and retained by this fixture.
         let zone = unsafe {
@@ -696,7 +704,7 @@ pub fn x5_clone_on_a_root_only_carrier_is_eagain() {
 
 pub fn x5_clone_on_an_unstamped_carrier_is_eagain() {
     for x86 in [false, true] {
-        let process = Process::new(9);
+        let process = Process::new_unstamped(9);
         let entry = process
             .page
             .stock(

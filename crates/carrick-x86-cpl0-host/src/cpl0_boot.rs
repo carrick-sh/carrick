@@ -7034,39 +7034,7 @@ pub struct InitialTaskBinding {
 /// `gettid` return. It is the shared kernel's namespace view of the issued
 /// task (`namespace::pid::ns_visible_task_pid`), never the kernel's internal
 /// task id, so the root of a run is PID 1 as Docker's entrypoint is (#3339).
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
-pub struct VisibleRootIdentity {
-    /// The root is its thread group's leader, so its TID is its PID: one
-    /// value, and no way to build a root whose two answers differ.
-    leader: core::num::NonZeroU32,
-}
-
-impl VisibleRootIdentity {
-    /// The namespace view's answers for the root task and thread; `None`
-    /// when either is absent or zero (a root with no namespace identity is
-    /// a broken admission, never PID 0), or when they differ (the root
-    /// leads its thread group, so `gettid() == getpid()`).
-    pub fn of_namespace(pid: Option<u32>, tid: Option<u32>) -> Option<Self> {
-        let leader = core::num::NonZeroU32::new(pid?)?;
-        (tid? == leader.get()).then_some(Self { leader })
-    }
-
-    /// What the root's `getpid` returns.
-    pub fn pid(self) -> core::num::NonZeroU32 {
-        self.leader
-    }
-
-    /// What the root's `gettid` returns: its PID.
-    pub fn tid(self) -> core::num::NonZeroU32 {
-        self.leader
-    }
-}
+pub use carrick_core_abi::carrier_capabilities::RootIdentity as VisibleRootIdentity;
 
 impl InitialTaskBinding {
     /// The run root after `execve` from `predecessor` to `successor`. Exec
@@ -8276,6 +8244,8 @@ mod initial_reply_tests {
 
 #[derive(::core::fmt::Debug)]
 pub struct LifecycleObservation {
+    /// Executor mode read from the lifecycle page after the real boot.
+    pub thread_executors: carrick_el1_abi::ThreadExecutors,
     pub births: u64,
     pub retirements: u64,
     pub wakes: u64,
@@ -9749,6 +9719,7 @@ pub fn prepare_boot(
             .ok_or_else(|| fail("lifecycle page backing"))?
             .cast::<ThreadLifecyclePage>();
         page.write(ThreadLifecyclePage::new());
+        (*page).publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
         // Retained empty control storage, shared by real native births.
         // Identity issuance and all live/runnable publication stay in ring.
         let controls = ram
@@ -11107,6 +11078,8 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         // each task's fresh page and control slot occupy disjoint metadata.
         unsafe {
             *self.metadata_mut(page_offset) = ThreadLifecyclePage::new();
+            self.metadata_mut::<ThreadLifecyclePage>(page_offset)
+                .publish_thread_executors(carrick_el1_abi::ThreadExecutors::RingScheduled);
             *self.metadata_mut(slot_offset) = ThreadControlSlot::new();
         }
         // The run root keeps its namespace TID; a fixture task's is its key.
