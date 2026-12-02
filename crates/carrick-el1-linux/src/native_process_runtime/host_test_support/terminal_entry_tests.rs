@@ -2447,6 +2447,275 @@ fn x86_abort_retires_object_parked_member() {
     >(words, ClosingObjectParkCause::Abort);
 }
 
+/// #2990: the leader closes the group (`exit_group` or fatal `SIGABRT`) while
+/// a sibling is still running in its in-ring object wait, before the sibling
+/// enrolls on the object queue. The close sweep finds no parked object wait to
+/// cancel; the sibling's post-enrollment probe (`IpcExecution::park` ->
+/// `ProcessNative::interrupt_pending_wait`) must observe the group's terminal
+/// exit request, cancel the just-enrolled park, place the sibling in the ring,
+/// and let its next owner entry retire it so the closing leader finishes.
+fn closing_before_object_park_retires_member_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    cause: ClosingObjectParkCause,
+) {
+    use crate::ipc::{IpcExecution, IpcServed, NativeIpcExecution};
+    use carrick_el1_abi::ipc::{object_wait_key, pipe::WaitFor};
+    use carrick_personality_linux::lifecycle::ProcessNative;
+
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_signal_sibling(&fixture, None, false);
+    assert!(fixture.zone.mark_native_owned(sibling.record.id));
+    fixture.zone.record(sibling.record.id).set_affinity(0b11);
+    assert_eq!(fixture.page.live(), 2);
+
+    let (region, object, pin, token) = retained_pipe_read(fixture.zone, sibling.slot, sibling.task);
+    let (token_index, token_generation) = (token.index(), token.generation());
+    let key = object_wait_key(object, WaitFor::Readable).unwrap();
+    let completion = |effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>| {
+        crate::sched::object_wait::deliver_completion(fixture.zone, sibling.slot, effects)
+    };
+    let snapshot =
+        carrick_core::wait::observe_object(fixture.zone, sibling.slot, key, &completion).unwrap();
+    // SAFETY: nothing publishes on this fixture's pipe between the
+    // observation and the park; the park revalidates the revision.
+    let snapshot = unsafe {
+        carrick_sched_core::object_wait::ObjectStateSnapshot::taken_under_object_lock(snapshot)
+    };
+
+    // The leader closes the group BEFORE the sibling enrolls on the object
+    // queue, so the close sweep cannot cancel the sibling's park.
+    let (status, signaled) = match cause {
+        ClosingObjectParkCause::ExitGroup => (LinuxWaitStatus::exited(7), false),
+        ClosingObjectParkCause::Abort => (LinuxWaitStatus::signaled(6, false), true),
+    };
+    {
+        let mut service = fixture.service();
+        service.native_ipc = Some(region);
+        let mut root = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        let outcome = if signaled {
+            let abort = carrick_signal_core::policy::Signal::from_number(6).unwrap();
+            root.exit_with_signal(abort).unwrap()
+        } else {
+            root.exit_group(7)
+        };
+        assert!(matches!(outcome, LifecycleOutcome::Transferred { .. }));
+        assert!(root.take_run_failure().is_none());
+        assert!(root.take_handoff_receipt().is_some());
+    }
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::gate(fixture.page),
+        carrick_el1_abi::GateState::Closed
+    );
+
+    // Now the sibling enrolls on the object queue through the production
+    // NativeIpcExecution::park + ProcessNative::interrupt_pending_wait probe.
+    {
+        let mut sibling_service = fixture.service();
+        sibling_service.waker_slot = sibling.slot;
+        sibling_service.native_ipc = Some(region);
+        let sibling_words = (fixture.make_words)(fixture.address);
+        let mut member = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: sibling.slot,
+                },
+                sibling.task,
+                fixture.address,
+                &sibling_words,
+                &mut sibling_service,
+            )
+            .unwrap();
+        let mut handoff = None;
+        let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+        let mut exec = NativeIpcExecution {
+            source: BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling.slot,
+            },
+            task: sibling.task,
+            counters,
+            handoff: &mut handoff,
+            frame: core::marker::PhantomData::<fn(&mut carrick_el1_abi::TrapFrame)>,
+        };
+        let mut frame = carrick_el1_abi::TrapFrame::default();
+        frame.elr = 0x401004;
+        // SAFETY: this fixture owns the selected sibling record until park publishes.
+        *unsafe { fixture.zone.record(sibling.record.id).ctx_mut() } = sibling_words;
+        let served = IpcExecution::park(
+            &mut exec,
+            &mut frame,
+            key,
+            snapshot,
+            token,
+            None,
+            Some(&mut || ProcessNative::interrupt_pending_wait(&mut *member)),
+        )
+        .unwrap_or_else(|(error, _)| panic!("sibling object park failed: {error:?}"));
+        assert_eq!(served, IpcServed::Idle);
+        assert!(handoff.is_some());
+        assert!(member.take_run_failure().is_none());
+    }
+    assert!(
+        sibling.task.linux.has_pending_host_work(),
+        "post-enrollment probe must mark pending host work when the group is closing"
+    );
+
+    let claim = fixture.zone.record(sibling.record.id).claim();
+    let carrick_sched_core::Claim::Queued { slot, .. } = claim else {
+        panic!("post-enrollment probe must cancel and queue the closing waiter, got {claim:?}");
+    };
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap()
+            .record,
+        sibling.record.id
+    );
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    let mut sibling_service = fixture.service();
+    sibling_service.waker_slot = slot;
+    sibling_service.native_ipc = Some(region);
+    let mut member = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot,
+            },
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut sibling_service,
+        )
+        .unwrap();
+    let retired = member.resume_owned_continuation();
+    assert!(
+        matches!(retired, Some(LifecycleOutcome::Transferred { .. })),
+        "the closing member's entry must retire it, not replay its wait (replayed: {})",
+        retired.is_none()
+    );
+    assert!(member.take_run_failure().is_none());
+    drop(member);
+
+    assert!(fixture.zone.live(sibling.record).is_none());
+    assert!(
+        !fixture
+            .zone
+            .record(sibling.record.id)
+            .has_object_operation()
+    );
+    assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
+    let retired_token =
+        carrick_sched_core::object_wait::OperationToken::new(token_index, token_generation)
+            .unwrap();
+    assert!(
+        region
+            .operation(&carrick_el1::substrate::ipc::from_sched_token(retired_token).unwrap())
+            .is_err(),
+        "the retired member's IPC operation must be released"
+    );
+    assert!(
+        region
+            .fd(carrick_sched_core::ShortLockSpin)
+            .unpin_filtered(pin, crate::ipc::is_zone_releasable_backing)
+            .is_err(),
+        "terminal settlement must release the operation's endpoint pin"
+    );
+
+    let leader_slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|candidate| fixture.zone.slot(*candidate).queued() != 0)
+        .expect("retiring the sibling must wake the closing leader");
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in_full(leader_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap()
+            .record,
+        fixture.record.id
+    );
+    let leader_saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut leader_service = fixture.service();
+    leader_service.waker_slot = leader_slot;
+    leader_service.native_ipc = Some(region);
+    let mut leader = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: leader_slot,
+            },
+            fixture.task,
+            fixture.address,
+            &leader_saved,
+            &mut leader_service,
+        )
+        .unwrap();
+    let resumed = leader.resume_checkpoint(|_| Ok(None));
+    assert!(
+        matches!(resumed, Ok(NativeResume::Left(Some(got))) if got == status),
+        "the closing leader must finish with {status:?}"
+    );
+}
+
+#[test]
+fn arm_exit_group_before_object_park_retires_member() {
+    closing_before_object_park_retires_member_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, ClosingObjectParkCause::ExitGroup);
+}
+
+#[test]
+fn x86_exit_group_before_object_park_retires_member() {
+    closing_before_object_park_retires_member_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words, ClosingObjectParkCause::ExitGroup);
+}
+
+#[test]
+fn arm_abort_before_object_park_retires_member() {
+    closing_before_object_park_retires_member_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, ClosingObjectParkCause::Abort);
+}
+
+#[test]
+fn x86_abort_before_object_park_retires_member() {
+    closing_before_object_park_retires_member_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words, ClosingObjectParkCause::Abort);
+}
+
 /// #3081: a sibling parked in `nanosleep` while its leader calls
 /// `exit_group`. Linux ends every thread of the group, whatever it is
 /// blocked in. The close must wake the sleeper (on main it stayed parked
