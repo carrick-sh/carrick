@@ -4486,7 +4486,7 @@ pub(crate) fn forget_replay_extent(ipa: u64, size: usize) {
             for row in &doomed {
                 bucket.replay.remove(row);
             }
-            scoped_alias_epoch_update(&mut bucket.versions, None, &[ipa], &bucket.replay);
+            scoped_alias_epoch_update(bucket.versions, None, &[ipa], bucket.replay);
         }
     }
 }
@@ -4554,7 +4554,7 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
         had_other || !had_exact
     };
     if replay_rows_changed {
-        for row in replay_rows_for_ipa(&bucket.replay, b.physical_ipa()) {
+        for row in replay_rows_for_ipa(bucket.replay, b.physical_ipa()) {
             bucket.replay.remove(&row);
         }
         bucket.replay.insert(key);
@@ -4573,10 +4573,10 @@ fn register_shared_alias_locked(registry: &mut AliasRegistry, b: AliasBacking) {
     }
     let mut bucket = registry.scope_bucket_entry(scope);
     scoped_alias_epoch_update(
-        &mut bucket.versions,
+        bucket.versions,
         entry_changed.then_some((alias_version_key(&b), Some(b))),
         &replay_ipas,
-        &bucket.replay,
+        bucket.replay,
     );
 }
 
@@ -4632,7 +4632,7 @@ pub(crate) fn remove_rows_for_retired_stage2_projections(
         }
         for bucket in registry.scope_buckets_mut().map(|(_, bucket)| bucket) {
             let mut removed_from_scope = Vec::new();
-            for row in replay_rows_for_ipa(&bucket.replay, physical_ipa) {
+            for row in replay_rows_for_ipa(bucket.replay, physical_ipa) {
                 if row.1 as u64 != physical_length {
                     continue;
                 }

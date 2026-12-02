@@ -4656,7 +4656,7 @@ pub(crate) fn retire_process_aliases_in(
                             "external replay mutation epoch exhausted"
                         );
                     });
-                let base = replay_rows_for_ipa(&global_bucket.replay, physical_ipa);
+                let base = replay_rows_for_ipa(global_bucket.replay, physical_ipa);
                 for id in
                     reset_replay_chain(&mut global_bucket.versions.replays, physical_ipa, base)
                 {
@@ -4764,7 +4764,7 @@ fn mutate_external_alias_state_in<R>(
     for (scope, physical_ipas) in affected_physical_ipas_by_scope {
         let bucket = registry.scope_bucket_entry(scope);
         for physical_ipa in physical_ipas {
-            let after_rows = replay_rows_for_ipa(&bucket.replay, physical_ipa);
+            let after_rows = replay_rows_for_ipa(bucket.replay, physical_ipa);
             bump_version_epoch(&mut bucket.versions.replay_epochs, physical_ipa).unwrap_or_else(
                 || {
                     carrick_fatal!(
@@ -4843,7 +4843,7 @@ fn mutate_known_external_alias_state_in<R>(
     }
     for &physical_ipa in &replay_ipas {
         for (scope, bucket) in registry.scope_buckets_mut() {
-            let after = replay_rows_for_ipa(&bucket.replay, physical_ipa);
+            let after = replay_rows_for_ipa(bucket.replay, physical_ipa);
             let before = replay_before.get(&(scope, physical_ipa));
             if before.is_none() && after.is_empty() {
                 continue;
@@ -5003,7 +5003,7 @@ impl AliasPublicationReceipt {
                 .versions
                 .replay_version_owner
                 .insert(id, alias.physical_ipa());
-            for row in replay_rows_for_ipa(&bucket.replay, alias.physical_ipa()) {
+            for row in replay_rows_for_ipa(bucket.replay, alias.physical_ipa()) {
                 if row != replay_key {
                     bucket.replay.remove(&row);
                 }
@@ -5130,7 +5130,7 @@ impl AliasPublicationReceipt {
                 let previous = chain.versions.last().map(|version| version.value);
                 let empty = chain.versions.is_empty();
                 let current_epoch = bucket.versions.replay_epochs.get(&physical_ipa).copied();
-                let current = replay_rows_for_ipa(&bucket.replay, physical_ipa);
+                let current = replay_rows_for_ipa(bucket.replay, physical_ipa);
                 if was_top && current_epoch == Some(removed.epoch) && current == vec![removed.value]
                 {
                     for row in current {
