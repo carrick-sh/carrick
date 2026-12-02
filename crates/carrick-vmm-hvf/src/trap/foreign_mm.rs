@@ -4967,16 +4967,16 @@ pub mod foreign_cow_test_support {
             let mut aliases = alias_registry().lock();
             let updated = aliases.update_newest_matching(
                 |alias| {
-                    alias.start == self.data_va
-                        && (alias.physical_ipa, alias.physical_size as u64) == data_key
+                    alias.start() == self.data_va
+                        && (alias.physical_ipa(), alias.physical_size() as u64) == data_key
                 },
                 |alias| {
-                    alias.guest_writable = writable;
-                    alias.perms = carrick_aarch64::stage2::stage2_perms_bits(if writable {
+                    alias.set_guest_writable(writable);
+                    alias.set_perms(carrick_aarch64::stage2::stage2_perms_bits(if writable {
                         carrick_hal::MemPerms::ReadWriteExec
                     } else {
                         carrick_hal::MemPerms::ReadExec
-                    });
+                    }));
                 },
             );
             if !updated {
@@ -5015,8 +5015,8 @@ pub mod foreign_cow_test_support {
         pub fn source_guest_writable_for_test(&self) -> Result<bool, String> {
             let aliases = alias_registry().lock();
             aliases
-                .newest_containing_va(self.data_va, |alias| alias.start == self.data_va)
-                .map(|alias| alias.guest_writable)
+                .newest_containing_va(self.data_va, |alias| alias.start() == self.data_va)
+                .map(|alias| alias.guest_writable())
                 .ok_or_else(|| "production carrier source alias is absent".to_owned())
         }
     }
@@ -5036,7 +5036,7 @@ pub mod foreign_cow_test_support {
             extents.sort_unstable();
             extents.dedup();
             alias_registry().lock().retain(|alias| {
-                !extents.contains(&(alias.physical_ipa, alias.physical_size as u64))
+                !extents.contains(&(alias.physical_ipa(), alias.physical_size() as u64))
             });
             let mut owners = self.transport.custody.global_frame_host_owners.lock();
             for extent in extents {

@@ -7953,7 +7953,7 @@ impl HvfInner {
                         let n =
                             ALIAS_REMAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if n.is_multiple_of(256) {
-                            eprintln!("ALIAS_REMAP n={n} ipa=0x{:x}", b.physical_ipa);
+                            eprintln!("ALIAS_REMAP n={n} ipa=0x{:x}", b.physical_ipa());
                         }
                     }
                     continue;

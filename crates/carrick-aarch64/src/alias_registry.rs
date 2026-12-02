@@ -247,8 +247,10 @@ impl<O> AliasBacking<O> {
         }
     }
 
-    // Setters edit this copy only: a registry's rows are reachable read-only,
-    // and the brand is unchanged, so no setter can forge or desync a row.
+    // Setters edit this value only. A registry hands its rows out read-only
+    // (the one exception, test-support `update_newest_matching`, refuses a
+    // scope change and reindexes), and the brand is unchanged, so no setter
+    // can forge or desync a row.
     pub fn set_start(&mut self, start: u64) {
         self.start = start;
     }
@@ -2264,6 +2266,15 @@ impl<O: AliasVersionOwner> AliasRegistry<O> {
             let previous = slot.1;
             update(&mut slot.1);
             let updated = slot.1;
+            // The row stays in its bucket, so it must keep its scope (#3488).
+            if updated.ownership_scope != previous.ownership_scope {
+                carrick_fatal!(
+                    "hvpatch::host_alias",
+                    "update_newest_matching changed a row's scope: {:?} -> {:?}",
+                    previous.ownership_scope,
+                    updated.ownership_scope
+                );
+            }
             let changed = updated != previous;
             if changed {
                 bucket.replay.remove(&replay_mapping_key(previous));
