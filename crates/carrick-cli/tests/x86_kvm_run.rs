@@ -6131,7 +6131,7 @@ fn signal_sequence_once_ready_with(
     deadline: Duration,
     before_signal: impl FnOnce(),
 ) -> (Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>) {
-    let mut child = command.spawn().expect("spawn the signalled run");
+    let mut child = ReapChild(command.spawn().expect("spawn the signalled run"));
     // wait-timeout drops Child.stdin before waiting. Keep the writer alive so
     // BLOCK_READ can be ended by the signal instead of an accidental EOF.
     let _held_stdin = child.stdin.take();
