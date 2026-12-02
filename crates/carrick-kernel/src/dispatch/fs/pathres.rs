@@ -764,16 +764,54 @@ impl<'a> FsView<'a> {
         &self,
         path: &str,
     ) -> Result<String, LinuxErrno> {
-        let mut cur = path.to_string();
-        for _ in 0..40 {
-            let intermediate = self.resolve_intermediate_symlinks(&cur);
-            let next = self.canonicalize_following(&intermediate)?;
-            if next == cur {
-                return Ok(cur);
+        check_component_length(path)?;
+        let mut pending: Vec<String> = path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_owned)
+            .collect();
+        pending.reverse();
+        let mut resolved: Vec<String> = Vec::new();
+        let mut symlinks = 0usize;
+        while let Some(comp) = pending.pop() {
+            if comp == ".." {
+                resolved.pop();
+                continue;
             }
-            cur = next;
+            let candidate = if resolved.is_empty() {
+                format!("/{comp}")
+            } else {
+                format!("/{}/{comp}", resolved.join("/"))
+            };
+            check_component_length(&candidate)?;
+            let md = self.layered_lstat(&candidate)?;
+            if md.kind == RootFsEntryKind::Symlink {
+                symlinks += 1;
+                if symlinks > 40 {
+                    return Err(LINUX_ELOOP);
+                }
+                let target = self
+                    .readlink_layered(&candidate)
+                    .ok_or(crate::linux_abi::LINUX_ENOENT)?;
+                let mut target_comps: Vec<String> = target
+                    .split('/')
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .map(str::to_owned)
+                    .collect();
+                target_comps.reverse();
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                pending.extend(target_comps);
+            } else {
+                resolved.push(comp);
+            }
         }
-        Err(LINUX_ELOOP)
+        Ok(if resolved.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", resolved.join("/"))
+        })
     }
 
     pub(super) fn resolve_intermediate_symlinks(&self, abs: &str) -> String {

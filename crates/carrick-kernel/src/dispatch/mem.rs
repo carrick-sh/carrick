@@ -361,6 +361,7 @@ impl MemAuthority {
 pub struct MemState {
     pub(super) deferred_anonymous: std::sync::Arc<carrick_guest_mem::DeferredAnonymousState>,
     pub layout: MemoryLayout,
+    pub(crate) initial_stack_display_start: Option<u64>,
     /// Host-owned semantic VMAs of this address space: every row in host
     /// setup; once delegated, only the rows the root holds as opaque nodes
     /// (the root owns the anonymous ones). Whole-MM readers use
@@ -609,6 +610,7 @@ impl MemState {
     pub(super) fn new_with_layout(layout: MemoryLayout) -> Self {
         Self {
             layout,
+            initial_stack_display_start: None,
             semantic_vmas: VmaMap::new(),
             anonymous: anonymous::AnonymousAuthority::HostSetup(anonymous::HostArena::new(layout)),
             mmap_writable_high: layout.mmap_base,

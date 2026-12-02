@@ -2343,7 +2343,7 @@ pub(crate) fn maybe_redirect_to_rosetta<A: AsRef<[u8]>>(
     crate::probes::execve_argv("rosetta-redirect", &[target_path.as_bytes().to_vec()]);
 
     let rosetta_bytes = match carrick_kernel::dispatch::rosetta::rosetta_binary_bytes() {
-        Some(b) => b.to_vec(),
+        Some((b, _)) => b.to_vec(),
         None => return Some(Err(LINUX_ENOENT)),
     };
 

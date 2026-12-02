@@ -550,36 +550,31 @@ pub(crate) const fn guest_image_special_label(kind: GuestImageRegionKind) -> &'s
     }
 }
 
-pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> {
-    // Linux reserves RLIMIT_STACK as the maximum grow-down extent, but the
-    // initial [stack] VMA covers only the argument/environment tail plus the
-    // kernel's 128 KiB pre-expansion. Musl's pthread_getattr_np reads that VMA;
-    // projecting the full Carrick backing falsely reports an already-grown
-    // 8 MiB mapping. The backing remains the full RLIMIT-sized region so deep
-    // recursion still has the same capacity as Linux.
+pub fn initial_stack_display_start(image: &AddressSpace) -> Option<u64> {
     const INITIAL_STACK_VMA_EXPANSION: u64 = 128 * 1024;
+    let stack = image
+        .guest_regions()
+        .iter()
+        .find(|region| region.kind == GuestImageRegionKind::Stack)?;
+    let sp = image.initial_stack_pointer()?;
+    Some(
+        (sp.saturating_sub(INITIAL_STACK_VMA_EXPANSION) & !(crate::linux_abi::LINUX_PAGE_SIZE - 1))
+            .max(stack.start),
+    )
+}
+
+pub fn proc_maps_from_address_space(image: &AddressSpace) -> Vec<ProcMapsEntry> {
     image
         .guest_regions()
         .iter()
-        .map(|region| {
-            let is_initial_stack = region.kind == GuestImageRegionKind::Stack;
-            ProcMapsEntry {
-                start: if is_initial_stack {
-                    image.initial_stack_pointer().map_or(region.start, |sp| {
-                        (sp.saturating_sub(INITIAL_STACK_VMA_EXPANSION)
-                            & !(crate::linux_abi::LINUX_PAGE_SIZE - 1))
-                            .max(region.start)
-                    })
-                } else {
-                    region.start
-                },
-                end: region.end,
-                read: region.perms.read,
-                write: region.perms.write,
-                execute: region.perms.execute,
-                sharing: ProcMapSharing::Private,
-                path: guest_image_special_label(region.kind).to_owned(),
-            }
+        .map(|region| ProcMapsEntry {
+            start: region.start,
+            end: region.end,
+            read: region.perms.read,
+            write: region.perms.write,
+            execute: region.perms.execute,
+            sharing: ProcMapSharing::Private,
+            path: guest_image_special_label(region.kind).to_owned(),
         })
         .collect()
 }

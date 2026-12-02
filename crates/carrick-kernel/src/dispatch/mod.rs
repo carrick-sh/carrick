@@ -1756,7 +1756,24 @@ impl SyscallDispatcher {
         identities
     }
 
-    fn replace_address_space_file_mappings(&self, mappings: Vec<crate::core_dump::FileMapping>) {
+    fn resolve_file_mapping_identities(
+        &self,
+        mappings: &mut [crate::core_dump::FileMapping],
+    ) -> mem::ImageFileIdentities {
+        let identities = self.image_file_identities(mappings);
+        for mapping in mappings {
+            if mapping.file_identity.is_none() {
+                mapping.file_identity = identities.get(&mapping.path).copied();
+            }
+        }
+        identities
+    }
+
+    fn replace_address_space_file_mappings(
+        &self,
+        mut mappings: Vec<crate::core_dump::FileMapping>,
+    ) {
+        let identities = self.resolve_file_mapping_identities(&mut mappings);
         let mem_authority = self.mem();
         let mut mem = mem_authority.lock();
         let layout = mem.layout;
@@ -1767,6 +1784,7 @@ impl SyscallDispatcher {
             mem.seed_semantic_vmas(vmas);
         }
         mem.core_file_mappings = mappings;
+        mem.image_file_identities = std::sync::Arc::new(identities);
     }
 
     /// Publish the loaded boot image as one VMA generation before the first
@@ -1795,19 +1813,23 @@ impl SyscallDispatcher {
     /// Publish a replacement image's complete dispatcher memory generation.
     /// Reset, boot-region metadata and auxv become visible under one authority
     /// write, so K1 observers cannot see the destructive exec midpoint.
+    pub fn set_initial_stack_display_start(&self, start: Option<u64>) {
+        self.mem().lock().initial_stack_display_start = start;
+    }
+
     pub fn publish_exec_image_state(
         &self,
         replacement_mm_id: crate::kernel::MmId,
         regions: Vec<ProcMapsEntry>,
         auxv: Vec<u8>,
-        file_mappings: Vec<crate::core_dump::FileMapping>,
+        mut file_mappings: Vec<crate::core_dump::FileMapping>,
         private_file_backings: Vec<mem::PrivateFileMapEntry>,
     ) -> PreparedDispatchMmExec {
         // Always stage the replacement privately. This avoids asking a
         // racy owner-count question while another CLONE_VM dispatcher can be
         // created or dropped, and keeps even a currently-private exec out of
         // the live authority until the existing successful publication seam.
-        let identities = self.image_file_identities(&file_mappings);
+        let identities = self.resolve_file_mapping_identities(&mut file_mappings);
         let prepared = self.mm_binding.stage_private_exec(replacement_mm_id);
         let authority = Arc::clone(&prepared.staged);
         let mut mem = authority.mem.lock();
@@ -2098,6 +2120,12 @@ impl SyscallDispatcher {
             | Some(carrick_vfs::fs_backend::OverlayEntryKind::Deleted) => return None,
             None => {}
         }
+        if let Some(m) = self.fs.vfs_mounts.resolve(path) {
+            return m.vfs.read_file(&m.full_path).ok().map(|mut bytes| {
+                bytes.truncate(max);
+                bytes
+            });
+        }
         if let Some(bytes) = self
             .fs
             .rootfs_vfs
@@ -2107,14 +2135,7 @@ impl SyscallDispatcher {
         {
             return Some(bytes);
         }
-        self.fs
-            .vfs_mounts
-            .resolve(path)
-            .and_then(|m| m.vfs.read_file(path).ok())
-            .map(|mut bytes| {
-                bytes.truncate(max);
-                bytes
-            })
+        None
     }
 
     /// Open the exec target as a REAL host fd when the overlay backend can

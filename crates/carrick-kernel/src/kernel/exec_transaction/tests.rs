@@ -512,7 +512,14 @@ fn proc_maps_projects_linux_initial_stack_vma_not_full_rlimit_backing() {
         let expected_start =
             initial_sp.saturating_sub(128 * 1024) & !(crate::linux_abi::LINUX_PAGE_SIZE - 1);
 
-        assert_eq!((stack.start, stack.end), (expected_start, stack_top));
-        assert!(stack.start > stack_top - crate::memory::LINUX_STACK_SIZE);
+        assert_eq!(
+            (stack.start, stack.end),
+            (stack_top - crate::memory::LINUX_STACK_SIZE, stack_top),
+        );
+        assert_eq!(
+            super::initial_stack_display_start(&image),
+            Some(expected_start),
+        );
+        assert!(expected_start > stack_top - crate::memory::LINUX_STACK_SIZE);
     }
 }

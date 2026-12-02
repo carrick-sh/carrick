@@ -889,16 +889,35 @@ pub(crate) fn load_execve_image<'a>(
         // The cache is deliberately limited to direct little-endian AArch64 ELFs.
         // Rosetta redirects rewrite argv and carry target-specific AT_BASE state;
         // mutable/foreign images stay on the uncached path below.
-        let cache_key = direct_aarch64
-            .then(|| {
-                source.hvpatch_cache_key(
+        let cache_key = if direct_aarch64 {
+            source
+                .hvpatch_cache_key(
                     loader.linux_page_size,
                     vdso_enabled,
                     requires_syscall_traps,
                     false,
                 )
-            })
-            .flatten();
+                .and_then(|main_key| {
+                    let head = source.read_all().ok()?;
+                    let interp = crate::elf::inspect_elf_bytes(&head).ok()?.interpreter;
+                    match interp {
+                        None => Some(main_key),
+                        Some(interp_path) => {
+                            let interp_str = std::str::from_utf8(&interp_path).ok()?;
+                            let interp_source = acquire_source(interp_str).ok()?;
+                            let interp_key = interp_source.hvpatch_cache_key(
+                                loader.linux_page_size,
+                                vdso_enabled,
+                                requires_syscall_traps,
+                                false,
+                            )?;
+                            Some(format!("{main_key} {interp_key}"))
+                        }
+                    }
+                })
+        } else {
+            None
+        };
         let main_id = source.file_identity();
         if cache_key.is_some() {
             let base = files.with_cache(cache_key, || {

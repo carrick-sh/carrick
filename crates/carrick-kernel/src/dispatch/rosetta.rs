@@ -19,20 +19,29 @@ pub const ROSETTA_INTERPRETER: &str = "/Library/Apple/usr/libexec/oah/RosettaLin
 /// The installed Rosetta interpreter's bytes, read once and cached. `None` when
 /// Rosetta isn't installed for Linux. Both the ELF-load redirect and the ioctl
 /// handshake source data from this single read.
-pub fn rosetta_file_identity() -> Option<carrick_vfs::InodeIdentity> {
+pub fn rosetta_binary_bytes() -> Option<(&'static [u8], carrick_vfs::InodeIdentity)> {
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::metadata(ROSETTA_INTERPRETER).ok()?;
-    Some(carrick_vfs::InodeIdentity::new(
-        carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
-        metadata.ino(),
-    ))
+    static CACHE: std::sync::OnceLock<Option<(Vec<u8>, carrick_vfs::InodeIdentity)>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut file = std::fs::File::open(ROSETTA_INTERPRETER).ok()?;
+            let metadata = file.metadata().ok()?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).ok()?;
+            let id = carrick_vfs::InodeIdentity::new(
+                carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE,
+                metadata.ino(),
+            );
+            Some((bytes, id))
+        })
+        .as_ref()
+        .map(|(bytes, id)| (bytes.as_slice(), *id))
 }
 
-pub fn rosetta_binary_bytes() -> Option<&'static [u8]> {
-    static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| std::fs::read(ROSETTA_INTERPRETER).ok())
-        .as_deref()
+pub fn rosetta_file_identity() -> Option<carrick_vfs::InodeIdentity> {
+    rosetta_binary_bytes().map(|(_, id)| id)
 }
 
 /// The verification blob Apple's Rosetta `memcmp`s the licensing-ioctl result
@@ -45,7 +54,7 @@ pub fn rosetta_license_blob() -> Option<&'static [u8]> {
     static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let bytes = rosetta_binary_bytes()?;
+            let (bytes, _) = rosetta_binary_bytes()?;
             // Anchor on a short distinctive prefix; the full response is taken
             // from the binary, not encoded here.
             const ANCHOR: &[u8] = b"Our hard work";

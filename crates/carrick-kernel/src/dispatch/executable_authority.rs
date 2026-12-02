@@ -317,8 +317,8 @@ impl ExecSource {
             resolved_path,
             stat_inode: Some(metadata.ino()),
             mode: guest_mode.unwrap_or(metadata.mode() as u32 & 0o7777),
-            uid: uid.unwrap_or(carrick_abi::NsUid::ROOT),
-            gid: gid.unwrap_or(carrick_abi::NsGid::ROOT),
+            uid: uid.unwrap_or_else(|| carrick_abi::NsUid::new(metadata.uid())),
+            gid: gid.unwrap_or_else(|| carrick_abi::NsGid::new(metadata.gid())),
         })
     }
 
@@ -455,8 +455,8 @@ impl ExecSource {
                 let (guest_mode, guest_uid, guest_gid, _) =
                     carrick_vfs::fs_backend::host::fd_carrick_meta(file.as_raw_fd());
                 (
-                    guest_uid.unwrap_or(carrick_abi::NsUid::ROOT),
-                    guest_gid.unwrap_or(carrick_abi::NsGid::ROOT),
+                    guest_uid.unwrap_or_else(|| carrick_abi::NsUid::new(metadata.uid())),
+                    guest_gid.unwrap_or_else(|| carrick_abi::NsGid::new(metadata.gid())),
                     guest_mode.unwrap_or(metadata.mode() as u32 & 0o7777),
                 )
             }
@@ -1131,6 +1131,101 @@ mod tests {
                 .unwrap()
                 .file_identity,
             Some(interp_id)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_mounted_head_probe_shadows_lower_script() {
+        let dir = temp_dir("bind-head");
+        let rootfs_dir = dir.join("rootfs");
+        let bind_dir = dir.join("bind");
+        std::fs::create_dir_all(rootfs_dir.join("bind")).unwrap();
+        std::fs::create_dir_all(&bind_dir).unwrap();
+        std::fs::write(
+            rootfs_dir.join("bind/app"),
+            b"#!/bin/sh
+echo hi
+",
+        )
+        .unwrap();
+        std::fs::write(bind_dir.join("app"), b"ELF-bind-app").unwrap();
+
+        let rootfs = crate::dispatch::RootFs::from_immutable_host_dir(&rootfs_dir).unwrap();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.register_mount(
+            "/bind",
+            Box::new(carrick_vfs::BindVfs::new("/bind", &bind_dir, true)),
+        );
+        let head = dispatcher.read_exec_file_head("/bind/app", 16).unwrap();
+        assert_eq!(head, b"ELF-bind-app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_mounted_host_file_preserves_host_uid_gid_without_xattrs() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_dir("bind-uid");
+        let file_path = dir.join("priv-exec");
+        std::fs::write(&file_path, b"ELF-priv").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = std::fs::metadata(&file_path).unwrap();
+        let host_uid = carrick_abi::NsUid::new(meta.uid());
+        let host_gid = carrick_abi::NsGid::new(meta.gid());
+
+        let file = std::fs::File::open(&file_path).unwrap();
+        let source = ExecSource::host(file, "/bind/priv-exec".into()).unwrap();
+        assert_eq!(source.uid, host_uid);
+        assert_eq!(source.gid, host_gid);
+        assert!(source.exec_access_errno(host_uid, host_gid).is_ok());
+        let other_uid = carrick_abi::NsUid::new(meta.uid().wrapping_add(1).max(1));
+        assert_eq!(
+            source.exec_access_errno(other_uid, host_gid),
+            Err(carrick_abi::LINUX_EACCES)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_symlink_to_directory_symlink_matches_stat_target() {
+        let dir = temp_dir("trail-dir-symlink");
+        let rootfs_dir = dir.join("rootfs");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(rootfs_dir.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(rootfs_dir.join("usr/lib/ld.so"), b"ELF-trail-dir").unwrap();
+        let rootfs = crate::dispatch::RootFs::from_immutable_host_dir(&rootfs_dir).unwrap();
+        let mut dispatcher = crate::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.set_fs_backend(Box::new(
+            carrick_vfs::fs_backend::HostFsBackend::from_path(&scratch).unwrap(),
+        ));
+        dispatcher
+            .fs
+            .rootfs_vfs
+            .symlink("/usr/lib", "/lib")
+            .unwrap();
+        dispatcher
+            .fs
+            .rootfs_vfs
+            .symlink("/lib/ld.so", "/ld.so")
+            .unwrap();
+
+        let (bytes, id) = dispatcher
+            .read_exec_file_with_identity("/ld.so")
+            .expect("trailing->dir symlink must resolve");
+        assert_eq!(bytes, b"ELF-trail-dir");
+        let real = dispatcher
+            .fs
+            .rootfs_vfs
+            .dentry_stat("/usr/lib/ld.so", true)
+            .unwrap();
+        assert_eq!(
+            id,
+            carrick_vfs::InodeIdentity::new(carrick_abi::LINUX_STAT_FILESYSTEM_DEVICE, real.ino),
+        );
+        assert_ne!(
+            id.ino,
+            crate::dispatch::inode_for_path(std::path::Path::new("/lib/ld.so")),
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

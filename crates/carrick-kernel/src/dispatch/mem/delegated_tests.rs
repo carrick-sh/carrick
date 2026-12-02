@@ -11773,3 +11773,48 @@ fn proc_maps_named_image_row_without_explicit_identity_matches_host_backing() {
     assert!(vma_id.is_some(), "named image row must not render 00:00 0");
     assert_eq!(vma_id, backing_id);
 }
+
+#[test]
+fn proc_maps_stack_display_clip_preserves_authoritative_mincore_coverage() {
+    use super::guest_vma_covers_locked;
+    let (mut dispatcher, _stack_row) = proc_maps_image_for_witness();
+    let stack_start = 0x7fff_f000u64;
+    let stack_end = 0x8000_0000u64;
+    let display_start = stack_end - 0x1000;
+    dispatcher.replace_address_space_regions(vec![carrick_vfs::ProcMapsEntry {
+        start: stack_start,
+        end: stack_end,
+        read: true,
+        write: true,
+        execute: false,
+        sharing: carrick_vfs::ProcMapSharing::Private,
+        path: "[stack]".into(),
+    }]);
+    // Actually test a 2-page stack where display_start clips the bottom page.
+    let full_start = 0x7fff_e000u64;
+    dispatcher.replace_address_space_regions(vec![carrick_vfs::ProcMapsEntry {
+        start: full_start,
+        end: stack_end,
+        read: true,
+        write: true,
+        execute: false,
+        sharing: carrick_vfs::ProcMapSharing::Private,
+        path: "[stack]".into(),
+    }]);
+    dispatcher.set_initial_stack_display_start(Some(display_start));
+
+    {
+        let mem = dispatcher.mem();
+        let mem = mem.lock();
+        assert!(
+            guest_vma_covers_locked(&mem, full_start, PAGE),
+            "mapped stack page below display_start must remain authoritative for mincore"
+        );
+    }
+    let rows = read_proc_maps_rows(&mut dispatcher);
+    let stack_row = rows.iter().find(|r| r.ends_with("[stack]")).unwrap();
+    assert!(
+        stack_row.starts_with(&format!("{display_start:08x}-{stack_end:08x}")),
+        "display must clip [stack] to display_start: {stack_row}"
+    );
+}

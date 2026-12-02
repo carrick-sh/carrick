@@ -886,6 +886,13 @@ impl MemState {
                     .map(|mapping| self.owner_proc_row(mapping)),
             );
         }
+        if let Some(display_start) = self.initial_stack_display_start {
+            for row in &mut rows {
+                if row.kind == GuestVmaKind::Stack && row.range.end > display_start {
+                    row.range.start = row.range.start.max(display_start);
+                }
+            }
+        }
         rows.sort_by_key(|row| row.start);
         (!rows.is_empty() || self.address_space_regions.is_some() || root.is_some()).then_some(rows)
     }
