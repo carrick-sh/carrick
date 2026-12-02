@@ -103,6 +103,10 @@
 
 pub use carrick_syscall_abi::*;
 
+/// Native x86_64 `write` number restored after the private host-object
+/// crossing has transported an interrupted guest write.
+pub const LINUX_X86_64_NR_WRITE: NativeNr = NativeNr(1);
+
 /// Fixed guest address of the Carrick vDSO timekeeping page.
 pub const LINUX_VVAR_BASE: u64 = 0x2E_0000_0000;
 /// Offset of the little-endian counter frequency word in vvar.

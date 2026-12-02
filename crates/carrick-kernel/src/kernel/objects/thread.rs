@@ -945,6 +945,9 @@ pub struct Thread {
     /// robust-list head (L2 ABI slot). Allocated with the thread, freed when
     /// the last `Arc<Thread>` drops at reap.
     control: super::ThreadControlLease,
+    /// Readiness snapshot of a separate retained CPL0 control at the last
+    /// stopped boundary. The native queue and its delivery stay in that slot.
+    retained_native_pending_mirror: AtomicU64,
     pub(in crate::kernel) revision: ObjectRevision,
     runner_gate: Arc<RunnerGate>,
     start_gate_open: AtomicBool,
@@ -3100,6 +3103,20 @@ impl Thread {
         &self.control
     }
 
+    /// Mirror only the retained CPL0 owner's pending projection for host wait
+    /// readiness. The producer refreshes it at each stopped boundary.
+    pub fn set_retained_native_pending_mirror(&self, pending: PendingSignals) {
+        self.retained_native_pending_mirror
+            .store(pending.0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn projected_native_pending(&self) -> PendingSignals {
+        PendingSignals(
+            self.control.pending().load().0
+                | self.retained_native_pending_mirror.load(Ordering::SeqCst),
+        )
+    }
+
     /// Current blocked mask, ordered after process-pending publication.
     pub fn blocked_mask(&self) -> SigSet {
         SigSet::from_raw(self.control.blocked_after_pending_publication().0)
@@ -3348,6 +3365,7 @@ impl Thread {
                 &ThreadSignalState::default(),
                 CpuAffinity::all(crate::kernel::scheduler::guest_cpu_count()),
             ),
+            retained_native_pending_mirror: AtomicU64::new(0),
             revision: ObjectRevision::new(),
             runner_gate: Arc::new(RunnerGate::new(key)),
             start_gate_open: AtomicBool::new(true),
@@ -3412,6 +3430,7 @@ impl Thread {
             resources: ArcSwap::new(resources),
             signal_state: Mutex::new(ThreadSignalState::default()),
             control,
+            retained_native_pending_mirror: AtomicU64::new(0),
             revision: ObjectRevision::new(),
             runner_gate: Arc::new(RunnerGate::new(key)),
             start_gate_open: AtomicBool::new(false),
@@ -3445,6 +3464,7 @@ impl Thread {
             resources: ArcSwap::new(resources),
             signal_state: Mutex::new(Self::live_state(seed)),
             control: Self::new_control(task, key, seed, caller_affinity),
+            retained_native_pending_mirror: AtomicU64::new(0),
             revision: ObjectRevision::new(),
             runner_gate: Arc::new(RunnerGate::new(key)),
             start_gate_open: AtomicBool::new(false),
@@ -3477,6 +3497,7 @@ impl Thread {
             resources: ArcSwap::new(resources),
             signal_state: Mutex::new(Self::live_state(seed)),
             control: Self::new_control(task, key, seed, caller.affinity()),
+            retained_native_pending_mirror: AtomicU64::new(0),
             revision: ObjectRevision::new(),
             runner_gate: Arc::clone(&caller.runner_gate),
             start_gate_open: AtomicBool::new(true),
