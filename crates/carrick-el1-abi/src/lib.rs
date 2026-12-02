@@ -1331,6 +1331,8 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         &DESCRIPTOR_TXN_LAYOUT_FACTS,
         &COW_GRANT_LAYOUT_FACTS,
         &THREAD_LIFECYCLE_LAYOUT_FACTS,
+        &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
+        &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         &EL1_ABI_BOUNDARY_FACTS,
     ])
 };

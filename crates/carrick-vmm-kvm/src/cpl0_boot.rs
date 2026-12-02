@@ -2803,6 +2803,7 @@ impl Cpl0Carrier {
             unsafe { core::ptr::read_unaligned(data.add(i * 8).cast::<u64>()) }
         });
         Ok(LifecycleObservation {
+            thread_executors: page.thread_executors(),
             births: lane.births,
             retirements: lane.retirements,
             wakes: lane.wakes,
