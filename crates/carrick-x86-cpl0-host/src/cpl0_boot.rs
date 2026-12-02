@@ -20,8 +20,9 @@ use carrick_core_abi::{
     X86_INITIAL_MAX_STRINGS, X86_INITIAL_RUNNER_READY_PORT, X86InitialBootGrant,
     X86InitialBootRegion, X86InitialBootRequest, X86InitialBootString,
 };
+pub use carrick_el1::memory::reservations::X86Cpl0Zone;
 use carrick_el1::memory::reservations::{
-    LinuxReservationLayout, NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue, X86Cpl0Zone,
+    LinuxReservationLayout, NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue,
 };
 use carrick_el1_abi::GuestMmuPublication;
 use carrick_el1_abi::{BlockedMask, Lifecycle};

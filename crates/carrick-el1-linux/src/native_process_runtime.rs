@@ -5447,6 +5447,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             || current.metadata.lifecycle_page.load(Ordering::Acquire)
                 != core::ptr::from_ref(resources.page).addr() as u64
             || current.visible_pid() != Some(row.metadata().namespace_pid)
+            || resources
+                .page
+                .root_identity()
+                .map(|identity| identity.pid().get())
+                != Some(row.metadata().namespace_pid)
         {
             return Err(NativeProcessError::Stale);
         }
