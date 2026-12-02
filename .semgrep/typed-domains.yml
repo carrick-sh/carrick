@@ -420,6 +420,16 @@ rules:
     message: |
       Store guest epoll_event.data as EpollUserData, never a raw u64 field.
 
+  - id: carrick-no-raw-user-data-in-epoll
+    languages: [rust]
+    severity: ERROR
+    paths:
+      include:
+        - "crates/**/*epoll*.rs"
+    pattern-regex: '\buser_data\s*:\s*u64\b'
+    message: |
+      An epoll user-data field must use EpollUserData rather than u64.
+
   - id: carrick-no-narrow-epoll-user-data
     languages: [rust]
     severity: ERROR
@@ -431,8 +441,5 @@ rules:
           - pattern: EpollUserData::from_guest($X as i32)
           - pattern: $X.raw() as u32
           - pattern: $X.raw() as i32
-      - metavariable-regex:
-          metavariable: $X
-          regex: '.*(?:epoll|udata|user_data).*'
     message: |
       Do not narrow an EpollUserData token at a guest conversion boundary.
