@@ -900,7 +900,7 @@ mod record {
     ///
     /// The owner wake-state fields (`result`, `handback`, `deadline`) are
     /// private to this module so every mutation passes through
-    /// [`ZoneRecord::store_owner_wake`] or [`ZoneRecord::set_owner_deadline`]
+    /// `ZoneRecord::store_owner_wake` or `ZoneRecord::set_owner_deadline`
     /// (enforcing the `SERVICE_PARK` owner-untouched invariant in the type).
     ///
     /// The public record view cannot publish an owner wake directly:
