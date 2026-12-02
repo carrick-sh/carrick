@@ -8356,6 +8356,39 @@ fn serial_host_native_projected_signal_wakes_host_read_enrollment() {
 }
 
 #[test]
+fn serial_host_native_projected_sigkill_wakes_killable_owner_wait() {
+    let (kernel, context) = bootstrap(15_465);
+    let generation = publish(&context, 0x465);
+    let control = context.thread().control_slot();
+    let custody = Arc::new(carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap());
+    custody.commit_registration();
+    custody.commit_native_signal_owner();
+    let native = carrick_personality_linux::abi::thread::NativePendingCustody::try_admit(
+        Arc::clone(&custody),
+    )
+    .unwrap();
+    let wait = ZoneWait::new(carrick_el1_abi::RecordRef::PLACEHOLDER, 1);
+    let continuation =
+        BlockedContinuation::from_killable_owner_zone_park(capture(&context, generation), wait);
+    let pending = carrick_personality_linux::abi::thread::PendingSignals(
+        1u64 << (carrick_abi::LINUX_SIGKILL - 1),
+    );
+    native.replace_from_locked_queue(pending);
+    let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+    let mut registration = service.prepare_registration(&continuation);
+    let token = registration.wake_token();
+    service.enroll(&mut registration).unwrap();
+    let observed = await_event_timeout(&service, token, Duration::from_millis(100));
+    native.replace_from_locked_queue(carrick_personality_linux::abi::thread::PendingSignals(0));
+    assert_eq!(
+        observed
+            .expect("native SIGKILL must wake the owner wait")
+            .unwrap(),
+        ContinuationEvent::Signal
+    );
+}
+
+#[test]
 fn serial_host_native_signal_owner_killable_owner_write_ignores_sigalrm_until_sigkill() {
     let (_kernel, context) = bootstrap(15_462);
     let generation = publish(&context, 15_462);
