@@ -553,8 +553,9 @@ fn mem_untouched_page_permits(
         {
             true
         }
-        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped)
-        | Err(RootAccessRefusal::Busy(_)) => false,
+        Ok(FirstTouchOwner::Host | FirstTouchOwner::Unmapped) | Err(RootAccessRefusal::Busy(_)) => {
+            false
+        }
         Err(refusal) => super::anonymous::broken_root("a first-touch observation", refusal),
     }
 }
@@ -567,10 +568,8 @@ struct SingleCarrierFirstTouchAuthority {
 impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
     fn quiesce(
         &self,
-    ) -> Result<
-        Box<dyn carrick_hal::FrameCowQuiesce>,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
+    ) -> Result<Box<dyn carrick_hal::FrameCowQuiesce>, Box<dyn std::error::Error + Send + Sync>>
+    {
         Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "single-carrier first-touch authority has no frame-COW quiesce",
@@ -582,10 +581,8 @@ impl carrick_hal::FrameCowAuthority for SingleCarrierFirstTouchAuthority {
         _frames: usize,
         _mappings: usize,
         _replaces: usize,
-    ) -> Result<
-        carrick_hal::FrameInventoryReservation,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
+    ) -> Result<carrick_hal::FrameInventoryReservation, Box<dyn std::error::Error + Send + Sync>>
+    {
         Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "single-carrier first-touch authority has no frame-COW inventory",

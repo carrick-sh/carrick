@@ -89,7 +89,11 @@ enum GuestOp {
     /// the loaded 64-bit word equals `expect`.
     Load { va: u64, expect: u64 },
     /// Load from `saved[slot] + offset` and assert it equals `expect`.
-    LoadSaved { slot: usize, offset: u64, expect: u64 },
+    LoadSaved {
+        slot: usize,
+        offset: u64,
+        expect: u64,
+    },
     /// Call `mremap(src, old_len, new_len, flags, saved[dst_slot])` and assert
     /// return equals `saved[dst_slot]`.
     MremapFixedToSaved {
@@ -268,7 +272,10 @@ impl StepExecutor {
         }
 
         let Some(&op) = self.ops.get(step_index) else {
-            return Err(format!("unexpected user PC {:#x} (step {step_index})", cpu.pc.0));
+            return Err(format!(
+                "unexpected user PC {:#x} (step {step_index})",
+                cpu.pc.0
+            ));
         };
         match op {
             GuestOp::Syscall {
@@ -734,7 +741,14 @@ fn soft_high_va_mremap_partial_touched_and_dontunmap() {
         // mremap(HINT, 8192, 8192, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, 0)
         GuestOp::Syscall {
             nr: NR_MREMAP,
-            args: [HINT, 0x2000, 0x2000, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, 0, 0],
+            args: [
+                HINT,
+                0x2000,
+                0x2000,
+                MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+                0,
+                0,
+            ],
             expect: None,
             save_slot: Some(0),
         },
@@ -808,12 +822,26 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
         syscall(NR_PIPE2, [DATA_VA, 0, 0, 0, 0, 0], Some(0)),
         syscall(
             NR_MMAP,
-            [HINT_SRC, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            [
+                HINT_SRC,
+                0x1000,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                !0,
+                0,
+            ],
             Some(HINT_SRC),
         ),
         syscall(
             NR_MMAP,
-            [HINT_DST, 0x1000, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, !0, 0],
+            [
+                HINT_DST,
+                0x1000,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                !0,
+                0,
+            ],
             Some(HINT_DST),
         ),
         // write(pipe_w, UNTOUCHED HINT_SRC, 8) -> writes 8 zero bytes.

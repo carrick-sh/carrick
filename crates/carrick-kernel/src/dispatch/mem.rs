@@ -2258,15 +2258,7 @@ impl<'a> MemView<'a> {
                 let discarded = if sharing == carrick_guest_mem::MappingSharing::Private {
                     match memory.discard_private_anonymous(source, src_len) {
                         Ok(discarded) => discarded,
-                        Err(carrick_guest_mem::RepointPrivateError::Clean(_)) => {
-                            return Err(rollback(self, memory, LINUX_ENOMEM));
-                        }
-                        Err(carrick_guest_mem::RepointPrivateError::Indeterminate(error)) => {
-                            carrick_fatal!(
-                                "dispatch::mremap_dontunmap",
-                                "mremap MREMAP_DONTUNMAP discard uncertain at {source:#x}+{src_len:#x}: {error}"
-                            );
-                        }
+                        Err(_) => return Err(rollback(self, memory, LINUX_ENOMEM)),
                     }
                 } else {
                     false
