@@ -146,7 +146,7 @@ fn host_cow_counter_counts_only_completed_local_and_foreign_transactions() {
         (
             include_str!("../cow_engine.rs"),
             "fn perform_frame_cow(",
-            "self.cow_armed.lock().disarm(span)",
+            "self.cow_armed.lock().hvf_mut().disarm(span)",
         ),
         (
             include_str!("../foreign_mm.rs"),
