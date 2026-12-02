@@ -2405,7 +2405,7 @@ docker = "pending oracle"
     fn check_run_uses_linux_closure_even_when_local_selection_is_macos() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        for name in ["carrick-cli", "carrick-linux-unit"] {
+        for name in ["carrick-cli", "carrick-linux-arm", "carrick-linux-x86"] {
             let path = root.join(name);
             std::fs::create_dir_all(path.join("src")).unwrap();
             let mut manifest =
@@ -2417,8 +2417,10 @@ docker = "pending oracle"
 [features]
 syscall-shim = []
 platform-linux = []
-[target.'cfg(target_os = "linux")'.dependencies]
-carrick-linux-unit = { path = "../carrick-linux-unit" }
+[target.aarch64-unknown-linux-gnu.dependencies]
+carrick-linux-arm = { path = "../carrick-linux-arm" }
+[target.x86_64-unknown-linux-gnu.dependencies]
+carrick-linux-x86 = { path = "../carrick-linux-x86" }
 "#,
                 );
             } else {
@@ -2429,7 +2431,7 @@ carrick-linux-unit = { path = "../carrick-linux-unit" }
         }
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"3\"\nmembers = [\"carrick-cli\", \"carrick-linux-unit\"]\n",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"carrick-cli\", \"carrick-linux-arm\", \"carrick-linux-x86\"]\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
@@ -2470,7 +2472,7 @@ _test-unit-workspace:
     cargo test --locked $pkgs --lib --bins serial_host
 "#;
         std::fs::write(root.join("justfile"), justfile).unwrap();
-        check_fixture(root).expect("the Linux Cargo tree selects carrick-linux-unit");
+        check_fixture(root).expect("both Linux target-specific units have a CI lane");
         std::fs::write(
             root.join("justfile"),
             justfile.replace(
@@ -2481,7 +2483,12 @@ _test-unit-workspace:
         .unwrap();
         let err =
             check_fixture(root).expect_err("one half of a split shard cannot cover the target");
-        assert!(err.to_string().contains("carrick-linux-unit: has"), "{err}");
+        for package in ["carrick-linux-arm", "carrick-linux-x86"] {
+            assert!(
+                err.to_string().contains(&format!("{package}: has")),
+                "{err}"
+            );
+        }
         std::fs::write(
             root.join("justfile"),
             justfile.replace(
@@ -2491,7 +2498,12 @@ _test-unit-workspace:
         )
         .unwrap();
         let err = check_fixture(root).expect_err("an orphaned unit recipe covers no tests");
-        assert!(err.to_string().contains("carrick-linux-unit: has"), "{err}");
+        for package in ["carrick-linux-arm", "carrick-linux-x86"] {
+            assert!(
+                err.to_string().contains(&format!("{package}: has")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
