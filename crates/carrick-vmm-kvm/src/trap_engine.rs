@@ -133,9 +133,11 @@ mod execve_tests {
             )
             .expect("successor EL1 zone");
         // SAFETY: this test owns the stopped VM's aligned EL1 zone.
-        assert!(unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
-            .carrier_capabilities()
-            .is_some());
+        assert!(
+            unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+                .carrier_capabilities()
+                .is_some()
+        );
     }
 
     /// Like `engine_for`, but gives the guest a real Linux initial stack (8 MiB at
