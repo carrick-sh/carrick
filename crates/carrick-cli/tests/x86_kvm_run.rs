@@ -6555,8 +6555,8 @@ fn mounted_static_x86_sa_restart_host_fifo_write_preserves_native_ordinal() {
     let guest_dir = tempfile::tempdir().unwrap();
     let guest_fifo = guest_dir.path().join("guest-fifo");
     let run_dir = tempfile::tempdir().unwrap();
-    let volume = format!("{}:/mnt", guest_dir.path().display());
-    let (mut guest, run_id) = mounted_run_command(
+    let volume = format!("{}:/mnt:rw", guest_dir.path().display());
+    let (guest, run_id) = mounted_run_command(
         &elf,
         "restart-host-fifo-write",
         false,
