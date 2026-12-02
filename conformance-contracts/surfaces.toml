@@ -1763,6 +1763,7 @@ surfaces = [
   # Pure soft-x86 boot bring-up probe (#671), not wired to the runtime; no guest-visible behaviour yet.
   { path = "crates/carrick-vmm-soft/build.rs", contracts = [] },
   { path = "crates/carrick-vmm-soft/src/backend.rs", contract = "softmmu.x86.tlb-walker" },
+  { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "softmmu.x86.tlb-walker" },
   { path = "crates/carrick-vmm-soft/src/cpu.rs", contract = "x86.cpuid.v3" },
   # Pure soft-x86 boot bring-up probe (#671), not wired to the runtime; no guest-visible behaviour yet.
@@ -1770,6 +1771,7 @@ surfaces = [
   { path = "crates/carrick-vmm-soft/src/memory.rs", contract = "softmmu.x86.tlb-walker" },
   # Pure soft-x86 boot bring-up probe (#671), not wired to the runtime; no guest-visible behaviour yet.
   { path = "crates/carrick-vmm-soft/src/probe.rs", contracts = [] },
+  { path = "crates/carrick-vmm-soft/tests/soft_siblings.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-x86-carrier/src/entry.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-x86-carrier/src/entry.rs", contract = "kernel.native.entropy" },
   { path = "crates/carrick-x86-carrier/src/entry.rs", contract = "kernel.time.native-routing" },
