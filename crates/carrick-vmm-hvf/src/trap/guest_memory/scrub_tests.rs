@@ -406,6 +406,7 @@ fn enumerated_layouts_match_pre_batch_page_reference() {
         if layout & 1 != 0 {
             task.cow_armed
                 .lock()
+                .hvf_mut()
                 .arm(&[carrick_aarch64::vmm::ForkCowRange {
                     va: VA + PAGE as u64,
                     len: PAGE,

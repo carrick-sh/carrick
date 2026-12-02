@@ -20,6 +20,273 @@ use crate::alias_registry::*;
 use carrick_abi::align_down_u64 as align_down;
 use carrick_hal::trap::TrapError;
 
+/// A carrier's inventory brand, and the authority to mint and edit inventory
+/// state of it (#3488).
+///
+/// A carrier implements this for its own private brand type, with a `Seal`
+/// type only the carrier can construct: private fields, no `Default`, no
+/// public constructor. Every constructor, mutator and unwrap of a
+/// [`Sealed`] inventory value, and of the [`PendingGlobalFrameRetirementQueue`],
+/// demands a `&Self::Seal`, so a caller generic over the brand holds no way
+/// to make, edit or take apart another carrier's inventory. Reads stay open
+/// through `Deref`.
+///
+/// A carrier that owns its brand builds and edits state with its seal:
+///
+/// ```
+/// use carrick_aarch64::frame_inventory::{
+///     InventoryOwner, InventoryStage2OwnerIdentity, Sealed, SealedFrameInventory, Stage2Owner,
+/// };
+/// #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// struct Brand;
+/// struct Seal(());
+/// impl InventoryOwner for Brand {
+///     type Seal = Seal;
+/// }
+/// let owner: Stage2Owner<Brand> = Sealed::new(
+///     &Seal(()),
+///     InventoryStage2OwnerIdentity { host_addr: 0x1000, generation: 3 },
+/// );
+/// assert_eq!(owner.generation, 3);
+/// let mut inventory = SealedFrameInventory::<Brand>::new_default(&Seal(()));
+/// inventory.edit(&Seal(())).initialized = true;
+/// assert!(inventory.initialized);
+/// ```
+///
+/// Outside the carrier, the carrier's brand cannot be named:
+///
+/// ```compile_fail,E0603
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// mod carrier {
+///     // The carrier's brand: private to the carrier, like HVF's
+///     // `HvfInventoryBrand`.
+///     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///     struct Brand;
+/// }
+/// fn forge() -> SealedFrameInventory<carrier::Brand> {
+///     todo!()
+/// }
+/// ```
+///
+/// A forger that conjures a seal from a public trait (`Default` here) fails
+/// where inference instantiates it with the carrier's brand, because the
+/// carrier's seal has no public constructor:
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::frame_inventory::{
+///     InventoryOwner, InventoryStage2OwnerIdentity, Sealed, Stage2Owner,
+/// };
+/// mod carrier {
+///     use carrick_aarch64::frame_inventory::{InventoryOwner, Stage2Owner};
+///     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///     pub struct Brand(());
+///     pub struct Seal(());
+///     impl InventoryOwner for Brand {
+///         type Seal = Seal;
+///     }
+///     // The carrier accepts owners of its own brand, so a caller's generic
+///     // owner infers `O = Brand` here without ever naming it.
+///     pub fn accept(_owner: Stage2Owner<Brand>) {}
+/// }
+/// fn forge<O: InventoryOwner>() -> Stage2Owner<O>
+/// where
+///     O::Seal: Default,
+/// {
+///     Sealed::new(
+///         &O::Seal::default(),
+///         InventoryStage2OwnerIdentity { host_addr: 0, generation: 0 },
+///     )
+/// }
+/// fn attack() {
+///     carrier::accept(forge());
+/// }
+/// ```
+///
+/// The brand itself is a plain zero-sized marker, so it carries the
+/// standard traits the moved items derive (`Copy`, `Ord`, `Default`,
+/// `Debug`, `Hash`); the authority is the `Seal`, never the brand.
+pub trait InventoryOwner: Copy + Ord + Default + core::fmt::Debug + core::hash::Hash {
+    /// The carrier-held construction and mutation authority for inventory
+    /// state of this brand.
+    type Seal;
+}
+
+/// One inventory value `T` held under brand `O`.
+///
+/// Fields are private, so a value exists only through [`Sealed::new`], is
+/// edited only through [`Sealed::edit`] and taken apart only through
+/// [`Sealed::into_inner`]; each takes `O`'s seal. Reads borrow `T` through
+/// `Deref`, and `Debug` prints exactly `T`'s `Debug`.
+///
+/// Without a seal there is no constructor, no field literal, no edit and no
+/// unwrap:
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::frame_inventory::{
+///     InventoryOwner, InventoryStage2OwnerIdentity, Sealed, Stage2Owner,
+/// };
+/// fn forge<O: InventoryOwner>() -> Stage2Owner<O> {
+///     Sealed::new(InventoryStage2OwnerIdentity { host_addr: 0, generation: 0 })
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, InventoryStage2OwnerIdentity, Stage2Owner};
+/// fn forge<O: InventoryOwner>() -> Stage2Owner<O> {
+///     Stage2Owner::<O> {
+///         value: InventoryStage2OwnerIdentity { host_addr: 0, generation: 0 },
+///         owner: core::marker::PhantomData,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0594
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory, Stage2Owner};
+/// // Reads go through `Deref`; there is no `DerefMut`.
+/// fn widen<O: InventoryOwner>(inventory: &mut SealedFrameInventory<O>, owner: &mut Stage2Owner<O>) {
+///     inventory.initialized = true;
+///     owner.generation = 0;
+/// }
+/// ```
+///
+/// ```compile_fail,E0596
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// // Nor can a reader reach a mutator of a nested ledger.
+/// fn wipe<O: InventoryOwner>(inventory: &mut SealedFrameInventory<O>) {
+///     inventory.extents.clear();
+/// }
+/// ```
+///
+/// ```compile_fail,E0596
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// // The shared frame registry is sealed inside its lock, so cloning the
+/// // `Arc` out of a borrowed inventory grants no edit either.
+/// fn wipe<O: InventoryOwner>(inventory: &SealedFrameInventory<O>) {
+///     let frames = inventory.frames.clone();
+///     frames.lock().references.clear();
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedFrameInventory};
+/// fn wipe<O: InventoryOwner>(inventory: &mut SealedFrameInventory<O>) {
+///     inventory.edit().extents.clear();
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::frame_inventory::{HvpatchFrameInventory, InventoryOwner, SealedFrameInventory};
+/// fn take<O: InventoryOwner>(inventory: SealedFrameInventory<O>) -> HvpatchFrameInventory<O> {
+///     inventory.into_inner()
+/// }
+/// ```
+///
+/// An armed span is found only under the seal: the sealed lookup takes it,
+/// and the unsealed scan is crate-private.
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, SealedCowArmedRanges};
+/// fn probe<O: InventoryOwner>(ranges: &SealedCowArmedRanges<O>) {
+///     let _ = ranges.span_for(0x1000);
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carrick_aarch64::frame_inventory::{CowArmedRanges, InventoryOwner, SealedCowArmedRanges};
+/// fn probe<O: InventoryOwner>(ranges: &SealedCowArmedRanges<O>) {
+///     let raw: &CowArmedRanges = ranges;
+///     let _ = raw.span_for(0x1000);
+/// }
+/// ```
+pub struct Sealed<O: InventoryOwner, T> {
+    value: T,
+    owner: core::marker::PhantomData<fn() -> O>,
+}
+
+impl<O: InventoryOwner, T> Sealed<O, T> {
+    /// Hold `value` under brand `O`. The seal is the construction authority.
+    pub const fn new(_seal: &O::Seal, value: T) -> Self {
+        Self {
+            value,
+            owner: core::marker::PhantomData,
+        }
+    }
+
+    /// Edit the held value. The seal is the mutation authority.
+    pub fn edit(&mut self, _seal: &O::Seal) -> &mut T {
+        &mut self.value
+    }
+
+    /// Take the held value out of the brand.
+    pub fn into_inner(self, _seal: &O::Seal) -> T {
+        self.value
+    }
+}
+
+impl<O: InventoryOwner, T> core::ops::Deref for Sealed<O, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+// Not derived: a derive would bound every impl on `O`, and print the
+// wrapper. Each forwards to `T` exactly, so `Debug` text, equality and order
+// are those of the value the carrier held before the brand was added.
+impl<O: InventoryOwner, T: Clone> Clone for Sealed<O, T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            owner: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<O: InventoryOwner, T: Copy> Copy for Sealed<O, T> {}
+
+impl<O: InventoryOwner, T: core::fmt::Debug> core::fmt::Debug for Sealed<O, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.value.fmt(f)
+    }
+}
+
+impl<O: InventoryOwner, T: PartialEq> PartialEq for Sealed<O, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<O: InventoryOwner, T: Eq> Eq for Sealed<O, T> {}
+
+/// A stage-2 owner identity under brand `O`: only `O`'s carrier mints one.
+pub type Stage2Owner<O> = Sealed<O, InventoryStage2OwnerIdentity>;
+/// A carrier's frame registry under brand `O`.
+pub type SealedFrameRegistry<O> = Sealed<O, InventoryFrameRegistry>;
+/// The process-shared frame registry: sealed inside its lock, so a clone of
+/// the `Arc` grants no edit.
+pub type SharedFrameRegistry<O> = std::sync::Arc<parking_lot::Mutex<SealedFrameRegistry<O>>>;
+/// One mm's frame inventory under brand `O`.
+pub type SealedFrameInventory<O> = Sealed<O, HvpatchFrameInventory<O>>;
+/// One mm's fork-armed COW ranges under brand `O`.
+pub type SealedCowArmedRanges<O> = Sealed<O, CowArmedRanges>;
+
+/// A fresh, empty shared frame registry of brand `O`.
+pub fn new_shared_frame_registry<O: InventoryOwner>(seal: &O::Seal) -> SharedFrameRegistry<O> {
+    std::sync::Arc::new(parking_lot::Mutex::new(Sealed::new(
+        seal,
+        InventoryFrameRegistry::default(),
+    )))
+}
+
+impl<O: InventoryOwner> Sealed<O, CowArmedRanges> {
+    /// The armed span containing `va`, under the seal (was the unsealed
+    /// `CowArmedRanges::span_for`, which is now crate-private).
+    pub fn span_for(&self, _seal: &O::Seal, va: u64) -> Option<ArmedSpanCandidate> {
+        self.value.span_for(va)
+    }
+}
+
 /// What backs a freshly materialized sparse-arena extent.
 #[derive(::core::clone::Clone, ::core::marker::Copy)]
 pub enum SparseExtentBacking<'a> {
@@ -54,14 +321,6 @@ pub struct InventoryStage2OwnerIdentity {
     pub generation: u64,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl InventoryStage2OwnerIdentity {
-    pub const TEST_UNOWNED: Self = Self {
-        host_addr: 0,
-        generation: 0,
-    };
-}
-
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -69,7 +328,7 @@ impl InventoryStage2OwnerIdentity {
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub struct InventoryExtent {
+pub struct InventoryExtent<O: InventoryOwner> {
     pub frame: carrick_hal::FrameId,
     pub mapping: carrick_hal::MappingId,
     pub backing: InventoryBackingIdentity,
@@ -81,15 +340,15 @@ pub struct InventoryExtent {
     /// Physical owner authenticated when this inventory mapping was published.
     /// Retirement consumes this identity instead of reconstructing authority
     /// from historical per-executor mapping rows.
-    pub stage2_owner: InventoryStage2OwnerIdentity,
+    pub stage2_owner: Stage2Owner<O>,
 }
 
 /// Metadata half of lane reuse eligibility. Callers must additionally hold
 /// quiescence/topology, authenticate the owner and kernel mapping, and prove
 /// exclusive frame/stage-2 references before writing any byte.
-pub fn cow_lane_is_unpublished(
+pub fn cow_lane_is_unpublished<O: InventoryOwner>(
     key: (u64, u64),
-    extent: InventoryExtent,
+    extent: InventoryExtent<O>,
     scope: AliasOwnershipScope,
     offset: u64,
     aliases: &[AliasBacking],
@@ -137,9 +396,9 @@ pub fn cow_lane_is_unpublished(
 }
 
 #[derive(::core::fmt::Debug)]
-pub struct CowInventorySplitShape {
+pub struct CowInventorySplitShape<O: InventoryOwner> {
     pub old_key: (u64, u64),
-    pub old: InventoryExtent,
+    pub old: InventoryExtent<O>,
     pub fragments: Vec<(u64, u64)>,
     pub retirement: CowInventoryRetirementDecision,
     /// Every backend reference to the frame and every VM-wide Kernel mapping
@@ -150,11 +409,11 @@ pub struct CowInventorySplitShape {
 }
 
 #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
-pub struct CowInventoryReplacementStage {
+pub struct CowInventoryReplacementStage<O: InventoryOwner> {
     pub gpa: u64,
     pub backing: InventoryBackingIdentity,
-    pub stage2_owner: InventoryStage2OwnerIdentity,
-    pub existing: Option<InventoryExtent>,
+    pub stage2_owner: Stage2Owner<O>,
+    pub existing: Option<InventoryExtent<O>>,
 }
 
 #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
@@ -179,7 +438,7 @@ pub enum CowWriteRoute {
     ReuseSoleOwner,
 }
 
-impl CowInventorySplitShape {
+impl<O: InventoryOwner> CowInventorySplitShape<O> {
     /// How to serve this write. Reuse needs sole ownership: no backend
     /// holder but this mm and a Kernel VM-wide mapping count of exactly this
     /// one mapping, read under the frame registry, so a sibling whose
@@ -213,14 +472,14 @@ impl CowInventorySplitShape {
 }
 
 #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
-pub struct InventoryMappingStage {
+pub struct InventoryMappingStage<O: InventoryOwner> {
     pub gpa: u64,
     pub length: u64,
     pub permissions: carrick_hal::MemPerms,
     pub backing: InventoryBackingIdentity,
     pub inherited_frame: Option<carrick_hal::FrameId>,
     pub stage2_lease: Option<(u64, u64)>,
-    pub stage2_owner: InventoryStage2OwnerIdentity,
+    pub stage2_owner: Stage2Owner<O>,
 }
 
 #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug)]
@@ -231,13 +490,13 @@ pub struct CowInventoryFragment {
 }
 
 #[derive(::core::fmt::Debug)]
-pub struct CowInventorySplit {
+pub struct CowInventorySplit<O: InventoryOwner> {
     pub replacement_is_existing: bool,
     pub old_key: (u64, u64),
-    pub old: InventoryExtent,
+    pub old: InventoryExtent<O>,
     pub fragments: Vec<CowInventoryFragment>,
     pub new_key: (u64, u64),
-    pub new_extent: InventoryExtent,
+    pub new_extent: InventoryExtent<O>,
     pub retirement: CowInventoryRetirementDecision,
 }
 
@@ -273,7 +532,11 @@ impl AuthenticatedLease {
 
     /// A lease named directly by its owner incarnation.
     #[cfg(any(test, feature = "test-support"))]
-    pub const fn new(lease: (u64, u64), owner_generation: u64) -> Self {
+    pub const fn new<O: InventoryOwner>(
+        _seal: &O::Seal,
+        lease: (u64, u64),
+        owner_generation: u64,
+    ) -> Self {
         Self {
             lease,
             owner_generation,
@@ -286,7 +549,7 @@ impl AuthenticatedLease {
     }
 
     /// Whether `extent` is the incarnation this lease names.
-    pub fn admits(&self, extent: &InventoryExtent) -> bool {
+    pub fn admits<O: InventoryOwner>(&self, extent: &InventoryExtent<O>) -> bool {
         (extent.stage2_base, extent.stage2_length) == self.lease
             && extent.stage2_owner.generation == self.owner_generation
     }
@@ -305,16 +568,16 @@ impl AuthenticatedLease {
 }
 
 #[derive(::core::fmt::Debug)]
-pub struct InventoryLeaseRetirement {
-    pub mappings: Vec<((u64, u64), InventoryExtent)>,
+pub struct InventoryLeaseRetirement<O: InventoryOwner> {
+    pub mappings: Vec<((u64, u64), InventoryExtent<O>)>,
     pub frames: std::collections::BTreeSet<carrick_hal::FrameId>,
     pub stage2_leases: std::collections::BTreeSet<(u64, u64)>,
     pub stage2_population_complete: std::collections::BTreeMap<(u64, u64), bool>,
     /// Owner incarnations left in place, settled after the Kernel apply.
-    pub declined: Vec<DeclinedLeaseRemainder>,
+    pub declined: Vec<DeclinedLeaseRemainder<O>>,
 }
 
-impl InventoryLeaseRetirement {
+impl<O: InventoryOwner> InventoryLeaseRetirement<O> {
     /// Room for every Kernel event the retirement can push: an unmap per
     /// mapping and, per frame, either `RetireFrame` (staged with the plan)
     /// or `RetireFrameIfLastUnmap` (decided at apply).
@@ -328,7 +591,7 @@ impl InventoryLeaseRetirement {
     }
 }
 
-pub struct PreparedProcessAliasRetirement {
+pub struct PreparedProcessAliasRetirement<O: InventoryOwner> {
     pub planned_leases: std::collections::BTreeSet<(u64, u64)>,
     /// The process-visible registry revisions the plan read; `None` for a
     /// grant whose alias was never registered.
@@ -340,7 +603,7 @@ pub struct PreparedProcessAliasRetirement {
     pub read_rows: Vec<AliasBacking>,
     pub diagnostic_before: Vec<AliasBacking>,
     pub disarm_spans: Vec<CowArmedSpan>,
-    pub inventory: Option<InventoryLeaseRetirement>,
+    pub inventory: Option<InventoryLeaseRetirement<O>>,
     pub reservation: Option<carrick_hal::FrameInventoryReservation>,
 }
 
@@ -403,20 +666,20 @@ pub struct InventoryFrameRegistry {
 /// ([`HvfVmState::settle_declined_lease_remainders`]). It is authenticated by
 /// owner generation, never by address.
 #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
-pub struct DeclinedLeaseRemainder {
-    pub projection: RetiredStage2Projection,
+pub struct DeclinedLeaseRemainder<O: InventoryOwner> {
+    pub projection: RetiredStage2Projection<O>,
     /// The frames of this lease the retirement did not retire.
     pub frames: std::collections::BTreeSet<carrick_hal::FrameId>,
 }
 
 /// The remainders `retiring` leaves: every reusable global-frame owner
 /// incarnation it unmaps without retiring its lease.
-pub fn declined_lease_remainders<'e>(
-    retiring: impl IntoIterator<Item = &'e InventoryExtent>,
+pub fn declined_lease_remainders<'e, O: InventoryOwner + 'e>(
+    retiring: impl IntoIterator<Item = &'e InventoryExtent<O>>,
     retired_stage2: &std::collections::BTreeSet<(u64, u64)>,
     retired_frames: &std::collections::BTreeSet<carrick_hal::FrameId>,
-) -> Vec<DeclinedLeaseRemainder> {
-    let mut remainders = std::collections::BTreeMap::<(u64, u64), DeclinedLeaseRemainder>::new();
+) -> Vec<DeclinedLeaseRemainder<O>> {
+    let mut remainders = std::collections::BTreeMap::<(u64, u64), DeclinedLeaseRemainder<O>>::new();
     for extent in retiring {
         let lease = (extent.stage2_base, extent.stage2_length);
         if retired_stage2.contains(&lease)
@@ -487,8 +750,8 @@ pub fn reconcile_carrier_stage2_authority_retention(
 /// this type, so it cannot drift from the keys it indexes. Reads borrow the
 /// map through `Deref`; there is no mutable access to it.
 #[derive(::core::fmt::Debug, ::core::default::Default)]
-pub struct InventoryExtentMap {
-    extents: std::collections::BTreeMap<(u64, u64), InventoryExtent>,
+pub struct InventoryExtentMap<O: InventoryOwner> {
+    extents: std::collections::BTreeMap<(u64, u64), InventoryExtent<O>>,
     /// Exact stage-2 lease to the per-mm logical extent keys it owns.
     by_lease: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<(u64, u64)>>,
     /// `(class, start, length)` for every key, where every member of
@@ -498,12 +761,16 @@ pub struct InventoryExtentMap {
     class_counts: std::collections::BTreeMap<u32, usize>,
 }
 
-impl InventoryExtentMap {
+impl<O: InventoryOwner> InventoryExtentMap<O> {
     fn class(length: u64) -> u32 {
         AliasClassIndex::class(length)
     }
 
-    pub fn insert(&mut self, key: (u64, u64), extent: InventoryExtent) -> Option<InventoryExtent> {
+    pub fn insert(
+        &mut self,
+        key: (u64, u64),
+        extent: InventoryExtent<O>,
+    ) -> Option<InventoryExtent<O>> {
         let previous = self.extents.insert(key, extent);
         if let Some(old) = previous {
             let lease = (old.stage2_base, old.stage2_length);
@@ -526,7 +793,7 @@ impl InventoryExtentMap {
         previous
     }
 
-    pub fn remove(&mut self, key: &(u64, u64)) -> Option<InventoryExtent> {
+    pub fn remove(&mut self, key: &(u64, u64)) -> Option<InventoryExtent<O>> {
         let removed = self.extents.remove(key)?;
         let lease = (removed.stage2_base, removed.stage2_length);
         if let Some(keys) = self.by_lease.get_mut(&lease) {
@@ -557,7 +824,7 @@ impl InventoryExtentMap {
 
     /// Values may be edited in place; keys, and so the index, cannot be.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn get_mut(&mut self, key: &(u64, u64)) -> Option<&mut InventoryExtent> {
+    pub fn get_mut(&mut self, key: &(u64, u64)) -> Option<&mut InventoryExtent<O>> {
         self.extents.get_mut(key)
     }
 
@@ -565,7 +832,7 @@ impl InventoryExtentMap {
     /// window contains `ipa`. Visits at most the keys each active size class
     /// can place within its own width below `ipa`: O(classes * log n +
     /// candidates), never O(extents).
-    pub fn containing(&self, ipa: u64) -> Option<(&(u64, u64), &InventoryExtent)> {
+    pub fn containing(&self, ipa: u64) -> Option<(&(u64, u64), &InventoryExtent<O>)> {
         let mut first: Option<(u64, u64)> = None;
         for &class in self.class_counts.keys() {
             let radius = AliasClassIndex::class_radius(class);
@@ -589,7 +856,7 @@ impl InventoryExtentMap {
     pub fn for_leases(
         &self,
         leases: &std::collections::BTreeSet<AuthenticatedLease>,
-    ) -> Vec<((u64, u64), InventoryExtent)> {
+    ) -> Vec<((u64, u64), InventoryExtent<O>)> {
         let mut mappings = Vec::new();
         for lease in leases {
             if let Some(keys) = self.by_lease.get(&lease.lease()) {
@@ -611,31 +878,33 @@ impl InventoryExtentMap {
     }
 }
 
-impl std::ops::Deref for InventoryExtentMap {
-    type Target = std::collections::BTreeMap<(u64, u64), InventoryExtent>;
+impl<O: InventoryOwner> std::ops::Deref for InventoryExtentMap<O> {
+    type Target = std::collections::BTreeMap<(u64, u64), InventoryExtent<O>>;
 
     fn deref(&self) -> &Self::Target {
         &self.extents
     }
 }
 
-impl<'a> IntoIterator for &'a InventoryExtentMap {
-    type Item = (&'a (u64, u64), &'a InventoryExtent);
-    type IntoIter = std::collections::btree_map::Iter<'a, (u64, u64), InventoryExtent>;
+impl<'a, O: InventoryOwner> IntoIterator for &'a InventoryExtentMap<O> {
+    type Item = (&'a (u64, u64), &'a InventoryExtent<O>);
+    type IntoIter = std::collections::btree_map::Iter<'a, (u64, u64), InventoryExtent<O>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.extents.iter()
     }
 }
 
-impl From<std::collections::BTreeMap<(u64, u64), InventoryExtent>> for InventoryExtentMap {
-    fn from(extents: std::collections::BTreeMap<(u64, u64), InventoryExtent>) -> Self {
+impl<O: InventoryOwner> From<std::collections::BTreeMap<(u64, u64), InventoryExtent<O>>>
+    for InventoryExtentMap<O>
+{
+    fn from(extents: std::collections::BTreeMap<(u64, u64), InventoryExtent<O>>) -> Self {
         extents.into_iter().collect()
     }
 }
 
-impl FromIterator<((u64, u64), InventoryExtent)> for InventoryExtentMap {
-    fn from_iter<I: IntoIterator<Item = ((u64, u64), InventoryExtent)>>(iter: I) -> Self {
+impl<O: InventoryOwner> FromIterator<((u64, u64), InventoryExtent<O>)> for InventoryExtentMap<O> {
+    fn from_iter<I: IntoIterator<Item = ((u64, u64), InventoryExtent<O>)>>(iter: I) -> Self {
         let mut map = Self::default();
         for (key, extent) in iter {
             map.insert(key, extent);
@@ -644,18 +913,18 @@ impl FromIterator<((u64, u64), InventoryExtent)> for InventoryExtentMap {
     }
 }
 
-#[derive(::core::fmt::Debug, ::core::default::Default)]
-pub struct HvpatchFrameInventory {
+#[derive(::core::fmt::Debug)]
+pub struct HvpatchFrameInventory<O: InventoryOwner> {
     pub initialized: bool,
-    pub extents: InventoryExtentMap,
-    pub frames: std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>,
+    pub extents: InventoryExtentMap<O>,
+    pub frames: SharedFrameRegistry<O>,
     pub alias_reservation: Option<carrick_hal::FrameInventoryReservation>,
     pub alias_commit: Option<carrick_hal::FrameInventoryCommit<()>>,
     /// Extents `stage_mapping` inserted for the alias transaction currently in
     /// flight. They name MappingIds the authority does not learn about until the
     /// commit is applied, so a CANCELLED transaction has to take them back out —
     /// see `cancel_alias_inventory`.
-    pub alias_staged: Vec<((u64, u64), InventoryExtent)>,
+    pub alias_staged: Vec<((u64, u64), InventoryExtent<O>)>,
     pub process_reservation: Option<carrick_hal::FrameInventoryReservation>,
     pub process_commit: Option<carrick_hal::FrameInventoryCommit<()>>,
     pub retired_reservation: Option<carrick_hal::FrameInventoryReservation>,
@@ -674,21 +943,49 @@ pub struct HvpatchFrameInventory {
     pub retirement_expected: Vec<(carrick_hal::MappingId, carrick_hal::FrameId)>,
     /// The remainders this mm's process retirement left, consumed after its
     /// Kernel commit is applied.
-    pub declined_leases: Vec<DeclinedLeaseRemainder>,
+    pub declined_leases: Vec<DeclinedLeaseRemainder<O>>,
 }
 
-impl HvpatchFrameInventory {
+impl<O: InventoryOwner> HvpatchFrameInventory<O> {
     /// The first extent, in `(start, length)` key order, whose logical IPA
     /// window contains `ipa`.
-    pub fn extent_containing(&self, ipa: u64) -> Option<(&(u64, u64), &InventoryExtent)> {
+    pub fn extent_containing(&self, ipa: u64) -> Option<(&(u64, u64), &InventoryExtent<O>)> {
         self.extents.containing(ipa)
     }
+}
 
-    pub fn with_frames(frames: std::sync::Arc<parking_lot::Mutex<InventoryFrameRegistry>>) -> Self {
-        Self {
-            frames,
-            ..Self::default()
-        }
+impl<O: InventoryOwner> Sealed<O, HvpatchFrameInventory<O>> {
+    /// An empty inventory over `frames`, the carrier-shared frame registry.
+    /// Was `HvpatchFrameInventory::with_frames` (`frames` plus the derived
+    /// default of every other field); the fields are spelled out because the
+    /// sealed registry has no `Default`.
+    pub fn with_frames(seal: &O::Seal, frames: SharedFrameRegistry<O>) -> Self {
+        Sealed::new(
+            seal,
+            HvpatchFrameInventory {
+                initialized: false,
+                extents: InventoryExtentMap::default(),
+                frames,
+                alias_reservation: None,
+                alias_commit: None,
+                alias_staged: Vec::new(),
+                process_reservation: None,
+                process_commit: None,
+                retired_reservation: None,
+                replacement_reservation: None,
+                exec_commits: None,
+                retirement_reservation: None,
+                retirement_commit: None,
+                retirement_expected: Vec::new(),
+                declined_leases: Vec::new(),
+            },
+        )
+    }
+
+    /// An empty inventory over a fresh, unshared frame registry (was
+    /// `HvpatchFrameInventory::default()`).
+    pub fn new_default(seal: &O::Seal) -> Self {
+        Self::with_frames(seal, new_shared_frame_registry(seal))
     }
 }
 
@@ -827,7 +1124,7 @@ impl CowArmedRanges {
     /// different frame under part of the granule (a `MAP_FIXED` that ends
     /// mid-compound keeps the compound's arm for its surviving pages). Only
     /// [`ArmedSpanCandidate::live`] turns it into the span a COW may repoint.
-    pub fn span_for(&self, va: u64) -> Option<ArmedSpanCandidate> {
+    pub(crate) fn span_for(&self, va: u64) -> Option<ArmedSpanCandidate> {
         // A boot arena row can remain as a broad structural mapping while
         // exact post-COW/post-unmap alias fragments overlap it. The live
         // stage-1 leaf belongs to the most-specific fragment: greatest start,
@@ -1069,8 +1366,8 @@ pub fn cow_source_has_retained_projection(
     })
 }
 
-pub fn final_exec_physical_extents(
-    inventory: &HvpatchFrameInventory,
+pub fn final_exec_physical_extents<O: InventoryOwner>(
+    inventory: &HvpatchFrameInventory<O>,
     authority: &dyn carrick_hal::FrameCowAuthority,
 ) -> Result<std::collections::BTreeSet<(u64, usize)>, TrapError> {
     let frames = inventory.frames.lock();
@@ -1137,14 +1434,14 @@ pub fn final_exec_physical_extents(
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub struct RetiredStage2Projection {
+pub struct RetiredStage2Projection<O: InventoryOwner> {
     pub physical_ipa: u64,
     pub physical_length: u64,
-    pub owner: InventoryStage2OwnerIdentity,
+    pub owner: Stage2Owner<O>,
 }
 
-impl From<InventoryExtent> for RetiredStage2Projection {
-    fn from(extent: InventoryExtent) -> Self {
+impl<O: InventoryOwner> From<InventoryExtent<O>> for RetiredStage2Projection<O> {
+    fn from(extent: InventoryExtent<O>) -> Self {
         Self {
             physical_ipa: extent.stage2_base,
             physical_length: extent.stage2_length,
@@ -1165,25 +1462,65 @@ pub const PENDING_GLOBAL_FRAME_RETIREMENTS_PER_IDLE_TURN: usize = 32;
 pub const PENDING_GLOBAL_FRAME_RETIREMENTS_PER_CLASS_PER_IDLE_TURN: usize =
     PENDING_GLOBAL_FRAME_RETIREMENTS_PER_IDLE_TURN / 2;
 
-#[derive(::core::fmt::Debug)]
-pub struct PendingGlobalFrameRetirementQueue<K: Copy + Ord> {
+/// A carrier's queue of global-frame retirements, branded with the
+/// carrier's inventory owner `O` (#3488). Every constructor and mutator
+/// takes `O`'s seal, so only the carrier that owns `O` can make or drive
+/// one; the item type `K` is the carrier's own retirement key.
+///
+/// ```compile_fail,E0107
+/// use carrick_aarch64::frame_inventory::PendingGlobalFrameRetirementQueue;
+/// // A key alone does not name a queue: the owner brand is required.
+/// fn forge(_queue: PendingGlobalFrameRetirementQueue<u64>) {}
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, PendingGlobalFrameRetirementQueue};
+/// // No unsealed constructor: `Default` is gone.
+/// fn forge<O: InventoryOwner>() -> PendingGlobalFrameRetirementQueue<O, u64> {
+///     PendingGlobalFrameRetirementQueue::default()
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::frame_inventory::{InventoryOwner, PendingGlobalFrameRetirementQueue};
+/// // A queue held by `&mut` cannot be driven without the owner's seal.
+/// fn drive<O: InventoryOwner>(queue: &mut PendingGlobalFrameRetirementQueue<O, u64>) {
+///     queue.enqueue(7);
+/// }
+/// ```
+pub struct PendingGlobalFrameRetirementQueue<O: InventoryOwner, K: Copy + Ord> {
     next_sequence: u64,
     by_sequence: std::collections::BTreeMap<u64, K>,
     by_item: std::collections::BTreeMap<K, Option<u64>>,
+    owner: core::marker::PhantomData<fn() -> O>,
 }
 
-impl<K: Copy + Ord> Default for PendingGlobalFrameRetirementQueue<K> {
-    fn default() -> Self {
+// Not derived: a derive would bound `O: Debug`. Prints exactly the fields
+// (and type name) the derive printed before the brand was added.
+impl<O: InventoryOwner, K: Copy + Ord + core::fmt::Debug> core::fmt::Debug
+    for PendingGlobalFrameRetirementQueue<O, K>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PendingGlobalFrameRetirementQueue")
+            .field("next_sequence", &self.next_sequence)
+            .field("by_sequence", &self.by_sequence)
+            .field("by_item", &self.by_item)
+            .finish()
+    }
+}
+
+impl<O: InventoryOwner, K: Copy + Ord> PendingGlobalFrameRetirementQueue<O, K> {
+    /// An empty queue (was `Default`).
+    pub fn new(_seal: &O::Seal) -> Self {
         Self {
             next_sequence: 1,
             by_sequence: std::collections::BTreeMap::new(),
             by_item: std::collections::BTreeMap::new(),
+            owner: core::marker::PhantomData,
         }
     }
-}
 
-impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
-    pub fn allocate_sequence(&mut self) -> u64 {
+    fn allocate_sequence(&mut self) -> u64 {
         loop {
             let sequence = self.next_sequence;
             self.next_sequence = self.next_sequence.wrapping_add(1);
@@ -1193,7 +1530,7 @@ impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
         }
     }
 
-    pub fn enqueue(&mut self, item: K) {
+    pub fn enqueue(&mut self, _seal: &O::Seal, item: K) {
         if !self.by_item.contains_key(&item) {
             let sequence = self.allocate_sequence();
             self.by_sequence.insert(sequence, item);
@@ -1201,13 +1538,13 @@ impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
         }
     }
 
-    pub fn pop_front(&mut self) -> Option<K> {
+    pub fn pop_front(&mut self, _seal: &O::Seal) -> Option<K> {
         let (_, item) = self.by_sequence.pop_first()?;
         self.by_item.insert(item, None);
         Some(item)
     }
 
-    pub fn requeue(&mut self, item: K) {
+    pub fn requeue(&mut self, _seal: &O::Seal, item: K) {
         if self.by_item.get(&item) == Some(&None) {
             let sequence = self.allocate_sequence();
             self.by_sequence.insert(sequence, item);
@@ -1215,7 +1552,7 @@ impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
         }
     }
 
-    pub fn complete(&mut self, item: K) {
+    pub fn complete(&mut self, _seal: &O::Seal, item: K) {
         if let Some(Some(sequence)) = self.by_item.remove(&item) {
             self.by_sequence.remove(&sequence);
         }
@@ -1227,7 +1564,7 @@ impl<K: Copy + Ord> PendingGlobalFrameRetirementQueue<K> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn storage_len(&self) -> usize {
+    pub fn storage_len(&self, _seal: &O::Seal) -> usize {
         self.by_sequence.len()
     }
 }

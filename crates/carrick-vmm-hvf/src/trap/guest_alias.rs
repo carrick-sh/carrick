@@ -342,12 +342,15 @@ impl GuestAliasContext<'_> {
             .map_err(BeforeInventory)?;
         let (commit, staged) = {
             let mut inventory = self.ledger.lock();
-            let Some(commit) = inventory.alias_commit.take() else {
+            let Some(commit) = inventory.hvf_mut().alias_commit.take() else {
                 return Err(BeforeInventory(Self::error(
                     "guest alias has no staged inventory commit",
                 )));
             };
-            (commit, std::mem::take(&mut inventory.alias_staged))
+            (
+                commit,
+                std::mem::take(&mut inventory.hvf_mut().alias_staged),
+            )
         };
         let challenge = commit.receipt_challenge();
         // The kernel refusing a staged alias batch is the publication-order

@@ -222,7 +222,9 @@ fn runtime_task_receipt_copy_drains_without_discharging_mm_authority() {
         mm: 19,
         asid: 17,
     };
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let task_mm = Arc::new(HvpatchTaskMmAuthority {
         container_root: ContainerRootToken::ROOT,
         mappings: Vec::new(),
@@ -231,7 +233,9 @@ fn runtime_task_receipt_copy_drains_without_discharging_mm_authority() {
         mm_root_stage2: parking_lot::Mutex::new(None),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::SiblingShared { ledger }),
         kernel_mm: parking_lot::Mutex::new(None),
-        cow_armed: Some(Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()))),
+        cow_armed: Some(Arc::new(parking_lot::Mutex::new(hvf_seal(
+            CowArmedRanges::default(),
+        )))),
         cow_deferred_publications: Some(Arc::new(parking_lot::Mutex::new(Vec::new()))),
         mm_access: parking_lot::Mutex::new(None),
         pending_publication_receipts: parking_lot::Mutex::new(vec![receipt]),
@@ -567,7 +571,9 @@ fn retired_process_slot_reuse_does_not_alias_retained_thread_authority() {
         HvpatchPreparedTaskAuthority {
             mm_root_slot: slot,
             inventory: HvpatchTaskInventoryAuthority::ProcessPrepared {
-                ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+                ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                    &HVF_INVENTORY_SEAL,
+                ))),
                 staged: Vec::new(),
                 commit: None,
                 challenge: None,
@@ -1468,10 +1474,10 @@ fn delayed_old_cow_alias_cleanup_cannot_remove_reused_generation() {
         backing: InventoryBackingIdentity::Private(91),
         stage2_base: physical.0,
         stage2_length: physical.1,
-        stage2_owner: InventoryStage2OwnerIdentity {
+        stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
             host_addr: retired.physical_host_addr,
             generation: retired.owner_generation,
-        },
+        }),
     };
 
     let after_old_ipa_release = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -1573,10 +1579,10 @@ fn exact_owner_cleanup_does_not_scan_foreign_physical_extents() {
     let retired = RetiredStage2Projection {
         physical_ipa: physical.0,
         physical_length: physical.1,
-        owner: InventoryStage2OwnerIdentity {
+        owner: hvf_seal(InventoryStage2OwnerIdentity {
             host_addr: retired_alias.physical_host_addr,
             generation: retired_alias.owner_generation,
-        },
+        }),
     };
 
     let before = alias_state_rows_scanned();
@@ -2452,7 +2458,9 @@ fn a_superseded_fork_inheritance_no_longer_blocks_retirement() {
 #[test]
 fn inventory_phase_is_process_owned_and_exactly_ordered() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let mut sibling = HvpatchTaskInventoryAuthority::SiblingShared {
         ledger: Arc::clone(&ledger),
     };
@@ -2512,7 +2520,7 @@ fn inventory_phase_is_process_owned_and_exactly_ordered() {
     {
         let mut current = ledger.lock();
         for (index, &(mapping, frame)) in mapping_pairs.iter().enumerate() {
-            current.extents.insert(
+            current.hvf_mut().extents.insert(
                 (0x4000 + index as u64 * 0x4000, 0x4000),
                 InventoryExtent {
                     frame,
@@ -2520,7 +2528,7 @@ fn inventory_phase_is_process_owned_and_exactly_ordered() {
                     backing: InventoryBackingIdentity::Private(index as u64 + 1),
                     stage2_base: 0x1000_0000 + index as u64 * 0x4000,
                     stage2_length: 0x4000,
-                    stage2_owner: InventoryStage2OwnerIdentity::TEST_UNOWNED,
+                    stage2_owner: TEST_UNOWNED_STAGE2_OWNER,
                 },
             );
         }
@@ -2531,7 +2539,7 @@ fn inventory_phase_is_process_owned_and_exactly_ordered() {
             .is_err()
     );
     // A post-activation munmap/COW retirement changed the exact live set.
-    ledger.lock().extents.remove(&(0x8000, 0x4000));
+    ledger.lock().hvf_mut().extents.remove(&(0x8000, 0x4000));
     let expected_after_unmap = vec![mapping_pairs[0], mapping_pairs[2]];
     let unrelated_commit = empty_inventory_commit(92);
     let unrelated = carrick_hal::FrameInventoryRetirementReceipt::from_kernel_authority(
@@ -2553,7 +2561,9 @@ fn inventory_phase_is_process_owned_and_exactly_ordered() {
         .unwrap();
     assert_eq!(process.phase_name(), "retired");
 
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let rejected_commit = empty_inventory_commit(94);
     let rejected_challenge = rejected_commit.receipt_challenge();
     let mut rejected = HvpatchTaskInventoryAuthority::ProcessPrepared {
@@ -2581,7 +2591,11 @@ fn inventory_phase_is_process_owned_and_exactly_ordered() {
 #[test]
 fn only_a_non_owning_authority_reports_a_shared_process_inventory() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = || Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = || {
+        Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+            &HVF_INVENTORY_SEAL,
+        )))
+    };
     // vfork / CLONE_VM: the ledger belongs to the process whose kernel mm
     // this task shares. Retirement is the owner's job.
     for shared in [
@@ -2618,7 +2632,9 @@ fn only_a_non_owning_authority_reports_a_shared_process_inventory() {
 #[test]
 fn shared_process_activation_has_no_process_inventory_transaction() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let mut shared = HvpatchTaskInventoryAuthority::SharedProcess {
         ledger: Arc::clone(&ledger),
     };
@@ -2647,7 +2663,9 @@ fn shared_process_activation_has_no_process_inventory_transaction() {
 #[test]
 fn active_inventory_activation_is_idempotent_for_thread_siblings() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let receipt = test_kernel_apply(
         empty_inventory_commit(101),
         101,
@@ -2668,7 +2686,9 @@ fn active_inventory_activation_is_idempotent_for_thread_siblings() {
 #[test]
 fn exec_predecessor_authority_retires_without_aborting_active_drop() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let receipt = test_kernel_apply(
         empty_inventory_commit(102),
         102,
@@ -2721,7 +2741,9 @@ fn exclusive_rebind_retires_predecessor_authority() {
             HvpatchPreparedTaskAuthority {
                 mm_root_slot: Some((0x1100_0000, 0x20_0000)),
                 inventory: HvpatchTaskInventoryAuthority::Active {
-                    ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+                    ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                        &HVF_INVENTORY_SEAL,
+                    ))),
                     receipt,
                     retirement: None,
                 },
@@ -2745,7 +2767,9 @@ fn exclusive_rebind_retires_predecessor_authority() {
         mm_root_slot: Some((0x1200_0000, 0x20_0000)),
         mm_root_stage2: parking_lot::Mutex::new(None),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::SharedProcess {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
         }),
         kernel_mm: parking_lot::Mutex::new(None),
         cow_armed: None,
@@ -2791,7 +2815,9 @@ fn owner_exec_hands_active_inventory_to_live_clone_vm_sharer() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
     let directory = Arc::new(HvpatchCarrierTaskStateDirectory::default());
     let rollbacks = Arc::new(AtomicUsize::new(0));
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let slot_a = (0x1300_0000, 0x20_0000);
     let mm_a = std::num::NonZeroU64::new(303).unwrap();
     let receipt = test_kernel_apply(empty_inventory_commit(303), 303, mm_a, 1, Vec::new());
@@ -2889,7 +2915,9 @@ fn owner_exec_hands_active_inventory_to_live_clone_vm_sharer() {
         mm_root_slot: Some((0x1400_0000, 0x20_0000)),
         mm_root_stage2: parking_lot::Mutex::new(None),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::SharedProcess {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
         }),
         kernel_mm: parking_lot::Mutex::new(None),
         cow_armed: None,
@@ -2947,8 +2975,10 @@ fn owner_exec_hands_active_inventory_to_live_clone_vm_sharer() {
 #[test]
 fn shared_process_authority_preserves_the_exact_mm_access_arc() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
-    let cow_armed = Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
+    let cow_armed = Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default())));
     let cow_deferred_publications = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let inherited = MmAccessState::new_unbound(
         carrick_aarch64::Stage1Authority::new(),
@@ -2985,7 +3015,9 @@ fn root_parent_shared_process_interns_by_exact_kernel_mm_without_parent_row() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
     let directory = Arc::new(HvpatchCarrierTaskStateDirectory::default());
     let rollbacks = Arc::new(AtomicUsize::new(0));
-    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+        &HVF_INVENTORY_SEAL,
+    )));
     let publish = |task_serial, thread_serial, generation| {
         directory
             .publish(
@@ -3037,7 +3069,9 @@ fn root_parent_shared_process_interns_by_exact_kernel_mm_without_parent_row() {
         mm_root_slot: Some((0x1000_0000, 0x20_0000)),
         mm_root_stage2: parking_lot::Mutex::new(None),
         inventory: parking_lot::Mutex::new(HvpatchTaskInventoryAuthority::SharedProcess {
-            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+            ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                &HVF_INVENTORY_SEAL,
+            ))),
         }),
         kernel_mm: parking_lot::Mutex::new(None),
         cow_armed: None,
@@ -3242,7 +3276,7 @@ fn duplicate_core_key_rejects_different_linux_metadata() {
 #[test]
 fn prepared_task_authority_rejects_half_a_cow_authority() {
     let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let armed = || Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()));
+    let armed = || Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default())));
     let publications = || Arc::new(parking_lot::Mutex::new(Vec::new()));
 
     prepared_task()
@@ -3299,7 +3333,9 @@ fn committed_child_requires_fresh_exact_kernel_cow_binding() {
             test_state(&rollbacks),
             HvpatchPreparedTaskAuthority {
                 inventory: HvpatchTaskInventoryAuthority::SiblingShared {
-                    ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default())),
+                    ledger: Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
+                        &HVF_INVENTORY_SEAL,
+                    ))),
                 },
                 ..prepared_task()
             },

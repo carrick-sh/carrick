@@ -10,7 +10,7 @@ pub(crate) struct PendingExecStage2Cleanup {
     pub(crate) mappings: TaskMappingIndex,
     /// Physical candidates selected at exec publication, bound to the exact
     /// global-owner incarnation observed at that boundary.
-    pub(crate) extents: std::collections::BTreeMap<(u64, usize), InventoryStage2OwnerIdentity>,
+    pub(crate) extents: std::collections::BTreeMap<(u64, usize), HvfStage2Owner>,
     /// Exact alias values visible from the predecessor MM when exec published
     /// its replacement. The root container scope can be reused by the
     /// successor, so a delayed cleanup may remove these values only—not every
@@ -1824,12 +1824,17 @@ impl HvfVmState {
             // The replacement transaction is mandatory. The retirement one is
             // absent exactly when the old mm stays owned by a live sharer, so
             // its absence here is the armed contract, not a missing reservation.
-            let replacement = inventory.replacement_reservation.take().ok_or_else(|| {
-                TrapError::Hypervisor(
-                    "HVPatch exec began without replacement-mm inventory reservation".to_owned(),
-                )
-            })?;
-            Some((inventory.retired_reservation.take(), replacement))
+            let replacement = inventory
+                .hvf_mut()
+                .replacement_reservation
+                .take()
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "HVPatch exec began without replacement-mm inventory reservation"
+                            .to_owned(),
+                    )
+                })?;
+            Some((inventory.hvf_mut().retired_reservation.take(), replacement))
         } else {
             None
         };
@@ -2121,10 +2126,10 @@ impl HvfVmState {
                 .iter()
                 .map(|&(ipa, size)| {
                     let owner = global_frame_host_owner_identity_in(&custody, ipa, size as u64)
-                        .map(|(host_addr, generation)| InventoryStage2OwnerIdentity {
+                        .map(|(host_addr, generation)| hvf_seal(InventoryStage2OwnerIdentity {
                             host_addr,
                             generation,
-                        })
+                        }))
                         .or_else(|| {
                             predecessor_mappings
                                 .iter()
@@ -2220,7 +2225,8 @@ impl HvfVmState {
         let protections = carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
             MemoryProtections::default(),
         ));
-        let cow_armed = std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()));
+        let cow_armed =
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default())));
         let cow_deferred_publications = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         self.mm_access = MmAccessState::new(
             carrick_aarch64::Stage1Authority::new_with_manager(exec_page_tables),
@@ -2442,7 +2448,7 @@ impl HvfVmState {
             } else {
                 Some(replacement_commit)
             };
-            self.frame_inventory.lock().exec_commits =
+            self.frame_inventory.lock().hvf_mut().exec_commits =
                 Some((retired_commit, fallback_replacement_commit));
         }
         emit_replace_stage(

@@ -1371,10 +1371,10 @@ impl HvfTaskState {
                 inherited_mapping: None,
                 backing: inventory_backing,
                 stage2_lease: (physical_ipa, physical_size as u64),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: physical_host_addr as usize,
                     generation: 0,
-                },
+                }),
                 fork_frame_receipt_kind: None,
             });
         }
@@ -1805,20 +1805,26 @@ impl HvfTaskState {
         let stage_started = std::time::Instant::now();
         let frame_inventory = {
             let mut parent_inventory = self.frame_inventory.lock();
-            let reservation = parent_inventory.process_reservation.take();
-            let mut child =
-                HvpatchFrameInventory::with_frames(std::sync::Arc::clone(&parent_inventory.frames));
-            child.process_reservation = reservation;
+            let reservation = parent_inventory.hvf_mut().process_reservation.take();
+            let mut child = HvpatchFrameInventory::with_frames(
+                &HVF_INVENTORY_SEAL,
+                std::sync::Arc::clone(&parent_inventory.frames),
+            );
+            child.hvf_mut().process_reservation = reservation;
             std::sync::Arc::new(parking_lot::Mutex::new(child))
         };
         let mut child_cow_armed = self.cow_armed.lock().clone();
-        child_cow_armed.arm(cow_ranges);
+        child_cow_armed.hvf_mut().arm(cow_ranges);
         disarm_projected_fork_omissions(
-            &mut child_cow_armed,
+            &mut child_cow_armed.hvf_mut(),
             request.shares_mm(),
             &projection_ranges,
         )?;
-        disarm_independent_fork_mappings(&mut child_cow_armed, request.shares_mm(), &mappings);
+        disarm_independent_fork_mappings(
+            &mut child_cow_armed.hvf_mut(),
+            request.shares_mm(),
+            &mappings,
+        );
         if let Some(debug_va) = fork_debug_va() {
             let covered = child_cow_armed
                 .ranges

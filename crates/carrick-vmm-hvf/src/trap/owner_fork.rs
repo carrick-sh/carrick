@@ -502,10 +502,10 @@ pub(super) fn project_owner_fork_frames(
                     inherited_mapping: source.map(|entry| entry.mapping),
                     backing,
                     stage2_lease: (record.ipa, record.len as u64),
-                    stage2_owner: InventoryStage2OwnerIdentity {
+                    stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: record.host_addr,
                         generation: owner_generation,
-                    },
+                    }),
                     fork_frame_receipt_kind: None,
                 });
             }
@@ -632,17 +632,18 @@ impl carrick_aarch64::fork::PhysicalForkBuilder<ProcessSpec> for OwnerPhysicalFo
                 inherited_mapping: None,
                 backing,
                 stage2_lease: (owner.physical_ipa, owner.physical_size as u64),
-                stage2_owner: InventoryStage2OwnerIdentity {
+                stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: pointer as usize,
                     generation,
-                },
+                }),
                 fork_frame_receipt_kind: None,
             });
         }
         let frame_inventory = {
             let mut parent = self.inventory.lock();
-            let mut child = HvpatchFrameInventory::with_frames(Arc::clone(&parent.frames));
-            child.process_reservation = parent.process_reservation.take();
+            let mut child =
+                HvpatchFrameInventory::with_frames(&HVF_INVENTORY_SEAL, Arc::clone(&parent.frames));
+            child.hvf_mut().process_reservation = parent.hvf_mut().process_reservation.take();
             Arc::new(parking_lot::Mutex::new(child))
         };
         let plan = ProcessSpecPlan::new(
@@ -656,7 +657,7 @@ impl carrick_aarch64::fork::PhysicalForkBuilder<ProcessSpec> for OwnerPhysicalFo
                 mm_root_slot: (request.root_slot_base, request.root_slot_size),
                 container_root: self.container_root,
                 frame_inventory,
-                cow_armed: Arc::new(parking_lot::Mutex::new(CowArmedRanges::default())),
+                cow_armed: Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default()))),
                 carrier_foreign_mm_transport: self.transport.clone(),
             },
         );
@@ -872,13 +873,13 @@ mod tests {
             },
             stage2_base: ipa,
             stage2_length: len,
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr: pointer,
                 generation,
-            },
+            }),
         };
-        let mut inventory = HvpatchFrameInventory::default();
-        inventory.extents.insert((ipa, len), extent);
+        let mut inventory = HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL);
+        inventory.hvf_mut().extents.insert((ipa, len), extent);
         let inventory = parking_lot::Mutex::new(inventory);
         let physical = ForkPhysicalCustody::new(custody.clone(), Arc::new(|_, _| None));
         let selected = [
@@ -922,20 +923,20 @@ mod tests {
         // the live physical record or to inherit a recycled owner incarnation.
         for corrupt in [0, 1, 2] {
             let mut ledger = inventory.lock();
-            ledger.extents.clear();
+            ledger.hvf_mut().extents.clear();
             let mut stale = extent;
             let key = match corrupt {
                 0 => {
-                    stale.stage2_owner.generation += 1;
+                    stale.stage2_owner.hvf_mut().generation += 1;
                     (ipa, len)
                 }
                 1 => {
-                    stale.stage2_owner.host_addr += 4096;
+                    stale.stage2_owner.hvf_mut().host_addr += 4096;
                     (ipa, len)
                 }
                 _ => (ipa, len + 4096),
             };
-            ledger.extents.insert(key, stale);
+            ledger.hvf_mut().extents.insert(key, stale);
             drop(ledger);
             assert!(
                 project_owner_fork_frames(

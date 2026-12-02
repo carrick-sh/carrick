@@ -724,7 +724,7 @@ mod alias_registry_tests {
                 backing: alias.inventory_backing,
                 stage2_base: alias.physical_ipa,
                 stage2_length: alias.physical_size as u64,
-                stage2_owner: super::InventoryStage2OwnerIdentity::TEST_UNOWNED,
+                stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
         let child_source = super::ThreadMappingDesc::from_alias(alias).unwrap();
@@ -859,7 +859,7 @@ mod alias_registry_tests {
             backing: alias.inventory_backing,
             stage2_base: alias.physical_ipa,
             stage2_length: alias.physical_size as u64,
-            stage2_owner: super::InventoryStage2OwnerIdentity::TEST_UNOWNED,
+            stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
         };
         let inventory = std::collections::BTreeMap::from([(
             (alias.physical_ipa, alias.physical_size as u64),
@@ -1013,7 +1013,7 @@ mod alias_registry_tests {
                 backing: alias.inventory_backing,
                 stage2_base: alias.physical_ipa,
                 stage2_length: alias.physical_size as u64,
-                stage2_owner: super::InventoryStage2OwnerIdentity::TEST_UNOWNED,
+                stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
         assert_eq!(
@@ -1081,7 +1081,7 @@ mod alias_registry_tests {
                 backing: alias.inventory_backing,
                 stage2_base: alias.physical_ipa,
                 stage2_length: alias.physical_size as u64,
-                stage2_owner: super::InventoryStage2OwnerIdentity::TEST_UNOWNED,
+                stage2_owner: super::TEST_UNOWNED_STAGE2_OWNER,
             },
         )]);
         assert_eq!(
@@ -1766,10 +1766,10 @@ mod alias_registry_tests {
             backing: InventoryBackingIdentity::Private(9803),
             stage2_base: physical_ipa,
             stage2_length: physical_len as u64,
-            stage2_owner: super::InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(super::InventoryStage2OwnerIdentity {
                 host_addr: physical_host,
                 generation,
-            },
+            }),
         };
         let parent_inventory = std::collections::BTreeMap::from([(
             (physical_ipa, physical_len as u64),
@@ -2175,10 +2175,10 @@ mod alias_registry_tests {
             &[RetiredStage2Projection {
                 physical_ipa: x,
                 physical_length: 0x4000,
-                owner: InventoryStage2OwnerIdentity {
+                owner: hvf_seal(InventoryStage2OwnerIdentity {
                     host_addr: child_row.physical_host_addr,
                     generation: 1788,
-                },
+                }),
             }],
             |_| true,
         );

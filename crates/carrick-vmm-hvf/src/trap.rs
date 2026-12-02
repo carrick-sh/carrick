@@ -1839,9 +1839,11 @@ impl HvfTaskState {
         let protections = carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
             MemoryProtections::default(),
         ));
-        let frame_inventory =
-            std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
-        let cow_armed = std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()));
+        let frame_inventory = std::sync::Arc::new(parking_lot::Mutex::new(
+            HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL),
+        ));
+        let cow_armed =
+            std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default())));
         let cow_deferred_publications = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let task = Self {
             #[cfg(not(test))]
@@ -1987,6 +1989,7 @@ impl HvfTaskState {
                 self.page_tables_authority(),
                 self.protections.clone(),
                 std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::with_frames(
+                    &HVF_INVENTORY_SEAL,
                     frames,
                 ))),
                 std::sync::Arc::clone(&self.cow_armed),
@@ -2085,9 +2088,11 @@ pub(crate) fn hvpatch_task_state_test_fixture(
     let protections = carrick_guest_mem::UserMemoryAuthority::from_legacy(std::sync::Arc::new(
         MemoryProtections::default(),
     ));
-    let frame_inventory =
-        std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
-    let cow_armed = std::sync::Arc::new(parking_lot::Mutex::new(CowArmedRanges::default()));
+    let frame_inventory = std::sync::Arc::new(parking_lot::Mutex::new(
+        HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL),
+    ));
+    let cow_armed =
+        std::sync::Arc::new(parking_lot::Mutex::new(hvf_seal(CowArmedRanges::default())));
     let cow_deferred_publications = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     HvfTaskState {
         mappings: TaskMappingIndex::from_region(HvfMappedRegion {
@@ -2718,7 +2723,7 @@ struct ProcessInventoryDesc {
     pub(crate) inherited_mapping: Option<carrick_hal::MappingId>,
     pub(crate) backing: InventoryBackingIdentity,
     pub(crate) stage2_lease: (u64, u64),
-    pub(crate) stage2_owner: InventoryStage2OwnerIdentity,
+    pub(crate) stage2_owner: HvfStage2Owner,
     pub(crate) fork_frame_receipt_kind: Option<carrick_observability::probes::HvpatchForkFrameKind>,
 }
 
@@ -2803,7 +2808,7 @@ fn mapped_region_physical_host_addr(mapping: &HvfMappedRegion) -> Option<*mut u8
 fn structural_fork_owner_identity_in(
     custody: &CarrierVmCustody,
     mapping: &ThreadMappingDesc,
-) -> Option<InventoryStage2OwnerIdentity> {
+) -> Option<HvfStage2Owner> {
     authenticated_structural_owner_record_in(
         custody,
         mapping.structural_owner.as_ref()?,
@@ -2813,10 +2818,10 @@ fn structural_fork_owner_identity_in(
         mapping.perms,
         mapping.owner_generation,
     )?;
-    Some(InventoryStage2OwnerIdentity {
+    Some(hvf_seal(InventoryStage2OwnerIdentity {
         host_addr: mapping.physical_host_addr as usize,
         generation: mapping.owner_generation,
-    })
+    }))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2859,10 +2864,11 @@ fn inherited_fork_inventory_extents_indexed(
     let Some(candidates) = index.get(&extent_key) else {
         return Vec::new();
     };
-    let expected_owner = (mapping.owner_generation != 0).then_some(InventoryStage2OwnerIdentity {
-        host_addr: mapping.physical_host_addr as usize,
-        generation: mapping.owner_generation,
-    });
+    let expected_owner =
+        (mapping.owner_generation != 0).then_some(hvf_seal(InventoryStage2OwnerIdentity {
+            host_addr: mapping.physical_host_addr as usize,
+            generation: mapping.owner_generation,
+        }));
     let live_owner = if mapping.owner_generation == 0 {
         None
     } else if is_reusable_global_frame_extent(mapping.physical_ipa, mapping.physical_size as u64) {
@@ -2871,9 +2877,11 @@ fn inherited_fork_inventory_extents_indexed(
             mapping.physical_ipa,
             mapping.physical_size as u64,
         )
-        .map(|(host_addr, generation)| InventoryStage2OwnerIdentity {
-            host_addr,
-            generation,
+        .map(|(host_addr, generation)| {
+            hvf_seal(InventoryStage2OwnerIdentity {
+                host_addr,
+                generation,
+            })
         })
     } else {
         structural_fork_owner_identity_in(custody, mapping)
@@ -3062,7 +3070,7 @@ pub struct ProcessSpecPlan {
     mm_root_slot: (u64, u64),
     container_root: ContainerRootToken,
     frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-    cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+    cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
     carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
 }
 
@@ -3075,7 +3083,7 @@ pub(crate) struct ProcessSpecPlanContext {
     pub(crate) mm_root_slot: (u64, u64),
     pub(crate) container_root: ContainerRootToken,
     pub(crate) frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-    pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+    pub(crate) cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
     pub(crate) carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
 }
 
@@ -3123,7 +3131,7 @@ impl ProcessSpecPlan {
             ))
         })?;
         let reservation = reserve(frame_candidates, mapping_candidates, capacity)?;
-        self.frame_inventory.lock().process_reservation = Some(reservation);
+        self.frame_inventory.lock().hvf_mut().process_reservation = Some(reservation);
         Ok(())
     }
 }
@@ -3140,7 +3148,7 @@ pub struct ProcessSpec {
     mm_root_slot: (u64, u64),
     container_root: ContainerRootToken,
     frame_inventory: std::sync::Arc<parking_lot::Mutex<HvpatchFrameInventory>>,
-    cow_armed: std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>,
+    cow_armed: std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>,
     carrier_foreign_mm_transport: std::sync::Arc<CarrierForeignMmTransport>,
 }
 
@@ -3509,7 +3517,7 @@ fn request_carrier_stage2_record_retirements(
             continue;
         };
         let key = (snapshot.ipa, snapshot.len as u64);
-        let authority_retained = frames.authority_retained_stage2.remove(&key);
+        let authority_retained = frames.hvf_mut().authority_retained_stage2.remove(&key);
         if frames.stage2_references.contains_key(&key) || authority_retained {
             // Another MM still names this physical lease, or the Kernel reported
             // a mapping outside the backend population. Consume the one-shot
@@ -3704,7 +3712,7 @@ struct HvpatchPreparedTaskAuthority {
     inventory: HvpatchTaskInventoryAuthority,
     cow_authority: Option<std::sync::Arc<dyn carrick_hal::FrameCowAuthority>>,
     cow_identity: Option<carrick_hal::FrameCowIdentity>,
-    cow_armed: Option<std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>>,
+    cow_armed: Option<std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>>,
     cow_deferred_publications:
         Option<std::sync::Arc<parking_lot::Mutex<Vec<PendingFrameCowPublication>>>>,
     /// Exact MM state inherited by a sibling or CLONE_VM process projection.
@@ -3919,7 +3927,7 @@ impl HvpatchTaskInventoryAuthority {
                 // retirement fail closed instead of silently passing.
                 let mut expected_mappings = {
                     let mut ledger = ledger.lock();
-                    let staged = std::mem::take(&mut ledger.retirement_expected);
+                    let staged = std::mem::take(&mut ledger.hvf_mut().retirement_expected);
                     if staged.is_empty() {
                         ledger
                             .extents
@@ -4209,7 +4217,7 @@ pub(crate) struct HvpatchTaskMmAuthority {
     container_root: ContainerRootToken,
     inventory: parking_lot::Mutex<HvpatchTaskInventoryAuthority>,
     kernel_mm: parking_lot::Mutex<Option<std::num::NonZeroU64>>,
-    cow_armed: Option<std::sync::Arc<parking_lot::Mutex<CowArmedRanges>>>,
+    cow_armed: Option<std::sync::Arc<parking_lot::Mutex<HvfCowArmedRanges>>>,
     cow_deferred_publications:
         Option<std::sync::Arc<parking_lot::Mutex<Vec<PendingFrameCowPublication>>>>,
     /// Lazily installed exact per-MM state. Repeated executor loads and
@@ -6848,6 +6856,7 @@ impl HvfVmState {
         let mut process_reservation = plan
             .frame_inventory
             .lock()
+            .hvf_mut()
             .process_reservation
             .take()
             .ok_or_else(|| {
@@ -6867,7 +6876,7 @@ impl HvfVmState {
                         mapping.gpa,
                         mapping.length,
                     );
-                    InventoryStage2OwnerIdentity {
+                    hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: mapping.stage2_owner.host_addr,
                         // If registered in `global_frame_host_owners()` above, use the authoritative
                         // freshly registered owner generation. If generation is 0, this mapping represents
@@ -6878,14 +6887,14 @@ impl HvfVmState {
                         } else {
                             mapping.stage2_owner.generation
                         },
-                    }
+                    })
                 } else if let Ok(size) = usize::try_from(mapping.length)
                     && let Some(owner) = structural_owners.get(&(mapping.gpa, size))
                 {
-                    InventoryStage2OwnerIdentity {
+                    hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: owner.ptr() as usize,
                         generation: owner.epoch().raw(),
-                    }
+                    })
                 } else {
                     mapping.stage2_owner
                 };
@@ -6967,7 +6976,7 @@ impl HvfVmState {
                     });
                 }
             }
-            inventory.initialized = true;
+            inventory.hvf_mut().initialized = true;
             process_commit = process_reservation.commit(());
         }
         let process_challenge = process_commit.receipt_challenge();
@@ -7281,6 +7290,7 @@ impl HvfVmState {
         let mut process_reservation = plan
             .frame_inventory
             .lock()
+            .hvf_mut()
             .process_reservation
             .take()
             .ok_or_else(|| {
@@ -7375,7 +7385,7 @@ impl HvfVmState {
                         mapping.gpa,
                         mapping.length,
                     );
-                    InventoryStage2OwnerIdentity {
+                    hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: mapping.stage2_owner.host_addr,
                         // If registered in `global_frame_host_owners()` above, use the authoritative
                         // freshly registered owner generation. If generation is 0, this mapping represents
@@ -7386,14 +7396,14 @@ impl HvfVmState {
                         } else {
                             mapping.stage2_owner.generation
                         },
-                    }
+                    })
                 } else if let Ok(size) = usize::try_from(mapping.length)
                     && let Some(owner) = structural_owners.get(&(mapping.gpa, size))
                 {
-                    InventoryStage2OwnerIdentity {
+                    hvf_seal(InventoryStage2OwnerIdentity {
                         host_addr: owner.ptr() as usize,
                         generation: owner.epoch().raw(),
-                    }
+                    })
                 } else {
                     mapping.stage2_owner
                 };
@@ -7467,8 +7477,8 @@ impl HvfVmState {
                     });
                 }
             }
-            inventory.initialized = true;
-            inventory.process_commit = Some(process_reservation.commit(()));
+            inventory.hvf_mut().initialized = true;
+            inventory.hvf_mut().process_commit = Some(process_reservation.commit(()));
         }
         state.pending_fork_frame_receipts = pending_fork_frame_receipts;
         Ok((state, vcpu.into_inner(), mailbox))

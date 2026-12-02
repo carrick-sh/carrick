@@ -654,7 +654,9 @@ fn guest_cow_kernel_grant_refusal_releases_backend_inventory_and_owner() {
         vec![carrick_hal::FrameId::from_kernel_allocation(nz(1))],
         vec![carrick_hal::MappingId::from_kernel_allocation(nz(1))],
     );
-    let inventory = std::sync::Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::default()));
+    let inventory = std::sync::Arc::new(parking_lot::Mutex::new(
+        HvpatchFrameInventory::new_default(&HVF_INVENTORY_SEAL),
+    ));
     let authority =
         std::sync::Arc::new(super::super::task_only_carrier_directory_tests::TestCowAuthority);
     let result = GuestPreparedBacking::prepare(
@@ -674,10 +676,10 @@ fn guest_cow_kernel_grant_refusal_releases_backend_inventory_and_owner() {
             backing: HvfVmState::private_backing_identity(),
             inherited_frame: None,
             stage2_lease: Some((gpa, length)),
-            stage2_owner: InventoryStage2OwnerIdentity {
+            stage2_owner: hvf_seal(InventoryStage2OwnerIdentity {
                 host_addr,
                 generation,
-            },
+            }),
         },
     );
     assert!(matches!(result, Err(ref error) if error.to_string().contains("COW grant inventory")));
@@ -1107,6 +1109,7 @@ fn frame_cow_repoints_only_pages_that_name_the_faulting_frame() {
     // The arm the unmap left behind still covers the replaced pages.
     task.cow_armed
         .lock()
+        .hvf_mut()
         .arm(&[carrick_aarch64::vmm::ForkCowRange {
             va: base,
             len: (64 * PAGE) as usize,
@@ -1117,7 +1120,11 @@ fn frame_cow_repoints_only_pages_that_name_the_faulting_frame() {
 
     let page = |index: u64| base + index * PAGE;
     let repoint = |fault: u64| {
-        let candidate = task.cow_armed.lock().span_for(fault).expect("armed");
+        let candidate = task
+            .cow_armed
+            .lock()
+            .span_for(&HVF_INVENTORY_SEAL, fault)
+            .expect("armed");
         task.live_cow_span(candidate, fault)
     };
     assert_eq!(
