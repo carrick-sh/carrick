@@ -791,6 +791,11 @@ pub enum ParkedContextRead<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadC
 /// incarnation of its [`ZoneRecord`].
 ///
 /// Constructed only by [`ZoneRecord::authenticate_live_incarnation`].
+///
+/// ```compile_fail,E0603
+/// use carrick_sched_core::{LiveRecordIncarnation, RecordRef};
+/// let _forged = LiveRecordIncarnation(RecordRef::PLACEHOLDER);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveRecordIncarnation(RecordRef);
 
