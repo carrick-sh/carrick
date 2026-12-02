@@ -18,7 +18,7 @@ use carrick_core_abi::X86_CPL0_INITIAL_EXTENT_MAX_SIZE;
 #[cfg(test)]
 use carrick_core_abi::{X86_INITIAL_BOOT_HEADER_GPA, X86InitialBootHeader};
 use carrick_el1::memory::reservations::{
-    NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue, X86Cpl0Zone,
+    NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue,
 };
 use carrick_el1_abi::Lifecycle;
 use carrick_el1_abi::{
@@ -1268,10 +1268,11 @@ impl Cpl0Carrier {
         let capabilities = carrick_core_abi::carrier_capabilities::CarrierCapabilities::new(
             carrick_el1_abi::ThreadExecutors::RingScheduled,
             carrick_core_abi::carrier_capabilities::CpuCount::new(
-                std::num::NonZeroU8::new(2).expect("fixed nonzero CPU count"),
+                std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
             ),
             carrick_core_abi::carrier_capabilities::VcpuBudget::new(
-                std::num::NonZeroU32::new(2).expect("fixed nonzero vCPU budget"),
+                std::num::NonZeroU32::new(2)
+                    .ok_or_else(|| fail("carrier vCPU budget is zero"))?,
             ),
             frequency,
         );
