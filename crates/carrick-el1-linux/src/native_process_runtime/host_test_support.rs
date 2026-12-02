@@ -3422,6 +3422,7 @@ fn add_service_sibling<C: ProcessContext + 'static>(
 }
 
 // Prepare a real published birth without entering native registration.
+#[cfg(test)]
 fn prepare_signal_sibling<C: ProcessContext + 'static>(
     fixture: &NativeSignalFixture<C>,
     host_issued: bool,
@@ -3799,6 +3800,7 @@ fn add_signal_sibling<C: ProcessContext + 'static>(
     )
 }
 
+#[cfg(test)]
 fn add_ring_born_exec_sibling<C: ProcessContext + 'static>(
     fixture: &NativeSignalFixture<C>,
 ) -> ExecSibling {
