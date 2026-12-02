@@ -3221,7 +3221,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         core::mem::offset_of!(Self, carrier_capabilities)
     }
 
-    /// Encode a published [`CarrierCapabilitiesSlot`] image through the same
+    /// Encode a published `CarrierCapabilitiesSlot` image through the same
     /// atomic publication protocol used on a mapped zone, for carriers whose
     /// boot-time memory backing is populated by GPA writes.
     pub fn encode_carrier_capabilities_slot(
