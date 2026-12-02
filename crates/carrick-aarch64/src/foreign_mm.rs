@@ -26,11 +26,20 @@ pub use el1_publication::{ForeignEl1Publisher, ForeignEl1Target, ForeignStage1Se
 /// Carrier brand for foreign-MM values, proofs, receipts, and core state.
 ///
 /// Each carrier defines its own brand type and a crate-private, non-`Default`
-/// [`Self::Seal`] type. Constructors and mutators on the branded types in this
-/// module demand `&B::Seal`, so no external crate can mint or mutate a
-/// carrier's foreign-MM values, even through a generic helper where type
-/// inference selects the carrier's brand.
-pub trait ForeignMmBrand: Copy + fmt::Debug + Eq + core::hash::Hash {
+/// [`Self::Seal`] type. Constructors, mutators, and authority accessors on the
+/// branded types in this module demand `&B::Seal`, so no external crate can
+/// mint or mutate a carrier's foreign-MM values, even through a generic helper
+/// where type inference selects the carrier's brand.
+///
+/// # Safety
+/// - [`Self::Seal`] must be unforgeable outside the owning carrier crate (e.g.,
+///   a type with private fields, no public constructors, and no [`Default`]
+///   implementation).
+/// - The owning carrier must only mint [`MmRootRetirementProof<Self>`] after
+///   exact stage-2 terminal custody (including every pin) has completed for the
+///   reported `(base, size)` root slot, fulfilling the safety contract of
+///   [`carrick_core::mm::retirement::TerminalRootProof`].
+pub unsafe trait ForeignMmBrand: Copy + fmt::Debug + Eq + core::hash::Hash {
     /// Unforgeable carrier seal required to construct or mutate branded values.
     type Seal;
 }
@@ -72,7 +81,8 @@ pub trait ForeignMmBrand: Copy + fmt::Debug + Eq + core::hash::Hash {
 ///     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 ///     pub enum Brand {}
 ///     pub struct Seal(());
-///     impl ForeignMmBrand for Brand {
+///     // SAFETY: `Seal` is private to `carrier` and non-`Default`.
+///     unsafe impl ForeignMmBrand for Brand {
 ///         type Seal = Seal;
 ///     }
 ///     pub fn accept(_: CarrierForeignMmBinding<Brand>) {}
@@ -442,7 +452,8 @@ impl<B: ForeignMmBrand> carrick_hal::ForeignMmSnapshot for CarrierForeignMmSnaps
 ///     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 ///     pub enum Brand {}
 ///     pub struct Seal(());
-///     impl ForeignMmBrand for Brand {
+///     // SAFETY: `Seal` is private to `carrier` and non-`Default`.
+///     unsafe impl ForeignMmBrand for Brand {
 ///         type Seal = Seal;
 ///     }
 ///     pub fn accept(_: MmRootRetirementProof<Brand>) {}
@@ -456,6 +467,24 @@ impl<B: ForeignMmBrand> carrick_hal::ForeignMmSnapshot for CarrierForeignMmSnaps
 /// }
 /// fn run() {
 ///     carrier::accept(forge());
+/// }
+/// ```
+///
+/// Safe code in an external crate cannot define its own brand and mint a
+/// [`carrick_core::mm::retirement::TerminalRootProof`] without writing
+/// `unsafe`:
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::foreign_mm::{ForeignMmBrand, MmRootRetirementProof};
+/// use carrick_core::mm::retirement::TerminalRootProof;
+/// #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// enum ForgedBrand {}
+/// struct ForgedSeal;
+/// impl ForeignMmBrand for ForgedBrand {
+///     type Seal = ForgedSeal;
+/// }
+/// fn forge() -> impl TerminalRootProof {
+///     MmRootRetirementProof::<ForgedBrand>::mint(&ForgedSeal, (0x1000, 0x2000))
 /// }
 /// ```
 pub struct MmRootRetirementProof<B: ForeignMmBrand> {
@@ -492,7 +521,10 @@ impl<B: ForeignMmBrand> MmRootRetirementProof<B> {
     }
 }
 
-// SAFETY: this sealed proof is minted only after exact stage-2 terminal custody.
+// SAFETY: `ForeignMmBrand` is an `unsafe trait` whose safety contract requires
+// `B::Seal` to be unforgeable outside the owning carrier crate and requires the
+// carrier to mint `MmRootRetirementProof<B>` only after exact stage-2 terminal
+// custody (including every pin) for `root_slot` has completed.
 unsafe impl<B: ForeignMmBrand> carrick_core::mm::retirement::TerminalRootProof
     for MmRootRetirementProof<B>
 {
@@ -1181,6 +1213,24 @@ pub fn live_snapshot_matches<B: ForeignMmBrand>(
 ///     let _ = core.identity.write();
 /// }
 /// ```
+///
+/// Authority-deriving reads also require `&B::Seal`:
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::foreign_mm::{ForeignMmBrand, MmAccessCore};
+/// fn leak_stage1<B: ForeignMmBrand>(core: &MmAccessCore<B>) -> carrick_aarch64::Stage1Authority {
+///     core.page_tables_authority()
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::foreign_mm::{ForeignMmBrand, MmAccessCore};
+/// fn leak_protections<B: ForeignMmBrand>(
+///     core: &MmAccessCore<B>,
+/// ) -> &carrick_guest_mem::UserMemoryAuthority {
+///     core.protections()
+/// }
+/// ```
 pub struct MmAccessCore<B: ForeignMmBrand> {
     deferred_anonymous: RwLock<
         Option<(
@@ -1245,13 +1295,13 @@ impl<B: ForeignMmBrand> MmAccessCore<B> {
         carrick_el1_abi::descriptor_txn_slots_host()
     }
 
-    /// Clone of this MM's live stage-1 authority handle.
-    pub fn page_tables_authority(&self) -> crate::Stage1Authority {
+    /// Carrier-sealed clone of this MM's live stage-1 authority handle.
+    pub fn page_tables_authority(&self, _seal: &B::Seal) -> crate::Stage1Authority {
         self.page_tables.read().clone()
     }
 
-    /// This MM's user-memory protection authority.
-    pub fn protections(&self) -> &carrick_guest_mem::UserMemoryAuthority {
+    /// Carrier-sealed access to this MM's user-memory protection authority.
+    pub fn protections(&self, _seal: &B::Seal) -> &carrick_guest_mem::UserMemoryAuthority {
         &self.protections
     }
 
@@ -1462,7 +1512,7 @@ impl<B: ForeignMmBrand> MmAccessCore<B> {
             ));
         }
         if !self
-            .page_tables_authority()
+            .page_tables_authority(_seal)
             .shares_exact_authority(authority)
         {
             return Err(TrapError::Hypervisor(
@@ -1494,23 +1544,24 @@ impl<B: ForeignMmBrand> MmAccessCore<B> {
     }
 
     /// Replace this MM's stage-1 authority, adopting an unshared predecessor
-    /// and rebinding the live resolver if installed. Returns `(previous, promoted)`.
+    /// and rebinding the live resolver if installed. Returns
+    /// `(previous, promoted_if_resolver_present)`, where `Some(promoted)`
+    /// indicates a live resolver was installed at bind time and whether it
+    /// completed a deferred guest-lane promotion.
     pub fn bind_page_tables_authority(
         &self,
         _seal: &B::Seal,
         page_tables: crate::Stage1Authority,
-    ) -> (crate::Stage1Authority, bool) {
+    ) -> (crate::Stage1Authority, Option<bool>) {
         let previous = {
             let mut slot = self.page_tables.write();
             std::mem::replace(&mut *slot, page_tables.clone())
         };
         page_tables.adopt_unshared_predecessor(&previous);
-        let promoted = if let Some(ref resolver) = *self.live_resolver.read() {
+        let promoted = self.live_resolver.read().as_ref().map(|resolver| {
             // SAFETY: `resolver` was authenticated when stored in `self.live_resolver`.
             unsafe { self.bind_backing(&page_tables, Arc::clone(resolver)) }
-        } else {
-            false
-        };
+        });
         (previous, promoted)
     }
 
@@ -1592,7 +1643,8 @@ mod tests {
     struct TestSeal(());
     const TEST_SEAL: TestSeal = TestSeal(());
 
-    impl ForeignMmBrand for TestBrand {
+    // SAFETY: unit-test-only brand; `TestSeal` is private to this test module.
+    unsafe impl ForeignMmBrand for TestBrand {
         type Seal = TestSeal;
     }
 
