@@ -2561,6 +2561,18 @@ fn soft_cpu_store_after_shared_read_only_alias_upgrade_lands() {
     );
 }
 
+/// #3305: a caught store fault on a host alias must reach the guest handler
+/// with SEGV_ACCERR and the guest fault address, then resume normally.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_caught_sigsegv_on_shared_alias_runs_handler() {
+    run_alias_fixture(
+        "shared-downgrade",
+        "shared-downgrade placed=hint signo=11 code=2 at_target=1 value=17\n",
+        false,
+    );
+}
+
 /// One #3299 witness per shared shape of `tests/fixtures/read_only_alias.rs`
 /// (host aliases on the soft root). Its private high-hint shapes are served
 /// by the ring's external reservation, which the soft carrier cannot back
