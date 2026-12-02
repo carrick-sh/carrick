@@ -1047,18 +1047,25 @@ pub fn owner_wait_cancellation(context: &KernelContext) -> Option<OwnerWaitCance
         && context.exact_thread_is_live()
     {
         // The host bridge wakes subscriptions before native ingress can run.
-        // Authenticate only this exact native recipient; a membership scan in
-        // every callback would make one nonfatal wake quadratic. Claim only
-        // SIGKILL, retaining delivery for native ingress.
+        // Ingress may also have drained it into this thread's native pending
+        // projection before a wait enrolls. Either state owns the same kill
+        // cancellation; leave delivery with native ingress in both cases.
         let bridge = context.kernel().host_signal();
         let kill = SigSet::EMPTY.with(crate::linux_abi::LINUX_SIGKILL);
-        #[cfg(test)]
-        context
-            .kernel()
-            .native_owner_waits
-            .bridge_claims
-            .fetch_add(1, Ordering::Relaxed);
-        if bridge.claim_pending_in_for(context.thread().registry_id().raw(), kill) {
+        let projected_kill = SigSet::from_raw(context.thread().control_slot().pending().load().0)
+            .contains(crate::linux_abi::LINUX_SIGKILL);
+        let bridge_kill = if projected_kill {
+            false
+        } else {
+            #[cfg(test)]
+            context
+                .kernel()
+                .native_owner_waits
+                .bridge_claims
+                .fetch_add(1, Ordering::Relaxed);
+            bridge.claim_pending_in_for(context.thread().registry_id().raw(), kill)
+        };
+        if projected_kill || bridge_kill {
             let publication = exit
                 .cancellation_authority()
                 .request(ProcessCancellation::FatalSignal);
