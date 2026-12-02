@@ -8,4 +8,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-carrick-syscall-abi = { path = "../carrick-syscall-abi" }
+carrick-guest-arch = { path = "../carrick-guest-arch" }

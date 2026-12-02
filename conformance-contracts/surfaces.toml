@@ -643,6 +643,7 @@ surfaces = [
   { path = "crates/carrick-fd-core/src/tests.rs", contract = "kernel.fork.filetable" },
   { path = "crates/carrick-guest-arch/src/carrier_capabilities.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-guest-arch/src/lib.rs", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-guest-arch/src/lib.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-guest-arch/src/lib.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-guest-mem/src/deferred_anonymous.rs", contract = "kernel.mm.private-file-fixed-replacement" },
   { path = "crates/carrick-guest-mem/src/lib.rs", contract = "kernel.mm.private-file-fixed-replacement" },
@@ -918,6 +919,7 @@ surfaces = [
   { path = "crates/carrick-kernel/src/kernel/continuation/output.rs", contract = "kernel.fs.directory-copyout" },
   { path = "crates/carrick-kernel/src/kernel/continuation/output.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-kernel/src/kernel/continuation/readiness.rs", contract = "kernel.copyout.owner-refusal" },
+  { path = "crates/carrick-kernel/src/kernel/continuation/readiness.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-kernel/src/kernel/continuation/readiness.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-kernel/src/kernel/continuation/tests.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-kernel/src/kernel/continuation/tests.rs", contract = "kernel.memory.owner-wait" },
@@ -1497,6 +1499,7 @@ surfaces = [
   { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "core.entry.completion" },
   # Canonical signal records and architecture frames retain the shared delivery owner.
   { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "kernel.el1.arm-ring-first-crossing" },
+  { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "kernel.native.host-file-venue" },
   { path = "crates/carrick-syscall-abi/src/lib.rs", contract = "kernel.time.native-routing" },

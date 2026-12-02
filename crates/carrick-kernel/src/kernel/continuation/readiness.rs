@@ -528,7 +528,15 @@ impl SignalReadinessProbe {
             return owner_wait_cancellation(&context).map(ContinuationEvent::OwnerCancelled);
         }
         if context.thread().control_slot().native_signal_owner() {
+            let slot = context.thread().control_slot();
+            // Guest ingress can move a host signal out of the bridge before a
+            // forwarded call enrolls its wait. The native pending projection
+            // is then the authority that can wake this exact thread.
+            let projected = SigSet::from_raw(slot.pending().load().0);
             if self.family.is_kill_only_wait() {
+                if projected.contains(crate::linux_abi::LINUX_SIGKILL) {
+                    return Some(ContinuationEvent::Signal);
+                }
                 return self
                     .host_signal
                     .claim_pending_in_for(
@@ -542,7 +550,6 @@ impl SignalReadinessProbe {
             // readiness sample may wake the continuation, but importing it
             // into a carrier ReservedSignal would create a second consumer
             // and leave the native producer with no event to publish.
-            let slot = context.thread().control_slot();
             let persistent = SigSet::from_raw(slot.blocked().0);
             let non_interrupting = SigSet::from_raw(slot.non_interrupting().0);
             let blocked = match self.temporary.unwrap_or(WaitSigMask::NONE) {
@@ -550,6 +557,9 @@ impl SignalReadinessProbe {
                 WaitSigMask::Replace(mask) => mask,
             }
             .union(non_interrupting);
+            if !projected.difference(blocked).is_empty() {
+                return Some(ContinuationEvent::Signal);
+            }
             return self
                 .host_signal
                 .claim_unblocked_pending_for(
