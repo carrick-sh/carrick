@@ -1415,7 +1415,7 @@ fn load_platform_closure(
             line.split('#')
                 .next()
                 .unwrap_or("")
-                .split_whitespace()
+                .split(|ch: char| !ch.is_ascii_alphabetic())
                 .any(|token| matches!(token, "exec" | "exit" | "return" | "break" | "continue"))
         }) {
             return Err(TestLanesError::Check(
@@ -2981,6 +2981,27 @@ docker = "pending oracle"
             &mut Vec::new(),
         )
         .expect_err("an exec nonserial pass prevents the serial pass from running");
+        assert!(err.to_string().contains("shell terminal command"), "{err}");
+
+        std::fs::write(
+            root.join("justfile"),
+            covered_justfile.replace(
+                "cargo test $pkgs --lib --bins",
+                "cargo test $pkgs --lib --bins -- --skip serial_host\n    exit;\n    cargo test $pkgs --lib --bins serial_host",
+            ),
+        )
+        .unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut Vec::new(),
+        )
+        .expect_err("exit punctuation still prevents the serial pass");
         assert!(err.to_string().contains("shell terminal command"), "{err}");
 
         std::fs::write(
