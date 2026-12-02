@@ -163,6 +163,48 @@ fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
     });
 }
 
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
+fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
+    in_fresh_process(
+        "trap_engine_hvf_exec_restamps_carrier_before_successor_entry",
+        || {
+            let image = probe_image(GETPID_PROBE_CODE, false);
+            let mut loaded = load_on_executor(&image);
+            loaded.engine.set_persistent_vm_lifecycle(false);
+            let facts = |engine: &HvfTrapEngine| {
+                let ptr = engine
+                    .backend()
+                    .host_ptr(
+                        carrick_el1_abi::EL1_ZONE_BASE,
+                        core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+                    )
+                    .expect("retained EL1 zone");
+                // SAFETY: this test owns the stopped VM's aligned EL1 zone.
+                unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+                    .carrier_capabilities()
+                    .expect("carrier facts before guest entry")
+            };
+            let before = facts(&loaded.engine);
+            loaded
+                .engine
+                .execve_into(&image)
+                .expect("replace the EL1 image");
+            assert_eq!(
+                facts(&loaded.engine),
+                before,
+                "exec preserves carrier facts"
+            );
+            let frame = loaded
+                .engine
+                .next_syscall()
+                .expect("successor guest entry")
+                .expect("successor syscall");
+            assert_eq!(frame.number.raw(), SYS_GETPID);
+        },
+    );
+}
+
 // ---- EL1 identity fast path, end to end on a LIVE executor vCPU ----
 //
 // A root from `new_hvf_trap_engine` is STAGED: it holds registers as data and
