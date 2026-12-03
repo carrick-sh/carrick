@@ -50,9 +50,14 @@ fn serial_host_nanosleep_timer_arms_do_not_reenable_apic() {
     if let Ok(kvm) = kvm_ioctls::Kvm::new()
         && !kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer)
     {
-        eprintln!(
-            "KVM lacks TSC-deadline support; this mode-specific cost fixture is inapplicable"
-        );
+        // libtest captures successful test output by default. Write to the
+        // test process' real stderr so the gate receipt records the missing
+        // hardware mode instead of presenting an unexplained green result.
+        const NOTICE: &[u8] =
+            b"INAPPLICABLE: KVM lacks TSC-deadline support; x86 timer cost witness did not run\n";
+        // SAFETY: NOTICE is a static byte slice and stderr is borrowed only
+        // for this one write; a failed write cannot affect guest execution.
+        unsafe { libc::write(libc::STDERR_FILENO, NOTICE.as_ptr().cast(), NOTICE.len()) };
         return;
     }
     if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(120))
