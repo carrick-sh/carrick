@@ -2041,12 +2041,12 @@ mod tests {
 
     /// #3531: a stop the kernel itself queued (thread-directed `SIGSTOP`, or a
     /// process-directed tty `SIGTTIN`) reaches the runner's pre-entry decision
-    /// through the real dispatcher pending queues. Under
-    /// `JobControl::Refused` it must end the run (an error naming the row)
-    /// before the guest is re-entered, never be discarded; ignored signals and
-    /// `SIGCONT` ahead of it are still discarded.
+    /// through the real dispatcher pending queues. Under `JobControl::Refused`
+    /// the decision errors and names the row; ignored signals and `SIGCONT`
+    /// ahead of it are discarded. The full run loop needs a separate witness
+    /// (#3572).
     #[test]
-    fn kernel_queued_stop_ends_the_run_before_reentry_under_refused_job_control() {
+    fn kernel_queued_stop_is_refused_by_soft_preentry_decision() {
         use carrick_guest_arch::carrier_capabilities::JobControl;
 
         for (stop, process_directed) in [

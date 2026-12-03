@@ -7767,13 +7767,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Row 3 at the ARM runtime's forward boundary (HVF and KVM ARM): a
-    /// carrier whose stamped record says `ExecVenue::Refused` (KVM ARM's)
-    /// completes `execve` with counted `ENOSYS` before any image replacement
-    /// begins, and the guest's next call is served as usual. The same call
-    /// under a `NativeSuccessor` record reaches exec's own dispatch.
+    /// Row 3 at the ARM runtime's threaded service boundary: a stamped
+    /// `ExecVenue::Refused` completes `execve` with counted `ENOSYS` before
+    /// image replacement, and a subsequent direct service call still works.
+    /// EL1 ForwardOriginal/ReplayOriginal and guest register return need a
+    /// separate full-path witness (#3572).
     #[test]
-    fn refused_exec_venue_completes_execve_with_counted_enosys_and_the_guest_continues() {
+    fn refused_exec_venue_counts_enosys_at_threaded_service_boundary() {
         // facts: Siblings, 1 CPU, 1 seat. Policies: KVM ARM's (fork native,
         // exec refused, signals/timers/job control served, host COW/file).
         let facts = (1u64 << 16) | (1 << 8) | 1;
@@ -7850,7 +7850,7 @@ pub(crate) mod tests {
             state.retire_syscall().unwrap();
 
             if refused {
-                // The guest continues: its next call is served normally.
+                // A subsequent direct service call is served normally.
                 let getpid = carrick_hal::RawSyscall {
                     current_guest_sp: Some(0x80_000),
                     number: carrick_abi::syscall::nr::GETPID,
@@ -7863,7 +7863,7 @@ pub(crate) mod tests {
                     .expect("getpid service");
                 assert!(
                     matches!(outcome, DispatchOutcome::Returned { value } if value > 0),
-                    "the guest's next call is served: {outcome:?}"
+                    "the subsequent service call is served: {outcome:?}"
                 );
                 state.retire_syscall().unwrap();
             }
