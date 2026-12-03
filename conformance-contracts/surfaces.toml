@@ -1663,6 +1663,7 @@ surfaces = [
   { path = "crates/carrick-vmm-hvf/src/trap/global_frame/grant_ledger.rs", contract = "kernel.mm.native-code-content" },
   { path = "crates/carrick-vmm-hvf/src/trap/global_frame/grant_ledger.rs", contract = "process.native.terminal-child" },
   { path = "crates/carrick-vmm-hvf/src/trap/guest_alias.rs", contract = "kernel.mm.image-page-permissions" },
+  { path = "crates/carrick-vmm-hvf/src/trap/guest_cow.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-vmm-hvf/src/trap/guest_memory.rs", contract = "kernel.mm.backing-maintenance-lookup" },
   { path = "crates/carrick-vmm-hvf/src/trap/guest_memory.rs", contract = "kernel.mm.syscall-code-write" },
   { path = "crates/carrick-vmm-hvf/src/trap/host_writes.rs", contract = "kernel.mm.syscall-code-write" },
