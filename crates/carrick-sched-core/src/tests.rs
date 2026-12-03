@@ -7521,6 +7521,8 @@ fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
     );
     let switched = zone.switch_in_full(SLOT, &passes).unwrap();
     let blocked = zone.running_record(SLOT, record).is_none();
+    assert_eq!(zone.handback_current(SLOT, record), CurrentHandback::Lost);
+    assert_eq!(zone.slot(SLOT).current(), Some(record));
     assert!(zone.unswitch_refused(SLOT, switched, &passes));
     assert!(
         blocked,
@@ -7528,6 +7530,51 @@ fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
     );
 
     let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+    assert_eq!(zone.commit_switch_in(SLOT, switched), Some(result));
+    assert!(zone.running_record(SLOT, record).unwrap().unswitch(&passes));
+    let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
+    assert_eq!(zone.commit_switch_in(SLOT, resumed), None);
+}
+
+#[test]
+fn retained_park_rerun_returns_the_selection_after_a_release() {
+    use crate::object_wait::{ObjectWaitError, ObjectWaitKey};
+
+    let zone = zone();
+    let passes = OwedPasses::new();
+    enter(&zone, SLOT, 0);
+    let record = el1_park(&zone, SLOT, 11, 0x1000, 500);
+    let result = 0xb82e_194f_a73c_c605;
+    let completion = |owned: crate::object_wait::OwnedObjectWakeEffects<'_>| {
+        let _ = owned.into_parts();
+    };
+    assert_eq!(
+        zone.expire_timer(
+            SLOT,
+            500,
+            result,
+            &completion,
+            &passes,
+            &mut WakeEffects::default()
+        ),
+        Ok(true)
+    );
+    let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+
+    let key = ObjectWaitKey::new(1, 1).unwrap();
+    zone.bind_object_wait(key, &HostWait, &completion).unwrap();
+    let guard = zone.object_wait(key, &HostWait, &completion).unwrap();
+    let observed = guard.snapshot();
+    guard
+        .notify_object(SLOT, &mut WakeEffects::default())
+        .unwrap();
+    let (error, switched) = guard
+        .park_retained_rechecked(observed, switched, || true)
+        .unwrap_err();
+    drop(guard);
+
+    assert_eq!(error, ObjectWaitError::Changed);
+    assert!(zone.running_record(SLOT, record).is_none());
     assert_eq!(zone.commit_switch_in(SLOT, switched), Some(result));
     assert!(zone.running_record(SLOT, record).unwrap().unswitch(&passes));
     let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
