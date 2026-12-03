@@ -1,0 +1,53 @@
+schema_version = 1
+id = "kernel.vfs.cow-upper"
+title = "The per-run rootfs is a copy-on-write upper over the immutable image cache"
+guest_surfaces = [
+  "syscall:openat",
+  "syscall:write",
+  "syscall:truncate",
+  "syscall:fchmodat",
+  "syscall:fchownat",
+  "syscall:utimensat",
+  "syscall:setxattr",
+  "syscall:unlinkat",
+  "syscall:mkdirat",
+  "syscall:renameat2",
+  "syscall:linkat",
+  "syscall:getdents64",
+  "syscall:newfstatat",
+  "syscall:statfs",
+  "syscall:mmap",
+]
+semantic_authority = [
+  "Native ARM64 Docker (overlay2) on python:3.12-slim: fixtures/vfs-cow-upper/oracle.json (bless pending)",
+  "man 2 rename (EXDEV), man 2 link, man 2 rmdir (ENOTEMPTY), man 2 open (O_TMPFILE), man 2 statfs",
+  "docs/design/vfs-cow-upper.md semantics table (#3573)",
+]
+fixture = "crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper"
+scale_points = [1]
+rationale = """
+A guest's first write or metadata change to an image file copies that one
+file into the run's private upper; reads of unmodified image files are served
+from the shared, digest-keyed, immutable extraction cache. Unlink and rmdir of
+an image entry leave a whiteout; a directory recreated over one is opaque.
+Startup work is O(1) in image size: no per-run replication of the image tree
+and no per-run teardown of it. Baseline (#3573, x86 KVM, ext4 without
+reflink): one `golang:1.23 go version` made 418k host syscalls, almost all of
+them per-file copy and teardown; the layer must cut that by more than 10x.
+"""
+structural_budgets = []
+
+[bindings]
+vm_free = []
+embed = [
+  "carrick-conformance-next::vfs_cow_upper::case_vfs_cow_upper_semantics",
+]
+docker = [
+  "probe:vfs-cow-upper",
+]
+
+[bindings.unresolved]
+vm_free = "Phase 2 (#3573) adds the VM-free layered-root witnesses for each row through RootFsVfs and the dispatcher, plus a host-backend call budget for copy-up (one copy per first-written file, zero for reads)."
+embed_structural = "The signed embed case is red until the native ARM64 Docker output is blessed; it prints every row that differs from the cached output first."
+docker = "fixtures/vfs-cow-upper/oracle.json holds a native x86_64 Docker (overlay2) diagnostic; native ARM64 bless is director-owned."
+embed_timing = "Startup host-syscall budget: `strace -f -c` of production `carrick run golang:1.23 go version` must fall by more than 10x from the baseline in docs/design/vfs-cow-upper.md; paired interleaved A/B against Docker within 2x for go version and go-archive_tar."
