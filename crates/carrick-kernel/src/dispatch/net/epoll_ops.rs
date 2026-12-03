@@ -2565,7 +2565,7 @@ impl<'a> NetView<'a> {
                         LinuxEpollEvent {
                             events,
                             _pad: 0,
-                            data,
+                            data: carrick_abi::EpollUserData::from_guest(data.raw() as u32 as u64),
                         },
                     )
                 })
