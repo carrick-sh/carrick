@@ -3692,8 +3692,8 @@ fn composed_native_supply_with_prepared(
     let _ = fixture.zone.publish_carrier_capabilities({
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
-            SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+            JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
+            TimerDelivery, VcpuBudget,
         };
         CarrierCapabilities::new(CarrierCapabilitiesInit {
             executors: ThreadExecutors::Siblings,
@@ -3707,8 +3707,6 @@ fn composed_native_supply_with_prepared(
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         })
     });
     let admission = carrick_el1_abi::CowSupplyAdmission::of_zone(fixture.zone)
