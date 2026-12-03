@@ -1459,8 +1459,8 @@ pub fn stage_native_socket_epoll<V: file::MemoryValidator>(
     args: [u64; 6],
     abi: carrick_abi::LinuxGuestAbi,
 ) -> carrick_personality_linux::native_host_file::HostFileStage {
-    use carrick_core_abi::host_file::{HOST_FILE_HEADER_BYTES, HostFileHeader, HostFileOp};
-    use carrick_personality_linux::native_host_file::HostFileStage;
+    use carrick_core_abi::host_file::HOST_FILE_HEADER_BYTES;
+    use carrick_personality_linux::native_host_file::{EpollSocketCtl, HostFileStage};
     let event_bytes = match abi {
         carrick_abi::LinuxGuestAbi::Aarch64 => carrick_syscall_abi::LINUX_AARCH64_EPOLL_EVENT_BYTES,
         carrick_abi::LinuxGuestAbi::X86_64 => carrick_syscall_abi::LINUX_X8664_EPOLL_EVENT_BYTES,
@@ -1490,13 +1490,13 @@ pub fn stage_native_socket_epoll<V: file::MemoryValidator>(
     } else {
         carrick_abi::LinuxEpollEvent::new(0, carrick_abi::EpollUserData::ZERO)
     };
-    let header = HostFileHeader {
-        op: HostFileOp::EpollSocketCtl,
-        table,
-        fd: epoll as i32,
-        flags: decoded.events,
-        args: [op, target as u32 as u64, decoded.data.raw(), 0],
-    };
+    let header = EpollSocketCtl {
+        op,
+        target: target as i32,
+        events: decoded.events,
+        data: decoded.data,
+    }
+    .into_header(table, epoll as i32);
     let mut record = alloc::vec![0; HOST_FILE_HEADER_BYTES].into_boxed_slice();
     carrick_core_abi::host_file::encode(&mut record, header, &[], 0)
         .unwrap_or_else(|_| invalid_completion(NativeInvariant::EntryBinding));

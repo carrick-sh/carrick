@@ -424,13 +424,16 @@ rules:
     languages: [rust]
     severity: ERROR
     patterns:
-      - pattern: |
-          struct $S { ..., data: u64, ... }
+      - pattern-either:
+          - pattern: |
+              struct $S { ..., data: u64, ... }
+          - pattern: |
+              struct $S { ..., data: AtomicU64, ... }
       - metavariable-regex:
           metavariable: $S
           regex: '.*Epoll.*'
     message: |
-      An epoll record's data field must use EpollUserData rather than u64.
+      An epoll record's data field must store EpollUserData through a typed interface.
 
   - id: carrick-no-raw-user-data-in-epoll
     languages: [rust]

@@ -766,16 +766,16 @@ impl LinuxEpollEvent {
         Self {
             events: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             _pad: 0,
-            data: EpollUserData::from_guest(u64::from_le_bytes([
+            data: EpollUserData::from_le_bytes([
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
                 bytes[15],
-            ])),
+            ]),
         }
     }
 
     pub const fn encode_aarch64(self) -> [u8; 16] {
         let ev = self.events.to_le_bytes();
-        let data = self.data.raw().to_le_bytes();
+        let data = self.data.to_le_bytes();
         [
             ev[0], ev[1], ev[2], ev[3], 0, 0, 0, 0, data[0], data[1], data[2], data[3], data[4],
             data[5], data[6], data[7],
@@ -811,15 +811,15 @@ impl LinuxX8664EpollEvent {
     pub fn decode_event(bytes: [u8; 12]) -> LinuxEpollEvent {
         LinuxEpollEvent::new(
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            EpollUserData::from_guest(u64::from_le_bytes([
+            EpollUserData::from_le_bytes([
                 bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
-            ])),
+            ]),
         )
     }
 
     pub const fn encode_event(event: LinuxEpollEvent) -> [u8; 12] {
         let ev = event.events.to_le_bytes();
-        let data = event.data.raw().to_le_bytes();
+        let data = event.data.to_le_bytes();
         [
             ev[0], ev[1], ev[2], ev[3], data[0], data[1], data[2], data[3], data[4], data[5],
             data[6], data[7],
@@ -5491,8 +5491,10 @@ assert_layout!(LinuxCloneArgs, size = 88,
     flags @ 0, child_tid @ 16, parent_tid @ 24,
     stack @ 40, stack_size @ 48, tls @ 56);
 assert_layout!(LinuxIovec, size = 16, iov_base @ 0, iov_len @ 8);
-assert_layout!(LinuxEpollEvent, size = 16, events @ 0, data @ 8);
+assert_layout!(LinuxEpollEvent, size = 16, events @ 0, _pad @ 4, data @ 8);
+const _: () = assert!(core::mem::align_of::<LinuxEpollEvent>() == 1);
 assert_layout!(LinuxX8664EpollEvent, size = 12, events @ 0, data @ 4);
+const _: () = assert!(core::mem::align_of::<LinuxX8664EpollEvent>() == 1);
 assert_layout!(LinuxPollFd, size = 8, fd @ 0, events @ 4, revents @ 6);
 
 // ----- stat (the struct whose 44-vs-128-byte cousins crashed glibc) -----

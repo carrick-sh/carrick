@@ -766,12 +766,16 @@ impl super::SyscallDispatcher {
         table: fd::TableId,
         header: carrick_core_abi::host_file::HostFileHeader,
     ) -> Result<(), LinuxErrno> {
-        let [op, target, data, _] = header.args;
-        let target = fd::Fd(target as i32);
+        let Some(call) =
+            carrick_personality_linux::native_host_file::EpollSocketCtl::from_header(header)
+        else {
+            return Err(LINUX_EINVAL);
+        };
+        let target = fd::Fd(call.target);
         let epfd = fd::Fd(header.fd);
         let report = EpollReport {
-            events: header.flags,
-            data: carrick_abi::EpollUserData::from_guest(data),
+            events: call.events,
+            data: call.data,
             set_word: 0,
         };
         owner
@@ -797,7 +801,7 @@ impl super::SyscallDispatcher {
                             socket: socket.source(),
                             number: target,
                         };
-                        epolls.control(owner, key, socket, file, op, report)
+                        epolls.control(owner, key, socket, file, call.op, report)
                     })
                     .map_err(pin_errno)?
             })
