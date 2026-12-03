@@ -14,3 +14,9 @@ paths:
       # The existing `just lease gate bash -c '...'` deliberately defers
       # expansion to the child shell. Keep the hardware workflow unchanged.
       - 'shellcheck reported issue in this script: SC2016:'
+  .github/workflows/soft-a64-dispatch.yml:
+    ignore:
+      # GitHub's `cache-mode` key (workflow and job level) is newer than
+      # actionlint 1.7.12's schema. Only this unknown key is waived; drop the
+      # waiver once a pinned actionlint knows it.
+      - 'unexpected key "cache-mode" for "(workflow|job)" section'
