@@ -461,6 +461,12 @@ if [ "$pkg" = "carrick-conformance-next" ]; then
         CARGO_TARGET_DIR="$PWD/target/directory-copyout" \
         cargo build --locked --manifest-path "$directory_fixture/Cargo.toml" \
         --target aarch64-unknown-linux-musl --release
+    vfs_cow_fixture="crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper"
+    vfs_cow_source_sha256="$(shasum -a 256 "$vfs_cow_fixture/src/main.rs" | cut -d ' ' -f 1)"
+    CARRICK_VFS_COW_UPPER_SOURCE_SHA256="$vfs_cow_source_sha256" \
+        CARGO_TARGET_DIR="$PWD/target/vfs-cow-upper" \
+        cargo build --locked --manifest-path "$vfs_cow_fixture/Cargo.toml" \
+        --target aarch64-unknown-linux-musl --release
     native_exe_fixture="crates/carrick-conformance-next/tests/fixtures/native-exe-lifecycle"
     native_exe_source_sha256="$(shasum -a 256 "$native_exe_fixture/src/main.rs" | cut -d ' ' -f 1)"
     CARRICK_NATIVE_EXE_SOURCE_SHA256="$native_exe_source_sha256" \
