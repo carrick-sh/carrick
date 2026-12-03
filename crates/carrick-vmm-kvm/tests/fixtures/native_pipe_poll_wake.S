@@ -148,6 +148,15 @@ single_pselect_poller:
     syscall
     test %rax, %rax
     jnz fail_pipe
+#ifdef MULTI_FD_POLL
+    /* Second unready pipe so poll/ppoll watches two zone pipes (nfds = 2). */
+    lea fds2(%rip), %rdi
+    mov $0x80000, %esi
+    mov $293, %eax
+    syscall
+    test %rax, %rax
+    jnz fail_pipe
+#endif
 #ifdef USE_EPOLL
     xor %edi, %edi
     mov $291, %eax                 /* epoll_create1(0) */
@@ -242,6 +251,20 @@ poller:
     test %rax, %rax
     jnz fail_close
 #endif
+#ifdef MULTI_FD_POLL
+    /* pfd[0] = { fds2[0], POLLIN, 0x5a5a } (stays unready),
+     * pfd[1] = { fds[0],  POLLIN, 0x5a5a } (child writes to fds[1]). */
+    mov fds2(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $1, pfd+4(%rip)
+    movw $0x5a5a, pfd+6(%rip)
+    mov fds(%rip), %eax
+    mov %eax, pfd+8(%rip)
+    movw $1, pfd+12(%rip)
+    movw $0x5a5a, pfd+14(%rip)
+    lea pfd(%rip), %rdi
+    mov $2, %esi
+#else
     /* pollfd = { fd: fds[0], events: POLLIN, revents: 0x5a5a } */
     mov fds(%rip), %eax
     mov %eax, pfd(%rip)
@@ -249,6 +272,7 @@ poller:
     movw $0x5a5a, pfd+6(%rip)
     lea pfd(%rip), %rdi
     mov $1, %esi
+#endif
 #ifdef USE_EPOLL
     mov %r13d, %edi
     lea epoll_event(%rip), %rsi
@@ -330,6 +354,17 @@ poller:
     movabs $0x923456789abcdef0, %rdx
     cmpq %rdx, epoll_event+4(%rip)
     jne fail_revents
+#elif defined(MULTI_FD_POLL)
+    movzwl pfd+6(%rip), %eax
+    test %eax, %eax                /* slot 0 (fds2[0]) revents == 0 */
+    jnz fail_revents
+    movzwl pfd+14(%rip), %eax
+#ifdef WAKE_BY_CLOSE
+    cmp $0x10, %eax                /* slot 1 revents == POLLHUP only */
+#else
+    cmp $1, %eax                   /* slot 1 revents == POLLIN only */
+#endif
+    jne fail_revents
 #else
     movzwl pfd+6(%rip), %eax
 #ifdef WAKE_BY_CLOSE
@@ -340,11 +375,24 @@ poller:
     jne fail_revents
 #endif
 #endif
+#ifdef MULTI_FD_POLL
+    mov fds2(%rip), %eax
+    cmp pfd(%rip), %eax
+    jne fail_fields
+    cmpw $1, pfd+4(%rip)
+    jne fail_fields
+    mov fds(%rip), %eax
+    cmp pfd+8(%rip), %eax
+    jne fail_fields
+    cmpw $1, pfd+12(%rip)
+    jne fail_fields
+#else
     mov fds(%rip), %eax
     cmp pfd(%rip), %eax
     jne fail_fields
     cmpw $1, pfd+4(%rip)
     jne fail_fields
+#endif
 #ifdef EPOLL_INPUT_FAULT
     mov %r13d, %edi
     lea epoll_event(%rip), %rsi
@@ -711,7 +759,7 @@ successor_argv: .quad successor, 0
 .balign 4096
 fds: .space 8
 fds2: .space 8
-pfd: .space 8
+pfd: .space 16
 read_set: .space 8
 select_time: .space 16
 reader_pid: .space 4
