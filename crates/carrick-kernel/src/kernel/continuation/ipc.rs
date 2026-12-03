@@ -553,7 +553,7 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
         {
             (0, 0)
         } else if let Some(epoll) = set {
-            let answer = readiness_set::harvest_ready(region, epoll, &HostIpcWait)?;
+            let answer = readiness_set::harvest_ready_for(region, epoll, op.kind, &HostIpcWait)?;
             if answer.is_empty() && pending {
                 return Ok(IpcHostOutcome::Blocked {
                     token,
@@ -565,10 +565,14 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
                 });
             }
             readiness_set::record_answer(region, epoll, &answer, &HostIpcWait)?;
-            let ready = answer
-                .iter()
-                .map(|entry| i64::from(entry.ready.count_ones()))
-                .sum();
+            let ready = if select {
+                answer
+                    .iter()
+                    .map(|entry| i64::from(entry.ready.count_ones()))
+                    .sum()
+            } else {
+                answer.len() as i64
+            };
             (0, ready)
         } else {
             let pin = OfdPin::from_raw(op.pin);
@@ -627,8 +631,9 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
                 .sum();
             op.progress = WriteProgress::new(length);
         } else if set.is_some() {
-            op.result = 0;
-            op.progress = WriteProgress::new(0);
+            let nfds = op.value.0;
+            op.result = ready;
+            op.progress = WriteProgress::new(nfds.saturating_mul(2));
         } else {
             bytes[6..].copy_from_slice(&revents.to_ne_bytes());
             op.value = carrick_el1_abi::ipc::IpcEventValue(u64::from_ne_bytes(bytes));
@@ -637,31 +642,54 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
         }
         region.update_operation(&token, op)?;
     }
-    let poll_output = if select || set.is_some() {
-        None
-    } else {
-        let field = PollReventsOutput::new(
-            GuestVa::new(op.buf.0),
-            i16::from_ne_bytes([bytes[6], bytes[7]]),
-        );
-        let (base, revents) = field.unit().map_err(|_| IpcError::Corrupt)?;
-        Some(WaitCopy::revents(IpcUserVa(base.raw()), *revents))
-    };
-    let mut offset = op.progress.written as usize;
-    let mut window = Vec::new();
     let answer = match set {
-        Some(epoll) if select => readiness_set::recorded_answer(region, epoll, &HostIpcWait)?,
-        Some(_) => Vec::new(),
+        Some(epoll) => readiness_set::recorded_answer(region, epoll, &HostIpcWait)?,
         None => vec![SelectReady {
             fd,
             ready: op.select.ready,
         }],
     };
+    let mut poll_outputs = Vec::new();
+    if !select {
+        if set.is_some() {
+            let nfds = op.value.0 as usize;
+            poll_outputs
+                .try_reserve_exact(nfds)
+                .map_err(|_| IpcError::NoObjects)?;
+            for slot in 0..nfds {
+                let record =
+                    op.buf
+                        .0
+                        .checked_add(
+                            (slot as u64).saturating_mul(core::mem::size_of::<
+                                carrick_abi::LinuxPollFd,
+                            >() as u64),
+                        )
+                        .ok_or(IpcError::Corrupt)?;
+                let revents = answer
+                    .iter()
+                    .find(|entry| entry.fd == slot as i32)
+                    .map_or(0, |entry| entry.ready);
+                let field = PollReventsOutput::new(GuestVa::new(record), revents);
+                let (base, revents) = field.unit().map_err(|_| IpcError::Corrupt)?;
+                poll_outputs.push(WaitCopy::revents(IpcUserVa(base.raw()), *revents));
+            }
+        } else {
+            let field = PollReventsOutput::new(
+                GuestVa::new(op.buf.0),
+                i16::from_ne_bytes([bytes[6], bytes[7]]),
+            );
+            let (base, revents) = field.unit().map_err(|_| IpcError::Corrupt)?;
+            poll_outputs.push(WaitCopy::revents(IpcUserVa(base.raw()), *revents));
+        }
+    }
+    let mut offset = op.progress.written as usize;
+    let mut window = Vec::new();
     let select_output = select
         .then(|| select_copies(op.select, op.buf, op.park_seq, &answer, op.result))
         .into_iter()
         .flatten();
-    for copy in select_output.chain(poll_output) {
+    for copy in select_output.chain(poll_outputs) {
         if offset >= copy.len {
             offset -= copy.len;
             continue;

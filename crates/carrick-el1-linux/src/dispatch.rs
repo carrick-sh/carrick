@@ -3903,6 +3903,18 @@ fn complete_ring_poll_output<'p, C: carrick_core_abi::EntryContext>(
             SyscallResult::new(result),
             diagnostic,
         ),
+        ipc::PollOutput::PollArray {
+            address,
+            revents,
+            result,
+        } => complete_poll_revents(
+            process,
+            task,
+            carrick_guest_arch::UserVa::new(address.0),
+            &revents,
+            SyscallResult::new(result),
+            diagnostic,
+        ),
         ipc::PollOutput::Select { spans, result } => {
             if spans.is_empty() {
                 return FamilyCompletion::Complete(result);
@@ -3924,11 +3936,29 @@ fn complete_poll_array<'p, C: carrick_core_abi::EntryContext>(
     result: SyscallResult,
     diagnostic: (&Counters, carrick_syscall_abi::CanonicalNr, [u64; 6], u64),
 ) -> FamilyCompletion {
-    let mut fields = alloc::vec::Vec::new();
-    if fields.try_reserve_exact(pollfds.len()).is_err() {
+    let mut revents = alloc::vec::Vec::new();
+    if revents.try_reserve_exact(pollfds.len()).is_err() {
         return FamilyCompletion::Complete(carrick_syscall_abi::LINUX_ENOMEM.guest_retval());
     }
-    for (index, pollfd) in pollfds.iter().enumerate() {
+    for pollfd in pollfds {
+        revents.push(pollfd.revents);
+    }
+    complete_poll_revents(process, task, address, &revents, result, diagnostic)
+}
+
+fn complete_poll_revents<'p, C: carrick_core_abi::EntryContext>(
+    process: Option<&mut (dyn lifecycle::ProcessNative<'_, C> + 'p)>,
+    task: &CurrentTask,
+    address: carrick_guest_arch::UserVa,
+    revents: &[i16],
+    result: SyscallResult,
+    diagnostic: (&Counters, carrick_syscall_abi::CanonicalNr, [u64; 6], u64),
+) -> FamilyCompletion {
+    let mut fields = alloc::vec::Vec::new();
+    if fields.try_reserve_exact(revents.len()).is_err() {
+        return FamilyCompletion::Complete(carrick_syscall_abi::LINUX_ENOMEM.guest_retval());
+    }
+    for (index, &entry_revents) in revents.iter().enumerate() {
         let Some(record) = index
             .checked_mul(core::mem::size_of::<carrick_syscall_abi::LinuxPollFd>())
             .and_then(|offset| address.raw().checked_add(offset as u64))
@@ -3937,7 +3967,7 @@ fn complete_poll_array<'p, C: carrick_core_abi::EntryContext>(
         };
         fields.push(carrick_syscall_abi::PollReventsOutput::new(
             carrick_guest_arch::GuestVa::new(record),
-            pollfd.revents,
+            entry_revents,
         ));
     }
     if let Some(process) = process {
@@ -3952,7 +3982,7 @@ fn complete_poll_array<'p, C: carrick_core_abi::EntryContext>(
                     pc: diagnostic.3,
                     address,
                     len: carrick_guest_arch::GuestLen::new(
-                        (pollfds.len() * core::mem::size_of::<carrick_syscall_abi::LinuxPollFd>())
+                        (revents.len() * core::mem::size_of::<carrick_syscall_abi::LinuxPollFd>())
                             as u64,
                     ),
                     argument: Some(0),

@@ -7026,6 +7026,16 @@ fn zone_pipe_poll_blocks_until_peer_write_and_preserves_pollfd() {
 }
 
 #[test]
+fn zone_pipe_poll_multi_fd_blocks_until_second_pipe_write() {
+    zone_pipe_poll_wake(&["-DUSE_POLL", "-DMULTI_FD_POLL"]);
+}
+
+#[test]
+fn zone_pipe_ppoll_multi_fd_blocks_until_second_pipe_write() {
+    zone_pipe_poll_wake(&["-DMULTI_FD_POLL"]);
+}
+
+#[test]
 fn zone_pipe_ppoll_blocks_until_last_writer_closes() {
     zone_pipe_poll_wake(&["-DWAKE_BY_CLOSE"]);
 }

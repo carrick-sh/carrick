@@ -723,6 +723,11 @@ pub(crate) enum PollOutput {
         pollfd: crate::file_table::PollFd,
         result: i64,
     },
+    PollArray {
+        address: IpcUserVa,
+        revents: alloc::vec::Vec<i16>,
+        result: i64,
+    },
     Select {
         spans: alloc::vec::Vec<(carrick_guest_arch::UserVa, alloc::vec::Vec<u8>)>,
         result: i64,
@@ -1048,6 +1053,35 @@ fn read_ppoll_sigmask(
     Ok(Some(u64::from_ne_bytes(set)))
 }
 
+fn read_poll_entries(
+    nfds: usize,
+    limit: usize,
+    fds_va: u64,
+    user: &mut impl UserCopy,
+) -> Result<alloc::vec::Vec<crate::file_table::PollFd>, carrick_syscall_abi::LinuxErrno> {
+    use crate::file_table::PollFd;
+    use carrick_syscall_abi::{LINUX_EFAULT, LINUX_EINVAL, LINUX_ENOMEM};
+
+    if nfds > limit {
+        return Err(LINUX_EINVAL);
+    }
+    let mut pollfds = alloc::vec::Vec::new();
+    if nfds == 0 {
+        return Ok(pollfds);
+    }
+    pollfds.try_reserve_exact(nfds).map_err(|_| LINUX_ENOMEM)?;
+    pollfds.resize(nfds, PollFd::default());
+    let byte_len = nfds
+        .checked_mul(core::mem::size_of::<PollFd>())
+        .ok_or(LINUX_EINVAL)?;
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(pollfds.as_mut_ptr().cast::<u8>(), byte_len) };
+    if !user.copy_in(bytes, fds_va) {
+        return Err(LINUX_EFAULT);
+    }
+    Ok(pollfds)
+}
+
 fn select_input_error(
     frame: &mut impl GuestDispatchFrame,
     user: &impl UserCopy,
@@ -1122,15 +1156,10 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
         }
         (argument_word(frame, 4), layout.timeval, 0)
     } else {
-        let nfds = argument_word(frame, 1);
-        let mask_arg = match timeout_kind {
-            PollTimeoutKind::Timespec => argument_word(frame, 3),
-            PollTimeoutKind::Milliseconds => 0,
-        };
-        if !frame.may_serve_poll() || (nfds != 0 && (nfds != 1 || mask_arg != 0)) {
+        if !frame.may_serve_poll() {
             return IpcServed::Forward;
         }
-        (argument_word(frame, 2), false, nfds)
+        (argument_word(frame, 2), false, argument_word(frame, 1))
     };
     let syscall_nr = frame.native_number().raw() as u32;
     let kind = if select.is_some() {
@@ -1214,6 +1243,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                     sched,
                     frame,
                     venue,
+                    table,
                     user,
                     output,
                     keep_sigmask,
@@ -1270,11 +1300,26 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                 return poll_result(frame, result);
             }
             if select.is_none() {
-                if poll_nfds == 0 {
+                let Ok(limit) = authority.limit(table) else {
+                    return IpcServed::Forward;
+                };
+                let Ok(nfds) = usize::try_from(poll_nfds) else {
+                    return poll_result(frame, LINUX_EINVAL.guest_retval());
+                };
+                let pollfds = match read_poll_entries(nfds, limit, arg0, user) {
+                    Ok(pollfds) => pollfds,
+                    Err(errno) => return select_input_error(frame, user, errno),
+                };
+                let single_zone = pollfds.len() == 1
+                    && pollfds[0].fd >= 0
+                    && !one_host_descriptor(region, table, pollfds[0].fd, frame);
+                if single_zone {
+                    pollfd = pollfds[0];
+                } else {
                     let call = readiness_set::SetCall {
                         kind,
                         layout: IpcSelectOutput::EMPTY,
-                        sets: alloc::vec::Vec::new(),
+                        input: readiness_set::SetInput::Poll(pollfds),
                         timeout: IpcUserVa(0),
                         deadline,
                         sigmask: None,
@@ -1290,12 +1335,6 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         table,
                         call,
                     );
-                }
-                let bytes = unsafe {
-                    core::slice::from_raw_parts_mut((&raw mut pollfd).cast::<u8>(), POLLFD_BYTES)
-                };
-                if !user.copy_in(bytes, arg0) {
-                    return IpcServed::Forward;
                 }
             } else if let Some(layout) = &mut select {
                 let Ok(capacity) = authority.backing_capacity(table) else {
@@ -1322,7 +1361,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                     let call = readiness_set::SetCall {
                         kind,
                         layout: *layout,
-                        sets,
+                        input: readiness_set::SetInput::Select(sets),
                         timeout: IpcUserVa(timeout_arg),
                         deadline,
                         sigmask: None,
@@ -1342,12 +1381,6 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             }
             (pollfd, deadline, None)
         } else {
-            let bytes = unsafe {
-                core::slice::from_raw_parts_mut((&raw mut pollfd).cast::<u8>(), POLLFD_BYTES)
-            };
-            if select.is_none() && poll_nfds != 0 && !user.copy_in(bytes, arg0) {
-                return IpcServed::Forward;
-            }
             if let Some(layout) = &select {
                 if !layout.timeval {
                     match read_select_sigmask(argument_word(frame, 5), user) {
@@ -1355,7 +1388,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         Err(errno) => return select_input_error(frame, user, errno),
                     }
                 }
-            } else if poll_nfds == 0 && matches!(timeout_kind, PollTimeoutKind::Timespec) {
+            } else if matches!(timeout_kind, PollTimeoutKind::Timespec) {
                 match read_ppoll_sigmask(argument_word(frame, 3), argument_word(frame, 4), user) {
                     Ok(mask) => sigmask = mask,
                     Err(errno) => return select_input_error(frame, user, errno),
@@ -1386,11 +1419,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                     } else {
                         let mut timeout = [0u8; 16];
                         if !user.copy_in(&mut timeout, timeout_arg) {
-                            return if select.is_some() || poll_nfds == 0 {
-                                select_input_error(frame, user, LINUX_EFAULT)
-                            } else {
-                                IpcServed::Forward
-                            };
+                            return select_input_error(frame, user, LINUX_EFAULT);
                         }
                         let seconds =
                             i64::from_ne_bytes(timeout[..8].try_into().unwrap_or_default());
@@ -1443,7 +1472,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                     let call = readiness_set::SetCall {
                         kind,
                         layout: *layout,
-                        sets,
+                        input: readiness_set::SetInput::Select(sets),
                         timeout: IpcUserVa(timeout_arg),
                         deadline,
                         sigmask: sigmask.take(),
@@ -1460,26 +1489,44 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         call,
                     );
                 }
-            } else if poll_nfds == 0 {
-                let call = readiness_set::SetCall {
-                    kind,
-                    layout: IpcSelectOutput::EMPTY,
-                    sets: alloc::vec::Vec::new(),
-                    timeout: IpcUserVa(0),
-                    deadline,
-                    sigmask: sigmask.take(),
-                    arg0,
+            } else {
+                let Ok(limit) = authority.limit(table) else {
+                    return IpcServed::Forward;
                 };
-                return readiness_set::serve(
-                    sched,
-                    frame,
-                    venue,
-                    user,
-                    output,
-                    keep_sigmask,
-                    table,
-                    call,
-                );
+                let Ok(nfds) = usize::try_from(poll_nfds) else {
+                    return poll_result(frame, LINUX_EINVAL.guest_retval());
+                };
+                let pollfds = match read_poll_entries(nfds, limit, arg0, user) {
+                    Ok(pollfds) => pollfds,
+                    Err(errno) => return select_input_error(frame, user, errno),
+                };
+                let single_zone = pollfds.len() == 1
+                    && sigmask.is_none()
+                    && pollfds[0].fd >= 0
+                    && !one_host_descriptor(region, table, pollfds[0].fd, frame);
+                if single_zone {
+                    pollfd = pollfds[0];
+                } else {
+                    let call = readiness_set::SetCall {
+                        kind,
+                        layout: IpcSelectOutput::EMPTY,
+                        input: readiness_set::SetInput::Poll(pollfds),
+                        timeout: IpcUserVa(0),
+                        deadline,
+                        sigmask: sigmask.take(),
+                        arg0,
+                    };
+                    return readiness_set::serve(
+                        sched,
+                        frame,
+                        venue,
+                        user,
+                        output,
+                        keep_sigmask,
+                        table,
+                        call,
+                    );
+                }
             }
             (pollfd, deadline, None)
         }
@@ -6405,8 +6452,11 @@ mod tests {
         }
         let item = republished.unwrap();
         let mut scans = 0;
-        let mut ready =
-            readiness_set::collect_ready(32, 4, |reports, taken| -> Result<_, IpcError> {
+        let mut ready = readiness_set::collect_ready(
+            32,
+            4,
+            IpcOpKind::SelectWait,
+            |reports, taken| -> Result<_, IpcError> {
                 scans += 1;
                 let harvest = w.region.epoll_harvest(epoll, reports, taken, &HostWait)?;
                 if scans == 1 {
@@ -6422,8 +6472,9 @@ mod tests {
                         .unwrap();
                 }
                 Ok(harvest)
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(scans >= 2, "the 32-report window truncated the first scan");
         ready.sort_by_key(|entry| entry.fd);
         assert_eq!(ready.len(), 40, "one entry per descriptor");
@@ -9159,6 +9210,172 @@ mod tests {
         assert_ne!(
             revents(&fds, 0) & super::super::file_table::LINUX_POLLHUP,
             0
+        );
+    }
+
+    /// #2018 / #3555 (ARM production entry): multi-fd `ppoll` over zone pipes
+    /// parks through the transient-epoll readiness set, wakes when the second
+    /// pipe receives data, and deduplicates > `MAX_MEMBER_ITEMS` dup'd
+    /// descriptors pointing to the same pipe.
+    #[test]
+    fn production_zone_ppoll_multi_fd_parks_and_dedups_dups() {
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(table, BLOCK);
+        let (r2, w2, _) = w.pipe(table, BLOCK);
+        // 5 distinct fds all aliasing r1 (> MAX_MEMBER_ITEMS = 4), plus r2.
+        let mut entries = [PollFd::default(); 6];
+        entries[0] = PollFd {
+            fd: r1,
+            events: LINUX_POLLIN,
+            revents: 0x7777,
+        };
+        for slot in &mut entries[1..5] {
+            let dup = w.host().dup(table, Fd(r1)).expect("dup r1").0;
+            *slot = PollFd {
+                fd: dup,
+                events: LINUX_POLLIN,
+                revents: 0x7777,
+            };
+        }
+        entries[5] = PollFd {
+            fd: r2,
+            events: LINUX_POLLIN,
+            revents: 0x7777,
+        };
+        let fds = GuestUserBuffer::from_values(&entries);
+        let mut frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds.arg();
+        frame.x[1] = entries.len() as u64;
+        frame.x[2] = 0;
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        w.queue(w.a_tid, MM, &frame, A_SVC);
+        let record = w
+            .zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        w.queue(
+            202,
+            MM,
+            &syscall(SYS_READ, r1, 0x30000, 65536, B_SVC),
+            B_SVC,
+        );
+        assert!(matches!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served | CompletionRoute::WithWork
+        ));
+        assert!(
+            w.zone.record(record).has_object_operation(),
+            "multi-fd zone ppoll with 5 dup'd fds must park in ring, never return ENOSYS"
+        );
+        // Write 1 byte to w2 through the production ring write path -> wakes
+        // the transient epoll and our parked multi-fd ppoll with POLLIN.
+        w.mem.map(MM, 0x40000, PAGE);
+        w.mem.write(MM, 0x40000, b"x");
+        w.fork_table(table, 202);
+        let b_ft = file_table_of(202, w.a_tid);
+        let mut write_frame = syscall(SYS_WRITE, w2, 0x40000, 1, B_SVC);
+        w.task.execution.task.store(202, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1202, Ordering::Relaxed);
+        w.task.linux.file_table.store(b_ft, Ordering::Relaxed);
+        let written = w.call(&mut write_frame);
+        assert_eq!(written, RETURNED);
+        assert_eq!(write_frame.x[0], 1);
+        w.zone.clear_current(SLOT);
+        assert!(
+            w.zone
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+                .is_some()
+        );
+        w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds.arg();
+        frame.x[1] = entries.len() as u64;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(frame.x[0], 1, "only r2 should report readiness");
+        for i in 0..5 {
+            assert_eq!(revents(&fds, i), 0, "unready dup slot {i} must be 0");
+        }
+        assert_ne!(
+            revents(&fds, 5) & LINUX_POLLIN,
+            0,
+            "second pipe slot must report POLLIN"
+        );
+        // Now write 1 byte to w1: all 5 dup'd slots must report POLLIN immediately.
+        let mut write_frame = syscall(SYS_WRITE, w1, 0x40000, 1, A_SVC);
+        let written = w.call(&mut write_frame);
+        assert_eq!(written, RETURNED);
+        assert_eq!(write_frame.x[0], 1);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds.arg();
+        frame.x[1] = 5;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(frame.x[0], 5, "all 5 dup'd slots must report POLLIN");
+        for i in 0..5 {
+            assert_ne!(
+                revents(&fds, i) & LINUX_POLLIN,
+                0,
+                "dup slot {i} must report POLLIN"
+            );
+        }
+    }
+
+    /// #3555 (ARM production entry): a single host-backed descriptor (such as
+    /// a loopback TCP socket) in `ppoll` routes through the transient-epoll
+    /// readiness set and stages a `ReadinessSetCtl` record on a native venue.
+    #[test]
+    fn production_zone_ppoll_host_descriptor_stages_readiness_set_ctl() {
+        use carrick_core_abi::host_file::{HostFileOp, HostFileRequestView};
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let token = carrick_el1_abi::ipc::HostResourceToken::new(91).unwrap();
+        let host_fd = w
+            .host()
+            .open(
+                table,
+                Fd(0),
+                Description::new(
+                    IpcBacking::Host(token).encode(),
+                    AccessMode::ReadWrite,
+                    BLOCK,
+                ),
+                false,
+            )
+            .unwrap()
+            .0;
+        let fds = GuestUserBuffer::from_value(PollFd {
+            fd: host_fd,
+            events: LINUX_POLLIN,
+            revents: 0,
+        });
+        let mut frame = zone_ppoll(&fds, None);
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        w.queue(w.a_tid, MM, &frame, A_SVC);
+        let record = w
+            .zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        crate::dispatch::test_ring_record::accept();
+        let _ = dispatch_zone_poll(&mut w, &mut frame);
+        let mut staged = crate::dispatch::test_ring_record::take()
+            .expect("host-backed ppoll must stage ReadinessSetCtl");
+        let view = HostFileRequestView::parse(&mut staged).expect("valid host file record");
+        assert_eq!(view.header().op, HostFileOp::ReadinessSetCtl);
+        assert!(
+            w.zone.record(record).has_object_operation(),
+            "ReadinessSetCtl must retain the PollWait operation for the rerun"
         );
     }
 
