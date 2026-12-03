@@ -10263,3 +10263,15 @@ read_only_alias_kvm_witness!(
     "shared-reserve-read",
     ignore = "x86 root MAP_SHARED|MAP_ANONYMOUS mmap is ENOSYS, see #3176"
 );
+read_only_alias_kvm_witness!(
+    production_caught_sigsegv_private_downgrade_high_page_resumes_after_mprotect,
+    "private-downgrade-resume"
+);
+read_only_alias_kvm_witness!(
+    production_caught_sigsegv_private_prot_none_high_page_reports_accerr_and_resumes,
+    "private-prot-none-resume"
+);
+read_only_alias_kvm_witness!(
+    production_caught_sigsegv_unmapped_high_page_reports_maperr_and_resumes,
+    "private-unmapped-maperr-resume"
+);
