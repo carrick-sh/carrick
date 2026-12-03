@@ -102,26 +102,15 @@ pub fn soft_carrier_capabilities()
     let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
         TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
     })?;
-    use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
-        TimerDelivery, VcpuBudget,
-    };
-    Ok(CarrierCapabilities::new(CarrierCapabilitiesInit {
-        executors: carrick_el1_abi::ThreadExecutors::RootOnly,
-        cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
-        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
-        counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
-        process_fork: ProcessFork::Refused,
-        exec_venue: ExecVenue::Refused,
-        signal_delivery: SignalDelivery::DefaultActionOnly,
-        timer_delivery: TimerDelivery::Refused,
-        job_control: JobControl::Refused,
-        cow_supply: CowSupply::HostOnly,
-        private_file_venue: PrivateFileVenue::HostEager,
-        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-        ring_records: RingRecords::Unrouted,
-    }))
+    use carrick_guest_arch::carrier_capabilities::{CpuCount, VcpuBudget};
+    Ok(carrick_aarch64::el1_carrier_capabilities::<
+        SoftAarch64Vmm<HostBlockRunner>,
+    >(
+        carrick_el1_abi::ThreadExecutors::RootOnly,
+        CpuCount::new(core::num::NonZeroU8::MIN),
+        VcpuBudget::new(core::num::NonZeroU32::MIN),
+        carrick_guest_arch::CounterFrequency::new(frequency),
+    ))
 }
 
 /// Stamp the soft carrier's `CarrierCapabilities` and matching `CNTFRQ_EL0`

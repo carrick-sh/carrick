@@ -100,6 +100,24 @@ pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
     }
 }
 
+/// Build backend `V`'s carrier record from its facts and
+/// `V::IMPLEMENTED_POLICIES`: the policy rows a backend stamps are the
+/// constant its code branches on, never a second list.
+pub const fn el1_carrier_capabilities<V: Aarch64Vmm>(
+    executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors,
+    cpu_count: carrick_guest_arch::carrier_capabilities::CpuCount,
+    vcpu_budget: carrick_guest_arch::carrier_capabilities::VcpuBudget,
+    counter_frequency: carrick_guest_arch::CounterFrequency,
+) -> carrick_guest_arch::carrier_capabilities::CarrierCapabilities {
+    carrick_guest_arch::carrier_capabilities::CarrierCapabilities::from_implemented(
+        executors,
+        cpu_count,
+        vcpu_budget,
+        counter_frequency,
+        V::IMPLEMENTED_POLICIES,
+    )
+}
+
 /// Admit a carrier record against what backend `V` really implements.
 pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
@@ -119,8 +137,8 @@ pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
 pub const AARCH64_DEFAULT_IMPLEMENTED_POLICIES:
     carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
     use carrick_guest_arch::carrier_capabilities::{
-        CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary, PrivateFileVenue,
-        ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+        CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
+        SignalDelivery, TimerDelivery,
     };
     ImplementedPolicies {
         process_fork: ProcessFork::Refused,
@@ -132,8 +150,6 @@ pub const AARCH64_DEFAULT_IMPLEMENTED_POLICIES:
         private_file_venue: PrivateFileVenue::HostEager,
         // The ARM EL1 venue settles owed work only by re-entering the
         // original call (`Forward`); it has no continuation boundary.
-        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-        ring_records: RingRecords::Unrouted,
     }
 };
 

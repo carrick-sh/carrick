@@ -69,28 +69,12 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         .ok_or_else(|| TrapError::Hypervisor("KVM ARM CPU count is zero".into()))?;
     let budget = std::num::NonZeroU32::new(u32::from(cpu_count.get()))
         .ok_or_else(|| TrapError::Hypervisor("KVM ARM vCPU budget is zero".into()))?;
-    let capabilities = {
-        use carrick_guest_arch::carrier_capabilities::{
-            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
-            SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
-        };
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::Siblings,
-            cpu_count: CpuCount::new(cpu_count),
-            vcpu_budget: VcpuBudget::new(budget),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::Refused,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::HostOnly,
-            private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
-        })
-    };
+    let capabilities = carrick_aarch64::el1_carrier_capabilities::<KvmAarch64Vmm>(
+        carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
+        carrick_guest_arch::carrier_capabilities::CpuCount::new(cpu_count),
+        carrick_guest_arch::carrier_capabilities::VcpuBudget::new(budget),
+        carrick_guest_arch::CounterFrequency::new(frequency),
+    );
     publish_carrier_facts(image, &ram, capabilities)?;
     let vmm = KvmAarch64Vmm {
         vm,
@@ -346,8 +330,8 @@ impl Aarch64Vmm for KvmAarch64Vmm {
     // grants are not implemented here.
     const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
         use carrick_guest_arch::carrier_capabilities::{
-            CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary,
-            PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+            CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
+            SignalDelivery, TimerDelivery,
         };
         ImplementedPolicies {
             process_fork: ProcessFork::Native,
@@ -357,8 +341,6 @@ impl Aarch64Vmm for KvmAarch64Vmm {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         }
     };
 

@@ -1358,8 +1358,8 @@ const _: () = {
     assert!(eq_words(
         &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
         &[
-            2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1,
-            2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+            2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+            2, 1, 2, 1, 2
         ],
     ));
     assert!(eq_words(
@@ -7639,13 +7639,13 @@ mod layout_manifest {
                 size_of::<CarrierCapabilities>(),
                 align_of::<CarrierCapabilities>()
             ),
-            (32, 8)
+            (24, 8)
         );
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
-                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
+                1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(
@@ -7671,8 +7671,8 @@ mod layout_manifest {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
-                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
+                1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(
