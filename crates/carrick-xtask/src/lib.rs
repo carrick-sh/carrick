@@ -48,6 +48,7 @@ pub mod signed_phase;
 pub mod signed_receipt;
 #[cfg(feature = "smoke-signed")]
 pub mod smoke_signed;
+pub mod soft_a64_suites;
 mod target_prune;
 pub mod terminal_custody;
 pub mod test_batch;
