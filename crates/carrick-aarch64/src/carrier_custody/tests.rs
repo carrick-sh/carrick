@@ -25,7 +25,7 @@ struct TestVm {
     ledger: std::sync::Arc<Ledger>,
     destroy_status: std::cell::Cell<u32>,
     settle_ok: std::cell::Cell<bool>,
-    events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    events: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 impl TestVm {
@@ -34,24 +34,24 @@ impl TestVm {
             ledger,
             destroy_status: std::cell::Cell::new(0),
             settle_ok: std::cell::Cell::new(true),
-            events: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            events: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
     fn event(&self, event: impl Into<String>) {
-        self.events.borrow_mut().push(event.into());
+        self.events.lock().push(event.into());
     }
 }
 
 struct Released(
     std::sync::Arc<Ledger>,
-    std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 );
 impl Drop for Released {
     fn drop(&mut self) {
         let lifecycle = self.0.lock(&SEAL).lifecycle();
         self.1
-            .borrow_mut()
+            .lock()
             .push(format!("released-dropped:{lifecycle:?}"));
     }
 }
@@ -89,7 +89,7 @@ impl CarrierVmHandle for TestVm {
         Ok((
             Released(
                 std::sync::Arc::clone(&self.ledger),
-                std::rc::Rc::clone(&self.events),
+                std::sync::Arc::clone(&self.events),
             ),
             terminalized,
         ))
@@ -239,7 +239,7 @@ fn creating_target_destroy_terminalizes_the_setup_generation_and_keeps_it_on_fai
     );
     assert!(
         !vm.events
-            .borrow()
+            .lock()
             .iter()
             .any(|event| event == "destroy_begun"),
         "a Creating rollback is not a Live destroy"
@@ -278,7 +278,7 @@ fn committed_destroy_prevents_a_stale_generation_from_mutating_its_successor() {
         Err(CarrierVmCustodyError::StaleGeneration)
     );
     assert!(
-        vm.events.borrow().is_empty(),
+        vm.events.lock().is_empty(),
         "a stale commit must not join, release or prove anything"
     );
     assert_eq!(
@@ -315,7 +315,7 @@ fn commit_destroy_joins_releases_and_proves_before_publishing_vacant() {
     commit_destroy(&SEAL, &vm, generation).expect("commit destroy");
     let destroying = format!("{:?}", CarrierVmLifecycle::Destroying(generation));
     assert_eq!(
-        *vm.events.borrow(),
+        *vm.events.lock(),
         vec![
             format!("join:{destroying}"),
             "release_destroyed".to_owned(),
@@ -359,7 +359,7 @@ fn unsettled_physical_grants_retain_the_exact_destroying_generation() {
     );
     assert!(
         !vm.events
-            .borrow()
+            .lock()
             .iter()
             .any(|event| event.starts_with("vm_released"))
     );
@@ -420,7 +420,7 @@ fn backend_destroy_failure_preserves_live_custody_and_skips_release_publication(
     assert_eq!(ledger.live_generation(), Some(generation));
     assert!(
         !vm.events
-            .borrow()
+            .lock()
             .iter()
             .any(|event| event.starts_with("vm_released"))
     );
@@ -437,12 +437,12 @@ fn backend_destroy_success_terminalizes_before_release_publication() {
     let vm = TestVm::new(std::sync::Arc::clone(&ledger));
     destroy_live(&vm).expect("destroy transaction succeeds");
     assert_eq!(
-        vm.events.borrow().last().map(String::as_str),
+        vm.events.lock().last().map(String::as_str),
         Some(format!("vm_released:{:?}", CarrierVmLifecycle::Vacant).as_str()),
         "release is published after Vacant"
     );
     assert_eq!(
-        vm.events.borrow().first().map(String::as_str),
+        vm.events.lock().first().map(String::as_str),
         Some("destroy_begun")
     );
     assert!(ledger.begin_create(&SEAL).is_ok());
@@ -899,11 +899,11 @@ fn unsettled_physical_grants_keep_the_released_custody_alive() {
     );
     assert!(
         !vm.events
-            .borrow()
+            .lock()
             .iter()
             .any(|event| event.starts_with("released-dropped")),
         "released custody dropped before the physical proof: {:?}",
-        vm.events.borrow()
+        vm.events.lock()
     );
     assert!(ledger.has_parked_release());
     assert_eq!(
@@ -914,12 +914,12 @@ fn unsettled_physical_grants_keep_the_released_custody_alive() {
 
     // The retry: the same entry on the same Destroying generation takes the
     // parked custody back instead of releasing again, and commits.
-    vm.events.borrow_mut().clear();
+    vm.events.lock().clear();
     vm.settle_ok.set(true);
     assert_eq!(commit_destroy(&SEAL, &vm, generation), Ok(()));
     let destroying = format!("{:?}", CarrierVmLifecycle::Destroying(generation));
     assert_eq!(
-        *vm.events.borrow(),
+        *vm.events.lock(),
         vec![
             format!("join:{destroying}"),
             "settle".to_owned(),
