@@ -495,14 +495,19 @@ pub fn publish_x86_cpl0_carrier_capabilities(
             capabilities.job_control() == implemented.job_control,
             PolicyConflict::JobControl,
         ),
+        (
+            capabilities.cow_supply() == implemented.cow_supply,
+            PolicyConflict::CowSupply,
+        ),
+        (
+            capabilities.private_file_venue() == implemented.private_file_venue,
+            PolicyConflict::PrivateFileVenue,
+        ),
     ] {
         if !matches {
             return Err(X86CapabilityStampError::Conflict(row));
         }
     }
-    capabilities
-        .admit(implemented)
-        .map_err(X86CapabilityStampError::Conflict)?;
     if zone.publish_carrier_capabilities(capabilities) {
         Ok(())
     } else {
