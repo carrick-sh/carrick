@@ -20,6 +20,11 @@ run() {
     cargo test -p carrick-aarch64 --lib "carrier_custody::tests::$1" -- --exact
 }
 
+# The external carrier probe (crates/carrick-aarch64/tests/).
+run_probe() {
+    cargo test -p carrick-aarch64 --test carrier_custody_cross_ledger "$1" -- --exact
+}
+
 base_log="$logs/base.log"
 cargo test -p carrick-aarch64 --lib carrier_custody >"$base_log" 2>&1
 grep -q "test result: ok. 21 passed; 0 failed" "$base_log"
@@ -27,7 +32,7 @@ echo "base PASS: 21 carrier_custody tests"
 
 survived=0
 mutant() {
-    local name=$1 from=$2 to=$3 witness=$4
+    local name=$1 from=$2 to=$3 witness=$4 runner=${5:-run} prefix=${6-carrier_custody::tests::}
     local log="$logs/$name.log" rc=0
     python3 - "$file" "$from" "$to" <<'PY'
 from pathlib import Path
@@ -39,9 +44,9 @@ source = path.read_text()
 assert source.count(old) == 1, old
 path.write_text(source.replace(old, new))
 PY
-    run "$witness" >"$log" 2>&1 || rc=$?
+    "$runner" "$witness" >"$log" 2>&1 || rc=$?
     cp "$logs/original.rs" "$file"
-    if [[ $rc == 101 ]] && grep -q "test carrier_custody::tests::$witness ... FAILED" "$log"; then
+    if [[ $rc == 101 ]] && grep -q "test $prefix$witness ... FAILED" "$log"; then
         echo "mutant $name KILLED by $witness"
     else
         echo "mutant $name SURVIVED-or-INVALID (exit $rc): $log" >&2
@@ -165,8 +170,10 @@ mutant AdmitForeignGeneration \
     publish_removes_the_unpublished_record_on_a_failed_map_and_refuses_before_mapping
 # M17: the proof names any generation.
 mutant ProofAnyGeneration \
-    '            .map(|generation| DestroyingTerminalized { generation })' \
-    '            .map(|generation| DestroyingTerminalized { generation: CarrierVmGeneration(generation.0 + 1) })' \
+    '        self.destroying.map(|generation| DestroyingTerminalized {
+            generation,' \
+    '        self.destroying.map(|generation| DestroyingTerminalized {
+            generation: CarrierVmGeneration(generation.0 + 1),' \
     only_a_destroying_lock_mints_the_terminalization_proof
 # M16: record ids are reused.
 mutant RecordIdReused \
@@ -175,6 +182,23 @@ mutant RecordIdReused \
     '        let record_id = CarrierStage2RecordId(self.next_stage2_record_id);
         let _ = next_id;' \
     logical_owners_and_record_ids_are_monotonic_and_distinct
+# M18: commit_destroy accepts a proof minted by another ledger (#3536 P0).
+mutant ForeignProofAccepted \
+    '    if terminalized.ledger != ledger.id() {' \
+    '    if false && terminalized.ledger != ledger.id() {' \
+    commit_destroy_refuses_a_terminalization_proof_minted_by_another_ledger run_probe ''
+# M19: every ledger shares one identity.
+mutant LedgerIdShared \
+    '        CarrierVmLedgerId(core::ptr::from_ref(self).addr())' \
+    '        CarrierVmLedgerId(0)' \
+    commit_destroy_refuses_a_terminalization_proof_minted_by_another_ledger run_probe ''
+# M20: Vacant is published over an unterminalized record of the generation.
+mutant UnterminalizedVacant \
+    '                    record.snapshot.vm_generation == generation
+                        && !record.snapshot.terminalized_by_vm_destroy' \
+    '                    false && record.snapshot.vm_generation == generation
+                        && !record.snapshot.terminalized_by_vm_destroy' \
+    commit_destroy_refuses_a_replayed_proof_from_an_earlier_destroying_round run_probe ''
 
 if [[ $survived != 0 ]]; then
     echo "MUTANTS FAIL" >&2
