@@ -2350,7 +2350,14 @@ mod intake_tests {
                 },
                 || releases.set(releases.get() + 1),
             );
-            assert!(result.is_err());
+            // Both rounds reach the commit (#3536 round 4): the retry
+            // enters through the same Live destroy entry carrier exit and
+            // execve rebuild use, not a NoLiveGeneration refusal.
+            let error = format!("{:?}", result.expect_err("unsettled proof refuses"));
+            assert!(
+                error.contains("commit_destroy") && error.contains("UnsettledPhysicalGrants"),
+                "{error}"
+            );
             assert_eq!(destroys.get(), 1);
             assert_eq!(releases.get(), 0);
             assert_eq!(fixture.drops.load(Ordering::Acquire), 0);
@@ -2362,6 +2369,28 @@ mod intake_tests {
                 crate::trap::CarrierVmLifecycle::Destroying(_)
             ));
         }
+        // Once the grant is withdrawn the proof settles: the same entry
+        // retries the parked custody to Vacant, with no second raw destroy,
+        // and publishes the release once.
+        drop(std::mem::take(
+            &mut fixture.custody.native_root_replies.lock().entries,
+        ));
+        crate::trap::destroy_vm_with_custody_using(
+            &fixture.custody,
+            "root grant proof retry",
+            || {
+                destroys.set(destroys.get() + 1);
+                carrick_aarch64::stage2::Stage2Status::SUCCESS
+            },
+            || releases.set(releases.get() + 1),
+        )
+        .expect("the retry commits the exact Destroying generation");
+        assert_eq!(destroys.get(), 1);
+        assert_eq!(releases.get(), 1);
+        assert_eq!(
+            fixture.custody.ledger_state().lifecycle(),
+            crate::trap::CarrierVmLifecycle::Vacant
+        );
     }
 
     #[test]
