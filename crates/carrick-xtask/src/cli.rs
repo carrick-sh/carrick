@@ -73,6 +73,10 @@ pub enum Commands {
         about = "Score Python, Node and Go rows against a carrick binary; writes a JSON receipt"
     )]
     Scoreboard(crate::scoreboard::ScoreboardArgs),
+    #[command(
+        about = "Plan shards, bind rootfs maps, and render #3535 row tables for soft AArch64 language suites"
+    )]
+    SoftA64Suites(crate::soft_a64_suites::SoftA64SuitesArgs),
     #[cfg(feature = "smoke-signed")]
     #[command(
         about = "Signed first-boot smoke (carrick-embed smoke_signed) with an exact-HEAD receipt"
@@ -287,6 +291,8 @@ pub enum CliError {
     Claims(#[from] crate::claims::ClaimError),
     #[error("work order: {0}")]
     Workorder(#[from] crate::workorder::WorkOrderError),
+    #[error("soft-a64-suites: {0}")]
+    SoftA64Suites(#[from] crate::soft_a64_suites::SoftA64SuitesError),
     #[error("asm diff: {0}")]
     AsmDiff(#[from] crate::asm_diff::AsmDiffError),
     #[error("ci-scaler: {0}")]
@@ -615,6 +621,11 @@ where
         Commands::Scoreboard(args) => {
             let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
             crate::scoreboard::run(&root, args, &mut std::io::stdout())?;
+            Ok(())
+        }
+        Commands::SoftA64Suites(args) => {
+            let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
+            crate::soft_a64_suites::run(&root, args, writer)?;
             Ok(())
         }
         #[cfg(feature = "smoke-signed")]

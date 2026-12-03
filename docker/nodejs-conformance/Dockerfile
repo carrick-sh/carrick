@@ -19,6 +19,7 @@ ARG NODE24_REF=v24.16.0
 ARG NODE26_REF=v26.2.0
 ARG LIBUV_REF=v1.52.1
 ARG NODE_BUILD_JOBS=
+ARG NODE_PREBUILT=0
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE24_REF=${NODE24_REF} \
@@ -39,22 +40,40 @@ RUN set -eux; \
 RUN set -eux; \
     mkdir -p /opt/node-src /opt/nodejs-conformance/bin; \
     git clone --depth 1 --branch "${NODE24_REF}" https://github.com/nodejs/node.git /opt/node-src/v24; \
-    cd /opt/node-src/v24; \
-    ./configure --prefix=/opt/nodejs-conformance/node-v24; \
-    build_jobs="${NODE_BUILD_JOBS:-$(nproc)}"; \
-    make -j"${build_jobs}"; \
-    make install; \
-    ln -sf /opt/node-src/v24/out/Release/node /opt/nodejs-conformance/bin/node24; \
+    if [ "${NODE_PREBUILT}" = "1" ]; then \
+      deb_arch="$(dpkg --print-architecture)"; \
+      case "${deb_arch}" in arm64) node_arch=arm64 ;; amd64) node_arch=x64 ;; *) echo "unsupported arch: ${deb_arch}" >&2; exit 1 ;; esac; \
+      mkdir -p /opt/nodejs-conformance/node-v24; \
+      curl -fsSL "https://nodejs.org/dist/${NODE24_REF}/node-${NODE24_REF}-linux-${node_arch}.tar.xz" \
+        | tar -xJf - --strip-components=1 -C /opt/nodejs-conformance/node-v24; \
+      ln -sf /opt/nodejs-conformance/node-v24/bin/node /opt/nodejs-conformance/bin/node24; \
+    else \
+      cd /opt/node-src/v24; \
+      ./configure --prefix=/opt/nodejs-conformance/node-v24; \
+      build_jobs="${NODE_BUILD_JOBS:-$(nproc)}"; \
+      make -j"${build_jobs}"; \
+      make install; \
+      ln -sf /opt/node-src/v24/out/Release/node /opt/nodejs-conformance/bin/node24; \
+    fi; \
     test -d /opt/node-src/v24/deps/v8
 
 RUN set -eux; \
     git clone --depth 1 --branch "${NODE26_REF}" https://github.com/nodejs/node.git /opt/node-src/v26; \
-    cd /opt/node-src/v26; \
-    ./configure --prefix=/opt/nodejs-conformance/node-v26; \
-    build_jobs="${NODE_BUILD_JOBS:-$(nproc)}"; \
-    make -j"${build_jobs}"; \
-    make install; \
-    ln -sf /opt/node-src/v26/out/Release/node /opt/nodejs-conformance/bin/node26; \
+    if [ "${NODE_PREBUILT}" = "1" ]; then \
+      deb_arch="$(dpkg --print-architecture)"; \
+      case "${deb_arch}" in arm64) node_arch=arm64 ;; amd64) node_arch=x64 ;; *) echo "unsupported arch: ${deb_arch}" >&2; exit 1 ;; esac; \
+      mkdir -p /opt/nodejs-conformance/node-v26; \
+      curl -fsSL "https://nodejs.org/dist/${NODE26_REF}/node-${NODE26_REF}-linux-${node_arch}.tar.xz" \
+        | tar -xJf - --strip-components=1 -C /opt/nodejs-conformance/node-v26; \
+      ln -sf /opt/nodejs-conformance/node-v26/bin/node /opt/nodejs-conformance/bin/node26; \
+    else \
+      cd /opt/node-src/v26; \
+      ./configure --prefix=/opt/nodejs-conformance/node-v26; \
+      build_jobs="${NODE_BUILD_JOBS:-$(nproc)}"; \
+      make -j"${build_jobs}"; \
+      make install; \
+      ln -sf /opt/node-src/v26/out/Release/node /opt/nodejs-conformance/bin/node26; \
+    fi; \
     test -d /opt/node-src/v26/deps/v8
 
 RUN set -eux; \
