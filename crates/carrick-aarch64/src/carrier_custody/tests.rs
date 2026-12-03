@@ -858,6 +858,9 @@ fn only_a_destroying_lock_mints_the_terminalization_proof() {
     let guard = ledger.lock_destroying(&SEAL, generation).unwrap();
     assert_eq!(
         guard.terminalized(),
-        Some(DestroyingTerminalized { generation })
+        Some(DestroyingTerminalized {
+            generation,
+            ledger: ledger.id,
+        })
     );
 }
