@@ -864,3 +864,27 @@ fn only_a_destroying_lock_mints_the_terminalization_proof() {
         })
     );
 }
+
+/// Review P0 on #3536 round 2: a refused destroy commit must hand the
+/// carrier's released custody back instead of dropping it while the
+/// physical grants are unsettled (HVF's released custody owns fork-stock
+/// backing arenas).
+#[test]
+fn unsettled_physical_grants_keep_the_released_custody_alive() {
+    let (ledger, generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.settle_ok.set(false);
+    assert!(destroy_live(&vm).is_err());
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(generation)
+    );
+    assert!(
+        !vm.events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("released-dropped")),
+        "released custody dropped before the physical proof: {:?}",
+        vm.events.borrow()
+    );
+}
