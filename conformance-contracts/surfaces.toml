@@ -1865,6 +1865,7 @@ surfaces = [
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.native.entropy" },
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.native.host-file-venue" },
+  { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.x86.apic-timer-cost" },
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.x86.file-region" },
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "kernel.x86.ring-syscall-exits" },
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs", contract = "process.exec.native-exe-link" },
