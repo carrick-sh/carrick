@@ -922,13 +922,53 @@ impl NativeLane<'_> {
             owed
         }?;
         let reference = self.zone.record_ref(switched.record());
+        let identity = self.zone.record(switched.record()).identity();
         let index = self
             .lane
             .contexts
             .iter()
-            .position(|ctx| ctx.record == Some(reference))?;
-        let identity = self.zone.record(switched.record()).identity();
+            .position(|ctx| ctx.record == Some(reference));
+        let Some(index) = index.filter(|_| {
+            self.install_switch_space(identity.mm, identity.generation)
+                .is_some()
+        }) else {
+            let passes = carrick_sched_core::OwedPasses::new();
+            self.zone
+                .unswitch_refused(self.lane.slot, switched, &passes);
+            self.send_owed_passes(passes);
+            return None;
+        };
         let context = self.lane.contexts[index].clone();
+        *self.frame = context.frame;
+        if let Some(result) = self.zone.commit_switch_in(self.lane.slot, switched) {
+            let slot = u32::try_from(result).ok()?;
+            self.frame.rax = WakeRetval::from_slot(slot) as u64;
+        }
+        self.task
+            .execution
+            .task
+            .store(identity.tid, Ordering::Relaxed);
+        self.task
+            .mm
+            .thread_generation
+            .store(identity.serial, Ordering::Relaxed);
+        self.task.mm.key.store(identity.mm, Ordering::Relaxed);
+        self.task
+            .publish_lifecycle(identity.lifecycle_page, identity.control_slot);
+        self.task.execution.generation.store(
+            carrick_core_abi::SnapshotGeneration::from_raw(identity.generation),
+            Ordering::Release,
+        );
+        *self.xsave = context.xsave.clone();
+        #[cfg(target_os = "none")]
+        {
+            write_tls(NativeTlsRegister::Fs, context.fs_base);
+            write_tls(NativeTlsRegister::UserGs, context.gs_base);
+        }
+        Some(carrick_core::Served::Returned { switched: true })
+    }
+
+    fn install_switch_space(&mut self, mm: u64, generation: u64) -> Option<()> {
         // The word alone never decides (#1405, the x86 half of #1100): a
         // kept word runs as is only with the space's open grant (gate, key,
         // no owed invalidation) and the live CR3 being the grant's root.
@@ -941,7 +981,7 @@ impl NativeLane<'_> {
             // CPL0 installs only published spaces and has no host-installed
             // words, so an unpublished space is refused here, as the
             // install below would refuse it.
-            let authority = match self.zone.spaces.kept_authority(identity.mm) {
+            let authority = match self.zone.spaces.kept_authority(mm) {
                 carrick_sched_core::KeptAuthority::Open(grant) => {
                     carrick_sched_core::KeptAuthority::Open(carrick_sched_core::KeptGrant {
                         root: grant.root & !0xfff,
@@ -952,7 +992,7 @@ impl NativeLane<'_> {
             };
             carrick_sched_core::switch_in_root(
                 installed,
-                identity.mm,
+                mm,
                 lane_live_root().map(|root| root.address().raw()),
                 authority,
                 self.lane.maintenance_root.address().raw(),
@@ -985,7 +1025,7 @@ impl NativeLane<'_> {
             None
         } else {
             self.zone.release_space(self.lane.slot);
-            Some(self.zone.install_space(self.lane.slot, identity.mm)?)
+            Some(self.zone.install_space(self.lane.slot, mm)?)
         };
         #[cfg(target_os = "none")]
         if let Some(grant) = grant {
@@ -993,8 +1033,8 @@ impl NativeLane<'_> {
                 AddressContext, ContextGeneration, FrameGpa, MmGeneration, MmuBackend, RootGpa,
             };
             let root = RootGpa::page_aligned(FrameGpa::new(grant.ttbr0))?;
-            let mm = core::num::NonZeroU64::new(identity.mm)?;
-            let generation = core::num::NonZeroU64::new(identity.generation)?;
+            let mm = core::num::NonZeroU64::new(mm)?;
+            let generation = core::num::NonZeroU64::new(generation)?;
             carrick_el1::isa::x86::X86Backend
                 .install_context(AddressContext {
                     root,
@@ -1004,34 +1044,8 @@ impl NativeLane<'_> {
                 .ok()?;
         }
         #[cfg(not(target_os = "none"))]
-        let _ = (grant, keep);
-        *self.frame = context.frame;
-        if let Some(result) = switched.result {
-            let slot = u32::try_from(result).ok()?;
-            self.frame.rax = WakeRetval::from_slot(slot) as u64;
-        }
-        self.task
-            .execution
-            .task
-            .store(identity.tid, Ordering::Relaxed);
-        self.task
-            .mm
-            .thread_generation
-            .store(identity.serial, Ordering::Relaxed);
-        self.task.mm.key.store(identity.mm, Ordering::Relaxed);
-        self.task
-            .publish_lifecycle(identity.lifecycle_page, identity.control_slot);
-        self.task.execution.generation.store(
-            carrick_core_abi::SnapshotGeneration::from_raw(identity.generation),
-            Ordering::Release,
-        );
-        *self.xsave = context.xsave.clone();
-        #[cfg(target_os = "none")]
-        {
-            write_tls(NativeTlsRegister::Fs, context.fs_base);
-            write_tls(NativeTlsRegister::UserGs, context.gs_base);
-        }
-        Some(carrick_core::Served::Returned { switched: true })
+        let _ = (grant, keep, generation);
+        Some(())
     }
 
     pub fn prepare_child_with_register(
