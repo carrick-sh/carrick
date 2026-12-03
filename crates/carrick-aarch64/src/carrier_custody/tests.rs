@@ -269,6 +269,18 @@ fn committed_destroy_prevents_a_stale_generation_from_mutating_its_successor() {
         Err(CarrierVmCustodyError::LifecycleConflict)
     );
 
+    assert_eq!(
+        commit_destroy(&SEAL, &vm, CarrierVmGeneration(first.0 + 7)),
+        Err(CarrierVmCustodyError::StaleGeneration)
+    );
+    assert!(
+        vm.events.borrow().is_empty(),
+        "a stale commit must not join, release or prove anything"
+    );
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(first)
+    );
     commit_destroy(&SEAL, &vm, first).expect("terminalize first VM generation");
     let second = ledger
         .begin_create(&SEAL)
