@@ -4810,6 +4810,60 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
 }
 
 #[test]
+fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() {
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    // Carriers that populate boot memory by GPA writes (soft AArch64's bare
+    // image harness) stamp this encoded image instead of publishing on a
+    // mapped zone. Every word, the policy nibbles included, must match.
+    let value = CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors: ThreadExecutors::RootOnly,
+        cpu_count: CpuCount::new(core::num::NonZeroU8::new(3).expect("three CPUs")),
+        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(5).expect("five seats")),
+        counter_frequency: carrick_guest_arch::CounterFrequency::new(
+            core::num::NonZeroU64::new(0x8000_0000_0000_0001).expect("frequency"),
+        ),
+        process_fork: ProcessFork::Refused,
+        exec_venue: ExecVenue::NativeSuccessor,
+        signal_delivery: SignalDelivery::DefaultActionOnly,
+        timer_delivery: TimerDelivery::Full,
+        job_control: JobControl::Refused,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        host_file_venue: HostFileVenue::RingService,
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Accepted,
+        shared_futex_location: SharedFutexLocation::Host,
+        fork_ram_strategy: ForkRamStrategy::Cow,
+        owner_copy_reach: OwnerCopyReach::PortalAdmitted,
+    });
+    let encoded = ZoneTables::<ThreadCtx>::encode_carrier_capabilities_slot(value);
+    let zone = zone();
+    assert!(zone.publish_carrier_capabilities(value));
+    let offset = ZoneTables::<ThreadCtx>::carrier_capabilities_offset();
+    // SAFETY: the slot is 32 initialized bytes inside the live zone and is
+    // immutable after publication.
+    let mapped = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::from_ref::<ZoneTables>(&zone)
+                .cast::<u8>()
+                .add(offset),
+            encoded.len(),
+        )
+    };
+    assert_eq!(&encoded[..], mapped);
+    assert_ne!(
+        &encoded[24..32],
+        &[0u8; 8],
+        "the policy word must be stamped, or every policy row fails closed"
+    );
+}
+
+#[test]
 fn carrier_cpu_policy_survives_slot_churn() {
     let zone = zone();
     zone.publish_carrier_cpu_count(4);
