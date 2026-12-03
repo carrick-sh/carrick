@@ -2041,6 +2041,38 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
 }
 
 #[test]
+fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
+    use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
+    let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    engine
+        .backend()
+        .write_gpa(
+            carrick_el1_abi::EL1_ZONE_BASE
+                + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64,
+            &[0u8; 24],
+        )
+        .expect("clear carrier capability slot before first entry");
+    let pointer = engine
+        .backend()
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .expect("retained carrier zone");
+    // SAFETY: this test owns the stopped engine and its retained zone mapping.
+    let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
+    assert_eq!(zone.carrier_capabilities(), None);
+    let err = engine
+        .next_syscall()
+        .expect_err("unstamped soft carrier must fail closed before guest entry");
+    assert!(
+        matches!(&err, TrapError::Hypervisor(reason)
+            if reason.contains("carrier capabilities missing before ARM guest entry")),
+        "expected fail-closed missing-capabilities error, got {err:?}"
+    );
+}
+
+#[test]
 fn retained_metadata_retire_succeeds_while_caller_holds_backing_clone() {
     use carrick_hal::retained_metadata::{
         RetainedMetadataBacking, RetainedMetadataExtent as _, RetainedMetadataMapper as _,
@@ -3000,5 +3032,127 @@ fn a_host_alias_map_fixed_replacement_under_stage2_contention_succeeds_not_enome
         u64::from_le_bytes(read_back.try_into().unwrap()),
         SECOND_SENTINEL,
         "replaced host alias must round-trip SECOND_SENTINEL"
+    );
+}
+
+/// `hvc #4` (the EL1 vector's IRQ / signal-check hook boundary).
+const A64_HVC_KICK: u32 = 0xd400_0082;
+/// An EL0 resume point and PSTATE (EL0t, NZCV = 0b0110) the hook leaves in
+/// ELR/SPSR_EL1; distinct high bits so a truncated or dropped word shows.
+const KICK_EL0_PC: u64 = 0x0000_8c00_0123_4568;
+const KICK_EL0_SPSR: u64 = 0x6000_0000;
+
+/// Park the root vCPU at EL1 on an `hvc #4` with the interrupted EL0 state in
+/// ELR/SPSR_EL1, as the EL1 IRQ and signal-check hooks leave it.
+fn program_el1_kick_boundary(engine: &mut SoftAarch64Engine<TerminatorExecutor>) {
+    let root = engine.backend().carrier_maintenance_root().unwrap().raw();
+    let vcpu = engine.vcpu_mut();
+    program_idle_wait(vcpu, root, 0, 0);
+    vcpu.set_reg(Reg::ElrEl1, KICK_EL0_PC).unwrap();
+    vcpu.set_reg(Reg::SpsrEl1, KICK_EL0_SPSR).unwrap();
+}
+
+/// #3506: the soft carrier decodes the EL1 hook's `hvc #4` as HVF does: the
+/// interrupted EL0 state in ELR/SPSR_EL1 becomes the live PC and PSTATE.
+/// Red on main: the exit stays at the EL1 vector, so the shared engine
+/// absorbs it as a kick inside EL1 and re-pends the kick IRQ.
+#[test]
+fn soft_hvc4_kick_boundary_resumes_the_interrupted_el0_state() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+
+    let exit = engine.vcpu_mut().run().expect("run to the hvc #4 boundary");
+    assert!(
+        matches!(exit, Aarch64Exit::Kicked),
+        "expected Kicked, got {exit:?}"
+    );
+    let vcpu = engine.vcpu();
+    assert_eq!(vcpu.get_reg(Reg::Pc).unwrap(), KICK_EL0_PC);
+    let pstate = vcpu.get_reg(Reg::Pstate).unwrap();
+    assert_eq!(pstate & 0xf, 0, "EL0t, got PSTATE {pstate:#x}");
+    assert_eq!(pstate & 0xf000_0000, 0x6000_0000, "PSTATE {pstate:#x}");
+}
+
+/// #3506 through the production engine loop: an `hvc #4` hook boundary is a
+/// kick at EL0 that `next_syscall` reports (`Ok(None)`) so the runner serves
+/// its host work, never a kick it re-arms into the same hook forever (the
+/// four hosted production-dispatch hangs). The bound only decides a failure.
+#[test]
+fn soft_hvc4_kick_boundary_returns_to_the_runner() {
+    use carrick_hal::SyscallTrap as _;
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = engine.next_syscall().map_err(|e| format!("{e:?}"));
+        let pc = engine.vcpu().get_reg(Reg::Pc).unwrap();
+        let _ = tx.send((result, pc));
+        engine
+    });
+    let (result, pc) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("next_syscall livelocked on the hvc #4 kick boundary");
+    assert_eq!(result, Ok(None));
+    assert_eq!(pc, KICK_EL0_PC);
+}
+
+/// Run the shared engine's `next_syscall` on its own thread and return its
+/// error. The bound only decides a failure: a fatal EL1 exit returns at once.
+fn next_syscall_error(mut engine: SoftAarch64Engine<TerminatorExecutor>) -> TrapError {
+    use carrick_hal::SyscallTrap as _;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(engine.next_syscall().map(|_| ()));
+        engine
+    });
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("a fatal EL1 exit must end the run, never spin")
+        .expect_err("a fatal EL1 exit must not return a syscall")
+}
+
+/// #3506: an `hvc #4` boundary whose SPSR_EL1 does not name EL0 is broken
+/// EL1 state, not a kick: the soft carrier refuses it by name instead of
+/// resuming EL1 state as if it were the interrupted guest.
+#[test]
+fn soft_hvc4_kick_boundary_with_a_non_el0_spsr_fails_closed() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_KICK], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    engine.vcpu_mut().set_reg(Reg::SpsrEl1, 0x3c5).unwrap();
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(&error, TrapError::Hypervisor(reason)
+            if reason.contains("hvc #4 kick boundary with a non-EL0 SPSR_EL1 0x3c5")),
+        "got {error:?}"
+    );
+}
+
+/// #3506: the EL1 vector's fail-closed `hvc #3` and an unallocated HVC
+/// immediate end the run with a named fatal through the production engine
+/// loop; neither is serviced as a kick or re-entered.
+#[test]
+fn soft_fatal_and_unallocated_el1_hvcs_end_the_run_by_name() {
+    let _carrier_lock = lock_soft_carrier_test();
+    const A64_HVC_FAULT: u32 = 0xd400_0062;
+    const A64_HVC_UNALLOCATED: u32 = 0xd400_ffe2; // hvc #0x7ff
+
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_FAULT], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(error, TrapError::UnexpectedException { .. }),
+        "hvc #3: got {error:?}"
+    );
+
+    let mut engine = bring_up_with_idle_wait_on(&[A64_HVC_UNALLOCATED], TerminatorExecutor);
+    program_el1_kick_boundary(&mut engine);
+    let error = next_syscall_error(engine);
+    assert!(
+        matches!(&error, TrapError::UnexpectedExit { reason }
+            if reason.contains("unallocated HVC #2047")),
+        "hvc #0x7ff: got {error:?}"
     );
 }

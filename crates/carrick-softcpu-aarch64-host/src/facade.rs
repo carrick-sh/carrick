@@ -94,6 +94,40 @@ const DEFAULT_MAX_QUANTA_PER_EXIT: u64 = 400;
 /// The virtual counter counts nanoseconds since the vCPU's boot, so a
 /// counter value is directly a host duration from it.
 const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
+
+/// Build the immutable carrier-wide `CarrierCapabilities` published by the
+/// soft AArch64 carrier before any EL1 boot instruction runs.
+pub fn soft_carrier_capabilities()
+-> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
+        TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
+    })?;
+    Ok(
+        carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
+            carrick_el1_abi::ThreadExecutors::RootOnly,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        ),
+    )
+}
+
+/// Stamp the soft carrier's `CarrierCapabilities` and matching `CNTFRQ_EL0`
+/// into a bare-image boot harness before EL1 boot code runs, using the same
+/// production capabilities and `ZoneTables` wire encoding as
+/// [`SoftAarch64Vmm::bring_up_with_executor`].
+pub fn stamp_soft_boot_carrier_capabilities(
+    cpu: &mut CpuState,
+    write_gpa: impl FnOnce(u64, &[u8]) -> Result<(), TrapError>,
+) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let capabilities = soft_carrier_capabilities()?;
+    cpu.named.cntfrq = SystemValue(capabilities.counter_frequency().raw().get());
+    let slot_gpa = carrick_el1_abi::EL1_ZONE_BASE
+        + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
+    let slot_bytes = carrick_el1_abi::ZoneTables::encode_carrier_capabilities_slot(capabilities);
+    write_gpa(slot_gpa, &slot_bytes)?;
+    Ok(capabilities)
+}
 const _: () = assert!(
     carrick_softcpu_aarch64::gic::VIRTUAL_TIMER_INTID == carrick_el1_abi::GIC_VTIMER_INTID,
     "the soft CPU's timer PPI is the one Carrick's EL1 acknowledges"
@@ -2372,7 +2406,10 @@ where
                     HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
                         return Ok(Aarch64Exit::MaintenanceDone);
                     }
-                    HvcImmediateKind::Kick => return Ok(Aarch64Exit::Kicked),
+                    HvcImmediateKind::Kick => {
+                        self.take_el0_kick_boundary()?;
+                        return Ok(Aarch64Exit::Kicked);
+                    }
                     HvcImmediateKind::Idle => return Ok(Aarch64Exit::Halt),
                     HvcImmediateKind::MetadataGrant
                         if self.read_gpr(0)? == carrick_el1_abi::GRANT_OP_ROOT_EXIT =>
@@ -2507,6 +2544,33 @@ where
 }
 
 impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
+    /// Decode the EL1 vector's `hvc #4` kick boundary as HVF does: EL1 has
+    /// left its IRQ or signal-check hook with ELR/SPSR_EL1 holding the
+    /// interrupted EL0 state, so the kick is served (withdrawn) and that EL0
+    /// state becomes the live PC and PSTATE. Left at the vector, the engine
+    /// absorbs it as a kick landed inside EL1, re-pends the kick IRQ, and the
+    /// guest re-takes it into the same hook and `hvc #4`: a livelock (#3506).
+    fn take_el0_kick_boundary(&mut self) -> Result<(), TrapError> {
+        let pstate = Pstate::restore(self.cpu.el1.spsr).ok_or_else(|| {
+            TrapError::Hypervisor(format!(
+                "hvc #4 kick boundary with illegal SPSR_EL1 {:#x} at PC={:#x}",
+                self.cpu.el1.spsr.0, self.cpu.pc.0
+            ))
+        })?;
+        if pstate.el != carrick_softcpu_aarch64::state::ExceptionLevel::El0 {
+            return Err(TrapError::Hypervisor(format!(
+                "hvc #4 kick boundary with a non-EL0 SPSR_EL1 {:#x} at PC={:#x}",
+                self.cpu.el1.spsr.0, self.cpu.pc.0
+            )));
+        }
+        self.cpu
+            .gic
+            .set_pending(carrick_el1_abi::GIC_KICK_INTID, false);
+        self.cpu.pc = self.cpu.el1.elr;
+        self.cpu.pstate = pstate;
+        Ok(())
+    }
+
     /// Make pending in this seat's redistributor the SGIs other seats sent
     /// it ([`SoftRunSeat::raise_sgi`]).
     fn absorb_sgis(&mut self) {
@@ -2868,6 +2932,27 @@ where
         self.cpu
             .gic
             .set_pending(carrick_el1_abi::GIC_KICK_INTID, pending);
+        Ok(())
+    }
+
+    /// The kick SGI [`Self::set_pending_irq`] makes pending is taken at the
+    /// first EL0 instruction with `PSTATE.I` clear, through EL1's lower-EL
+    /// IRQ vector into its `hvc #4` kick boundary
+    /// (`take_el0_kick_boundary`), as on HVF's GIC. A kick absorbed
+    /// inside EL1 may therefore unmask the EL0 return state: left masked
+    /// (Carrick's EL0 runs `DAIF` masked), a spinning EL0 never takes it and
+    /// the owed kick is lost (#3368).
+    fn injects_kick_irq(&self) -> bool {
+        true
+    }
+
+    /// The EL1 hook's pending-host-work check sees an owed kick, as on HVF:
+    /// a served syscall still inside the hook leaves through the host on it,
+    /// and one past its last `SPSR_EL1` write keeps the owed unmask.
+    fn publish_owed_kick(&mut self) -> Result<(), TrapError> {
+        if let Some(slot) = <Self as Aarch64Vcpu>::mailbox_slot(self) {
+            carrick_el1_abi::mark_pending_host_work(slot);
+        }
         Ok(())
     }
 
@@ -3366,20 +3451,10 @@ where
                 "soft carrier capability zone unavailable before EL1 boot".into(),
             ));
         }
-        let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
-            TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
-        })?;
-        let capabilities = carrick_guest_arch::carrier_capabilities::CarrierCapabilities::new(
-            carrick_el1_abi::ThreadExecutors::RootOnly,
-            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
-            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
-            carrick_guest_arch::CounterFrequency::new(frequency),
-        );
-        // SAFETY: the boot image owns this retained zone and no guest has run.
-        if zone.is_some_and(|zone| !unsafe { &*zone }.publish_carrier_capabilities(capabilities)) {
-            return Err(TrapError::Hypervisor(
-                "soft carrier capabilities already stamped".into(),
-            ));
+        let capabilities = soft_carrier_capabilities()?;
+        if let Some(zone) = zone {
+            // SAFETY: the boot image owns this retained zone and no guest has run.
+            carrick_aarch64::stamp_el1_carrier_capabilities(unsafe { &*zone }, capabilities)?;
         }
         let mailbox_ptr = stage2
             .host_ptr(

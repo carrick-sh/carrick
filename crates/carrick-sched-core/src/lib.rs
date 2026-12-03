@@ -3220,6 +3220,25 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub const fn carrier_capabilities_offset() -> usize {
         core::mem::offset_of!(Self, carrier_capabilities)
     }
+
+    /// Encode a published `CarrierCapabilitiesSlot` image through the same
+    /// atomic publication protocol used on a mapped zone, for carriers whose
+    /// boot-time memory backing is populated by GPA writes.
+    pub fn encode_carrier_capabilities_slot(
+        capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    ) -> [u8; 24] {
+        let slot = CarrierCapabilitiesSlot {
+            state: AtomicU32::new(0),
+            facts: AtomicU64::new(0),
+            frequency: AtomicU64::new(0),
+        };
+        let _ = slot.publish(capabilities);
+        let mut bytes = [0u8; 24];
+        bytes[0..4].copy_from_slice(&slot.state.load(Ordering::Relaxed).to_ne_bytes());
+        bytes[8..16].copy_from_slice(&slot.facts.load(Ordering::Relaxed).to_ne_bytes());
+        bytes[16..24].copy_from_slice(&slot.frequency.load(Ordering::Relaxed).to_ne_bytes());
+        bytes
+    }
     /// Borrow the carrier's birth source for no longer than this actual zone.
     /// This does not authenticate a host mapping or bind a kernel to a carrier.
     pub const fn serial_issuer(&self) -> process::identity_allocator::SerialIssuer<'_> {
