@@ -545,3 +545,236 @@ mod retirement_outcome_tests {
         }
     }
 }
+
+/// Moved from HVF's `trap/memory_protection/tests.rs`: each drives only the
+/// moved scope predicates and fork diff, so they run hosted here.
+mod moved_process_scope_tests {
+    use super::*;
+
+    #[test]
+    fn private_alias_scope_separates_root_and_child_mm_root_slots() {
+        let root_slot = (
+            carrick_mem::memory::LINUX_HVPATCH_ROOT_SLOT_BASE,
+            2 * 1024 * 1024,
+        );
+        let container_a = ContainerRootToken::ROOT;
+        let container_b = ContainerRootToken::from_raw(2);
+        assert!(alias_matches_process_scope(
+            AliasOwnershipScope::MmRootSlot {
+                base: root_slot.0,
+                size: root_slot.1
+            },
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(!alias_matches_process_scope(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(alias_matches_process_scope(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            None,
+            container_a,
+        ));
+        assert!(!alias_matches_process_scope(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            None,
+            container_b,
+        ));
+        assert!(!alias_matches_process_scope(
+            AliasOwnershipScope::MmRootSlot {
+                base: root_slot.0,
+                size: root_slot.1
+            },
+            None,
+            container_a,
+        ));
+        assert!(!alias_matches_process_scope(
+            AliasOwnershipScope::MmRootSlot {
+                base: root_slot.0 + root_slot.1,
+                size: root_slot.1
+            },
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(alias_matches_process_scope(
+            AliasOwnershipScope::Global,
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(alias_matches_process_scope(
+            AliasOwnershipScope::Global,
+            Some(root_slot),
+            container_b,
+        ));
+    }
+
+    #[test]
+    fn fork_shared_anonymous_alias_stays_process_scoped() {
+        let parent_root_slot = (
+            carrick_mem::memory::LINUX_HVPATCH_ROOT_SLOT_BASE,
+            2 * 1024 * 1024,
+        );
+        let foreign_root_slot = (parent_root_slot.0 + parent_root_slot.1, parent_root_slot.1);
+        let requested = carrick_mem::memory::LINUX_ALIAS_IPA_BASE;
+        let sharing = GuestMappingSharing::ForkSharedAnonymous;
+        assert!(sharing.shares_across_fork());
+        assert!(!sharing.uses_global_ipa());
+        assert!(sharing.has_shared_futex_identity());
+
+        // A MAP_SHARED anonymous alias needs a fork-shared backing, but that
+        // does not make it a shared-file/futex identity. Its physical frame
+        // still owns one stable global IPA; semantic visibility remains scoped
+        // to the owning mm and explicitly inherited descendants.
+        let ipa = requested;
+        assert_eq!(ipa, requested);
+
+        let alias = AliasBacking::<MpKey>::from_parts(
+            &SEAL,
+            AliasBackingParts {
+                start: 0x1400_0000_0000,
+                ipa,
+                host_addr: 0x1000,
+                size: 0x4000,
+                physical_ipa: ipa,
+                physical_host_addr: 0x1000,
+                physical_size: 0x4000,
+                perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing,
+                ownership_scope: AliasOwnershipScope::MmRootSlot {
+                    base: parent_root_slot.0,
+                    size: parent_root_slot.1,
+                },
+                inventory_backing: InventoryBackingIdentity::SharedAnon(41),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            },
+        );
+        assert_eq!(
+            missing_process_aliases(
+                &std::collections::HashSet::new(),
+                &[alias],
+                Some(parent_root_slot),
+                ContainerRootToken::ROOT,
+            )
+            .len(),
+            1,
+            "the owning mm must inventory its sibling-owned alias"
+        );
+        assert!(
+            missing_process_aliases(
+                &std::collections::HashSet::new(),
+                &[alias],
+                Some(foreign_root_slot),
+                ContainerRootToken::ROOT,
+            )
+            .is_empty(),
+            "an unrelated mm must not acquire anonymous backing through global alias scope"
+        );
+    }
+
+    #[test]
+    fn address_space_replacement_drops_only_its_private_alias_scope() {
+        let root_slot = (0x9000_0000, 0x20_0000);
+        let container_a = ContainerRootToken::ROOT;
+        let container_b = ContainerRootToken::from_raw(2);
+        assert!(alias_is_owned_by_process(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            None,
+            container_a,
+        ));
+        assert!(!alias_is_owned_by_process(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            None,
+            container_b,
+        ));
+        assert!(!alias_is_owned_by_process(
+            AliasOwnershipScope::ContainerRoot(container_a),
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(alias_is_owned_by_process(
+            AliasOwnershipScope::MmRootSlot {
+                base: root_slot.0,
+                size: root_slot.1,
+            },
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(!alias_is_owned_by_process(
+            AliasOwnershipScope::MmRootSlot {
+                base: root_slot.0 + root_slot.1,
+                size: root_slot.1,
+            },
+            Some(root_slot),
+            container_a,
+        ));
+        assert!(!alias_is_owned_by_process(
+            AliasOwnershipScope::Global,
+            Some(root_slot),
+            container_a,
+        ));
+    }
+
+    #[test]
+    fn process_fork_includes_sibling_owned_private_aliases() {
+        let root_slot = (
+            carrick_mem::memory::LINUX_HVPATCH_ROOT_SLOT_BASE,
+            2 * 1024 * 1024,
+        );
+        let local_ipa = root_slot.0 + 0x20_0000;
+        let sibling_ipa = root_slot.0 + 0x40_0000;
+        let foreign_ipa = root_slot.0 + root_slot.1 + 0x20_0000;
+        let alias = |ipa, ownership_scope| {
+            AliasBacking::<MpKey>::from_parts(
+                &SEAL,
+                AliasBackingParts {
+                    start: 0x1400_0000_0000 + ipa,
+                    ipa,
+                    host_addr: 0x1000,
+                    size: 0x4000,
+                    physical_ipa: ipa,
+                    physical_host_addr: 0x1000,
+                    physical_size: 0x4000,
+                    perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                    guest_writable: true,
+                    sharing: GuestMappingSharing::Private,
+                    ownership_scope,
+                    inventory_backing: InventoryBackingIdentity::Private(ipa),
+                    shared_key_base: None,
+                    shared_key_offset: 0,
+                    owner_generation: 0,
+                },
+            )
+        };
+        let local_scope = AliasOwnershipScope::MmRootSlot {
+            base: root_slot.0,
+            size: root_slot.1,
+        };
+        let aliases = [
+            alias(local_ipa, local_scope),
+            alias(sibling_ipa, local_scope),
+            alias(
+                foreign_ipa,
+                AliasOwnershipScope::MmRootSlot {
+                    base: root_slot.0 + root_slot.1,
+                    size: root_slot.1,
+                },
+            ),
+        ];
+        let local_aliases = std::collections::HashSet::from([process_alias_key(aliases[0])]);
+
+        let missing = missing_process_aliases(
+            &local_aliases,
+            &aliases,
+            Some(root_slot),
+            ContainerRootToken::ROOT,
+        );
+
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].ipa(), sibling_ipa);
+    }
+}
