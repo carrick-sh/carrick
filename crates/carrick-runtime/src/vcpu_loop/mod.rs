@@ -1871,18 +1871,6 @@ where
                 };
                 (syscall, Some(outcome))
             }
-        } else if let Some(outcome) = refuse_by_carrier_record(
-            carrick_el1_abi::zone_tables()
-                .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
-            &request,
-            &kernel.reporter,
-            engine,
-        ) {
-            let syscall = PreparedSyscall {
-                original_args: request.args,
-                request,
-            };
-            (syscall, Some(outcome))
         } else {
             match kernel
                 .dispatcher
@@ -1892,6 +1880,18 @@ where
                 PreparedDispatch::Complete { syscall, outcome } => (syscall, Some(outcome)),
             }
         };
+        // Every call left to invoke (a plain forward or an EL1
+        // `ForwardOriginal`/`ReplayOriginal` boundary) meets the carrier
+        // record before its mechanism runs.
+        let prepared_outcome = prepared_outcome.or_else(|| {
+            refuse_by_carrier_record(
+                carrick_el1_abi::zone_tables()
+                    .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
+                &syscall.request,
+                &kernel.reporter,
+                engine,
+            )
+        });
         self.syscall_completion = SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
             syscall,
             kernel_context.retain_exact(),
