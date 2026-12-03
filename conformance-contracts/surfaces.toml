@@ -91,6 +91,8 @@ surfaces = [
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.vcpu.kick-el0-boundary" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "kernel.vcpu.vm-lifetime" },
   { path = "crates/carrick-aarch64/src/vmm.rs", contract = "process.native.arm-admission" },
+  { path = "crates/carrick-aarch64/tests/carrier_custody_cross_ledger.rs", contract = "kernel.vcpu.vm-lifetime" },
+  { path = "crates/carrick-aarch64/tests/carrier_custody_cross_ledger.rs", contract = "process.native.terminal-child" },
   { path = "crates/carrick-abi/src/lib.rs", contract = "kernel.el1.arm-ring-first-crossing" },
   { path = "crates/carrick-abi/src/lib.rs", contract = "kernel.el1.epoll-zone" },
   { path = "crates/carrick-abi/src/lib.rs", contract = "kernel.el1.signal-delivery-owner" },
