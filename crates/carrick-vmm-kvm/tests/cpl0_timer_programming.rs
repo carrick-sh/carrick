@@ -53,7 +53,9 @@ fn serial_host_nanosleep_timer_arms_do_not_reenable_apic() {
     // LVT write per arm differs from the fallback's three MMIO writes.
     let kvm = kvm_ioctls::Kvm::new().expect("open KVM");
     if !kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer) {
-        eprintln!("KVM lacks TSC-deadline support; this mode-specific cost fixture is inapplicable");
+        eprintln!(
+            "KVM lacks TSC-deadline support; this mode-specific cost fixture is inapplicable"
+        );
         return;
     }
     let points: Vec<_> = SCALE_POINTS.into_iter().map(run_point).collect();
