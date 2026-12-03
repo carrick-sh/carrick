@@ -7475,3 +7475,15 @@ fn authenticate_live_native_owner_requires_incarnation_ownership_and_full_identi
         "retired record must not authenticate"
     );
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "switched-in wake was not settled")]
+fn dropped_switch_in_with_wake_panics() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let record = park(&zone, 11, 0x1000);
+    assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [record]);
+    let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+    core::mem::drop(switched);
+}
