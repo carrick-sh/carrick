@@ -449,7 +449,13 @@ pub fn x86_cpl0_carrier_capabilities(
 }
 
 /// Why a stopped x86 carrier refused to stamp its record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 pub enum X86CapabilityStampError {
     /// The record advertises a row the CPL0 carrier does not implement.
     Conflict(carrick_guest_arch::carrier_capabilities::PolicyConflict),
