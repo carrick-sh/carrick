@@ -21668,6 +21668,10 @@ fn serial_host_native_child_epoll_ctl_adds_an_inet_socket() {
     use carrick_personality_linux::{crossing::nr as sys, dispatch::CompletionRoute};
     use carrick_test_support::GuestUserBuffer;
 
+    const ADD_COOKIE: u64 = 0xc13e_80f5_7a29_b641;
+    const MOD_COOKIE: u64 = 0x92b7_65a3_d480_1fce;
+    const EXCLUSIVE_COOKIE: u64 = 0xf104_b9e3_63d2_847a;
+
     with_arm_process_host_dispatch(|call| {
         let (route, pid) = call(ArmCaller::Root, 220, [17, 0, 0, 0, 0, 0]);
         assert!(pid > 0, "clone: {pid} ({route:?})");
@@ -21682,8 +21686,8 @@ fn serial_host_native_child_epoll_ctl_adds_an_inet_socket() {
         assert_eq!(route, CompletionRoute::Served);
         assert!(epoll >= 0, "child epoll_create1: {epoll}");
         let (socket, epoll) = (socket as u64, epoll as u64);
-        let edge = epoll_event_buffer(LINUX_EPOLLOUT | LINUX_EPOLLET, 0x2418);
-        let level = epoll_event_buffer(LINUX_EPOLLOUT, 0x2419);
+        let edge = epoll_event_buffer(LINUX_EPOLLOUT | LINUX_EPOLLET, ADD_COOKIE);
+        let level = epoll_event_buffer(LINUX_EPOLLOUT, MOD_COOKIE);
         let ctl = |call: &mut dyn FnMut(ArmCaller, u64, [u64; 6]) -> (CompletionRoute, i64),
                    op,
                    event| {
@@ -21708,10 +21712,14 @@ fn serial_host_native_child_epoll_ctl_adds_an_inet_socket() {
             assert_ne!(route, CompletionRoute::Forward, "child epoll_pwait");
             if count != 0 {
                 assert_eq!(&output.as_bytes()[..4], &LINUX_EPOLLOUT.to_ne_bytes());
-                assert_eq!(&output.as_bytes()[8..16], &cookie.to_ne_bytes());
+                assert_eq!(
+                    &output.as_bytes()[8..16],
+                    &cookie.to_le_bytes(),
+                    "native socket epoll cookie for guest token {cookie:#018x}"
+                );
             }
         };
-        let exclusive = epoll_event_buffer(LINUX_EPOLLOUT | LINUX_EPOLLEXCLUSIVE, 0x2420);
+        let exclusive = epoll_event_buffer(LINUX_EPOLLOUT | LINUX_EPOLLEXCLUSIVE, EXCLUSIVE_COOKIE);
         let invalid = epoll_event_buffer(
             LINUX_EPOLLOUT | LINUX_EPOLLEXCLUSIVE | LINUX_EPOLLONESHOT,
             0,
@@ -21731,7 +21739,7 @@ fn serial_host_native_child_epoll_ctl_adds_an_inet_socket() {
         );
         assert_ne!(route, CompletionRoute::Forward);
         assert_eq!(result, carrick_syscall_abi::LINUX_EINVAL.guest_retval());
-        wait(call, 1, 0x2420);
+        wait(call, 1, EXCLUSIVE_COOKIE);
         ctl(call, LINUX_EPOLL_CTL_DEL, 0);
         let (route, result) = call(
             child,
@@ -21757,11 +21765,11 @@ fn serial_host_native_child_epoll_ctl_adds_an_inet_socket() {
         assert_ne!(route, CompletionRoute::Forward);
         assert_eq!(result, carrick_syscall_abi::LINUX_EINVAL.guest_retval());
         ctl(call, LINUX_EPOLL_CTL_ADD, edge.arg());
-        wait(call, 1, 0x2418);
+        wait(call, 1, ADD_COOKIE);
         wait(call, 0, 0);
         ctl(call, LINUX_EPOLL_CTL_MOD, level.arg());
-        wait(call, 1, 0x2419);
-        wait(call, 1, 0x2419);
+        wait(call, 1, MOD_COOKIE);
+        wait(call, 1, MOD_COOKIE);
         ctl(call, LINUX_EPOLL_CTL_DEL, 0);
         wait(call, 0, 0);
     });
