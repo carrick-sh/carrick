@@ -458,10 +458,9 @@ impl ForkStockHostCustody {
         let identity = custody
             .stage2_record_covering(address, core::mem::size_of::<T>())
             .ok_or(ForkStockServiceError::MemoryAccessFailed)?;
-        let state = custody.state.lock();
+        let state = custody.ledger_state();
         let record = state
-            .stage2_records
-            .get(&identity.record_id)
+            .record(identity.record_id)
             .ok_or(ForkStockServiceError::MemoryAccessFailed)?;
         let offset = usize::try_from(
             address

@@ -274,78 +274,51 @@ pub(crate) use carrick_core::mm::retirement::{
     CarrierVmGeneration,
 };
 
+// The VM lifecycle and the stage-2 record custody are the neutral ledger
+// (#3368 S3-P2a cluster 6); this carrier owns one under its own brand.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-#[allow(dead_code)] // exercised by the lifecycle tests; wired into VM calls in the next slice
-pub(crate) enum CarrierVmCustodyError {
-    LifecycleConflict,
-    StaleGeneration,
-    GenerationExhausted,
-    UnsettledPhysicalGrants,
-}
+pub(crate) use carrick_aarch64::carrier_custody::{
+    CarrierVmCustodyError, CarrierVmDestroyTarget, CarrierVmLifecycle,
+};
+
+/// This carrier's custody owner key (#3368 S3-P2a cluster 6).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) enum HvfCustodyBrand {}
+
+/// This carrier's custody authority. The field is private, so this module
+/// mints the only value, and the type is crate-private, so no other crate
+/// can hold one: every sealed ledger operation and every
+/// [`carrick_aarch64::carrier_custody::CarrierVmHandle`] method demands it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct HvfCustodySeal(());
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-#[allow(dead_code)] // exercised by the lifecycle tests; wired into VM calls in the next slice
-pub(crate) enum CarrierVmLifecycle {
-    Vacant,
-    Creating(CarrierVmGeneration),
-    Live(CarrierVmGeneration),
-    Destroying(CarrierVmGeneration),
-}
+const HVF_CUSTODY_SEAL: HvfCustodySeal = HvfCustodySeal(());
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug)]
-#[allow(dead_code)] // exercised by the lifecycle tests; wired into VM calls in the next slice
-pub(crate) struct CarrierVmCustodyState {
-    pub(crate) next_generation: u64,
-    pub(crate) lifecycle: CarrierVmLifecycle,
-    pub(crate) next_stage2_record_id: u64,
-    pub(crate) next_logical_owner_id: u64,
-    pub(crate) next_logical_owner_generation: u64,
-    pub(crate) stage2_records:
-        std::collections::BTreeMap<CarrierStage2RecordId, CarrierStage2Record>,
-    /// One physical index over every record, independent of the authority
-    /// that owns its lifetime. Rebind may briefly retain predecessor IDs.
-    stage2_extent_index:
-        std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<CarrierStage2RecordId>>,
+impl carrick_aarch64::carrier_custody::CarrierCustodyBrand for HvfCustodyBrand {
+    type Seal = HvfCustodySeal;
 }
 
+// The seal must have no zero-argument public constructor, or a caller generic
+// over the brand could conjure one. This fails to compile (E0283, ambiguous
+// impl) if `HvfCustodySeal` ever implements `Default`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl CarrierVmCustodyState {
-    fn index_record(&mut self, id: CarrierStage2RecordId, ipa: u64, len: usize) {
-        self.stage2_extent_index
-            .entry((ipa, len as u64))
-            .or_default()
-            .insert(id);
+const _: fn() = || {
+    trait NotDefault<A> {
+        fn check() {}
     }
+    impl<T> NotDefault<()> for T {}
+    impl<T: Default> NotDefault<u8> for T {}
+    <HvfCustodySeal as NotDefault<_>>::check();
+};
 
-    fn remove_record(&mut self, id: CarrierStage2RecordId) -> Option<CarrierStage2Record> {
-        let removed = self.stage2_records.remove(&id);
-        if let Some(record) = &removed {
-            let key = (record.snapshot.ipa, record.snapshot.len as u64);
-            if let Some(ids) = self.stage2_extent_index.get_mut(&key) {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    self.stage2_extent_index.remove(&key);
-                }
-            }
-        }
-        removed
-    }
-}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) type CarrierVmLedger =
+    carrick_aarch64::carrier_custody::CarrierVmLedger<HvfCustodyBrand>;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) type CarrierVmLedgerGuard<'a> =
+    carrick_aarch64::carrier_custody::CarrierVmLedgerGuard<'a, HvfCustodyBrand>;
 
 /// The carrier's exec owner (#2305): the neutral owner the x86 carrier
 /// shares, over HVF's prepared successors. HVF never parks a request.
@@ -384,7 +357,8 @@ pub struct CarrierVmCustody {
         >,
     >,
     pub asids: carrick_hal::asid::AsidAllocator,
-    pub(crate) state: parking_lot::Mutex<CarrierVmCustodyState>,
+    /// The neutral VM lifecycle and stage-2 record ledger, under this carrier's seal.
+    state: CarrierVmLedger,
     pub(crate) structural_backings: parking_lot::Mutex<
         std::collections::BTreeMap<
             CarrierStage2RecordId,
@@ -783,15 +757,7 @@ impl CarrierVmCustody {
                 ),
             ),
             asids,
-            state: parking_lot::Mutex::new(CarrierVmCustodyState {
-                next_generation: 1,
-                lifecycle: CarrierVmLifecycle::Vacant,
-                next_stage2_record_id: 1,
-                next_logical_owner_id: 1,
-                next_logical_owner_generation: 1,
-                stage2_records: std::collections::BTreeMap::new(),
-                stage2_extent_index: std::collections::BTreeMap::new(),
-            }),
+            state: CarrierVmLedger::new(&HVF_CUSTODY_SEAL),
             structural_backings: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             carrier_stage2_records: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             global_frame_host_owners: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
@@ -857,210 +823,70 @@ impl CarrierVmCustody {
 
     #[cfg(any(test, feature = "foreign-cow-test-support"))]
     pub(crate) fn new_live_fixture() -> Self {
-        let custody = Self::new();
-        {
-            let mut state = custody.state.lock();
-            state.next_generation = 2;
-            state.lifecycle = CarrierVmLifecycle::Live(CarrierVmGeneration(1));
-        }
+        let mut custody = Self::new();
+        custody.state = CarrierVmLedger::new_live_fixture(&HVF_CUSTODY_SEAL);
         custody.native_root_waits.reset_for_new_vm();
         custody
     }
 
+    /// The ledger's lock, under this carrier's seal.
+    pub(crate) fn ledger_state(&self) -> CarrierVmLedgerGuard<'_> {
+        self.state.lock(&HVF_CUSTODY_SEAL)
+    }
+
     pub(crate) fn begin_create(&self) -> Result<CarrierVmGeneration, CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        if state.lifecycle != CarrierVmLifecycle::Vacant {
-            return Err(CarrierVmCustodyError::LifecycleConflict);
-        }
-        let next_generation = state
-            .next_generation
-            .checked_add(1)
-            .ok_or(CarrierVmCustodyError::GenerationExhausted)?;
-        let generation = CarrierVmGeneration(state.next_generation);
-        state.next_generation = next_generation;
-        state.lifecycle = CarrierVmLifecycle::Creating(generation);
-        Ok(generation)
+        self.state.begin_create(&HVF_CUSTODY_SEAL)
     }
 
     pub(crate) fn commit_create(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Creating(current) if current == generation => {
-                self.native_root_waits.reset_for_new_vm();
-                state.lifecycle = CarrierVmLifecycle::Live(generation);
-                Ok(())
-            }
-            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
-                Err(CarrierVmCustodyError::StaleGeneration)
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
-                Err(CarrierVmCustodyError::LifecycleConflict)
-            }
-        }
+        self.state.commit_create(&HVF_CUSTODY_SEAL, generation, || {
+            self.native_root_waits.reset_for_new_vm();
+        })
     }
 
     pub(crate) fn abort_create(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Creating(current) if current == generation => {
-                state.lifecycle = CarrierVmLifecycle::Vacant;
-                Ok(())
-            }
-            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
-                Err(CarrierVmCustodyError::StaleGeneration)
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
-                Err(CarrierVmCustodyError::LifecycleConflict)
-            }
-        }
+        self.state.abort_create(&HVF_CUSTODY_SEAL, generation)
     }
 
     pub(crate) fn abort_created_vm_after_raw_destroy(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Creating(current) if current == generation => {
-                for record in state
-                    .stage2_records
-                    .values_mut()
-                    .filter(|record| record.snapshot.vm_generation == generation)
-                {
-                    carrick_core::mm::retirement::terminalize_record(record);
-                }
-                state.lifecycle = CarrierVmLifecycle::Vacant;
-                Ok(())
-            }
-            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
-                Err(CarrierVmCustodyError::StaleGeneration)
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
-                Err(CarrierVmCustodyError::LifecycleConflict)
-            }
-        }
+        self.state
+            .abort_created_vm_after_raw_destroy(&HVF_CUSTODY_SEAL, generation)
     }
 
     pub(crate) fn begin_destroy(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Live(current) if current == generation => {
-                state.lifecycle = CarrierVmLifecycle::Destroying(generation);
-                Ok(())
-            }
-            CarrierVmLifecycle::Live(_) => Err(CarrierVmCustodyError::StaleGeneration),
-            CarrierVmLifecycle::Vacant
-            | CarrierVmLifecycle::Creating(_)
-            | CarrierVmLifecycle::Destroying(_) => Err(CarrierVmCustodyError::LifecycleConflict),
-        }
+        self.state.begin_destroy(&HVF_CUSTODY_SEAL, generation)
     }
 
     pub(crate) fn abort_destroy(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Destroying(current) if current == generation => {
-                state.lifecycle = CarrierVmLifecycle::Live(generation);
-                Ok(())
-            }
-            CarrierVmLifecycle::Destroying(_) | CarrierVmLifecycle::Live(_) => {
-                Err(CarrierVmCustodyError::StaleGeneration)
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Creating(_) => {
-                Err(CarrierVmCustodyError::LifecycleConflict)
-            }
-        }
+        self.state.abort_destroy(&HVF_CUSTODY_SEAL, generation)
     }
 
+    /// Commit the destroy of `Destroying(generation)` through the neutral
+    /// protocol ([`carrick_aarch64::carrier_custody::commit_destroy`]).
     pub(crate) fn commit_destroy(
         &self,
         generation: CarrierVmGeneration,
     ) -> Result<(), CarrierVmCustodyError> {
-        {
-            let state = self.state.lock();
-            match state.lifecycle {
-                CarrierVmLifecycle::Destroying(current) if current == generation => {}
-                CarrierVmLifecycle::Destroying(_) | CarrierVmLifecycle::Live(_) => {
-                    return Err(CarrierVmCustodyError::StaleGeneration);
-                }
-                CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Creating(_) => {
-                    return Err(CarrierVmCustodyError::LifecycleConflict);
-                }
-            }
-        }
-        // Join physical callbacks before publishing Vacant: a successor VM
-        // must never race an old callback through the process-global ABI view.
-        self.native_root_waits.clear_all_before_mapping_release();
-        let destroyed_stock = {
-            // Match grant publication/return: aperture precedes lifecycle state.
-            let mut metadata = self.metadata_aperture.lock();
-            let mut state = self.state.lock();
-            match state.lifecycle {
-                CarrierVmLifecycle::Destroying(current) if current == generation => {
-                    for record in state
-                        .stage2_records
-                        .values_mut()
-                        .filter(|record| record.snapshot.vm_generation == generation)
-                    {
-                        carrick_core::mm::retirement::terminalize_record(record);
-                    }
-                    if let CarrierFramePoolState::Active(pool) = std::mem::replace(
-                        &mut *self.frame_pool.lock(),
-                        CarrierFramePoolState::Uninitialized,
-                    ) {
-                        pool.forget_backend_mapping();
-                    }
-                    if let CarrierRootSlotPoolState::Active(pool) = std::mem::replace(
-                        &mut *self.root_slot_pool.lock(),
-                        CarrierRootSlotPoolState::Uninitialized,
-                    ) {
-                        pool.forget_backend_mapping();
-                    }
-                    metadata.release_destroyed_vm(generation.0, |identity| {
-                        let _ = state.remove_record(identity.record_id);
-                    });
-                    std::mem::replace(
-                        &mut *self.fork_stock.lock(),
-                        crate::fork_stock::ForkStockHostCustody::with_asids(
-                            self.transfer_carrier,
-                            self.asids.clone(),
-                        ),
-                    )
-                }
-                CarrierVmLifecycle::Destroying(_) | CarrierVmLifecycle::Live(_) => {
-                    return Err(CarrierVmCustodyError::StaleGeneration);
-                }
-                CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Creating(_) => {
-                    return Err(CarrierVmCustodyError::LifecycleConflict);
-                }
-            }
-        };
-        // Failed physical proof retains the exact grants and Destroying
-        // generation. It cannot admit a successor or free unknown backing.
-        self.native_root_replies
-            .lock()
-            .release_destroyed_vm()
-            .map_err(|_| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
-        drop(destroyed_stock);
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Destroying(current) if current == generation => {
-                state.lifecycle = CarrierVmLifecycle::Vacant;
-                Ok(())
-            }
-            _ => Err(CarrierVmCustodyError::StaleGeneration),
-        }
+        carrick_aarch64::carrier_custody::commit_destroy(
+            &HVF_CUSTODY_SEAL,
+            &HvfCarrierVm::production(self),
+            generation,
+        )
     }
 
     pub(crate) fn frame_pool(
@@ -1071,8 +897,8 @@ impl CarrierVmCustody {
         }
         // Lock hierarchy: always read state lifecycle first without holding frame_pool,
         // so commit_destroy (which takes state then frame_pool) never deadlocks with us.
-        let state = self.state.lock();
-        match state.lifecycle {
+        let state = self.ledger_state();
+        match state.lifecycle() {
             CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => drop(state),
             _ => return None,
         }
@@ -1107,8 +933,8 @@ impl CarrierVmCustody {
         }
         // Lock hierarchy: always read state lifecycle first without holding root_slot_pool,
         // so commit_destroy (which takes state then root_slot_pool) never deadlocks with us.
-        let state = self.state.lock();
-        match state.lifecycle {
+        let state = self.ledger_state();
+        match state.lifecycle() {
             CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => drop(state),
             _ => return None,
         }
@@ -1174,140 +1000,51 @@ impl CarrierVmCustody {
     }
 
     pub(crate) fn live_generation(&self) -> Option<CarrierVmGeneration> {
-        match self.state.lock().lifecycle {
-            CarrierVmLifecycle::Live(generation) => Some(generation),
-            CarrierVmLifecycle::Vacant
-            | CarrierVmLifecycle::Creating(_)
-            | CarrierVmLifecycle::Destroying(_) => None,
-        }
+        self.state.live_generation()
     }
 
     pub(crate) fn setup_generation(&self) -> Option<CarrierVmGeneration> {
-        match self.state.lock().lifecycle {
-            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation) => {
-                Some(generation)
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => None,
-        }
+        self.state.setup_generation()
     }
 
     pub(crate) fn creating_generation(&self) -> Option<CarrierVmGeneration> {
-        match self.state.lock().lifecycle {
-            CarrierVmLifecycle::Creating(generation) => Some(generation),
-            CarrierVmLifecycle::Vacant
-            | CarrierVmLifecycle::Live(_)
-            | CarrierVmLifecycle::Destroying(_) => None,
-        }
+        self.state.creating_generation()
     }
 
     pub(crate) fn stage2_record_identities(&self) -> Vec<CarrierStage2RecordIdentity> {
-        self.state
-            .lock()
-            .stage2_records
-            .iter()
-            .map(|(&record_id, record)| CarrierStage2RecordIdentity {
-                record_id,
-                vm_generation: record.snapshot.vm_generation,
-                logical_owner: record.snapshot.logical_owner,
-            })
-            .collect()
+        self.state.stage2_record_identities()
     }
 
     pub(crate) fn allocate_logical_owner(
         &self,
     ) -> Result<CarrierLogicalOwner, CarrierStage2RecordError> {
-        let mut state = self.state.lock();
-        let next_id = state
-            .next_logical_owner_id
-            .checked_add(1)
-            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
-        let next_generation = state
-            .next_logical_owner_generation
-            .checked_add(1)
-            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
-        let owner = CarrierLogicalOwner {
-            id: state.next_logical_owner_id,
-            generation: state.next_logical_owner_generation,
-        };
-        state.next_logical_owner_id = next_id;
-        state.next_logical_owner_generation = next_generation;
-        Ok(owner)
+        self.state.allocate_logical_owner(&HVF_CUSTODY_SEAL)
     }
 
     pub(crate) fn remove_terminal_stage2_record(
         &self,
         identity: CarrierStage2RecordIdentity,
     ) -> Option<CarrierStage2RecordSnapshot> {
-        let mut state = self.state.lock();
-        let record = state.stage2_records.get(&identity.record_id)?;
-        if Self::stage2_identity_mismatch(record, identity).is_some()
-            || record.snapshot.pin_count != 0
-            || (record.snapshot.mapped && !record.snapshot.terminalized_by_vm_destroy)
-        {
-            return None;
-        }
-        state
-            .remove_record(identity.record_id)
-            .map(|record| record.snapshot)
+        self.state
+            .remove_terminal_stage2_record(&HVF_CUSTODY_SEAL, identity)
     }
 
     pub(crate) fn claim_terminal_stage2_release(
         &self,
         identity: CarrierStage2RecordIdentity,
     ) -> Result<Option<(u64, u64)>, CarrierStage2RecordError> {
-        let mut state = self.state.lock();
-        let record = state
-            .stage2_records
-            .get_mut(&identity.record_id)
-            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
-        if Self::stage2_identity_mismatch(record, identity).is_some() {
-            return Err(CarrierStage2RecordError::RecordIdentityMismatch);
-        }
-        if record.snapshot.pin_count != 0
-            || (record.snapshot.mapped && !record.snapshot.terminalized_by_vm_destroy)
-        {
-            return Err(CarrierStage2RecordError::RecordNotTerminal);
-        }
-        if record.snapshot.release_in_flight {
-            return Err(CarrierStage2RecordError::ReleaseInFlight);
-        }
-        if !record.snapshot.release_ipa {
-            let _ = state.remove_record(identity.record_id);
-            return Ok(None);
-        }
-        record.snapshot.release_in_flight = true;
-        record.snapshot.release_retry_pending = false;
-        Ok(Some((record.snapshot.ipa, record.snapshot.len as u64)))
+        self.state
+            .claim_terminal_stage2_release(&HVF_CUSTODY_SEAL, identity)
     }
 
     pub(crate) fn commit_terminal_stage2_release(&self, identity: CarrierStage2RecordIdentity) {
-        let mut state = self.state.lock();
-        let removable = state
-            .stage2_records
-            .get(&identity.record_id)
-            .is_some_and(|record| {
-                Self::stage2_identity_mismatch(record, identity).is_none()
-                    && record.snapshot.release_in_flight
-                    && record.snapshot.release_ipa
-            });
-        debug_assert!(
-            removable,
-            "claimed terminal release identity must remain stable"
-        );
-        if removable {
-            let _ = state.remove_record(identity.record_id);
-        }
+        self.state
+            .commit_terminal_stage2_release(&HVF_CUSTODY_SEAL, identity);
     }
 
     pub(crate) fn abort_terminal_stage2_release(&self, identity: CarrierStage2RecordIdentity) {
-        let mut state = self.state.lock();
-        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
-            debug_assert!(false, "claimed terminal release record disappeared");
-            return;
-        };
-        debug_assert!(Self::stage2_identity_mismatch(record, identity).is_none());
-        record.snapshot.release_in_flight = false;
-        record.snapshot.release_retry_pending = true;
+        self.state
+            .abort_terminal_stage2_release(&HVF_CUSTODY_SEAL, identity);
     }
 
     #[cfg(test)]
@@ -1317,10 +1054,9 @@ impl CarrierVmCustody {
 
     #[cfg(test)]
     pub(crate) fn disarm_stage2_backend_map_for_test(&self, identity: CarrierStage2RecordIdentity) {
-        let mut state = self.state.lock();
+        let mut state = self.ledger_state();
         let record = state
-            .stage2_records
-            .get_mut(&identity.record_id)
+            .record_mut(identity.record_id)
             .unwrap_or_else(|| panic!("missing test stage-2 record"));
         assert!(
             Self::stage2_identity_mismatch(record, identity).is_none(),
@@ -1333,7 +1069,7 @@ impl CarrierVmCustody {
         &self,
         spec: CarrierStage2RecordSpec,
     ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
-        Self::register_stage2_record_locked(&mut self.state.lock(), spec)
+        self.state.register_stage2_record(&HVF_CUSTODY_SEAL, spec)
     }
 
     /// Commit backend mapping and its exact record under one lifecycle lock.
@@ -1344,76 +1080,17 @@ impl CarrierVmCustody {
         spec: CarrierStage2RecordSpec,
         map: impl FnOnce(CarrierStage2RecordIdentity) -> carrick_aarch64::stage2::Stage2Status,
     ) -> Result<CarrierStage2RecordIdentity, TrapError> {
-        let mut state = self.state.lock();
-        let identity = Self::register_stage2_record_locked(&mut state, spec).map_err(|error| {
-            TrapError::Hypervisor(format!("stage-2 record admission: {error:?}"))
-        })?;
-        let rc = map(identity);
-        if rc != 0 {
-            let _ = state.remove_record(identity.record_id);
-            return Err(TrapError::Hypervisor(format!(
-                "stage-2 map failed: {rc:#x}"
-            )));
-        }
-        Ok(identity)
-    }
-
-    fn register_stage2_record_locked(
-        state: &mut CarrierVmCustodyState,
-        spec: CarrierStage2RecordSpec,
-    ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
-        if spec.len == 0 || (spec.mapped && spec.host_addr == 0) {
-            return Err(CarrierStage2RecordError::InvalidExtent);
-        }
-        match state.lifecycle {
-            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation)
-                if generation == spec.vm_generation => {}
-            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
-                return Err(CarrierStage2RecordError::VmGenerationMismatch);
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
-                return Err(CarrierStage2RecordError::NoLiveVm);
-            }
-        }
-        let next_id = state
-            .next_stage2_record_id
-            .checked_add(1)
-            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
-        let record_id = CarrierStage2RecordId(state.next_stage2_record_id);
-        state.next_stage2_record_id = next_id;
-        let identity = CarrierStage2RecordIdentity {
-            record_id,
-            vm_generation: spec.vm_generation,
-            logical_owner: spec.logical_owner,
-        };
-        state.stage2_records.insert(
-            record_id,
-            CarrierStage2Record {
-                snapshot: CarrierStage2RecordSnapshot {
-                    record_id,
-                    vm_generation: spec.vm_generation,
-                    ipa: spec.ipa,
-                    len: spec.len,
-                    host_addr: spec.host_addr,
-                    mapped: spec.mapped,
-                    backend_map_installed: spec.backend_map_installed,
-                    release_ipa: spec.release_ipa,
-                    perms: spec.perms,
-                    logical_owner: spec.logical_owner,
-                    pin_count: 0,
-                    retirement_requested: false,
-                    retry_eligible: false,
-                    retry_pending: None,
-                    terminalized_by_vm_destroy: false,
-                    superseded_by_rebind: false,
-                    release_in_flight: false,
-                    release_retry_pending: false,
-                },
-                unmap_in_flight: false,
-            },
-        );
-        state.index_record(record_id, spec.ipa, spec.len);
-        Ok(identity)
+        use carrick_aarch64::carrier_custody::Stage2PublishError;
+        self.state
+            .publish_stage2_record_using(&HVF_CUSTODY_SEAL, spec, map)
+            .map_err(|error| match error {
+                Stage2PublishError::Admission(error) => {
+                    TrapError::Hypervisor(format!("stage-2 record admission: {error:?}"))
+                }
+                Stage2PublishError::Map(rc) => {
+                    TrapError::Hypervisor(format!("stage-2 map failed: {rc:#x}"))
+                }
+            })
     }
 
     pub(crate) fn rebind_terminal_stage2_record(
@@ -1422,91 +1099,15 @@ impl CarrierVmCustody {
         host_addr: usize,
         perms: u64,
     ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
-        let mut state = self.state.lock();
-        let live_generation = match state.lifecycle {
-            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation) => {
-                generation
-            }
-            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
-                return Err(CarrierStage2RecordError::NoLiveVm);
-            }
-        };
-        let old = state
-            .stage2_records
-            .get(&old_identity.record_id)
-            .copied()
-            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
-        if Self::stage2_identity_mismatch(&old, old_identity).is_some() {
-            return Err(CarrierStage2RecordError::RecordIdentityMismatch);
-        }
-        if !old.snapshot.terminalized_by_vm_destroy || old.snapshot.mapped {
-            return Err(CarrierStage2RecordError::RecordNotTerminal);
-        }
-        if old.snapshot.release_in_flight {
-            return Err(CarrierStage2RecordError::ReleaseInFlight);
-        }
-        if old.snapshot.vm_generation == live_generation {
-            return Err(CarrierStage2RecordError::VmGenerationMismatch);
-        }
-        if host_addr == 0 || host_addr != old.snapshot.host_addr {
-            return Err(CarrierStage2RecordError::InvalidExtent);
-        }
-        let next_id = state
-            .next_stage2_record_id
-            .checked_add(1)
-            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
-        let record_id = CarrierStage2RecordId(state.next_stage2_record_id);
-        state.next_stage2_record_id = next_id;
-        let identity = CarrierStage2RecordIdentity {
-            record_id,
-            vm_generation: live_generation,
-            logical_owner: old_identity.logical_owner,
-        };
-        state.stage2_records.insert(
-            record_id,
-            CarrierStage2Record {
-                snapshot: CarrierStage2RecordSnapshot {
-                    record_id,
-                    vm_generation: live_generation,
-                    ipa: old.snapshot.ipa,
-                    len: old.snapshot.len,
-                    host_addr,
-                    mapped: true,
-                    backend_map_installed: true,
-                    release_ipa: old.snapshot.release_ipa,
-                    perms,
-                    logical_owner: old.snapshot.logical_owner,
-                    pin_count: 0,
-                    retirement_requested: false,
-                    retry_eligible: false,
-                    retry_pending: None,
-                    terminalized_by_vm_destroy: false,
-                    superseded_by_rebind: false,
-                    release_in_flight: false,
-                    release_retry_pending: false,
-                },
-                unmap_in_flight: false,
-            },
-        );
-        state.index_record(record_id, old.snapshot.ipa, old.snapshot.len);
-        let old = state
-            .stage2_records
-            .get_mut(&old_identity.record_id)
-            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
-        old.snapshot.release_ipa = false;
-        old.snapshot.superseded_by_rebind = true;
-        Ok(identity)
+        self.state
+            .rebind_terminal_stage2_record(&HVF_CUSTODY_SEAL, old_identity, host_addr, perms)
     }
 
     pub(crate) fn stage2_record_snapshot(
         &self,
         record_id: CarrierStage2RecordId,
     ) -> Option<CarrierStage2RecordSnapshot> {
-        self.state
-            .lock()
-            .stage2_records
-            .get(&record_id)
-            .map(|record| record.snapshot)
+        self.state.stage2_record_snapshot(record_id)
     }
 
     pub(crate) fn stage2_record_covering(
@@ -1514,26 +1115,7 @@ impl CarrierVmCustody {
         ipa: u64,
         len: usize,
     ) -> Option<CarrierStage2RecordIdentity> {
-        let state = self.state.lock();
-        let (&(base, length), ids) = state
-            .stage2_extent_index
-            .range(..=(ipa, u64::MAX))
-            .next_back()?;
-        let end = ipa.checked_add(len as u64)?;
-        if end > base.checked_add(length)? {
-            return None;
-        }
-        ids.iter().rev().find_map(|id| {
-            let record = state.stage2_records.get(id)?;
-            let snapshot = record.snapshot;
-            (snapshot.mapped && !snapshot.terminalized_by_vm_destroy).then_some(
-                CarrierStage2RecordIdentity {
-                    record_id: *id,
-                    vm_generation: snapshot.vm_generation,
-                    logical_owner: snapshot.logical_owner,
-                },
-            )
-        })
+        self.state.stage2_record_covering(ipa, len)
     }
 
     pub(crate) fn stage2_identity_mismatch(
@@ -1547,24 +1129,8 @@ impl CarrierVmCustody {
         self: &std::sync::Arc<Self>,
         identity: CarrierStage2RecordIdentity,
     ) -> Result<CarrierStage2Pin, CarrierStage2PinError> {
-        let mut state = self.state.lock();
-        match state.lifecycle {
-            CarrierVmLifecycle::Live(generation) if generation == identity.vm_generation => {}
-            CarrierVmLifecycle::Live(_) => {
-                return Err(CarrierStage2PinError::VmGenerationMismatch);
-            }
-            CarrierVmLifecycle::Vacant
-            | CarrierVmLifecycle::Creating(_)
-            | CarrierVmLifecycle::Destroying(_) => {
-                return Err(CarrierStage2PinError::VmNotLive);
-            }
-        }
-        let record = state
-            .stage2_records
-            .get_mut(&identity.record_id)
-            .ok_or(CarrierStage2PinError::NotFound)?;
-        carrick_core::mm::retirement::pin_record(
-            record,
+        self.state.pin_stage2_record(
+            &HVF_CUSTODY_SEAL,
             identity,
             CarrierPinVenue(std::sync::Arc::downgrade(self)),
         )
@@ -1574,11 +1140,8 @@ impl CarrierVmCustody {
         &self,
         identity: CarrierStage2RecordIdentity,
     ) -> CarrierStage2RetireOutcome {
-        let mut state = self.state.lock();
-        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
-            return CarrierStage2RetireOutcome::NotFound;
-        };
-        carrick_core::mm::retirement::request_record_retirement(record, identity)
+        self.state
+            .request_stage2_record_retirement(&HVF_CUSTODY_SEAL, identity)
     }
 
     pub(crate) fn retire_stage2_record_using(
@@ -1586,25 +1149,8 @@ impl CarrierVmCustody {
         identity: CarrierStage2RecordIdentity,
         unmap: impl FnOnce(u64, usize) -> Result<(), CarrierStage2BackendError>,
     ) -> CarrierStage2RetireOutcome {
-        let (ipa, len) = {
-            let mut state = self.state.lock();
-            let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
-                return CarrierStage2RetireOutcome::NotFound;
-            };
-            match carrick_core::mm::retirement::prepare_record_retirement(record, identity) {
-                carrick_core::mm::retirement::RecordRetirement::Complete(outcome) => {
-                    return outcome;
-                }
-                carrick_core::mm::retirement::RecordRetirement::Unmap { ipa, len } => (ipa, len),
-            }
-        };
-
-        let backend_result = unmap(ipa, len);
-        let mut state = self.state.lock();
-        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
-            return CarrierStage2RetireOutcome::NotFound;
-        };
-        carrick_core::mm::retirement::settle_record_retirement(record, identity, backend_result)
+        self.state
+            .retire_stage2_record_using(&HVF_CUSTODY_SEAL, identity, unmap)
     }
 }
 
@@ -1627,17 +1173,9 @@ impl CarrierVmCustody {
     /// Release one pin on the exact record `identity` (the drop half of
     /// [`Self::pin_stage2_record`]).
     pub(crate) fn release_stage2_pin(&self, identity: CarrierStage2RecordIdentity) {
-        use carrick_core::mm::retirement::{RecordPinRelease, release_record_pin_outcome};
-        let outcome = {
-            let mut state = self.state.lock();
-            let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
-                return;
-            };
-            let outcome = release_record_pin_outcome(record, identity);
-            if outcome == RecordPinRelease::RemovePredecessor {
-                let _ = state.remove_record(identity.record_id);
-            }
-            outcome
+        use carrick_core::mm::retirement::RecordPinRelease;
+        let Some(outcome) = self.state.release_stage2_pin(&HVF_CUSTODY_SEAL, identity) else {
+            return;
         };
         if outcome == RecordPinRelease::ReadyToRetry {
             self.request_global_frame_retirement_retry();
@@ -1666,66 +1204,6 @@ pub(crate) fn custody_transition_error(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[cfg(test)]
-pub(crate) fn create_vm_with_custody_using<T>(
-    custody: &CarrierVmCustody,
-    context: &str,
-    create: impl FnOnce() -> Result<T, TrapError>,
-    record_created: impl FnOnce(),
-) -> Result<T, TrapError> {
-    let generation = custody
-        .begin_create()
-        .map_err(|error| custody_transition_error(context, "begin_create", error))?;
-    match create() {
-        Ok(vm) => {
-            custody
-                .commit_create(generation)
-                .map_err(|error| custody_transition_error(context, "commit_create", error))?;
-            record_created();
-            Ok(vm)
-        }
-        Err(error) => {
-            custody
-                .abort_create(generation)
-                .map_err(|error| custody_transition_error(context, "abort_create", error))?;
-            Err(error)
-        }
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[cfg(test)]
-pub(crate) fn destroy_vm_with_custody_using(
-    custody: &CarrierVmCustody,
-    context: &str,
-    destroy: impl FnOnce() -> carrick_aarch64::stage2::Stage2Status,
-    record_released: impl FnOnce(),
-) -> Result<(), TrapError> {
-    let generation = custody.live_generation().ok_or_else(|| {
-        TrapError::Hypervisor(format!(
-            "{context}: carrier VM custody has no live generation"
-        ))
-    })?;
-    custody
-        .begin_destroy(generation)
-        .map_err(|error| custody_transition_error(context, "begin_destroy", error))?;
-    let rc = destroy();
-    if rc != 0 {
-        custody
-            .abort_destroy(generation)
-            .map_err(|error| custody_transition_error(context, "abort_destroy", error))?;
-        return Err(TrapError::Hypervisor(format!(
-            "{context}: hv_vm_destroy rc={rc:#x}"
-        )));
-    }
-    custody
-        .commit_destroy(generation)
-        .map_err(|error| custody_transition_error(context, "commit_destroy", error))?;
-    record_released();
-    Ok(())
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn destroy_vm_with_custody(
     custody: &CarrierVmCustody,
     context: &str,
@@ -1733,11 +1211,151 @@ pub(crate) fn destroy_vm_with_custody(
     destroy_vm_with_custody_target(custody, context, CarrierVmDestroyTarget::Live)
 }
 
+/// This carrier's VM handle, as the neutral custody protocol drives it
+/// (#3368 S3-P2a cluster 6). The applevisor VM stays behind it: production
+/// destroys through `inventory_stage2_destroy` and publishes the release
+/// through `record_vm_released`. A unit test injects those two and nothing
+/// else, so HVF's own custody hooks still run under the neutral protocol.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::clone::Clone, ::core::marker::Copy)]
-pub(crate) enum CarrierVmDestroyTarget {
-    Live,
-    Creating(CarrierVmGeneration),
+pub(crate) struct HvfCarrierVm<'a, D, R> {
+    custody: &'a CarrierVmCustody,
+    destroy: D,
+    released: R,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type HvfProductionCarrierVm<'a> =
+    HvfCarrierVm<'a, fn() -> carrick_aarch64::stage2::Stage2Status, fn()>;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn production_raw_destroy() -> carrick_aarch64::stage2::Stage2Status {
+    // SAFETY: the custody protocol calls this only for its Destroying
+    // generation or its exact Creating rollback, after the carrier joined
+    // every vCPU of the VM, as `destroy_vm_with_custody_target` always did.
+    unsafe { inventory_stage2_destroy() }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl<'a> HvfProductionCarrierVm<'a> {
+    pub(crate) fn production(custody: &'a CarrierVmCustody) -> Self {
+        HvfCarrierVm {
+            custody,
+            destroy: production_raw_destroy,
+            released: record_vm_released,
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl<D, R> carrick_aarch64::carrier_custody::CarrierVmHandle for HvfCarrierVm<'_, D, R>
+where
+    D: Fn() -> carrick_aarch64::stage2::Stage2Status,
+    R: Fn(),
+{
+    type Brand = HvfCustodyBrand;
+    type Released = crate::fork_stock::ForkStockHostCustody;
+
+    fn ledger(&self, _seal: &HvfCustodySeal) -> &CarrierVmLedger {
+        &self.custody.state
+    }
+
+    fn destroy_vm(&self, _seal: &HvfCustodySeal) -> carrick_aarch64::stage2::Stage2Status {
+        (self.destroy)()
+    }
+
+    fn destroy_begun(&self, _seal: &HvfCustodySeal) {
+        crate::probes::vm_lifecycle(2, -1);
+    }
+
+    fn join_physical_callbacks(&self, _seal: &HvfCustodySeal) {
+        self.custody
+            .native_root_waits
+            .clear_all_before_mapping_release();
+    }
+
+    fn release_destroyed(
+        &self,
+        seal: &HvfCustodySeal,
+        generation: CarrierVmGeneration,
+    ) -> Result<crate::fork_stock::ForkStockHostCustody, CarrierVmCustodyError> {
+        let custody = self.custody;
+        // Match grant publication/return: aperture precedes lifecycle state.
+        let mut metadata = custody.metadata_aperture.lock();
+        let mut state = custody.state.lock_destroying(seal, generation)?;
+        if let CarrierFramePoolState::Active(pool) = std::mem::replace(
+            &mut *custody.frame_pool.lock(),
+            CarrierFramePoolState::Uninitialized,
+        ) {
+            pool.forget_backend_mapping();
+        }
+        if let CarrierRootSlotPoolState::Active(pool) = std::mem::replace(
+            &mut *custody.root_slot_pool.lock(),
+            CarrierRootSlotPoolState::Uninitialized,
+        ) {
+            pool.forget_backend_mapping();
+        }
+        metadata.release_destroyed_vm(generation.0, |identity| {
+            let _ = state.remove_record(identity.record_id);
+        });
+        Ok(std::mem::replace(
+            &mut *custody.fork_stock.lock(),
+            crate::fork_stock::ForkStockHostCustody::with_asids(
+                custody.transfer_carrier,
+                custody.asids.clone(),
+            ),
+        ))
+    }
+
+    fn settle_physical_grants(
+        &self,
+        _seal: &HvfCustodySeal,
+    ) -> Result<(), carrick_aarch64::carrier_custody::UnsettledPhysicalGrants> {
+        // Failed physical proof retains the exact grants and Destroying
+        // generation. It cannot admit a successor or free unknown backing.
+        self.custody
+            .native_root_replies
+            .lock()
+            .release_destroyed_vm()
+            .map_err(|_| carrick_aarch64::carrier_custody::UnsettledPhysicalGrants)
+    }
+
+    fn vm_released(&self, _seal: &HvfCustodySeal) {
+        (self.released)();
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn destroy_vm_with_custody_on<D, R>(
+    vm: &HvfCarrierVm<'_, D, R>,
+    context: &str,
+    target: CarrierVmDestroyTarget,
+) -> Result<(), TrapError>
+where
+    D: Fn() -> carrick_aarch64::stage2::Stage2Status,
+    R: Fn(),
+{
+    use carrick_aarch64::carrier_custody::CarrierVmDestroyError;
+    carrick_aarch64::carrier_custody::destroy_vm_with_custody(&HVF_CUSTODY_SEAL, vm, target)
+        .map_err(|error| match error {
+            CarrierVmDestroyError::NoLiveGeneration => TrapError::Hypervisor(format!(
+                "{context}: carrier VM custody has no live generation"
+            )),
+            CarrierVmDestroyError::NoExactCreating(generation) => TrapError::Hypervisor(format!(
+                "{context}: carrier VM custody has no exact Creating generation {generation:?}"
+            )),
+            CarrierVmDestroyError::Transition { transition, error } => {
+                custody_transition_error(context, transition, error)
+            }
+            CarrierVmDestroyError::Backend { status, target } => {
+                let retained = match target {
+                    CarrierVmDestroyTarget::Live => "exact Live custody restored",
+                    CarrierVmDestroyTarget::Creating(_) => "exact Creating custody retained",
+                };
+                TrapError::Hypervisor(format!(
+                    "{context}: hv_vm_destroy rc={status:#x}; {retained}"
+                ))
+            }
+        })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1746,66 +1364,34 @@ pub(crate) fn destroy_vm_with_custody_target(
     context: &str,
     target: CarrierVmDestroyTarget,
 ) -> Result<(), TrapError> {
-    let generation = match target {
-        CarrierVmDestroyTarget::Live => {
-            let generation = custody.live_generation().ok_or_else(|| {
-                TrapError::Hypervisor(format!(
-                    "{context}: carrier VM custody has no live generation"
-                ))
-            })?;
-            custody
-                .begin_destroy(generation)
-                .map_err(|error| custody_transition_error(context, "begin_destroy", error))?;
-            crate::probes::vm_lifecycle(2, -1);
-            generation
-        }
-        CarrierVmDestroyTarget::Creating(generation) => {
-            if custody.creating_generation() != Some(generation) {
-                return Err(TrapError::Hypervisor(format!(
-                    "{context}: carrier VM custody has no exact Creating generation {generation:?}"
-                )));
-            }
-            generation
-        }
-    };
+    destroy_vm_with_custody_on(&HvfCarrierVm::production(custody), context, target)
+}
 
-    let rc = unsafe { inventory_stage2_destroy() };
-    if rc != 0 {
-        if matches!(target, CarrierVmDestroyTarget::Live) {
-            custody
-                .abort_destroy(generation)
-                .map_err(|error| custody_transition_error(context, "abort_destroy", error))?;
-        }
-        let retained = match target {
-            CarrierVmDestroyTarget::Live => "exact Live custody restored",
-            CarrierVmDestroyTarget::Creating(_) => "exact Creating custody retained",
-        };
-        return Err(TrapError::Hypervisor(format!(
-            "{context}: hv_vm_destroy rc={rc:#x}; {retained}"
-        )));
-    }
-
-    match target {
-        CarrierVmDestroyTarget::Live => {
-            custody
-                .commit_destroy(generation)
-                .map_err(|error| custody_transition_error(context, "commit_destroy", error))?;
-            record_vm_released();
-            Ok(())
-        }
-        CarrierVmDestroyTarget::Creating(_) => custody
-            .abort_created_vm_after_raw_destroy(generation)
-            .map_err(|error| custody_transition_error(context, "abort_created_vm", error)),
-    }
+/// The production destroy protocol with only the raw destroy and the
+/// release publication injected: HVF's own custody hooks still run.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn destroy_vm_with_custody_using(
+    custody: &CarrierVmCustody,
+    context: &str,
+    destroy: impl Fn() -> carrick_aarch64::stage2::Stage2Status,
+    record_released: impl Fn(),
+) -> Result<(), TrapError> {
+    destroy_vm_with_custody_on(
+        &HvfCarrierVm {
+            custody,
+            destroy,
+            released: record_released,
+        },
+        context,
+        CarrierVmDestroyTarget::Live,
+    )
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod carrier_vm_custody_tests {
     use super::{
-        CarrierLogicalOwner, CarrierStage2BackendError, CarrierStage2PinError,
-        CarrierStage2RecordIdentity, CarrierStage2RecordSpec, CarrierStage2RetireOutcome,
-        CarrierVmCustody, CarrierVmCustodyError, CarrierVmGeneration, create_vm_with_custody_using,
-        destroy_vm_with_custody_using,
+        CarrierLogicalOwner, CarrierStage2BackendError, CarrierStage2RecordSpec, CarrierVmCustody,
+        CarrierVmGeneration, destroy_vm_with_custody_using,
     };
 
     /// Work budget of the instruction-cache authority: an executable
@@ -3605,39 +3191,6 @@ mod carrier_vm_custody_tests {
     }
 
     #[test]
-    fn post_raw_create_failures_never_publish_live_and_terminalize_exact_setup_generation() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        for stage in ["initial-vcpu", "shared-wait-map", "exec-reconcile"] {
-            let custody = CarrierVmCustody::new();
-            let generation = custody.begin_create().expect("begin injected create");
-            let identity = custody
-                .register_stage2_record(stage2_spec(generation, 70))
-                .expect("setup may register exact Creating-generation records");
-            assert_eq!(
-                custody.live_generation(),
-                None,
-                "{stage} published too early"
-            );
-
-            custody
-                .abort_created_vm_after_raw_destroy(generation)
-                .expect("injected post-create failure rolls back exact raw VM");
-            assert_eq!(custody.live_generation(), None);
-            assert!(
-                custody
-                    .stage2_record_snapshot(identity.record_id)
-                    .is_some_and(|snapshot| {
-                        snapshot.vm_generation == generation && snapshot.terminalized_by_vm_destroy
-                    })
-            );
-            assert!(
-                custody.begin_create().is_ok(),
-                "{stage} did not restore Vacant"
-            );
-        }
-    }
-
-    #[test]
     fn frame_pool_and_commit_destroy_concurrent_lock_order() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         use std::sync::Arc;
@@ -3715,47 +3268,6 @@ mod carrier_vm_custody_tests {
                         && snapshot.mapped
                         && !snapshot.retirement_requested
                 })
-        );
-    }
-
-    #[test]
-    fn terminal_release_claim_blocks_generation_rebind_until_abort() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, _) = live_custody();
-        let identity = custody
-            .register_stage2_record(stage2_spec(custody.live_generation().expect("G1 live"), 91))
-            .expect("register G1 record");
-        destroy_vm_with_custody_using(
-            &custody,
-            "G1 destroy",
-            || carrick_aarch64::stage2::Stage2Status::SUCCESS,
-            || {},
-        )
-        .expect("destroy G1");
-        let _g2 = custody.begin_create().expect("begin G2 replay");
-        assert!(
-            custody
-                .claim_terminal_stage2_release(identity)
-                .expect("claim exact terminal release")
-                .is_some()
-        );
-        assert_eq!(
-            custody.rebind_terminal_stage2_record(
-                identity,
-                0x1234_0000,
-                stage2_spec(identity.vm_generation, 91).perms
-            ),
-            Err(super::CarrierStage2RecordError::ReleaseInFlight)
-        );
-        custody.abort_terminal_stage2_release(identity);
-        assert!(
-            custody
-                .rebind_terminal_stage2_record(
-                    identity,
-                    0x1234_0000,
-                    stage2_spec(identity.vm_generation, 91).perms,
-                )
-                .is_ok()
         );
     }
 
@@ -4495,214 +4007,6 @@ mod carrier_vm_custody_tests {
     }
 
     #[test]
-    fn abort_destroy_preserves_the_exact_live_generation_for_retry() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let generation = custody.begin_create().expect("begin first VM create");
-        custody
-            .commit_create(generation)
-            .expect("publish first VM generation");
-
-        custody
-            .begin_destroy(generation)
-            .expect("begin first VM destroy");
-        custody
-            .abort_destroy(generation)
-            .expect("failed backend destroy restores custody");
-
-        assert_eq!(custody.live_generation(), Some(generation));
-        custody
-            .begin_destroy(generation)
-            .expect("same generation remains retryable");
-    }
-
-    #[test]
-    fn committed_destroy_prevents_a_stale_generation_from_mutating_its_successor() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let first = custody.begin_create().expect("begin first VM create");
-        custody
-            .commit_create(first)
-            .expect("publish first VM generation");
-        custody.begin_destroy(first).expect("begin first destroy");
-
-        assert_eq!(
-            custody.begin_create(),
-            Err(CarrierVmCustodyError::LifecycleConflict)
-        );
-
-        custody
-            .commit_destroy(first)
-            .expect("terminalize first VM generation");
-        let second = custody.begin_create().expect("begin successor VM create");
-        assert_ne!(first, second);
-        custody
-            .commit_create(second)
-            .expect("publish successor VM generation");
-
-        assert_eq!(
-            custody.begin_destroy(first),
-            Err(CarrierVmCustodyError::StaleGeneration)
-        );
-        assert_eq!(custody.live_generation(), Some(second));
-    }
-
-    #[test]
-    fn aborted_create_returns_custody_to_vacant_without_reusing_the_generation() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let failed = custody.begin_create().expect("begin failed VM create");
-        custody
-            .abort_create(failed)
-            .expect("failed backend create returns custody");
-
-        let successor = custody.begin_create().expect("retry VM create");
-        assert_ne!(failed, successor);
-        custody
-            .commit_create(successor)
-            .expect("publish retry generation");
-        assert_eq!(custody.live_generation(), Some(successor));
-    }
-
-    #[test]
-    fn backend_destroy_failure_preserves_live_custody_and_skips_release_publication() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let generation = custody.begin_create().expect("begin VM create");
-        custody
-            .commit_create(generation)
-            .expect("publish VM generation");
-        let released = std::sync::atomic::AtomicBool::new(false);
-
-        let result = destroy_vm_with_custody_using(
-            &custody,
-            "test destroy",
-            || carrick_aarch64::stage2::Stage2Status::from_raw(0xfae9_4001),
-            || released.store(true, std::sync::atomic::Ordering::SeqCst),
-        );
-
-        assert!(matches!(result, Err(super::TrapError::Hypervisor(_))));
-        assert_eq!(custody.live_generation(), Some(generation));
-        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
-            custody.begin_create(),
-            Err(CarrierVmCustodyError::LifecycleConflict),
-            "failed destroy must not admit a successor VM"
-        );
-    }
-
-    #[test]
-    fn backend_destroy_success_terminalizes_before_release_publication() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let generation = custody.begin_create().expect("begin VM create");
-        custody
-            .commit_create(generation)
-            .expect("publish VM generation");
-        let released_after_terminal = std::cell::Cell::new(false);
-
-        destroy_vm_with_custody_using(
-            &custody,
-            "test destroy",
-            || carrick_aarch64::stage2::Stage2Status::SUCCESS,
-            || released_after_terminal.set(custody.live_generation().is_none()),
-        )
-        .expect("destroy transaction succeeds");
-
-        assert!(released_after_terminal.get());
-        assert!(custody.begin_create().is_ok());
-    }
-
-    #[test]
-    fn backend_create_failure_returns_custody_to_vacant_and_skips_publication() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let published = std::cell::Cell::new(false);
-
-        let result = create_vm_with_custody_using(
-            &custody,
-            "test create",
-            || {
-                Err::<(), _>(super::TrapError::Hypervisor(
-                    "injected create failure".into(),
-                ))
-            },
-            || published.set(true),
-        );
-
-        assert!(matches!(result, Err(super::TrapError::Hypervisor(_))));
-        assert!(!published.get());
-        assert!(
-            custody.begin_create().is_ok(),
-            "failed create must return carrier custody to Vacant"
-        );
-    }
-
-    #[test]
-    fn backend_create_success_commits_generation_before_publication() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let custody = CarrierVmCustody::new();
-        let published_generation = std::cell::Cell::new(None);
-
-        let value = create_vm_with_custody_using(
-            &custody,
-            "test create",
-            || Ok(17_u8),
-            || published_generation.set(custody.live_generation()),
-        )
-        .expect("create transaction succeeds");
-
-        assert_eq!(value, 17);
-        assert_eq!(published_generation.get(), custody.live_generation());
-        assert!(published_generation.get().is_some());
-    }
-
-    #[test]
-    fn persistent_unmap_failure_retains_the_exact_record_for_retry() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, generation) = live_custody();
-        let identity = custody
-            .register_stage2_record(stage2_spec(generation, 11))
-            .expect("register exact stage-2 record");
-        let second = custody
-            .register_stage2_record(CarrierStage2RecordSpec {
-                ipa: 0x8000,
-                host_addr: 0x5678_0000,
-                ..stage2_spec(generation, 12)
-            })
-            .expect("register second exact stage-2 record");
-        assert_ne!(identity.record_id, second.record_id);
-        let injected = CarrierStage2BackendError::HvReturn(0xfae9_4001);
-
-        assert_eq!(
-            custody.retire_stage2_record_using(identity, |_, _| Err(injected)),
-            CarrierStage2RetireOutcome::RetryPending(injected)
-        );
-        let retained = custody
-            .stage2_record_snapshot(identity.record_id)
-            .expect("failed unmap record remains in carrier custody");
-        assert_eq!(retained.vm_generation, generation);
-        assert_eq!(retained.ipa, 0x4000);
-        assert_eq!(retained.len, 0x4000);
-        assert_eq!(retained.host_addr, 0x1234_0000);
-        assert!(retained.mapped);
-        assert!(retained.release_ipa);
-        assert_eq!(retained.logical_owner, identity.logical_owner);
-        assert_eq!(retained.retry_pending, Some(injected));
-
-        assert_eq!(
-            custody.retire_stage2_record_using(identity, |_, _| Ok(())),
-            CarrierStage2RetireOutcome::RetiredUnmapped
-        );
-        assert!(
-            !custody
-                .stage2_record_snapshot(identity.record_id)
-                .expect("retired tombstone remains exact")
-                .mapped
-        );
-    }
-
-    #[test]
     fn carrier_safe_point_failure_retains_directory_identity_until_exact_retry_finishes() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let (custody, generation) = live_custody();
@@ -4748,48 +4052,6 @@ mod carrier_vm_custody_tests {
         assert_eq!(releases, 1);
         assert!(!custody.carrier_stage2_records.lock().contains_key(&key));
         assert!(custody.stage2_record_snapshot(identity.record_id).is_none());
-    }
-
-    #[test]
-    fn last_pin_drop_is_non_panicking_and_only_marks_retry_eligibility() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, generation) = live_custody();
-        let identity = custody
-            .register_stage2_record(stage2_spec(generation, 21))
-            .expect("register pinned record");
-        let pin = custody
-            .pin_stage2_record(identity)
-            .expect("pin exact record");
-        let unmap_calls = std::cell::Cell::new(0_u32);
-
-        assert_eq!(
-            custody.retire_stage2_record_using(identity, |_, _| {
-                unmap_calls.set(unmap_calls.get() + 1);
-                Ok(())
-            }),
-            CarrierStage2RetireOutcome::DeferredActivePins
-        );
-        assert_eq!(unmap_calls.get(), 0);
-        assert!(matches!(
-            custody.pin_stage2_record(identity),
-            Err(CarrierStage2PinError::RetirementRequested)
-        ));
-        drop(pin);
-        let eligible = custody
-            .stage2_record_snapshot(identity.record_id)
-            .expect("last-pin drop retains record");
-        assert_eq!(eligible.pin_count, 0);
-        assert!(eligible.retry_eligible);
-        assert!(eligible.mapped);
-
-        assert_eq!(
-            custody.retire_stage2_record_using(identity, |_, _| {
-                unmap_calls.set(unmap_calls.get() + 1);
-                Ok(())
-            }),
-            CarrierStage2RetireOutcome::RetiredUnmapped
-        );
-        assert_eq!(unmap_calls.get(), 1);
     }
 
     #[test]
@@ -5006,132 +4268,6 @@ mod carrier_vm_custody_tests {
             custody.claim_terminal_stage2_release(identity),
             Ok(None),
             "fixed test lease owns no IPA allocation to release"
-        );
-    }
-
-    #[test]
-    fn successful_vm_destroy_terminalizes_generation_without_post_destroy_unmap() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, generation) = live_custody();
-        let first = custody
-            .register_stage2_record(stage2_spec(generation, 31))
-            .expect("register first record");
-        let second = custody
-            .register_stage2_record(CarrierStage2RecordSpec {
-                ipa: 0xc000,
-                host_addr: 0x9abc_0000,
-                ..stage2_spec(generation, 32)
-            })
-            .expect("register second record");
-
-        destroy_vm_with_custody_using(
-            &custody,
-            "test destroy",
-            || carrick_aarch64::stage2::Stage2Status::SUCCESS,
-            || {},
-        )
-        .expect("destroy exact generation");
-        let post_destroy_unmaps = std::cell::Cell::new(0_u32);
-        for identity in [first, second] {
-            assert_eq!(
-                custody.retire_stage2_record_using(identity, |_, _| {
-                    post_destroy_unmaps.set(post_destroy_unmaps.get() + 1);
-                    Ok(())
-                }),
-                CarrierStage2RetireOutcome::TerminalizedByVmDestroy
-            );
-        }
-        assert_eq!(post_destroy_unmaps.get(), 0);
-    }
-
-    #[test]
-    fn failed_vm_destroy_preserves_records_and_live_generation() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, generation) = live_custody();
-        let identity = custody
-            .register_stage2_record(stage2_spec(generation, 41))
-            .expect("register record");
-        let before = custody
-            .stage2_record_snapshot(identity.record_id)
-            .expect("record before destroy");
-
-        assert!(
-            destroy_vm_with_custody_using(
-                &custody,
-                "test destroy",
-                || carrick_aarch64::stage2::Stage2Status::from_raw(0xfae9_4001),
-                || {},
-            )
-            .is_err()
-        );
-
-        assert_eq!(custody.live_generation(), Some(generation));
-        assert_eq!(
-            custody.stage2_record_snapshot(identity.record_id),
-            Some(before)
-        );
-        assert_eq!(
-            custody.retire_stage2_record_using(identity, |_, _| Ok(())),
-            CarrierStage2RetireOutcome::RetiredUnmapped
-        );
-    }
-
-    #[test]
-    fn cross_generation_same_key_rejects_old_vm_and_owner_identities() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let (custody, first_generation) = live_custody();
-        let first = custody
-            .register_stage2_record(stage2_spec(first_generation, 51))
-            .expect("register predecessor record");
-        destroy_vm_with_custody_using(
-            &custody,
-            "test destroy",
-            || carrick_aarch64::stage2::Stage2Status::SUCCESS,
-            || {},
-        )
-        .expect("destroy predecessor VM");
-        let second_generation = custody.begin_create().expect("begin successor create");
-        custody
-            .commit_create(second_generation)
-            .expect("publish successor generation");
-        let second = custody
-            .register_stage2_record(stage2_spec(second_generation, 52))
-            .expect("register same-key successor");
-        assert_ne!(first.record_id, second.record_id);
-        let unmap_calls = std::cell::Cell::new(0_u32);
-
-        assert_eq!(
-            custody.retire_stage2_record_using(
-                CarrierStage2RecordIdentity {
-                    vm_generation: first_generation,
-                    ..second
-                },
-                |_, _| {
-                    unmap_calls.set(unmap_calls.get() + 1);
-                    Ok(())
-                },
-            ),
-            CarrierStage2RetireOutcome::VmGenerationMismatch
-        );
-        assert_eq!(
-            custody.retire_stage2_record_using(
-                CarrierStage2RecordIdentity {
-                    logical_owner: first.logical_owner,
-                    ..second
-                },
-                |_, _| {
-                    unmap_calls.set(unmap_calls.get() + 1);
-                    Ok(())
-                },
-            ),
-            CarrierStage2RetireOutcome::OwnerGenerationMismatch
-        );
-        assert_eq!(unmap_calls.get(), 0);
-        assert!(
-            custody
-                .stage2_record_snapshot(second.record_id)
-                .expect("successor remains mapped")
-                .mapped
         );
     }
 }
