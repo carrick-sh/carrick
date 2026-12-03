@@ -6810,6 +6810,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn handback_current(&self, slot: SlotId, record: RecordId) -> CurrentHandback {
         let rec = self.record(record);
         let s = self.slot(slot);
+        if s.current.load(Ordering::Acquire) & SWITCHED_WAKE != 0 {
+            return CurrentHandback::Lost;
+        }
         s.current.store(NIL, Ordering::Release);
         let from = rec.claim();
         let (Claim::OnCpu { slot: owner, seq } | Claim::OnCpuRequested { slot: owner, seq }) = from
