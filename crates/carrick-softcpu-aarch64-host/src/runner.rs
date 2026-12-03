@@ -1405,16 +1405,26 @@ where
         .vm_mut()
         .bind_kernel_frame_inventory(&kernel, init_ctx.shared().mm().id());
     drop(init_ctx);
-    let capabilities = carrick_hal::GuestVmBackend::host_ptr(
+    let zone_ptr = carrick_hal::GuestVmBackend::host_ptr(
         engine.backend(),
         carrick_el1_abi::EL1_ZONE_BASE,
         std::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-    )
-    // SAFETY: this engine retains its mapped, initialized zone for the
-    // entire drive; the zone address and length are checked by host_ptr.
-    .and_then(|ptr| unsafe { ptr.cast::<carrick_el1_abi::ZoneTables>().as_ref() })
-    .and_then(|zone| zone.carrier_capabilities())
-    .ok_or_else(|| "soft carrier capabilities missing before syscall dispatch".to_owned())?;
+    );
+    let capabilities = match zone_ptr {
+        Some(ptr) => {
+            // SAFETY: this engine retains its mapped zone for the entire
+            // drive; the address and length are checked by host_ptr.
+            let zone = unsafe { ptr.cast::<carrick_el1_abi::ZoneTables>().as_ref() }
+                .ok_or_else(|| "soft carrier capability zone pointer is null".to_owned())?;
+            zone.carrier_capabilities().ok_or_else(|| {
+                "soft carrier capabilities missing before syscall dispatch".to_owned()
+            })?
+        }
+        // Bare images have no EL1 zone to stamp. Use the same backend-owned
+        // policy source that bring_up_with_executor uses for zoned images.
+        None => crate::facade::soft_carrier_capabilities()
+            .map_err(|error| format!("soft bare carrier capabilities: {error}"))?,
+    };
 
     while syscall_turns < max_syscalls {
         // Settle the host-work doorbell EL1 or an owed kick rang before this
