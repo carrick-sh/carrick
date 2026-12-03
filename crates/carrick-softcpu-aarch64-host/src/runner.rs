@@ -279,6 +279,7 @@ pub struct SoftSingleProcessConfig<'a> {
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
     pub rootfs_dir: Option<&'a Path>,
+    pub workdir: Option<&'a str>,
     pub el1_elf_override: Option<&'a [u8]>,
     pub max_syscalls: usize,
 }
@@ -292,6 +293,7 @@ impl<'a> SoftSingleProcessConfig<'a> {
             argv: vec![executable_path.as_bytes().to_vec()],
             envp: Vec::new(),
             rootfs_dir: None,
+            workdir: None,
             el1_elf_override: None,
             max_syscalls: 4096,
         }
@@ -1077,6 +1079,11 @@ where
             )
         })?;
         dispatcher.set_rootfs_layer(rootfs);
+    }
+    if let Some(workdir) = config.workdir {
+        dispatcher
+            .try_set_cwd(workdir)
+            .map_err(|e| format!("set initial workdir {workdir:?}: errno {}", e.get()))?;
     }
 
     let argv = if config.argv.is_empty() {

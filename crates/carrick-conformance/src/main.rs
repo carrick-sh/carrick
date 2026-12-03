@@ -122,6 +122,13 @@ struct Args {
     /// TOML mapping from manifest image tags to published digest references.
     #[arg(long)]
     suiteboard_images: Option<PathBuf>,
+    /// Linked production EL1 ELF for `--lane soft-a64`.
+    #[arg(long)]
+    el1_elf: Option<PathBuf>,
+    /// Optional pre-exported `{ "<image-ref>": NativeRootfs }` JSON map for
+    /// `--lane soft-a64` (avoids touching Docker or a registry during Carrick shards).
+    #[arg(long)]
+    soft_rootfs_map: Option<PathBuf>,
     /// Filter to these suite names (repeatable).
     #[arg(long)]
     suite: Vec<String>,
@@ -394,15 +401,21 @@ fn run() -> anyhow::Result<ExitCode> {
                 && args.bless_from.is_none()
                 && !args.refresh_oracle
                 && args.flake_retries == 0
-                && args.shard.is_none()
                 && args.merge_shards.is_empty()
                 && !args.generate_suites
                 && args.seed_oracle.is_none()
                 && !args.check_matrix
                 && !args.render_matrix
                 && args.oracle == lane::OracleBackend::Docker
-                && matches!(args.lane.as_str(), "hvf" | "kvm-local"),
-            "suiteboard requires a local HVF/KVM lane and conflicts with gate, retry and artifact maintenance modes"
+                && matches!(
+                    args.lane.as_str(),
+                    "hvf" | "kvm-local" | "soft-a64" | "soft-aarch64"
+                ),
+            "suiteboard requires a local HVF/KVM/soft-a64 lane and conflicts with gate, retry and artifact maintenance modes"
+        );
+        anyhow::ensure!(
+            args.shard.is_none() || (!args.oracle_fill && args.runs.map_or(1, |r| r.get()) == 1),
+            "sharded suiteboard runs require --runs 1 and cannot combine with --oracle-fill"
         );
         anyhow::ensure!(
             !args.oracle_fill || (args.runs.is_none() && !args.require_cached_oracle),
@@ -960,9 +973,55 @@ fn run() -> anyhow::Result<ExitCode> {
         preflight_bhyve_local(&args.carrick_bin)?;
     } else if matches!(lane, lane::Lane::NvmmLocal(_)) {
         preflight_nvmm_local(&args.carrick_bin)?;
+    } else if matches!(lane, lane::Lane::SoftA64(_)) {
+        preflight_soft_a64(&args.carrick_bin, args.el1_elf.as_deref())?;
     } else {
         preflight(&args.carrick_bin)?;
     }
+
+    let soft_roots: std::collections::BTreeMap<String, native::NativeRootfs> =
+        if matches!(lane, lane::Lane::SoftA64(_)) {
+            if let Some(map_path) = args.soft_rootfs_map.as_deref() {
+                let map = native::load_rootfs_map(map_path)?;
+                for suite in &selected {
+                    anyhow::ensure!(
+                        map.contains_key(&suite.image),
+                        "--soft-rootfs-map {} has no entry for {} (image {:?})",
+                        map_path.display(),
+                        suite.name,
+                        suite.image
+                    );
+                }
+                map
+            } else {
+                let mut map = std::collections::BTreeMap::new();
+                for suite in &selected {
+                    if !map.contains_key(&suite.image) {
+                        let rootfs = native::export_image_for_platform(
+                            &args.carrick_bin,
+                            &suite.image,
+                            lane.docker_platform(),
+                            suite.registry_host(),
+                        )?;
+                        map.insert(suite.image.clone(), rootfs);
+                    }
+                }
+                map
+            }
+        } else {
+            std::collections::BTreeMap::new()
+        };
+    let soft_el1_elf = args.el1_elf.as_deref();
+    let soft_ctx_for = |suite: &Suite| -> Option<engine::SoftRunContext<'_>> {
+        if matches!(lane, lane::Lane::SoftA64(_)) {
+            Some(engine::SoftRunContext {
+                rootfs: soft_roots.get(&suite.image)?,
+                el1_elf: soft_el1_elf?,
+            })
+        } else {
+            None
+        }
+    };
 
     let board_identity = suiteboard
         .then(|| suiteboard::Identity::capture(&args.carrick_bin, &lane))
@@ -983,8 +1042,12 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     // Image-freshness guard: re-pull carrick's copy of any selected image whose
     // registry digest moved, SERIALLY before the parallel carrick phase, so
-    // carrick and docker run identical bytes (see images.rs). Skipped on request.
-    if !args.no_image_refresh && args.oracle == lane::OracleBackend::Docker {
+    // carrick and docker run identical bytes (see images.rs). Skipped on request
+    // or when `--soft-rootfs-map` already supplies digest-pinned rootfs exports.
+    if !args.no_image_refresh
+        && args.oracle == lane::OracleBackend::Docker
+        && args.soft_rootfs_map.is_none()
+    {
         let imgs: Vec<String> = selected.iter().map(|s| s.image.clone()).collect();
         let refreshed = images::refresh_stale_images(&imgs, &carrick_bin, &lane);
         if refreshed > 0 {
@@ -1039,9 +1102,12 @@ fn run() -> anyhow::Result<ExitCode> {
             &carrick_bin,
             &run_id,
             &lane,
-            args.carrick_fast_timeout_s,
-            timeout_cap_s,
-            timeout_elapsed[i],
+            engine::CarrickTimeoutPolicy {
+                fast_timeout_s: args.carrick_fast_timeout_s,
+                timeout_cap_s,
+                oracle_elapsed_ms: timeout_elapsed[i],
+            },
+            soft_ctx_for(s),
         );
         eprintln!("  [carrick] {}", s.name);
         // Stream this suite's report NOW if its oracle is cached (the common
@@ -1192,9 +1258,12 @@ fn run() -> anyhow::Result<ExitCode> {
                     &carrick_bin,
                     &run_id,
                     &lane,
-                    args.carrick_fast_timeout_s,
-                    Some(0),
-                    None,
+                    engine::CarrickTimeoutPolicy {
+                        fast_timeout_s: args.carrick_fast_timeout_s,
+                        timeout_cap_s: Some(0),
+                        oracle_elapsed_ms: None,
+                    },
+                    soft_ctx_for(s),
                 );
                 let (serial_ms, serial_timed_out) = match out.as_ref() {
                     Ok(o) => (Some(o.elapsed_ms), o.timed_out),
@@ -1461,9 +1530,12 @@ fn run() -> anyhow::Result<ExitCode> {
                     &carrick_bin,
                     &run_id,
                     &lane,
-                    args.carrick_fast_timeout_s,
-                    args.carrick_timeout_cap_s,
-                    docker_sides[i].elapsed_ms,
+                    engine::CarrickTimeoutPolicy {
+                        fast_timeout_s: args.carrick_fast_timeout_s,
+                        timeout_cap_s: args.carrick_timeout_cap_s,
+                        oracle_elapsed_ms: docker_sides[i].elapsed_ms,
+                    },
+                    soft_ctx_for(s),
                 )
                 .ok();
                 let rep = build_report(
@@ -2951,6 +3023,43 @@ fn preflight_kvm_local(bin: &Path) -> anyhow::Result<()> {
             bin.display()
         );
     }
+    Ok(())
+}
+
+/// Local Linux/arm64 soft AArch64 preflight: validates the local carrick
+/// executable, the linked production EL1 ELF (`--el1-elf` or `CARRICK_A64_ELF`),
+/// and that this host is Linux arm64 (required by `HostBlockRunner`).
+fn preflight_soft_a64(bin: &Path, el1_elf: Option<&Path>) -> anyhow::Result<()> {
+    let meta = match std::fs::metadata(bin) {
+        Ok(m) => m,
+        Err(_) => anyhow::bail!(
+            "{} is missing — build carrick-cli with `--no-default-features --features platform-linux` first",
+            bin.display()
+        ),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        anyhow::ensure!(
+            meta.permissions().mode() & 0o111 != 0,
+            "{} exists but is not executable",
+            bin.display()
+        );
+    }
+    let elf_path = el1_elf.ok_or_else(|| {
+        anyhow::anyhow!("--lane soft-a64 requires the linked production EL1 ELF via --el1-elf")
+    })?;
+    let magic = std::fs::read(elf_path)
+        .map_err(|e| anyhow::anyhow!("read EL1 ELF {}: {e}", elf_path.display()))?;
+    anyhow::ensure!(
+        magic.starts_with(b"\x7fELF"),
+        "{} is not an ELF (soft-run loads the linked EL1 ELF, not the flat image)",
+        elf_path.display()
+    );
+    anyhow::ensure!(
+        cfg!(all(target_os = "linux", target_arch = "aarch64")),
+        "--lane soft-a64 requires a Linux arm64 host (HostBlockRunner)"
+    );
     Ok(())
 }
 

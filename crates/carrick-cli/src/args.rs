@@ -1109,6 +1109,9 @@ pub(crate) enum DebugCommand {
         /// The linked production EL1 ELF (default `CARRICK_A64_ELF`).
         #[arg(long)]
         el1_elf: Option<PathBuf>,
+        /// Initial guest working directory inside the rootfs (absolute path).
+        #[arg(short = 'w', long)]
+        workdir: Option<String>,
         /// A guest environment entry, `KEY=VALUE` (repeat the flag).
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,

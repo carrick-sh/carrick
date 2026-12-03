@@ -951,6 +951,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
             DebugCommand::SoftRun {
                 rootfs,
                 el1_elf,
+                workdir,
                 env,
                 max_syscalls,
                 summary_out,
@@ -958,6 +959,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
             } => crate::debug_soft_run::run(&crate::debug_soft_run::SoftRunOptions {
                 rootfs: &rootfs,
                 el1_elf: el1_elf.as_deref(),
+                workdir: workdir.as_deref(),
                 env: &env,
                 max_syscalls,
                 summary_out: summary_out.as_deref(),

@@ -200,9 +200,26 @@ pub struct NativeRootfs {
 }
 
 pub fn export_image(carrick: &Path, image: &str) -> anyhow::Result<NativeRootfs> {
-    let out = Command::new(carrick)
-        .args(["rootfs", "export", image, "--platform", "linux/amd64"])
-        .output()?;
+    export_image_for_platform(
+        carrick,
+        image,
+        crate::lane::DockerPlatform::LinuxAmd64,
+        None,
+    )
+}
+
+pub fn export_image_for_platform(
+    carrick: &Path,
+    image: &str,
+    platform: crate::lane::DockerPlatform,
+    registry_host: Option<&str>,
+) -> anyhow::Result<NativeRootfs> {
+    let mut cmd = Command::new(carrick);
+    cmd.args(["rootfs", "export", image, "--platform", platform.as_str()]);
+    if let Some(host) = registry_host {
+        cmd.env("CARRICK_INSECURE_REGISTRIES", host);
+    }
+    let out = cmd.output()?;
     anyhow::ensure!(
         out.status.success(),
         "rootfs export failed: {}",
@@ -217,6 +234,27 @@ pub fn export_image(carrick: &Path, image: &str) -> anyhow::Result<NativeRootfs>
         "rootfs export missing image identity or root"
     );
     Ok(rootfs)
+}
+
+/// Load a pre-exported `{ "<image-ref>": NativeRootfs }` JSON map (used by
+/// `--lane soft-a64 --soft-rootfs-map <path>` so CI shard runners never touch
+/// Docker or a local registry while running Carrick).
+pub fn load_rootfs_map(
+    path: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, NativeRootfs>> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| anyhow::anyhow!("read soft rootfs map {}: {e}", path.display()))?;
+    let map: std::collections::BTreeMap<String, NativeRootfs> = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow::anyhow!("parse soft rootfs map {}: {e}", path.display()))?;
+    for (image, rootfs) in &map {
+        anyhow::ensure!(
+            rootfs.image_digest.starts_with("sha256:") && rootfs.root.is_dir(),
+            "soft rootfs map entry {image:?} has invalid digest {:?} or missing root {}",
+            rootfs.image_digest,
+            rootfs.root.display()
+        );
+    }
+    Ok(map)
 }
 
 /// Identical static ELF, in a fresh chroot with the suite oracle's namespace
