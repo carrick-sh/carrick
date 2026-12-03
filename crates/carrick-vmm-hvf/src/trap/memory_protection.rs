@@ -8,6 +8,7 @@
 
 use super::*;
 pub(crate) use carrick_aarch64::alias_registry::*;
+pub(crate) use carrick_aarch64::memory_protection::*;
 
 // The neutral registry is generic over its publication-version owner. This
 // carrier instantiates it with its own directory key, which stays private to
@@ -30,6 +31,13 @@ pub(crate) type AliasRegistry =
 // accepts its own rows only, and no other crate can name the brand.
 pub(crate) type AliasBacking =
     carrick_aarch64::alias_registry::AliasBacking<HvpatchCarrierTaskStateKey>;
+// The moved remap limiter and COW diagnostic history are branded with the
+// same key (#3368 S3-P2a cluster 4): only this carrier, holding
+// `HVF_ALIAS_ROW_SEAL`, builds one.
+pub(crate) type AliasRemapLimiter =
+    carrick_aarch64::memory_protection::AliasRemapLimiter<HvpatchCarrierTaskStateKey>;
+pub(crate) type CowDiagnosticHistory =
+    carrick_aarch64::memory_protection::CowDiagnosticHistory<HvpatchCarrierTaskStateKey>;
 
 /// This carrier's construction and mutation authority for its alias rows
 /// (#3488). The field is private, so this module mints the only value, and
@@ -302,322 +310,6 @@ impl HvfAliasRegistryExt for AliasRegistry {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) const COW_DIAGNOSTIC_EXACT_KEY_LIMIT: usize = 1_024;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) const COW_DIAGNOSTIC_EXACT_HISTORY_LIMIT: usize = 16;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) enum CowDiagnosticRetirementOutcome {
-    Retired,
-    DeferredActivePins,
-    RetryPending,
-    TerminalizedByVmDestroy,
-    NotFound,
-    MismatchedGeneration {
-        current_generation: u64,
-        expected_generation: u64,
-    },
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) enum CowDiagnosticLifecycleKind {
-    InventoryPublished,
-    InventoryRemoved,
-    AliasPublished,
-    AliasRemoved,
-    AliasPreservedReused,
-    ForkSelected,
-    ForkDeduplicated,
-    ForkOmitted,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) enum CowDiagnosticLifecycleSite {
-    CowCommit,
-    ForeignCowCommit,
-    ForkPlan,
-    ForkMaterialization,
-    ProcessMaterialization,
-    AliasUnmap,
-    ReceiptRetirement,
-    ProcessRetirement,
-    ExecRetirement,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) enum CowDiagnosticAliasRevisionSite {
-    ForkSnapshotBegin,
-    ForkSnapshotEnd,
-    CowPublication,
-    ForeignCowPublication,
-    ExecPredecessorMutation,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) enum CowDiagnosticEvent {
-    PageTableBind {
-        mm_access: usize,
-        old_authority: usize,
-        new_authority: usize,
-        old_root: Option<u64>,
-        new_root: Option<u64>,
-    },
-    ReplacementCommitted {
-        custody: usize,
-        linux_pid: i32,
-        mm: u64,
-        semantic_va: u64,
-        old_physical_ipa: u64,
-        new_physical_ipa: u64,
-        new_host_addr: usize,
-        new_owner_generation: u64,
-        new_frame: u64,
-        new_mapping: u64,
-        retired_old_stage2: bool,
-    },
-    Retirement {
-        custody: usize,
-        ipa: u64,
-        length: u64,
-        expected_generation: Option<u64>,
-        outcome: CowDiagnosticRetirementOutcome,
-    },
-    AliasRevision {
-        site: CowDiagnosticAliasRevisionSite,
-        custody: usize,
-        linux_pid: i32,
-        mm: u64,
-        physical_ipa: u64,
-        revision: u64,
-    },
-    Lifecycle {
-        kind: CowDiagnosticLifecycleKind,
-        site: CowDiagnosticLifecycleSite,
-        custody: usize,
-        linux_pid: i32,
-        mm: u64,
-        mm_root_slot_base: u64,
-        semantic_va: u64,
-        semantic_length: u64,
-        logical_gpa: u64,
-        logical_length: u64,
-        physical_ipa: u64,
-        physical_length: u64,
-        owner_host_addr: usize,
-        owner_generation: u64,
-        frame: u64,
-        mapping: u64,
-    },
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl CowDiagnosticEvent {
-    pub(crate) fn is_relevant(
-        &self,
-        custody: usize,
-        physical_ipa: u64,
-        mm_access: Option<usize>,
-    ) -> bool {
-        match *self {
-            Self::PageTableBind {
-                mm_access: event_mm_access,
-                ..
-            } => mm_access == Some(event_mm_access),
-            Self::ReplacementCommitted {
-                custody: event_custody,
-                old_physical_ipa,
-                new_physical_ipa,
-                ..
-            } => {
-                event_custody == custody
-                    && (old_physical_ipa == physical_ipa || new_physical_ipa == physical_ipa)
-            }
-            Self::Retirement {
-                custody: event_custody,
-                ipa,
-                length,
-                ..
-            } => {
-                event_custody == custody
-                    && ipa <= physical_ipa
-                    && physical_ipa < ipa.saturating_add(length)
-            }
-            Self::AliasRevision {
-                custody: event_custody,
-                physical_ipa: event_physical_ipa,
-                ..
-            } => {
-                event_custody == custody
-                    && (event_physical_ipa == 0 || event_physical_ipa == physical_ipa)
-            }
-            Self::Lifecycle {
-                custody: event_custody,
-                physical_ipa: event_physical_ipa,
-                physical_length,
-                ..
-            } => {
-                (event_custody == 0 || event_custody == custody)
-                    && event_physical_ipa <= physical_ipa
-                    && physical_ipa < event_physical_ipa.saturating_add(physical_length)
-            }
-        }
-    }
-
-    pub(crate) fn exact_physical_keys(&self) -> Vec<(usize, u64)> {
-        match *self {
-            Self::ReplacementCommitted {
-                custody,
-                old_physical_ipa,
-                new_physical_ipa,
-                ..
-            } => {
-                if old_physical_ipa == new_physical_ipa {
-                    vec![(custody, old_physical_ipa)]
-                } else {
-                    vec![(custody, old_physical_ipa), (custody, new_physical_ipa)]
-                }
-            }
-            Self::Retirement { custody, ipa, .. } => vec![(custody, ipa)],
-            Self::AliasRevision {
-                custody,
-                physical_ipa,
-                ..
-            } if physical_ipa != 0 => vec![(custody, physical_ipa)],
-            Self::AliasRevision { .. } => Vec::new(),
-            Self::Lifecycle {
-                custody,
-                physical_ipa,
-                ..
-            } => vec![(custody, physical_ipa)],
-            Self::PageTableBind { .. } => Vec::new(),
-        }
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub(crate) struct CowDiagnosticRecord {
-    pub(crate) sequence: u64,
-    pub(crate) event: CowDiagnosticEvent,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::default::Default)]
-pub(crate) struct CowDiagnosticHistory {
-    pub(crate) rows: std::collections::VecDeque<CowDiagnosticRecord>,
-    pub(crate) exact_rows:
-        std::collections::BTreeMap<(usize, u64), std::collections::VecDeque<CowDiagnosticRecord>>,
-    pub(crate) exact_key_order: std::collections::VecDeque<(usize, u64)>,
-    pub(crate) next_sequence: u64,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl CowDiagnosticHistory {
-    pub(crate) fn push(&mut self, event: CowDiagnosticEvent) {
-        let record = CowDiagnosticRecord {
-            sequence: self.next_sequence,
-            event,
-        };
-        self.next_sequence = self.next_sequence.saturating_add(1);
-        if self.rows.len() == COW_DIAGNOSTIC_HISTORY_LIMIT {
-            self.rows.pop_front();
-        }
-        self.rows.push_back(record);
-        for key in event.exact_physical_keys() {
-            if !self.exact_rows.contains_key(&key) {
-                if self.exact_key_order.len() == COW_DIAGNOSTIC_EXACT_KEY_LIMIT
-                    && let Some(oldest) = self.exact_key_order.pop_front()
-                {
-                    self.exact_rows.remove(&oldest);
-                }
-                self.exact_key_order.push_back(key);
-            }
-            let rows = self.exact_rows.entry(key).or_default();
-            if rows.len() == COW_DIAGNOSTIC_EXACT_HISTORY_LIMIT {
-                rows.pop_front();
-            }
-            rows.push_back(record);
-        }
-    }
-
-    pub(crate) fn relevant(
-        &self,
-        custody: usize,
-        physical_ipa: u64,
-        mm_access: Option<usize>,
-        limit: usize,
-    ) -> Vec<CowDiagnosticEvent> {
-        let mut relevant = std::collections::BTreeMap::new();
-        for record in self.rows.iter().chain(
-            self.exact_rows
-                .get(&(custody, physical_ipa))
-                .into_iter()
-                .flatten()
-                .chain(
-                    self.exact_rows
-                        .get(&(0, physical_ipa))
-                        .into_iter()
-                        .flatten(),
-                ),
-        ) {
-            if record.event.is_relevant(custody, physical_ipa, mm_access) {
-                relevant.insert(record.sequence, record.event);
-            }
-        }
-        relevant
-            .into_values()
-            .rev()
-            .take(limit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn report_stage2_map_refusal(
     custody: &CarrierVmCustody,
     host_addr: usize,
@@ -778,74 +470,6 @@ pub(crate) fn record_alias_unmap_lifecycle(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::core::cmp::Eq)]
-pub(crate) enum GlobalFrameRetirementOutcome {
-    RetiredUnmapped {
-        ipa: u64,
-        length: u64,
-        generation: u64,
-    },
-    DeferredActivePins {
-        ipa: u64,
-        length: u64,
-        generation: u64,
-    },
-    RetryPending {
-        ipa: u64,
-        length: u64,
-        generation: u64,
-        error: String,
-    },
-    TerminalizedByVmDestroy {
-        ipa: u64,
-        length: u64,
-        generation: u64,
-    },
-    /// No owner was registered for this (ipa, length) key.
-    NotFound { ipa: u64, length: u64 },
-    /// An owner was present, but its generation did not match the expected generation.
-    MismatchedGeneration {
-        ipa: u64,
-        length: u64,
-        current_generation: u64,
-        expected_generation: u64,
-    },
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl GlobalFrameRetirementOutcome {
-    pub(crate) fn is_retired(&self) -> bool {
-        matches!(
-            self,
-            Self::RetiredUnmapped { .. } | Self::TerminalizedByVmDestroy { .. }
-        )
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl From<&GlobalFrameRetirementOutcome> for CowDiagnosticRetirementOutcome {
-    fn from(outcome: &GlobalFrameRetirementOutcome) -> Self {
-        match *outcome {
-            GlobalFrameRetirementOutcome::RetiredUnmapped { .. } => Self::Retired,
-            GlobalFrameRetirementOutcome::DeferredActivePins { .. } => Self::DeferredActivePins,
-            GlobalFrameRetirementOutcome::RetryPending { .. } => Self::RetryPending,
-            GlobalFrameRetirementOutcome::TerminalizedByVmDestroy { .. } => {
-                Self::TerminalizedByVmDestroy
-            }
-            GlobalFrameRetirementOutcome::NotFound { .. } => Self::NotFound,
-            GlobalFrameRetirementOutcome::MismatchedGeneration {
-                current_generation,
-                expected_generation,
-                ..
-            } => Self::MismatchedGeneration {
-                current_generation,
-                expected_generation,
-            },
-        }
-    }
-}
-
 /// `alias_registry` is a process-global `static` COW-inherited across `fork(2)`,
 /// so a forked child inherits entries whose `host_addr` names the PARENT's
 /// mapping — a host VA that is NOT backed in the child (a different process's
@@ -914,145 +538,11 @@ pub(crate) fn lookup_shared_alias(ipa: u64) -> Option<AliasBacking> {
     })
 }
 
-/// Find the registered alias whose guest-VA window FULLY contains `[va, va+len)`.
-/// The cross-thread fallback's IPA key (`translate_va`) reads this thread's
-/// software stage-1 model, which can lack a freshly-`MAP_FIXED`-committed high-VA
-/// arena page that a sibling vCPU installed — even though `add_alias` already
-/// registered the backing here, keyed by guest VA. The VA key resolves it.
-///
-/// Two safety rules make this never resolve to the WRONG backing (the failure the
-/// `mapping_index_for_range` doc warns about):
-/// - **Whole range in ONE entry**: a buffer straddling two aliases returns `None`
-///   (→ EFAULT), never a partial backing.
-/// - **Newest-first** (`.rev()`): a Go arena page is covered by BOTH the PROT_NONE
-///   reservation entry AND the later `MAP_FIXED` commit; the commit is registered
-///   last, and `add_alias`/`map_aliased` register the IPA they install into stage-1
-///   in the same order — so the newest entry is exactly the backing the guest's own
-///   page tables use.
-///
-/// The caller gates on `!range_no_access` so a still-PROT_NONE reservation page
-/// (uncommitted) EFAULTs even though the reservation entry would contain its VA.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn alias_matches_process_scope(
-    ownership_scope: AliasOwnershipScope,
-    mm_root_slot: Option<(u64, u64)>,
-    container_root: ContainerRootToken,
-) -> bool {
-    match ownership_scope {
-        AliasOwnershipScope::Global => true,
-        AliasOwnershipScope::ContainerRoot(container) => {
-            mm_root_slot.is_none() && container == container_root
-        }
-        AliasOwnershipScope::MmRootSlot { base, size } => mm_root_slot == Some((base, size)),
-    }
-}
-
-/// Whether an alias is private to the address space being replaced/retired.
-/// Global aliases may still be referenced by another mm and are removed only
-/// when their physical extent reaches its final reference.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn alias_is_owned_by_process(
-    ownership_scope: AliasOwnershipScope,
-    mm_root_slot: Option<(u64, u64)>,
-    container_root: ContainerRootToken,
-) -> bool {
-    match (ownership_scope, mm_root_slot) {
-        (AliasOwnershipScope::ContainerRoot(container), None) => container == container_root,
-        (AliasOwnershipScope::MmRootSlot { base, size }, Some(root_slot)) => {
-            (base, size) == root_slot
-        }
-        (AliasOwnershipScope::Global, _)
-        | (AliasOwnershipScope::ContainerRoot(_), Some(_))
-        | (AliasOwnershipScope::MmRootSlot { .. }, None) => false,
-    }
-}
-
-/// Alias-registry entries owned by sibling vCPUs but absent from the forking
-/// vCPU's local mapping ledger. The caller additionally checks the live stage-1
-/// translation and backing lifetime before copying them.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn missing_process_aliases<S: core::hash::BuildHasher>(
-    local_aliases: &std::collections::HashSet<ProcessAliasKey, S>,
-    aliases: &[AliasBacking],
-    mm_root_slot: Option<(u64, u64)>,
-    container_root: ContainerRootToken,
-) -> Vec<AliasBacking> {
-    aliases
-        .iter()
-        .copied()
-        .filter(|alias| {
-            !local_aliases.contains(&process_alias_key(*alias))
-                && alias_matches_process_scope(
-                    alias.ownership_scope(),
-                    mm_root_slot,
-                    container_root,
-                )
-        })
-        .collect()
-}
-
 /// Whether a per-vCPU mapping row belongs in a new process's address-space
 /// inventory. Boot mappings are structural. Dynamic aliases are lifetime
 /// owners as well as lookup rows, so a retired row may remain in `mappings`
 /// after munmap; only an exact live-registry publication makes it semantic.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-/// Exact-identity key of one process-scoped alias publication: the five
-/// fields `mapping_is_current_for_process_fork` matches. Fork-path callers
-/// walk EVERY mapping and previously linear-scanned the alias registry per
-/// mapping — O(mappings x aliases) per fork, the dominant term of the
-/// fork-cost-grows-with-live-count pathology (35 ms/fork at 1000 live
-/// processes; futex_cmp_requeue01's 1000-waiter phase starves on it). The
-/// index makes one pass over the registry and answers each mapping in O(1).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) type ProcessAliasKey = (u64, u64, usize, usize, u64);
-
-/// Extremely fast non-cryptographic hasher for fork-path alias indices,
-/// replacing SipHash which otherwise consumes 40%+ of CPU in fork-heavy workloads.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::default::Default, ::core::clone::Clone, ::core::marker::Copy)]
-pub(crate) struct FastKeyHasher(u64);
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl core::hash::Hasher for FastKeyHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
-        }
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) type FastKeyBuildHasher = core::hash::BuildHasherDefault<FastKeyHasher>;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) type ProcessAliasMap<V> =
-    std::collections::HashMap<ProcessAliasKey, V, FastKeyBuildHasher>;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) type ProcessAliasSet = std::collections::HashSet<ProcessAliasKey, FastKeyBuildHasher>;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn process_alias_key(alias: AliasBacking) -> ProcessAliasKey {
-    (
-        alias.start(),
-        alias.ipa(),
-        alias.host_addr(),
-        alias.size(),
-        alias.owner_generation(),
-    )
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn mapped_region_process_alias_key(mapping: &HvfMappedRegion) -> ProcessAliasKey {
     (
@@ -1073,33 +563,6 @@ pub(crate) fn thread_mapping_process_alias_key(mapping: &ThreadMappingDesc) -> P
         mapping.size,
         mapping.owner_generation,
     )
-}
-
-/// One-pass index of the process-scoped alias publications, keyed by
-/// [`ProcessAliasKey`]. First occurrence wins, mirroring the linear scans'
-/// `.find` semantics this replaces.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn process_alias_index(
-    aliases: &[AliasBacking],
-    mm_root_slot: Option<(u64, u64)>,
-    container_root: ContainerRootToken,
-) -> ProcessAliasMap<AliasBacking> {
-    let mut index =
-        ProcessAliasMap::with_capacity_and_hasher(aliases.len(), FastKeyBuildHasher::default());
-    for alias in aliases {
-        if alias_matches_process_scope(alias.ownership_scope(), mm_root_slot, container_root) {
-            index
-                .entry((
-                    alias.start(),
-                    alias.ipa(),
-                    alias.host_addr(),
-                    alias.size(),
-                    alias.owner_generation(),
-                ))
-                .or_insert(*alias);
-        }
-    }
-    index
 }
 
 /// Index-backed [`mapping_is_current_for_process_fork`].
@@ -1134,6 +597,24 @@ pub(crate) fn current_process_alias_keys<'a>(
         .collect()
 }
 
+/// Find the registered alias whose guest-VA window FULLY contains `[va, va+len)`.
+/// The cross-thread fallback's IPA key (`translate_va`) reads this thread's
+/// software stage-1 model, which can lack a freshly-`MAP_FIXED`-committed high-VA
+/// arena page that a sibling vCPU installed — even though `add_alias` already
+/// registered the backing here, keyed by guest VA. The VA key resolves it.
+///
+/// Two safety rules make this never resolve to the WRONG backing (the failure the
+/// `mapping_index_for_range` doc warns about):
+/// - **Whole range in ONE entry**: a buffer straddling two aliases returns `None`
+///   (→ EFAULT), never a partial backing.
+/// - **Newest-first** (`.rev()`): a Go arena page is covered by BOTH the PROT_NONE
+///   reservation entry AND the later `MAP_FIXED` commit; the commit is registered
+///   last, and `add_alias`/`map_aliased` register the IPA they install into stage-1
+///   in the same order — so the newest entry is exactly the backing the guest's own
+///   page tables use.
+///
+/// The caller gates on `!range_no_access` so a still-PROT_NONE reservation page
+/// (uncommitted) EFAULTs even though the reservation entry would contain its VA.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn lookup_shared_alias_by_va(
     va: u64,
@@ -1385,38 +866,6 @@ pub(crate) fn retained_private_reuse_alias_fragment(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn retired_alias_disarm_spans(
-    registry: &[AliasBacking],
-    va: u64,
-    len: usize,
-    mm_root_slot: Option<(u64, u64)>,
-    container_root: ContainerRootToken,
-    retired_leases: &std::collections::BTreeSet<(u64, u64)>,
-) -> Vec<CowArmedSpan> {
-    #[cfg(test)]
-    note_alias_state_rows_scanned(registry.len());
-    let end = va.saturating_add(len as u64);
-    registry
-        .iter()
-        .filter(|entry| {
-            alias_matches_process_scope(entry.ownership_scope(), mm_root_slot, container_root)
-                && retired_leases.contains(&(entry.physical_ipa(), entry.physical_size() as u64))
-        })
-        .filter_map(|entry| {
-            let start = entry.start().max(va);
-            let entry_end = entry.start().saturating_add(entry.size() as u64);
-            let span_end = entry_end.min(end);
-            (start < span_end).then(|| CowArmedSpan {
-                va: start,
-                len: usize::try_from(span_end - start).unwrap_or_default(),
-                executable: false,
-                kernel_only: false,
-            })
-        })
-        .collect()
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[track_caller]
 pub(crate) fn unregister_alias(
     va: u64,
@@ -1539,29 +988,4 @@ pub(crate) fn unregister_alias_in(
 #[track_caller]
 pub(crate) fn clear_alias_registry() {
     alias_registry_write(AliasRegistryWriter::ExecveClear).clear();
-}
-
-/// Bounds lazy alias remaps per backing IPA, not per guest-run interval.
-///
-/// Go's pprof mapping test can touch many distinct MAP_SHARED file aliases
-/// before issuing another syscall; a small global cap turns the ninth valid
-/// alias into SIGSEGV. Repeated faults on the same backing still terminate.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(::core::default::Default)]
-pub(crate) struct AliasRemapLimiter {
-    pub(crate) attempts_by_ipa: std::collections::HashMap<u64, u32>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl AliasRemapLimiter {
-    pub(crate) const MAX_ATTEMPTS_PER_IPA: u32 = 8;
-
-    pub(crate) fn allow(&mut self, ipa: u64) -> bool {
-        let attempts = self.attempts_by_ipa.entry(ipa).or_default();
-        if *attempts >= Self::MAX_ATTEMPTS_PER_IPA {
-            return false;
-        }
-        *attempts += 1;
-        true
-    }
 }

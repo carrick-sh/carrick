@@ -49,18 +49,6 @@ mod alias_remap_limiter_tests {
     }
 
     #[test]
-    fn caps_repeated_faults_on_one_alias_backing() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let mut limiter = AliasRemapLimiter::default();
-        let ipa = crate::memory::LINUX_ALIAS_IPA_BASE + 0x20_0000;
-
-        for _ in 0..AliasRemapLimiter::MAX_ATTEMPTS_PER_IPA {
-            assert!(limiter.allow(ipa));
-        }
-        assert!(!limiter.allow(ipa));
-    }
-
-    #[test]
     fn alias_replacement_keeps_one_replay_identity_per_ipa() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let original = AliasBacking::from_parts(
@@ -110,36 +98,6 @@ mod alias_remap_limiter_tests {
         alias_registry()
             .lock()
             .retain(|alias| alias.ipa() != original.ipa());
-    }
-
-    #[test]
-    fn permits_many_distinct_alias_backings() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let mut limiter = AliasRemapLimiter::default();
-
-        for i in 0..64 {
-            let ipa = crate::memory::LINUX_ALIAS_IPA_BASE + i * 0x20_0000;
-            assert!(
-                limiter.allow(ipa),
-                "alias backing {i} should not hit a global cap"
-            );
-        }
-    }
-
-    #[test]
-    fn exhausted_alias_does_not_block_a_different_alias() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        let mut limiter = AliasRemapLimiter::default();
-        let first = crate::memory::LINUX_ALIAS_IPA_BASE;
-        let second = first + 0x20_0000;
-
-        for _ in 0..AliasRemapLimiter::MAX_ATTEMPTS_PER_IPA {
-            assert!(limiter.allow(first));
-        }
-
-        assert!(!limiter.allow(first));
-        assert!(limiter.allow(second));
-        assert!(!limiter.allow(first));
     }
 }
 

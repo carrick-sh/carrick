@@ -2920,9 +2920,6 @@ pub(crate) fn fork_debug_va() -> Option<u64> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) const COW_DIAGNOSTIC_HISTORY_LIMIT: usize = 256;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn cow_refusal_diagnostics_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -2936,7 +2933,7 @@ pub(crate) fn cow_refusal_diagnostics_enabled() -> bool {
 pub(crate) fn cow_diagnostic_history() -> &'static parking_lot::Mutex<CowDiagnosticHistory> {
     static HISTORY: std::sync::OnceLock<parking_lot::Mutex<CowDiagnosticHistory>> =
         std::sync::OnceLock::new();
-    HISTORY.get_or_init(|| parking_lot::Mutex::new(CowDiagnosticHistory::default()))
+    HISTORY.get_or_init(|| parking_lot::Mutex::new(CowDiagnosticHistory::new(&HVF_ALIAS_ROW_SEAL)))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

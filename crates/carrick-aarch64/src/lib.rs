@@ -37,6 +37,7 @@ pub mod frame_inventory;
 mod guest_alias_writer_tests;
 pub mod icache;
 pub mod mailbox;
+pub mod memory_protection;
 pub mod owed_kick;
 pub mod owner_fork;
 pub mod persistent;
