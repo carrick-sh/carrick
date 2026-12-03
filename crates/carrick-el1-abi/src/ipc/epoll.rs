@@ -253,29 +253,38 @@ pub struct IpcEpollItem {
 }
 
 // The carrier and both guest images map this item in place.
-const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
+pub(super) const ITEM_LAYOUT_FACTS: [u64; 20] = [
+    core::mem::size_of::<IpcEpollItem>() as u64,
+    core::mem::align_of::<IpcEpollItem>() as u64,
+    core::mem::offset_of!(IpcEpollItem, generation) as u64,
+    core::mem::offset_of!(IpcEpollItem, live) as u64,
+    core::mem::offset_of!(IpcEpollItem, next_free) as u64,
+    core::mem::offset_of!(IpcEpollItem, epoll) as u64,
+    core::mem::offset_of!(IpcEpollItem, member) as u64,
+    core::mem::offset_of!(IpcEpollItem, file_key) as u64,
+    core::mem::offset_of!(IpcEpollItem, data) as u64,
+    core::mem::offset_of!(IpcEpollItem, set_word) as u64,
+    core::mem::offset_of!(IpcEpollItem, events) as u64,
+    core::mem::offset_of!(IpcEpollItem, fd) as u64,
+    core::mem::offset_of!(IpcEpollItem, member_kind) as u64,
+    core::mem::offset_of!(IpcEpollItem, flags) as u64,
+    core::mem::offset_of!(IpcEpollItem, member_next) as u64,
+    core::mem::offset_of!(IpcEpollItem, member_prev) as u64,
+    core::mem::offset_of!(IpcEpollItem, interest_next) as u64,
+    core::mem::offset_of!(IpcEpollItem, interest_prev) as u64,
+    core::mem::offset_of!(IpcEpollItem, ready_next) as u64,
+    core::mem::offset_of!(IpcEpollItem, reported_epoch) as u64,
+];
 
-    assert!(size_of::<IpcEpollItem>() == 128);
-    assert!(align_of::<IpcEpollItem>() == 64);
-    assert!(offset_of!(IpcEpollItem, generation) == 0);
-    assert!(offset_of!(IpcEpollItem, live) == 4);
-    assert!(offset_of!(IpcEpollItem, next_free) == 8);
-    assert!(offset_of!(IpcEpollItem, epoll) == 16);
-    assert!(offset_of!(IpcEpollItem, member) == 24);
-    assert!(offset_of!(IpcEpollItem, file_key) == 32);
-    assert!(offset_of!(IpcEpollItem, data) == 40);
-    assert!(offset_of!(IpcEpollItem, set_word) == 48);
-    assert!(offset_of!(IpcEpollItem, events) == 56);
-    assert!(offset_of!(IpcEpollItem, fd) == 60);
-    assert!(offset_of!(IpcEpollItem, member_kind) == 64);
-    assert!(offset_of!(IpcEpollItem, flags) == 68);
-    assert!(offset_of!(IpcEpollItem, member_next) == 72);
-    assert!(offset_of!(IpcEpollItem, member_prev) == 76);
-    assert!(offset_of!(IpcEpollItem, interest_next) == 80);
-    assert!(offset_of!(IpcEpollItem, interest_prev) == 84);
-    assert!(offset_of!(IpcEpollItem, ready_next) == 88);
-    assert!(offset_of!(IpcEpollItem, reported_epoch) == 92);
+const _: () = {
+    let expected = [
+        128, 64, 0, 4, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92,
+    ];
+    let mut i = 0;
+    while i < expected.len() {
+        assert!(ITEM_LAYOUT_FACTS[i] == expected[i]);
+        i += 1;
+    }
 };
 
 const HOST_SOCKET_BATCH: usize = 32;

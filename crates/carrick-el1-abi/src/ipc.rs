@@ -779,7 +779,7 @@ const LAYOUT_FACTS: &[u64] = &[
 
 /// Fingerprint written into the IPC header by the initializing venue. An
 /// attach compiled with a different shared layout fails closed.
-pub const IPC_LAYOUT_HASH: u64 = ipc_layout_hash(&[]);
+pub const IPC_LAYOUT_HASH: u64 = ipc_layout_hash(&epoll::ITEM_LAYOUT_FACTS);
 
 const fn ipc_layout_hash(epoll_item_facts: &[u64]) -> u64 {
     crate::hash_layout_facts(&[
