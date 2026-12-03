@@ -394,8 +394,14 @@ enum Build {
 
 /// Flags stored in `op.select.ready` for readiness-set operations (unused by
 /// sets otherwise; single-description host settlement uses it for non-set ops).
-const SET_FLAG_POLL_NVAL: i16 = 1 << 0;
-const SET_FLAG_ZONE_ALIASED: i16 = 1 << 1;
+pub const SET_FLAG_POLL_NVAL: i16 = 1 << 0;
+pub const SET_FLAG_ZONE_ALIASED: i16 = 1 << 1;
+
+/// Whether `op` is a `PollWait` set that already has at least one `POLLNVAL`
+/// slot (so it must never park, even if the epoll harvest is empty).
+pub fn has_poll_nval(op: &IpcOperation) -> bool {
+    op.kind == IpcOpKind::PollWait && (op.select.ready & SET_FLAG_POLL_NVAL != 0)
+}
 
 struct ZoneEnrol {
     member: IpcObjectHandle,
@@ -872,18 +878,45 @@ fn enrol<E: IpcExecution>(
     Ok((hosts, nval_slots, aliased))
 }
 
+/// Settle a `PollWait` readiness set into per-slot `revents` and the Linux
+/// return count (number of slots with non-zero `revents`).
+///
+/// This is the single settlement owner shared by both the ring completion path
+/// (`complete_poll_set_output`) and the host continuation (`complete_readiness`).
+/// When `SET_FLAG_ZONE_ALIASED` is set, each slot resolving to an in-zone epoll
+/// member is settled from that member's current readiness level masked by that
+/// slot's own `events` (plus `POLLERR | POLLHUP`), replacing any widened
+/// interest from the deduplicated epoll item.
 #[inline(never)]
-fn complete_poll_set_output<M: UserCopy>(
+pub fn settle_poll_set<W: LockWait>(
     region: &IpcRegion<'_>,
-    table: TableId,
-    user: &mut M,
+    table: Option<TableId>,
+    wait: &W,
     op: &IpcOperation,
     ready: &[SelectReady],
     nval_slots: &[usize],
-) -> Result<(Option<PollOutput>, i64), LinuxErrno> {
+    mut read_entry: impl FnMut(u64, &mut [u8; 6]) -> bool,
+) -> Result<(Vec<i16>, i64), LinuxErrno> {
+    struct RefWait<'a, W>(&'a W);
+    impl<W: LockWait> LockWait for RefWait<'_, W> {
+        fn wait(&self, attempt: u32) -> bool {
+            self.0.wait(attempt)
+        }
+        fn complete_object_wake(
+            &self,
+            zone: &carrick_sched_core::ZoneTables<carrick_sched_core::ThreadCtx>,
+            effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_sched_core::ThreadCtx,
+            >,
+        ) {
+            self.0.complete_object_wake(zone, effects);
+        }
+    }
+
     let nfds = op.value.0 as usize;
     if nfds == 0 {
-        return Ok((None, 0));
+        return Ok((Vec::new(), 0));
     }
     let mut revents = Vec::new();
     revents
@@ -904,8 +937,10 @@ fn complete_poll_set_output<M: UserCopy>(
     }
     let need_nval_rescan = nval_slots.is_empty() && (op.select.ready & SET_FLAG_POLL_NVAL != 0);
     let need_alias_rescan = op.select.ready & SET_FLAG_ZONE_ALIASED != 0;
-    if need_nval_rescan || need_alias_rescan {
-        let authority = region.fd(EL1_WAIT);
+    if (need_nval_rescan || need_alias_rescan)
+        && let Some(table) = table
+    {
+        let authority = region.fd(RefWait(wait));
         for (slot, slot_revents) in revents.iter_mut().enumerate() {
             let Some(entry_va) = op.buf.0.checked_add(
                 (slot as u64)
@@ -914,25 +949,34 @@ fn complete_poll_set_output<M: UserCopy>(
                 break;
             };
             let mut raw = [0u8; 6];
-            if !user.copy_in(&mut raw, entry_va) {
+            if !read_entry(entry_va, &mut raw) {
                 break;
             }
             let fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let events = i16::from_ne_bytes([raw[4], raw[5]]);
             if fd < 0 {
+                *slot_revents = 0;
                 continue;
             }
             match authority.get(table, Fd(fd)) {
-                Err(FdError::BadFd) if need_nval_rescan && *slot_revents == 0 => {
-                    *slot_revents = crate::file_table::LINUX_POLLNVAL;
+                Err(FdError::BadFd) => {
+                    if need_nval_rescan && *slot_revents == 0 {
+                        *slot_revents = crate::file_table::LINUX_POLLNVAL;
+                    } else if need_alias_rescan && !need_nval_rescan {
+                        *slot_revents = 0;
+                    }
                 }
                 Ok(description) if need_alias_rescan => {
                     if let Some((member, kind)) =
                         IpcBacking::decode(description.backing).and_then(EpollMember::of_backing)
-                        && let Ok(mut guard) = region.lock(member, &EL1_WAIT)
-                        && let Ok(level) = guard.member_level(kind)
                     {
-                        *slot_revents |= poll_ready(events, level);
+                        *slot_revents = match region.lock(member, wait) {
+                            Ok(mut guard) => match guard.member_level(kind) {
+                                Ok(level) => poll_ready(events, level),
+                                Err(_) => 0,
+                            },
+                            Err(_) => 0,
+                        };
                     }
                 }
                 _ => {}
@@ -940,6 +984,30 @@ fn complete_poll_set_output<M: UserCopy>(
         }
     }
     let result = revents.iter().filter(|&&r| r != 0).count() as i64;
+    Ok((revents, result))
+}
+
+#[inline(never)]
+fn complete_poll_set_output<M: UserCopy>(
+    region: &IpcRegion<'_>,
+    table: TableId,
+    user: &mut M,
+    op: &IpcOperation,
+    ready: &[SelectReady],
+    nval_slots: &[usize],
+) -> Result<(Option<PollOutput>, i64), LinuxErrno> {
+    let (revents, result) = settle_poll_set(
+        region,
+        Some(table),
+        &EL1_WAIT,
+        op,
+        ready,
+        nval_slots,
+        |va, raw| user.copy_in(raw, va),
+    )?;
+    if revents.is_empty() {
+        return Ok((None, 0));
+    }
     Ok((
         Some(PollOutput::PollArray {
             address: op.buf,
@@ -1020,6 +1088,7 @@ fn wait<E: IpcExecution, M: UserCopy>(
         let deadline = op.deadline;
         if !ready.is_empty()
             || !nval_slots.is_empty()
+            || has_poll_nval(&op)
             || deadline.get().is_some_and(|end| sched.now() >= end)
         {
             retire(sched, token, &op);

@@ -539,6 +539,8 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
     let set = readiness_set::transient_epoll(region, &op, HostIpcWait);
     let mut bytes = op.value.0.to_ne_bytes();
     let fd = i32::from_ne_bytes(bytes[..4].try_into().unwrap_or_default());
+    let mut settled_poll_revents: Option<Vec<i16>> = None;
+    let ipc_table = context.resources().files().ipc_table_id();
     if op.progress.len == 0 {
         let interrupted = matches!(cause, Some(IpcCause::Signal { .. }))
             || (!select && cause == Some(IpcCause::Stop));
@@ -548,13 +550,17 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
         }
         let clock = wake.counter();
         let pending = op.deadline.get().is_none_or(|end| clock.now < end);
+        let has_nval = readiness_set::has_poll_nval(&op);
         let (revents, ready) = if interrupted
-            || ((select || set.is_some()) && cause == Some(IpcCause::Timeout))
+            || ((select || (set.is_some() && !has_nval)) && cause == Some(IpcCause::Timeout))
         {
+            if !select && set.is_some() {
+                settled_poll_revents = Some(vec![0i16; op.value.0 as usize]);
+            }
             (0, 0)
         } else if let Some(epoll) = set {
             let answer = readiness_set::harvest_ready_for(region, epoll, op.kind, &HostIpcWait)?;
-            if answer.is_empty() && pending {
+            if answer.is_empty() && !has_nval && pending {
                 return Ok(IpcHostOutcome::Blocked {
                     token,
                     object: epoll,
@@ -571,7 +577,18 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
                     .map(|entry| i64::from(entry.ready.count_ones()))
                     .sum()
             } else {
-                answer.len() as i64
+                let (revents_vec, count) = readiness_set::settle_poll_set(
+                    region,
+                    ipc_table,
+                    &HostIpcWait,
+                    &op,
+                    &answer,
+                    &[],
+                    |va, dst| memory.read_into(va, dst).is_ok(),
+                )
+                .map_err(|_| IpcError::NoObjects)?;
+                settled_poll_revents = Some(revents_vec);
+                count
             };
             (0, ready)
         } else {
@@ -653,10 +670,27 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
     if !select {
         if set.is_some() {
             let nfds = op.value.0 as usize;
+            let revents_vec = match settled_poll_revents {
+                Some(revents_vec) => revents_vec,
+                None if op.result == 0 => vec![0i16; nfds],
+                None => {
+                    readiness_set::settle_poll_set(
+                        region,
+                        ipc_table,
+                        &HostIpcWait,
+                        &op,
+                        &answer,
+                        &[],
+                        |va, dst| memory.read_into(va, dst).is_ok(),
+                    )
+                    .map_err(|_| IpcError::NoObjects)?
+                    .0
+                }
+            };
             poll_outputs
                 .try_reserve_exact(nfds)
                 .map_err(|_| IpcError::NoObjects)?;
-            for slot in 0..nfds {
+            for (slot, revents) in revents_vec.into_iter().enumerate() {
                 let record =
                     op.buf
                         .0
@@ -666,10 +700,6 @@ fn complete_readiness<M: carrick_guest_mem::CurrentMmMemory>(
                             >() as u64),
                         )
                         .ok_or(IpcError::Corrupt)?;
-                let revents = answer
-                    .iter()
-                    .find(|entry| entry.fd == slot as i32)
-                    .map_or(0, |entry| entry.ready);
                 let field = PollReventsOutput::new(GuestVa::new(record), revents);
                 let (base, revents) = field.unit().map_err(|_| IpcError::Corrupt)?;
                 poll_outputs.push(WaitCopy::revents(IpcUserVa(base.raw()), *revents));
