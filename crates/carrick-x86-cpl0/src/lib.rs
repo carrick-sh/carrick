@@ -1641,14 +1641,20 @@ mod test_support {
         }
     }
 
-    /// The slot (+1) whose waiter published the outstanding edit park, or 0.
+    /// One bit per slot whose waiter published an edit park not yet taken.
     /// The injected holder releases only for the waiter it refused (#3532):
     /// its release reads that waiter's current task and record, so another
-    /// CPU's scheduler entry (an exited child's late re-entry) never takes it.
-    static EDIT_PARK_SLOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// CPU's scheduler entry (an exited child's late re-entry) never takes
+    /// it, and a second slot's park never overwrites the first's.
+    static EDIT_PARK_SLOTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    fn edit_park_bit(slot: carrick_sched_core::SlotId) -> u64 {
+        1u64.checked_shl(u32::from(slot.raw()))
+            .unwrap_or_else(|| carrick_x86_carrier::entry::fatal_boot!())
+    }
 
     pub fn publish_edit_park(waiter: carrick_sched_core::SlotId) {
-        EDIT_PARK_SLOT.store(u32::from(waiter.raw()) + 1, Ordering::Release);
+        EDIT_PARK_SLOTS.fetch_or(edit_park_bit(waiter), Ordering::AcqRel);
         let _ = PEER_ENTRY.compare_exchange(
             PEER_ENTRY_HELD,
             PEER_ENTRY_PARKED,
@@ -1659,14 +1665,8 @@ mod test_support {
 
     /// Take the edit park `waiter`'s slot published, if it is outstanding.
     pub fn take_edit_park(waiter: carrick_sched_core::SlotId) -> bool {
-        EDIT_PARK_SLOT
-            .compare_exchange(
-                u32::from(waiter.raw()) + 1,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        let bit = edit_park_bit(waiter);
+        EDIT_PARK_SLOTS.fetch_and(!bit, Ordering::AcqRel) & bit != 0
     }
 
     static REPLAY_SETTLEMENT_REFUSAL: core::sync::atomic::AtomicBool =

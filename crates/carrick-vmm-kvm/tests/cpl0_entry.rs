@@ -4717,7 +4717,9 @@ fn production_wait4_status_editor_busy_once_parks_then_reaps() {
 /// loaded KVM host, while the parent rings its work doorbell). The editor
 /// holder's release belongs to the parked waiter: a peer entry that takes it
 /// publishes it on the child's MM, and the parent stays parked on its own
-/// MM's editor lane until the bound. Exit 95: the ordering never happened.
+/// MM's editor lane until the bound. Exit 80 + s: the ordering ended in
+/// state s, not 4 (the peer entry passed inside the window); a child entry
+/// that is never held leaves the parent waiting for it until the bound.
 #[test]
 fn production_wait4_status_editor_release_survives_a_peer_scheduler_entry() {
     instrumented_wait4_output_witness(
