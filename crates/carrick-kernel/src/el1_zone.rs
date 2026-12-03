@@ -3137,7 +3137,8 @@ mod tests {
                     .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
                     .or_else(|| zone.steal(slot, &carrick_sched_core::OwedPasses::new()))
                     .unwrap();
-                assert_eq!(selected.record, record);
+                assert_eq!(selected.record(), record);
+                let _ = zone.commit_switch_in(slot, selected);
                 return;
             }
             assert!(

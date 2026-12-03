@@ -5408,7 +5408,7 @@ fn anonymous_munmap_busy_parks_once_then_completes_or_cancels() {
             .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
         // SAFETY: switch_in_full assigned this exact record to the execution slot.
-        let context = unsafe { zone.record(switched.record).ctx_mut() };
+        let context = unsafe { zone.record(switched.record()).ctx_mut() };
         assert_eq!(context.native.pc, 0x1000);
         sched.cpu.load(&mut frame, context);
         assert_eq!(
@@ -5727,7 +5727,7 @@ fn anonymous_edit_parks_on_a_held_bank_window_until_its_close_serial_host() {
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     // SAFETY: switch_in_full assigned this exact record to the execution slot.
-    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    let context = unsafe { zone.record(switched.record()).ctx_mut() };
     assert_eq!(context.native.pc, 0x1000);
     sched.cpu.load(&mut frame, context);
 
@@ -6000,7 +6000,7 @@ fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     // SAFETY: switch_in_full assigned this exact record to the execution slot.
-    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    let context = unsafe { zone.record(switched.record()).ctx_mut() };
     assert_eq!(context.native.pc, 0x1000);
     sched.cpu.load(&mut frame, context);
     // The woken call's reprobe, through the venue with no doorbell: the
@@ -6085,7 +6085,7 @@ fn anonymous_edit_parks_once_on_a_held_settlement_claim_serial_host() {
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     // SAFETY: switch_in_full assigned this exact record to the execution slot.
-    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    let context = unsafe { zone.record(switched.record()).ctx_mut() };
     assert_eq!(context.native.pc, 0x1000);
     sched.cpu.load(&mut frame, context);
     // The replay's reprobe finds no settlement in flight and reruns the
@@ -7397,7 +7397,7 @@ fn prepared_copy_el1_edit_parks_then_commit_or_cancel_wakes_exact_saved_syscall(
                 .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
                 .expect("settlement must queue waiter");
             // SAFETY: switch_in_full assigned the exact context to this slot.
-            let context = unsafe { zone.record(switched.record).ctx_mut() };
+            let context = unsafe { zone.record(switched.record()).ctx_mut() };
             assert_eq!(context.native.x, original);
             assert_eq!(context.native.pc, 0x1000);
             sched.cpu.load(&mut frame, context);
@@ -7678,7 +7678,7 @@ fn schedulerless_settlement_preserves_prepared_permit(cancel: bool) {
     let switched = zone
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
         .expect("correct cancellation must wake enrolled edit");
-    let context = unsafe { zone.record(switched.record).ctx_mut() };
+    let context = unsafe { zone.record(switched.record()).ctx_mut() };
     assert_eq!(context.native.x, original);
     assert_eq!(context.native.pc, 0x1000);
 }

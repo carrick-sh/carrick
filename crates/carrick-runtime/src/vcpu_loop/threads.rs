@@ -2701,13 +2701,14 @@ mod child_tid_owner_tests {
                 .unwrap();
             assert_eq!(root.thread().linux_run_state(), Some('R'));
             assert_eq!(
-                zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                    .unwrap()
-                    .record,
+                zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+                    .unwrap(),
                 record.id
             );
             assert_eq!(root.thread().linux_run_state(), Some('R'));
-            zone.unswitch(slot, record.id, &carrick_sched_core::OwedPasses::new());
+            let _ = zone
+                .running_record(slot, record.id)
+                .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
             assert_eq!(
                 zone.claim_for_host(
                     record,

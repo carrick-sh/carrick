@@ -921,13 +921,13 @@ impl NativeLane<'_> {
             self.send_owed_passes(passes);
             owed
         }?;
-        let reference = self.zone.record_ref(switched.record);
+        let reference = self.zone.record_ref(switched.record());
         let index = self
             .lane
             .contexts
             .iter()
             .position(|ctx| ctx.record == Some(reference))?;
-        let identity = self.zone.record(switched.record).identity();
+        let identity = self.zone.record(switched.record()).identity();
         let context = self.lane.contexts[index].clone();
         // The word alone never decides (#1405, the x86 half of #1100): a
         // kept word runs as is only with the space's open grant (gate, key,

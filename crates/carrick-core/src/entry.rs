@@ -338,7 +338,9 @@ fn publish_handoff_park_with<C: EntryContext>(
                 carrick_sched_core::Claim::OnCpuRequested { slot, .. }
                     if slot == start.source.slot)
             || record_binding(start.binding, start.source, record) != Some(start.record)
-            || !zone.unswitch(start.source.slot, record, passes)
+            || !zone
+                .running_record(start.source.slot, record)
+                .is_some_and(|running| running.unswitch(passes))
         {
             return None;
         }
@@ -430,7 +432,12 @@ pub fn yield_current_to_host<C: EntryContext>(
     // the row immediately after the queue lock is released. Do not reread
     // its now independently owned custody to decide whether we handed off.
     start
-        .published_yield(source.zone.unswitch(source.slot, record, passes))
+        .published_yield(
+            source
+                .zone
+                .running_record(source.slot, record)
+                .is_some_and(|running| running.unswitch(passes)),
+        )
         .ok_or(HostYieldRefusal::Unpublished)
 }
 
@@ -609,7 +616,9 @@ mod tests {
             ),
             HostClaim::El1Held { .. }
         ));
-        let published = zone.unswitch(slot, record, &carrick_sched_core::OwedPasses::new());
+        let published = zone
+            .running_record(slot, record)
+            .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
         // Deterministically interleave the host claimant before receipt completion.
         assert!(matches!(
             zone.claim_for_host(

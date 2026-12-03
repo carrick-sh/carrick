@@ -983,9 +983,8 @@ fn production_venue_remote_set_prompts_a_record_without_host_residency() {
         );
         assert_eq!(
             p.zone
-                .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+                .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             record
         );
         let mut physical = NoPhysicalCrossings::default();

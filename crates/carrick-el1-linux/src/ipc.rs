@@ -4635,9 +4635,8 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         let record = w
             .zone
-            .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record;
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
         w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
         w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
         let retained = || w.zone.record(record).has_adapter_operation();
@@ -4730,9 +4729,8 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         let record = w
             .zone
-            .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record;
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
         w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
         w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
         (frame, a, r1, va, record)
@@ -9114,9 +9112,8 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         let record = w
             .zone
-            .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record;
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
         w.queue(
             202,
             MM,
@@ -9233,13 +9230,11 @@ mod tests {
                 );
             }
             let parent_record = x86_zone
-                .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record;
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+                .unwrap();
             let _child_record = x86_zone
-                .switch_in_full(peer_slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record;
+                .switch_in(peer_slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap();
 
             let parent_table = w
                 .host()
@@ -9424,9 +9419,7 @@ mod tests {
             );
             assert_eq!(child_close.frame.x[0], 0);
             assert_eq!(
-                x86_zone
-                    .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-                    .map(|s| s.record),
+                x86_zone.switch_in(SLOT, &carrick_sched_core::OwedPasses::new()),
                 Some(parent_record),
                 "native {native}: last writer close on x86 must wake the parked poll record"
             );
@@ -9465,9 +9458,8 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         let record = w
             .zone
-            .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record;
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
         w.queue(
             202,
             MM,

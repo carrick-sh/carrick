@@ -424,9 +424,8 @@ fn suspended_turn_completes_only_through_exact_wait_owner() {
                 0
             );
             assert_eq!(
-                zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                    .unwrap()
-                    .record,
+                zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+                    .unwrap(),
                 record
             );
             for _ in 0..2 {

@@ -522,21 +522,15 @@ pub fn space_access<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
 }
 
 /// What became of a switched-in record its address space refused to run.
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
+#[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
 pub enum RetainedDeferral {
     /// It waits on the refusal's release with its settled wait untouched;
     /// the slot no longer holds it.
     Parked,
     /// The release published before the enrolment closed: install again.
-    Rerun,
+    Rerun(carrick_sched_core::SwitchedIn),
     /// The source retired, or a host request won the record's `OnCpu`.
-    Refused,
+    Refused(carrick_sched_core::SwitchedIn),
 }
 
 /// Defer the record switched in on `slot` behind `source`'s release of
@@ -549,7 +543,6 @@ pub enum RetainedDeferral {
 /// between the observation and the enrolment reruns instead of sleeping.
 pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
-    slot: SlotId,
     source: &SpaceNotificationLease<'_, C>,
     cause: SpaceWaitCause,
     switched: carrick_sched_core::SwitchedIn,
@@ -557,11 +550,11 @@ pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
     refused: impl Fn() -> bool,
 ) -> RetainedDeferral {
     if !source.is_live() {
-        return RetainedDeferral::Refused;
+        return RetainedDeferral::Refused(switched);
     }
     let observed = source.observe(cause);
     if !refused() {
-        return RetainedDeferral::Rerun;
+        return RetainedDeferral::Rerun(switched);
     }
     let key = source.key(cause);
     let guard = if zone.completion_enabled(key) {
@@ -570,19 +563,18 @@ pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
         zone.object_wait(key, &ShortLockSpin, completion)
     };
     let Ok(guard) = guard else {
-        return RetainedDeferral::Refused;
+        return RetainedDeferral::Refused(switched);
     };
     match guard.park_retained_rechecked(observed, switched, || {
         source.is_live() && source.observe(cause) == observed
     }) {
         Ok(()) => {
             drop(guard);
-            zone.clear_current(slot);
             zone.counters.el1_parks.fetch_add(1, Ordering::Relaxed);
             RetainedDeferral::Parked
         }
-        Err(ObjectWaitError::Changed) => RetainedDeferral::Rerun,
-        Err(_) => RetainedDeferral::Refused,
+        Err((ObjectWaitError::Changed, switched)) => RetainedDeferral::Rerun(switched),
+        Err((_, switched)) => RetainedDeferral::Refused(switched),
     }
 }
 

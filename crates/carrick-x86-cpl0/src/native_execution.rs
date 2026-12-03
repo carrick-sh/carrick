@@ -85,9 +85,9 @@ pub fn schedule(slot: SlotId) -> ! {
         let passes = carrick_sched_core::OwedPasses::new();
         let selected = source.zone.take_idle_work(slot, &passes);
         carrick_el1::substrate::sched::object_wait::deliver_owed_passes(source.zone, slot, passes);
-        if let Some(selected) = selected {
+        if let Some(mut selected) = selected {
             source.zone.leave_idle(slot);
-            let record = source.zone.record_ref(selected.record);
+            let record = source.zone.record_ref(selected.record());
             if let Ok(now) = carrick_guest_arch::InterruptBackend::counter(&mut x86::X86Backend) {
                 source.zone.cpu_bind_record(slot, record, now);
             }
@@ -98,14 +98,15 @@ pub fn schedule(slot: SlotId) -> ! {
                 {
                     source.zone.cpu_leave_slot(slot, now);
                 }
+                let _ = source.zone.commit_switch_in(slot, selected);
                 source.zone.clear_current(slot);
                 continue;
             };
-            let identity = source.zone.record(selected.record).identity();
+            let identity = source.zone.record(selected.record()).identity();
             #[cfg(feature = "test-support")]
             crate::test_support::raise_gate_at_switch_in(
                 source,
-                selected,
+                &selected,
                 state.address.mm.raw().get(),
             );
             // Resuming the MM already installed here needs no detour through
@@ -121,10 +122,12 @@ pub fn schedule(slot: SlotId) -> ! {
             while source.zone.install_space(slot, mm_raw).is_none() {
                 match park_on_gate(source, slot, selected, mm_raw) {
                     RetainedDeferral::Parked => continue 'schedule,
-                    RetainedDeferral::Rerun => {}
-                    RetainedDeferral::Refused => fatal_boot!(),
+                    RetainedDeferral::Rerun(retry) => selected = retry,
+                    RetainedDeferral::Refused(_unsettled) => fatal_boot!(),
                 }
             }
+            let selected_record = selected.record();
+            let selected_result = source.zone.commit_switch_in(slot, selected);
             settle_current_work(current);
             current.set(
                 carrick_el1_abi::El1TaskId::from_linux_tid(
@@ -250,7 +253,7 @@ pub fn schedule(slot: SlotId) -> ! {
                         let metadata_resume = unsafe {
                             source
                                 .zone
-                                .record(selected.record)
+                                .record(selected_record)
                                 .consume_metadata_operation()
                         };
                         // SAFETY: switch_in_full still gives this slot the
@@ -268,7 +271,7 @@ pub fn schedule(slot: SlotId) -> ! {
                                 state = replaced;
                             }
                             Some(_) => {
-                                if !metadata_resume && let Some(result) = selected.result {
+                                if !metadata_resume && let Some(result) = selected_result {
                                     words.set_syscall_return(result);
                                 }
                             }
@@ -572,7 +575,6 @@ fn park_on_gate(
     };
     carrick_core::wait::defer_switched_in_record(
         zone,
-        slot,
         &lease,
         carrick_sched_core::spaces::notification::SpaceWaitCause::Gate,
         switched,

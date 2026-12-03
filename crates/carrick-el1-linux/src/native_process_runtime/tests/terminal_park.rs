@@ -795,9 +795,8 @@ fn spawn_born_sibling<C: super::ProcessContext + 'static>(
             .is_queued()
     );
     assert_eq!(
-        zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         record_id
     );
     let record = zone.record_ref(record_id);
@@ -1034,9 +1033,8 @@ fn refundable_peer_commit_wakes_parked_raw_exit_to_retire_process<C, B>(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     // SAFETY: `fixture.record` was just selected on `fixture.slot`.
@@ -1510,9 +1508,8 @@ fn resumed_raw_exit_runs_no_pending_signal_handler<C, B>(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     // SAFETY: `fixture.record` was just selected on `fixture.slot`.

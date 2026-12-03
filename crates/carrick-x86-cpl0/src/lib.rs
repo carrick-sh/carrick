@@ -834,16 +834,16 @@ mod test_support {
     /// the record's MM `mm`: raise that MM's Gate for the armed switch-in.
     pub fn raise_gate_at_switch_in(
         source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
-        selected: carrick_sched_core::SwitchedIn,
+        selected: &carrick_sched_core::SwitchedIn,
         mm: u64,
     ) {
-        if GATE_TARGET.load(Ordering::Acquire) != selected.record.raw() + 1 {
+        if GATE_TARGET.load(Ordering::Acquire) != selected.record().raw() + 1 {
             return;
         }
-        let rec = source.zone.record(selected.record);
+        let rec = source.zone.record(selected.record());
         let kind = if rec.needs_native_checkpoint() {
             GATE_OPERATION
-        } else if selected.result.is_some() && !rec.holds_custody() {
+        } else if selected.has_result() && !rec.holds_custody() {
             GATE_RESULT
         } else {
             return;

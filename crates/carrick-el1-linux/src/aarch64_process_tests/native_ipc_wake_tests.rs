@@ -712,7 +712,7 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
             }
             let switched = activate_target(source, &fixture.task, child);
             assert_eq!(
-                switched.result, None,
+                switched.1, None,
                 "retained syscall arguments survive handback"
             );
             let mut frame = carrick_el1_abi::TrapFrame {
@@ -790,9 +790,9 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     );
                     let peer_turn = fixture
                         .zone
-                        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
                         .expect("peer must take its turn before the preempted child");
-                    assert_eq!(peer_turn.record, peer_id);
+                    assert_eq!(peer_turn, peer_id);
                 } else {
                     assert_eq!(
                         fixture.zone.slot(fixture.slot).current(),
@@ -813,7 +813,7 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     "ordinary IRQ preemption overwrote the interrupted read's Signal handback"
                 );
                 let resumed = activate_target(source, &fixture.task, child);
-                assert_eq!(resumed.result, None);
+                assert_eq!(resumed.1, None);
                 let census = fixture
                     .zone
                     .record(child.record.id)
@@ -956,7 +956,7 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     );
                     // Its owner entry reparks the same service.
                     let switched = activate_target(source, &fixture.task, child);
-                    assert_eq!(switched.result, None, "a pending service owns its result");
+                    assert_eq!(switched.1, None, "a pending service owns its result");
                     // SAFETY: activate_target owns this child's OnCpu record.
                     let saved = unsafe { *fixture.zone.record(child.record.id).ctx_mut() };
                     let mut entry = runtime

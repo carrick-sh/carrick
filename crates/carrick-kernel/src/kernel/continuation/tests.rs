@@ -5309,9 +5309,8 @@ mod serial_host {
         // The native checkpoint consumes the retained fault operation. Its
         // later host handback must wake even a lease settled before enrollment.
         assert_eq!(
-            zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+            zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             id
         );
         // SAFETY: the checkpoint fixture owns this exact OnCpu continuation.
@@ -5326,7 +5325,9 @@ mod serial_host {
             scheduler.try_take(&executor).unwrap().is_none(),
             "native frame was offered before its host handback"
         );
-        zone.unswitch(slot, id, &carrick_sched_core::OwedPasses::new());
+        let _ = zone
+            .running_record(slot, id)
+            .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
         assert_eq!(
             zone.claim_for_host(
                 record,

@@ -668,7 +668,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
     /// ([`Self::service_exit`]), which loads it.
     fn load(&mut self, frame: &mut TrapFrame, switched: SwitchedIn) -> LoadResult {
         let (zone, slot) = (self.zone, self.slot);
-        let rec = zone.record(switched.record);
+        let rec = zone.record(switched.record());
         // Paired with the affinity writer's claim inspection: no admission
         // may miss both the narrowed mask and the exact running-slot prompt.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -687,7 +687,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         }
         zone.cpu_bind_record(
             slot,
-            zone.record_ref(switched.record),
+            zone.record_ref(switched.record()),
             carrick_sched_core::CounterTick::new(self.cpu.now()),
         );
         // SAFETY: switch_in_full made the record OnCpu on this slot.
@@ -700,13 +700,13 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             // A registered owner's resume below republishes its own.
             self.task.restore_host_loaded();
         }
-        let resumed = self
-            .cpu
-            .resume_lifecycle(zone, self.task, slot, switched.record);
+        let record = switched.record();
+        let selected_result = zone.commit_switch_in(slot, switched);
+        let resumed = self.cpu.resume_lifecycle(zone, self.task, slot, record);
         let retry_syscall = resumed == ResumeAction::RetrySyscall;
         let result = match resumed {
             ResumeAction::Returned(result) => Some(result.0),
-            ResumeAction::NoPending => switched.result,
+            ResumeAction::NoPending => selected_result,
             // The wake only says that physical supply completed. Replaying
             // the SVC must preserve all original syscall arguments, including
             // x0, rather than installing the scheduler's wake result.

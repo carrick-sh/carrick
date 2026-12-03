@@ -108,9 +108,8 @@ fn reenter_leader<C: ProcessContext + 'static>(fixture: &NativeSignalFixture<C>)
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     // SAFETY: the leader's record was selected just above.
@@ -209,9 +208,8 @@ fn select_leader<C: ProcessContext + 'static>(fixture: &NativeSignalFixture<C>) 
     loop {
         let selected = fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record;
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
         if selected == fixture.record.id {
             // SAFETY: the leader's record was selected just above.
             return unsafe { *fixture.zone.record(fixture.record.id).ctx_mut() };

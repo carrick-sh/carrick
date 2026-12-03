@@ -339,9 +339,8 @@ fn episode<
     service.prepare_copy_error = None;
     access.lower(space.index());
     assert_eq!(
-        zone.switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     // The clock has moved on to 1500 (still before the deadline) when the
@@ -460,9 +459,8 @@ fn busy_once_episode<C: ProcessContext + 'static, B: carrick_mmu_core::owner_mmu
         carrick_core_abi::service::ServiceOperation::CarrierWork { .. }
     ));
     assert_eq!(
-        zone.switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     let saved = unsafe { *zone.record(fixture.record.id).ctx_mut() };
@@ -820,9 +818,8 @@ fn clear_tid_stopped_join_driver<C, B>(
             .is_queued()
     );
     assert_eq!(
-        zone.switch_in_full(child_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(child_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         child
     );
     control.bind_zone_record(zone.record_ref(child));
@@ -1024,8 +1021,8 @@ fn clear_tid_stopped_join_driver<C, B>(
     let selected = zone
         .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record, fixture.record.id);
-    assert_eq!(selected.result, Some(0));
+    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(zone.commit_switch_in(fixture.slot, selected), Some(0));
     if join[3] != 0 {
         assert_eq!(
             zone.expire_timer(
@@ -1508,9 +1505,8 @@ fn spawn_registered_born_member<C: ProcessContext + 'static>(
             .is_queued()
     );
     assert_eq!(
-        zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         record
     );
     control.bind_zone_record(zone.record_ref(record));
@@ -1815,9 +1811,8 @@ fn closing_group_raw_exit_retires_in_ring<C, B>(
         .expect("final member retirement wakes the closing leader");
     zone.install_space(woken_slot, 1).unwrap();
     assert_eq!(
-        zone.switch_in_full(woken_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(woken_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     let mut leader_service = Physical {
@@ -2369,9 +2364,8 @@ fn refundable_peer_raw_exit_parks_then_retires_as_thread_exit<C, B>(
     // Caller B resumes its parked SYS_exit(38) and retires only itself in ring.
     zone.install_space(slot2, 1).unwrap();
     assert_eq!(
-        zone.switch_in_full(slot2, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(slot2, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         member2
     );
     // SAFETY: `member2` was just selected on `slot2`.

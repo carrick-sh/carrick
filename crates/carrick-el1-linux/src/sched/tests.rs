@@ -3160,9 +3160,8 @@ fn switched_affinity_boundary(at_return: bool) {
             .is_queued()
     );
     assert_eq!(
-        zone.switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         record
     );
     struct NoHostResidency;
@@ -3196,9 +3195,8 @@ fn switched_affinity_boundary(at_return: bool) {
     }
     assert_eq!(zone.slot(SLOT).current(), None);
     assert_eq!(
-        zone.switch_in_full(other, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+        zone.switch_in(other, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         record
     );
     assert_eq!(cpu.now, before);

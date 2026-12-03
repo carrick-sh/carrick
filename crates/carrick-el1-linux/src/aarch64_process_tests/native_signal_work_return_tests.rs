@@ -113,9 +113,8 @@ fn resident_signal_work_return(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     run_as(fixture, 42, 12, 102, peer_control);
@@ -154,9 +153,8 @@ fn resident_signal_work_return(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -233,9 +231,8 @@ fn resident_signal_work_return(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     run_as(fixture, 42, 12, 102, peer_control);
