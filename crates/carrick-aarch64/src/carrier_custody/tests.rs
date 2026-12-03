@@ -14,6 +14,7 @@ struct TestSeal(());
 const SEAL: TestSeal = TestSeal(());
 impl CarrierCustodyBrand for TestBrand {
     type Seal = TestSeal;
+    type Released = Released;
 }
 
 type Ledger = CarrierVmLedger<TestBrand>;
@@ -57,7 +58,6 @@ impl Drop for Released {
 
 impl CarrierVmHandle for TestVm {
     type Brand = TestBrand;
-    type Released = Released;
 
     fn ledger(&self, _seal: &TestSeal) -> &Ledger {
         &self.ledger
@@ -77,15 +77,13 @@ impl CarrierVmHandle for TestVm {
         self.event(format!("join:{lifecycle:?}"));
     }
 
-    fn release_destroyed(
+    fn release_destroyed<'id>(
         &self,
         seal: &TestSeal,
-        generation: CarrierVmGeneration,
-    ) -> Result<(Released, DestroyingTerminalized), CarrierVmCustodyError> {
-        let guard = self.ledger.lock_destroying(seal, generation)?;
-        let terminalized = guard
-            .terminalized()
-            .ok_or(CarrierVmCustodyError::StaleGeneration)?;
+        destroying: DestroyingLedger<'id, '_, TestBrand>,
+    ) -> Result<(Released, DestroyingTerminalized<'id>), CarrierVmCustodyError> {
+        let guard = destroying.lock(seal)?;
+        let terminalized = guard.terminalized();
         drop(guard);
         self.event("release_destroyed");
         Ok((
@@ -851,24 +849,44 @@ fn logical_owners_and_record_ids_are_monotonic_and_distinct() {
 }
 
 #[test]
-fn only_a_destroying_lock_mints_the_terminalization_proof() {
+fn the_destroying_handle_locks_and_terminalizes_its_exact_generation() {
     let (ledger, generation) = live_ledger();
-    assert_eq!(ledger.lock(&SEAL).terminalized(), None);
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 0x8000_0000_0000_0011))
+        .expect("record");
+    // Live: the destroying handle refuses, and terminalizes nothing.
+    let refused = DestroyingLedger::scope(&ledger, generation, |destroying| {
+        destroying
+            .lock(&SEAL)
+            .map(|guard| ((), guard.terminalized()))
+    });
+    assert_eq!(refused.err(), Some(CarrierVmCustodyError::StaleGeneration));
+    assert!(
+        !ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .terminalized_by_vm_destroy
+    );
     ledger.begin_destroy(&SEAL, generation).unwrap();
-    let guard = ledger.lock_destroying(&SEAL, generation).unwrap();
-    assert_eq!(
-        guard.terminalized(),
-        Some(DestroyingTerminalized {
-            generation,
-            ledger: ledger.id(),
-        })
+    let locked = DestroyingLedger::scope(&ledger, generation, |destroying| {
+        assert_eq!(destroying.generation(), generation);
+        destroying
+            .lock(&SEAL)
+            .map(|guard| (guard.lifecycle(), guard.terminalized()))
+    });
+    assert_eq!(locked, Ok(CarrierVmLifecycle::Destroying(generation)));
+    assert!(
+        ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .terminalized_by_vm_destroy
     );
 }
 
-/// Review P0 on #3536 round 2: a refused destroy commit must hand the
-/// carrier's released custody back instead of dropping it while the
-/// physical grants are unsettled (HVF's released custody owns fork-stock
-/// backing arenas).
+/// Review P0 on #3536 round 2: a refused destroy commit must keep the
+/// carrier's released custody instead of dropping it while the physical
+/// grants are unsettled (HVF's released custody owns fork-stock backing
+/// arenas), and the exact Destroying generation must stay retriable.
 #[test]
 fn unsettled_physical_grants_keep_the_released_custody_alive() {
     let (ledger, generation) = live_ledger();
@@ -887,4 +905,28 @@ fn unsettled_physical_grants_keep_the_released_custody_alive() {
         "released custody dropped before the physical proof: {:?}",
         vm.events.borrow()
     );
+    assert!(ledger.has_parked_release());
+    assert_eq!(
+        ledger.abort_destroy(&SEAL, generation),
+        Err(CarrierVmCustodyError::ReleasedCustodyParked),
+        "released custody cannot return to Live"
+    );
+
+    // The retry: the same entry on the same Destroying generation takes the
+    // parked custody back instead of releasing again, and commits.
+    vm.events.borrow_mut().clear();
+    vm.settle_ok.set(true);
+    assert_eq!(commit_destroy(&SEAL, &vm, generation), Ok(()));
+    let destroying = format!("{:?}", CarrierVmLifecycle::Destroying(generation));
+    assert_eq!(
+        *vm.events.borrow(),
+        vec![
+            format!("join:{destroying}"),
+            "settle".to_owned(),
+            format!("released-dropped:{destroying}"),
+        ],
+        "the retry releases nothing twice and drops the custody once, after the proof"
+    );
+    assert!(!ledger.has_parked_release());
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
 }

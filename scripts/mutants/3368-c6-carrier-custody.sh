@@ -25,10 +25,16 @@ run_probe() {
     cargo test -p carrick-aarch64 --test carrier_custody_cross_ledger "$1" -- --exact
 }
 
+# The crate's compile_fail doctests: a mutant that lets one compile is
+# killed ("compile fail ... FAILED").
+run_doc() {
+    cargo test -p carrick-aarch64 --doc carrier_custody
+}
+
 base_log="$logs/base.log"
 cargo test -p carrick-aarch64 --lib carrier_custody >"$base_log" 2>&1
-grep -q "test result: ok. 21 passed; 0 failed" "$base_log"
-echo "base PASS: 21 carrier_custody tests"
+grep -q "test result: ok. 22 passed; 0 failed" "$base_log"
+echo "base PASS: 22 carrier_custody tests"
 
 survived=0
 mutant() {
@@ -47,6 +53,9 @@ PY
     "$runner" "$witness" >"$log" 2>&1 || rc=$?
     cp "$logs/original.rs" "$file"
     if [[ $rc == 101 ]] && grep -q "test $prefix$witness ... FAILED" "$log"; then
+        echo "mutant $name KILLED by $witness"
+    elif [[ $runner == run_doc && $rc == 101 ]] &&
+        grep -q "^test crates/carrick-aarch64/src/carrier_custody.rs - $witness (line [0-9]*) - compile fail ... FAILED" "$log"; then
         echo "mutant $name KILLED by $witness"
     else
         echo "mutant $name SURVIVED-or-INVALID (exit $rc): $log" >&2
@@ -72,16 +81,21 @@ mutant ReleaseBeforeCommit \
     backend_destroy_success_terminalizes_before_release_publication
 # M3: an unsettled physical proof still publishes Vacant.
 mutant UnsettledIgnored \
-    'vm.settle_physical_grants(seal)
-        .map_err(|UnsettledPhysicalGrants| CarrierVmCustodyError::UnsettledPhysicalGrants)?;' \
-    'let _ = vm.settle_physical_grants(seal);' \
+    'if vm.settle_physical_grants(seal).is_err() {' \
+    'if vm.settle_physical_grants(seal).is_err() && false {' \
     unsettled_physical_grants_retain_the_exact_destroying_generation
 # M4: callbacks joined after the carrier released its custody.
 mutant JoinAfterRelease \
-    'vm.join_physical_callbacks(seal);
-    let (released, terminalized) = vm.release_destroyed(seal, generation)?;' \
-    'let (released, terminalized) = vm.release_destroyed(seal, generation)?;
-    vm.join_physical_callbacks(seal);' \
+    '    vm.join_physical_callbacks(seal);
+    let released = match ledger.resume_parked(generation)? {' \
+    '    let released = match ledger.resume_parked(generation)? {
+        Some(released) => released,
+        None => DestroyingLedger::scope(ledger, generation, |destroying| {
+            vm.release_destroyed(seal, destroying)
+        })?,
+    };
+    vm.join_physical_callbacks(seal);
+    let released = match Some(released) {' \
     commit_destroy_joins_releases_and_proves_before_publishing_vacant
 # M5: commit accepts any Destroying generation.
 mutant CommitAnyDestroying \
@@ -168,13 +182,6 @@ mutant AdmitForeignGeneration \
         }
         let next_id = self' \
     publish_removes_the_unpublished_record_on_a_failed_map_and_refuses_before_mapping
-# M17: the proof names any generation.
-mutant ProofAnyGeneration \
-    '        self.destroying.map(|generation| DestroyingTerminalized {
-            generation,' \
-    '        self.destroying.map(|generation| DestroyingTerminalized {
-            generation: CarrierVmGeneration(generation.0 + 1),' \
-    only_a_destroying_lock_mints_the_terminalization_proof
 # M16: record ids are reused.
 mutant RecordIdReused \
     '        let record_id = CarrierStage2RecordId(self.next_stage2_record_id);
@@ -182,23 +189,58 @@ mutant RecordIdReused \
     '        let record_id = CarrierStage2RecordId(self.next_stage2_record_id);
         let _ = next_id;' \
     logical_owners_and_record_ids_are_monotonic_and_distinct
-# M18: commit_destroy accepts a proof minted by another ledger (#3536 P0).
-mutant ForeignProofAccepted \
-    '    if terminalized.ledger != ledger.id() {' \
-    '    if false && terminalized.ledger != ledger.id() {' \
-    commit_destroy_refuses_a_terminalization_proof_minted_by_another_ledger run_probe ''
-# M19: every ledger shares one identity.
-mutant LedgerIdShared \
-    '        CarrierVmLedgerId(core::ptr::from_ref(self).addr())' \
-    '        CarrierVmLedgerId(0)' \
-    commit_destroy_refuses_a_terminalization_proof_minted_by_another_ledger run_probe ''
+# Round 3 (#3536): the proof is bound to the target ledger by type, and a
+# refused commit parks the released custody for a retry.
+# M17: a covariant round brand lets a longer-lived decoy proof pass.
+mutant IdBrandCovariant \
+    "type IdBrand<'id> = core::marker::PhantomData<fn(&'id ()) -> &'id ()>;" \
+    "type IdBrand<'id> = core::marker::PhantomData<&'id ()>;" \
+    carrier_custody run_doc ''
+# M18: a contravariant round brand lets a shorter-lived decoy proof pass.
+mutant IdBrandContravariant \
+    "type IdBrand<'id> = core::marker::PhantomData<fn(&'id ()) -> &'id ()>;" \
+    "type IdBrand<'id> = core::marker::PhantomData<fn(&'id ())>;" \
+    carrier_custody run_doc ''
+# M19: a carrier can open the terminal lock on a ledger of its choosing.
+mutant LockDestroyingOpen \
+    '    fn lock_destroying(' \
+    '    pub fn lock_destroying(' \
+    carrier_custody run_doc ''
 # M20: Vacant is published over an unterminalized record of the generation.
 mutant UnterminalizedVacant \
-    '                    record.snapshot.vm_generation == generation
-                        && !record.snapshot.terminalized_by_vm_destroy' \
-    '                    false && record.snapshot.vm_generation == generation
-                        && !record.snapshot.terminalized_by_vm_destroy' \
-    commit_destroy_refuses_a_replayed_proof_from_an_earlier_destroying_round run_probe ''
+    '                if state.stage2_records.values().any(|record| {' \
+    '                if false && state.stage2_records.values().any(|record| {' \
+    a_refused_commit_keeps_released_custody_and_the_retry_commits run_probe ''
+# M21: an unsettled physical proof drops the released custody (review P0).
+mutant UnsettledDropsCustody \
+    '        ledger.park(generation, released);
+        return Err(CarrierVmCustodyError::UnsettledPhysicalGrants);' \
+    '        drop(released);
+        return Err(CarrierVmCustodyError::UnsettledPhysicalGrants);' \
+    unsettled_physical_grants_keep_the_released_custody_alive
+# M22: an unterminalized record drops the released custody.
+mutant RecordRefusalDropsCustody \
+    '        ledger.park(generation, released);
+        return Err(error);' \
+    '        drop(released);
+        return Err(error);' \
+    a_refused_commit_keeps_released_custody_and_the_retry_commits run_probe ''
+# M23: the retry ignores the parked custody and releases again.
+mutant RetryReleasesAgain \
+    '    let released = match ledger.resume_parked(generation)? {' \
+    '    let released = match ledger.resume_parked(generation).map(|_| None)? {' \
+    unsettled_physical_grants_keep_the_released_custody_alive
+# M24: the retry does not re-terminalize the generation.
+mutant RetryNoReterminalize \
+    '                state.terminalize_generation(generation);
+                Ok(parked.take()' \
+    '                Ok(parked.take()' \
+    a_refused_commit_keeps_released_custody_and_the_retry_commits run_probe ''
+# M25: a generation with parked custody returns to Live.
+mutant AbortWithParkedCustody \
+    '                if self.parked.lock().is_some() {' \
+    '                if false && self.parked.lock().is_some() {' \
+    unsettled_physical_grants_keep_the_released_custody_alive
 
 if [[ $survived != 0 ]]; then
     echo "MUTANTS FAIL" >&2

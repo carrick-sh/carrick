@@ -298,6 +298,9 @@ const HVF_CUSTODY_SEAL: HvfCustodySeal = HvfCustodySeal(());
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl carrick_aarch64::carrier_custody::CarrierCustodyBrand for HvfCustodyBrand {
     type Seal = HvfCustodySeal;
+    /// The destroyed VM's fork stock: its backing arenas outlive the
+    /// physical proof, parked in the ledger if a commit is refused.
+    type Released = crate::fork_stock::ForkStockHostCustody;
 }
 
 // The seal must have no zero-argument public constructor, or a caller generic
@@ -1253,7 +1256,6 @@ where
     R: Fn(),
 {
     type Brand = HvfCustodyBrand;
-    type Released = crate::fork_stock::ForkStockHostCustody;
 
     fn ledger(&self, _seal: &HvfCustodySeal) -> &CarrierVmLedger {
         &self.custody.state
@@ -1273,24 +1275,23 @@ where
             .clear_all_before_mapping_release();
     }
 
-    fn release_destroyed(
+    fn release_destroyed<'id>(
         &self,
         seal: &HvfCustodySeal,
-        generation: CarrierVmGeneration,
+        destroying: carrick_aarch64::carrier_custody::DestroyingLedger<'id, '_, HvfCustodyBrand>,
     ) -> Result<
         (
             crate::fork_stock::ForkStockHostCustody,
-            carrick_aarch64::carrier_custody::DestroyingTerminalized,
+            carrick_aarch64::carrier_custody::DestroyingTerminalized<'id>,
         ),
         CarrierVmCustodyError,
     > {
         let custody = self.custody;
+        let generation = destroying.generation();
         // Match grant publication/return: aperture precedes lifecycle state.
         let mut metadata = custody.metadata_aperture.lock();
-        let mut state = custody.state.lock_destroying(seal, generation)?;
-        let terminalized = state
-            .terminalized()
-            .ok_or(CarrierVmCustodyError::StaleGeneration)?;
+        let mut state = destroying.lock(seal)?;
+        let terminalized = state.terminalized();
         if let CarrierFramePoolState::Active(pool) = std::mem::replace(
             &mut *custody.frame_pool.lock(),
             CarrierFramePoolState::Uninitialized,
