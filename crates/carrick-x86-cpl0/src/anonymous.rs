@@ -84,12 +84,14 @@ pub(super) fn release_injected_edit_wait(
     source: BornInZoneSource<'static, ParkedContextWords>,
     task: &'static CurrentTask,
 ) {
-    if crate::test_support::defer_release_to_peer(source.slot) {
+    let Some(waiter) = crate::test_support::edit_release_owner(source.slot) else {
         return;
-    }
+    };
     // Either physical scheduler can arrive here. The synthetic holder may
-    // release only after the actual waiter has published its park.
-    if !crate::test_support::take_edit_park() {
+    // release only after the actual waiter has published its park, and only
+    // for that waiter: its release reads the waiter's task and record, so a
+    // peer's scheduler entry never takes it (#3532).
+    if !crate::test_support::take_edit_park(waiter) {
         return;
     }
     let cause = if carrick_core::mm::reservation::release_injected_root_busy() {
@@ -628,7 +630,7 @@ impl X86AnonymousVenue<'_> {
         match outcome {
             EditWaitOutcome::Parked(mut parked) => {
                 #[cfg(feature = "test-support")]
-                crate::test_support::publish_edit_park();
+                crate::test_support::publish_edit_park(slot);
                 self.handoff = parked.take_receipt();
                 Some(FamilyCompletion::AccountedSuspended)
             }
@@ -1042,7 +1044,7 @@ pub(super) fn park_contended_fault(
     match outcome {
         EditWaitOutcome::Parked(_) => {
             #[cfg(feature = "test-support")]
-            crate::test_support::publish_edit_park();
+            crate::test_support::publish_edit_park(slot);
             if parked_key.get().is_some_and(|key| key != lease.key(cause))
                 && let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding()
             {
@@ -1148,7 +1150,7 @@ pub(super) fn park_owner_fault_wait(
     match result {
         Ok(_) => {
             #[cfg(feature = "test-support")]
-            crate::test_support::publish_edit_park();
+            crate::test_support::publish_edit_park(slot);
             ContendedFault::Parked
         }
         Err((ObjectWaitError::Changed, _)) => {

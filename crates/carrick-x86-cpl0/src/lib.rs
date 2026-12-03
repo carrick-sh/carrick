@@ -1617,29 +1617,38 @@ mod test_support {
         slot.raw() == 1 && PEER_IDLE_RELEASE.load(Ordering::Acquire) == RELEASE_ON_PEER
     }
 
-    pub fn defer_release_to_peer(slot: carrick_sched_core::SlotId) -> bool {
+    /// Whose edit park the injected holder's release on `slot` consumes:
+    /// `None` defers it (the armed peer-idle release runs it on CPU 1),
+    /// else the waiter slot whose published park this entry may take.
+    pub fn edit_release_owner(
+        slot: carrick_sched_core::SlotId,
+    ) -> Option<carrick_sched_core::SlotId> {
         match PEER_IDLE_RELEASE.load(Ordering::Acquire) {
             RELEASE_ARMED if slot.raw() == 0 => {
                 PEER_IDLE_RELEASE.store(RELEASE_ON_PEER, Ordering::Release);
                 carrick_el1::isa::x86::interrupt::send_resched(carrick_sched_core::SlotId::new(1))
                     .unwrap_or_else(|_| carrick_x86_carrier::entry::fatal_boot!());
-                true
+                None
             }
-            RELEASE_ARMED => true,
-            RELEASE_ON_PEER if slot.raw() == 0 => true,
+            RELEASE_ARMED => None,
+            RELEASE_ON_PEER if slot.raw() == 0 => None,
             RELEASE_ON_PEER => {
                 PEER_IDLE_RELEASE.store(0, Ordering::Release);
-                false
+                // CPU 0 handed its own waiter's release to this CPU.
+                Some(carrick_sched_core::SlotId::new(0))
             }
-            _ => false,
+            _ => Some(slot),
         }
     }
 
-    static EDIT_PARK_PUBLISHED: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
+    /// The slot (+1) whose waiter published the outstanding edit park, or 0.
+    /// The injected holder releases only for the waiter it refused (#3532):
+    /// its release reads that waiter's current task and record, so another
+    /// CPU's scheduler entry (an exited child's late re-entry) never takes it.
+    static EDIT_PARK_SLOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-    pub fn publish_edit_park() {
-        EDIT_PARK_PUBLISHED.store(true, Ordering::Release);
+    pub fn publish_edit_park(waiter: carrick_sched_core::SlotId) {
+        EDIT_PARK_SLOT.store(u32::from(waiter.raw()) + 1, Ordering::Release);
         let _ = PEER_ENTRY.compare_exchange(
             PEER_ENTRY_HELD,
             PEER_ENTRY_PARKED,
@@ -1648,8 +1657,16 @@ mod test_support {
         );
     }
 
-    pub fn take_edit_park() -> bool {
-        EDIT_PARK_PUBLISHED.swap(false, Ordering::AcqRel)
+    /// Take the edit park `waiter`'s slot published, if it is outstanding.
+    pub fn take_edit_park(waiter: carrick_sched_core::SlotId) -> bool {
+        EDIT_PARK_SLOT
+            .compare_exchange(
+                u32::from(waiter.raw()) + 1,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     static REPLAY_SETTLEMENT_REFUSAL: core::sync::atomic::AtomicBool =
