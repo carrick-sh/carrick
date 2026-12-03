@@ -6293,6 +6293,22 @@ fn wait_for_kvm_host_wait(run_id: &str) -> usize {
     }
 }
 
+/// Waits until native `pid` is blocked in `read(2)` (syscall 0), the native
+/// counterpart of [`wait_for_kvm_host_wait`]: by then the fixture has run all
+/// of its setup syscalls, including any `rt_sigprocmask` before the read.
+fn wait_for_native_read(pid: u32, context: &str) {
+    let syscall = format!("/proc/{pid}/syscall");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = std::fs::read_to_string(&syscall).expect("read native syscall state");
+        if current.split_whitespace().next() == Some("0") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{context}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn signal_read_then_complete(
     mut command: std::process::Command,
     run_id: Option<&str>,
@@ -6324,6 +6340,11 @@ fn signal_read_then_complete(
     assert_eq!(&marker, b"R\n");
     if let Some(run_id) = run_id {
         wait_for_kvm_host_wait(run_id);
+    } else {
+        // The fixture writes "R\n" before its masked variant blocks SIGTERM,
+        // so the marker alone does not order the signal after the mask
+        // (#3520). Blocked in read(2) means every setup syscall has run.
+        wait_for_native_read(child.id(), "native oracle never blocked in read");
     }
     // SAFETY: this test owns the live unreaped child process.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -6424,19 +6445,7 @@ fn signal_handler_read_retains_masked_pending(
     let initial_wait = if let Some(run_id) = run_id {
         Some(wait_for_kvm_host_wait(run_id))
     } else {
-        let syscall = format!("/proc/{}/syscall", child.id());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let current = std::fs::read_to_string(&syscall).expect("read native syscall state");
-            if current.split_whitespace().next() == Some("0") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "native handler never blocked in read"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_native_read(child.id(), "native handler never blocked in read");
         None
     };
     // SAFETY: this test owns the unreaped child process.
