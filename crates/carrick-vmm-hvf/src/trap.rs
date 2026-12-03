@@ -7784,7 +7784,7 @@ impl HvfInner {
 
         // Bounds lazy re-mapping of dropped aliases so a
         // genuinely-unmappable backing still terminates instead of spinning.
-        let mut alias_remap_limiter = AliasRemapLimiter::default();
+        let mut alias_remap_limiter = AliasRemapLimiter::new(&HVF_ALIAS_ROW_SEAL);
         let mut last_el1_resume_pc: Option<u64> = None;
         let mut consecutive_el1_resumes_without_progress: u32 = 0;
         loop {
