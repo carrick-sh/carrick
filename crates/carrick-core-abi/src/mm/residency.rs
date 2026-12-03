@@ -1633,6 +1633,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                 {
                     for probe in 0..GRANT_PROBES {
                         let slot = Self::probe(mm_key, candidate, class, probe);
+                        pause::at(Point::Probe { class });
                         let record = &segment.slots[slot];
                         let epoch = record.state.load(Ordering::Acquire);
                         match epoch & GRANT_STATE_MASK {
@@ -2235,6 +2236,93 @@ mod tests {
             frame_id: 12,
             owner_generation: 13,
             inventory_revision: 14,
+        }
+    }
+
+    /// A full grant is one admission, so overlap validation must not rescan
+    /// every size class for each of its 512 pages. Count actual hash-chain
+    /// candidates through production `try_publish`; the hook only observes.
+    #[test]
+    fn full_grant_publication_has_bounded_overlap_work() {
+        use std::{cell::Cell, rc::Rc};
+
+        for pages in [1, 16, 512] {
+            let table = table();
+            let grant = FrameGrantResidencyIdentity {
+                semantic_base: 0x40_0000,
+                physical_ipa: 0x80_0000,
+                len: pages * GRANT_PAGE_SIZE,
+                ..identity()
+            };
+            let probes = Rc::new(Cell::new(0_usize));
+            let observed = Rc::clone(&probes);
+            let slot = pause::with(
+                move |point| {
+                    if matches!(point, Point::Probe { .. }) {
+                        observed.set(observed.get() + 1);
+                    }
+                },
+                || table.try_publish(grant),
+            );
+            assert!(slot.is_ok());
+            assert!(probes.get() > 0, "overlap work bypassed the measured scan");
+            assert!(
+                probes.get() <= 2 * pages as usize + 32,
+                "{pages} page grant's overlap validation visited {} candidates",
+                probes.get()
+            );
+            for address in [
+                grant.semantic_base,
+                grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+            ] {
+                assert_eq!(table.lookup(grant.mm_key, address).unwrap().identity, grant);
+            }
+            let overlap = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+                physical_ipa: 0x100_0000,
+                len: GRANT_PAGE_SIZE,
+                ..grant
+            };
+            assert_eq!(
+                table.try_publish(overlap),
+                Err(FrameGrantResidencyRefusal::Overlap)
+            );
+            let adjacent = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len,
+                ..overlap
+            };
+            assert!(table.try_publish(adjacent).is_ok());
+
+            let blocked = self::table();
+            assert!(blocked.try_publish(overlap).is_ok());
+            assert_eq!(
+                blocked.try_publish(grant),
+                Err(FrameGrantResidencyRefusal::Overlap),
+                "the grant must see a one-page row at its final page"
+            );
+            if pages == 16 {
+                let preceding = self::table();
+                let span = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + 3 * GRANT_PAGE_SIZE,
+                    len: 2 * GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert!(preceding.try_publish(span).is_ok());
+                let shifted = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + 4 * GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert_ne!(
+                    span.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    shifted.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    "the overlap must cross a class-one bucket boundary"
+                );
+                assert_eq!(
+                    preceding.try_publish(shifted),
+                    Err(FrameGrantResidencyRefusal::Overlap),
+                    "a row from the preceding class bucket spans into the grant"
+                );
+            }
         }
     }
 
