@@ -7767,6 +7767,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// Row 3 at the ARM runtime's forward boundary (HVF and KVM ARM): a
+    /// carrier whose stamped record says `ExecVenue::Refused` (KVM ARM's)
+    /// completes `execve` with counted `ENOSYS` before any image replacement
+    /// begins, and the guest's next call is served as usual. The same call
+    /// under a `NativeSuccessor` record reaches exec's own dispatch.
+    #[test]
+    fn refused_exec_venue_completes_execve_with_counted_enosys_and_the_guest_continues() {
+        // facts: Siblings, 1 CPU, 1 seat. Policies: KVM ARM's (fork native,
+        // exec refused, signals/timers/job control served, host COW/file).
+        let facts = (1u64 << 16) | (1 << 8) | 1;
+        let kvm_arm = 1u64 | (2 << 4) | (1 << 8) | (1 << 12) | (1 << 16) | (2 << 20) | (2 << 24);
+        let native_exec = (kvm_arm & !(0xf << 4)) | (1 << 4);
+        let execve = |path: u64| carrick_hal::RawSyscall {
+            current_guest_sp: Some(0x80_000),
+            number: carrick_abi::syscall::nr::EXECVE,
+            args: [path, 0, 0, 0, 0, 0],
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+            native_number: carrick_abi::NativeNr(carrick_abi::syscall::nr::EXECVE.raw()),
+        };
+        for (pid, policies, refused) in [(72_531, kvm_arm, true), (72_532, native_exec, false)] {
+            let (kernel, context, mut state) =
+                typed_completion_fixture(pid, SyscallDispatcher::new());
+            state.guest_execution = Some(
+                kernel
+                    .dispatcher
+                    .enter_mm_executor_for_thread(
+                        Some(Arc::clone(context.thread())),
+                        Arc::clone(&state.kicker),
+                        state.this_tid,
+                        crate::vcpu_loop::test_execution_slot(),
+                    )
+                    .expect("MM executor admission"),
+            );
+            let mut engine = CrashCaptureTestEngine::default();
+            let layout = std::alloc::Layout::from_size_align(
+                carrick_el1_abi::EL1_REGION_SIZE as usize,
+                4096,
+            )
+            .unwrap();
+            // SAFETY: a zeroed, page-aligned region is a valid empty zone.
+            let region = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!region.is_null());
+            carrick_el1_abi::record_el1_region_host_ptr(region as usize);
+            let zone = carrick_el1_abi::zone_tables().expect("recorded region");
+            let record =
+                carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
+                    facts,
+                    1_000_000_007,
+                    policies,
+                )
+                .expect("decodable record");
+            assert!(zone.publish_carrier_capabilities(record));
+
+            // A non-null path the guest never mapped: a served exec reaches
+            // its own dispatch and fails there with a different errno.
+            let outcome = state
+                .service_threaded_syscall(&kernel, &mut engine, execve(0x7fff_0000_1000), None)
+                .expect("execve service");
+            let counted = |report: &carrick_observability::compat::CompatReport| {
+                report
+                    .unhandled_syscalls
+                    .iter()
+                    .chain(&report.deferred_syscalls)
+                    .filter(|entry| entry.number == carrick_abi::syscall::nr::EXECVE.raw())
+                    .map(|entry| entry.count)
+                    .sum::<u64>()
+            };
+            let enosys = matches!(
+                outcome,
+                DispatchOutcome::Errno { errno } if errno == carrick_abi::LINUX_ENOSYS
+            );
+            assert_eq!(
+                enosys, refused,
+                "execve under policies {policies:#x}: {outcome:?}"
+            );
+            assert_eq!(
+                counted(&kernel.reporter.snapshot()),
+                u64::from(refused),
+                "the refusal is counted exactly once"
+            );
+            state.retire_syscall().unwrap();
+
+            if refused {
+                // The guest continues: its next call is served normally.
+                let getpid = carrick_hal::RawSyscall {
+                    current_guest_sp: Some(0x80_000),
+                    number: carrick_abi::syscall::nr::GETPID,
+                    args: [0; 6],
+                    guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                    native_number: carrick_abi::NativeNr(carrick_abi::syscall::nr::GETPID.raw()),
+                };
+                let outcome = state
+                    .service_threaded_syscall(&kernel, &mut engine, getpid, None)
+                    .expect("getpid service");
+                assert!(
+                    matches!(outcome, DispatchOutcome::Returned { value } if value > 0),
+                    "the guest's next call is served: {outcome:?}"
+                );
+                state.retire_syscall().unwrap();
+            }
+            carrick_el1_abi::record_el1_region_host_ptr(0);
+            // SAFETY: allocated above with `layout`; no reference outlives it.
+            unsafe { std::alloc::dealloc(region, layout) };
+        }
+    }
+
     #[test]
     fn el1_served_with_work_maps_negative_result_to_errno_outcome() {
         let (kernel, context, mut state) =

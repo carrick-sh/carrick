@@ -359,8 +359,7 @@ mod tests {
     use super::*;
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
-        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
-        ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     use carrick_el1_abi::MetadataExtent;
     use carrick_hal::retained_metadata::RetainedMetadataExtent;
@@ -466,8 +465,6 @@ mod tests {
             job_control: JobControl::Served,
             cow_supply,
             private_file_venue,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         })
     }
 

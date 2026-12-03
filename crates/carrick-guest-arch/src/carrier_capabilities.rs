@@ -99,28 +99,6 @@ pub enum PrivateFileVenue {
     HostEager = 2,
 }
 
-/// Where owed host work is settled around a syscall boundary (plan §3 row 17).
-/// Required: no fail-closed default; absent or unknown refuses boot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum OwedWorkBoundary {
-    /// ARM EL1 `ForwardOriginal` boundary re-enters the original call.
-    ForwardOriginal = 1,
-    /// x86 CPL0 continuation boundary settles owed work and rewinds the call.
-    ContinuationBoundary = 2,
-}
-
-/// Whether the venue accepts ring-built host records after `Forward` (plan §3 row 18).
-/// Fail-closed reading: [`RingRecords::Unrouted`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum RingRecords {
-    /// Venue publishes ring-built host records and reruns on settlement.
-    Accepted = 1,
-    /// Ring-built host records are not routed by this venue.
-    Unrouted = 2,
-}
-
 /// Nonzero guest-visible CPU count (plan §3 row 14).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -166,8 +144,6 @@ pub struct CarrierCapabilitiesInit {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
-    pub owed_work_boundary: OwedWorkBoundary,
-    pub ring_records: RingRecords,
 }
 
 /// Immutable facts constructed by the carrier before any guest boot code.
@@ -186,8 +162,6 @@ pub struct CarrierCapabilities {
     job_control: JobControl,
     cow_supply: CowSupply,
     private_file_venue: PrivateFileVenue,
-    owed_work_boundary: OwedWorkBoundary,
-    ring_records: RingRecords,
 }
 
 impl CarrierCapabilities {
@@ -204,9 +178,32 @@ impl CarrierCapabilities {
             job_control: init.job_control,
             cow_supply: init.cow_supply,
             private_file_venue: init.private_file_venue,
-            owed_work_boundary: init.owed_work_boundary,
-            ring_records: init.ring_records,
         }
+    }
+
+    /// The one way a backend builds its stamp: the carrier facts plus the
+    /// [`ImplementedPolicies`] constant its code branches on. There is no
+    /// second hand-written list of policies to drift from the implementation.
+    pub const fn from_implemented(
+        executors: ThreadExecutors,
+        cpu_count: CpuCount,
+        vcpu_budget: VcpuBudget,
+        counter_frequency: CounterFrequency,
+        policies: ImplementedPolicies,
+    ) -> Self {
+        Self::new(CarrierCapabilitiesInit {
+            executors,
+            cpu_count,
+            vcpu_budget,
+            counter_frequency,
+            process_fork: policies.process_fork,
+            exec_venue: policies.exec_venue,
+            signal_delivery: policies.signal_delivery,
+            timer_delivery: policies.timer_delivery,
+            job_control: policies.job_control,
+            cow_supply: policies.cow_supply,
+            private_file_venue: policies.private_file_venue,
+        })
     }
 
     pub const fn executors(self) -> ThreadExecutors {
@@ -253,16 +250,8 @@ impl CarrierCapabilities {
         self.private_file_venue
     }
 
-    pub const fn owed_work_boundary(self) -> OwedWorkBoundary {
-        self.owed_work_boundary
-    }
-
-    pub const fn ring_records(self) -> RingRecords {
-        self.ring_records
-    }
-
     /// Encode the policy rows into the 64-bit wire word (4 bits per row).
-    /// Nibbles 7 and 10..=12 are retired (rows 9, 19, 20, 21) and stay zero.
+    /// Nibbles 7..=12 are retired (rows 9, 17, 18, 19, 20, 21) and stay zero.
     pub const fn encode_policies(self) -> u64 {
         (self.process_fork as u64)
             | ((self.exec_venue as u64) << 4)
@@ -271,15 +260,13 @@ impl CarrierCapabilities {
             | ((self.job_control as u64) << 16)
             | ((self.cow_supply as u64) << 20)
             | ((self.private_file_venue as u64) << 24)
-            | ((self.owed_work_boundary as u64) << 32)
-            | ((self.ring_records as u64) << 36)
     }
 
     /// Decode the wire words with fail-closed semantics:
     /// - Required fields (`executors`, `cpu_count`, `vcpu_budget`, `counter_frequency`,
-    ///   `owed_work_boundary`) return `None` when absent or invalid.
-    /// - Any bit outside the live policy nibbles (the retired rows 9, 19, 20
-    ///   and 21, and everything above nibble 9) returns `None`: a stamp this
+    ///   return `None` when absent or invalid.
+    /// - Any bit outside the live policy nibbles (the retired rows 9, 17, 18,
+    ///   19, 20 and 21, and everything above nibble 6) returns `None`: a stamp this
     ///   reader cannot interpret never boots.
     /// - Non-required policy rows decode any unstamped (`0`) or unknown nibble to
     ///   their refusing variant.
@@ -301,11 +288,6 @@ impl CarrierCapabilities {
         };
         let Some(freq) = core::num::NonZeroU64::new(frequency) else {
             return None;
-        };
-        let owed_work_boundary = match (policies >> 32) & 0xf {
-            1 => OwedWorkBoundary::ForwardOriginal,
-            2 => OwedWorkBoundary::ContinuationBoundary,
-            _ => return None,
         };
         let process_fork = match policies & 0xf {
             1 => ProcessFork::Native,
@@ -335,10 +317,6 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
-        let ring_records = match (policies >> 36) & 0xf {
-            1 => RingRecords::Accepted,
-            _ => RingRecords::Unrouted,
-        };
         Some(Self::new(CarrierCapabilitiesInit {
             executors,
             cpu_count: CpuCount::new(cpus),
@@ -351,8 +329,6 @@ impl CarrierCapabilities {
             job_control,
             cow_supply,
             private_file_venue,
-            owed_work_boundary,
-            ring_records,
         }))
     }
 
@@ -360,8 +336,7 @@ impl CarrierCapabilities {
     ///
     /// A row may refuse more than its venue implements (fail closed), never
     /// advertise more: advertising a served policy the venue refuses is a
-    /// conflict. The owed-work boundary has no refusing side and must match
-    /// exactly. Every backend calls this before any guest instruction runs.
+    /// conflict. Every backend calls this before any guest instruction runs.
     pub const fn admit(self, implemented: ImplementedPolicies) -> Result<(), PolicyConflict> {
         if matches!(self.process_fork, ProcessFork::Native)
             && matches!(implemented.process_fork, ProcessFork::Refused)
@@ -401,20 +376,12 @@ impl CarrierCapabilities {
         {
             return Err(PolicyConflict::PrivateFileVenue);
         }
-        if self.owed_work_boundary as u8 != implemented.owed_work_boundary as u8 {
-            return Err(PolicyConflict::OwedWorkBoundary);
-        }
-        if matches!(self.ring_records, RingRecords::Accepted)
-            && matches!(implemented.ring_records, RingRecords::Unrouted)
-        {
-            return Err(PolicyConflict::RingRecords);
-        }
         Ok(())
     }
 }
 
-/// Every bit of the policy word a live row owns: nibbles 0..=6, 8 and 9.
-pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_00ff_0fff_ffff;
+/// Every bit of the policy word a live row owns: nibbles 0..=6.
+pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_0000_0fff_ffff;
 
 /// What one carrier's backend and execution venue really implement, declared
 /// beside the code that implements it (never derived from its stamp), and
@@ -428,8 +395,6 @@ pub struct ImplementedPolicies {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
-    pub owed_work_boundary: OwedWorkBoundary,
-    pub ring_records: RingRecords,
 }
 
 /// The row of a stamp that advertises more than its carrier implements.
@@ -442,8 +407,6 @@ pub enum PolicyConflict {
     JobControl,
     CowSupply,
     PrivateFileVenue,
-    OwedWorkBoundary,
-    RingRecords,
 }
 
 /// Identity issued for one process, never inherited by its fork child.
@@ -483,7 +446,7 @@ impl RootIdentity {
 }
 
 /// Separate ABI layout rows for the carrier and process lifetime records.
-pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 37] = [
+pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     2,
     core::mem::size_of::<CarrierCapabilities>() as u64,
     core::mem::align_of::<CarrierCapabilities>() as u64,
@@ -498,8 +461,6 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 37] = [
     core::mem::offset_of!(CarrierCapabilities, job_control) as u64,
     core::mem::offset_of!(CarrierCapabilities, cow_supply) as u64,
     core::mem::offset_of!(CarrierCapabilities, private_file_venue) as u64,
-    core::mem::offset_of!(CarrierCapabilities, owed_work_boundary) as u64,
-    core::mem::offset_of!(CarrierCapabilities, ring_records) as u64,
     ThreadExecutors::Siblings as u64,
     ThreadExecutors::RingScheduled as u64,
     ThreadExecutors::RootOnly as u64,
@@ -517,10 +478,6 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 37] = [
     CowSupply::HostOnly as u64,
     PrivateFileVenue::OwnerGrant as u64,
     PrivateFileVenue::HostEager as u64,
-    OwedWorkBoundary::ForwardOriginal as u64,
-    OwedWorkBoundary::ContinuationBoundary as u64,
-    RingRecords::Accepted as u64,
-    RingRecords::Unrouted as u64,
 ];
 
 pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
@@ -533,7 +490,7 @@ pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
 
 // Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
 const _: () = {
-    assert!(core::mem::size_of::<CarrierCapabilities>() == 32);
+    assert!(core::mem::size_of::<CarrierCapabilities>() == 24);
     assert!(core::mem::align_of::<CarrierCapabilities>() == 8);
     assert!(core::mem::offset_of!(CarrierCapabilities, executors) == 0);
     assert!(core::mem::offset_of!(CarrierCapabilities, cpu_count) == 1);
@@ -546,8 +503,6 @@ const _: () = {
     assert!(core::mem::offset_of!(CarrierCapabilities, job_control) == 20);
     assert!(core::mem::offset_of!(CarrierCapabilities, cow_supply) == 21);
     assert!(core::mem::offset_of!(CarrierCapabilities, private_file_venue) == 22);
-    assert!(core::mem::offset_of!(CarrierCapabilities, owed_work_boundary) == 23);
-    assert!(core::mem::offset_of!(CarrierCapabilities, ring_records) == 24);
     assert!(ThreadExecutors::Siblings as u64 == 1);
     assert!(ThreadExecutors::RingScheduled as u64 == 2);
     assert!(ThreadExecutors::RootOnly as u64 == 3);
@@ -565,10 +520,6 @@ const _: () = {
     assert!(CowSupply::HostOnly as u64 == 2);
     assert!(PrivateFileVenue::OwnerGrant as u64 == 1);
     assert!(PrivateFileVenue::HostEager as u64 == 2);
-    assert!(OwedWorkBoundary::ForwardOriginal as u64 == 1);
-    assert!(OwedWorkBoundary::ContinuationBoundary as u64 == 2);
-    assert!(RingRecords::Accepted as u64 == 1);
-    assert!(RingRecords::Unrouted as u64 == 2);
 
     assert!(core::mem::size_of::<RootIdentity>() == 8);
     assert!(core::mem::align_of::<RootIdentity>() == 4);
@@ -606,7 +557,7 @@ mod layout_manifest {
                 size_of::<CarrierCapabilities>(),
                 align_of::<CarrierCapabilities>()
             ),
-            (32, 8)
+            (24, 8)
         );
         // Exhaustive pattern makes newly added fields require a manifest entry.
         let _ = |CarrierCapabilities {
@@ -621,8 +572,6 @@ mod layout_manifest {
                      job_control: _,
                      cow_supply: _,
                      private_file_venue: _,
-                     owed_work_boundary: _,
-                     ring_records: _,
                  }: CarrierCapabilities| {};
         field!(CarrierCapabilities, executors, ThreadExecutors, 0, 1, 1);
         field!(CarrierCapabilities, cpu_count, CpuCount, 1, 1, 1);
@@ -656,20 +605,11 @@ mod layout_manifest {
             1,
             1
         );
-        field!(
-            CarrierCapabilities,
-            owed_work_boundary,
-            OwedWorkBoundary,
-            23,
-            1,
-            1
-        );
-        field!(CarrierCapabilities, ring_records, RingRecords, 24, 1, 1);
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
-                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
+                1, 2, 1, 2, 1, 2
             ]
         );
     }
@@ -694,18 +634,21 @@ mod layout_manifest {
     fn wire_decode_fails_closed_on_unknown_and_rejects_missing_required() {
         let valid_facts = (2u64 << 16) | (2u64 << 8) | (ThreadExecutors::RingScheduled as u64);
         let valid_freq = 1_000_000_000u64;
-        // Missing required owed_work_boundary (0) -> None.
+        // Missing required facts -> None.
         assert_eq!(
-            CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 0),
+            CarrierCapabilities::decode_from_wire(0, valid_freq, 0),
             None
         );
-        let owed = (OwedWorkBoundary::ContinuationBoundary as u64) << 32;
-        assert!(CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, owed).is_some());
-        // A stamp in any retired nibble (rows 9, 19, 20, 21) or above the
-        // live word is uninterpretable: it never boots.
-        for shift in [28u32, 40, 44, 48, 52, 60] {
+        assert_eq!(
+            CarrierCapabilities::decode_from_wire(valid_facts, 0, 0),
+            None
+        );
+        assert!(CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 0).is_some());
+        // A stamp in any retired nibble (rows 9, 17, 18, 19, 20, 21) or above
+        // the live word is uninterpretable: it never boots.
+        for shift in [28u32, 32, 33, 36, 39, 40, 44, 48, 52, 60, 63] {
             assert_eq!(
-                CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, owed | (1 << shift)),
+                CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 1 << shift),
                 None,
                 "retired nibble at bit {shift}"
             );
@@ -714,10 +657,9 @@ mod layout_manifest {
         // every non-required field MUST decode to its refusing/fail-closed variant.
         for noise in [0u64, 0xfu64] {
             let mut word = 0u64;
-            for shift in [0, 4, 8, 12, 16, 20, 24, 36] {
+            for shift in [0, 4, 8, 12, 16, 20, 24] {
                 word |= noise << shift;
             }
-            word |= (OwedWorkBoundary::ForwardOriginal as u64) << 32;
             let decoded = CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, word)
                 .expect("required fields valid");
             assert_eq!(decoded.process_fork(), ProcessFork::Refused);
@@ -727,11 +669,6 @@ mod layout_manifest {
             assert_eq!(decoded.job_control(), JobControl::Refused);
             assert_eq!(decoded.cow_supply(), CowSupply::HostOnly);
             assert_eq!(decoded.private_file_venue(), PrivateFileVenue::HostEager);
-            assert_eq!(
-                decoded.owed_work_boundary(),
-                OwedWorkBoundary::ForwardOriginal
-            );
-            assert_eq!(decoded.ring_records(), RingRecords::Unrouted);
         }
     }
 
@@ -748,8 +685,6 @@ mod layout_manifest {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         })
     }
 
@@ -761,8 +696,6 @@ mod layout_manifest {
         job_control: JobControl::Refused,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
-        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-        ring_records: RingRecords::Unrouted,
     };
 
     #[test]
@@ -775,12 +708,10 @@ mod layout_manifest {
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         };
         assert_eq!(serving().admit(all), Ok(()));
         // Each row alone, refused by the implementation, is named.
-        let cases: [(ImplementedPolicies, PolicyConflict); 9] = [
+        let cases: [(ImplementedPolicies, PolicyConflict); 7] = [
             (
                 ImplementedPolicies {
                     process_fork: REFUSING.process_fork,
@@ -830,31 +761,13 @@ mod layout_manifest {
                 },
                 PolicyConflict::PrivateFileVenue,
             ),
-            (
-                ImplementedPolicies {
-                    owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
-                    ..all
-                },
-                PolicyConflict::OwedWorkBoundary,
-            ),
-            (
-                ImplementedPolicies {
-                    ring_records: REFUSING.ring_records,
-                    ..all
-                },
-                PolicyConflict::RingRecords,
-            ),
         ];
         for (implemented, row) in cases {
             assert_eq!(serving().admit(implemented), Err(row));
         }
         // Refusing more than implemented is always admissible.
-        let refusing = CarrierCapabilities::decode_from_wire(
-            (1 << 16) | (1 << 8) | 3,
-            1,
-            (OwedWorkBoundary::ForwardOriginal as u64) << 32,
-        )
-        .expect("decodable");
+        let refusing = CarrierCapabilities::decode_from_wire((1 << 16) | (1 << 8) | 3, 1, 0)
+            .expect("decodable");
         assert_eq!(refusing.admit(REFUSING), Ok(()));
         assert_eq!(refusing.admit(all), Ok(()));
     }

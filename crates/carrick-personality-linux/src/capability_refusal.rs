@@ -166,8 +166,7 @@ pub fn classify_capability_refusal(
 mod tests {
     use super::*;
     use carrick_core_abi::carrier_capabilities::{
-        CarrierCapabilitiesInit, CowSupply, CpuCount, OwedWorkBoundary, PrivateFileVenue,
-        RingRecords, ThreadExecutors, VcpuBudget,
+        CarrierCapabilitiesInit, CowSupply, CpuCount, PrivateFileVenue, ThreadExecutors, VcpuBudget,
     };
     use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
@@ -186,8 +185,6 @@ mod tests {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
-            ring_records: RingRecords::Accepted,
         })
     }
 
@@ -206,8 +203,6 @@ mod tests {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Unrouted,
         })
     }
 
@@ -321,8 +316,6 @@ mod tests {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-            ring_records: RingRecords::Accepted,
         });
         assert_eq!(
             classify_capability_refusal(

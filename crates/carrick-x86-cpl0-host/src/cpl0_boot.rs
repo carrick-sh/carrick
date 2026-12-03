@@ -395,16 +395,14 @@ pub fn initialize_bootstrap_descriptors(
 }
 
 /// What every x86 CPL0 carrier implements: the CPL0 ring serves fork, exec,
-/// signals, timers and job control itself; it has no guest COW grant and no
-/// owner file grant; it settles owed work at its own continuation boundary
-/// (it has no replay transport for a declined call, #2142); and its venue
-/// publishes ring-built host records. KVM x86 and the soft x86 carrier both
-/// stamp through [`x86_cpl0_carrier_capabilities`].
+/// signals, timers and job control itself, and it has no guest COW grant and
+/// no owner file grant. KVM x86 and the soft x86 carrier both stamp through
+/// [`x86_cpl0_carrier_capabilities`], so this constant is the only list.
 pub const X86_CPL0_IMPLEMENTED_POLICIES:
     carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
     use carrick_guest_arch::carrier_capabilities::{
-        CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary, PrivateFileVenue,
-        ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+        CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
+        SignalDelivery, TimerDelivery,
     };
     ImplementedPolicies {
         process_fork: ProcessFork::Native,
@@ -414,9 +412,23 @@ pub const X86_CPL0_IMPLEMENTED_POLICIES:
         job_control: JobControl::Served,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
-        owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
-        ring_records: RingRecords::Accepted,
     }
+};
+
+// Rows 2-6 have no refusing venue on x86 CPL0: the ring serves each call
+// itself and no x86 boundary classifies by the record. A refusing value here
+// would advertise a refusal nothing enforces, so it does not compile; adding
+// one means adding its enforcement point first.
+const _: () = {
+    use carrick_guest_arch::carrier_capabilities::{
+        ExecVenue, JobControl, ProcessFork, SignalDelivery, TimerDelivery,
+    };
+    let p = X86_CPL0_IMPLEMENTED_POLICIES;
+    assert!(matches!(p.process_fork, ProcessFork::Native));
+    assert!(matches!(p.exec_venue, ExecVenue::NativeSuccessor));
+    assert!(matches!(p.signal_delivery, SignalDelivery::Full));
+    assert!(matches!(p.timer_delivery, TimerDelivery::Full));
+    assert!(matches!(p.job_control, JobControl::Served));
 };
 
 /// The one x86 CPL0 carrier record: its policy rows are exactly
@@ -427,25 +439,14 @@ pub fn x86_cpl0_carrier_capabilities(
     vcpu_budget: core::num::NonZeroU32,
     counter_frequency: carrick_guest_arch::CounterFrequency,
 ) -> carrick_guest_arch::carrier_capabilities::CarrierCapabilities {
-    use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, VcpuBudget,
-    };
-    let p = X86_CPL0_IMPLEMENTED_POLICIES;
-    CarrierCapabilities::new(CarrierCapabilitiesInit {
+    use carrick_guest_arch::carrier_capabilities::{CarrierCapabilities, CpuCount, VcpuBudget};
+    CarrierCapabilities::from_implemented(
         executors,
-        cpu_count: CpuCount::new(cpu_count),
-        vcpu_budget: VcpuBudget::new(vcpu_budget),
+        CpuCount::new(cpu_count),
+        VcpuBudget::new(vcpu_budget),
         counter_frequency,
-        process_fork: p.process_fork,
-        exec_venue: p.exec_venue,
-        signal_delivery: p.signal_delivery,
-        timer_delivery: p.timer_delivery,
-        job_control: p.job_control,
-        cow_supply: p.cow_supply,
-        private_file_venue: p.private_file_venue,
-        owed_work_boundary: p.owed_work_boundary,
-        ring_records: p.ring_records,
-    })
+        X86_CPL0_IMPLEMENTED_POLICIES,
+    )
 }
 
 /// Why a stopped x86 carrier refused to stamp its record.
@@ -2636,8 +2637,8 @@ mod forward_execution_tests {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
-                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 24, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1, 2,
+                1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(
@@ -11327,7 +11328,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
 mod carrier_record_admission_tests {
     use super::*;
     use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, OwedWorkBoundary, PolicyConflict,
+        CarrierCapabilities, CowSupply, PolicyConflict,
     };
 
     fn zone() -> Box<X86Cpl0Zone> {
@@ -11352,7 +11353,7 @@ mod carrier_record_admission_tests {
     }
 
     /// The x86 record KVM x86 and the soft x86 carrier stamp is admitted,
-    /// stamped once, and reads back with the CPL0 continuation boundary.
+    /// stamped once, and reads back with the CPL0 policies.
     #[test]
     fn x86_stamp_is_admitted_once_with_its_implementation() {
         let zone = zone();
@@ -11361,8 +11362,8 @@ mod carrier_record_admission_tests {
         assert_eq!(publish_x86_cpl0_carrier_capabilities(&zone, record), Ok(()));
         assert_eq!(zone.carrier_capabilities(), Some(record));
         assert_eq!(
-            zone.carrier_capabilities().map(|r| r.owed_work_boundary()),
-            Some(OwedWorkBoundary::ContinuationBoundary)
+            zone.carrier_capabilities().map(|r| r.cow_supply()),
+            Some(CowSupply::HostOnly)
         );
         assert_eq!(
             publish_x86_cpl0_carrier_capabilities(&zone, record),
@@ -11370,9 +11371,8 @@ mod carrier_record_admission_tests {
         );
     }
 
-    /// A stamp advertising what CPL0 does not implement (a guest COW grant,
-    /// or the ARM `ForwardOriginal` boundary x86 has no replay transport
-    /// for) is refused before it reaches the zone.
+    /// A stamp advertising what CPL0 does not implement (a guest COW grant
+    /// or an owner file grant) is refused before it reaches the zone.
     #[test]
     fn x86_stamp_conflicting_with_cpl0_is_refused_unstamped() {
         let base = x86_record().encode_policies();
@@ -11382,10 +11382,6 @@ mod carrier_record_admission_tests {
             (
                 (base & !(0xf << 24)) | (1 << 24),
                 PolicyConflict::PrivateFileVenue,
-            ),
-            (
-                (base & !(0xf << 32)) | (1 << 32),
-                PolicyConflict::OwedWorkBoundary,
             ),
         ] {
             let zone = zone();

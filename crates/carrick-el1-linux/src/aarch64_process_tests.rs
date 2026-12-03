@@ -5025,7 +5025,7 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
     let guest_grant = carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
         (1 << 16) | (1 << 8) | 1,
         1,
-        (1 << 20) | (1 << 32),
+        1 << 20,
     );
     assert!(install_guest_cow_settlement(
         guest_grant,

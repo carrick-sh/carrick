@@ -2020,8 +2020,8 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     let capabilities = zone.carrier_capabilities().expect("boot stamp");
     {
         use carrick_guest_arch::carrier_capabilities::{
-            CowSupply, ExecVenue, JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork,
-            RingRecords, SignalDelivery, TimerDelivery,
+            CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
+            TimerDelivery,
         };
         assert_eq!(
             capabilities.executors(),
@@ -2043,11 +2043,6 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
             capabilities.private_file_venue(),
             PrivateFileVenue::HostEager
         );
-        assert_eq!(
-            capabilities.owed_work_boundary(),
-            OwedWorkBoundary::ForwardOriginal
-        );
-        assert_eq!(capabilities.ring_records(), RingRecords::Unrouted);
         // The record and the backend's live answer must not drift.
     }
     assert!(!zone.publish_carrier_capabilities(capabilities));

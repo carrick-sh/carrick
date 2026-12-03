@@ -971,6 +971,45 @@ fn cow_refault_watch_note(watch: &mut Option<CowRefaultWatch>, fault: CowRefault
     }
 }
 
+/// Rows 2–6 of the stamped carrier record at the ARM runtime's forward
+/// boundary (HVF and KVM ARM): a call the record refuses completes with
+/// counted `ENOSYS` before its mechanism (fork, image replacement, a timer or
+/// a handler install) runs, and the guest continues. The record is stamped
+/// from the backend's `IMPLEMENTED_POLICIES`, so the constant the backend
+/// declares is the one this branches on. No record (a carrier with no EL1
+/// zone) leaves the call to ordinary dispatch.
+fn refuse_by_carrier_record(
+    record: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+    request: &carrick_kernel::dispatch::SyscallRequest,
+    reporter: &CompatReporter,
+    memory: &impl carrick_guest_mem::GuestMemory,
+) -> Option<DispatchOutcome> {
+    let record = record?;
+    let refusal = carrick_kernel::dispatch::classify_capability_refusal(
+        &record,
+        request.number,
+        &request.args.0,
+        |addr| {
+            let bytes = memory.read_bytes(addr, 8).ok()?;
+            Some(u64::from_le_bytes(
+                <[u8; 8]>::try_from(bytes.as_slice()).ok()?,
+            ))
+        },
+    )?;
+    let name = carrick_abi::syscall::lookup_aarch64(request.number.raw())
+        .map_or("unknown", |syscall| syscall.name);
+    reporter.record(
+        carrick_observability::compat::CompatEvent::unhandled_syscall(
+            request.number.raw(),
+            name,
+            request.args,
+        ),
+    );
+    Some(DispatchOutcome::Errno {
+        errno: refusal.errno(),
+    })
+}
+
 fn thread_should_finish_for_exec_replacement(registry: &ThreadRegistry, tid: ThreadId) -> bool {
     // `exec_replacing_other_thread` is transient. A sibling that reclaimed its
     // vCPU can still be waking from a host wait after the execing thread has
@@ -1832,6 +1871,18 @@ where
                 };
                 (syscall, Some(outcome))
             }
+        } else if let Some(outcome) = refuse_by_carrier_record(
+            carrick_el1_abi::zone_tables()
+                .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
+            &request,
+            &kernel.reporter,
+            engine,
+        ) {
+            let syscall = PreparedSyscall {
+                original_args: request.args,
+                request,
+            };
+            (syscall, Some(outcome))
         } else {
             match kernel
                 .dispatcher

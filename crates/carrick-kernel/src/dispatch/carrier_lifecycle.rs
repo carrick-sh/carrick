@@ -379,8 +379,8 @@ mod tests {
             let capabilities = {
                 use carrick_core_abi::carrier_capabilities::{
                     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                    JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
-                    SignalDelivery, TimerDelivery, VcpuBudget,
+                    JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, TimerDelivery,
+                    VcpuBudget,
                 };
                 CarrierCapabilities::new(CarrierCapabilitiesInit {
                     executors,
@@ -396,8 +396,6 @@ mod tests {
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::HostOnly,
                     private_file_venue: PrivateFileVenue::HostEager,
-                    owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-                    ring_records: RingRecords::Accepted,
                 })
             };
             assert!(zone.publish_carrier_capabilities(capabilities));

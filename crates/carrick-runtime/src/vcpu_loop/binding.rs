@@ -11649,7 +11649,7 @@ mod tests {
                 carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
                     (1 << 16) | (1 << 8) | 1,
                     1,
-                    (1 << 20) | (1 << 32),
+                    1 << 20,
                 ),
                 Arc::new(FreeCompletions),
             )

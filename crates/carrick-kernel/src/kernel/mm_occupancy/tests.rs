@@ -775,8 +775,7 @@ fn guest_grant_record(
 ) -> carrick_core_abi::carrier_capabilities::CarrierCapabilities {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
-        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
-        ThreadExecutors, TimerDelivery, VcpuBudget,
+        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     CarrierCapabilities::new(CarrierCapabilitiesInit {
         executors: ThreadExecutors::Siblings,
@@ -790,8 +789,6 @@ fn guest_grant_record(
         job_control: JobControl::Served,
         cow_supply,
         private_file_venue: PrivateFileVenue::HostEager,
-        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
-        ring_records: RingRecords::Accepted,
     })
 }
 
