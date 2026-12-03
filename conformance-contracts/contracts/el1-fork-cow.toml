@@ -109,6 +109,7 @@ vm_free = [
   "carrick-core-abi::service::tests::refused_cow_supply_leaves_the_lane_slot_for_the_next_request (#3040: after every supply outcome another MM's unselected fault on that CPU is served; a leaked selection makes it Stale)",
   "carrick-el1-linux::aarch64_process::refused_cow_supply_keeps_the_crossing_refusal_and_frees_the_slot (#3040: both ISAs read a supply through NativeProcessError::from_cow_supply; an occupied slot is Busy once, then the rerun is supplied)",
   "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: one editor-then-root order; the root-first grant target is deleted)",
+  "carrick-vmm-hvf::trap::foreign_mm::tests::transfer_cow_refill_uses_exact_target_physical_inventory_once (macOS hosted: production transfer wrapper refuses absent row 7 before pool lookup; inner refill refuses a ready grant after the mapped stamp is cleared; admitted HVF stamp supplies one exact grant; native Mac suite required, not a Linux VM-free result)",
 ]
 embed = [
   "carrick-embed::el1_sched::{el1_fork_cow_resolves_in_guest,el1_inherited_prepared_fork_preserves_bytes_and_isolates_live_processes} (prepared-fork: inherited untouched page reads zero, PROT_NONE data survives, child writes remain private while parent stays live, parent write remains private while child stays live; new binding awaits signed acceptance)",
