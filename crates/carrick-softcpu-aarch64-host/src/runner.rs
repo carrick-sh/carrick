@@ -1929,11 +1929,13 @@ fn default_signal_death(
             continue;
         }
         if is_default_stop_signal(signum) {
-            if job_control == carrick_guest_arch::carrier_capabilities::JobControl::Refused {
-                continue;
-            }
+            // A stop the kernel itself queued (a background tty read, VSUSP)
+            // has no refusal errno: the calls that send one are refused by
+            // `classify_capability_refusal`. Never drop it silently (the
+            // guest would retry its `EINTR` read forever); end the run and
+            // name the carrier row.
             return Err(format!(
-                "pending stop signal {signum} has no job control in the single-process soft runner"
+                "pending stop signal {signum}: carrier job control is {job_control:?}, and the single-process soft runner serves no stop"
             ));
         }
         return Ok(Some(signum));
