@@ -7504,6 +7504,7 @@ fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
     let zone = zone();
     let passes = OwedPasses::new();
     enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
     let record = el1_park(&zone, SLOT, 11, 0x1000, 500);
     let result = 0xe319_5b70_8c42_d6af;
     assert_eq!(
@@ -7520,6 +7521,16 @@ fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
         Ok(true)
     );
     let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+    let local = zone.alloc_record(identity(12)).unwrap();
+    let remote = zone.alloc_record(identity(13)).unwrap();
+    assert!(zone.requeue_preempted(SLOT, local, &passes).is_queued());
+    assert!(zone.requeue_preempted(OTHER, remote, &passes).is_queued());
+
+    assert!(zone.switch_in_full(SLOT, &passes).is_none(), "local queue");
+    assert!(zone.steal(SLOT, &passes).is_none(), "remote queue");
+    assert!(zone.take_idle_work(SLOT, &passes).is_none(), "idle scan");
+    assert_eq!(zone.runnable_head(SLOT), Some(local));
+    assert_eq!(zone.runnable_head(OTHER), Some(remote));
     let blocked = zone.running_record(SLOT, record).is_none();
     assert_eq!(zone.handback_current(SLOT, record), CurrentHandback::Lost);
     assert_eq!(zone.slot(SLOT).current(), Some(record));

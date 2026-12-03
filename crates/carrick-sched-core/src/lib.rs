@@ -1882,6 +1882,10 @@ impl ZoneSlot {
         RecordId::from_raw(self.current.load(Ordering::Acquire) & !SWITCHED_WAKE)
     }
 
+    fn has_pending_switch_in(&self) -> bool {
+        self.current.load(Ordering::Acquire) & SWITCHED_WAKE != 0
+    }
+
     /// Threads EL1 woke onto this slot that have not run yet.
     pub fn queued(&self) -> usize {
         self.len.load(Ordering::Acquire) as usize
@@ -5928,6 +5932,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// The loader commits the selection after admission or returns it
     /// through a refused switch-in. Cancelled records are left for the executor.
     pub fn switch_in_full(&self, slot: SlotId, passes: &OwedPasses) -> Option<SwitchedIn> {
+        let s = self.slot(slot);
+        if s.has_pending_switch_in() {
+            return None;
+        }
         let head = self.runnable_head(slot)?;
         if self.record(head).needs_host() {
             // EL1 never runs it at EL0: the caller leaves for the host.
@@ -5952,7 +5960,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if owner != slot || !rec.cas(Claim::Queued { slot, seq }, Claim::OnCpu { slot, seq }) {
             return None;
         }
-        let s = self.slot(slot);
         s.terminal[0].store(0, Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
@@ -6810,7 +6817,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn handback_current(&self, slot: SlotId, record: RecordId) -> CurrentHandback {
         let rec = self.record(record);
         let s = self.slot(slot);
-        if s.current.load(Ordering::Acquire) & SWITCHED_WAKE != 0 {
+        if s.has_pending_switch_in() {
             return CurrentHandback::Lost;
         }
         s.current.store(NIL, Ordering::Release);
@@ -7077,6 +7084,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// only its own queue slept past a thread a peer's migration left
     /// queued behind a thread that would not yield its CPU.
     pub fn take_idle_work(&self, slot: SlotId, passes: &OwedPasses) -> Option<SwitchedIn> {
+        if self.slot(slot).has_pending_switch_in() {
+            return None;
+        }
         self.enter_idle(slot, false, passes);
         fence(Ordering::SeqCst);
         self.switch_in_full(slot, passes)
@@ -7091,6 +7101,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// thread, and this search returns before the selected thread runs.
     #[inline(never)]
     pub fn steal(&self, thief: SlotId, passes: &OwedPasses) -> Option<SwitchedIn> {
+        if self.slot(thief).has_pending_switch_in() {
+            return None;
+        }
         for (word_index, word) in self.queued_map.iter().enumerate() {
             let mut bits = word.load(Ordering::Acquire);
             while bits != 0 {
