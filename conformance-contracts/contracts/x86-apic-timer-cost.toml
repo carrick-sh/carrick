@@ -1,0 +1,32 @@
+schema_version = 1
+id = "kernel.x86.apic-timer-cost"
+title = "CPL0 timer arms do not repeat local APIC initialization"
+guest_surfaces = ["execution:x86-cpl0-ring", "timer:nanosleep"]
+semantic_authority = [
+  "man 2 nanosleep: a completed relative sleep returns zero",
+  "Intel SDM volume 3: local APIC software enable and timer LVT are per-CPU state",
+  "AGENTS.md: pathological trap amplification is a correctness cost",
+]
+fixture = "crates/carrick-vmm-kvm/tests/fixtures/native_root_nanosleep_timer.S"
+scale_points = [16, 64, 256]
+rationale = """
+The production scheduler arms the local timer to serve each nanosleep. Its
+per-vCPU APIC enable and CPUID capability are invariant across arms. KVM's
+in-kernel `insn_emulation` count includes xAPIC MMIO; the live three-point
+fixture budgets at most twelve incremental emulations per sleep for timer LVT,
+EOI and scheduler wake work. Repeating APIC enable adds two MMIO writes on
+every arm and fails the bound. The fixture runs through real CPL0/KVM and
+asserts every nanosleep returns zero.
+"""
+structural_budgets = []
+
+[bindings]
+vm_free = []
+embed = []
+docker = []
+
+[bindings.unresolved]
+vm_free = "A VM-free backend does not execute xAPIC MMIO or KVM instruction emulation."
+embed_structural = "crates/carrick-vmm-kvm/tests/cpl0_timer_programming.rs::serial_host_nanosleep_timer_arms_do_not_reenable_apic reads live KVM_GET_STATS_FD on three production nanosleep runs; incremental emulations <= 12 per sleep."
+signed = "AArch64 HVF has a different virtual timer and no xAPIC MMIO; its neutral timer semantics remain covered by scheduler preemption contracts."
+docker = "The Linux oracle supplies the nanosleep return value, while the KVM witness supplies the ISA-specific trap budget."

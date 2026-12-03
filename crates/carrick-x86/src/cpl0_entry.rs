@@ -407,7 +407,9 @@ pub struct CpuBinding {
     pub tsc_hz: AtomicU64,
     /// Shared slot-indexed APIC routing table, retained until all vCPUs stop.
     pub wake_routes_address: u64,
-    /// Measured xAPIC timer hertz when TSC-deadline mode is unavailable.
+    /// Local timer state: 0 before APIC enable, 1 for qualified TSC-deadline
+    /// mode, 2 for enabled xAPIC before rate measurement, otherwise the
+    /// measured xAPIC hertz. The binding is new for each vCPU incarnation.
     pub apic_timer_hz: AtomicU64,
     /// Coalesced native interrupt reasons awaiting the shared scheduler.
     /// The IRQ entry publishes here before completing the xAPIC ISR.
