@@ -1816,6 +1816,9 @@ mod tests {
     impl InventoryOwner for TestBrand {
         type Seal = TestSeal;
     }
+    impl crate::alias_registry::AliasRowBrand for TestBrand {
+        type Seal = TestSeal;
+    }
     const SEAL: TestSeal = TestSeal(());
 
     /// Branding adds no text: the lease and the span candidate print exactly
@@ -1922,5 +1925,494 @@ mod tests {
         assert!(!carries_conditional_retire(2, 1, Some(2), true));
         assert!(!carries_conditional_retire(1, 1, Some(1), true));
         assert!(!carries_conditional_retire(1, 1, None, true));
+    }
+
+    #[test]
+    fn parent_arm_rollback_restores_preexisting_overlapping_ranges_exactly() {
+        let broad = crate::vmm::ForkCowRange {
+            va: 0x4000_0000,
+            len: 0x20_000,
+            executable: false,
+            kernel_only: false,
+            granule: crate::vmm::CowGranule::Compound,
+        };
+        let exact = crate::vmm::ForkCowRange {
+            va: 0x4000_8000,
+            len: 0x4000,
+            executable: false,
+            kernel_only: false,
+            granule: crate::vmm::CowGranule::Compound,
+        };
+        let mut armed: SealedCowArmedRanges<TestBrand> =
+            Sealed::new(&SEAL, CowArmedRanges::default());
+        armed.edit(&SEAL).arm(&[broad]);
+        let before = armed.snapshot();
+
+        armed.edit(&SEAL).arm(&[exact]);
+        armed.edit(&SEAL).disarm_ranges(&[exact]);
+        assert_ne!(
+            armed.ranges, before,
+            "the old range-subtraction rollback is lossy"
+        );
+
+        armed.edit(&SEAL).restore(before.clone());
+        assert_eq!(armed.ranges, before);
+    }
+
+    /// The refault detector separates a fork loop's in-place reuse from a
+    /// livelock by the arm generation: every arm advances it, an empty arm (no
+    /// leaf write-protected) does not, and a rollback of the ranges does not
+    /// move it back.
+    #[test]
+    fn every_arm_advances_the_arm_generation_and_rollback_keeps_it() {
+        let range = crate::vmm::ForkCowRange {
+            va: 0x4000_0000,
+            len: 0x4000,
+            executable: false,
+            kernel_only: false,
+            granule: crate::vmm::CowGranule::Compound,
+        };
+        let mut armed: SealedCowArmedRanges<TestBrand> =
+            Sealed::new(&SEAL, CowArmedRanges::default());
+        assert_eq!(armed.generation(), carrick_hal::CowArmGeneration::UNARMED);
+        armed.edit(&SEAL).arm(&[]);
+        assert_eq!(armed.generation(), carrick_hal::CowArmGeneration::UNARMED);
+        let before = armed.snapshot();
+        armed.edit(&SEAL).arm(&[range]);
+        let first = armed.generation();
+        assert!(first > carrick_hal::CowArmGeneration::UNARMED);
+        // Re-arming the identical range (the next fork of the loop) is a new arm.
+        armed.edit(&SEAL).disarm_ranges(&[range]);
+        armed.edit(&SEAL).arm(&[range]);
+        let second = armed.generation();
+        assert!(second > first);
+        armed.edit(&SEAL).restore(before);
+        assert_eq!(armed.generation(), second);
+    }
+
+    #[test]
+    fn cow_lane_reuse_requires_an_unpublished_exact_owner_lane() {
+        let id = |n: u64| core::num::NonZeroU64::new(n).expect("nonzero");
+        let key = (0x9b00_000000, 0x4000);
+        let scope = crate::alias_registry::AliasOwnershipScope::MmRootSlot {
+            base: 0x3100_0000,
+            size: 0x4000,
+        };
+        let extent = InventoryExtent::<TestBrand> {
+            frame: carrick_hal::FrameId::from_kernel_allocation(id(81)),
+            mapping: carrick_hal::MappingId::from_kernel_allocation(id(82)),
+            backing: InventoryBackingIdentity::Private(83),
+            stage2_base: key.0,
+            stage2_length: key.1,
+            stage2_owner: Sealed::new(
+                &SEAL,
+                InventoryStage2OwnerIdentity {
+                    host_addr: 0x7200_0000,
+                    generation: 9,
+                },
+            ),
+        };
+        let alias = crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+            &SEAL,
+            crate::alias_registry::AliasBackingParts {
+                start: 0x6000_040000,
+                ipa: key.0,
+                host_addr: extent.stage2_owner.host_addr,
+                size: 0x1000,
+                physical_ipa: key.0,
+                physical_host_addr: extent.stage2_owner.host_addr,
+                physical_size: key.1 as usize,
+                perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: scope,
+                inventory_backing: extent.backing,
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: extent.stage2_owner.generation,
+            },
+        );
+        assert!(cow_lane_is_unpublished(
+            key,
+            extent,
+            scope,
+            0x1000,
+            &[alias]
+        ));
+        assert!(
+            !cow_lane_is_unpublished(key, extent, scope, 0, &[alias]),
+            "published lane"
+        );
+        assert!(
+            !cow_lane_is_unpublished(key, extent, scope, 0x4000, &[alias]),
+            "outside owner"
+        );
+        assert!(
+            !cow_lane_is_unpublished(key, extent, scope, 1, &[alias]),
+            "partial page"
+        );
+        assert!(
+            !cow_lane_is_unpublished(
+                key,
+                extent,
+                scope,
+                0x1000,
+                &[] as &[crate::alias_registry::AliasBacking<TestBrand>],
+            ),
+            "missing alias census"
+        );
+        for changed in [
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    owner_generation: 8,
+                    ..alias.parts()
+                },
+            ),
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    ownership_scope: crate::alias_registry::AliasOwnershipScope::MmRootSlot {
+                        base: 0x3200_0000,
+                        size: 0x4000,
+                    },
+                    ..alias.parts()
+                },
+            ),
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    size: 0x2000,
+                    ..alias.parts()
+                },
+            ),
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    host_addr: alias.host_addr() + 0x1000,
+                    ..alias.parts()
+                },
+            ),
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    physical_size: 0x8000,
+                    ..alias.parts()
+                },
+            ),
+            crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+                &SEAL,
+                crate::alias_registry::AliasBackingParts {
+                    ipa: u64::MAX - 0x100,
+                    ..alias.parts()
+                },
+            ),
+        ] {
+            assert!(
+                !cow_lane_is_unpublished(key, extent, scope, 0x1000, &[alias, changed]),
+                "every registered alias participates, including foreign/stale/malformed rows"
+            );
+        }
+        let second = crate::alias_registry::AliasBacking::<TestBrand>::from_parts(
+            &SEAL,
+            crate::alias_registry::AliasBackingParts {
+                start: alias.start() + 0x2000,
+                ipa: key.0 + 0x2000,
+                host_addr: alias.host_addr() + 0x2000,
+                ..alias.parts()
+            },
+        );
+        assert!(cow_lane_is_unpublished(
+            key,
+            extent,
+            scope,
+            0x1000,
+            &[alias, second]
+        ));
+        assert!(!cow_lane_is_unpublished(
+            key,
+            extent,
+            scope,
+            0x2000,
+            &[alias, second]
+        ));
+    }
+
+    #[test]
+    fn cow_armed_ranges_split_one_compound_and_leave_peers_armed() {
+        let base = 0x4000_0000;
+        let mut armed: SealedCowArmedRanges<TestBrand> =
+            Sealed::new(&SEAL, CowArmedRanges::default());
+        armed.edit(&SEAL).arm(&[crate::vmm::ForkCowRange {
+            va: base,
+            len: 4 * CowArmedRanges::COMPOUND_SIZE as usize,
+            executable: false,
+            kernel_only: false,
+            granule: crate::vmm::CowGranule::Compound,
+        }]);
+        let writer = armed
+            .span_for(&SEAL, base + CowArmedRanges::COMPOUND_SIZE + 8)
+            .expect("second compound is armed")
+            .live(base + CowArmedRanges::COMPOUND_SIZE + 8, |_| None);
+        assert_eq!(writer.va, base + CowArmedRanges::COMPOUND_SIZE);
+        assert_eq!(writer.len, CowArmedRanges::COMPOUND_SIZE as usize);
+        armed.edit(&SEAL).disarm(writer);
+        assert!(armed.span_for(&SEAL, writer.va).is_none());
+        assert!(armed.span_for(&SEAL, base).is_some());
+        assert!(
+            armed
+                .span_for(&SEAL, base + 2 * CowArmedRanges::COMPOUND_SIZE)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn cow_armed_ranges_disjoint_overlap_query_is_empty() {
+        let base = 0x4000_0000;
+        let mut armed: SealedCowArmedRanges<TestBrand> =
+            Sealed::new(&SEAL, CowArmedRanges::default());
+        armed.edit(&SEAL).arm(&[crate::vmm::ForkCowRange {
+            va: base,
+            len: CowArmedRanges::COMPOUND_SIZE as usize,
+            executable: false,
+            kernel_only: false,
+            granule: crate::vmm::CowGranule::Compound,
+        }]);
+
+        assert!(
+            armed
+                .overlapping(base + 2 * CowArmedRanges::COMPOUND_SIZE, 0x1000)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cow_armed_ranges_prefer_exact_alias_fragment_over_broad_arena() {
+        let arena = 0x0060_0000_0000;
+        let alias = arena + 0xa8_000;
+        let mut armed: SealedCowArmedRanges<TestBrand> =
+            Sealed::new(&SEAL, CowArmedRanges::default());
+        armed.edit(&SEAL).arm(&[
+            crate::vmm::ForkCowRange {
+                va: arena,
+                len: 0x8000_0000,
+                executable: false,
+                kernel_only: false,
+                granule: crate::vmm::CowGranule::Compound,
+            },
+            crate::vmm::ForkCowRange {
+                va: alias,
+                len: 0x2000,
+                executable: false,
+                kernel_only: false,
+                granule: crate::vmm::CowGranule::Compound,
+            },
+            crate::vmm::ForkCowRange {
+                va: alias + 0x2000,
+                len: 0x2000,
+                executable: false,
+                kernel_only: false,
+                granule: crate::vmm::CowGranule::Compound,
+            },
+        ]);
+
+        let span = armed
+            .span_for(&SEAL, alias + 0x1000)
+            .expect("exact alias fragment is armed")
+            .live(alias + 0x1000, |_| None);
+        assert_eq!(
+            span,
+            CowArmedSpan {
+                va: alias,
+                len: 0x2000,
+                executable: false,
+                kernel_only: false,
+            },
+            "an adjacent frame at aa must not be repointed by the a8-aa COW"
+        );
+    }
+
+    #[test]
+    fn exclusive_claim_extent_lookup_is_bounded_by_size_classes() {
+        const PAGE: u64 = 0x1000;
+        const COMPOUND: u64 = CowArmedRanges::COMPOUND_SIZE;
+        const FRAME_EXTENTS_BUDGET: u64 = 4;
+        let unowned = Sealed::new(
+            &SEAL,
+            InventoryStage2OwnerIdentity {
+                host_addr: 0,
+                generation: 0,
+            },
+        );
+        let extent = |stage2_base: u64, stage2_length: u64, serial: u64| InventoryExtent {
+            frame: carrick_hal::FrameId::from_kernel_allocation(
+                core::num::NonZeroU64::new(serial).expect("nonzero"),
+            ),
+            mapping: carrick_hal::MappingId::from_kernel_allocation(
+                core::num::NonZeroU64::new(serial).expect("nonzero"),
+            ),
+            backing: InventoryBackingIdentity::Private(serial),
+            stage2_base,
+            stage2_length,
+            stage2_owner: unowned,
+        };
+        let base = 0x40_0000_0000_u64;
+        let mut observed = Vec::new();
+        for n in [1_u64, 1_000, 10_000] {
+            let mut inventory = SealedFrameInventory::<TestBrand>::new_default(&SEAL);
+            inventory.edit(&SEAL).extents.insert(
+                (base - 0x20_0000, 0x20_0000),
+                extent(base - 0x20_0000, 0x20_0000, 1),
+            );
+            for index in 0..n {
+                let start = base + index * 0x8000;
+                inventory
+                    .edit(&SEAL)
+                    .extents
+                    .insert((start, COMPOUND), extent(start, COMPOUND, index + 2));
+            }
+            let probe_key = (base + n * 0x8000, COMPOUND);
+            inventory
+                .edit(&SEAL)
+                .extents
+                .insert(probe_key, extent(probe_key.0, COMPOUND, n + 2));
+            let before = crate::alias_registry::hot_path_rows_scanned(
+                crate::alias_registry::HotPathScan::FrameExtents,
+            );
+            let found = inventory
+                .extent_containing(probe_key.0 + PAGE)
+                .map(|(key, _)| *key);
+            let visited = crate::alias_registry::hot_path_rows_scanned(
+                crate::alias_registry::HotPathScan::FrameExtents,
+            ) - before;
+            observed.push((n, visited));
+            assert_eq!(found, Some(probe_key), "n={n}");
+            assert_eq!(
+                inventory.extent_containing(base - 1).map(|(key, _)| *key),
+                Some((base - 0x20_0000, 0x20_0000)),
+                "n={n}: the wide extent"
+            );
+            assert_eq!(
+                inventory
+                    .extent_containing(base + COMPOUND)
+                    .map(|(key, _)| *key),
+                None,
+                "n={n}: the gap between dense extents"
+            );
+        }
+        for &(n, visited) in &observed {
+            assert!(
+                visited <= FRAME_EXTENTS_BUDGET,
+                "extent containment visited {visited} extents at n={n} \
+                 (budget {FRAME_EXTENTS_BUDGET} + 0*n); all scales: {observed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cow_write_route_requires_sole_owned_private_guest_visible_compound() {
+        use crate::vmm::FrameCowWriteIntent;
+        let id = |n: u64| core::num::NonZeroU64::new(n).expect("nonzero");
+        let compound = CowArmedRanges::COMPOUND_SIZE as usize;
+        let base_extent = |backing| InventoryExtent::<TestBrand> {
+            frame: carrick_hal::FrameId::from_kernel_allocation(id(301)),
+            mapping: carrick_hal::MappingId::from_kernel_allocation(id(302)),
+            backing,
+            stage2_base: 0xa0b0_0000_0000,
+            stage2_length: CowArmedRanges::COMPOUND_SIZE,
+            stage2_owner: Sealed::new(
+                &SEAL,
+                InventoryStage2OwnerIdentity {
+                    host_addr: 0x7200_0000,
+                    generation: 5,
+                },
+            ),
+        };
+        let make_shape = |sole_owner, backing| CowInventorySplitShape {
+            old_key: (0xa0b0_0000_0000, CowArmedRanges::COMPOUND_SIZE),
+            old: base_extent(backing),
+            fragments: Vec::new(),
+            retirement: CowInventoryRetirementDecision {
+                retire_old_frame: true,
+                backend_frame_references_complete: true,
+            },
+            sole_owner,
+        };
+        let shape = make_shape(true, InventoryBackingIdentity::Private(301));
+        assert_eq!(
+            shape.write_route(
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                compound,
+                false,
+                false,
+            ),
+            CowWriteRoute::ReuseSoleOwner
+        );
+        for (intent, kernel_only, span, retain, guest_lane) in [
+            (
+                FrameCowWriteIntent::BackingMaintenance,
+                false,
+                compound,
+                false,
+                false,
+            ),
+            (
+                FrameCowWriteIntent::GuestVisible,
+                true,
+                compound,
+                false,
+                false,
+            ),
+            (
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                0x1000,
+                false,
+                false,
+            ),
+            (
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                compound,
+                true,
+                false,
+            ),
+            (
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                compound,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                shape.write_route(intent, kernel_only, span, retain, guest_lane),
+                CowWriteRoute::Copy,
+                "{intent:?} kernel_only={kernel_only} span={span:#x} retain={retain} guest_lane={guest_lane}"
+            );
+        }
+        let shared = make_shape(false, InventoryBackingIdentity::Private(301));
+        assert_eq!(
+            shared.write_route(
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                compound,
+                false,
+                false,
+            ),
+            CowWriteRoute::Copy
+        );
+        let file_view = make_shape(true, InventoryBackingIdentity::PrivateFileView(301));
+        assert_eq!(
+            file_view.write_route(
+                FrameCowWriteIntent::GuestVisible,
+                false,
+                compound,
+                false,
+                false,
+            ),
+            CowWriteRoute::Copy
+        );
     }
 }

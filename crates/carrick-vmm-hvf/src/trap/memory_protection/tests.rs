@@ -391,74 +391,6 @@ mod alias_registry_tests {
         )
     }
 
-    /// Retiring a scope drops its own indexes whole and edits only the
-    /// carrier-wide ones per row, leaving exactly what rebuilding every index
-    /// from the surviving buckets would give. Adversarial shape: many scopes
-    /// whose rows share starts and physical extents (fork siblings mapping the
-    /// same frames), so carrier-wide buckets hold rows of every scope.
-    #[test]
-    fn retiring_a_scope_leaves_the_indexes_a_rebuild_would() {
-        let scope = |index: u64| AliasOwnershipScope::MmRootSlot {
-            base: 0x9000_0000 + index * 0x20_0000,
-            size: 0x20_0000,
-        };
-        let row = |owner: u64, page: u64, wide: bool| {
-            AliasBacking::from_parts(
-                &HVF_ALIAS_ROW_SEAL,
-                AliasBackingParts {
-                    start: 0x4000_0000 + page * 0x4000,
-                    ipa: crate::memory::LINUX_ALIAS_IPA_BASE + page * 0x4000,
-                    host_addr: 0x1000_0000 + (page as usize) * 0x4000,
-                    size: if wide { 0x8000 } else { HVF_PAGE_SIZE as usize },
-                    physical_ipa: crate::memory::LINUX_ALIAS_IPA_BASE + (page / 4) * 0x10000,
-                    physical_host_addr: 0x1000_0000 + (page as usize / 4) * 0x10000,
-                    physical_size: 0x10000,
-                    perms: carrick_aarch64::stage2::stage2_perms_bits(
-                        carrick_hal::MemPerms::ReadWrite,
-                    ),
-                    guest_writable: true,
-                    sharing: GuestMappingSharing::Private,
-                    ownership_scope: scope(owner),
-                    inventory_backing: InventoryBackingIdentity::Private(owner),
-                    shared_key_base: None,
-                    shared_key_offset: 0,
-                    owner_generation: 0,
-                },
-            )
-        };
-        let mut registry = AliasRegistry::default();
-        for owner in 0..12 {
-            for page in 0..64 {
-                registry.push(row(owner, page, page % 3 == 0));
-            }
-        }
-        let retired = registry.retire_scope(scope(5));
-        assert_eq!(retired.len(), 64);
-        assert_eq!(registry.len(), 11 * 64);
-        let mut rebuilt = registry.clone();
-        rebuilt.reindex();
-        assert_eq!(registry.va_classes(), rebuilt.va_classes());
-        assert_eq!(registry.ipa_classes(), rebuilt.ipa_classes());
-        assert_eq!(
-            registry.va_classes_by_scope(),
-            rebuilt.va_classes_by_scope()
-        );
-        assert_eq!(
-            registry.physical_classes_by_scope(),
-            rebuilt.physical_classes_by_scope()
-        );
-        assert_eq!(registry.by_physical_start(), rebuilt.by_physical_start());
-        assert_eq!(
-            registry.by_scope_physical_start(),
-            rebuilt.by_scope_physical_start()
-        );
-        assert_eq!(
-            registry.physical_size_counts_by_scope(),
-            rebuilt.physical_size_counts_by_scope()
-        );
-        assert!(!registry.va_classes_by_scope().contains_key(&scope(5)));
-    }
-
     #[test]
     fn fork_shared_anonymous_alias_survives_a_second_fork_without_global_scope() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
@@ -1112,26 +1044,6 @@ mod alias_registry_tests {
             ),
             "structural boot mappings do not depend on the dynamic alias registry"
         );
-    }
-
-    #[test]
-    fn sparse_shared_aperture_owner_does_not_require_a_base_leaf() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        assert!(!super::fork_mapping_requires_base_translation(
-            crate::memory::LINUX_SHARED_FILE_BASE,
-            crate::memory::LINUX_SHARED_FILE_SIZE as usize,
-            false,
-        ));
-        assert!(super::fork_mapping_requires_base_translation(
-            crate::memory::LINUX_SHARED_FILE_BASE,
-            0x4000,
-            true,
-        ));
-        assert!(super::fork_mapping_requires_base_translation(
-            crate::memory::LINUX_MMAP_BASE,
-            crate::memory::mmap_arena_size() as usize,
-            false,
-        ));
     }
 
     #[test]
@@ -2502,46 +2414,6 @@ mod alias_registry_tests {
     }
 
     #[test]
-    fn containing_physical_query_wider_than_any_recorded_row_does_not_panic() {
-        let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        // The scope's widest recorded physical size bounds the range's lower
-        // end; a query longer than every recorded row put the lower bound
-        // ABOVE the query start and `BTreeMap::range` panicked on a reversed
-        // range. Reported by the fork-table-copy worker while reading the
-        // alias index; a guest-reachable abort.
-        let root_slot = Some((0x5000_0000, 0x4000));
-        let owned_scope = AliasOwnershipScope::MmRootSlot {
-            base: 0x5000_0000,
-            size: 0x4000,
-        };
-        let mut registry = AliasRegistry::default();
-        registry.push(make_test_alias(
-            0x1000_0000,
-            0x4000,
-            0x8000_0000,
-            0x4000,
-            owned_scope,
-        ));
-        let candidates = registry.private_owned_containing_physical(
-            root_slot,
-            ContainerRootToken::ROOT,
-            0x8000_0000,
-            0x10000,
-        );
-        assert!(
-            candidates.is_empty(),
-            "a 16 KiB row cannot contain a 64 KiB extent"
-        );
-        let exact = registry.private_owned_containing_physical(
-            root_slot,
-            ContainerRootToken::ROOT,
-            0x8000_0000,
-            0x4000,
-        );
-        assert_eq!(exact.len(), 1);
-    }
-
-    #[test]
     fn planned_unmap_matches_actual_across_split_fragments() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         // `mincoreedge`: a three-page private mapping whose middle page is
@@ -2792,81 +2664,6 @@ mod alias_registry_tests {
         assert!(
             moved <= bound,
             "unregistering {ROWS_TO_UNREGISTER} rows near front moved {moved} rows, expected <= {bound}"
-        );
-    }
-}
-
-#[test]
-fn retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows() {
-    let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let template = AliasBacking::from_parts(
-        &HVF_ALIAS_ROW_SEAL,
-        AliasBackingParts {
-            start: 0x1000_0000,
-            ipa: 0x2000_0000,
-            host_addr: 0x3000_0000,
-            size: 0x1000,
-            physical_ipa: 0x2000_0000,
-            physical_host_addr: 0x3000_0000,
-            physical_size: 0x1000,
-            perms: 0,
-            guest_writable: true,
-            sharing: GuestMappingSharing::Private,
-            ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT),
-            inventory_backing: InventoryBackingIdentity::Private(1),
-            shared_key_base: None,
-            shared_key_offset: 0,
-            owner_generation: 0,
-        },
-    );
-    for scale in [1, 8, 32, 128] {
-        let mut registry = AliasRegistry::default();
-        for index in 0..scale {
-            let mut unrelated = template;
-            unrelated.set_size(0x1000 << (index % 8));
-            unrelated.set_ipa(unrelated.ipa() + 0x1000 * (index as u64 + 1));
-            registry.push(unrelated);
-        }
-        let mut owner = template;
-        owner.set_size(0x100_0000);
-        registry.push(owner);
-        let mut examined = 0;
-        assert!(registry.any_process_va_window_row(
-            template.start(),
-            template.start() + 1,
-            None,
-            ContainerRootToken::ROOT,
-            |alias| {
-                examined += 1;
-                alias.ipa() == owner.ipa() && alias.size() == owner.size()
-            }
-        ));
-        assert_eq!(
-            examined, 1,
-            "wide owner must not inspect {scale} unrelated narrow rows"
-        );
-        // Existence semantics remain identical to the original candidate query,
-        // including rejected broad candidates, absent matches and empty windows.
-        for offset in [0, 1, 0x1000, 0x10_0000, 0x100_0000] {
-            for wanted in [template.ipa(), template.ipa() + 0x1000, u64::MAX] {
-                let start = template.start() + offset;
-                let expected = registry.va_window_rows(start, start + 1).any(|(_, a)| {
-                    a.ipa() == wanted && start < a.start().saturating_add(a.size() as u64)
-                });
-                assert_eq!(
-                    registry.any_process_va_window_row(
-                        start,
-                        start + 1,
-                        None,
-                        ContainerRootToken::ROOT,
-                        |a| a.ipa() == wanted && start < a.start().saturating_add(a.size() as u64)
-                    ),
-                    expected
-                );
-            }
-        }
-        assert!(
-            !registry.any_process_va_window_row(0, 0, None, ContainerRootToken::ROOT, |_| true)
         );
     }
 }

@@ -1136,6 +1136,82 @@ mod tests {
     }
 
     #[test]
+    fn owner_selected_same_va_in_two_mms_retains_exact_physical_frames() {
+        let ipa_a = 0x00a0_9010_0000;
+        let ipa_b = ipa_a + 0x4000;
+        let arena_a = VecArena::new(ipa_a, 0x41, 0x4000);
+        let arena_b = VecArena::new(ipa_b, 0x42, 0x4000);
+        let backend = TestBackend {
+            carrier: NonZeroU64::new(11).unwrap(),
+            extents: vec![
+                (1, Arc::clone(&arena_a), None),
+                (2, Arc::clone(&arena_b), None),
+            ],
+            native_upgrades: AtomicUsize::new(0),
+            published_exec: AtomicBool::new(false),
+        };
+        let custody = ForkPhysicalCustody::<TestBrand, TestBackend>::new(
+            &TestSeal,
+            backend,
+            Arc::new(|_, _| None),
+        );
+        let mut req_a = sample_request(11, 0x600000);
+        req_a.operation.mm = carrick_el1_abi::ReservationMm::new(1).unwrap();
+        let mut req_b = sample_request(11, 0x600000);
+        req_b.operation.mm = carrick_el1_abi::ReservationMm::new(2).unwrap();
+
+        let a = custody
+            .retain(
+                req_a,
+                PortalForkCustody::Frame {
+                    va: 0x7000,
+                    ipa: ipa_a,
+                    len: 4096,
+                    shared: false,
+                },
+            )
+            .unwrap()
+            .expect("mm 1 frame retained");
+        let b = custody
+            .retain(
+                req_b,
+                PortalForkCustody::Frame {
+                    va: 0x7000,
+                    ipa: ipa_b,
+                    len: 4096,
+                    shared: false,
+                },
+            )
+            .unwrap()
+            .expect("mm 2 frame retained");
+        assert_eq!(a.retained_frames(&TestSeal).len(), 1);
+        assert_eq!(b.retained_frames(&TestSeal).len(), 1);
+        // SAFETY: each exact record pin keeps its allocation alive.
+        unsafe {
+            assert_eq!(*a.retained_frames(&TestSeal)[0].1.host_base(), 0x41);
+            assert_eq!(*b.retained_frames(&TestSeal)[0].1.host_base(), 0x42);
+        }
+
+        // A block receipt spans physical records; custody follows records
+        // rather than assuming one allocation per owner-selected leaf.
+        let both = custody
+            .retain(
+                req_a,
+                PortalForkCustody::Frame {
+                    va: 0x10000,
+                    ipa: ipa_a,
+                    len: 0x8000,
+                    shared: false,
+                },
+            )
+            .unwrap()
+            .expect("multi-record block retained");
+        assert_eq!(both.retained_frames(&TestSeal).len(), 2);
+        assert_eq!(both.retained_frames(&TestSeal)[0].0, 1);
+        assert_eq!(both.retained_frames(&TestSeal)[1].0, 2);
+    }
+
+    #[test]
     fn fork_physical_custody_refuses_uncovered_or_mismatched_host_addr_structural_copy() {
         #[derive(Clone, Copy)]
         enum Tamper {

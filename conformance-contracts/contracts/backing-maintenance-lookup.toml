@@ -17,6 +17,8 @@ rationale = "Before a brk shrink, an mremap onto reused arena VA or an MREMAP_DO
 
 [bindings]
 vm_free = [
+  "carrick-aarch64::alias_registry::alias_differential_tests::{physical_cow_source_candidates_are_bounded_by_the_window,containing_va_candidates_ignore_fork_siblings_at_the_same_va,scoped_alias_queries_match_the_carrier_wide_oracle}",
+  "carrick-aarch64::frame_inventory::tests::exclusive_claim_extent_lookup_is_bounded_by_size_classes",
   "carrick-vmm-hvf::trap::memory_protection::tests::maintenance_lookup_budget",
 ]
 embed = [

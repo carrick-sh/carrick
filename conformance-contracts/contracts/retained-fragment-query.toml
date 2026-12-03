@@ -11,7 +11,7 @@ structural_budgets = []
 
 [bindings]
 vm_free = [
-  "carrick-vmm-hvf::trap::memory_protection::tests::retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows",
+  "carrick-aarch64::alias_registry::alias_differential_tests::retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows",
 ]
 docker = [
   "probe:memflagmatrix",
