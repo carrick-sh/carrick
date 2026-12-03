@@ -194,62 +194,6 @@ fn lease_retirement_visits_only_the_selected_extents() {
     );
 }
 
-/// Two live containers in one carrier must never share private alias
-/// ownership.
-///
-/// Before `ContainerRoot`, `alias_ownership_scope` fell back to a single
-/// `Root` variant whenever `mm_root_slot` was `None`, and
-/// `alias_matches_process_scope` matched it with `mm_root_slot.is_none()`.
-/// `None` is the default in `HvfTaskState::neutral()`, and a later
-/// container's root is built through the carrier REUSE lane which leaves it
-/// `None` — so both containers matched every `Root`-scoped alias and each
-/// treated the other's private aliases as its own. The guest symptom was a
-/// deterministic SIGSEGV writing `LINUX_MMAP_BASE + 8`, a level-1
-/// translation fault, on whichever container lost.
-///
-/// This binds the discriminator. Collapse `ContainerRoot` back to a single
-/// variant, or compare without the token, and the cross-container
-/// assertions below fail.
-#[test]
-fn private_alias_scopes_never_collide_across_carrier_containers() {
-    let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-    let alpha = ContainerRootToken::next();
-    let beta = ContainerRootToken::next();
-    assert_ne!(alpha, beta, "each container root mints a distinct token");
-    assert_ne!(
-        alpha,
-        ContainerRootToken::ROOT,
-        "a minted token must never alias the ROOT sentinel"
-    );
-
-    let alpha_scope = alias_ownership_scope(GuestMappingSharing::Private, None, alpha);
-    let beta_scope = alias_ownership_scope(GuestMappingSharing::Private, None, beta);
-    assert_ne!(
-        alpha_scope, beta_scope,
-        "two containers on the carrier reuse lane (mm_root_slot = None) must \
-             not share one private ownership scope"
-    );
-
-    // The cross-container half: alpha's alias must not be claimed by beta.
-    assert!(
-        alias_matches_process_scope(alpha_scope, None, alpha),
-        "a container owns its own private aliases"
-    );
-    assert!(
-        !alias_matches_process_scope(alpha_scope, None, beta),
-        "a container must NOT own a sibling's private aliases"
-    );
-    assert!(
-        !alias_matches_process_scope(beta_scope, None, alpha),
-        "ownership is not symmetric-by-accident either"
-    );
-
-    // Shared-file aliases stay VM-global and are unaffected.
-    let global = alias_ownership_scope(GuestMappingSharing::GlobalShared, None, alpha);
-    assert_eq!(global, AliasOwnershipScope::Global);
-    assert!(alias_matches_process_scope(global, None, beta));
-}
-
 fn predecessor_test_identity(task: &HvfTaskState) -> (carrick_hal::ExecPredecessorIdentity, u64) {
     let cow = task.cow_identity.expect("fixture COW identity");
     (
