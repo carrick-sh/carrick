@@ -91,12 +91,12 @@ impl CarrierVmHandle for TestVm {
         ))
     }
 
-    fn settle_physical_grants(&self, _seal: &TestSeal) -> Result<(), ()> {
+    fn settle_physical_grants(&self, _seal: &TestSeal) -> Result<(), UnsettledPhysicalGrants> {
         self.event("settle");
         if self.settle_ok.get() {
             Ok(())
         } else {
-            Err(())
+            Err(UnsettledPhysicalGrants)
         }
     }
 

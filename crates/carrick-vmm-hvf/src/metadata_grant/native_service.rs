@@ -2349,7 +2349,7 @@ mod intake_tests {
             assert_eq!(fixture.custody.live_generation(), None);
             assert!(fixture.custody.begin_create().is_err());
             assert!(matches!(
-                fixture.custody.state.lock().lifecycle,
+                fixture.custody.ledger_state().lifecycle(),
                 crate::trap::CarrierVmLifecycle::Destroying(_)
             ));
         }

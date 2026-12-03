@@ -2107,8 +2107,8 @@ fn retained_dynamic_metadata(
     len: usize,
 ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
     let identity = custody.stage2_record_covering(address.raw(), len)?;
-    let state = custody.state.lock();
-    let record = state.stage2_records.get(&identity.record_id)?;
+    let state = custody.ledger_state();
+    let record = state.record(identity.record_id)?;
     if record.snapshot.ipa < EL1_DYNAMIC_METADATA_BASE
         || record
             .snapshot
@@ -3954,8 +3954,8 @@ impl carrick_hal::birth_serial::RetainedBirthZone for CarrierBirthSource {
         &self,
         op: impl FnOnce(&carrick_el1_abi::ZoneTables) -> T,
     ) -> Result<T, carrick_hal::birth_serial::BirthSourceError> {
-        let state = self.custody.state.lock();
-        if !matches!(state.lifecycle, crate::trap::CarrierVmLifecycle::Live(g) if g == self.generation)
+        let state = self.custody.ledger_state();
+        if !matches!(state.lifecycle(), crate::trap::CarrierVmLifecycle::Live(g) if g == self.generation)
             || !self.backing.live.load(Ordering::Acquire)
         {
             return Err(carrick_hal::birth_serial::BirthSourceError::StaleOwner);

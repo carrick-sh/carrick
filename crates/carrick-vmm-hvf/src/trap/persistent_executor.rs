@@ -376,7 +376,7 @@ impl PersistentCarrierMappings {
 
     pub(crate) fn mark_vm_destroyed_after_custody_commit(&self) -> Result<(), TrapError> {
         let committed = ::std::matches!(
-            self.custody.state.lock().lifecycle,
+            self.custody.ledger_state().lifecycle(),
             CarrierVmLifecycle::Vacant
         );
         if !committed {
