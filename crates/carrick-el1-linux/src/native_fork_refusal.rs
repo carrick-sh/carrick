@@ -56,7 +56,8 @@ pub enum BirthRefusal {
     ParentGone,
     ParentRevision,
     Reservation,
-    Busy(carrick_sched_core::process::TaskId),
+    /// Another operation holds this task's registry reservation.
+    Reserved(carrick_sched_core::process::TaskId),
     Collision(carrick_sched_core::process::TaskId),
     IdentityMissing,
     ParentMismatch,
@@ -77,7 +78,7 @@ impl BirthRefusal {
         match self {
             Self::CallerRevision
             | Self::ParentRevision
-            | Self::Busy(_)
+            | Self::Reserved(_)
             | Self::CallerGone
             | Self::ParentGone => E::Busy,
             // The parent's revision cannot advance: a resource limit.
@@ -104,7 +105,7 @@ impl<E> From<&crate::process_owner::GuestProcessError<E>> for BirthRefusal {
                 B::ParentGone => Self::ParentGone,
                 B::ParentRevision => Self::ParentRevision,
                 B::Reservation => Self::Reservation,
-                B::Busy(id) => Self::Busy(*id),
+                B::Busy(id) => Self::Reserved(*id),
                 B::Collision(id) => Self::Collision(*id),
                 B::IdentityMissing => Self::IdentityMissing,
                 B::ParentMismatch => Self::ParentMismatch,
