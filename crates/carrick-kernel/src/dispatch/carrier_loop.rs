@@ -1224,6 +1224,209 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
     Ok(())
 }
 
+/// Classify a declined synchronous guest fault into Linux's `(signum, si_code)`
+/// pair: upgrades `SEGV_MAPERR` to `SEGV_ACCERR` when Carrick's protection
+/// metadata tracks a live VMA denying the access (`PROT_NONE` or read-only),
+/// and upgrades `SIGSEGV` to `SIGBUS`/`BUS_ADRERR` on a truncated file tail.
+pub fn classify_synchronous_fault<M: carrick_guest_mem::CurrentMmMemory>(
+    memory: &M,
+    dispatcher: &SyscallDispatcher,
+    signum: i32,
+    si_code: i32,
+    si_addr: u64,
+) -> (i32, i32) {
+    let si_code = crate::kernel::objects::signal::upgrade_protection_si_code(
+        memory, signum, si_code, si_addr,
+    );
+    if signum == crate::linux_abi::LINUX_SIGSEGV && dispatcher.mmap_fault_is_sigbus(si_addr) {
+        (
+            crate::linux_abi::LINUX_SIGBUS,
+            carrick_abi::LINUX_BUS_ADRERR,
+        )
+    } else {
+        (signum, si_code)
+    }
+}
+
+/// Outcome of settling a pending native-signal-owner synchronous fault before
+/// re-entering the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingNativeFault {
+    /// No synchronous fault is pending on the thread's control slot.
+    None,
+    /// A pending native fault was re-entered through the native fault hook.
+    Reentered,
+    /// The native owner (or lack of a native fault venue) selected default
+    /// termination; the control slot's default flag is set so the caller's
+    /// terminal path can clear it and retire the process.
+    DefaultTermination {
+        signum: i32,
+        si_code: i32,
+        si_addr: u64,
+    },
+}
+
+/// Settle a pending synchronous fault published on `control` before re-entering
+/// the guest. Shared by both the HVPatch vCPU loop (`carrick-runtime`) and the
+/// soft AArch64 runner (`carrick-softcpu-aarch64-host`).
+pub fn settle_pending_native_synchronous_fault<T: carrick_hal::SyscallTrap>(
+    control: &carrick_personality_linux::abi::thread::ThreadControlSlot,
+    trap: &mut T,
+) -> Result<PendingNativeFault, TrapError> {
+    let Some((signal, si_code, si_addr, default)) = control.synchronous_fault() else {
+        return Ok(PendingNativeFault::None);
+    };
+    if default {
+        return Ok(PendingNativeFault::DefaultTermination {
+            signum: signal.number(),
+            si_code,
+            si_addr,
+        });
+    }
+    match trap.enter_native_fault_signal() {
+        Ok(carrick_hal::NativeFaultSignalEntry::Entered) => Ok(PendingNativeFault::Reentered),
+        Ok(carrick_hal::NativeFaultSignalEntry::NoVenue) => {
+            control.synchronous_fault_default();
+            Ok(PendingNativeFault::DefaultTermination {
+                signum: signal.number(),
+                si_code,
+                si_addr,
+            })
+        }
+        Err(error) => {
+            control.clear_synchronous_fault();
+            Err(error)
+        }
+    }
+}
+
+/// A completed native-owner verdict on a published synchronous fault: the
+/// native signal owner already chose default termination, so the fault
+/// is not admitted again (no second ptrace stop, no VMA reclassification).
+/// Takes the verdict off `control` and returns `(signum, si_code, si_addr)`.
+/// Shared by the runtime's fault admission and the soft AArch64 runner.
+pub fn take_settled_native_fault_verdict(
+    control: &carrick_personality_linux::abi::thread::ThreadControlSlot,
+) -> Option<(i32, i32, u64)> {
+    if !control.native_signal_owner() {
+        return None;
+    }
+    let Some((signal, si_code, si_addr, true)) = control.synchronous_fault() else {
+        return None;
+    };
+    control.clear_synchronous_fault();
+    Some((signal.number(), si_code, si_addr))
+}
+
+/// Outcome of handing a classified synchronous fault to the thread's signal
+/// owner (either the native in-ring owner or the host signal injector).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynchronousFaultDelivery {
+    /// The fault signal was handed to the native owner or injected into a
+    /// registered guest handler; resume guest execution.
+    Injected,
+    /// The signal's disposition terminates the process with `signum`.
+    Terminate(i32),
+    /// Writing the guest signal frame faulted; Linux forces default `SIGSEGV`.
+    DeliveryFault,
+}
+
+/// Error from [`deliver_synchronous_fault_to_owner`].
+#[derive(Debug)]
+pub enum SynchronousFaultDeliveryError {
+    InvalidNativeSignal(i32),
+    Trap(TrapError),
+}
+
+impl std::fmt::Display for SynchronousFaultDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidNativeSignal(signum) => {
+                write!(f, "invalid native fault signal number {signum}")
+            }
+            Self::Trap(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SynchronousFaultDeliveryError {}
+
+/// Deliver a classified synchronous fault through the single shared lane:
+/// - When the thread has a native signal owner (`control.native_signal_owner()`),
+///   publishes `(signal, si_code, si_addr)` on `ThreadControlSlot` and enters
+///   the native fault hook (`trap.enter_native_fault_signal()`).
+/// - Otherwise, checks the kernel `SignalTable` and blocked mask and injects
+///   the guest signal frame via `trap.inject_signal(...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_synchronous_fault_to_owner<T: carrick_hal::SyscallTrap>(
+    trap: &mut T,
+    dispatcher: &SyscallDispatcher,
+    context: &KernelContext,
+    this_tid: carrick_hal::ThreadId,
+    signum: i32,
+    si_code: i32,
+    si_addr: u64,
+    interrupted_pc: Option<u64>,
+) -> Result<SynchronousFaultDelivery, SynchronousFaultDeliveryError> {
+    let control = context.thread().control_slot();
+    if control.native_signal_owner() {
+        let signal = carrick_personality_linux::signal::policy::Signal::from_number(signum)
+            .ok_or(SynchronousFaultDeliveryError::InvalidNativeSignal(signum))?;
+        control.publish_synchronous_fault(signal, si_code, si_addr);
+        return match trap.enter_native_fault_signal() {
+            Ok(carrick_hal::NativeFaultSignalEntry::Entered) => {
+                Ok(SynchronousFaultDelivery::Injected)
+            }
+            Ok(carrick_hal::NativeFaultSignalEntry::NoVenue) => {
+                control.clear_synchronous_fault();
+                Ok(SynchronousFaultDelivery::Terminate(signum))
+            }
+            Err(error) => {
+                control.clear_synchronous_fault();
+                Err(SynchronousFaultDeliveryError::Trap(error))
+            }
+        };
+    }
+
+    let action = dispatcher.registered_signal_handler(context, signum);
+    if dispatcher.signal_blocked(context, this_tid, signum) || action.is_none() {
+        return Ok(SynchronousFaultDelivery::Terminate(signum));
+    }
+    // INVARIANT: the `action.is_none()` arm above returned, so this is `Some`.
+    #[allow(clippy::unwrap_used)]
+    let action = action.unwrap();
+    let sa_flags = carrick_abi::LinuxSaFlags::from_bits_truncate(action.sa_flags);
+    let restorer = if sa_flags.contains(carrick_abi::LinuxSaFlags::RESTORER) {
+        action.sa_restorer
+    } else {
+        0
+    };
+    let altstack = if sa_flags.contains(carrick_abi::LinuxSaFlags::ONSTACK) {
+        dispatcher.signal_altstack(context, this_tid)
+    } else {
+        None
+    };
+    let saved_sigmask = dispatcher
+        .enter_signal_handler(context, this_tid, signum, action)
+        .raw();
+    match trap.inject_signal(carrick_hal::SignalInjection {
+        signum,
+        handler: action.sa_handler,
+        sa_restorer: restorer,
+        pending_syscall_retval: None,
+        interrupted_pc,
+        altstack,
+        saved_sigmask,
+        fault_siginfo: Some((si_code, si_addr)),
+        queued_siginfo: None,
+        restart_syscall: false,
+    }) {
+        Ok(()) => Ok(SynchronousFaultDelivery::Injected),
+        Err(TrapError::SignalDeliveryFault) => Ok(SynchronousFaultDelivery::DeliveryFault),
+        Err(error) => Err(SynchronousFaultDeliveryError::Trap(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
