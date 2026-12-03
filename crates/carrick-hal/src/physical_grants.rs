@@ -782,10 +782,13 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
     /// exclusion keeps the ring from observing a partly admitted batch.
     /// `tables` are the split tables the fork owner reserved for this grant
     /// (#2276), or none; only a block repoint claims a grant that has them.
+    /// `_admission` is row 7's carrier-wide permission: a `HostOnly`
+    /// carrier can never mint one, so it never issues a guest grant.
     pub fn publish_cow(
         &mut self,
         unpublished: UnpublishedPhysicalGrant<R>,
         pool: &carrick_el1_abi::CowGrantPool,
+        _admission: carrick_el1_abi::CowSupplyAdmission,
         excluded: &carrick_sched_core::ExcludedEditor<'_>,
         tables: carrick_el1_abi::CowSplitTables,
     ) -> Result<(), TrapError>

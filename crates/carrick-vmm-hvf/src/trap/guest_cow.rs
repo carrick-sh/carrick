@@ -57,6 +57,7 @@ pub(crate) fn provision_guest_cow_grants(
     state: &MmAccessState,
     custody: &std::sync::Arc<CarrierVmCustody>,
     pool: &CowGrantPool,
+    _admission: carrick_el1_abi::CowSupplyAdmission,
     count: usize,
     split_tables: usize,
 ) -> Result<usize, TrapError> {
@@ -155,7 +156,12 @@ impl HvfTaskState {
         let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
             return Ok(false);
         };
-        refill_guest_cow_pool(&self.mm_access, custody, pool, fault_va, |mm| {
+        // Row 7: a carrier whose record is not `GuestGrant` issues no guest
+        // grant; the host resolves the fault itself.
+        let Some(admission) = carrick_el1_abi::cow_supply_admission_host() else {
+            return Ok(false);
+        };
+        refill_guest_cow_pool(&self.mm_access, custody, pool, admission, fault_va, |mm| {
             carrick_el1_abi::zone_tables().is_some_and(|zone| zone.spaces.find(mm).is_some())
         })
     }
@@ -167,10 +173,12 @@ impl HvfTaskState {
 /// page, and the pool holds none of the MM's grants), provision the MM's
 /// next elastic batch and report `true`: retrying the instruction lets EL1
 /// resolve it. Otherwise (`false`) the host resolves the fault itself.
+/// `admission` is row 7's permission to issue guest grants at all.
 pub(crate) fn refill_guest_cow_pool(
     state: &MmAccessState,
     custody: &std::sync::Arc<CarrierVmCustody>,
     pool: &CowGrantPool,
+    admission: carrick_el1_abi::CowSupplyAdmission,
     fault_va: u64,
     published: impl FnOnce(u64) -> bool,
 ) -> Result<bool, TrapError> {
@@ -203,13 +211,14 @@ pub(crate) fn refill_guest_cow_pool(
     };
     // A grant that cannot be made (no frame, a full kernel reservation)
     // leaves this fault to the host COW path; grants already published stay.
-    let provisioned = match provision_guest_cow_grants(state, custody, pool, batch, split_tables) {
-        Ok(provisioned) => provisioned,
-        Err(error) => {
-            tracing::debug!(target: "carrick::guest_cow", %error, "guest COW refill failed");
-            0
-        }
-    };
+    let provisioned =
+        match provision_guest_cow_grants(state, custody, pool, admission, batch, split_tables) {
+            Ok(provisioned) => provisioned,
+            Err(error) => {
+                tracing::debug!(target: "carrick::guest_cow", %error, "guest COW refill failed");
+                0
+            }
+        };
     if split_tables == 0 {
         state.guest_cow_batch().store(
             next_guest_cow_batch(batch),

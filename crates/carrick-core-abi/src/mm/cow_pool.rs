@@ -42,6 +42,46 @@ use carrick_sched_core::ExcludedEditor;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Row 7 of the carrier record admits this carrier to supply guest COW
+/// grants (`CowSupply::GuestGrant`). The one carrier-wide decision every
+/// host grant supplier and the global settlement install consult: it is
+/// minted only from a stamped record, so no supplier can issue a grant on a
+/// `HostOnly` (or unstamped) carrier.
+///
+/// ```compile_fail,E0451
+/// let _ = carrick_core_abi::CowSupplyAdmission { _row: () };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CowSupplyAdmission {
+    _row: (),
+}
+
+impl CowSupplyAdmission {
+    /// Admit from the carrier record: `Some` only for `GuestGrant`.
+    pub const fn of_record(
+        record: Option<crate::carrier_capabilities::CarrierCapabilities>,
+    ) -> Option<Self> {
+        match record {
+            Some(record)
+                if matches!(
+                    record.cow_supply(),
+                    crate::carrier_capabilities::CowSupply::GuestGrant
+                ) =>
+            {
+                Some(Self { _row: () })
+            }
+            _ => None,
+        }
+    }
+
+    /// Admit from the zone's stamped record (see [`Self::of_record`]).
+    pub fn of_zone<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        zone: &carrick_sched_core::ZoneTables<C>,
+    ) -> Option<Self> {
+        Self::of_record(zone.carrier_capabilities())
+    }
+}
+
 /// Records in the carrier-wide pool.
 pub const COW_GRANT_POOL_SLOTS: usize = 1024;
 /// Probe chain length for one MM's records.
@@ -573,6 +613,67 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    fn zone() -> std::boxed::Box<carrick_sched_core::ZoneTables> {
+        let layout = std::alloc::Layout::new::<carrick_sched_core::ZoneTables>();
+        // SAFETY: ZoneTables is atomics and plain data; all-zero is valid.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<carrick_sched_core::ZoneTables>();
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        }
+    }
+
+    fn record(
+        cow_supply: crate::carrier_capabilities::CowSupply,
+    ) -> crate::carrier_capabilities::CarrierCapabilities {
+        use crate::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
+            PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery,
+            VcpuBudget,
+        };
+        CarrierCapabilities::new(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(NonZeroU64::MIN),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply,
+            private_file_venue: PrivateFileVenue::OwnerGrant,
+        })
+    }
+
+    /// Row 7 is the one carrier-wide permission to issue guest COW grants:
+    /// a zone stamped `HostOnly` (or never stamped) mints no admission, so
+    /// no host supplier (HVF's root and native-child refills, the HAL
+    /// `publish_cow`) can issue a grant; only `GuestGrant` admits supply.
+    #[test]
+    fn a_host_only_carrier_record_admits_no_guest_cow_supply() {
+        use crate::carrier_capabilities::CowSupply;
+        let unstamped = zone();
+        assert_eq!(CowSupplyAdmission::of_zone(&*unstamped), None);
+        let host_only = zone();
+        assert!(host_only.publish_carrier_capabilities(record(CowSupply::HostOnly)));
+        assert_eq!(
+            CowSupplyAdmission::of_zone(&*host_only),
+            None,
+            "a HostOnly carrier was admitted to issue guest COW grants"
+        );
+        let guest_grant = zone();
+        assert!(guest_grant.publish_carrier_capabilities(record(CowSupply::GuestGrant)));
+        assert!(CowSupplyAdmission::of_zone(&*guest_grant).is_some());
+        // The admission is the stamped row, not any other policy: a record
+        // serving everything else still refuses supply on row 7 alone.
+        assert_eq!(
+            CowSupplyAdmission::of_record(Some(record(CowSupply::HostOnly))),
+            None
+        );
+        assert_eq!(CowSupplyAdmission::of_record(None), None);
+    }
 
     fn backing(seed: u64) -> BackingIdentity {
         let nz = |v| NonZeroU64::new(v).unwrap();
