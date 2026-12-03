@@ -169,10 +169,11 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
     fn carrier_record(
         &self,
     ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
-        let zone = carrick_el1::isa::x86_kernel_layout().zone.raw();
-        // SAFETY: boot retains the compact zone throughout execution.
-        unsafe { &*(zone as *const carrick_el1::memory::reservations::X86Cpl0Zone) }
-            .carrier_capabilities()
+        // The zone (and its record) exists only once the carrier's initial
+        // boot admitted it; a fixture image that never maps it reads every
+        // row at its refusing value instead of touching unmapped memory.
+        carrick_x86_carrier::entry::current_slot_and_zone()
+            .and_then(|(_, zone, _)| zone.carrier_capabilities())
     }
     fn rerun_after_owed_work(&mut self) -> bool {
         // The crossing table may already have written its refusal into RAX.
