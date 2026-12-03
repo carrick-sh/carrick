@@ -33,8 +33,8 @@ run_doc() {
 
 base_log="$logs/base.log"
 cargo test -p carrick-aarch64 --lib carrier_custody >"$base_log" 2>&1
-grep -q "test result: ok. 22 passed; 0 failed" "$base_log"
-echo "base PASS: 22 carrier_custody tests"
+grep -q "test result: ok. 24 passed; 0 failed" "$base_log"
+echo "base PASS: 24 carrier_custody tests"
 
 survived=0
 mutant() {
@@ -87,8 +87,8 @@ mutant UnsettledIgnored \
 # M4: callbacks joined after the carrier released its custody.
 mutant JoinAfterRelease \
     '    vm.join_physical_callbacks(seal);
-    let released = match ledger.resume_parked(generation)? {' \
-    '    let released = match ledger.resume_parked(generation)? {
+    let released = match resumed {' \
+    '    let released = match resumed {
         Some(released) => released,
         None => DestroyingLedger::scope(ledger, generation, |destroying| {
             vm.release_destroyed(seal, destroying)
@@ -227,8 +227,8 @@ mutant RecordRefusalDropsCustody \
     a_refused_commit_keeps_released_custody_and_the_retry_commits run_probe ''
 # M23: the retry ignores the parked custody and releases again.
 mutant RetryReleasesAgain \
-    '    let released = match ledger.resume_parked(generation)? {' \
-    '    let released = match ledger.resume_parked(generation).map(|_| None)? {' \
+    '    let resumed = vm.ledger(seal).resume_parked(generation)?;' \
+    '    let resumed = vm.ledger(seal).resume_parked(generation).map(|_| None)?;' \
     unsettled_physical_grants_keep_the_released_custody_alive
 # M24: the retry does not re-terminalize the generation.
 mutant RetryNoReterminalize \
@@ -241,6 +241,38 @@ mutant AbortWithParkedCustody \
     '                if self.parked.lock().is_some() {' \
     '                if false && self.parked.lock().is_some() {' \
     unsettled_physical_grants_keep_the_released_custody_alive
+# Round 4 (#3536): one typed destroy entry retries parked custody, and a
+# dropped ledger leaks parked custody instead of freeing it.
+# M26: the Live entry refuses a Destroying generation's own parked custody.
+mutant EntryRefusesParked \
+    '                    Some(held) if held.generation == generation => {
+                        state.terminalize_generation(generation);' \
+    '                    Some(held) if held.generation != generation => {
+                        state.terminalize_generation(generation);' \
+    live_destroy_entry_retries_a_parked_destroying_generation_to_vacant
+# M27: the retried entry commits but never publishes the release.
+mutant EntryRetrySkipsRelease \
+    '                    .map_err(transition("commit_destroy"))?;
+                vm.vm_released(seal);
+                return Ok(());' \
+    '                    .map_err(transition("commit_destroy"))?;
+                return Ok(());' \
+    live_destroy_entry_retries_a_parked_destroying_generation_to_vacant
+# M28: a Vacant ledger is refused instead of done.
+mutant VacantNotDone \
+    '            LiveDestroyEntry::Vacant => return Ok(()),' \
+    '            LiveDestroyEntry::Vacant => return Err(CarrierVmDestroyError::NoLiveGeneration),' \
+    live_destroy_entry_retries_a_parked_destroying_generation_to_vacant
+# M29: a dropped ledger frees its parked custody (review P0).
+mutant DropFreesParked \
+    '            core::mem::forget(released);' \
+    '            drop(released);' \
+    dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing
+# M30: the leak goes uncounted.
+mutant DropLeakUncounted \
+    '            LEAKED_PARKED_RELEASES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);' \
+    '' \
+    dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing
 
 if [[ $survived != 0 ]]; then
     echo "MUTANTS FAIL" >&2
