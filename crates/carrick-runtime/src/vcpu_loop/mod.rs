@@ -982,7 +982,7 @@ fn refuse_by_carrier_record(
     record: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
     request: &carrick_kernel::dispatch::SyscallRequest,
     reporter: &CompatReporter,
-    memory: &impl carrick_guest_mem::GuestMemory,
+    memory: &impl carrick_kernel::dispatch::CurrentMmMemory,
 ) -> Option<DispatchOutcome> {
     let record = record?;
     let refusal = carrick_kernel::dispatch::classify_capability_refusal(
