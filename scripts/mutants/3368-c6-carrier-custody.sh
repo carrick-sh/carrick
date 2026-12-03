@@ -22,8 +22,8 @@ run() {
 
 base_log="$logs/base.log"
 cargo test -p carrick-aarch64 --lib carrier_custody >"$base_log" 2>&1
-grep -q 'test result: ok. 20 passed; 0 failed' "$base_log"
-echo "base PASS: 20 carrier_custody tests"
+grep -q "test result: ok. 21 passed; 0 failed" "$base_log"
+echo "base PASS: 21 carrier_custody tests"
 
 survived=0
 mutant() {
@@ -74,8 +74,8 @@ mutant UnsettledIgnored \
 # M4: callbacks joined after the carrier released its custody.
 mutant JoinAfterRelease \
     'vm.join_physical_callbacks(seal);
-    let released = vm.release_destroyed(seal, generation)?;' \
-    'let released = vm.release_destroyed(seal, generation)?;
+    let (released, terminalized) = vm.release_destroyed(seal, generation)?;' \
+    'let (released, terminalized) = vm.release_destroyed(seal, generation)?;
     vm.join_physical_callbacks(seal);' \
     commit_destroy_joins_releases_and_proves_before_publishing_vacant
 # M5: commit accepts any Destroying generation.
@@ -137,14 +137,10 @@ mutant AbortForgetsRetry \
         record.snapshot.release_retry_pending = true;' \
     '        record.snapshot.release_in_flight = false;' \
     terminal_release_claim_aborts_for_retry_and_commits_removal_exactly_once
-# M13: a pin is admitted on any live generation.
-mutant PinAnyGeneration \
-    '            CarrierVmLifecycle::Live(generation) if generation == identity.vm_generation => {}
-            CarrierVmLifecycle::Live(_) => {
-                return Err(CarrierStage2PinError::VmGenerationMismatch);
-            }' \
-    '            CarrierVmLifecycle::Live(_) => {}' \
-    pins_follow_the_exact_live_generation
+# M13 (equivalent, not run): dropping the ledger's Live-generation pin check
+# is unobservable, because carrick-core's pin_record rejects the same
+# mismatch with the same VmGenerationMismatch. pins_follow_the_exact_live_generation
+# still witnesses the VmNotLive arm.
 # M14: a Creating rollback is refused for its exact generation.
 mutant CreatingRollbackRefused \
     '            if ledger.creating_generation() != Some(generation) {' \
@@ -167,6 +163,11 @@ mutant AdmitForeignGeneration \
         }
         let next_id = self' \
     publish_removes_the_unpublished_record_on_a_failed_map_and_refuses_before_mapping
+# M17: the proof names any generation.
+mutant ProofAnyGeneration \
+    '            .map(|generation| DestroyingTerminalized { generation })' \
+    '            .map(|generation| DestroyingTerminalized { generation: CarrierVmGeneration(generation.0 + 1) })' \
+    only_a_destroying_lock_mints_the_terminalization_proof
 # M16: record ids are reused.
 mutant RecordIdReused \
     '        let record_id = CarrierStage2RecordId(self.next_stage2_record_id);
