@@ -2048,6 +2048,87 @@ fn a_raised_gate_sends_the_thread_to_its_executor() {
     assert_eq!(zone.counters.el1_space_refusals.load(Ordering::Relaxed), 1);
 }
 
+/// #3519: a woken thread whose switch-in a raised gate refuses keeps its
+/// wake. Selecting B consumes its `Woken` handback (#3401); the refused
+/// install undoes that switch-in, so it hands the wake back with B. Once the
+/// gate is lowered, the vCPU's idle loop switches B in again and B's futex
+/// wait returns its wake result, never the argument registers it parked with.
+#[test]
+fn a_gate_refused_woken_thread_resumes_with_its_wake_result() {
+    let zone = zone();
+    publish_space(&zone, MM, TTBR_MM);
+    let other = publish_space(&zone, OTHER_MM, TTBR_OTHER);
+    host_publish(&zone, SLOT, MM, None, 0);
+    zone.enter_guest(SLOT);
+    let a_word = AtomicU32::new(0);
+    let b_word = AtomicU32::new(0);
+    let (a_addr, b_addr) = (a_word.as_ptr() as u64, b_word.as_ptr() as u64);
+    let b_ctx = thread_ctx(0xB, b_addr);
+    let b = queue_foreign(&zone, 202, OTHER_MM, b_addr, b_ctx);
+    assert_eq!(zone.record(b).handback(), Some(Handback::Woken));
+    let woken = zone.record(b).result();
+    assert_ne!(
+        woken, b_ctx.x[0],
+        "the wake result must differ from B's parked x0"
+    );
+    let task = task_for(101);
+    let (mut frame, mut cpu) = live(0xA, a_addr, FUTEX_WAIT_PRIVATE, 0);
+    // B's address space pauses between the placement hint and the install
+    // (the Dekker case): A's wait switches B in, consuming its wake, the
+    // vCPU moves to the maintenance root, and the install is refused.
+    std::thread_local! {
+        static PAUSE: core::cell::Cell<*const ZoneTables> =
+            const { core::cell::Cell::new(core::ptr::null()) };
+    }
+    PAUSE.with(|zone_ptr| zone_ptr.set(&*zone));
+    cpu.on_set_translation = Some(|ttbr0| {
+        assert_eq!(
+            ttbr0, IDLE_TTBR,
+            "the switch-in leaves for the maintenance root"
+        );
+        PAUSE.with(|zone_ptr| {
+            // SAFETY: the zone outlives the serve this hook runs inside.
+            let zone = unsafe { &*zone_ptr.get() };
+            zone.spaces.raise(zone.spaces.find(OTHER_MM).unwrap());
+        });
+    });
+    assert_eq!(
+        serve(&mut frame, &task, &zone, &mut cpu),
+        Some(Served::Idle)
+    );
+    assert!(matches!(
+        zone.record(b).claim(),
+        Claim::Queued { slot, .. } if slot == SLOT
+    ));
+    assert_eq!(
+        zone.record(b).handback(),
+        Some(Handback::Woken),
+        "the refused switch-in hands B's wake back"
+    );
+    assert_eq!(zone.counters.el1_space_refusals.load(Ordering::Relaxed), 1);
+
+    // The gate lowers; the idle loop runs B, whose wait returns its wake.
+    zone.spaces.lower(other);
+    cpu.pending.push_back(GIC_RESCHED_INTID);
+    let served = Sched {
+        handoff: None,
+        zone: &zone,
+        slot: SLOT,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters: counters(),
+    }
+    .idle(&mut frame, ETIMEDOUT_RESULT);
+    assert_eq!(served, Served::Returned { switched: true });
+    assert_eq!(zone.slot(SLOT).current(), Some(b));
+    assert_eq!(frame.elr, b_ctx.pc, "B resumes after its futex wait");
+    assert_eq!(
+        frame.x[0], woken,
+        "B's futex wait returns its wake result (#3519)"
+    );
+}
+
 /// #1100 W1: an idle exit through the entry's seal (`carrick_el1_syscall`'s
 /// last step) leaves the slot vacant on the maintenance root, whichever
 /// producer chose `Idle`; the other exits keep the thread's space, since the
