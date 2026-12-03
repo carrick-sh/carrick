@@ -2452,6 +2452,7 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
             argv: vec![b"/two-threads".to_vec()],
             envp: Vec::new(),
             rootfs_dir: None,
+            workdir: None,
             el1_elf_override: Some(&el1_elf),
             max_syscalls: 4096,
         };
