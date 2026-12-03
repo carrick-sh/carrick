@@ -26,6 +26,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod alias_registry;
+pub mod carrier_custody;
 pub mod code_content;
 pub mod descriptor_drain;
 pub mod engine;

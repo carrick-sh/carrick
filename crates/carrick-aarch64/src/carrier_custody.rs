@@ -1,0 +1,1058 @@
+//! # Carrier VM custody behind a VM-handle trait (#3368 S3-P2a, cluster 6)
+//!
+//! The monotonic lifecycle authority over a carrier's hardware VM and the
+//! exact stage-2 record table bound into it. A carrier owns one
+//! [`CarrierVmLedger`] per VM slot; the ledger tracks VM generations
+//! (`Vacant → Creating → Live → Destroying → Vacant`), every stage-2 record
+//! the carrier published into a generation, and the pins and retirements on
+//! those records.
+//!
+//! The hypervisor handle itself stays in the carrier. Everything the
+//! custody protocol needs from it is behind [`CarrierVmHandle`]: the raw
+//! destroy, and the carrier's own custody that must be retired with a VM
+//! generation (its callback joins, its terminal release and its physical
+//! proof). [`destroy_vm_with_custody`] and [`commit_destroy`] are the one
+//! implementation of the destroy protocol every carrier runs.
+//!
+//! ## Sealing
+//!
+//! The ledger is branded with its carrier's [`CarrierCustodyBrand`]. Every
+//! constructor and mutator, and every [`CarrierVmHandle`] method, takes the
+//! brand's [`CarrierCustodyBrand::Seal`]. A carrier keeps its brand and seal
+//! crate-private, so no other crate can build, edit or drive its custody:
+//!
+//! ```
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+//! struct Brand;
+//! struct Seal(());
+//! impl CarrierCustodyBrand for Brand {
+//!     type Seal = Seal;
+//! }
+//! let ledger = CarrierVmLedger::<Brand>::new(&Seal(()));
+//! let generation = ledger.begin_create(&Seal(())).unwrap();
+//! ledger.commit_create(&Seal(()), generation, || {}).unwrap();
+//! assert_eq!(ledger.live_generation(), Some(generation));
+//! ```
+//!
+//! A brand's ledger cannot be built or advanced without that brand's seal:
+//!
+//! ```compile_fail,E0308
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+//! struct Brand;
+//! struct Seal(());
+//! impl CarrierCustodyBrand for Brand {
+//!     type Seal = Seal;
+//! }
+//! struct Other;
+//! let _ = CarrierVmLedger::<Brand>::new(&Other);
+//! ```
+//!
+//! A generic caller cannot conjure any brand's seal:
+//!
+//! ```compile_fail,E0308
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+//! fn forge<B: CarrierCustodyBrand>(ledger: &CarrierVmLedger<B>) {
+//!     let _ = ledger.begin_create(&());
+//! }
+//! ```
+//!
+//! The state is private: no field-wise construction or edit.
+//!
+//! ```compile_fail,E0451
+//! use carrick_aarch64::carrier_custody::CarrierVmLedger;
+//! struct Brand;
+//! impl carrick_aarch64::carrier_custody::CarrierCustodyBrand for Brand {
+//!     type Seal = ();
+//! }
+//! let _ = CarrierVmLedger::<Brand> { state: todo!(), brand: todo!() };
+//! ```
+
+use carrick_core::mm::retirement::{
+    self, CarrierLogicalOwner, CarrierStage2BackendError, CarrierStage2PinError,
+    CarrierStage2Record, CarrierStage2RecordError, CarrierStage2RecordId,
+    CarrierStage2RecordIdentity, CarrierStage2RecordSnapshot, CarrierStage2RecordSpec,
+    CarrierStage2RetireOutcome, CarrierVmGeneration, RecordPin, RecordPinRelease, RecordPinVenue,
+};
+
+use crate::stage2::Stage2Status;
+
+/// A carrier's custody owner key. The carrier keeps the implementing type
+/// and its [`Self::Seal`] crate-private; every sealed ledger operation and
+/// every [`CarrierVmHandle`] method demands the seal.
+pub trait CarrierCustodyBrand {
+    /// The carrier-held authority to build, advance and edit custody.
+    type Seal;
+}
+
+/// A refused VM lifecycle transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CarrierVmCustodyError {
+    /// The ledger is in a state the transition does not start from.
+    LifecycleConflict,
+    /// The ledger names a different generation than the caller's.
+    StaleGeneration,
+    /// No generation number is left.
+    GenerationExhausted,
+    /// The carrier could not prove its physical grants settled; the exact
+    /// Destroying generation is retained.
+    UnsettledPhysicalGrants,
+}
+
+/// The carrier VM's lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CarrierVmLifecycle {
+    /// No VM exists.
+    Vacant,
+    /// A VM of this generation is being created and set up.
+    Creating(CarrierVmGeneration),
+    /// A VM of this generation runs guests.
+    Live(CarrierVmGeneration),
+    /// A VM of this generation is being destroyed.
+    Destroying(CarrierVmGeneration),
+}
+
+#[derive(Debug)]
+struct CarrierVmLedgerState {
+    next_generation: u64,
+    lifecycle: CarrierVmLifecycle,
+    next_stage2_record_id: u64,
+    next_logical_owner_id: u64,
+    next_logical_owner_generation: u64,
+    stage2_records: std::collections::BTreeMap<CarrierStage2RecordId, CarrierStage2Record>,
+    /// One physical index over every record, independent of the authority
+    /// that owns its lifetime. Rebind may briefly retain predecessor IDs.
+    stage2_extent_index:
+        std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<CarrierStage2RecordId>>,
+}
+
+impl CarrierVmLedgerState {
+    fn index_record(&mut self, id: CarrierStage2RecordId, ipa: u64, len: usize) {
+        self.stage2_extent_index
+            .entry((ipa, len as u64))
+            .or_default()
+            .insert(id);
+    }
+
+    fn remove_record(&mut self, id: CarrierStage2RecordId) -> Option<CarrierStage2Record> {
+        let removed = self.stage2_records.remove(&id);
+        if let Some(record) = &removed {
+            let key = (record.snapshot.ipa, record.snapshot.len as u64);
+            if let Some(ids) = self.stage2_extent_index.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.stage2_extent_index.remove(&key);
+                }
+            }
+        }
+        removed
+    }
+
+    fn terminalize_generation(&mut self, generation: CarrierVmGeneration) {
+        for record in self
+            .stage2_records
+            .values_mut()
+            .filter(|record| record.snapshot.vm_generation == generation)
+        {
+            retirement::terminalize_record(record);
+        }
+    }
+
+    fn register_stage2_record(
+        &mut self,
+        spec: CarrierStage2RecordSpec,
+    ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
+        if spec.len == 0 || (spec.mapped && spec.host_addr == 0) {
+            return Err(CarrierStage2RecordError::InvalidExtent);
+        }
+        match self.lifecycle {
+            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation)
+                if generation == spec.vm_generation => {}
+            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
+                return Err(CarrierStage2RecordError::VmGenerationMismatch);
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
+                return Err(CarrierStage2RecordError::NoLiveVm);
+            }
+        }
+        let next_id = self
+            .next_stage2_record_id
+            .checked_add(1)
+            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
+        let record_id = CarrierStage2RecordId(self.next_stage2_record_id);
+        self.next_stage2_record_id = next_id;
+        let identity = CarrierStage2RecordIdentity {
+            record_id,
+            vm_generation: spec.vm_generation,
+            logical_owner: spec.logical_owner,
+        };
+        self.stage2_records.insert(
+            record_id,
+            CarrierStage2Record {
+                snapshot: CarrierStage2RecordSnapshot {
+                    record_id,
+                    vm_generation: spec.vm_generation,
+                    ipa: spec.ipa,
+                    len: spec.len,
+                    host_addr: spec.host_addr,
+                    mapped: spec.mapped,
+                    backend_map_installed: spec.backend_map_installed,
+                    release_ipa: spec.release_ipa,
+                    perms: spec.perms,
+                    logical_owner: spec.logical_owner,
+                    pin_count: 0,
+                    retirement_requested: false,
+                    retry_eligible: false,
+                    retry_pending: None,
+                    terminalized_by_vm_destroy: false,
+                    superseded_by_rebind: false,
+                    release_in_flight: false,
+                    release_retry_pending: false,
+                },
+                unmap_in_flight: false,
+            },
+        );
+        self.index_record(record_id, spec.ipa, spec.len);
+        Ok(identity)
+    }
+}
+
+/// A refused [`CarrierVmLedger::publish_stage2_record_using`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage2PublishError {
+    /// The record was refused before any backend map ran.
+    Admission(CarrierStage2RecordError),
+    /// The backend map failed; the unpublished record was removed.
+    Map(Stage2Status),
+}
+
+/// One carrier VM slot's lifecycle and stage-2 record custody, branded with
+/// its carrier's [`CarrierCustodyBrand`].
+///
+/// The state is intentionally neither static nor process-global. A failed
+/// backend destroy is represented by `abort_destroy`, which restores custody
+/// of the exact generation; a successful destroy must be committed before a
+/// later generation can begin creation.
+pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
+    state: parking_lot::Mutex<CarrierVmLedgerState>,
+    brand: core::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CarrierVmLedger")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// The ledger's lock, held only by its seal holder: reads and the edits a
+/// carrier makes while it holds its own custody around the ledger's.
+pub struct CarrierVmLedgerGuard<'a, B: CarrierCustodyBrand> {
+    state: parking_lot::MutexGuard<'a, CarrierVmLedgerState>,
+    brand: core::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
+    /// The lifecycle at this lock.
+    pub fn lifecycle(&self) -> CarrierVmLifecycle {
+        self.state.lifecycle
+    }
+
+    /// The exact record `id`, if the ledger holds it.
+    pub fn record(&self, id: CarrierStage2RecordId) -> Option<&CarrierStage2Record> {
+        self.state.stage2_records.get(&id)
+    }
+
+    /// Edit the exact record `id` under the carrier's seal.
+    pub fn record_mut(&mut self, id: CarrierStage2RecordId) -> Option<&mut CarrierStage2Record> {
+        self.state.stage2_records.get_mut(&id)
+    }
+
+    /// Remove the exact record `id` and its extent index entry.
+    pub fn remove_record(&mut self, id: CarrierStage2RecordId) -> Option<CarrierStage2Record> {
+        self.state.remove_record(id)
+    }
+
+    /// Force the lifecycle, for a carrier's own fault-injection tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_lifecycle_for_test(&mut self, lifecycle: CarrierVmLifecycle) {
+        self.state.lifecycle = lifecycle;
+    }
+}
+
+impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
+    /// A Vacant ledger whose first generation is 1.
+    pub fn new(_seal: &B::Seal) -> Self {
+        Self {
+            state: parking_lot::Mutex::new(CarrierVmLedgerState {
+                next_generation: 1,
+                lifecycle: CarrierVmLifecycle::Vacant,
+                next_stage2_record_id: 1,
+                next_logical_owner_id: 1,
+                next_logical_owner_generation: 1,
+                stage2_records: std::collections::BTreeMap::new(),
+                stage2_extent_index: std::collections::BTreeMap::new(),
+            }),
+            brand: core::marker::PhantomData,
+        }
+    }
+
+    /// A ledger already Live at generation 1, for a carrier's unit fixtures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_live_fixture(seal: &B::Seal) -> Self {
+        let ledger = Self::new(seal);
+        {
+            let mut state = ledger.state.lock();
+            state.next_generation = 2;
+            state.lifecycle = CarrierVmLifecycle::Live(CarrierVmGeneration(1));
+        }
+        ledger
+    }
+
+    /// Take the ledger's lock under the carrier's seal.
+    pub fn lock(&self, _seal: &B::Seal) -> CarrierVmLedgerGuard<'_, B> {
+        CarrierVmLedgerGuard {
+            state: self.state.lock(),
+            brand: core::marker::PhantomData,
+        }
+    }
+
+    /// `Vacant → Creating(next)`.
+    pub fn begin_create(
+        &self,
+        _seal: &B::Seal,
+    ) -> Result<CarrierVmGeneration, CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        if state.lifecycle != CarrierVmLifecycle::Vacant {
+            return Err(CarrierVmCustodyError::LifecycleConflict);
+        }
+        let next_generation = state
+            .next_generation
+            .checked_add(1)
+            .ok_or(CarrierVmCustodyError::GenerationExhausted)?;
+        let generation = CarrierVmGeneration(state.next_generation);
+        state.next_generation = next_generation;
+        state.lifecycle = CarrierVmLifecycle::Creating(generation);
+        Ok(generation)
+    }
+
+    /// `Creating(generation) → Live(generation)`. `on_live` runs under the
+    /// ledger lock, before the generation is published.
+    pub fn commit_create(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+        on_live: impl FnOnce(),
+    ) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Creating(current) if current == generation => {
+                on_live();
+                state.lifecycle = CarrierVmLifecycle::Live(generation);
+                Ok(())
+            }
+            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
+                Err(CarrierVmCustodyError::StaleGeneration)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
+                Err(CarrierVmCustodyError::LifecycleConflict)
+            }
+        }
+    }
+
+    /// `Creating(generation) → Vacant`, for a create that never produced a VM.
+    pub fn abort_create(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Creating(current) if current == generation => {
+                state.lifecycle = CarrierVmLifecycle::Vacant;
+                Ok(())
+            }
+            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
+                Err(CarrierVmCustodyError::StaleGeneration)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
+                Err(CarrierVmCustodyError::LifecycleConflict)
+            }
+        }
+    }
+
+    /// `Creating(generation) → Vacant` after the raw VM of that generation
+    /// was destroyed: every record of the generation is terminalized.
+    pub fn abort_created_vm_after_raw_destroy(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Creating(current) if current == generation => {
+                state.terminalize_generation(generation);
+                state.lifecycle = CarrierVmLifecycle::Vacant;
+                Ok(())
+            }
+            CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Live(_) => {
+                Err(CarrierVmCustodyError::StaleGeneration)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
+                Err(CarrierVmCustodyError::LifecycleConflict)
+            }
+        }
+    }
+
+    /// `Live(generation) → Destroying(generation)`.
+    pub fn begin_destroy(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Live(current) if current == generation => {
+                state.lifecycle = CarrierVmLifecycle::Destroying(generation);
+                Ok(())
+            }
+            CarrierVmLifecycle::Live(_) => Err(CarrierVmCustodyError::StaleGeneration),
+            CarrierVmLifecycle::Vacant
+            | CarrierVmLifecycle::Creating(_)
+            | CarrierVmLifecycle::Destroying(_) => Err(CarrierVmCustodyError::LifecycleConflict),
+        }
+    }
+
+    /// `Destroying(generation) → Live(generation)`: the backend destroy
+    /// failed, so the exact VM is still live.
+    pub fn abort_destroy(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Destroying(current) if current == generation => {
+                state.lifecycle = CarrierVmLifecycle::Live(generation);
+                Ok(())
+            }
+            CarrierVmLifecycle::Destroying(_) | CarrierVmLifecycle::Live(_) => {
+                Err(CarrierVmCustodyError::StaleGeneration)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Creating(_) => {
+                Err(CarrierVmCustodyError::LifecycleConflict)
+            }
+        }
+    }
+
+    fn destroying_check(
+        lifecycle: CarrierVmLifecycle,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
+        match lifecycle {
+            CarrierVmLifecycle::Destroying(current) if current == generation => Ok(()),
+            CarrierVmLifecycle::Destroying(_) | CarrierVmLifecycle::Live(_) => {
+                Err(CarrierVmCustodyError::StaleGeneration)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Creating(_) => {
+                Err(CarrierVmCustodyError::LifecycleConflict)
+            }
+        }
+    }
+
+    /// Lock the ledger for the terminal release of `Destroying(generation)`:
+    /// check the exact generation, then terminalize every record of it. The
+    /// carrier releases its own generation-bound custody under this guard
+    /// ([`CarrierVmHandle::release_destroyed`]).
+    pub fn lock_destroying(
+        &self,
+        _seal: &B::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<CarrierVmLedgerGuard<'_, B>, CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        Self::destroying_check(state.lifecycle, generation)?;
+        state.terminalize_generation(generation);
+        Ok(CarrierVmLedgerGuard {
+            state,
+            brand: core::marker::PhantomData,
+        })
+    }
+
+    /// The Live generation, if any.
+    pub fn live_generation(&self) -> Option<CarrierVmGeneration> {
+        match self.state.lock().lifecycle {
+            CarrierVmLifecycle::Live(generation) => Some(generation),
+            CarrierVmLifecycle::Vacant
+            | CarrierVmLifecycle::Creating(_)
+            | CarrierVmLifecycle::Destroying(_) => None,
+        }
+    }
+
+    /// The generation setup may register records into: Creating or Live.
+    pub fn setup_generation(&self) -> Option<CarrierVmGeneration> {
+        match self.state.lock().lifecycle {
+            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation) => {
+                Some(generation)
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => None,
+        }
+    }
+
+    /// The Creating generation, if any.
+    pub fn creating_generation(&self) -> Option<CarrierVmGeneration> {
+        match self.state.lock().lifecycle {
+            CarrierVmLifecycle::Creating(generation) => Some(generation),
+            CarrierVmLifecycle::Vacant
+            | CarrierVmLifecycle::Live(_)
+            | CarrierVmLifecycle::Destroying(_) => None,
+        }
+    }
+
+    /// Every record's exact identity.
+    pub fn stage2_record_identities(&self) -> Vec<CarrierStage2RecordIdentity> {
+        self.state
+            .lock()
+            .stage2_records
+            .iter()
+            .map(|(&record_id, record)| CarrierStage2RecordIdentity {
+                record_id,
+                vm_generation: record.snapshot.vm_generation,
+                logical_owner: record.snapshot.logical_owner,
+            })
+            .collect()
+    }
+
+    /// Mint the next logical owner of stage-2 records.
+    pub fn allocate_logical_owner(
+        &self,
+        _seal: &B::Seal,
+    ) -> Result<CarrierLogicalOwner, CarrierStage2RecordError> {
+        let mut state = self.state.lock();
+        let next_id = state
+            .next_logical_owner_id
+            .checked_add(1)
+            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
+        let next_generation = state
+            .next_logical_owner_generation
+            .checked_add(1)
+            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
+        let owner = CarrierLogicalOwner {
+            id: state.next_logical_owner_id,
+            generation: state.next_logical_owner_generation,
+        };
+        state.next_logical_owner_id = next_id;
+        state.next_logical_owner_generation = next_generation;
+        Ok(owner)
+    }
+
+    /// Remove an exact, unpinned, unmapped (or VM-destroy-terminalized) record.
+    pub fn remove_terminal_stage2_record(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) -> Option<CarrierStage2RecordSnapshot> {
+        let mut state = self.state.lock();
+        let record = state.stage2_records.get(&identity.record_id)?;
+        if retirement::record_identity_mismatch(record, identity).is_some()
+            || record.snapshot.pin_count != 0
+            || (record.snapshot.mapped && !record.snapshot.terminalized_by_vm_destroy)
+        {
+            return None;
+        }
+        state
+            .remove_record(identity.record_id)
+            .map(|record| record.snapshot)
+    }
+
+    /// Claim the IPA release of a terminal record: `Ok(Some(extent))` to
+    /// release, `Ok(None)` when the record needed no release and was removed.
+    pub fn claim_terminal_stage2_release(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) -> Result<Option<(u64, u64)>, CarrierStage2RecordError> {
+        let mut state = self.state.lock();
+        let record = state
+            .stage2_records
+            .get_mut(&identity.record_id)
+            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
+        if retirement::record_identity_mismatch(record, identity).is_some() {
+            return Err(CarrierStage2RecordError::RecordIdentityMismatch);
+        }
+        if record.snapshot.pin_count != 0
+            || (record.snapshot.mapped && !record.snapshot.terminalized_by_vm_destroy)
+        {
+            return Err(CarrierStage2RecordError::RecordNotTerminal);
+        }
+        if record.snapshot.release_in_flight {
+            return Err(CarrierStage2RecordError::ReleaseInFlight);
+        }
+        if !record.snapshot.release_ipa {
+            let _ = state.remove_record(identity.record_id);
+            return Ok(None);
+        }
+        record.snapshot.release_in_flight = true;
+        record.snapshot.release_retry_pending = false;
+        Ok(Some((record.snapshot.ipa, record.snapshot.len as u64)))
+    }
+
+    /// Commit a claimed release: remove the record exactly once.
+    pub fn commit_terminal_stage2_release(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) {
+        let mut state = self.state.lock();
+        let removable = state
+            .stage2_records
+            .get(&identity.record_id)
+            .is_some_and(|record| {
+                retirement::record_identity_mismatch(record, identity).is_none()
+                    && record.snapshot.release_in_flight
+                    && record.snapshot.release_ipa
+            });
+        debug_assert!(
+            removable,
+            "claimed terminal release identity must remain stable"
+        );
+        if removable {
+            let _ = state.remove_record(identity.record_id);
+        }
+    }
+
+    /// Abort a claimed release: the record stays for a retry.
+    pub fn abort_terminal_stage2_release(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) {
+        let mut state = self.state.lock();
+        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
+            debug_assert!(false, "claimed terminal release record disappeared");
+            return;
+        };
+        debug_assert!(retirement::record_identity_mismatch(record, identity).is_none());
+        record.snapshot.release_in_flight = false;
+        record.snapshot.release_retry_pending = true;
+    }
+
+    /// Admit a record into the Creating or Live generation it names.
+    pub fn register_stage2_record(
+        &self,
+        _seal: &B::Seal,
+        spec: CarrierStage2RecordSpec,
+    ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
+        self.state.lock().register_stage2_record(spec)
+    }
+
+    /// Commit backend mapping and its exact record under one lifecycle lock.
+    /// The backend callback must not re-enter custody. All fallible record
+    /// admission happens before map; a failed map removes the unpublished
+    /// record.
+    pub fn publish_stage2_record_using(
+        &self,
+        _seal: &B::Seal,
+        spec: CarrierStage2RecordSpec,
+        map: impl FnOnce(CarrierStage2RecordIdentity) -> Stage2Status,
+    ) -> Result<CarrierStage2RecordIdentity, Stage2PublishError> {
+        let mut state = self.state.lock();
+        let identity = state
+            .register_stage2_record(spec)
+            .map_err(Stage2PublishError::Admission)?;
+        let rc = map(identity);
+        if rc != 0 {
+            let _ = state.remove_record(identity.record_id);
+            return Err(Stage2PublishError::Map(rc));
+        }
+        Ok(identity)
+    }
+
+    /// Rebind a VM-destroy-terminalized record to the Creating or Live
+    /// successor generation, keeping its logical owner and extent.
+    pub fn rebind_terminal_stage2_record(
+        &self,
+        _seal: &B::Seal,
+        old_identity: CarrierStage2RecordIdentity,
+        host_addr: usize,
+        perms: u64,
+    ) -> Result<CarrierStage2RecordIdentity, CarrierStage2RecordError> {
+        let mut state = self.state.lock();
+        let live_generation = match state.lifecycle {
+            CarrierVmLifecycle::Creating(generation) | CarrierVmLifecycle::Live(generation) => {
+                generation
+            }
+            CarrierVmLifecycle::Vacant | CarrierVmLifecycle::Destroying(_) => {
+                return Err(CarrierStage2RecordError::NoLiveVm);
+            }
+        };
+        let old = state
+            .stage2_records
+            .get(&old_identity.record_id)
+            .copied()
+            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
+        if retirement::record_identity_mismatch(&old, old_identity).is_some() {
+            return Err(CarrierStage2RecordError::RecordIdentityMismatch);
+        }
+        if !old.snapshot.terminalized_by_vm_destroy || old.snapshot.mapped {
+            return Err(CarrierStage2RecordError::RecordNotTerminal);
+        }
+        if old.snapshot.release_in_flight {
+            return Err(CarrierStage2RecordError::ReleaseInFlight);
+        }
+        if old.snapshot.vm_generation == live_generation {
+            return Err(CarrierStage2RecordError::VmGenerationMismatch);
+        }
+        if host_addr == 0 || host_addr != old.snapshot.host_addr {
+            return Err(CarrierStage2RecordError::InvalidExtent);
+        }
+        let next_id = state
+            .next_stage2_record_id
+            .checked_add(1)
+            .ok_or(CarrierStage2RecordError::RecordIdExhausted)?;
+        let record_id = CarrierStage2RecordId(state.next_stage2_record_id);
+        state.next_stage2_record_id = next_id;
+        let identity = CarrierStage2RecordIdentity {
+            record_id,
+            vm_generation: live_generation,
+            logical_owner: old_identity.logical_owner,
+        };
+        state.stage2_records.insert(
+            record_id,
+            CarrierStage2Record {
+                snapshot: CarrierStage2RecordSnapshot {
+                    record_id,
+                    vm_generation: live_generation,
+                    ipa: old.snapshot.ipa,
+                    len: old.snapshot.len,
+                    host_addr,
+                    mapped: true,
+                    backend_map_installed: true,
+                    release_ipa: old.snapshot.release_ipa,
+                    perms,
+                    logical_owner: old.snapshot.logical_owner,
+                    pin_count: 0,
+                    retirement_requested: false,
+                    retry_eligible: false,
+                    retry_pending: None,
+                    terminalized_by_vm_destroy: false,
+                    superseded_by_rebind: false,
+                    release_in_flight: false,
+                    release_retry_pending: false,
+                },
+                unmap_in_flight: false,
+            },
+        );
+        state.index_record(record_id, old.snapshot.ipa, old.snapshot.len);
+        let old = state
+            .stage2_records
+            .get_mut(&old_identity.record_id)
+            .ok_or(CarrierStage2RecordError::RecordNotFound)?;
+        old.snapshot.release_ipa = false;
+        old.snapshot.superseded_by_rebind = true;
+        Ok(identity)
+    }
+
+    /// The exact record's snapshot.
+    pub fn stage2_record_snapshot(
+        &self,
+        record_id: CarrierStage2RecordId,
+    ) -> Option<CarrierStage2RecordSnapshot> {
+        self.state
+            .lock()
+            .stage2_records
+            .get(&record_id)
+            .map(|record| record.snapshot)
+    }
+
+    /// The newest mapped, non-terminal record whose indexed extent covers
+    /// `[ipa, ipa + len)`.
+    pub fn stage2_record_covering(
+        &self,
+        ipa: u64,
+        len: usize,
+    ) -> Option<CarrierStage2RecordIdentity> {
+        let state = self.state.lock();
+        let (&(base, length), ids) = state
+            .stage2_extent_index
+            .range(..=(ipa, u64::MAX))
+            .next_back()?;
+        let end = ipa.checked_add(len as u64)?;
+        if end > base.checked_add(length)? {
+            return None;
+        }
+        ids.iter().rev().find_map(|id| {
+            let record = state.stage2_records.get(id)?;
+            let snapshot = record.snapshot;
+            (snapshot.mapped && !snapshot.terminalized_by_vm_destroy).then_some(
+                CarrierStage2RecordIdentity {
+                    record_id: *id,
+                    vm_generation: snapshot.vm_generation,
+                    logical_owner: snapshot.logical_owner,
+                },
+            )
+        })
+    }
+
+    /// Pin the exact record of the Live generation; the pin's drop reaches
+    /// `venue`, which settles it through [`Self::release_stage2_pin`].
+    pub fn pin_stage2_record<V: RecordPinVenue>(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+        venue: V,
+    ) -> Result<RecordPin<V>, CarrierStage2PinError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Live(generation) if generation == identity.vm_generation => {}
+            CarrierVmLifecycle::Live(_) => {
+                return Err(CarrierStage2PinError::VmGenerationMismatch);
+            }
+            CarrierVmLifecycle::Vacant
+            | CarrierVmLifecycle::Creating(_)
+            | CarrierVmLifecycle::Destroying(_) => {
+                return Err(CarrierStage2PinError::VmNotLive);
+            }
+        }
+        let record = state
+            .stage2_records
+            .get_mut(&identity.record_id)
+            .ok_or(CarrierStage2PinError::NotFound)?;
+        retirement::pin_record(record, identity, venue)
+    }
+
+    /// Release one pin on the exact record `identity`: the ledger half of a
+    /// pin's drop. A superseded predecessor whose last pin dropped is
+    /// removed here; the carrier acts on the returned verdict. `None` when
+    /// the record is gone.
+    pub fn release_stage2_pin(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) -> Option<RecordPinRelease> {
+        let mut state = self.state.lock();
+        let record = state.stage2_records.get_mut(&identity.record_id)?;
+        let outcome = retirement::release_record_pin_outcome(record, identity);
+        if outcome == RecordPinRelease::RemovePredecessor {
+            let _ = state.remove_record(identity.record_id);
+        }
+        Some(outcome)
+    }
+
+    /// Request retirement of the exact record without unmapping it.
+    pub fn request_stage2_record_retirement(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+    ) -> CarrierStage2RetireOutcome {
+        let mut state = self.state.lock();
+        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
+            return CarrierStage2RetireOutcome::NotFound;
+        };
+        retirement::request_record_retirement(record, identity)
+    }
+
+    /// Retire the exact record, running the backend `unmap` outside the
+    /// ledger lock when the record still holds a backend mapping.
+    pub fn retire_stage2_record_using(
+        &self,
+        _seal: &B::Seal,
+        identity: CarrierStage2RecordIdentity,
+        unmap: impl FnOnce(u64, usize) -> Result<(), CarrierStage2BackendError>,
+    ) -> CarrierStage2RetireOutcome {
+        let (ipa, len) = {
+            let mut state = self.state.lock();
+            let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
+                return CarrierStage2RetireOutcome::NotFound;
+            };
+            match retirement::prepare_record_retirement(record, identity) {
+                retirement::RecordRetirement::Complete(outcome) => {
+                    return outcome;
+                }
+                retirement::RecordRetirement::Unmap { ipa, len } => (ipa, len),
+            }
+        };
+
+        let backend_result = unmap(ipa, len);
+        let mut state = self.state.lock();
+        let Some(record) = state.stage2_records.get_mut(&identity.record_id) else {
+            return CarrierStage2RetireOutcome::NotFound;
+        };
+        retirement::settle_record_retirement(record, identity, backend_result)
+    }
+
+    fn finish_destroy(&self, generation: CarrierVmGeneration) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Destroying(current) if current == generation => {
+                state.lifecycle = CarrierVmLifecycle::Vacant;
+                Ok(())
+            }
+            _ => Err(CarrierVmCustodyError::StaleGeneration),
+        }
+    }
+}
+
+/// A carrier's hardware VM handle, as the custody protocol sees it.
+///
+/// The applevisor (or KVM, or soft) handle stays in the carrier. The neutral
+/// protocol ([`destroy_vm_with_custody`], [`commit_destroy`]) drives it only
+/// through this trait. Every method takes the brand's seal, so only the
+/// carrier itself can drive its handle. A carrier keeps its
+/// [`Self::Brand`] and seal crate-private, so another crate can implement
+/// the trait only for a brand of its own, never as that carrier.
+pub trait CarrierVmHandle {
+    /// The carrier's custody owner key.
+    type Brand: CarrierCustodyBrand;
+    /// The carrier custody a destroyed generation retires, dropped only
+    /// after the carrier's physical proof ([`Self::settle_physical_grants`]).
+    type Released;
+
+    /// This VM slot's ledger.
+    fn ledger(
+        &self,
+        seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
+    ) -> &CarrierVmLedger<Self::Brand>;
+
+    /// Destroy the hardware VM (`hv_vm_destroy`, `close(vm_fd)`, ...). A
+    /// non-success status leaves the exact VM live.
+    fn destroy_vm(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal) -> Stage2Status;
+
+    /// A Live destroy has begun (`Live → Destroying`). Observability only.
+    fn destroy_begun(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
+
+    /// Join every physical callback that may still reach the destroyed
+    /// VM's mappings, before any successor can be admitted.
+    fn join_physical_callbacks(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
+
+    /// Release the carrier custody bound to `generation`. Take the
+    /// carrier's outer locks first, then [`CarrierVmLedger::lock_destroying`]
+    /// (it re-checks the exact generation and terminalizes its records);
+    /// return what must outlive the physical proof.
+    fn release_destroyed(
+        &self,
+        seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
+        generation: CarrierVmGeneration,
+    ) -> Result<Self::Released, CarrierVmCustodyError>;
+
+    /// Prove every physical grant into the destroyed VM settled. A failure
+    /// retains the exact Destroying generation.
+    fn settle_physical_grants(
+        &self,
+        seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
+    ) -> Result<(), ()>;
+
+    /// The VM is gone and custody is Vacant: publish the release.
+    fn vm_released(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
+}
+
+/// Commit the destroy of `Destroying(generation)`: join the carrier's
+/// physical callbacks, release its generation-bound custody with the
+/// ledger's records terminalized, prove the physical grants settled, and
+/// only then publish Vacant. A failed proof retains the exact Destroying
+/// generation, which cannot admit a successor or free unknown backing.
+pub fn commit_destroy<V: CarrierVmHandle>(
+    seal: &<V::Brand as CarrierCustodyBrand>::Seal,
+    vm: &V,
+    generation: CarrierVmGeneration,
+) -> Result<(), CarrierVmCustodyError> {
+    let ledger = vm.ledger(seal);
+    CarrierVmLedger::<V::Brand>::destroying_check(ledger.lock(seal).lifecycle(), generation)?;
+    // Join physical callbacks before publishing Vacant: a successor VM
+    // must never race an old callback through the process-global ABI view.
+    vm.join_physical_callbacks(seal);
+    let released = vm.release_destroyed(seal, generation)?;
+    vm.settle_physical_grants(seal)
+        .map_err(|()| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
+    drop(released);
+    ledger.finish_destroy(generation)
+}
+
+/// Which generation a [`destroy_vm_with_custody`] destroys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CarrierVmDestroyTarget {
+    /// The Live generation.
+    Live,
+    /// The exact Creating generation, rolling back a failed setup.
+    Creating(CarrierVmGeneration),
+}
+
+/// Why a [`destroy_vm_with_custody`] failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CarrierVmDestroyError {
+    /// No Live generation to destroy.
+    NoLiveGeneration,
+    /// The ledger is not Creating at the named generation.
+    NoExactCreating(CarrierVmGeneration),
+    /// A ledger transition was refused.
+    Transition {
+        /// The transition's name, for the carrier's message.
+        transition: &'static str,
+        /// The refusal.
+        error: CarrierVmCustodyError,
+    },
+    /// The backend destroy failed; the exact custody is retained.
+    Backend {
+        /// The backend's status word.
+        status: Stage2Status,
+        /// Which custody was retained.
+        target: CarrierVmDestroyTarget,
+    },
+}
+
+/// Destroy the carrier's VM under custody. A Live target goes
+/// `Live → Destroying`, runs the raw destroy, and commits
+/// ([`commit_destroy`]) or restores `Live` on failure. A Creating target
+/// keeps its exact Creating custody on failure and, on success,
+/// terminalizes the generation's records and returns to Vacant.
+pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
+    seal: &<V::Brand as CarrierCustodyBrand>::Seal,
+    vm: &V,
+    target: CarrierVmDestroyTarget,
+) -> Result<(), CarrierVmDestroyError> {
+    let ledger = vm.ledger(seal);
+    let transition = |transition: &'static str| {
+        move |error| CarrierVmDestroyError::Transition { transition, error }
+    };
+    let generation = match target {
+        CarrierVmDestroyTarget::Live => {
+            let generation = ledger
+                .live_generation()
+                .ok_or(CarrierVmDestroyError::NoLiveGeneration)?;
+            ledger
+                .begin_destroy(seal, generation)
+                .map_err(transition("begin_destroy"))?;
+            vm.destroy_begun(seal);
+            generation
+        }
+        CarrierVmDestroyTarget::Creating(generation) => {
+            if ledger.creating_generation() != Some(generation) {
+                return Err(CarrierVmDestroyError::NoExactCreating(generation));
+            }
+            generation
+        }
+    };
+
+    let status = vm.destroy_vm(seal);
+    if status != 0 {
+        if matches!(target, CarrierVmDestroyTarget::Live) {
+            ledger
+                .abort_destroy(seal, generation)
+                .map_err(transition("abort_destroy"))?;
+        }
+        return Err(CarrierVmDestroyError::Backend { status, target });
+    }
+
+    match target {
+        CarrierVmDestroyTarget::Live => {
+            commit_destroy(seal, vm, generation).map_err(transition("commit_destroy"))?;
+            vm.vm_released(seal);
+            Ok(())
+        }
+        CarrierVmDestroyTarget::Creating(_) => ledger
+            .abort_created_vm_after_raw_destroy(seal, generation)
+            .map_err(transition("abort_created_vm")),
+    }
+}
+
+#[cfg(test)]
+mod tests;
