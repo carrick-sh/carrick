@@ -2897,6 +2897,40 @@ where
         self.complete_syscall_return(return_value)
     }
 
+    fn cancel_native_owner_wait(
+        &mut self,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    ) -> Result<(), TrapError> {
+        let Some(mailbox) = self.mailbox.as_mut() else {
+            return Err(TrapError::UnsupportedPlatform);
+        };
+        mailbox.publish_native_owner_cancel(origin).map_err(|e| {
+            TrapError::Hypervisor(format!("aarch64 syscall mailbox protocol error: {e:?}"))
+        })?;
+        if origin == carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 {
+            carrick_aarch64::vmm::enter_native_owner_cancel_el0(
+                self,
+                carrick_guest_mem::GuestVa::new(LINUX_SYSCALL_MAILBOX_BASE),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cancel_native_fault_wait(&mut self) -> Result<(), TrapError> {
+        let Some(mailbox) = self.mailbox.as_mut() else {
+            return Err(TrapError::UnsupportedPlatform);
+        };
+        mailbox
+            .publish_native_owner_cancel(carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0)
+            .map_err(|e| {
+                TrapError::Hypervisor(format!("aarch64 syscall mailbox protocol error: {e:?}"))
+            })?;
+        carrick_aarch64::vmm::enter_native_fault_cancel(
+            self,
+            carrick_guest_mem::GuestVa::new(LINUX_SYSCALL_MAILBOX_BASE),
+        )
+    }
+
     fn pending_syscall_return(&self) -> Result<Option<i64>, TrapError> {
         let Some(mailbox) = self.mailbox.as_ref() else {
             return Ok(None);

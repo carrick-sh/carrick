@@ -32,11 +32,13 @@ use carrick_hal::{
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
-    SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad, StoppedSlotRefusal,
-    ZoneExitSettlement, ZoneSlotDriver, enter_mm_executor_then_register,
-    install_host_alias_with_inventory, publish_leased_first_address_space,
-    publish_stopped_zone_slot, resolve_host_first_touch_with_owner_wait, run_guest,
-    settle_zone_exit,
+    PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad,
+    StoppedSlotRefusal, SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver,
+    classify_synchronous_fault, deliver_synchronous_fault_to_owner,
+    enter_mm_executor_then_register, install_host_alias_with_inventory,
+    publish_leased_first_address_space, publish_stopped_zone_slot,
+    resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
+    settle_zone_exit, take_settled_native_fault_verdict,
 };
 use carrick_kernel::dispatch::mem::el1_reservations::CarrierReservations;
 use carrick_kernel::dispatch::{
@@ -1503,6 +1505,36 @@ where
                 None,
             ));
         }
+        if let PendingNativeFault::DefaultTermination {
+            signum,
+            si_code,
+            si_addr,
+        } = settle_pending_native_synchronous_fault(pre_ctx.thread().control_slot(), engine)
+            .map_err(|e| format!("settle pending native synchronous fault: {e}"))?
+        {
+            pre_ctx.thread().control_slot().clear_synchronous_fault();
+            let elr = engine
+                .vcpu()
+                .get_reg(carrick_hal::Reg::ElrEl1)
+                .unwrap_or_default();
+            return Ok(finish_single_process_summary(
+                engine,
+                dispatcher,
+                &kernel,
+                reporter,
+                &refused_by_runner,
+                128 + signum,
+                syscalls_dispatched,
+                reply_census,
+                Some(SoftFaultTermination {
+                    signum,
+                    si_code,
+                    fault_addr: si_addr,
+                    elr,
+                    syndrome: 0,
+                }),
+            ));
+        }
         publish_file_table(&pre_ctx);
         let tid = pre_ctx.thread().key().tid.raw();
         let _ = revalidate_current_task(
@@ -1573,9 +1605,38 @@ where
             }
             Err(
                 err @ TrapError::EL0Fault {
-                    syndrome, elr, far, ..
+                    syndrome,
+                    elr,
+                    far,
+                    from_el0_direct,
+                    ..
                 },
             ) => {
+                // If the native signal owner already settled a published
+                // synchronous fault to default termination and forwarded back
+                // through `Action::Forward`, retire immediately instead of
+                // re-running first-touch resolution or re-publishing.
+                if let Some((signum, si_code, si_addr)) =
+                    take_settled_native_fault_verdict(pre_ctx.thread().control_slot())
+                {
+                    return Ok(finish_single_process_summary(
+                        engine,
+                        dispatcher,
+                        &kernel,
+                        reporter,
+                        &refused_by_runner,
+                        128 + signum,
+                        syscalls_dispatched,
+                        reply_census,
+                        Some(SoftFaultTermination {
+                            signum,
+                            si_code,
+                            fault_addr: si_addr,
+                            elr,
+                            syndrome,
+                        }),
+                    ));
+                }
                 let access = carrick_aarch64::esr::el0_fault_access(syndrome);
                 let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
                 let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
@@ -1592,30 +1653,69 @@ where
                 if resolved {
                     continue;
                 }
-                if let Some((signum, si_code, fault_addr)) =
+                if let Some((raw_signum, raw_si_code, fault_addr)) =
                     carrick_aarch64::esr::lower_el0_fault(syndrome, elr, far)
                 {
-                    let si_code =
-                        carrick_kernel::kernel::objects::signal::upgrade_protection_si_code(
-                            engine, signum, si_code, fault_addr,
-                        );
-                    return Ok(finish_single_process_summary(
+                    let (signum, si_code) = classify_synchronous_fault(
+                        &*engine,
+                        dispatcher,
+                        raw_signum,
+                        raw_si_code,
+                        fault_addr,
+                    );
+                    let interrupted_pc = from_el0_direct.then_some(elr);
+                    match deliver_synchronous_fault_to_owner(
                         engine,
                         dispatcher,
-                        &kernel,
-                        reporter,
-                        &refused_by_runner,
-                        128 + signum,
-                        syscalls_dispatched,
-                        reply_census,
-                        Some(SoftFaultTermination {
-                            signum,
-                            si_code,
-                            fault_addr,
-                            elr,
-                            syndrome,
-                        }),
-                    ));
+                        &pre_ctx,
+                        pre_ctx.thread().registry_id(),
+                        signum,
+                        si_code,
+                        fault_addr,
+                        interrupted_pc,
+                    )
+                    .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
+                    {
+                        SynchronousFaultDelivery::Injected => continue,
+                        SynchronousFaultDelivery::Terminate(term_signum) => {
+                            return Ok(finish_single_process_summary(
+                                engine,
+                                dispatcher,
+                                &kernel,
+                                reporter,
+                                &refused_by_runner,
+                                128 + term_signum,
+                                syscalls_dispatched,
+                                reply_census,
+                                Some(SoftFaultTermination {
+                                    signum: term_signum,
+                                    si_code,
+                                    fault_addr,
+                                    elr,
+                                    syndrome,
+                                }),
+                            ));
+                        }
+                        SynchronousFaultDelivery::DeliveryFault => {
+                            return Ok(finish_single_process_summary(
+                                engine,
+                                dispatcher,
+                                &kernel,
+                                reporter,
+                                &refused_by_runner,
+                                128 + carrick_abi::LINUX_SIGSEGV,
+                                syscalls_dispatched,
+                                reply_census,
+                                Some(SoftFaultTermination {
+                                    signum: carrick_abi::LINUX_SIGSEGV,
+                                    si_code,
+                                    fault_addr,
+                                    elr,
+                                    syndrome,
+                                }),
+                            ));
+                        }
+                    }
                 }
                 return Err(format!("engine next_syscall failed: {err}"));
             }

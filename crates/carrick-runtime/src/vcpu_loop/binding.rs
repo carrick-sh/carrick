@@ -5441,50 +5441,37 @@ where
             }
         }
         if let Some(thread) = self.state.kernel_thread.as_ref()
-            && let Some((signal, code, address, default)) =
-                thread.control_slot().synchronous_fault()
+            && let carrick_kernel::dispatch::carrier_loop::PendingNativeFault::DefaultTermination {
+                signum,
+                si_code,
+                si_addr,
+            } = carrick_kernel::dispatch::carrier_loop::settle_pending_native_synchronous_fault(
+                thread.control_slot(),
+                engine,
+            )?
         {
-            let default = if default {
-                true
-            } else {
-                match engine.enter_native_fault_signal() {
-                    Ok(carrick_hal::NativeFaultSignalEntry::Entered) => false,
-                    Ok(carrick_hal::NativeFaultSignalEntry::NoVenue) => {
-                        thread.control_slot().synchronous_fault_default();
-                        true
-                    }
-                    Err(error) => {
-                        thread.control_slot().clear_synchronous_fault();
-                        return Err(error.into());
-                    }
-                }
-            };
-            if default {
-                let context = self
-                    .kernel
-                    .dispatcher
-                    .capture_kernel_context(self.state.linux_tid)
-                    .map_err(|error| {
-                        RuntimeError::Configuration(format!(
-                            "capture native fault context: {error}"
-                        ))
-                    })?;
-                if let Some(outcome) = super::signal::deliver_fault_signal(
-                    &self.kernel,
-                    &context,
-                    engine,
-                    self.state.this_tid,
-                    self.state.fatal_image_generation,
-                    super::signal::FaultSignal {
-                        signum: signal.number(),
-                        si_code: code,
-                        si_addr: address,
-                        interrupted_pc: None,
-                    },
-                    self.traps,
-                )? {
-                    return Ok(self.enter_terminal_with_outcome(engine, outcome));
-                }
+            let context = self
+                .kernel
+                .dispatcher
+                .capture_kernel_context(self.state.linux_tid)
+                .map_err(|error| {
+                    RuntimeError::Configuration(format!("capture native fault context: {error}"))
+                })?;
+            if let Some(outcome) = super::signal::deliver_fault_signal(
+                &self.kernel,
+                &context,
+                engine,
+                self.state.this_tid,
+                self.state.fatal_image_generation,
+                super::signal::FaultSignal {
+                    signum,
+                    si_code,
+                    si_addr,
+                    interrupted_pc: None,
+                },
+                self.traps,
+            )? {
+                return Ok(self.enter_terminal_with_outcome(engine, outcome));
             }
         }
         self.state
@@ -5782,16 +5769,6 @@ where
                     } else {
                         (signum, si_code)
                     };
-                // Raw hardware/host faults can decode as MAPERR even when
-                // Carrick tracks a live VMA denying the access. Upgrade from the
-                // shared protection metadata (LTP mmap05 / roprotect probe).
-                let si_code = if owner_file_fault.is_none() {
-                    carrick_kernel::kernel::objects::signal::upgrade_protection_si_code(
-                        &*engine, signum, si_code, si_addr,
-                    )
-                } else {
-                    si_code
-                };
                 let interrupted_pc = from_el0_direct.then_some(elr);
                 let faulting_tid = self.state.linux_tid;
                 let requires_mm_mutation =
@@ -5849,11 +5826,22 @@ where
                 // stage-1 walk and the frame-grant mailbox census are read
                 // here, off the resolved-fault hot path, with no allocation
                 // or lock. `carrick eventring` decodes it from a core.
+                let (classified_signum, classified_si_code) = if owner_file_fault.is_none() {
+                    carrick_kernel::dispatch::carrier_loop::classify_synchronous_fault(
+                        &*engine,
+                        &self.kernel.dispatcher,
+                        signum,
+                        si_code,
+                        si_addr,
+                    )
+                } else {
+                    (signum, si_code)
+                };
                 let fault_record = carrick_kernel::event_ring::FaultSignalRecord {
                     tid: faulting_tid.raw(),
                     mm_key: self.state.zone_mm,
-                    signum,
-                    si_code,
+                    signum: classified_signum,
+                    si_code: classified_si_code,
                     fault_address: si_addr,
                     esr: syndrome,
                     pc: elr,
@@ -5895,9 +5883,6 @@ where
                 // this directly (fault_addr = CR2). The backend restores the
                 // interrupted user context before surfacing the fault, so the
                 // live PC is the faulting instruction.
-                let si_code = carrick_kernel::kernel::objects::signal::upgrade_protection_si_code(
-                    &*engine, signum, si_code, fault_addr,
-                );
                 let fault_pc = engine.current_pc()?;
                 let interrupted_pc = Some(fault_pc);
                 let faulting_tid = self.state.linux_tid;
@@ -5945,11 +5930,19 @@ where
                     })?;
                 // Same post-mortem record as the aarch64 arm; the ISA-neutral
                 // triple carries no syndrome and no decodable access.
+                let (classified_signum, classified_si_code) =
+                    carrick_kernel::dispatch::carrier_loop::classify_synchronous_fault(
+                        &*engine,
+                        &self.kernel.dispatcher,
+                        signum,
+                        si_code,
+                        fault_addr,
+                    );
                 let fault_record = carrick_kernel::event_ring::FaultSignalRecord {
                     tid: faulting_tid.raw(),
                     mm_key: self.state.zone_mm,
-                    signum,
-                    si_code,
+                    signum: classified_signum,
+                    si_code: classified_si_code,
                     fault_address: fault_addr,
                     esr: 0,
                     pc: fault_pc,

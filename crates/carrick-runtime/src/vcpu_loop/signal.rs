@@ -89,7 +89,7 @@ impl From<carrick_kernel::kernel::objects::PtraceSynchronousFault> for FaultSign
 /// Apply Linux's synchronous-fault signal rules to any syscall trap adapter.
 /// Backend-specific code resolves paging first, then calls this helper with the
 /// final signal triple and decides how to terminate its host process.
-pub(crate) fn inject_fault_signal<T: SyscallTrap>(
+pub(crate) fn inject_fault_signal<T: SyscallTrap + carrick_guest_mem::CurrentMmMemory>(
     trap: &mut T,
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
@@ -98,29 +98,36 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap>(
 ) -> Result<FaultSignalDisposition, RuntimeError> {
     // This is a completed owner verdict, not another fault admission. In
     // particular it must not generate a second ptrace stop or reclassify VMA.
-    let control = context.thread().control_slot();
-    if control.native_signal_owner()
-        && let Some((signal, code, address, true)) = control.synchronous_fault()
+    if let Some((signum, si_code, si_addr)) =
+        carrick_kernel::dispatch::carrier_loop::take_settled_native_fault_verdict(
+            context.thread().control_slot(),
+        )
     {
-        fault.signum = signal.number();
-        fault.si_code = code;
-        fault.si_addr = address;
-        control.clear_synchronous_fault();
-        return Ok(FaultSignalDisposition::Terminate(signal.number()));
+        fault.signum = signum;
+        fault.si_code = si_code;
+        fault.si_addr = si_addr;
+        return Ok(FaultSignalDisposition::Terminate(signum));
     }
     // This is the single synchronous-signal admission point, including a
-    // ptrace-resumed fault. Classify before ptrace, disposition and injection
-    // so none of those exits can bypass the file BUS range.
+    // ptrace-resumed fault. Classify through the shared neutral classifier
+    // before ptrace, disposition and injection so protection upgrades and the
+    // file BUS range cannot drift across carriers or exits.
     // The frame lands on the guest (or alternate) stack, which EL1 may have
     // just copied for COW.
     settle_guest_cow_of(context.shared().mm().id());
     let incoming = fault.signum;
+    let (classified_signum, classified_si_code) =
+        carrick_kernel::dispatch::carrier_loop::classify_synchronous_fault(
+            &*trap,
+            dispatcher,
+            fault.signum,
+            fault.si_code,
+            fault.si_addr,
+        );
     let bus = incoming == crate::linux_abi::LINUX_SIGSEGV
-        && dispatcher.mmap_fault_is_sigbus(fault.si_addr);
-    if bus {
-        fault.signum = crate::linux_abi::LINUX_SIGBUS;
-        fault.si_code = 2; // BUS_ADRERR
-    }
+        && classified_signum == crate::linux_abi::LINUX_SIGBUS;
+    fault.signum = classified_signum;
+    fault.si_code = classified_si_code;
     crate::probes::hvpatch_fault_delivery(
         fault.si_addr,
         incoming,
@@ -143,64 +150,23 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap>(
         return Ok(FaultSignalDisposition::Stopped);
     }
     carrick_kernel::exec_helpers::stop_for_debug_signal(fault.signum);
-    if !super::carrier_signal_selection_permitted(
-        context.thread().control_slot().native_signal_owner(),
+    match carrick_kernel::dispatch::carrier_loop::deliver_synchronous_fault_to_owner(
+        trap,
+        dispatcher,
+        context,
+        this_tid,
+        fault.signum,
+        fault.si_code,
+        fault.si_addr,
+        fault.interrupted_pc,
     ) {
-        let control = context.thread().control_slot();
-        let signal =
-            carrick_personality_linux::signal::policy::Signal::from_number(fault.signum)
-                .ok_or_else(|| RuntimeError::Configuration("invalid native fault signal".into()))?;
-        control.publish_synchronous_fault(signal, fault.si_code, fault.si_addr);
-        return match trap.enter_native_fault_signal() {
-            Ok(carrick_hal::NativeFaultSignalEntry::Entered) => {
-                Ok(FaultSignalDisposition::Injected)
-            }
-            Ok(carrick_hal::NativeFaultSignalEntry::NoVenue) => {
-                control.clear_synchronous_fault();
-                Ok(FaultSignalDisposition::Terminate(fault.signum))
-            }
-            Err(error) => {
-                control.clear_synchronous_fault();
-                Err(error.into())
-            }
-        };
-    }
-
-    let action = dispatcher.registered_signal_handler(context, fault.signum);
-    if dispatcher.signal_blocked(context, this_tid, fault.signum) || action.is_none() {
-        return Ok(FaultSignalDisposition::Terminate(fault.signum));
-    }
-    // INVARIANT: the `action.is_none()` arm above returned, so this is `Some`.
-    #[allow(clippy::unwrap_used)]
-    let action = action.unwrap();
-    let sa_flags = carrick_abi::LinuxSaFlags::from_bits_truncate(action.sa_flags);
-    let restorer = if sa_flags.contains(carrick_abi::LinuxSaFlags::RESTORER) {
-        action.sa_restorer
-    } else {
-        0
-    };
-    let altstack = if sa_flags.contains(carrick_abi::LinuxSaFlags::ONSTACK) {
-        dispatcher.signal_altstack(context, this_tid)
-    } else {
-        None
-    };
-    let saved_sigmask = dispatcher
-        .enter_signal_handler(context, this_tid, fault.signum, action)
-        .raw();
-    match trap.inject_signal(carrick_hal::SignalInjection {
-        signum: fault.signum,
-        handler: action.sa_handler,
-        sa_restorer: restorer,
-        pending_syscall_retval: None,
-        interrupted_pc: fault.interrupted_pc,
-        altstack,
-        saved_sigmask,
-        fault_siginfo: Some((fault.si_code, fault.si_addr)),
-        queued_siginfo: None,
-        restart_syscall: false,
-    }) {
-        Ok(()) => Ok(FaultSignalDisposition::Injected),
-        Err(TrapError::SignalDeliveryFault) => {
+        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Injected) => {
+            Ok(FaultSignalDisposition::Injected)
+        }
+        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::Terminate(signum)) => {
+            Ok(FaultSignalDisposition::Terminate(signum))
+        }
+        Ok(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDelivery::DeliveryFault) => {
             crate::probes::hvpatch_fault_signal_frame_failure(
                 fault.si_addr,
                 fault.signum,
@@ -208,7 +174,16 @@ pub(crate) fn inject_fault_signal<T: SyscallTrap>(
             );
             Ok(FaultSignalDisposition::Terminate(11))
         }
-        Err(error) => Err(error.into()),
+        Err(
+            carrick_kernel::dispatch::carrier_loop::SynchronousFaultDeliveryError::InvalidNativeSignal(
+                _,
+            ),
+        ) => Err(RuntimeError::Configuration(
+            "invalid native fault signal".into(),
+        )),
+        Err(carrick_kernel::dispatch::carrier_loop::SynchronousFaultDeliveryError::Trap(error)) => {
+            Err(error.into())
+        }
     }
 }
 
@@ -1793,7 +1768,37 @@ mod tests {
         delivered_handler: u64,
         delivered_interrupted_pc: Option<u64>,
         delivered_fault_siginfo: Option<(i32, u64)>,
+        protections: carrick_guest_mem::protections::MemoryProtections,
     }
+
+    impl carrick_guest_mem::GuestMemory for NoopTrap {
+        fn protections(&self) -> Option<carrick_guest_mem::LegacyProtectionRead<'_>> {
+            Some(carrick_guest_mem::LegacyProtectionRead::borrowed(
+                &self.protections,
+            ))
+        }
+
+        fn read_bytes_raw(
+            &self,
+            address: u64,
+            length: usize,
+        ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+            Err(carrick_guest_mem::MemoryError::OutOfBounds { address, length })
+        }
+
+        fn write_bytes_raw(
+            &mut self,
+            address: u64,
+            data: &[u8],
+        ) -> Result<(), carrick_guest_mem::MemoryError> {
+            Err(carrick_guest_mem::MemoryError::OutOfBounds {
+                address,
+                length: data.len(),
+            })
+        }
+    }
+
+    impl carrick_guest_mem::CurrentMmMemory for NoopTrap {}
 
     impl crate::trap::SyscallTrap for NoopTrap {
         fn next_syscall(&mut self) -> Result<Option<crate::trap::RawSyscall>, TrapError> {
@@ -2242,6 +2247,41 @@ mod tests {
             crate::linux_abi::LINUX_SIGBUS,
             "SIGBUS reclassification still precedes the native signal table guard"
         );
+    }
+
+    #[test]
+    fn synchronous_injection_upgrades_protected_maperr_to_accerr_via_shared_classifier() {
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.exact_signal_context_for_test();
+        let tid = ThreadId::main_from_host_pid();
+        let signal =
+            carrick_kernel::kernel::LinuxSignal::for_signal_number(crate::linux_abi::LINUX_SIGSEGV)
+                .expect("SIGSEGV");
+        let mut caught = carrick_abi::LinuxSigaction::empty();
+        caught.sa_handler = 0x7000;
+        caught.sa_flags = carrick_abi::LINUX_SA_SIGINFO;
+        context.signal_authority().install_action(signal, caught);
+
+        let protected_va = 0x2100_0000_0000;
+        let protections = carrick_guest_mem::protections::MemoryProtections::default();
+        protections.set_no_access(protected_va, 4096, true);
+        let mut trap = NoopTrap {
+            protections,
+            ..NoopTrap::default()
+        };
+        let mut fault = FaultSignal {
+            signum: crate::linux_abi::LINUX_SIGSEGV,
+            si_code: 1, // SEGV_MAPERR
+            si_addr: protected_va,
+            interrupted_pc: Some(0x4000_1234),
+        };
+        assert!(matches!(
+            inject_fault_signal(&mut trap, &dispatcher, &context, tid, &mut fault),
+            Ok(FaultSignalDisposition::Injected)
+        ));
+        assert_eq!(fault.signum, crate::linux_abi::LINUX_SIGSEGV);
+        assert_eq!(fault.si_code, 2, "PROT_NONE must upgrade MAPERR to ACCERR");
+        assert_eq!(trap.delivered_fault_siginfo, Some((2, protected_va)));
     }
 
     #[test]
