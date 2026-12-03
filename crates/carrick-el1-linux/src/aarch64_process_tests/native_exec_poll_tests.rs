@@ -474,7 +474,7 @@ fn run_arm_fork_exec_child_socket_poll(become_ready: bool) {
         queue.notify_object(fixture.slot, &mut effects).unwrap();
     }
     let selected = activate_target(source, &fixture.task, &child_binding);
-    assert_eq!(selected.record, child_binding.record.id);
+    assert_eq!(selected.0, child_binding.record.id);
     {
         // SAFETY: this lane owns the selected child record.
         let saved = unsafe { runtime.record_binding(child_binding.record) }

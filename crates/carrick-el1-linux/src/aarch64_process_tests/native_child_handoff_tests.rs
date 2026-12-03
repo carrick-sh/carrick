@@ -2763,10 +2763,10 @@ fn forked_child_futex_wake_places_a_waiter_pinned_to_a_stopped_vcpu_on_it() {
     fixture.zone.install_space(other, child_mm).unwrap();
     let selected = fixture
         .zone
-        .switch_in_full(other, &carrick_sched_core::OwedPasses::new())
+        .switch_in(other, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record, waiter);
-    assert_eq!(selected.result, Some(0));
+    assert_eq!(selected.record(), waiter);
+    assert_eq!(fixture.zone.commit_switch_in(other, selected), Some(0));
 }
 
 /// #1961 second review, P0-1 and P0-2, two live threads: a ring-owned fork
@@ -2893,8 +2893,8 @@ fn forked_child_futex_wake_hands_a_waiter_no_driven_vcpu_may_run_to_the_host() {
         .zone
         .switch_in_full(other, &carrick_sched_core::OwedPasses::new())
         .expect("held waiter runs on returning CPU 1");
-    assert_eq!(switched.record, waiter);
-    assert_eq!(switched.result, Some(0));
+    assert_eq!(switched.record(), waiter);
+    assert_eq!(fixture.zone.commit_switch_in(other, switched), Some(0));
     assert_eq!(fixture.zone.slot(fixture.slot).queued(), 0);
     assert_eq!(fixture.zone.slot(other).queued(), 0);
 }

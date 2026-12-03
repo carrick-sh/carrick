@@ -2431,7 +2431,7 @@ fn x4_shared_wait_records() {
     let switched = zone
         .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(switched.record, record);
+    assert_eq!(switched.record(), record);
     assert_eq!(zone.slot(slot).current(), Some(record));
 
     // One-winner: take_object_operation

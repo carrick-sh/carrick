@@ -71,9 +71,8 @@ fn retained_signal_copy(input_wait: bool, check_stale: bool) {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     run_as(fixture, 42, 12, 102, peer_control);
@@ -106,9 +105,8 @@ fn retained_signal_copy(input_wait: bool, check_stale: bool) {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -392,9 +390,8 @@ fn retained_signal_copy(input_wait: bool, check_stale: bool) {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         member.id
     );
     run_as_leader(fixture);
@@ -523,9 +520,8 @@ fn run_arm_signal_user_return_wait_witness(mode: SignalFrameWaitMode) {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -1060,9 +1056,8 @@ fn signal_stack_real_fault_forces_sigsegv_with_oracle_si_code_128() {
         assert_eq!(
             fixture
                 .zone
-                .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+                .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             owner_record
         );
         run_as_leader(fixture);
@@ -1408,9 +1403,8 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -1542,9 +1536,8 @@ fn two_threads_concurrent_mmap_munmap_delivers_thousand_signals_without_sigsegv(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(sibling_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(sibling_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     let sibling_source = BornInZoneSource {
@@ -2055,9 +2048,8 @@ fn arm_checkpoint_delivers_usr1(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -2252,9 +2244,8 @@ fn new_live_position_fixture() -> LivePositionFixture {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);

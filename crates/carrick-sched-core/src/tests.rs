@@ -1359,9 +1359,9 @@ fn el1_wake_places_a_floating_thread_on_an_idle_slot() {
     assert_eq!(zone.counters.el1_cross_wakes.load(Ordering::Relaxed), 1);
     // The idle slot runs it.
     let switched = zone.switch_in_full(OTHER, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.record, a);
-    assert_eq!(switched.result, Some(0));
+    assert_eq!(switched.record(), a);
     assert!(!switched.home);
+    assert_eq!(zone.commit_switch_in(OTHER, switched), Some(0));
     assert_eq!(zone.record(a).last_slot(), Some(OTHER));
 
     // Parked in WFI: the waker must send the SGI.
@@ -1419,6 +1419,7 @@ fn a_home_record_runs_only_on_its_home_slot() {
     assert_eq!(effects.sgi_slots().collect::<Vec<_>>(), [OTHER]);
     let switched = zone.switch_in_full(OTHER, &OwedPasses::new()).unwrap();
     assert!(switched.home);
+    let _ = zone.commit_switch_in(OTHER, switched);
     assert_eq!(
         zone.slot(OTHER).current(),
         Some(home),
@@ -1454,8 +1455,9 @@ fn a_home_record_runs_only_on_its_home_slot() {
         "never run on the waker"
     );
     let switched = zone.switch_in_full(OTHER, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.record, home);
+    assert_eq!(switched.record(), home);
     assert!(switched.home);
+    let _ = zone.commit_switch_in(OTHER, switched);
 }
 
 fn park_pinned(zone: &ZoneTables, tid: u64, uaddr: u64, affinity: u64) -> (RecordId, u32) {
@@ -1530,12 +1532,7 @@ fn el1_honours_affinity_for_floating_threads() {
     assert_eq!(woken, [unrunnable]);
     assert_handed_to_host(&zone, unrunnable, seq, effects);
     // CPU 1's slot returns and idles: it takes the next pinned thread.
-    assert_eq!(
-        zone.switch_in_full(OTHER, &OwedPasses::new())
-            .unwrap()
-            .record,
-        pinned
-    );
+    assert_eq!(zone.switch_in(OTHER, &OwedPasses::new()).unwrap(), pinned);
     zone.clear_current(OTHER);
     zone.enter_guest(OTHER);
     assert!(!zone.enter_idle(OTHER, false, &OwedPasses::new()));
@@ -1919,8 +1916,8 @@ fn the_slot_timer_ends_a_timed_park_once() {
         Ok(false)
     );
     let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.result, Some(0xdead_beef));
     assert!(switched.home);
+    assert_eq!(zone.commit_switch_in(SLOT, switched), Some(0xdead_beef));
     // Woken before the deadline: the timer finds the park over.
     let b = el1_park(&zone, SLOT, 1, 0x1000, 500);
     assert_eq!(b, a, "the loaded thread parks into its record again");
@@ -1982,7 +1979,10 @@ fn arbitrary_non_linux_caller_result_propagates_on_timer_expiration() {
     let switched = zone
         .switch_in_full(SLOT, &OwedPasses::new())
         .expect("switched in");
-    assert_eq!(switched.result, Some(arbitrary_result));
+    assert_eq!(
+        zone.commit_switch_in(SLOT, switched),
+        Some(arbitrary_result)
+    );
 }
 
 /// Preemption: the running thread (the host-loaded one, so a fresh home
@@ -2000,7 +2000,8 @@ fn a_preempted_thread_resumes_without_a_result() {
     // Tick: preempt the host-loaded thread, switch B in.
     let a = zone.current_or_new(SLOT, identity(1)).unwrap();
     let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.record, b);
+    assert_eq!(switched.record(), b);
+    let _ = zone.commit_switch_in(SLOT, switched);
     assert!(
         zone.requeue_preempted(SLOT, a, &OwedPasses::new())
             .is_queued()
@@ -2011,8 +2012,8 @@ fn a_preempted_thread_resumes_without_a_result() {
     let prev = zone.current_or_new(SLOT, identity(2)).unwrap();
     assert_eq!(prev, b);
     let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.record, a);
-    assert_eq!(switched.result, None);
+    assert_eq!(switched.record(), a);
+    assert_eq!(switched.result(), None);
     assert!(switched.home);
     assert!(
         zone.requeue_preempted(SLOT, b, &OwedPasses::new())
@@ -2184,7 +2185,8 @@ fn run_queue_is_unbounded_fifo_and_survives_removal_from_the_middle() {
     enter(&zone, OTHER, 1);
     assert!(!zone.enter_idle(OTHER, false, &OwedPasses::new()));
     let stolen = zone.steal(OTHER, &OwedPasses::new()).unwrap();
-    assert_eq!(stolen.record, parked[0]);
+    assert_eq!(stolen.record(), parked[0]);
+    let _ = zone.commit_switch_in(OTHER, stolen);
     assert_eq!(zone.slot(SLOT).queued(), 39);
     for record in &parked[1..] {
         assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(*record));
@@ -2453,7 +2455,8 @@ fn an_idle_scan_takes_a_thread_its_peers_migration_left_queued() {
         "its own queue is empty"
     );
     let taken = zone.take_idle_work(OTHER, &OwedPasses::new()).unwrap();
-    assert_eq!(taken.record, stranded);
+    assert_eq!(taken.record(), stranded);
+    let _ = zone.commit_switch_in(OTHER, taken);
     assert_eq!(
         zone.record(stranded).claim(),
         Claim::OnCpu {
@@ -3998,7 +4001,9 @@ fn requested_running_records_survive_preemption_and_unswitch() {
                     .is_queued()
             );
         } else {
-            zone.unswitch(SLOT, record, &OwedPasses::new());
+            let _ = zone
+                .running_record(SLOT, record)
+                .is_some_and(|running| running.unswitch(&OwedPasses::new()));
         }
         assert_eq!(zone.slot(SLOT).current(), None);
         assert_eq!(zone.slot(SLOT).queued(), 1);
@@ -4066,9 +4071,10 @@ mod ipc_wait {
         let record = object_park(&zone, key, 17);
         assert_eq!(notify(&zone, key).0.queued, 1);
         let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-        assert_eq!(switched.record, record);
+        assert_eq!(switched.record(), record);
         assert_eq!(
-            switched.result, None,
+            switched.result(),
+            None,
             "readiness is not a completed zero-byte read"
         );
         assert_eq!(zone.record(record).handback(), Some(Handback::Resumed));
@@ -4282,12 +4288,12 @@ mod ipc_wait {
             assert_eq!(zone.counters.host_wakes.load(Ordering::Relaxed), 0);
             for _ in 0..n {
                 let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-                assert_eq!(switched.result, None);
-                let rec = zone.record(switched.record);
+                assert_eq!(switched.result(), None);
+                let rec = zone.record(switched.record());
                 // SAFETY: this slot owns this OnCpu record.
                 assert!(unsafe { rec.take_object_operation() }.is_some());
                 assert_eq!(
-                    zone.release_current(SLOT, switched.record, &HostWait, &OwedPasses::new()),
+                    zone.release_current(SLOT, switched.record(), &HostWait, &OwedPasses::new()),
                     CurrentRelease::Released
                 );
             }
@@ -4449,7 +4455,7 @@ mod ipc_wait {
         zone.clear_current(SLOT);
         assert_eq!(notify(&zone, key).0.queued, 1);
         let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-        assert_eq!(switched.record, record);
+        assert_eq!(switched.record(), record);
         assert!(switched.home);
         zone.leave_guest(SLOT, &HostWait, &OwedPasses::new());
         assert_eq!(zone.slot(SLOT).current(), Some(record));
@@ -4711,12 +4717,8 @@ fn contended_timer_expiry_rearms_without_consuming_the_park() {
         ),
         None
     );
-    assert_eq!(
-        zone.switch_in_full(SLOT, &OwedPasses::new())
-            .unwrap()
-            .result,
-        Some(123)
-    );
+    let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+    assert_eq!(zone.commit_switch_in(SLOT, selected), Some(123));
 }
 
 /// A parent no guest slot may run (the waker's slot runs another address
@@ -4975,7 +4977,7 @@ fn switched_affinity_change_prompts_only_the_exact_excluded_owner() {
         zone.requeue_preempted(SLOT, record, &OwedPasses::new())
             .is_queued()
     );
-    zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
+    zone.switch_in(SLOT, &OwedPasses::new()).unwrap();
     let reference = zone.record_ref(record);
     zone.record(record).set_affinity(1);
     let mut effects = WakeEffects::default();
@@ -4985,7 +4987,9 @@ fn switched_affinity_change_prompts_only_the_exact_excluded_owner() {
     let mut effects = WakeEffects::default();
     zone.affinity_change_effects(reference, &mut effects);
     assert_eq!(effects, WakeEffects::default());
-    zone.unswitch(SLOT, record, &OwedPasses::new());
+    let _ = zone
+        .running_record(SLOT, record)
+        .is_some_and(|running| running.unswitch(&OwedPasses::new()));
     zone.record(record).set_affinity(1);
     zone.affinity_change_effects(reference, &mut effects);
     assert_eq!(effects, WakeEffects::default());
@@ -5246,8 +5250,12 @@ fn interrupt_parked_futex_wakes_single_entry_user_return_with_eintr() {
     let selected = zone
         .switch_in_full(SLOT, &OwedPasses::new())
         .expect("interrupted futex waiter must become runnable");
-    assert_eq!(selected.record, record);
-    assert_eq!(selected.result.map(|value| value as i64), Some(-4));
+    assert_eq!(selected.record(), record);
+    assert_eq!(
+        zone.commit_switch_in(SLOT, selected)
+            .map(|value| value as i64),
+        Some(-4)
+    );
 }
 
 #[test]
@@ -5264,8 +5272,11 @@ fn interrupt_parked_futex_preserves_a_resumed_waiters_new_timer() {
             // A queue consumer may run as soon as publication exposes it.
             // Exercise an actual switch and timed re-park at that boundary.
             if let Some(selected) = consumer.switch_in_full(SLOT, &OwedPasses::new()) {
-                assert_eq!(selected.record, record);
-                assert_eq!(selected.result, Some((-4i64) as u64));
+                assert_eq!(selected.record(), record);
+                assert_eq!(
+                    consumer.commit_switch_in(SLOT, selected),
+                    Some((-4i64) as u64)
+                );
                 assert_eq!(el1_park(&consumer, SLOT, 41, 0x8000, 900), record);
                 consumed.store(true, Ordering::Release);
             }
@@ -5281,8 +5292,8 @@ fn interrupt_parked_futex_preserves_a_resumed_waiters_new_timer() {
     ));
     if !reparked.load(Ordering::Acquire) {
         let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-        assert_eq!(selected.record, record);
-        assert_eq!(selected.result, Some((-4i64) as u64));
+        assert_eq!(selected.record(), record);
+        assert_eq!(zone.commit_switch_in(SLOT, selected), Some((-4i64) as u64));
         assert_eq!(el1_park(&zone, SLOT, 41, 0x8000, 900), record);
     }
     assert_eq!(zone.timer_deadline(SLOT), Some(900));
@@ -5300,8 +5311,8 @@ fn interrupt_parked_futex_preserves_a_resumed_waiters_new_timer() {
         Ok(true)
     );
     let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(selected.record, record);
-    assert_eq!(selected.result, Some(0xbeef));
+    assert_eq!(selected.record(), record);
+    assert_eq!(zone.commit_switch_in(SLOT, selected), Some(0xbeef));
 }
 
 #[test]
@@ -5327,12 +5338,7 @@ fn interrupt_parked_futex_rechecks_claim_after_futex_enrollment() {
         zone.requeue_preempted(SLOT, record, &OwedPasses::new())
             .is_queued()
     );
-    assert_eq!(
-        zone.switch_in_full(SLOT, &OwedPasses::new())
-            .unwrap()
-            .record,
-        record
-    );
+    assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()).unwrap(), record);
     let guard = zone.short_lock(ZoneTables::bucket_of(MM, 0x7000), &ShortLockSpin);
     let seq = zone.next_seq(record);
     zone.enqueue(&guard, record, seq, MM, 0x7000, u32::MAX, 0)
@@ -5371,8 +5377,12 @@ fn interrupt_parked_futex_rechecks_claim_after_futex_enrollment() {
     );
     assert_eq!(zone.record(record).entry_count(), 0);
     let selected = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(selected.record, record);
-    assert_eq!(selected.result.map(|value| value as i64), Some(-4));
+    assert_eq!(selected.record(), record);
+    assert_eq!(
+        zone.commit_switch_in(SLOT, selected)
+            .map(|value| value as i64),
+        Some(-4)
+    );
 }
 
 /// A native process's freshly allocated thread birth (generation 0 with a
@@ -5535,8 +5545,8 @@ fn requeue_checkpoint_head_clears_woken_handback_and_preserves_head_order() {
     assert_eq!(wake(&zone, 0x2000, 1, Waker::El1 { slot: SLOT }), [peer]);
 
     let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(switched.record, first);
-    assert_eq!(switched.result, Some(0));
+    assert_eq!(switched.record(), first);
+    assert_eq!(zone.commit_switch_in(SLOT, switched), Some(0));
 
     assert!(
         zone.requeue_checkpoint_head(SLOT, first, &OwedPasses::new())
@@ -5547,8 +5557,8 @@ fn requeue_checkpoint_head_clears_woken_handback_and_preserves_head_order() {
 
     // Next selection pops `first` ahead of `peer` with no stale wake result.
     let resumed = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
-    assert_eq!(resumed.record, first);
-    assert_eq!(resumed.result, None);
+    assert_eq!(resumed.record(), first);
+    assert_eq!(resumed.result(), None);
     assert_eq!(zone.runnable_head(SLOT), Some(peer));
 
     // `OnCpuRequested` preserves `host_wanted` across the head requeue while
@@ -7122,7 +7132,8 @@ fn two_slots_never_leave_a_queued_record_off_its_run_queue() {
                         continue;
                     };
                     zone.leave_idle(slot);
-                    let record = switched.record;
+                    let record = switched.record();
+                    let _ = zone.commit_switch_in(slot, switched);
                     let roll = next();
                     if roll % 2 == 0 {
                         let uaddr = ADDRESSES[(roll >> 8) as usize % ADDRESSES.len()];
@@ -7486,4 +7497,39 @@ fn dropped_switch_in_with_wake_panics() {
     assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [record]);
     let switched = zone.switch_in_full(SLOT, &OwedPasses::new()).unwrap();
     core::mem::drop(switched);
+}
+
+#[test]
+fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    enter(&zone, SLOT, 0);
+    let record = el1_park(&zone, SLOT, 11, 0x1000, 500);
+    let result = 0xe319_5b70_8c42_d6af;
+    assert_eq!(
+        zone.expire_timer(
+            SLOT,
+            500,
+            result,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &passes,
+            &mut WakeEffects::default()
+        ),
+        Ok(true)
+    );
+    let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+    let blocked = zone.running_record(SLOT, record).is_none();
+    assert!(zone.unswitch_refused(SLOT, switched, &passes));
+    assert!(
+        blocked,
+        "a pending wake must withhold plain unswitch authority"
+    );
+
+    let switched = zone.switch_in_full(SLOT, &passes).unwrap();
+    assert_eq!(zone.commit_switch_in(SLOT, switched), Some(result));
+    assert!(zone.running_record(SLOT, record).unwrap().unswitch(&passes));
+    let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
+    assert_eq!(zone.commit_switch_in(SLOT, resumed), None);
 }

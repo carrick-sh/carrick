@@ -71,9 +71,8 @@ fn terminal_close_with_retained_service_entry_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -916,11 +915,11 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
 
     let selected_child = fixture
         .zone
-        .switch_in_full(contender_slot, &carrick_sched_core::OwedPasses::new())
+        .switch_in(contender_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_ne!(selected_child.record, contender_record.id);
-    let child_record = fixture.zone.record_ref(selected_child.record);
-    let child_identity = fixture.zone.record(selected_child.record).identity();
+    assert_ne!(selected_child, contender_record.id);
+    let child_record = fixture.zone.record_ref(selected_child);
+    let child_identity = fixture.zone.record(selected_child).identity();
     let child_key = fixture
         .registry
         .state
@@ -960,7 +959,7 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
     contender_task.publish_visible_pid(child_ns_pid);
     contender_task.publish_root_generation(child_addr.generation);
     contender_task.publish_lifecycle(child_identity.lifecycle_page, child_identity.control_slot);
-    let child_words = unsafe { *fixture.zone.record(selected_child.record).ctx_mut() };
+    let child_words = unsafe { *fixture.zone.record(selected_child).ctx_mut() };
     {
         let mut service = fixture.service();
         service.waker_slot = contender_slot;
@@ -995,9 +994,9 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
     // Select the contender before the carrier takes the child's notice.
     let selected_contender = fixture
         .zone
-        .switch_in_full(contender_slot, &carrick_sched_core::OwedPasses::new())
+        .switch_in(contender_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected_contender.record, contender_record.id);
+    assert_eq!(selected_contender, contender_record.id);
     let contender_identity = fixture.zone.record(contender_record.id).identity();
     fixture
         .zone
@@ -1162,9 +1161,8 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
         assert_eq!(
             fixture
                 .zone
-                .switch_in_full(woken_slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+                .switch_in(woken_slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             fixture.record.id
         );
         let leader_saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -1524,9 +1522,8 @@ fn terminal_close_with_retained_adapter_service_entry_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -1678,9 +1675,8 @@ fn terminal_close_with_retained_adapter_service_entry_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(leader_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(leader_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     let leader_saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -1838,9 +1834,8 @@ fn terminal_close_with_retained_service_propagates_lifecycle_run_failure_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -2111,9 +2106,8 @@ fn terminal_close_with_foreign_service_control_quarantines_at_member_guard_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -2315,9 +2309,8 @@ fn closing_process_retires_object_parked_member_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -2383,9 +2376,8 @@ fn closing_process_retires_object_parked_member_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(leader_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(leader_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     let leader_saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -2588,9 +2580,8 @@ fn closing_before_object_park_retires_member_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -2654,9 +2645,8 @@ fn closing_before_object_park_retires_member_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(leader_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(leader_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         fixture.record.id
     );
     let leader_saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -2803,9 +2793,8 @@ fn exit_group_ends_member_sleeping_on_its_signal_channel_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -3206,9 +3195,8 @@ fn fatal_cancellation_during_signal_frame_supply_clears_retained_delivery_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(resume_slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     // SAFETY: switch_in_full selected this exact record just above.
@@ -3467,9 +3455,8 @@ fn carrier_work_bridge_adopts_the_installed_ipc_operation_for<
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         sibling.record.id
     );
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }

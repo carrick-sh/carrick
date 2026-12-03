@@ -1392,7 +1392,7 @@ fn fork_exec_probe_copy_alignment(
     drop(queue);
     service.wake_effects(effects);
     let selected = activate_target(source, &fixture.task, &child_binding);
-    assert_eq!(selected.record, child_binding.record.id);
+    assert_eq!(selected.0, child_binding.record.id);
     // SAFETY: this fixture owns the selected child's exact record.
     let saved = unsafe { runtime.record_binding(child_binding.record) }
         .unwrap()
@@ -2685,9 +2685,8 @@ fn child_futex<'a>(
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         binding.record.id
     );
     let mut entry = runtime
@@ -3595,7 +3594,7 @@ fn child_futex<'a>(
                 carrick_sched_core::Claim::Parked { .. }
             ));
             let selected = activate_target(source, &fixture.task, &binding);
-            assert_eq!(selected.result, Some((-110_i64) as u64));
+            assert_eq!(selected.1, Some((-110_i64) as u64));
             return;
         }
     }
@@ -3683,7 +3682,7 @@ fn child_futex<'a>(
         );
         let selected = activate_target(source, &fixture.task, &binding);
         assert_eq!(
-            selected.result,
+            selected.1,
             Some(0),
             "native owner receives FUTEX_WAKE result"
         );

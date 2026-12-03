@@ -462,7 +462,9 @@ fn resume_unregistered(
                 // owner. Keep its exact token and queue it for host service.
                 let _ = {
                     let passes = carrick_sched_core::OwedPasses::new();
-                    let owed = zone.unswitch(slot, record, &passes);
+                    let owed = zone
+                        .running_record(slot, record)
+                        .is_some_and(|running| running.unswitch(&passes));
                     crate::sched::object_wait::deliver_owed_passes(zone, slot, passes);
                     owed
                 };

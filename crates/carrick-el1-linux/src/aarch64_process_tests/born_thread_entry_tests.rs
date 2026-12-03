@@ -3038,9 +3038,8 @@ fn adopt_host_sibling_on_slot(
         assert_eq!(
             fixture
                 .zone
-                .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+                .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             sib_record
         );
         let counters = carrick_el1_abi::Counters::new();
@@ -3191,9 +3190,8 @@ fn setup_arm_root_two_live_threads_and_peer() -> ArmRootTwoThreadHarness {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(SlotId::new(0), &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(SlotId::new(0), &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         root_record
     );
 

@@ -662,9 +662,9 @@ fn child_exit_releases_control_custody_before_retire_mm_reclaims_stock() {
     let selected = zone
         .switch_in_full(peer_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    let child_record = zone.record_ref(selected.record);
+    let child_record = zone.record_ref(selected.record());
     let state = unsafe { runtime.record_binding(child_record) }.unwrap();
-    let identity = zone.record(selected.record).identity();
+    let identity = zone.record(selected.record()).identity();
     zone.install_space(peer_slot, state.address.mm.raw().get())
         .unwrap();
     peer_task.set(
@@ -2231,9 +2231,9 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
     let selected = zone
         .switch_in_full(peer_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    let child_record = zone.record_ref(selected.record);
+    let child_record = zone.record_ref(selected.record());
     let state = unsafe { runtime.record_binding(child_record) }.unwrap();
-    let identity = zone.record(selected.record).identity();
+    let identity = zone.record(selected.record()).identity();
     zone.install_space(peer_slot, state.address.mm.raw().get())
         .unwrap();
     peer_task.set(

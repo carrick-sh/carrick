@@ -272,9 +272,8 @@ fn deferred_control_handback(registered: bool, checkpoint: bool) {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         record.id
     );
     assert!(matches!(
@@ -1096,7 +1095,7 @@ fn serial_host_adopted_fault_checkpoint_transfers_terminal_custody() {
                 .steal(slot, &carrick_sched_core::OwedPasses::new())
         });
     assert_eq!(
-        selected.map(|selected| selected.record),
+        selected.map(|selected| selected.record()),
         Some(record.id),
         "fault ACK must retain a native checkpoint: claim={:?} queues={:?}",
         fixture.zone.record(record.id).claim(),

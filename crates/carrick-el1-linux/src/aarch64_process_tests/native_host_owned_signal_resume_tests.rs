@@ -100,9 +100,8 @@ fn host_owned_signal_resume(pending_work: bool, inline_ack: bool, defer_race: bo
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     run_as(fixture, 42, 12, 102, peer_control);
@@ -135,9 +134,8 @@ fn host_owned_signal_resume(pending_work: bool, inline_ack: bool, defer_race: bo
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -372,9 +370,8 @@ fn host_owned_signal_resume(pending_work: bool, inline_ack: bool, defer_race: bo
         assert_eq!(
             fixture
                 .zone
-                .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-                .unwrap()
-                .record,
+                .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
             member.id
         );
         run_as_leader(fixture);
@@ -672,9 +669,8 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     run_as(fixture, 42, 12, 102, peer_control);
@@ -706,9 +702,8 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         owner_record
     );
     run_as_leader(fixture);
@@ -817,9 +812,8 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     assert_eq!(
         fixture
             .zone
-            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
-            .unwrap()
-            .record,
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
         peer.id
     );
     assert!(
@@ -834,10 +828,13 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     );
     let switched = fixture
         .zone
-        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(switched.record, owner_record);
-    assert_eq!(switched.result, Some(0));
+    assert_eq!(switched.record(), owner_record);
+    assert_eq!(
+        fixture.zone.commit_switch_in(fixture.slot, switched),
+        Some(0)
+    );
 
     // Simulate `owner_record` consuming 0 from futex_wait and entering a
     // subsequent `rt_sigsuspend` that completes with `-EINTR` (-4), hits an

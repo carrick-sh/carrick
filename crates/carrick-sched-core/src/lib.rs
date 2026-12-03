@@ -302,6 +302,10 @@ pub const IDLE_SPIN_NS: u64 = 20_000;
 
 const NIL: u32 = 0;
 
+/// The slot's current record has an unresolved consumed wake.
+const SWITCHED_WAKE: u32 = 1 << 31;
+const _: () = assert!(ZONE_RECORDS <= SWITCHED_WAKE as usize);
+
 /// A record index in `1..ZONE_RECORDS`.
 #[derive(
     ::core::clone::Clone,
@@ -1103,7 +1107,7 @@ mod record {
         /// written since (a cancel, a host request) is never overwritten.
         /// The `result` word was never cleared, so the next switch-in
         /// delivers the same result. True when a wake was handed back.
-        pub(super) fn return_consumed_wake(&self, consumed: super::ConsumedWake) -> bool {
+        pub(super) fn return_consumed_wake(&self, consumed: &super::ConsumedWake) -> bool {
             let Some(raw) = consumed.raw() else {
                 return false;
             };
@@ -1113,10 +1117,8 @@ mod record {
 
         /// Consume the wake [`Self::return_consumed_wake`] handed back, as
         /// the switch-in did, when the undo that handed it back failed.
-        pub(super) fn retake_consumed_wake(&self, consumed: super::ConsumedWake) {
-            if consumed.raw().is_some() {
-                let _ = self.write_owner_wake_raw(super::Handback::Resumed as u32, None);
-            }
+        pub(super) fn retake_consumed_wake(&self) {
+            let _ = self.write_owner_wake_raw(super::Handback::Resumed as u32, None);
         }
 
         #[cfg(all(test, feature = "loom"))]
@@ -1806,7 +1808,7 @@ pub enum TerminalPhase {
 #[repr(C, align(64))]
 #[cfg_attr(all(test, feature = "loom"), derive(Default))]
 pub struct ZoneSlot {
-    /// The record EL1 switched in (0: the thread the host loaded is running).
+    /// The record EL1 switched in and its `SWITCHED_WAKE` bit (0: host loaded).
     current: AtomicU32,
     /// Threads on the run queue: a FIFO linked through [`ZoneRecord`]'s
     /// `next`, unbounded (the records are the only capacity).
@@ -1877,7 +1879,7 @@ impl ZoneSlot {
 
     /// The record EL1 switched in, if any.
     pub fn current(&self) -> Option<RecordId> {
-        RecordId::from_raw(self.current.load(Ordering::Acquire))
+        RecordId::from_raw(self.current.load(Ordering::Acquire) & !SWITCHED_WAKE)
     }
 
     /// Threads EL1 woke onto this slot that have not run yet.
@@ -2581,56 +2583,153 @@ impl WakeEffects {
     }
 }
 
-/// A thread EL1 switched in on its slot ([`ZoneTables::switch_in`]).
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
+/// A selection whose wake must be committed or returned to the scheduler.
+///
+/// ```compile_fail,E0382
+/// use carrick_sched_core::SwitchedIn;
+/// fn duplicate(selection: SwitchedIn) {
+///     drop(selection);
+///     drop(selection);
+/// }
+/// ```
+///
+/// ```compile_fail,unused_must_use
+/// #![deny(unused_must_use)]
+/// use carrick_sched_core::{OwedPasses, SlotId, ZoneTables};
+/// fn ignore_selection(zone: &ZoneTables, slot: SlotId) {
+///     zone.switch_in_full(slot, &OwedPasses::new()).unwrap();
+/// }
+/// ```
+#[must_use = "commit the switch-in or return it to the scheduler"]
+#[derive(::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
 pub struct SwitchedIn {
-    pub record: RecordId,
-    /// The syscall result to load into x0 (a woken or timed-out wait), or
-    /// `None` for a preempted thread, which resumes with its registers as
-    /// they were.
-    pub result: Option<u64>,
+    // Split the optional result so the zone and slot fit in the original
+    // stack footprint, even with an arbitrary 64-bit syscall result.
+    result: u64,
+    zone: usize,
+    record: RecordId,
+    slot: SlotId,
+    has_result: bool,
     /// It is this slot's home record: the host-loaded thread runs again, as
-    /// the host believes, and keeps the record (`current`) for its next park;
-    /// the slot's executor releases it at the next exit.
+    /// the host believes, and keeps the record (`current`) for its next park.
     pub home: bool,
-    /// The wake handback this switch-in consumed. Only the scheduler reads
-    /// it: an undo of this switch-in ([`ZoneTables::unswitch_refused`],
-    /// [`object_wait::ObjectWaitGuard::park_retained_rechecked`]) hands it
-    /// back, so the record's next switch-in delivers `result` again (#3519).
     consumed: ConsumedWake,
 }
 
-/// A wake handback a switch-in consumed (#3401): the raw [`Handback`], or 0
-/// when it consumed none. Sealed: built only by the scheduler's switch-ins
-/// and read only by the undos that hand it back (#3519).
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
+impl SwitchedIn {
+    /// The selected record's identity, for inspecting its context.
+    pub fn record(&self) -> RecordId {
+        self.record
+    }
+
+    /// Whether the selection would apply a syscall result after admission.
+    pub fn has_result(&self) -> bool {
+        self.has_result
+    }
+
+    fn result(&self) -> Option<u64> {
+        self.has_result.then_some(self.result)
+    }
+
+    fn belongs_to<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &self,
+        zone: &ZoneTables<C>,
+        slot: SlotId,
+    ) -> bool {
+        self.zone == core::ptr::from_ref(zone).addr() && self.slot == slot
+    }
+
+    fn current_word(&self) -> u32 {
+        self.record.raw()
+            | if self.consumed.raw().is_some() {
+                SWITCHED_WAKE
+            } else {
+                0
+            }
+    }
+}
+
+/// A wake handback taken by the scheduler. Zero means there is no wake
+/// obligation. The one-byte representation keeps the selection compact.
 ///
-/// One byte, so [`SwitchedIn`] keeps its size: the EL1 stack budget counts
-/// every frame that carries one.
+/// ```compile_fail,E0382
+/// use carrick_sched_core::ConsumedWake;
+/// fn duplicate(wake: ConsumedWake) {
+///     drop(wake);
+///     drop(wake);
+/// }
+/// ```
+///
+/// ```compile_fail,unused_must_use
+/// #![deny(unused_must_use)]
+/// use carrick_sched_core::ConsumedWake;
+/// fn discard(make_wake: fn() -> ConsumedWake) {
+///     make_wake();
+/// }
+/// ```
+#[must_use = "settle the consumed wake"]
+#[derive(::core::fmt::Debug, ::core::cmp::Eq, ::core::cmp::PartialEq)]
 pub struct ConsumedWake(u8);
 
 impl ConsumedWake {
     const NONE: Self = Self(0);
 
-    /// Only a wake kind (`Woken`, `Timeout`, `Signal`) is ever consumed.
     const fn of(kind: Handback) -> Self {
         Self(kind as u32 as u8)
     }
 
-    fn raw(self) -> Option<u32> {
+    fn raw(&self) -> Option<u32> {
         (self.0 != 0).then_some(u32::from(self.0))
+    }
+
+    fn settle(&mut self) {
+        self.0 = 0;
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ConsumedWake {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "none"))]
+        if self.0 != 0 && std::thread::panicking() {
+            return;
+        }
+        debug_assert!(self.0 == 0, "switched-in wake was not settled");
+    }
+}
+
+/// A running record with no outstanding switch-in wake. Only the scheduler
+/// can issue this proof, and unswitch revalidates it before publishing.
+///
+/// ```compile_fail,E0599
+/// use carrick_sched_core::{OwedPasses, RecordId, SlotId, ZoneTables};
+/// fn bypass(zone: &ZoneTables, slot: SlotId, record: RecordId, passes: &OwedPasses) {
+///     zone.unswitch(slot, record, passes);
+/// }
+/// ```
+#[must_use]
+pub struct RunningRecord<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
+    zone: &'a ZoneTables<C>,
+    record: RecordRef,
+    slot: SlotId,
+    seq: u32,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
+    /// Queue the already-running record at the head for the executor.
+    pub fn unswitch(self, passes: &OwedPasses) -> bool {
+        self.zone.unswitch_with(
+            self.slot,
+            self.record.id,
+            &SpinForever,
+            |from| {
+                self.zone.record_ref(self.record.id) == self.record
+                    && matches!(from, Claim::OnCpu { seq, .. } | Claim::OnCpuRequested { seq, .. } if seq == self.seq)
+                    && !self.zone.has_switched_wake(self.slot, self.record.id)
+            },
+            || {},
+            passes,
+        )
     }
 }
 
@@ -4357,7 +4456,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record: RecordId,
         seq: u32,
         from: Claim,
-        consumed: ConsumedWake,
+        consumed: &ConsumedWake,
     ) -> bool {
         if !matches!(from, Claim::OnCpu { .. }) {
             return false;
@@ -4368,7 +4467,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return true;
         }
         if returned {
-            rec.retake_consumed_wake(consumed);
+            rec.retake_consumed_wake();
         }
         false
     }
@@ -5677,17 +5776,47 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
     }
 
-    /// EL1: `record`, switched in on `slot`, cannot run there (its address
-    /// space could not be installed): it goes back to the head of the run
-    /// queue, still queued, for the slot's executor to take
-    /// ([`Self::take_service_head`]).
-    /// Returns whether this call published the queued record. A subsequent
-    /// claimant may already own it when the caller observes this result.
-    pub fn unswitch(&self, slot: SlotId, record: RecordId, passes: &OwedPasses) -> bool {
-        self.unswitch_with(slot, record, &SpinForever, || {}, passes)
+    /// Revalidate the slot's current running owner before a plain unswitch.
+    pub fn running_record(&self, slot: SlotId, record: RecordId) -> Option<RunningRecord<'_, C>> {
+        let rec = self.record(record);
+        let (Claim::OnCpu { slot: owner, seq } | Claim::OnCpuRequested { slot: owner, seq }) =
+            rec.claim()
+        else {
+            return None;
+        };
+        (owner == slot && !self.has_switched_wake(slot, record)).then(|| RunningRecord {
+            zone: self,
+            record: self.record_ref(record),
+            slot,
+            seq,
+        })
     }
 
-    /// EL1: [`Self::unswitch`] for the switch-in `switched` that cannot run
+    fn has_switched_wake(&self, slot: SlotId, record: RecordId) -> bool {
+        self.slot(slot).current.load(Ordering::Acquire) == (record.raw() | SWITCHED_WAKE)
+    }
+
+    /// Commit an admitted switch-in and release its result to the loader.
+    /// Call this before entering code that can publish a new park or yield.
+    pub fn commit_switch_in(&self, slot: SlotId, mut switched: SwitchedIn) -> Option<u64> {
+        assert!(
+            switched.belongs_to(self, slot),
+            "switch-in belongs to another slot"
+        );
+        if switched.consumed.raw().is_some() {
+            let committed = self.slot(slot).current.compare_exchange(
+                switched.current_word(),
+                switched.record.raw(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            switched.consumed.settle();
+            assert!(committed.is_ok(), "switch-in no longer owns its slot");
+        }
+        switched.result()
+    }
+
+    /// EL1: undo the switch-in `switched` that cannot run
     /// (its address space refused the install, or the slot's affinity
     /// excludes it): the switch-in is undone, so the wake it consumed goes
     /// back on the record with it, and its next switch-in delivers the same
@@ -5695,22 +5824,28 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn unswitch_refused(
         &self,
         slot: SlotId,
-        switched: SwitchedIn,
+        mut switched: SwitchedIn,
         passes: &OwedPasses,
     ) -> bool {
+        if !switched.belongs_to(self, slot) {
+            return false;
+        }
         let rec = self.record(switched.record);
+        let current = switched.current_word();
         self.unswitch_with(
             slot,
             switched.record,
             &SpinForever,
+            |_| self.slot(slot).current.load(Ordering::Acquire) == current,
             || {
-                let _ = rec.return_consumed_wake(switched.consumed);
+                let _ = rec.return_consumed_wake(&switched.consumed);
+                switched.consumed.settle();
             },
             passes,
         )
     }
 
-    /// [`Self::unswitch`], waiting for the slot lock as `wait` says. False:
+    /// Requeue at the head, waiting for the slot lock as `wait` says. False:
     /// `record` was not switched in on `slot` (or the lock was not taken),
     /// and nothing changed.
     fn unswitch_with(
@@ -5718,6 +5853,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         slot: SlotId,
         record: RecordId,
         wait: &impl LockWait<C>,
+        eligible: impl FnOnce(Claim) -> bool,
         rollback: impl FnOnce(),
         passes: &OwedPasses,
     ) -> bool {
@@ -5733,6 +5869,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let Some(guard) = self.slot_lock(slot, wait, passes) else {
             return false;
         };
+        if !eligible(from) {
+            return false;
+        }
         if !rec.cas(from, Claim::Queued { slot, seq })
             && !rec.cas(
                 Claim::OnCpuRequested { slot, seq },
@@ -5745,7 +5884,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // refusal or losing CAS still falls through to terminal commit.
         rollback();
         let s = self.slot(slot);
-        if s.current.load(Ordering::Acquire) == record.raw() {
+        if s.current() == Some(record) {
             s.current.store(NIL, Ordering::Release);
         }
         self.push_front_locked(&guard, record);
@@ -5774,16 +5913,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.remove_locked(&guard, record).then_some(record)
     }
 
-    /// EL1: take the oldest thread off `slot`'s run queue and make it the
-    /// running one (`OnCpu`). The caller loads its context and applies
-    /// [`SwitchedIn::result`]. A cancelled record at the head is left for the
-    /// executor to discard (nothing is switched in).
+    /// Select and commit a record for callers that only need its identity.
+    /// Loaders use [`Self::switch_in_full`] to carry the result through
+    /// admission and handle an install refusal.
     pub fn switch_in(&self, slot: SlotId, passes: &OwedPasses) -> Option<RecordId> {
-        self.switch_in_full(slot, passes)
-            .map(|switched| switched.record)
+        self.switch_in_full(slot, passes).map(|switched| {
+            let record = switched.record();
+            let _ = self.commit_switch_in(slot, switched);
+            record
+        })
     }
 
-    /// [`Self::switch_in`] with what the caller must apply.
+    /// Take the oldest eligible thread off the queue and make it current.
+    /// The loader commits the selection after admission or returns it
+    /// through a refused switch-in. Cancelled records are left for the executor.
     pub fn switch_in_full(&self, slot: SlotId, passes: &OwedPasses) -> Option<SwitchedIn> {
         let head = self.runnable_head(slot)?;
         if self.record(head).needs_host() {
@@ -5811,16 +5954,31 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         let s = self.slot(slot);
         s.terminal[0].store(0, Ordering::Release);
-        s.current.store(record.raw(), Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-        let (result, consumed) = rec.take_switch_in_result();
-        Some(SwitchedIn {
+        let switched = self.publish_switch_in(
+            slot,
             record,
-            result,
-            home: s.host_record.load(Ordering::Acquire) == record.raw(),
+            s.host_record.load(Ordering::Acquire) == record.raw(),
+        );
+        Some(switched)
+    }
+
+    fn publish_switch_in(&self, slot: SlotId, record: RecordId, home: bool) -> SwitchedIn {
+        let (result, consumed) = self.record(record).take_switch_in_result();
+        let switched = SwitchedIn {
+            result: result.unwrap_or_default(),
+            zone: core::ptr::from_ref(self).addr(),
+            record,
+            slot,
+            has_result: result.is_some(),
+            home,
             consumed,
-        })
+        };
+        self.slot(slot)
+            .current
+            .store(switched.current_word(), Ordering::Release);
+        switched
     }
 
     /// EL1: the record the running thread parks into (or is preempted into).
@@ -5958,7 +6116,21 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// EL1: the running thread on `slot` parked (its record is published);
     /// nothing is switched in until [`Self::switch_in`].
     pub fn clear_current(&self, slot: SlotId) {
-        self.slot(slot).current.store(NIL, Ordering::Release);
+        let current = &self.slot(slot).current;
+        let old = current.load(Ordering::Acquire);
+        if old & SWITCHED_WAKE == 0 {
+            let _ = current.compare_exchange(old, NIL, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    fn clear_retained_switch_in(&self, slot: SlotId, current: u32) {
+        let cleared = self.slot(slot).current.compare_exchange(
+            current,
+            NIL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(cleared.is_ok(), "retained park lost its current slot");
     }
 
     /// Inspect the currently switched record's own authority rather than the
@@ -6039,6 +6211,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return Requeue::Refused(rec.claim());
         };
         let observed = rec.claim();
+        if self.has_switched_wake(slot, record) {
+            return Requeue::Refused(observed);
+        }
         let queued = match observed {
             from @ (Claim::OnCpu { slot: owner, seq }
             | Claim::OnCpuRequested { slot: owner, seq })
@@ -6715,6 +6890,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         mut finish: impl RecordRelease,
         passes: &OwedPasses,
     ) -> Option<CurrentRelease> {
+        if self.has_switched_wake(slot, record) {
+            return None;
+        }
         let s = self.slot(slot);
         let rec = self.record(record);
         let owned = matches!(rec.claim(), Claim::OnCpu { slot: owner, .. } | Claim::OnCpuRequested { slot: owner, .. } if owner == slot);
@@ -6723,7 +6901,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         if owned
             && rec.holds_custody()
-            && self.unswitch_with(slot, record, wait, || finish.rollback(), passes)
+            && self.unswitch_with(slot, record, wait, |_| true, || finish.rollback(), passes)
         {
             return Some(CurrentRelease::Requeued);
         }
@@ -6997,16 +7175,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             }
             let t = self.slot(thief);
             t.terminal[0].store(0, Ordering::Release);
-            t.current.store(record.raw(), Ordering::Release);
             rec.last_slot.store(thief.plus_one(), Ordering::Relaxed);
             self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-            let (result, consumed) = rec.take_switch_in_result();
-            return Some(SwitchedIn {
-                record,
-                result,
-                home: false,
-                consumed,
-            });
+            return Some(self.publish_switch_in(thief, record, false));
         }
         None
     }
