@@ -4249,4 +4249,135 @@ mod alias_differential_tests {
         }
         assert!(staged_shapes >= 100);
     }
+
+    /// Two live containers in one carrier must never share private alias
+    /// ownership.
+    ///
+    /// Moved from `carrick-vmm-hvf::trap::frame_inventory::tests`: exercises
+    /// `ContainerRootToken::next`, `alias_ownership_scope` across every
+    /// `GuestMappingSharing` / `mm_root_slot` combination,
+    /// `memory_protection::alias_matches_process_scope`, and `AliasRegistry`
+    /// cross-container visibility isolation.
+    #[test]
+    fn private_alias_scopes_never_collide_across_carrier_containers() {
+        let alpha = ContainerRootToken::next();
+        let beta = ContainerRootToken::next();
+        assert_ne!(alpha, beta, "each container root mints a distinct token");
+        assert_ne!(
+            alpha,
+            ContainerRootToken::ROOT,
+            "a minted token must never alias the ROOT sentinel"
+        );
+        assert_ne!(
+            beta,
+            ContainerRootToken::ROOT,
+            "each minted token must stay distinct from the ROOT sentinel"
+        );
+
+        let alpha_scope = alias_ownership_scope(GuestMappingSharing::Private, None, alpha);
+        let beta_scope = alias_ownership_scope(GuestMappingSharing::Private, None, beta);
+        assert_eq!(alpha_scope, AliasOwnershipScope::ContainerRoot(alpha));
+        assert_eq!(beta_scope, AliasOwnershipScope::ContainerRoot(beta));
+        assert_ne!(
+            alpha_scope, beta_scope,
+            "two containers on the carrier reuse lane (mm_root_slot = None) must \
+             not share one private ownership scope"
+        );
+        assert_ne!(
+            alpha_scope,
+            AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT),
+            "minted container private scope must not collapse onto ROOT"
+        );
+
+        let slot = (0x0000_0081_2345_0000_u64, 0x0000_0000_0020_4000_u64);
+        assert_eq!(
+            alias_ownership_scope(GuestMappingSharing::Private, Some(slot), alpha),
+            AliasOwnershipScope::MmRootSlot {
+                base: slot.0,
+                size: slot.1,
+            },
+            "explicit mm_root_slot binds Private aliases to MmRootSlot"
+        );
+        assert_eq!(
+            alias_ownership_scope(GuestMappingSharing::ForkSharedAnonymous, None, alpha),
+            AliasOwnershipScope::ContainerRoot(alpha),
+            "ForkSharedAnonymous without mm_root_slot stays container-scoped"
+        );
+        assert_eq!(
+            alias_ownership_scope(GuestMappingSharing::ForkSharedAnonymous, Some(slot), alpha),
+            AliasOwnershipScope::MmRootSlot {
+                base: slot.0,
+                size: slot.1,
+            },
+            "ForkSharedAnonymous with mm_root_slot binds to MmRootSlot"
+        );
+
+        let global = alias_ownership_scope(GuestMappingSharing::GlobalShared, None, alpha);
+        assert_eq!(global, AliasOwnershipScope::Global);
+        assert_eq!(
+            alias_ownership_scope(GuestMappingSharing::GlobalShared, Some(slot), alpha),
+            AliasOwnershipScope::Global,
+            "GlobalShared aliases stay VM-global regardless of mm_root_slot"
+        );
+
+        // Cross-container scope-matching assertions (moved with
+        // `memory_protection::alias_matches_process_scope`).
+        assert!(
+            crate::memory_protection::alias_matches_process_scope(alpha_scope, None, alpha),
+            "a container owns its own private aliases"
+        );
+        assert!(
+            !crate::memory_protection::alias_matches_process_scope(alpha_scope, None, beta),
+            "a container must NOT own a sibling's private aliases"
+        );
+        assert!(
+            !crate::memory_protection::alias_matches_process_scope(beta_scope, None, alpha),
+            "ownership is not symmetric-by-accident either"
+        );
+        assert!(crate::memory_protection::alias_matches_process_scope(
+            global, None, beta
+        ));
+
+        // Cross-container isolation through AliasRegistry visibility queries.
+        let va = 0x1000_0000;
+        let mut registry = AliasRegistry::<u64>::default();
+        registry.push(make_alias(va, 0x8000_0000, PAGE as usize, alpha_scope));
+        registry.push(make_alias(va, 0x8001_0000, PAGE as usize, beta_scope));
+        let mut global_alias = make_alias(va, 0x8002_0000, PAGE as usize, global);
+        global_alias.sharing = GuestMappingSharing::GlobalShared;
+        registry.push(global_alias);
+
+        let alpha_visible: Vec<_> = registry
+            .overlapping_process_aliases(va, PAGE as usize, None, alpha)
+            .into_iter()
+            .map(|(_, alias)| alias.ownership_scope)
+            .collect();
+        assert_eq!(
+            alpha_visible,
+            vec![alpha_scope, global],
+            "alpha must see only its own private alias and global aliases"
+        );
+
+        let beta_visible: Vec<_> = registry
+            .overlapping_process_aliases(va, PAGE as usize, None, beta)
+            .into_iter()
+            .map(|(_, alias)| alias.ownership_scope)
+            .collect();
+        assert_eq!(
+            beta_visible,
+            vec![beta_scope, global],
+            "beta must see only its own private alias and global aliases"
+        );
+
+        let root_visible: Vec<_> = registry
+            .overlapping_process_aliases(va, PAGE as usize, None, ContainerRootToken::ROOT)
+            .into_iter()
+            .map(|(_, alias)| alias.ownership_scope)
+            .collect();
+        assert_eq!(
+            root_visible,
+            vec![global],
+            "ROOT sentinel must not see minted containers' private aliases"
+        );
+    }
 }
