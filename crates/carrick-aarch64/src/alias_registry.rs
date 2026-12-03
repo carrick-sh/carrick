@@ -3599,4 +3599,654 @@ mod alias_differential_tests {
         assert!(selected.is_empty());
         assert_eq!(after, vec![row]);
     }
+
+    fn make_scoped_alias(
+        va: u64,
+        size: usize,
+        ipa: u64,
+        physical_ipa: u64,
+        physical_size: usize,
+        scope: AliasOwnershipScope,
+    ) -> AliasBacking<u64> {
+        AliasBacking::from_parts(
+            &TestAliasRowSeal(()),
+            AliasBackingParts {
+                start: va,
+                ipa,
+                host_addr: 0x1_0000_0000 + ipa as usize,
+                size,
+                physical_ipa,
+                physical_host_addr: 0x1_0000_0000 + physical_ipa as usize,
+                physical_size,
+                perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: scope,
+                inventory_backing: InventoryBackingIdentity::Private(1),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            },
+        )
+    }
+
+    /// Retiring a scope drops its own indexes whole and edits only the
+    /// carrier-wide ones per row, leaving exactly what rebuilding every index
+    /// from the surviving buckets would give. Adversarial shape: many scopes
+    /// whose rows share starts and physical extents (fork siblings mapping the
+    /// same frames), so carrier-wide buckets hold rows of every scope.
+    #[test]
+    fn retiring_a_scope_leaves_the_indexes_a_rebuild_would() {
+        let scope = |index: u64| AliasOwnershipScope::MmRootSlot {
+            base: 0x9000_0000 + index * 0x20_0000,
+            size: 0x20_0000,
+        };
+        let row = |owner: u64, page: u64, wide: bool| {
+            AliasBacking::from_parts(
+                &TestAliasRowSeal(()),
+                AliasBackingParts {
+                    start: 0x4000_0000 + page * 0x4000,
+                    ipa: carrick_mem::memory::LINUX_ALIAS_IPA_BASE + page * 0x4000,
+                    host_addr: 0x1000_0000 + (page as usize) * 0x4000,
+                    size: if wide {
+                        0x8000
+                    } else {
+                        crate::frame_inventory::CowArmedRanges::COMPOUND_SIZE as usize
+                    },
+                    physical_ipa: carrick_mem::memory::LINUX_ALIAS_IPA_BASE + (page / 4) * 0x10000,
+                    physical_host_addr: 0x1000_0000 + (page as usize / 4) * 0x10000,
+                    physical_size: 0x10000,
+                    perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+                    guest_writable: true,
+                    sharing: GuestMappingSharing::Private,
+                    ownership_scope: scope(owner),
+                    inventory_backing: InventoryBackingIdentity::Private(owner),
+                    shared_key_base: None,
+                    shared_key_offset: 0,
+                    owner_generation: 0,
+                },
+            )
+        };
+        let mut registry = AliasRegistry::<u64>::default();
+        for owner in 0..12 {
+            for page in 0..64 {
+                registry.push(row(owner, page, page % 3 == 0));
+            }
+        }
+        let retired = registry.retire_scope(scope(5));
+        assert_eq!(retired.len(), 64);
+        assert_eq!(registry.rows, 11 * 64);
+        let mut rebuilt = registry.clone();
+        rebuilt.reindex();
+        assert_eq!(registry.va_classes, rebuilt.va_classes);
+        assert_eq!(registry.ipa_classes, rebuilt.ipa_classes);
+        assert_eq!(registry.va_classes_by_scope, rebuilt.va_classes_by_scope);
+        assert_eq!(
+            registry.physical_classes_by_scope,
+            rebuilt.physical_classes_by_scope
+        );
+        assert_eq!(registry.by_physical_start, rebuilt.by_physical_start);
+        assert_eq!(
+            registry.by_scope_physical_start,
+            rebuilt.by_scope_physical_start
+        );
+        assert_eq!(
+            registry.physical_size_counts_by_scope,
+            rebuilt.physical_size_counts_by_scope
+        );
+        assert!(!registry.va_classes_by_scope.contains_key(&scope(5)));
+    }
+
+    #[test]
+    fn containing_physical_query_wider_than_any_recorded_row_does_not_panic() {
+        let root_slot = Some((0x5000_0000, 0x4000));
+        let owned_scope = AliasOwnershipScope::MmRootSlot {
+            base: 0x5000_0000,
+            size: 0x4000,
+        };
+        let mut registry = AliasRegistry::<u64>::default();
+        registry.push(make_scoped_alias(
+            0x1000_0000,
+            0x4000,
+            0x8000_0000,
+            0x8000_0000,
+            0x4000,
+            owned_scope,
+        ));
+        let candidates = registry.private_owned_containing_physical(
+            root_slot,
+            ContainerRootToken::ROOT,
+            0x8000_0000,
+            0x10000,
+        );
+        assert!(
+            candidates.is_empty(),
+            "a 16 KiB row cannot contain a 64 KiB extent"
+        );
+        let exact = registry.private_owned_containing_physical(
+            root_slot,
+            ContainerRootToken::ROOT,
+            0x8000_0000,
+            0x4000,
+        );
+        assert_eq!(exact.len(), 1);
+    }
+
+    #[test]
+    fn retained_fragment_query_wide_hit_avoids_unrelated_narrow_rows() {
+        let template = AliasBacking::<u64>::from_parts(
+            &TestAliasRowSeal(()),
+            AliasBackingParts {
+                start: 0x1000_0000,
+                ipa: 0x2000_0000,
+                host_addr: 0x3000_0000,
+                size: 0x1000,
+                physical_ipa: 0x2000_0000,
+                physical_host_addr: 0x3000_0000,
+                physical_size: 0x1000,
+                perms: 0,
+                guest_writable: true,
+                sharing: GuestMappingSharing::Private,
+                ownership_scope: AliasOwnershipScope::ContainerRoot(ContainerRootToken::ROOT),
+                inventory_backing: InventoryBackingIdentity::Private(1),
+                shared_key_base: None,
+                shared_key_offset: 0,
+                owner_generation: 0,
+            },
+        );
+        for scale in [1, 8, 32, 128] {
+            let mut registry = AliasRegistry::<u64>::default();
+            for index in 0..scale {
+                let mut unrelated = template;
+                unrelated.size = 0x1000 << (index % 8);
+                unrelated.ipa += 0x1000 * (index as u64 + 1);
+                registry.push(unrelated);
+            }
+            let mut owner = template;
+            owner.size = 0x100_0000;
+            registry.push(owner);
+            let mut examined = 0;
+            assert!(registry.any_process_va_window_row(
+                template.start,
+                template.start + 1,
+                None,
+                ContainerRootToken::ROOT,
+                |alias| {
+                    examined += 1;
+                    alias.ipa == owner.ipa && alias.size == owner.size
+                }
+            ));
+            assert_eq!(
+                examined, 1,
+                "wide owner must not inspect {scale} unrelated narrow rows"
+            );
+            for offset in [0, 1, 0x1000, 0x10_0000, 0x100_0000] {
+                for wanted in [template.ipa, template.ipa + 0x1000, u64::MAX] {
+                    let start = template.start + offset;
+                    let expected = registry.va_window_rows(start, start + 1).any(|(_, a)| {
+                        a.ipa == wanted && start < a.start.saturating_add(a.size as u64)
+                    });
+                    assert_eq!(
+                        registry.any_process_va_window_row(
+                            start,
+                            start + 1,
+                            None,
+                            ContainerRootToken::ROOT,
+                            |a| a.ipa == wanted && start < a.start.saturating_add(a.size as u64)
+                        ),
+                        expected
+                    );
+                }
+            }
+            assert!(!registry.any_process_va_window_row(
+                0,
+                0,
+                None,
+                ContainerRootToken::ROOT,
+                |_| true
+            ));
+        }
+    }
+
+    const BUDGET_SCALES: [u64; 3] = [1, 1_000, 10_000];
+    const OWN_SLOT: (u64, u64) = (0x5000_0000, 0x4000);
+    const PAGE: u64 = 0x1000;
+    const COMPOUND: u64 = crate::frame_inventory::CowArmedRanges::COMPOUND_SIZE;
+    const TARGET_VA: u64 = 0x7000_0000;
+    const TARGET_PHYS: u64 = 0x20_0000_0000;
+    const ALIAS_ROWS_BUDGET: u64 = 8;
+
+    fn own_scope() -> AliasOwnershipScope {
+        AliasOwnershipScope::MmRootSlot {
+            base: OWN_SLOT.0,
+            size: OWN_SLOT.1,
+        }
+    }
+
+    fn sibling_scope(index: u64) -> AliasOwnershipScope {
+        AliasOwnershipScope::MmRootSlot {
+            base: 0x6_0000_0000 + index * 0x4000,
+            size: 0x4000,
+        }
+    }
+
+    fn adversarial_registry(n: u64) -> (AliasRegistry<u64>, Vec<AliasBacking<u64>>) {
+        let mut registry = AliasRegistry::<u64>::default();
+        let compound = make_scoped_alias(
+            TARGET_VA,
+            COMPOUND as usize,
+            TARGET_PHYS,
+            TARGET_PHYS,
+            COMPOUND as usize,
+            own_scope(),
+        );
+        registry.push(compound);
+        let mut answers = vec![compound];
+        for page in 0..4 {
+            let fragment = make_scoped_alias(
+                TARGET_VA + page * PAGE,
+                PAGE as usize,
+                TARGET_PHYS + page * PAGE,
+                TARGET_PHYS,
+                COMPOUND as usize,
+                own_scope(),
+            );
+            registry.push(fragment);
+            answers.push(fragment);
+        }
+        for index in 0..n {
+            registry.push(make_scoped_alias(
+                TARGET_VA,
+                COMPOUND as usize,
+                0x30_0000_0000 + index * COMPOUND,
+                0x30_0000_0000 + index * COMPOUND,
+                COMPOUND as usize,
+                sibling_scope(index),
+            ));
+            let elsewhere = 0x1_0000_0000 + index * 0x8000;
+            registry.push(make_scoped_alias(
+                elsewhere,
+                PAGE as usize,
+                0x40_0000_0000 + index * PAGE,
+                0x40_0000_0000 + index * PAGE,
+                PAGE as usize,
+                own_scope(),
+            ));
+        }
+        answers.reverse();
+        (registry, answers)
+    }
+
+    #[test]
+    fn physical_cow_source_candidates_are_bounded_by_the_window() {
+        let compound_source_predicate = |alias: &AliasBacking<u64>| {
+            let semantic_end = TARGET_VA + COMPOUND;
+            alias.start < semantic_end
+                && TARGET_VA < alias.start + alias.size as u64
+                && alias.ipa.wrapping_sub(alias.start) == TARGET_PHYS.wrapping_sub(TARGET_VA)
+                && TARGET_PHYS >= alias.physical_ipa
+                && TARGET_PHYS + COMPOUND <= alias.physical_ipa + alias.physical_size as u64
+        };
+        let mut observed = Vec::new();
+        for n in BUDGET_SCALES {
+            let (registry, answers) = adversarial_registry(n);
+            let before = alias_state_rows_scanned();
+            let candidates = registry.process_va_overlap_candidates(
+                TARGET_VA,
+                COMPOUND,
+                Some(OWN_SLOT),
+                ContainerRootToken::ROOT,
+                compound_source_predicate,
+            );
+            let visited = alias_state_rows_scanned() - before;
+            observed.push((n, visited));
+            assert_eq!(candidates, answers, "n={n}: newest-first candidate set");
+        }
+        for &(n, visited) in &observed {
+            assert!(
+                visited <= ALIAS_ROWS_BUDGET,
+                "COW-source candidates visited {visited} alias rows at n={n} \
+                 (budget {ALIAS_ROWS_BUDGET} + 0*n); all scales: {observed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn containing_va_candidates_ignore_fork_siblings_at_the_same_va() {
+        let probe = TARGET_VA + PAGE;
+        let mut observed = Vec::new();
+        for n in BUDGET_SCALES {
+            let (registry, _) = adversarial_registry(n);
+            let before = alias_state_rows_scanned();
+            let candidates = registry.process_alias_containing_va_candidates(
+                probe,
+                Some(OWN_SLOT),
+                ContainerRootToken::ROOT,
+                |_| true,
+            );
+            let visited = alias_state_rows_scanned() - before;
+            observed.push((n, visited));
+            let expected: Vec<_> = registry
+                .scope_rows(own_scope())
+                .iter()
+                .rev()
+                .map(|(_, alias)| *alias)
+                .filter(|alias| alias.start <= probe && probe < alias.start + alias.size as u64)
+                .collect();
+            assert_eq!(candidates, expected, "n={n}: containing candidates");
+            assert_eq!(candidates.len(), 2, "n={n}: compound and one fragment");
+        }
+        for &(n, visited) in &observed {
+            assert!(
+                visited <= ALIAS_ROWS_BUDGET,
+                "containing-VA candidates visited {visited} alias rows at n={n} \
+                 (budget {ALIAS_ROWS_BUDGET} + 0*n); all scales: {observed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_alias_queries_match_the_carrier_wide_oracle() {
+        let mut seeds_with_split_ties = 0;
+        let scopes = [
+            own_scope(),
+            AliasOwnershipScope::Global,
+            sibling_scope(0),
+            sibling_scope(1),
+        ];
+        let visible_scopes =
+            AliasRegistry::<u64>::process_visible_scopes(Some(OWN_SLOT), ContainerRootToken::ROOT);
+        let visible = |alias: &AliasBacking<u64>| visible_scopes.contains(&alias.ownership_scope);
+
+        for seed in 1..=64_u64 {
+            let mut rng = SimpleRng::new(0x9e37_79b9_7f4a_7c15 ^ seed);
+            let mut registry = AliasRegistry::<u64>::default();
+            for _ in 0..48 {
+                let scope = scopes[(rng.next_u64() as usize) % scopes.len()];
+                let va = TARGET_VA + (rng.next_u64() % 64) * PAGE;
+                let size = PAGE << (rng.next_u64() % 5);
+                let physical = 0x20_0000_0000 + (rng.next_u64() % 32) * COMPOUND;
+                let physical_size = COMPOUND << (rng.next_u64() % 3);
+                let mut row = make_scoped_alias(
+                    va,
+                    size as usize,
+                    physical,
+                    physical,
+                    physical_size as usize,
+                    scope,
+                );
+                if rng.next_u64().is_multiple_of(4) {
+                    row.sharing = GuestMappingSharing::ForkSharedAnonymous;
+                }
+                registry.push(row);
+            }
+            // Split rows into same-sequence fragments via the neutral
+            // `insert_indexed_row` path, then rewrite some in place.
+            let split_targets: Vec<(u64, AliasBacking<u64>)> = registry
+                .scope_rows(own_scope())
+                .iter()
+                .copied()
+                .filter(|(_, a)| a.size >= (3 * PAGE) as usize)
+                .take(4)
+                .collect();
+            for (seq, row) in split_targets {
+                let tail = AliasBacking::from_parts(
+                    &TestAliasRowSeal(()),
+                    AliasBackingParts {
+                        start: row.start + 2 * PAGE,
+                        ipa: row.ipa + 2 * PAGE,
+                        host_addr: row.host_addr + (2 * PAGE) as usize,
+                        size: row.size - (2 * PAGE) as usize,
+                        ..row.parts()
+                    },
+                );
+                registry.insert_indexed_row(seq, tail);
+            }
+            let own_rows: Vec<_> = registry.scope_rows(own_scope()).to_vec();
+            if own_rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                seeds_with_split_ties += 1;
+            }
+            for &(_, row) in own_rows.iter().take(3) {
+                let mut rewritten = row;
+                rewritten.perms ^= 1;
+                registry.upsert_by_key(rewritten);
+            }
+
+            for probe_page in 0..72_u64 {
+                let va = TARGET_VA - 4 * PAGE + probe_page * PAGE;
+                let len = PAGE << (probe_page % 3);
+                let end = va + len;
+
+                let mut expected: Vec<(u64, AliasBacking<u64>)> = visible_scopes
+                    .iter()
+                    .flat_map(|&scope| registry.scope_rows(scope).iter().copied())
+                    .filter(|(_, a)| a.start < end && va < a.start + a.size as u64)
+                    .collect();
+                expected.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+                let expected: Vec<_> = expected.into_iter().map(|(_, a)| a).collect();
+                assert_eq!(
+                    registry.process_va_overlap_candidates(
+                        va,
+                        len,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        |_| true
+                    ),
+                    expected,
+                    "seed {seed} overlap {va:#x}+{len:#x}"
+                );
+
+                let expected = registry.va_classes.containing_candidates(va, |a| {
+                    visible(a) && va >= a.start && va < a.start + a.size as u64
+                });
+                assert_eq!(
+                    registry.process_alias_containing_va_candidates(
+                        va,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        |_| true
+                    ),
+                    expected,
+                    "seed {seed} containing {va:#x}"
+                );
+                assert_eq!(
+                    registry.newest_process_alias_containing_va(
+                        va,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        |_| true
+                    ),
+                    registry.va_classes.newest_containing(va, |a| {
+                        visible(a) && va >= a.start && va < a.start + a.size as u64
+                    }),
+                    "seed {seed} newest {va:#x}"
+                );
+
+                let mut expected: Vec<(u64, AliasBacking<u64>)> = registry
+                    .va_window_rows(va, end)
+                    .filter(|(_, a)| visible(a) && a.start + a.size as u64 > va)
+                    .copied()
+                    .collect();
+                expected.sort_by_key(|(seq, _)| *seq);
+                assert_eq!(
+                    registry.overlapping_process_aliases(
+                        va,
+                        len as usize,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT
+                    ),
+                    expected,
+                    "seed {seed} overlapping {va:#x}+{len:#x}"
+                );
+
+                let wide_end = va + 16 * PAGE;
+                let private = |a: &AliasBacking<u64>| a.sharing == GuestMappingSharing::Private;
+                assert_eq!(
+                    registry.first_matching_process_alias_start_between(
+                        va,
+                        wide_end,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        private
+                    ),
+                    registry
+                        .va_classes
+                        .first_matching_start_between(va, wide_end, |a| visible(a) && private(a)),
+                    "seed {seed} first start {va:#x}"
+                );
+                assert_eq!(
+                    registry.matching_process_alias_starts_between_candidates(
+                        va,
+                        wide_end,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        private
+                    ),
+                    registry
+                        .va_classes
+                        .matching_starts_between_candidates(va, wide_end, |a| visible(a)
+                            && private(a))
+                        .into_iter()
+                        .map(|(_, a)| a)
+                        .collect::<Vec<_>>(),
+                    "seed {seed} starts {va:#x}"
+                );
+
+                let ipa = 0x20_0000_0000 + (probe_page % 32) * PAGE;
+                let exact = |a: &AliasBacking<u64>| {
+                    va >= a.start
+                        && va + PAGE <= a.start + a.size as u64
+                        && a.ipa.checked_add(va - a.start) == Some(ipa)
+                };
+                assert_eq!(
+                    registry.any_process_va_window_row(
+                        va,
+                        va + 1,
+                        Some(OWN_SLOT),
+                        ContainerRootToken::ROOT,
+                        exact
+                    ),
+                    registry
+                        .va_window_rows(va, va + 1)
+                        .any(|(_, a)| visible(a) && exact(a)),
+                    "seed {seed} exists {va:#x}"
+                );
+
+                let expected: Vec<_> = registry
+                    .scope_rows(own_scope())
+                    .iter()
+                    .rev()
+                    .map(|(_, a)| *a)
+                    .filter(|a| {
+                        a.sharing == GuestMappingSharing::Private
+                            && ipa >= a.physical_ipa
+                            && ipa + PAGE <= a.physical_ipa + a.physical_size as u64
+                    })
+                    .collect();
+                assert_eq!(
+                    registry.private_rows_containing_physical_newest_first(
+                        own_scope(),
+                        ipa,
+                        ipa + PAGE
+                    ),
+                    expected,
+                    "seed {seed} physical {ipa:#x}"
+                );
+            }
+        }
+        assert!(
+            seeds_with_split_ties > 0,
+            "the fixture must exercise same-sequence fragments"
+        );
+    }
+
+    #[test]
+    fn staged_unmap_registry_keeps_sequence_order_and_window_selection() {
+        let root_slot = Some(OWN_SLOT);
+        let owned = own_scope();
+        let global = AliasOwnershipScope::Global;
+        let foreign = sibling_scope(0);
+        let scope_pool = [owned, owned, owned, global, foreign];
+        let mut staged_shapes = 0usize;
+
+        for seed in 0..256_u64 {
+            let mut rng =
+                SimpleRng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x00C0_FFEE | 1);
+            let mut registry = AliasRegistry::<u64>::default();
+            let row_count = 4 + (rng.next_u64() % 12) as usize;
+            for _ in 0..row_count {
+                let scope = scope_pool[(rng.next_u64() as usize) % scope_pool.len()];
+                let size = (1_u64 << (rng.next_u64() % 4)) * PAGE;
+                let start = 0x1000_0000 + (rng.next_u64() % 24) * PAGE;
+                let physical_ipa = 0x8000_0000 + (rng.next_u64() % 3) * 0x1_0000;
+                registry.push(make_scoped_alias(
+                    start,
+                    size as usize,
+                    physical_ipa,
+                    physical_ipa,
+                    0x1_0000,
+                    scope,
+                ));
+            }
+            for _ in 0..3 {
+                let va = 0x1000_0000 + (rng.next_u64() % 24) * PAGE;
+                let len = ((1 + (rng.next_u64() % 4)) * PAGE) as usize;
+                let end = va + len as u64;
+                let overlapping = registry.overlapping_process_aliases(
+                    va,
+                    len,
+                    root_slot,
+                    ContainerRootToken::ROOT,
+                );
+                let staged = (!overlapping.is_empty()).then(|| {
+                    staged_shapes += 1;
+                    registry.staged_unmap_registry(
+                        &overlapping,
+                        root_slot,
+                        ContainerRootToken::ROOT,
+                    )
+                });
+                for subject in [Some(&registry), staged.as_ref()].into_iter().flatten() {
+                    for (scope, bucket) in &subject.by_scope {
+                        assert!(
+                            bucket.rows.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+                            "seed {seed}: scope {scope:?} bucket must remain sequence-ordered"
+                        );
+                    }
+                    let subject_overlapping = subject.overlapping_process_aliases(
+                        va,
+                        len,
+                        root_slot,
+                        ContainerRootToken::ROOT,
+                    );
+                    let touched: std::collections::BTreeSet<_> = subject_overlapping
+                        .iter()
+                        .map(|(_, entry)| entry.ownership_scope)
+                        .collect();
+                    for scope in touched {
+                        let rows = &subject.by_scope[&scope].rows;
+                        let scan: Vec<_> = rows
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, a))| {
+                                a.start.saturating_add(a.size as u64) > va && a.start < end
+                            })
+                            .map(|(pos, &(seq, a))| (pos, seq, a))
+                            .collect();
+                        let mut window: Vec<_> = subject_overlapping
+                            .iter()
+                            .filter(|(_, a)| a.ownership_scope == scope)
+                            .filter_map(|&(seq, a)| {
+                                AliasRegistry::<u64>::bucket_position_in(rows, seq, &a, None)
+                                    .map(|pos| (pos, seq, a))
+                            })
+                            .collect();
+                        window.sort_unstable_by_key(|&(pos, _, _)| pos);
+                        assert_eq!(scan, window, "seed {seed} scope {scope:?}");
+                    }
+                }
+            }
+        }
+        assert!(staged_shapes >= 100);
+    }
 }

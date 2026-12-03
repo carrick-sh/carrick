@@ -898,4 +898,348 @@ mod tests {
             "preflight must leave the offline image unchanged"
         );
     }
+
+    #[test]
+    fn sparse_shared_aperture_owner_does_not_require_a_base_leaf() {
+        assert!(!fork_mapping_requires_base_translation(
+            carrick_mem::memory::LINUX_SHARED_FILE_BASE,
+            carrick_mem::memory::LINUX_SHARED_FILE_SIZE as usize,
+            false,
+        ));
+        assert!(fork_mapping_requires_base_translation(
+            carrick_mem::memory::LINUX_SHARED_FILE_BASE,
+            0x4000,
+            true,
+        ));
+        assert!(fork_mapping_requires_base_translation(
+            carrick_mem::memory::LINUX_MMAP_BASE,
+            carrick_mem::memory::mmap_arena_size() as usize,
+            false,
+        ));
+    }
+
+    #[test]
+    fn untouched_private_alias_repoints_retained_leaf_without_making_it_valid() {
+        let mut page_tables = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x1000;
+        let old_ipa = va;
+        let current_ipa = 0x009b_4000_1000;
+        let len = 0x4000;
+        page_tables
+            .map_private_aliased(
+                va,
+                old_ipa,
+                len,
+                carrick_mmu_core::aarch64::UserLeafAccess {
+                    writable: true,
+                    executable: true,
+                },
+                None,
+            )
+            .expect("seed deferred anonymous range");
+        page_tables
+            .set_prot_none(va, len as usize, None)
+            .expect("arm first touch");
+        assert_eq!(page_tables.translate(va), None);
+        assert_eq!(page_tables.translate_retained_output(va), Some(old_ipa));
+
+        let compound_size = crate::frame_inventory::CowArmedRanges::COMPOUND_SIZE;
+        repoint_inherited_invalid_alias(
+            &mut page_tables,
+            va,
+            current_ipa,
+            len as usize,
+            true,
+            |compound| {
+                compound >= carrick_abi::align_down_u64(current_ipa, compound_size)
+                    && compound < current_ipa + len
+            },
+        )
+        .expect("project authenticated alias into child image");
+
+        assert_eq!(
+            page_tables.translate(va),
+            None,
+            "fork projection must not make an untouched page accessible"
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(va),
+            Some(current_ipa),
+            "the invalid leaf must retain the authenticated current alias"
+        );
+        assert_eq!(
+            page_tables.translate_retained_output(va + len - 1),
+            Some(current_ipa + len - 1),
+            "the complete inherited alias span must be projected"
+        );
+    }
+
+    #[test]
+    fn fork_repoints_prepared_grant_but_clears_retired_leaf() {
+        use carrick_mmu_core::aarch64::{
+            El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state, terminal_descriptor,
+        };
+
+        let mut parent = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        parent.declare_offline_private_image();
+        let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x80_0000;
+        let old_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0xa0_0000;
+        let new_ipa = old_ipa + 0x20_0000;
+        parent
+            .publish_private_pages(
+                GuestLeafPublication {
+                    va,
+                    ipa: old_ipa,
+                    len: 4 * 4096,
+                    writable: true,
+                    executable: false,
+                },
+                va,
+                None,
+            )
+            .expect("prepare grant");
+        let mut child = parent.snapshot_image().expect("fork image");
+        child.set_fork_readonly(va, 4 * 4096, None).unwrap();
+        let prepared_va = va + 4096;
+        assert!(
+            repoint_inherited_invalid_alias(
+                &mut child,
+                prepared_va,
+                new_ipa + 4096,
+                4096,
+                true,
+                |compound| compound == new_ipa,
+            )
+            .expect("repoint prepared grant")
+        );
+        assert_eq!(
+            el1_private_leaf_state(terminal_descriptor(child.debug_walk(prepared_va))),
+            El1PrivateLeafState::Prepared
+        );
+        child.invalidate(va + 2 * 4096, 4096, None).unwrap();
+        assert!(
+            repoint_inherited_invalid_alias(
+                &mut child,
+                va + 2 * 4096,
+                new_ipa + 2 * 4096,
+                4096,
+                true,
+                |compound| compound == new_ipa,
+            )
+            .expect("clear an inaccessible retired child leaf")
+        );
+        assert_eq!(child.translate_retained_output(va + 2 * 4096), None);
+    }
+
+    #[test]
+    fn fork_checks_retired_neighbors_after_an_authenticated_prepared_leaf() {
+        use carrick_mmu_core::aarch64::GuestLeafPublication;
+        let mut tables = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        tables.declare_offline_private_image();
+        let va = carrick_mem::memory::LINUX_MMAP_BASE + 0x80_0000;
+        let ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0xa0_0000;
+        tables
+            .publish_private_pages(
+                GuestLeafPublication {
+                    va,
+                    ipa,
+                    len: 4 * 4096,
+                    writable: true,
+                    executable: false,
+                },
+                va,
+                None,
+            )
+            .unwrap();
+        tables.invalidate(va + 2 * 4096, 4096, None).unwrap();
+        assert!(
+            repoint_inherited_invalid_alias(
+                &mut tables,
+                va + 4096,
+                ipa + 4096,
+                3 * 4096,
+                true,
+                |compound| compound == ipa,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            tables.translate_retained_output(va + 4096),
+            Some(ipa + 4096)
+        );
+        assert_eq!(tables.translate_retained_output(va + 2 * 4096), None);
+        assert_eq!(
+            tables.translate_retained_output(va + 3 * 4096),
+            Some(ipa + 3 * 4096)
+        );
+    }
+
+    #[test]
+    fn fork_partly_untouched_el1_grant_without_child_inventory_regrants_on_touch() {
+        use carrick_mmu_core::aarch64::{
+            El1PrivateLeafState, GuestLeafPublication, el1_private_leaf_state, terminal_descriptor,
+        };
+
+        let mut parent = carrick_mmu_core::aarch64::PageTableManager::new(
+            carrick_mem::memory::stage1_hvpatch_page_tables(),
+            carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+            carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+        );
+        parent.declare_offline_private_image();
+        let block_va = carrick_mem::memory::LINUX_MMAP_BASE + 0x20_0000;
+        let grant_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x40_0000;
+        let alias_va = block_va + 0x77_000;
+        let new_ipa = grant_ipa + 0x40_0000 + 0x77_000;
+        parent
+            .publish_private_pages(
+                GuestLeafPublication {
+                    va: block_va,
+                    ipa: grant_ipa,
+                    len: 0x20_0000,
+                    writable: true,
+                    executable: false,
+                },
+                block_va,
+                None,
+            )
+            .expect("grant a partly untouched 2 MiB block");
+        let mut child = parent.snapshot_image().expect("fork child image");
+        child
+            .set_fork_readonly(block_va, 0x20_0000, None)
+            .expect("arm parent grant for fork");
+        assert_eq!(
+            el1_private_leaf_state(terminal_descriptor(child.debug_walk(alias_va))),
+            El1PrivateLeafState::Prepared
+        );
+
+        repoint_inherited_invalid_alias(&mut child, alias_va, new_ipa, 0x4000, true, |_| false)
+            .expect("an unowned child alias must not abort fork");
+        assert_eq!(child.translate_retained_output(alias_va), None);
+        assert_eq!(
+            el1_private_leaf_state(terminal_descriptor(child.debug_walk(alias_va))),
+            El1PrivateLeafState::Unowned
+        );
+        assert_eq!(
+            child.translate_retained_output(alias_va - 0x1000),
+            Some(grant_ipa + 0x76_000),
+            "the rest of the inherited grant is unchanged"
+        );
+        child
+            .publish_private_pages(
+                GuestLeafPublication {
+                    va: alias_va,
+                    ipa: new_ipa,
+                    len: 0x4000,
+                    writable: true,
+                    executable: false,
+                },
+                alias_va,
+                None,
+            )
+            .expect("first touch can publish a child-owned grant");
+        assert_eq!(child.translate(alias_va), Some(new_ipa));
+    }
+
+    #[test]
+    fn windowcoherence_retirement_then_fork_clears_unowned_invalid_block_alias() {
+        use carrick_mmu_core::aarch64::GuestLeafPublication;
+
+        for keep in 0..4_u64 {
+            let mut parent = carrick_mmu_core::aarch64::PageTableManager::new(
+                carrick_mem::memory::stage1_hvpatch_page_tables(),
+                carrick_mem::memory::LINUX_PAGE_TABLES_BASE,
+                carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+            );
+            parent.declare_offline_private_image();
+            let block_va = carrick_mem::memory::LINUX_MMAP_BASE + 0x60_0000;
+            let grant_va = block_va - 0x20_0000;
+            let old_ipa = carrick_mem::memory::LINUX_HVPATCH_GLOBAL_FRAME_BASE + 0x80_0000;
+            parent
+                .publish_private_pages(
+                    GuestLeafPublication {
+                        va: grant_va,
+                        ipa: old_ipa - 0x20_0000,
+                        len: 0x4000,
+                        writable: true,
+                        executable: false,
+                    },
+                    grant_va,
+                    None,
+                )
+                .expect("EL1 grants the compound before four-page retirement");
+            for page in 0..4_u64 {
+                if page != keep {
+                    parent
+                        .invalidate(grant_va + page * 0x1000, 0x1000, None)
+                        .expect("retire all but the survivor");
+                }
+            }
+            assert_eq!(
+                parent.translate(grant_va),
+                (keep == 0).then_some(old_ipa - 0x20_0000)
+            );
+
+            parent
+                .map_private_aliased(
+                    block_va,
+                    old_ipa,
+                    0x20_0000,
+                    carrick_mmu_core::aarch64::UserLeafAccess {
+                        writable: true,
+                        executable: true,
+                    },
+                    None,
+                )
+                .expect("map an older 2 MiB alias block");
+            parent
+                .set_prot_none(block_va, 0x20_0000, None)
+                .expect("leave its output invalid but retained");
+            parent
+                .invalidate(block_va, 0x20_0000, None)
+                .expect("retire the old block lease before a later fork");
+            let mut child = parent.snapshot_image().expect("fork child image");
+            let alias_va = block_va + 0x3c_000;
+            let alias_ipa = old_ipa + 0x40_0000 + 0x7c_000;
+            assert_eq!(
+                child.translate_retained_output(alias_va),
+                Some(old_ipa + 0x3c_000)
+            );
+            repoint_inherited_invalid_alias(&mut child, alias_va, alias_ipa, 0x4000, true, |_| {
+                false
+            })
+            .expect("stale retired alias cannot abort the later fork");
+            assert_eq!(child.translate_retained_output(alias_va), None);
+            assert_eq!(
+                child.translate_retained_output(alias_va - 0x1000),
+                Some(old_ipa + 0x3b_000),
+                "the adjacent retired output stays in the child image"
+            );
+            child
+                .publish_private_pages(
+                    GuestLeafPublication {
+                        va: alias_va,
+                        ipa: alias_ipa,
+                        len: 0x4000,
+                        writable: true,
+                        executable: false,
+                    },
+                    alias_va,
+                    None,
+                )
+                .expect("first touch can publish a child-owned grant");
+            assert_eq!(child.translate(alias_va), Some(alias_ipa));
+        }
+    }
 }
