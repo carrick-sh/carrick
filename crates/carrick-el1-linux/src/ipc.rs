@@ -5626,7 +5626,7 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         assert!(
             w.zone
-                .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
                 .is_some()
         );
         w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
@@ -7484,7 +7484,7 @@ mod tests {
             w.queue(w.a_tid, MM, &frame, A_SVC);
             assert!(
                 w.zone
-                    .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+                    .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
                     .is_some()
             );
             // switch_in_full selects the record; the executor normally
@@ -7595,7 +7595,7 @@ mod tests {
         w.queue(w.a_tid, MM, &frame, A_SVC);
         assert!(
             w.zone
-                .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
                 .is_some()
         );
         w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
@@ -9132,7 +9132,7 @@ mod tests {
         w.zone.clear_current(SLOT);
         assert!(
             w.zone
-                .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
                 .is_some()
         );
         w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
@@ -9482,7 +9482,7 @@ mod tests {
         w.zone.clear_current(SLOT);
         assert!(
             w.zone
-                .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
                 .is_some(),
             "drain must wake the writer lane"
         );

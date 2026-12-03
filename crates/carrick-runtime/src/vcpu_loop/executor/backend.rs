@@ -1007,8 +1007,7 @@ mod settled_idle_tests {
                 .is_queued()
         );
         assert_eq!(
-            zone.switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
-                .map(|s| s.record),
+            zone.switch_in(slot, &carrick_sched_core::OwedPasses::new()),
             Some(record)
         );
         assert_eq!(zone.slot(slot).current(), Some(record));
