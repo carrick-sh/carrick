@@ -3028,10 +3028,10 @@ fn native_fork_child_cputime_and_times_account_user_system_and_children() {
                 .zone
                 .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
                 .unwrap();
-            if switched.record() == target.record.id {
+            if switched == target.record.id {
                 break;
             }
-            let pending_handback = fixture.zone.record(switched.record()).handback();
+            let pending_handback = fixture.zone.record(switched).handback();
             assert!(
                 !matches!(
                     pending_handback,
@@ -3042,7 +3042,7 @@ fn native_fork_child_cputime_and_times_account_user_system_and_children() {
                     )
                 ),
                 "activate_target must not requeue never-run sibling {:?} with pending wake handback {:?} via requeue_preempted (#3390); activate in queue order instead",
-                switched.record(),
+                switched,
                 pending_handback
             );
             assert!(
@@ -3050,7 +3050,7 @@ fn native_fork_child_cputime_and_times_account_user_system_and_children() {
                     .zone
                     .requeue_preempted(
                         fixture.slot,
-                        switched.record(),
+                        switched,
                         &carrick_sched_core::OwedPasses::new()
                     )
                     .is_queued()
@@ -5945,14 +5945,14 @@ fn native_fork_child_getrandom(flags: u64) {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    if selected.record() != child.record.id {
-        assert_eq!(selected.record(), parent_binding.record.id);
+    if selected != child.record.id {
+        assert_eq!(selected, parent_binding.record.id);
         assert!(
             fixture
                 .zone
                 .requeue_preempted(
                     fixture.slot,
-                    selected.record(),
+                    selected,
                     &carrick_sched_core::OwedPasses::new()
                 )
                 .is_queued()
@@ -10480,7 +10480,7 @@ fn arm_closing_during_raw_exit_admission_settles_after_commit() {
         registry(),
         source,
         &fixture.task,
-        selected.record(),
+        selected,
         root_service,
     );
     assert!(matches!(
@@ -11279,7 +11279,7 @@ fn resume_closing_root(
         registry(),
         source,
         &fixture.task,
-        selected.record(),
+        selected,
         service,
     );
     super::aarch64_process::map_resume(resumed, service, &fixture.task, fixture.slot)
@@ -13514,10 +13514,9 @@ fn arm_terminal_entries_release_parked_anonymous_edit() {
                     .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
                     .unwrap();
                 // SAFETY: service completion selected this exact root record.
-                let saved =
-                    unsafe { runtime.record_binding(fixture.zone.record_ref(selected.record())) }
-                        .unwrap()
-                        .words;
+                let saved = unsafe { runtime.record_binding(fixture.zone.record_ref(selected)) }
+                    .unwrap()
+                    .words;
                 let mut entry = runtime
                     .enter(source, &fixture.task, saved, &mut service)
                     .unwrap();
@@ -20320,7 +20319,7 @@ fn futex_owner_wait_episode(
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), fixture.control.zone_record().unwrap().id);
+        assert_eq!(selected, fixture.control.zone_record().unwrap().id);
         let mut entry = runtime
             .enter_registered(
                 registry(),
