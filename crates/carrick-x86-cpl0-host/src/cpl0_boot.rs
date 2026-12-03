@@ -394,6 +394,85 @@ pub fn initialize_bootstrap_descriptors(
     Ok(())
 }
 
+/// What every x86 CPL0 carrier implements: the CPL0 ring serves fork, exec,
+/// signals, timers and job control itself; it has no guest COW grant and no
+/// owner file grant; it settles owed work at its own continuation boundary
+/// (it has no replay transport for a declined call, #2142); and its venue
+/// publishes ring-built host records. KVM x86 and the soft x86 carrier both
+/// stamp through [`x86_cpl0_carrier_capabilities`].
+pub const X86_CPL0_IMPLEMENTED_POLICIES:
+    carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+    use carrick_guest_arch::carrier_capabilities::{
+        CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary, PrivateFileVenue,
+        ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+    };
+    ImplementedPolicies {
+        process_fork: ProcessFork::Native,
+        exec_venue: ExecVenue::NativeSuccessor,
+        signal_delivery: SignalDelivery::Full,
+        timer_delivery: TimerDelivery::Full,
+        job_control: JobControl::Served,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
+        ring_records: RingRecords::Accepted,
+    }
+};
+
+/// The one x86 CPL0 carrier record: its policy rows are exactly
+/// [`X86_CPL0_IMPLEMENTED_POLICIES`].
+pub fn x86_cpl0_carrier_capabilities(
+    executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors,
+    cpu_count: core::num::NonZeroU8,
+    vcpu_budget: core::num::NonZeroU32,
+    counter_frequency: carrick_guest_arch::CounterFrequency,
+) -> carrick_guest_arch::carrier_capabilities::CarrierCapabilities {
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, VcpuBudget,
+    };
+    let p = X86_CPL0_IMPLEMENTED_POLICIES;
+    CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors,
+        cpu_count: CpuCount::new(cpu_count),
+        vcpu_budget: VcpuBudget::new(vcpu_budget),
+        counter_frequency,
+        process_fork: p.process_fork,
+        exec_venue: p.exec_venue,
+        signal_delivery: p.signal_delivery,
+        timer_delivery: p.timer_delivery,
+        job_control: p.job_control,
+        cow_supply: p.cow_supply,
+        private_file_venue: p.private_file_venue,
+        owed_work_boundary: p.owed_work_boundary,
+        ring_records: p.ring_records,
+    })
+}
+
+/// Why a stopped x86 carrier refused to stamp its record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X86CapabilityStampError {
+    /// The record advertises a row the CPL0 carrier does not implement.
+    Conflict(carrick_guest_arch::carrier_capabilities::PolicyConflict),
+    /// The zone already carries a record.
+    AlreadyStamped,
+}
+
+/// Admit `capabilities` against [`X86_CPL0_IMPLEMENTED_POLICIES`], then
+/// stamp it once into a stopped carrier's zone before any CPL0 instruction.
+pub fn publish_x86_cpl0_carrier_capabilities(
+    zone: &X86Cpl0Zone,
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+) -> Result<(), X86CapabilityStampError> {
+    capabilities
+        .admit(X86_CPL0_IMPLEMENTED_POLICIES)
+        .map_err(X86CapabilityStampError::Conflict)?;
+    if zone.publish_carrier_capabilities(capabilities) {
+        Ok(())
+    } else {
+        Err(X86CapabilityStampError::AlreadyStamped)
+    }
+}
+
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const META_GPA: u64 = carrick_core_abi::X86_CPL0_METADATA_GPA;
 pub use carrick_core_abi::X86_CPL0_ZONE_OFFSET;
@@ -2551,8 +2630,8 @@ mod forward_execution_tests {
         assert_eq!(
             carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 1, 2, 3,
-                1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
         assert_eq!(
@@ -11235,5 +11314,86 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             .store(binding.thread_generation.raw(), Ordering::Release);
         task.publish_lifecycle(METADATA_VA + page_offset, METADATA_VA + slot_offset);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod carrier_record_admission_tests {
+    use super::*;
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, OwedWorkBoundary, PolicyConflict,
+    };
+
+    fn zone() -> Box<X86Cpl0Zone> {
+        let layout = std::alloc::Layout::new::<X86Cpl0Zone>();
+        // SAFETY: the zone is atomics and plain data; all-zero is valid.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<X86Cpl0Zone>();
+            assert!(!ptr.is_null());
+            Box::from_raw(ptr)
+        }
+    }
+
+    fn x86_record() -> CarrierCapabilities {
+        x86_cpl0_carrier_capabilities(
+            carrick_el1_abi::ThreadExecutors::RingScheduled,
+            core::num::NonZeroU8::new(2).unwrap(),
+            core::num::NonZeroU32::new(2).unwrap(),
+            carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::new(1_000_000_007).unwrap(),
+            ),
+        )
+    }
+
+    /// The x86 record KVM x86 and the soft x86 carrier stamp is admitted,
+    /// stamped once, and reads back with the CPL0 continuation boundary.
+    #[test]
+    fn x86_stamp_is_admitted_once_with_its_implementation() {
+        let zone = zone();
+        let record = x86_record();
+        assert_eq!(record.admit(X86_CPL0_IMPLEMENTED_POLICIES), Ok(()));
+        assert_eq!(publish_x86_cpl0_carrier_capabilities(&zone, record), Ok(()));
+        assert_eq!(zone.carrier_capabilities(), Some(record));
+        assert_eq!(
+            zone.carrier_capabilities().map(|r| r.owed_work_boundary()),
+            Some(OwedWorkBoundary::ContinuationBoundary)
+        );
+        assert_eq!(
+            publish_x86_cpl0_carrier_capabilities(&zone, record),
+            Err(X86CapabilityStampError::AlreadyStamped)
+        );
+    }
+
+    /// A stamp advertising what CPL0 does not implement (a guest COW grant,
+    /// or the ARM `ForwardOriginal` boundary x86 has no replay transport
+    /// for) is refused before it reaches the zone.
+    #[test]
+    fn x86_stamp_conflicting_with_cpl0_is_refused_unstamped() {
+        let base = x86_record().encode_policies();
+        let facts = (2u64 << 16) | (2 << 8) | 2;
+        for (policies, row) in [
+            ((base & !(0xf << 20)) | (1 << 20), PolicyConflict::CowSupply),
+            (
+                (base & !(0xf << 24)) | (1 << 24),
+                PolicyConflict::PrivateFileVenue,
+            ),
+            (
+                (base & !(0xf << 32)) | (1 << 32),
+                PolicyConflict::OwedWorkBoundary,
+            ),
+        ] {
+            let zone = zone();
+            let record = CarrierCapabilities::decode_from_wire(facts, 1_000_000_007, policies)
+                .expect("decodable");
+            assert_eq!(
+                publish_x86_cpl0_carrier_capabilities(&zone, record),
+                Err(X86CapabilityStampError::Conflict(row))
+            );
+            assert_eq!(
+                zone.carrier_capabilities(),
+                None,
+                "{row:?} reached the zone"
+            );
+        }
     }
 }

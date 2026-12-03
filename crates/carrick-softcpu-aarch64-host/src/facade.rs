@@ -103,9 +103,8 @@ pub fn soft_carrier_capabilities()
         TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
     })?;
     use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
         TimerDelivery, VcpuBudget,
     };
     Ok(CarrierCapabilities::new(CarrierCapabilitiesInit {
@@ -120,15 +119,8 @@ pub fn soft_carrier_capabilities()
         job_control: JobControl::Refused,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
-        host_file_venue: HostFileVenue::Refused,
         owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
         ring_records: RingRecords::Unrouted,
-        // The soft stage-2 serves shared futex words directly
-        // (`shared_futex_location` below) and its windows fork by COW
-        // (`fork_ram_strategy` below): the record names the same answers.
-        shared_futex_location: SharedFutexLocation::Direct,
-        fork_ram_strategy: ForkRamStrategy::Cow,
-        owner_copy_reach: OwnerCopyReach::PortalAdmitted,
     }))
 }
 
@@ -141,6 +133,7 @@ pub fn stamp_soft_boot_carrier_capabilities(
     write_gpa: impl FnOnce(u64, &[u8]) -> Result<(), TrapError>,
 ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
     let capabilities = soft_carrier_capabilities()?;
+    carrick_aarch64::admit_carrier_capabilities::<SoftAarch64Vmm<HostBlockRunner>>(capabilities)?;
     cpu.named.cntfrq = SystemValue(capabilities.counter_frequency().raw().get());
     let slot_gpa = carrick_el1_abi::EL1_ZONE_BASE
         + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
@@ -3502,7 +3495,10 @@ where
         let capabilities = soft_carrier_capabilities()?;
         if let Some(zone) = zone {
             // SAFETY: the boot image owns this retained zone and no guest has run.
-            carrick_aarch64::stamp_el1_carrier_capabilities(unsafe { &*zone }, capabilities)?;
+            carrick_aarch64::stamp_el1_carrier_capabilities::<SoftAarch64Vmm<X>>(
+                unsafe { &*zone },
+                capabilities,
+            )?;
         }
         let mailbox_ptr = stage2
             .host_ptr(

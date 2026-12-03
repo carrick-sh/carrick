@@ -4775,9 +4775,8 @@ fn unhome_preserves_distinct_slot_host_record() {
 #[test]
 fn carrier_capabilities_are_required_and_immutable_after_publication() {
     use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
         ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     let zone = zone();
@@ -4796,12 +4795,8 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
         job_control: JobControl::Served,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
-        host_file_venue: HostFileVenue::RingService,
         owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
         ring_records: RingRecords::Accepted,
-        shared_futex_location: SharedFutexLocation::Direct,
-        fork_ram_strategy: ForkRamStrategy::Cow,
-        owner_copy_reach: OwnerCopyReach::All,
     });
     assert!(zone.publish_carrier_capabilities(value));
     assert_eq!(zone.carrier_capabilities(), Some(value));
@@ -4812,9 +4807,8 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
 #[test]
 fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() {
     use carrick_guest_arch::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
         ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     // Carriers that populate boot memory by GPA writes (soft AArch64's bare
@@ -4834,12 +4828,8 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
         job_control: JobControl::Refused,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::HostEager,
-        host_file_venue: HostFileVenue::RingService,
         owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
         ring_records: RingRecords::Accepted,
-        shared_futex_location: SharedFutexLocation::Host,
-        fork_ram_strategy: ForkRamStrategy::Cow,
-        owner_copy_reach: OwnerCopyReach::PortalAdmitted,
     });
     let encoded = ZoneTables::<ThreadCtx>::encode_carrier_capabilities_slot(value);
     let zone = zone();

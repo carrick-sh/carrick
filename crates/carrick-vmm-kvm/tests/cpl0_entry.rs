@@ -190,9 +190,8 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
         .expect("one carrier-wide record stamped before boot");
     {
         use carrick_core_abi::carrier_capabilities::{
-            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
-            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
-            SignalDelivery, TimerDelivery,
+            CowSupply, ExecVenue, JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork,
+            RingRecords, SignalDelivery, TimerDelivery,
         };
         assert_eq!(
             capabilities.executors(),
@@ -211,18 +210,11 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
             capabilities.private_file_venue(),
             PrivateFileVenue::HostEager
         );
-        assert_eq!(capabilities.host_file_venue(), HostFileVenue::RingService);
         assert_eq!(
             capabilities.owed_work_boundary(),
             OwedWorkBoundary::ContinuationBoundary
         );
         assert_eq!(capabilities.ring_records(), RingRecords::Accepted);
-        assert_eq!(
-            capabilities.shared_futex_location(),
-            SharedFutexLocation::Direct
-        );
-        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::Cow);
-        assert_eq!(capabilities.owner_copy_reach(), OwnerCopyReach::All);
     }
 }
 

@@ -80,10 +80,14 @@ pub use carrick_hal::ForkRamStrategy;
 /// stopped carrier's retained EL1 zone before any guest boot instruction runs.
 /// Shared by HVF, KVM ARM, and the soft AArch64 carrier so every ARM backend
 /// enforces the same once-only, conflict-refusing protocol.
-pub fn stamp_el1_carrier_capabilities(
+///
+/// The stamp is admitted against `V::IMPLEMENTED_POLICIES` first: a record
+/// that advertises a policy the backend does not implement never boots.
+pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
     zone: &carrick_el1_abi::ZoneTables,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), TrapError> {
+    admit_carrier_capabilities::<V>(capabilities)?;
     match zone.carrier_capabilities() {
         None if zone.publish_carrier_capabilities(capabilities) => Ok(()),
         Some(existing) if existing == capabilities => Ok(()),
@@ -95,6 +99,43 @@ pub fn stamp_el1_carrier_capabilities(
         )),
     }
 }
+
+/// Admit a carrier record against what backend `V` really implements.
+pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
+    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+) -> Result<(), TrapError> {
+    capabilities.admit(V::IMPLEMENTED_POLICIES).map_err(|row| {
+        TrapError::Hypervisor(format!(
+            "carrier capabilities advertise {row:?} beyond the backend's implementation"
+        ))
+    })
+}
+
+/// The policies of an AArch64 backend that declares none: every row at its
+/// refusing value. It is also exactly what the trait defaults implement:
+/// [`Aarch64Vmm::prepare_exec_address_space`] refuses exact exec
+/// replacement, [`Aarch64Vmm::frame_cow_authority`] supplies no guest COW
+/// grant and [`Aarch64Vmm::private_file_view_granule`] no owner grant.
+pub const AARCH64_DEFAULT_IMPLEMENTED_POLICIES:
+    carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+    use carrick_guest_arch::carrier_capabilities::{
+        CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary, PrivateFileVenue,
+        ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+    };
+    ImplementedPolicies {
+        process_fork: ProcessFork::Refused,
+        exec_venue: ExecVenue::Refused,
+        signal_delivery: SignalDelivery::DefaultActionOnly,
+        timer_delivery: TimerDelivery::Refused,
+        job_control: JobControl::Refused,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        // The ARM EL1 venue settles owed work only by re-entering the
+        // original call (`Forward`); it has no continuation boundary.
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Unrouted,
+    }
+};
 
 /// The shared exit shape. Lifted from HVF's `applevisor` `ExitReason`+`ESR.EC`
 /// decode ∪ KVM's `VcpuExit::MmioWrite{gpa}`/`Kicked`/`Halt`. Backends decode
@@ -673,6 +714,12 @@ pub enum FrameCowWriteIntent {
 /// `carrick-x86`'s `X86Vmm`.
 pub trait Aarch64Vmm: Sized + GuestVmBackend {
     type Vcpu: Aarch64Vcpu;
+
+    /// What this backend really implements, declared beside the overrides
+    /// that implement it. Its carrier record is admitted against this before
+    /// any guest instruction ([`stamp_el1_carrier_capabilities`]).
+    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies =
+        AARCH64_DEFAULT_IMPLEMENTED_POLICIES;
 
     /// Physical counter rate the backend exposes to guest EL1. A carrier
     /// with an EL1 image must answer before its first guest run.

@@ -72,9 +72,8 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
     let capabilities = {
         use carrick_guest_arch::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-            PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
-            ThreadExecutors, TimerDelivery, VcpuBudget,
+            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
+            SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
         };
         CarrierCapabilities::new(CarrierCapabilitiesInit {
             executors: ThreadExecutors::Siblings,
@@ -82,18 +81,14 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
             vcpu_budget: VcpuBudget::new(budget),
             counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
             process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
+            exec_venue: ExecVenue::Refused,
             signal_delivery: SignalDelivery::Full,
             timer_delivery: TimerDelivery::Full,
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            host_file_venue: HostFileVenue::RingService,
             owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
             ring_records: RingRecords::Accepted,
-            shared_futex_location: SharedFutexLocation::Direct,
-            fork_ram_strategy: ForkRamStrategy::Cow,
-            owner_copy_reach: OwnerCopyReach::All,
         })
     };
     publish_carrier_facts(image, &ram, capabilities)?;
@@ -121,7 +116,7 @@ fn publish_carrier_facts(
             })?;
         // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
         let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
-        carrick_aarch64::stamp_el1_carrier_capabilities(zone, capabilities)?;
+        carrick_aarch64::stamp_el1_carrier_capabilities::<KvmAarch64Vmm>(zone, capabilities)?;
     }
     Ok(())
 }
@@ -345,6 +340,28 @@ impl GuestVmBackend for KvmAarch64Vmm {
 }
 
 impl Aarch64Vmm for KvmAarch64Vmm {
+    // KVM ARM keeps the trait defaults for `prepare_exec_address_space`
+    // (exact exec replacement refused), `frame_cow_authority` and
+    // `private_file_view_granule`: exec, guest COW grants and owner file
+    // grants are not implemented here.
+    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+        use carrick_guest_arch::carrier_capabilities::{
+            CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary,
+            PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+        };
+        ImplementedPolicies {
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::Refused,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+        }
+    };
+
     fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
         let frequency = std::num::NonZeroU64::new(crate::guest_setup::host_cntfrq_el0())
             .ok_or_else(|| {

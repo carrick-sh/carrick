@@ -836,7 +836,12 @@ impl HvpatchRuntimeDirectory {
         );
         // Every host exclusion of a published MM's EL1 editor settles the
         // guest COW completions EL1 recorded for it (see `guest_cow`).
+        // Row 7 of the stamped carrier record decides whether this carrier
+        // supplies guest COW grants at all; the kernel installs the
+        // settlement only for a `GuestGrant` record.
         carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(
+            carrick_el1_abi::zone_tables()
+                .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
             authority.guest_cow_settlement(),
         );
         self.slot_kicker.lock().get_or_insert_with(|| {

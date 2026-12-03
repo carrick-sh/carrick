@@ -379,8 +379,7 @@ mod tests {
             let capabilities = {
                 use carrick_core_abi::carrier_capabilities::{
                     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                    ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-                    PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
+                    JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
                     SignalDelivery, TimerDelivery, VcpuBudget,
                 };
                 CarrierCapabilities::new(CarrierCapabilitiesInit {
@@ -397,12 +396,8 @@ mod tests {
                     job_control: JobControl::Served,
                     cow_supply: CowSupply::HostOnly,
                     private_file_venue: PrivateFileVenue::HostEager,
-                    host_file_venue: HostFileVenue::RingService,
                     owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
                     ring_records: RingRecords::Accepted,
-                    shared_futex_location: SharedFutexLocation::Direct,
-                    fork_ram_strategy: ForkRamStrategy::Cow,
-                    owner_copy_reach: OwnerCopyReach::All,
                 })
             };
             assert!(zone.publish_carrier_capabilities(capabilities));

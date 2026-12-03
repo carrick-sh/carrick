@@ -99,17 +99,6 @@ pub enum PrivateFileVenue {
     HostEager = 2,
 }
 
-/// Whether the carrier serves host-file crossings through the ring service
-/// (plan §3 row 9). Fail-closed reading: [`HostFileVenue::Refused`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum HostFileVenue {
-    /// Ring host-file service is active.
-    RingService = 1,
-    /// Ring host-file service is refused.
-    Refused = 2,
-}
-
 /// Where owed host work is settled around a syscall boundary (plan §3 row 17).
 /// Required: no fail-closed default; absent or unknown refuses boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,42 +119,6 @@ pub enum RingRecords {
     Accepted = 1,
     /// Ring-built host records are not routed by this venue.
     Unrouted = 2,
-}
-
-/// How the carrier resolves `MAP_SHARED` futex backing locations (plan §3 row 19).
-/// Fail-closed reading: [`SharedFutexLocation::Host`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum SharedFutexLocation {
-    /// Carrier resolves shared futex backing directly from stage-2/GPA mappings.
-    Direct = 1,
-    /// Shared futex resolution goes through the host path.
-    Host = 2,
-}
-
-/// COW-inherit vs eager full-RAM copy at `fork(2)` (plan §3 row 20).
-/// Required: no fail-closed default; absent or unknown refuses boot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ForkRamStrategy {
-    /// KVM `MAP_PRIVATE` / NVMM host-fork COW: the child inherits RAM for free,
-    /// nothing is copied.
-    Cow = 1,
-    /// A backend whose guest RAM is `MAP_SHARED` / kernel-owned non-COW (HVF's
-    /// windows; bhyve's sysmem): the parent freezes the segment pre-fork and the
-    /// child rebuilds a fresh VM from it.
-    EagerCopy = 2,
-}
-
-/// Reach of the native owner's user-memory copies (plan §3 row 21, retired in R4).
-/// Fail-closed reading: [`OwnerCopyReach::PortalAdmitted`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum OwnerCopyReach {
-    /// Owner reaches every MM the carrier runs.
-    All = 1,
-    /// Owner reaches only MMs admitted by its portal.
-    PortalAdmitted = 2,
 }
 
 /// Nonzero guest-visible CPU count (plan §3 row 14).
@@ -213,12 +166,8 @@ pub struct CarrierCapabilitiesInit {
     pub job_control: JobControl,
     pub cow_supply: CowSupply,
     pub private_file_venue: PrivateFileVenue,
-    pub host_file_venue: HostFileVenue,
     pub owed_work_boundary: OwedWorkBoundary,
     pub ring_records: RingRecords,
-    pub shared_futex_location: SharedFutexLocation,
-    pub fork_ram_strategy: ForkRamStrategy,
-    pub owner_copy_reach: OwnerCopyReach,
 }
 
 /// Immutable facts constructed by the carrier before any guest boot code.
@@ -237,12 +186,8 @@ pub struct CarrierCapabilities {
     job_control: JobControl,
     cow_supply: CowSupply,
     private_file_venue: PrivateFileVenue,
-    host_file_venue: HostFileVenue,
     owed_work_boundary: OwedWorkBoundary,
     ring_records: RingRecords,
-    shared_futex_location: SharedFutexLocation,
-    fork_ram_strategy: ForkRamStrategy,
-    owner_copy_reach: OwnerCopyReach,
 }
 
 impl CarrierCapabilities {
@@ -259,12 +204,8 @@ impl CarrierCapabilities {
             job_control: init.job_control,
             cow_supply: init.cow_supply,
             private_file_venue: init.private_file_venue,
-            host_file_venue: init.host_file_venue,
             owed_work_boundary: init.owed_work_boundary,
             ring_records: init.ring_records,
-            shared_futex_location: init.shared_futex_location,
-            fork_ram_strategy: init.fork_ram_strategy,
-            owner_copy_reach: init.owner_copy_reach,
         }
     }
 
@@ -312,10 +253,6 @@ impl CarrierCapabilities {
         self.private_file_venue
     }
 
-    pub const fn host_file_venue(self) -> HostFileVenue {
-        self.host_file_venue
-    }
-
     pub const fn owed_work_boundary(self) -> OwedWorkBoundary {
         self.owed_work_boundary
     }
@@ -324,19 +261,8 @@ impl CarrierCapabilities {
         self.ring_records
     }
 
-    pub const fn shared_futex_location(self) -> SharedFutexLocation {
-        self.shared_futex_location
-    }
-
-    pub const fn fork_ram_strategy(self) -> ForkRamStrategy {
-        self.fork_ram_strategy
-    }
-
-    pub const fn owner_copy_reach(self) -> OwnerCopyReach {
-        self.owner_copy_reach
-    }
-
-    /// Encode the 13 policy rows into the 64-bit wire word (4 bits per row).
+    /// Encode the policy rows into the 64-bit wire word (4 bits per row).
+    /// Nibbles 7 and 10..=12 are retired (rows 9, 19, 20, 21) and stay zero.
     pub const fn encode_policies(self) -> u64 {
         (self.process_fork as u64)
             | ((self.exec_venue as u64) << 4)
@@ -345,20 +271,22 @@ impl CarrierCapabilities {
             | ((self.job_control as u64) << 16)
             | ((self.cow_supply as u64) << 20)
             | ((self.private_file_venue as u64) << 24)
-            | ((self.host_file_venue as u64) << 28)
             | ((self.owed_work_boundary as u64) << 32)
             | ((self.ring_records as u64) << 36)
-            | ((self.shared_futex_location as u64) << 40)
-            | ((self.fork_ram_strategy as u64) << 44)
-            | ((self.owner_copy_reach as u64) << 48)
     }
 
     /// Decode the wire words with fail-closed semantics:
     /// - Required fields (`executors`, `cpu_count`, `vcpu_budget`, `counter_frequency`,
-    ///   `owed_work_boundary`, `fork_ram_strategy`) return `None` when absent or invalid.
+    ///   `owed_work_boundary`) return `None` when absent or invalid.
+    /// - Any bit outside the live policy nibbles (the retired rows 9, 19, 20
+    ///   and 21, and everything above nibble 9) returns `None`: a stamp this
+    ///   reader cannot interpret never boots.
     /// - Non-required policy rows decode any unstamped (`0`) or unknown nibble to
     ///   their refusing variant.
     pub const fn decode_from_wire(facts: u64, frequency: u64, policies: u64) -> Option<Self> {
+        if policies & !LIVE_POLICY_NIBBLES != 0 {
+            return None;
+        }
         let executors = match facts & 0xff {
             1 => ThreadExecutors::Siblings,
             2 => ThreadExecutors::RingScheduled,
@@ -377,11 +305,6 @@ impl CarrierCapabilities {
         let owed_work_boundary = match (policies >> 32) & 0xf {
             1 => OwedWorkBoundary::ForwardOriginal,
             2 => OwedWorkBoundary::ContinuationBoundary,
-            _ => return None,
-        };
-        let fork_ram_strategy = match (policies >> 44) & 0xf {
-            1 => ForkRamStrategy::Cow,
-            2 => ForkRamStrategy::EagerCopy,
             _ => return None,
         };
         let process_fork = match policies & 0xf {
@@ -412,21 +335,9 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
-        let host_file_venue = match (policies >> 28) & 0xf {
-            1 => HostFileVenue::RingService,
-            _ => HostFileVenue::Refused,
-        };
         let ring_records = match (policies >> 36) & 0xf {
             1 => RingRecords::Accepted,
             _ => RingRecords::Unrouted,
-        };
-        let shared_futex_location = match (policies >> 40) & 0xf {
-            1 => SharedFutexLocation::Direct,
-            _ => SharedFutexLocation::Host,
-        };
-        let owner_copy_reach = match (policies >> 48) & 0xf {
-            1 => OwnerCopyReach::All,
-            _ => OwnerCopyReach::PortalAdmitted,
         };
         Some(Self::new(CarrierCapabilitiesInit {
             executors,
@@ -440,14 +351,99 @@ impl CarrierCapabilities {
             job_control,
             cow_supply,
             private_file_venue,
-            host_file_venue,
             owed_work_boundary,
             ring_records,
-            shared_futex_location,
-            fork_ram_strategy,
-            owner_copy_reach,
         }))
     }
+
+    /// Admit this stamp against what the carrier actually implements.
+    ///
+    /// A row may refuse more than its venue implements (fail closed), never
+    /// advertise more: advertising a served policy the venue refuses is a
+    /// conflict. The owed-work boundary has no refusing side and must match
+    /// exactly. Every backend calls this before any guest instruction runs.
+    pub const fn admit(self, implemented: ImplementedPolicies) -> Result<(), PolicyConflict> {
+        if matches!(self.process_fork, ProcessFork::Native)
+            && matches!(implemented.process_fork, ProcessFork::Refused)
+        {
+            return Err(PolicyConflict::ProcessFork);
+        }
+        if matches!(self.exec_venue, ExecVenue::NativeSuccessor)
+            && matches!(implemented.exec_venue, ExecVenue::Refused)
+        {
+            return Err(PolicyConflict::ExecVenue);
+        }
+        if matches!(self.signal_delivery, SignalDelivery::Full)
+            && matches!(
+                implemented.signal_delivery,
+                SignalDelivery::DefaultActionOnly
+            )
+        {
+            return Err(PolicyConflict::SignalDelivery);
+        }
+        if matches!(self.timer_delivery, TimerDelivery::Full)
+            && matches!(implemented.timer_delivery, TimerDelivery::Refused)
+        {
+            return Err(PolicyConflict::TimerDelivery);
+        }
+        if matches!(self.job_control, JobControl::Served)
+            && matches!(implemented.job_control, JobControl::Refused)
+        {
+            return Err(PolicyConflict::JobControl);
+        }
+        if matches!(self.cow_supply, CowSupply::GuestGrant)
+            && matches!(implemented.cow_supply, CowSupply::HostOnly)
+        {
+            return Err(PolicyConflict::CowSupply);
+        }
+        if matches!(self.private_file_venue, PrivateFileVenue::OwnerGrant)
+            && matches!(implemented.private_file_venue, PrivateFileVenue::HostEager)
+        {
+            return Err(PolicyConflict::PrivateFileVenue);
+        }
+        if self.owed_work_boundary as u8 != implemented.owed_work_boundary as u8 {
+            return Err(PolicyConflict::OwedWorkBoundary);
+        }
+        if matches!(self.ring_records, RingRecords::Accepted)
+            && matches!(implemented.ring_records, RingRecords::Unrouted)
+        {
+            return Err(PolicyConflict::RingRecords);
+        }
+        Ok(())
+    }
+}
+
+/// Every bit of the policy word a live row owns: nibbles 0..=6, 8 and 9.
+pub const LIVE_POLICY_NIBBLES: u64 = 0x0000_00ff_0fff_ffff;
+
+/// What one carrier's backend and execution venue really implement, declared
+/// beside the code that implements it (never derived from its stamp), and
+/// checked against the stamp by [`CarrierCapabilities::admit`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImplementedPolicies {
+    pub process_fork: ProcessFork,
+    pub exec_venue: ExecVenue,
+    pub signal_delivery: SignalDelivery,
+    pub timer_delivery: TimerDelivery,
+    pub job_control: JobControl,
+    pub cow_supply: CowSupply,
+    pub private_file_venue: PrivateFileVenue,
+    pub owed_work_boundary: OwedWorkBoundary,
+    pub ring_records: RingRecords,
+}
+
+/// The row of a stamp that advertises more than its carrier implements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyConflict {
+    ProcessFork,
+    ExecVenue,
+    SignalDelivery,
+    TimerDelivery,
+    JobControl,
+    CowSupply,
+    PrivateFileVenue,
+    OwedWorkBoundary,
+    RingRecords,
 }
 
 /// Identity issued for one process, never inherited by its fork child.
@@ -487,7 +483,7 @@ impl RootIdentity {
 }
 
 /// Separate ABI layout rows for the carrier and process lifetime records.
-pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 49] = [
+pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 37] = [
     2,
     core::mem::size_of::<CarrierCapabilities>() as u64,
     core::mem::align_of::<CarrierCapabilities>() as u64,
@@ -502,12 +498,8 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 49] = [
     core::mem::offset_of!(CarrierCapabilities, job_control) as u64,
     core::mem::offset_of!(CarrierCapabilities, cow_supply) as u64,
     core::mem::offset_of!(CarrierCapabilities, private_file_venue) as u64,
-    core::mem::offset_of!(CarrierCapabilities, host_file_venue) as u64,
     core::mem::offset_of!(CarrierCapabilities, owed_work_boundary) as u64,
     core::mem::offset_of!(CarrierCapabilities, ring_records) as u64,
-    core::mem::offset_of!(CarrierCapabilities, shared_futex_location) as u64,
-    core::mem::offset_of!(CarrierCapabilities, fork_ram_strategy) as u64,
-    core::mem::offset_of!(CarrierCapabilities, owner_copy_reach) as u64,
     ThreadExecutors::Siblings as u64,
     ThreadExecutors::RingScheduled as u64,
     ThreadExecutors::RootOnly as u64,
@@ -525,18 +517,10 @@ pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 49] = [
     CowSupply::HostOnly as u64,
     PrivateFileVenue::OwnerGrant as u64,
     PrivateFileVenue::HostEager as u64,
-    HostFileVenue::RingService as u64,
-    HostFileVenue::Refused as u64,
     OwedWorkBoundary::ForwardOriginal as u64,
     OwedWorkBoundary::ContinuationBoundary as u64,
     RingRecords::Accepted as u64,
     RingRecords::Unrouted as u64,
-    SharedFutexLocation::Direct as u64,
-    SharedFutexLocation::Host as u64,
-    ForkRamStrategy::Cow as u64,
-    ForkRamStrategy::EagerCopy as u64,
-    OwnerCopyReach::All as u64,
-    OwnerCopyReach::PortalAdmitted as u64,
 ];
 
 pub const ROOT_IDENTITY_LAYOUT_FACTS: [u64; 5] = [
@@ -562,12 +546,8 @@ const _: () = {
     assert!(core::mem::offset_of!(CarrierCapabilities, job_control) == 20);
     assert!(core::mem::offset_of!(CarrierCapabilities, cow_supply) == 21);
     assert!(core::mem::offset_of!(CarrierCapabilities, private_file_venue) == 22);
-    assert!(core::mem::offset_of!(CarrierCapabilities, host_file_venue) == 23);
-    assert!(core::mem::offset_of!(CarrierCapabilities, owed_work_boundary) == 24);
-    assert!(core::mem::offset_of!(CarrierCapabilities, ring_records) == 25);
-    assert!(core::mem::offset_of!(CarrierCapabilities, shared_futex_location) == 26);
-    assert!(core::mem::offset_of!(CarrierCapabilities, fork_ram_strategy) == 27);
-    assert!(core::mem::offset_of!(CarrierCapabilities, owner_copy_reach) == 28);
+    assert!(core::mem::offset_of!(CarrierCapabilities, owed_work_boundary) == 23);
+    assert!(core::mem::offset_of!(CarrierCapabilities, ring_records) == 24);
     assert!(ThreadExecutors::Siblings as u64 == 1);
     assert!(ThreadExecutors::RingScheduled as u64 == 2);
     assert!(ThreadExecutors::RootOnly as u64 == 3);
@@ -585,18 +565,10 @@ const _: () = {
     assert!(CowSupply::HostOnly as u64 == 2);
     assert!(PrivateFileVenue::OwnerGrant as u64 == 1);
     assert!(PrivateFileVenue::HostEager as u64 == 2);
-    assert!(HostFileVenue::RingService as u64 == 1);
-    assert!(HostFileVenue::Refused as u64 == 2);
     assert!(OwedWorkBoundary::ForwardOriginal as u64 == 1);
     assert!(OwedWorkBoundary::ContinuationBoundary as u64 == 2);
     assert!(RingRecords::Accepted as u64 == 1);
     assert!(RingRecords::Unrouted as u64 == 2);
-    assert!(SharedFutexLocation::Direct as u64 == 1);
-    assert!(SharedFutexLocation::Host as u64 == 2);
-    assert!(ForkRamStrategy::Cow as u64 == 1);
-    assert!(ForkRamStrategy::EagerCopy as u64 == 2);
-    assert!(OwnerCopyReach::All as u64 == 1);
-    assert!(OwnerCopyReach::PortalAdmitted as u64 == 2);
 
     assert!(core::mem::size_of::<RootIdentity>() == 8);
     assert!(core::mem::align_of::<RootIdentity>() == 4);
@@ -649,12 +621,8 @@ mod layout_manifest {
                      job_control: _,
                      cow_supply: _,
                      private_file_venue: _,
-                     host_file_venue: _,
                      owed_work_boundary: _,
                      ring_records: _,
-                     shared_futex_location: _,
-                     fork_ram_strategy: _,
-                     owner_copy_reach: _,
                  }: CarrierCapabilities| {};
         field!(CarrierCapabilities, executors, ThreadExecutors, 0, 1, 1);
         field!(CarrierCapabilities, cpu_count, CpuCount, 1, 1, 1);
@@ -690,50 +658,18 @@ mod layout_manifest {
         );
         field!(
             CarrierCapabilities,
-            host_file_venue,
-            HostFileVenue,
+            owed_work_boundary,
+            OwedWorkBoundary,
             23,
             1,
             1
         );
-        field!(
-            CarrierCapabilities,
-            owed_work_boundary,
-            OwedWorkBoundary,
-            24,
-            1,
-            1
-        );
-        field!(CarrierCapabilities, ring_records, RingRecords, 25, 1, 1);
-        field!(
-            CarrierCapabilities,
-            shared_futex_location,
-            SharedFutexLocation,
-            26,
-            1,
-            1
-        );
-        field!(
-            CarrierCapabilities,
-            fork_ram_strategy,
-            ForkRamStrategy,
-            27,
-            1,
-            1
-        );
-        field!(
-            CarrierCapabilities,
-            owner_copy_reach,
-            OwnerCopyReach,
-            28,
-            1,
-            1
-        );
+        field!(CarrierCapabilities, ring_records, RingRecords, 24, 1, 1);
         assert_eq!(
             CARRIER_CAPABILITIES_LAYOUT_FACTS,
             [
-                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 1, 2, 3,
-                1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
+                2, 32, 8, 0, 1, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 1, 2, 3, 1, 2, 1, 2, 1,
+                2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2
             ]
         );
     }
@@ -758,32 +694,30 @@ mod layout_manifest {
     fn wire_decode_fails_closed_on_unknown_and_rejects_missing_required() {
         let valid_facts = (2u64 << 16) | (2u64 << 8) | (ThreadExecutors::RingScheduled as u64);
         let valid_freq = 1_000_000_000u64;
-        // Missing required owed_work_boundary (0) and fork_ram_strategy (0) -> None.
+        // Missing required owed_work_boundary (0) -> None.
         assert_eq!(
             CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, 0),
             None
         );
-        // Only owed_work_boundary set, fork_ram_strategy missing -> None.
-        let only_owed = (OwedWorkBoundary::ContinuationBoundary as u64) << 32;
-        assert_eq!(
-            CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, only_owed),
-            None
-        );
-        // Only fork_ram_strategy set, owed_work_boundary missing -> None.
-        let only_fork_ram = (ForkRamStrategy::Cow as u64) << 44;
-        assert_eq!(
-            CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, only_fork_ram),
-            None
-        );
-        // Both required fields valid, all non-required nibbles zero (unstamped) or 0xf (unknown):
+        let owed = (OwedWorkBoundary::ContinuationBoundary as u64) << 32;
+        assert!(CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, owed).is_some());
+        // A stamp in any retired nibble (rows 9, 19, 20, 21) or above the
+        // live word is uninterpretable: it never boots.
+        for shift in [28u32, 40, 44, 48, 52, 60] {
+            assert_eq!(
+                CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, owed | (1 << shift)),
+                None,
+                "retired nibble at bit {shift}"
+            );
+        }
+        // Required field valid, all non-required nibbles zero (unstamped) or 0xf (unknown):
         // every non-required field MUST decode to its refusing/fail-closed variant.
         for noise in [0u64, 0xfu64] {
             let mut word = 0u64;
-            for shift in [0, 4, 8, 12, 16, 20, 24, 28, 36, 40, 48] {
+            for shift in [0, 4, 8, 12, 16, 20, 24, 36] {
                 word |= noise << shift;
             }
             word |= (OwedWorkBoundary::ForwardOriginal as u64) << 32;
-            word |= (ForkRamStrategy::EagerCopy as u64) << 44;
             let decoded = CarrierCapabilities::decode_from_wire(valid_facts, valid_freq, word)
                 .expect("required fields valid");
             assert_eq!(decoded.process_fork(), ProcessFork::Refused);
@@ -793,15 +727,135 @@ mod layout_manifest {
             assert_eq!(decoded.job_control(), JobControl::Refused);
             assert_eq!(decoded.cow_supply(), CowSupply::HostOnly);
             assert_eq!(decoded.private_file_venue(), PrivateFileVenue::HostEager);
-            assert_eq!(decoded.host_file_venue(), HostFileVenue::Refused);
             assert_eq!(
                 decoded.owed_work_boundary(),
                 OwedWorkBoundary::ForwardOriginal
             );
             assert_eq!(decoded.ring_records(), RingRecords::Unrouted);
-            assert_eq!(decoded.shared_futex_location(), SharedFutexLocation::Host);
-            assert_eq!(decoded.fork_ram_strategy(), ForkRamStrategy::EagerCopy);
-            assert_eq!(decoded.owner_copy_reach(), OwnerCopyReach::PortalAdmitted);
         }
+    }
+
+    fn serving() -> CarrierCapabilities {
+        CarrierCapabilities::new(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(NonZeroU8::MIN),
+            vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
+            counter_frequency: CounterFrequency::new(core::num::NonZeroU64::MIN),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::GuestGrant,
+            private_file_venue: PrivateFileVenue::OwnerGrant,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+        })
+    }
+
+    const REFUSING: ImplementedPolicies = ImplementedPolicies {
+        process_fork: ProcessFork::Refused,
+        exec_venue: ExecVenue::Refused,
+        signal_delivery: SignalDelivery::DefaultActionOnly,
+        timer_delivery: TimerDelivery::Refused,
+        job_control: JobControl::Refused,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::HostEager,
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Unrouted,
+    };
+
+    #[test]
+    fn admission_refuses_each_row_advertised_beyond_its_implementation() {
+        let all = ImplementedPolicies {
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::GuestGrant,
+            private_file_venue: PrivateFileVenue::OwnerGrant,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+        };
+        assert_eq!(serving().admit(all), Ok(()));
+        // Each row alone, refused by the implementation, is named.
+        let cases: [(ImplementedPolicies, PolicyConflict); 9] = [
+            (
+                ImplementedPolicies {
+                    process_fork: REFUSING.process_fork,
+                    ..all
+                },
+                PolicyConflict::ProcessFork,
+            ),
+            (
+                ImplementedPolicies {
+                    exec_venue: REFUSING.exec_venue,
+                    ..all
+                },
+                PolicyConflict::ExecVenue,
+            ),
+            (
+                ImplementedPolicies {
+                    signal_delivery: REFUSING.signal_delivery,
+                    ..all
+                },
+                PolicyConflict::SignalDelivery,
+            ),
+            (
+                ImplementedPolicies {
+                    timer_delivery: REFUSING.timer_delivery,
+                    ..all
+                },
+                PolicyConflict::TimerDelivery,
+            ),
+            (
+                ImplementedPolicies {
+                    job_control: REFUSING.job_control,
+                    ..all
+                },
+                PolicyConflict::JobControl,
+            ),
+            (
+                ImplementedPolicies {
+                    cow_supply: REFUSING.cow_supply,
+                    ..all
+                },
+                PolicyConflict::CowSupply,
+            ),
+            (
+                ImplementedPolicies {
+                    private_file_venue: REFUSING.private_file_venue,
+                    ..all
+                },
+                PolicyConflict::PrivateFileVenue,
+            ),
+            (
+                ImplementedPolicies {
+                    owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
+                    ..all
+                },
+                PolicyConflict::OwedWorkBoundary,
+            ),
+            (
+                ImplementedPolicies {
+                    ring_records: REFUSING.ring_records,
+                    ..all
+                },
+                PolicyConflict::RingRecords,
+            ),
+        ];
+        for (implemented, row) in cases {
+            assert_eq!(serving().admit(implemented), Err(row));
+        }
+        // Refusing more than implemented is always admissible.
+        let refusing = CarrierCapabilities::decode_from_wire(
+            (1 << 16) | (1 << 8) | 3,
+            1,
+            (OwedWorkBoundary::ForwardOriginal as u64) << 32,
+        )
+        .expect("decodable");
+        assert_eq!(refusing.admit(REFUSING), Ok(()));
+        assert_eq!(refusing.admit(all), Ok(()));
     }
 }

@@ -358,9 +358,8 @@ unsafe impl<A: CarrierReservationAccess> AddressSpaceBacking for CarrierPublicat
 mod tests {
     use super::*;
     use carrick_core_abi::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
         ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     use carrick_el1_abi::MetadataExtent;
@@ -467,12 +466,8 @@ mod tests {
             job_control: JobControl::Served,
             cow_supply,
             private_file_venue,
-            host_file_venue: HostFileVenue::RingService,
             owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
             ring_records: RingRecords::Accepted,
-            shared_futex_location: SharedFutexLocation::Direct,
-            fork_ram_strategy: ForkRamStrategy::Cow,
-            owner_copy_reach: OwnerCopyReach::All,
         })
     }
 

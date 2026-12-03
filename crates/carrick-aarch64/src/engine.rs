@@ -2586,6 +2586,9 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             let capabilities = zone.carrier_capabilities().ok_or_else(|| {
                 TrapError::Hypervisor("carrier capabilities missing before ARM guest entry".into())
             })?;
+            // A decodable record must also not advertise a policy this
+            // backend does not implement.
+            crate::vmm::admit_carrier_capabilities::<V>(capabilities)?;
             if capabilities.counter_frequency() != self.vm.carrier_counter_frequency()? {
                 return Err(TrapError::Hypervisor(
                     "carrier counter frequency mismatch before ARM guest entry".into(),

@@ -768,6 +768,70 @@ impl carrick_el1_abi::CowGrantSettlement for RecordingSettlement {
     fn release(&self, _excluded: &carrick_sched_core::ExcludedEditor<'_>) {}
 }
 
+use carrick_core_abi::carrier_capabilities::CowSupply;
+
+fn guest_grant_record(
+    cow_supply: CowSupply,
+) -> carrick_core_abi::carrier_capabilities::CarrierCapabilities {
+    use carrick_core_abi::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
+        ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors: ThreadExecutors::Siblings,
+        cpu_count: CpuCount::new(std::num::NonZeroU8::MIN),
+        vcpu_budget: VcpuBudget::new(std::num::NonZeroU32::MIN),
+        counter_frequency: carrick_guest_arch::CounterFrequency::new(std::num::NonZeroU64::MIN),
+        process_fork: ProcessFork::Native,
+        exec_venue: ExecVenue::NativeSuccessor,
+        signal_delivery: SignalDelivery::Full,
+        timer_delivery: TimerDelivery::Full,
+        job_control: JobControl::Served,
+        cow_supply,
+        private_file_venue: PrivateFileVenue::HostEager,
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Accepted,
+    })
+}
+
+/// Row 7 decides the global fallback: a `HostOnly` (or unstamped) carrier
+/// record never installs the pool's guest COW settlement, so a host
+/// exclusion runs none, even when the carrier offers one.
+#[test]
+fn a_host_only_record_never_installs_the_guest_cow_settlement() {
+    let _serial = GUEST_COW_RECORDER.lock();
+    let (spaces, occupancy) = space_tables();
+    let recorder = Arc::new(RecordingSettlement {
+        spaces,
+        runs: parking_lot::Mutex::new(Vec::new()),
+    });
+    assert!(!install_guest_cow_settlement(
+        Some(guest_grant_record(CowSupply::HostOnly)),
+        recorder.clone()
+    ));
+    assert!(!install_guest_cow_settlement(None, recorder.clone()));
+    let mm_fence = fence();
+    let publication = publish_for_test(spaces, occupancy, mm(42_309), &mm_fence, 0x3900).unwrap();
+    let exclusion = exclude_el1_editor_in(
+        SpaceTables {
+            spaces,
+            occupancy,
+            zone: None,
+            backing: None,
+        },
+        mm(42_309),
+    )
+    .expect("published");
+    assert!(
+        recorder.runs.lock().iter().all(|(key, _)| *key != 42_309),
+        "a HostOnly carrier ran the guest COW settlement"
+    );
+    drop(exclusion);
+    drop(publication);
+    mm_fence.end();
+}
+
 /// Guest EL1 COW completions must be settled before the host touches an
 /// MM, and only while no EL1 editor can add one: both host exclusions of an
 /// MM's editor (its page-table pause and a mutation guard) run the
@@ -780,7 +844,10 @@ fn every_host_exclusion_settles_guest_cow_after_the_editor_leaves() {
         spaces,
         runs: parking_lot::Mutex::new(Vec::new()),
     });
-    install_guest_cow_settlement(recorder.clone());
+    assert!(install_guest_cow_settlement(
+        Some(guest_grant_record(CowSupply::GuestGrant)),
+        recorder.clone()
+    ));
     // Other tests pause their own MMs through private tables too.
     let ours = || -> Vec<(u64, bool)> {
         recorder
@@ -847,7 +914,10 @@ fn carrier_work_answer_leaves_a_held_editor_to_the_forks_wait() {
         spaces,
         runs: parking_lot::Mutex::new(Vec::new()),
     });
-    install_guest_cow_settlement(recorder.clone());
+    assert!(install_guest_cow_settlement(
+        Some(guest_grant_record(CowSupply::GuestGrant)),
+        recorder.clone()
+    ));
     let ours = || -> Vec<(u64, bool)> {
         recorder
             .runs

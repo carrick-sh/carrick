@@ -166,9 +166,8 @@ pub fn classify_capability_refusal(
 mod tests {
     use super::*;
     use carrick_core_abi::carrier_capabilities::{
-        CarrierCapabilitiesInit, CowSupply, CpuCount, ForkRamStrategy, HostFileVenue,
-        OwedWorkBoundary, OwnerCopyReach, PrivateFileVenue, RingRecords, SharedFutexLocation,
-        ThreadExecutors, VcpuBudget,
+        CarrierCapabilitiesInit, CowSupply, CpuCount, OwedWorkBoundary, PrivateFileVenue,
+        RingRecords, ThreadExecutors, VcpuBudget,
     };
     use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
@@ -187,12 +186,8 @@ mod tests {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            host_file_venue: HostFileVenue::RingService,
             owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
             ring_records: RingRecords::Accepted,
-            shared_futex_location: SharedFutexLocation::Direct,
-            fork_ram_strategy: ForkRamStrategy::Cow,
-            owner_copy_reach: OwnerCopyReach::All,
         })
     }
 
@@ -211,12 +206,8 @@ mod tests {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            host_file_venue: HostFileVenue::Refused,
             owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
             ring_records: RingRecords::Unrouted,
-            shared_futex_location: SharedFutexLocation::Host,
-            fork_ram_strategy: ForkRamStrategy::EagerCopy,
-            owner_copy_reach: OwnerCopyReach::PortalAdmitted,
         })
     }
 
@@ -330,12 +321,8 @@ mod tests {
             job_control: JobControl::Refused,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            host_file_venue: HostFileVenue::RingService,
             owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
             ring_records: RingRecords::Accepted,
-            shared_futex_location: SharedFutexLocation::Host,
-            fork_ram_strategy: ForkRamStrategy::EagerCopy,
-            owner_copy_reach: OwnerCopyReach::PortalAdmitted,
         });
         assert_eq!(
             classify_capability_refusal(

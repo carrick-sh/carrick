@@ -5021,7 +5021,16 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
     let fixture = Fixture::new(0x10000, asid(1));
     let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
     carrick_el1_abi::record_el1_region_host_ptr(fixture.region.ptr.as_ptr() as usize);
-    install_guest_cow_settlement(Arc::new(FreeCompletions));
+    // A `GuestGrant` carrier (row 7): the settlement is installed.
+    let guest_grant = carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
+        (1 << 16) | (1 << 8) | 1,
+        1,
+        (1 << 20) | (1 << 32),
+    );
+    assert!(install_guest_cow_settlement(
+        guest_grant,
+        Arc::new(FreeCompletions)
+    ));
     let pool = carrick_el1_abi::cow_grant_pool_host().expect("the fixture's region holds the pool");
     let nz = |v| NonZeroU64::new(v).unwrap();
     pool.publish(
