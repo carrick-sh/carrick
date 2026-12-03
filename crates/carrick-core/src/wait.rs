@@ -523,7 +523,7 @@ pub fn space_access<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
 
 /// Result of admitting a selected thread through its MM gate.
 #[must_use]
-#[derive(Debug)]
+#[derive(::core::fmt::Debug)]
 pub enum GatedSwitchIn {
     Ready(Option<u64>),
     Parked,
