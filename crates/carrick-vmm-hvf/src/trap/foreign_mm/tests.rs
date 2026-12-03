@@ -14556,31 +14556,16 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
     let _guard = FOREIGN_MM_TEST_LOCK.lock();
     let _external = ExternalAliasStateRestore::capture();
     let _stub = ScopedStage2MapTestStub::enable();
-    // Transfer refill reads row 7 from the mapped carrier zone. Publish the
-    // real HVF policy source before exercising that production entry.
+    // Transfer refill reads row 7 from the mapped carrier zone.
     let mut region = carrick_test_support::TestEl1Region::zeroed();
     let region_ptr = region.as_mut_ptr() as usize;
     assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
-    carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
     struct ClearRegion(usize);
     impl Drop for ClearRegion {
         fn drop(&mut self) {
             carrick_el1_abi::clear_el1_region_host_ptr_if(self.0);
         }
     }
-    let _clear_region = ClearRegion(region_ptr);
-    let record =
-        carrick_aarch64::el1_carrier_capabilities::<crate::hvf_aarch64_engine::HvfAarch64Vmm>(
-            carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
-            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
-            carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
-        );
-    assert!(
-        carrick_el1_abi::zone_tables()
-            .expect("mapped zone")
-            .publish_carrier_capabilities(record)
-    );
     let transport = CarrierForeignMmTransport::new();
     let mut installed = install_mm(
         &transport,
@@ -14629,6 +14614,27 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
     .unwrap();
 
     let pool = carrick_el1_abi::CowGrantPool::new();
+    assert!(matches!(
+        context.refill_transfer_cow_in(&pool, None),
+        Err(TrapError::Hypervisor(ref message)) if message.contains("row 7 admission")
+    ));
+    assert!(pool.ready(mm.raw()).next().is_none());
+    // Stamp through HVF's boot admission path; only then may this same
+    // transfer produce physical supply.
+    carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
+    let _clear_region = ClearRegion(region_ptr);
+    let record =
+        carrick_aarch64::el1_carrier_capabilities::<crate::hvf_aarch64_engine::HvfAarch64Vmm>(
+            carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+            carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
+        );
+    carrick_aarch64::stamp_el1_carrier_capabilities::<crate::hvf_aarch64_engine::HvfAarch64Vmm>(
+        carrick_el1_abi::zone_tables().expect("mapped zone"),
+        record,
+    )
+    .expect("HVF's implemented policy record stamps the test zone");
     assert!(context.refill_transfer_cow_in(&pool, None).unwrap());
     let grants = pool.ready(mm.raw()).collect::<Vec<_>>();
     assert_eq!(grants.len(), 1);
