@@ -4,7 +4,7 @@ use crate::{
     PinnedMetadataExtent, ReservationMetadataAllocator,
 };
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 #[cfg(test)]
 mod interleaving_tests;
@@ -1666,6 +1666,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                 GRANT_EMPTY => break,
                 GRANT_LIVE => {
                     let identity = record.identity();
+                    // This is a read sequence across separate relaxed
+                    // fields. Keep them before the epoch recheck on ARM so
+                    // a reused slot cannot authenticate a torn identity.
+                    fence(Ordering::Acquire);
                     // The identity fields are separate relaxed atomics. A
                     // peer MM may reuse the slot between those loads; do not
                     // let a predicate perform arithmetic on a torn snapshot.
