@@ -1089,13 +1089,24 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         if !identity.valid() {
             return Err(FrameGrantResidencyRefusal::InvalidIdentity);
         }
-        // All size classes share one table. Check every covered page before
-        // admission so unlike classes cannot publish overlapping grants.
-        // Exact-MM editors serialize publications for this MM.
-        for page in (identity.semantic_base..identity.semantic_base + identity.len)
-            .step_by(GRANT_PAGE_SIZE as usize)
-        {
-            if self.lookup_held(identity.mm_key, page).is_some() {
+        // All size classes share one table. One scan over live intervals
+        // checks the whole proposed grant; checking each page through every
+        // class multiplied a 2 MiB publication into 512 full lookups. The
+        // exact-MM editor excludes concurrent changes to this MM. A peer MM
+        // may reuse a row while we scan, so authenticate its state epoch on
+        // both sides of the identity read.
+        let end = identity.semantic_base + identity.len;
+        for record in self.slots() {
+            let epoch = record.state.load(Ordering::Acquire);
+            if epoch & GRANT_STATE_MASK != GRANT_LIVE {
+                continue;
+            }
+            let other = record.identity();
+            if other.mm_key == identity.mm_key
+                && identity.semantic_base < other.semantic_base + other.len
+                && other.semantic_base < end
+                && record.state.load(Ordering::Acquire) == epoch
+            {
                 return Err(FrameGrantResidencyRefusal::Overlap);
             }
         }
@@ -2245,36 +2256,52 @@ mod tests {
     fn full_grant_publication_has_bounded_overlap_work() {
         use std::{cell::Cell, rc::Rc};
 
-        let table = table();
-        let large = FrameGrantResidencyIdentity {
-            semantic_base: 0x40_0000,
-            physical_ipa: 0x80_0000,
-            len: EL1_FRAME_GRANT_TARGET_SIZE,
-            ..identity()
-        };
-        let scans = Rc::new(Cell::new(0_usize));
-        let observed = Rc::clone(&scans);
-        let slot = pause::with(
-            move |point| {
-                if matches!(point, Point::Scanned { .. }) {
-                    observed.set(observed.get() + 1);
-                }
-            },
-            || table.try_publish(large),
-        );
-        assert!(slot.is_ok());
-        assert!(
-            scans.get() <= 32,
-            "one grant's overlap validation scanned {} size classes",
-            scans.get()
-        );
-        assert_eq!(
-            table
-                .lookup(large.mm_key, large.semantic_base)
-                .unwrap()
-                .identity,
-            large
-        );
+        for pages in [1, 16, 512] {
+            let table = table();
+            let grant = FrameGrantResidencyIdentity {
+                semantic_base: 0x40_0000,
+                physical_ipa: 0x80_0000,
+                len: pages * GRANT_PAGE_SIZE,
+                ..identity()
+            };
+            let scans = Rc::new(Cell::new(0_usize));
+            let observed = Rc::clone(&scans);
+            let slot = pause::with(
+                move |point| {
+                    if matches!(point, Point::Scanned { .. }) {
+                        observed.set(observed.get() + 1);
+                    }
+                },
+                || table.try_publish(grant),
+            );
+            assert!(slot.is_ok());
+            assert!(
+                scans.get() <= 32,
+                "{pages} page grant's overlap validation scanned {} size classes",
+                scans.get()
+            );
+            for address in [
+                grant.semantic_base,
+                grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+            ] {
+                assert_eq!(table.lookup(grant.mm_key, address).unwrap().identity, grant);
+            }
+            let overlap = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+                physical_ipa: 0x100_0000,
+                len: GRANT_PAGE_SIZE,
+                ..grant
+            };
+            assert_eq!(
+                table.try_publish(overlap),
+                Err(FrameGrantResidencyRefusal::Overlap)
+            );
+            let adjacent = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len,
+                ..overlap
+            };
+            assert!(table.try_publish(adjacent).is_ok());
+        }
     }
 
     #[test]

@@ -1,0 +1,21 @@
+schema_version = 1
+id = "kernel.mm.grant-publication-work"
+title = "Bound overlap validation for a guest frame grant"
+guest_surfaces = ["syscall:mmap", "syscall:fork", "kernel:anonymous-first-touch"]
+semantic_authority = [
+  "man 2 mmap: mapped pages retain their requested private or shared mapping semantics",
+  "man 2 fork: a child inherits its parent's memory mappings with private writes isolated",
+]
+fixture = "carrick-core-abi::mm::residency::tests::full_grant_publication_has_bounded_overlap_work"
+scale_points = [1, 16, 512]
+rationale = "A grant is one interval admission, independent of how many 4 KiB pages it covers. The exact-MM editor excludes competing publications for that MM. The VM-free witness calls the production try_publish entry and counts size-class scans without changing its decisions; a one-page, sixteen-page and full 2 MiB grant each require bounded overlap work. It also checks the first and last pages, an overlapping final page, and an adjacent non-overlapping grant."
+structural_budgets = []
+
+[bindings]
+vm_free = [
+  "carrick-core-abi::mm::residency::tests::full_grant_publication_has_bounded_overlap_work",
+]
+
+[bindings.unresolved]
+embed_structural = "The VM-free work witness is the registered structural budget; signed guest first-touch promotion is pending."
+docker = "The named Go scoreboard row compares the whole runtime with the native Docker oracle; this contract does not claim that one grant admission alone closes the row ratio."
