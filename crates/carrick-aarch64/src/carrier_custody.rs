@@ -96,6 +96,12 @@ pub enum CarrierVmCustodyError {
     /// The carrier could not prove its physical grants settled; the exact
     /// Destroying generation is retained.
     UnsettledPhysicalGrants,
+    /// The terminalization proof was minted by a different ledger than the
+    /// one being destroyed; the exact Destroying generation is retained.
+    ForeignLedgerProof,
+    /// A record of the Destroying generation is not terminalized; the exact
+    /// Destroying generation is retained.
+    UnterminalizedRecord,
 }
 
 /// The carrier VM's lifecycle.
@@ -233,13 +239,29 @@ pub enum Stage2PublishError {
 /// of the exact generation; a successful destroy must be committed before a
 /// later generation can begin creation.
 pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
+    /// This ledger's process-unique identity, which binds every
+    /// [`DestroyingTerminalized`] proof to the ledger that minted it.
+    id: CarrierVmLedgerId,
     state: parking_lot::Mutex<CarrierVmLedgerState>,
     brand: core::marker::PhantomData<fn() -> B>,
+}
+
+/// A ledger's identity. Allocated once per ledger and never reused, so a
+/// proof outlives neither its ledger's identity nor an address reuse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CarrierVmLedgerId(u64);
+
+impl CarrierVmLedgerId {
+    fn allocate() -> Self {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CarrierVmLedger")
+            .field("id", &self.id)
             .field("state", &self.state)
             .finish()
     }
@@ -251,12 +273,16 @@ pub struct CarrierVmLedgerGuard<'a, B: CarrierCustodyBrand> {
     state: parking_lot::MutexGuard<'a, CarrierVmLedgerState>,
     /// The generation [`CarrierVmLedger::lock_destroying`] terminalized.
     destroying: Option<CarrierVmGeneration>,
+    /// The ledger this lock belongs to.
+    ledger: CarrierVmLedgerId,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
 /// Proof that [`CarrierVmLedger::lock_destroying`] checked the exact
 /// Destroying generation and terminalized its records. Only that lock mints
-/// one, so a [`CarrierVmHandle::release_destroyed`] cannot skip it:
+/// one, and it names the ledger that minted it, so a
+/// [`CarrierVmHandle::release_destroyed`] can neither skip it nor hand in a
+/// proof from another ledger of the same brand:
 ///
 /// ```compile_fail,E0451
 /// use carrick_aarch64::carrier_custody::DestroyingTerminalized;
@@ -267,6 +293,7 @@ pub struct CarrierVmLedgerGuard<'a, B: CarrierCustodyBrand> {
 #[must_use]
 pub struct DestroyingTerminalized {
     generation: CarrierVmGeneration,
+    ledger: CarrierVmLedgerId,
 }
 
 impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
@@ -288,8 +315,10 @@ impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
     /// The proof that this lock terminalized its Destroying generation;
     /// `None` for a plain [`CarrierVmLedger::lock`].
     pub fn terminalized(&self) -> Option<DestroyingTerminalized> {
-        self.destroying
-            .map(|generation| DestroyingTerminalized { generation })
+        self.destroying.map(|generation| DestroyingTerminalized {
+            generation,
+            ledger: self.ledger,
+        })
     }
 
     /// Remove the exact record `id` and its extent index entry.
@@ -308,6 +337,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     /// A Vacant ledger whose first generation is 1.
     pub fn new(_seal: &B::Seal) -> Self {
         Self {
+            id: CarrierVmLedgerId::allocate(),
             state: parking_lot::Mutex::new(CarrierVmLedgerState {
                 next_generation: 1,
                 lifecycle: CarrierVmLifecycle::Vacant,
@@ -338,6 +368,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         CarrierVmLedgerGuard {
             state: self.state.lock(),
             destroying: None,
+            ledger: self.id,
             brand: core::marker::PhantomData,
         }
     }
@@ -500,6 +531,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         Ok(CarrierVmLedgerGuard {
             state,
             destroying: Some(generation),
+            ledger: self.id,
             brand: core::marker::PhantomData,
         })
     }
@@ -910,6 +942,14 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         let mut state = self.state.lock();
         match state.lifecycle {
             CarrierVmLifecycle::Destroying(current) if current == generation => {
+                // Vacant admits a successor: no record of the destroyed
+                // generation may still claim a live mapping.
+                if state.stage2_records.values().any(|record| {
+                    record.snapshot.vm_generation == generation
+                        && !record.snapshot.terminalized_by_vm_destroy
+                }) {
+                    return Err(CarrierVmCustodyError::UnterminalizedRecord);
+                }
                 state.lifecycle = CarrierVmLifecycle::Vacant;
                 Ok(())
             }
@@ -992,6 +1032,9 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     // must never race an old callback through the process-global ABI view.
     vm.join_physical_callbacks(seal);
     let (released, terminalized) = vm.release_destroyed(seal, generation)?;
+    if terminalized.ledger != ledger.id {
+        return Err(CarrierVmCustodyError::ForeignLedgerProof);
+    }
     if terminalized.generation != generation {
         return Err(CarrierVmCustodyError::StaleGeneration);
     }
