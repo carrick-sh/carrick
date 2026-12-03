@@ -4711,6 +4711,21 @@ fn production_wait4_status_editor_busy_once_parks_then_reaps() {
     );
 }
 
+/// #3532 on x86 CPL0: as above, with the child's CPU running its scheduler
+/// entry after the child's exit inside the parent's park window: after the
+/// parent's owner wait parks, before the parent's own scheduler entry (on a
+/// loaded KVM host, while the parent rings its work doorbell). The editor
+/// holder's release belongs to the parked waiter: a peer entry that takes it
+/// publishes it on the child's MM, and the parent stays parked on its own
+/// MM's editor lane until the bound. Exit 95: the ordering never happened.
+#[test]
+fn production_wait4_status_editor_release_survives_a_peer_scheduler_entry() {
+    instrumented_wait4_output_witness(
+        "production_wait4_status_editor_release_survives_a_peer_scheduler_entry",
+        &["-DWAIT_STATUS=1", "-DWAIT_EDITOR=1", "-DWAIT_PEER_ENTRY=1"],
+    );
+}
+
 #[test]
 fn production_wait4_status_copy_busy_once_then_reaps() {
     instrumented_wait4_output_witness(

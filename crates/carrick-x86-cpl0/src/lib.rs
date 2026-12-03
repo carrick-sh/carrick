@@ -138,6 +138,10 @@ mod test_support {
     /// has already committed.
     pub const INJECT_REPLAY_SETTLEMENT_REFUSAL_ONCE: u64 = 0xffff_ffff_ffff_fe1d;
     pub const INJECT_PEER_IDLE_RELEASE_ONCE: u64 = 0xffff_ffff_ffff_fe18;
+    /// #3532: order another CPU's scheduler entry inside the next edit
+    /// park's window (before the waiter's own entry). 0 when armed; a later
+    /// call returns the ordering's state, 4 once the peer entry passed.
+    pub const INJECT_PEER_ENTRY_AT_EDIT_PARK: u64 = 0xffff_ffff_ffff_fe73;
     /// The calling member blocks SIGUSR1 at the signal checkpoint of its
     /// second syscall return from now (the first is this call's own return).
     /// A `kill` issued right after therefore sees the member eligible when it
@@ -1514,6 +1518,94 @@ mod test_support {
             *BIRTH_WAITER.lock() = None;
         }
     }
+    // #3532: another process's scheduler entry lands between a waiter's
+    // edit park and the waiter's own scheduler entry. On KVM the waiter
+    // rings its work doorbell (a host exit) after it parks and before it
+    // reaches `schedule`, so a forked child whose root-exit re-entry is late
+    // (a loaded host) runs its CPU's scheduler entry inside that window.
+    // Armed by the parent before its fork: the first scheduler entry on
+    // another CPU whose current task is another MM is held until an edit park is published,
+    // then runs its own entry; the parked waiter's entry waits until that
+    // entry has passed. No spin bound: only the other CPU's step ends a
+    // stop, and the test's own bound fails a run that never takes it.
+    const PEER_ENTRY_ARMED: u8 = 1;
+    const PEER_ENTRY_HELD: u8 = 2;
+    const PEER_ENTRY_PARKED: u8 = 3;
+    const PEER_ENTRY_PASSED: u8 = 4;
+    static PEER_ENTRY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static PEER_ENTRY_ARMING_MM: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static PEER_ENTRY_ARMING_SLOT: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    static PEER_ENTRY_SLOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// Arm the ordering for the caller's MM, or read its state back: 4 once
+    /// another process's scheduler entry ran inside the waiter's park window.
+    fn arm_peer_entry_at_edit_park(task: &carrick_el1_abi::CurrentTask, slot: u32) -> u64 {
+        match PEER_ENTRY.load(Ordering::Acquire) {
+            0 => {
+                PEER_ENTRY_ARMING_MM.store(task.mm.key.load(Ordering::Acquire), Ordering::Release);
+                PEER_ENTRY_ARMING_SLOT.store(slot + 1, Ordering::Release);
+                PEER_ENTRY.store(PEER_ENTRY_ARMED, Ordering::Release);
+                0
+            }
+            state => u64::from(state),
+        }
+    }
+
+    /// Called at a scheduler entry on `slot`, before its injected-holder
+    /// release: another process's entry waits for the waiter's park; the
+    /// waiter's entry waits for that entry to pass.
+    pub fn order_peer_entry_at_edit_park(
+        slot: carrick_sched_core::SlotId,
+        current: &carrick_el1_abi::CurrentTask,
+    ) {
+        let me = u32::from(slot.raw()) + 1;
+        match PEER_ENTRY.load(Ordering::Acquire) {
+            PEER_ENTRY_ARMED => {
+                let mm = current.mm.key.load(Ordering::Acquire);
+                if mm == 0
+                    || mm == PEER_ENTRY_ARMING_MM.load(Ordering::Acquire)
+                    || me == PEER_ENTRY_ARMING_SLOT.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                PEER_ENTRY_SLOT.store(me, Ordering::Release);
+                if PEER_ENTRY
+                    .compare_exchange(
+                        PEER_ENTRY_ARMED,
+                        PEER_ENTRY_HELD,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    while PEER_ENTRY.load(Ordering::Acquire) != PEER_ENTRY_PARKED {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            PEER_ENTRY_PARKED if PEER_ENTRY_SLOT.load(Ordering::Acquire) != me => {
+                while PEER_ENTRY.load(Ordering::Acquire) != PEER_ENTRY_PASSED {
+                    core::hint::spin_loop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Called after the scheduler entry's injected-holder release on `slot`.
+    pub fn pass_peer_entry_at_edit_park(slot: carrick_sched_core::SlotId) {
+        if PEER_ENTRY_SLOT.load(Ordering::Acquire) == u32::from(slot.raw()) + 1 {
+            let _ = PEER_ENTRY.compare_exchange(
+                PEER_ENTRY_PARKED,
+                PEER_ENTRY_PASSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     // Test-only actor ordering: armed by CPU0's fixture syscall; CPU0
     // publishes Parked before requesting CPU1's scheduler to release it.
     // The production object-wait queue and notification choose the wake target.
@@ -1548,6 +1640,12 @@ mod test_support {
 
     pub fn publish_edit_park() {
         EDIT_PARK_PUBLISHED.store(true, Ordering::Release);
+        let _ = PEER_ENTRY.compare_exchange(
+            PEER_ENTRY_HELD,
+            PEER_ENTRY_PARKED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub fn take_edit_park() -> bool {
@@ -1853,6 +1951,12 @@ mod test_support {
         binding: &carrick_el1::isa::x86::context::native::CpuBinding,
     ) -> Option<u64> {
         match native {
+            INJECT_PEER_ENTRY_AT_EDIT_PARK => {
+                // SAFETY: dispatch runs on the CPU that owns this task binding.
+                let task =
+                    unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+                Some(arm_peer_entry_at_edit_park(task, binding.cpu_slot))
+            }
             INJECT_PEER_IDLE_RELEASE_ONCE => PEER_IDLE_RELEASE
                 .compare_exchange(0, RELEASE_ARMED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
