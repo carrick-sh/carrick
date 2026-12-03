@@ -892,6 +892,10 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     }
 }
 
+/// The carrier could not prove a destroyed VM's physical grants settled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnsettledPhysicalGrants;
+
 /// A carrier's hardware VM handle, as the custody protocol sees it.
 ///
 /// The applevisor (or KVM, or soft) handle stays in the carrier. The neutral
@@ -939,7 +943,7 @@ pub trait CarrierVmHandle {
     fn settle_physical_grants(
         &self,
         seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
-    ) -> Result<(), ()>;
+    ) -> Result<(), UnsettledPhysicalGrants>;
 
     /// The VM is gone and custody is Vacant: publish the release.
     fn vm_released(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
@@ -962,7 +966,7 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     vm.join_physical_callbacks(seal);
     let released = vm.release_destroyed(seal, generation)?;
     vm.settle_physical_grants(seal)
-        .map_err(|()| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
+        .map_err(|UnsettledPhysicalGrants| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
     drop(released);
     ledger.finish_destroy(generation)
 }

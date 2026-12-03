@@ -5491,10 +5491,10 @@ fn structural_vvar_fork_inheritance_requires_exact_live_custody() {
         "a structural generation without its exact owner Arc must fail closed",
     );
     {
-        let mut state = transport.custody.state.lock();
-        state.lifecycle = CarrierVmLifecycle::Creating(CarrierVmGeneration(
+        let mut state = transport.custody.ledger_state();
+        state.set_lifecycle_for_test(CarrierVmLifecycle::Creating(CarrierVmGeneration(
             identity.vm_generation.0.wrapping_add(1),
-        ));
+        )));
     }
     assert!(
         inherited_fork_inventory_extents_indexed(&transport.custody, &desc, &inventory_index)
@@ -5502,11 +5502,10 @@ fn structural_vvar_fork_inheritance_requires_exact_live_custody() {
         "a structural owner outside its custody generation must fail closed",
     );
     {
-        let mut state = transport.custody.state.lock();
-        state.lifecycle = CarrierVmLifecycle::Live(identity.vm_generation);
+        let mut state = transport.custody.ledger_state();
+        state.set_lifecycle_for_test(CarrierVmLifecycle::Live(identity.vm_generation));
         state
-            .stage2_records
-            .get_mut(&identity.record_id)
+            .record_mut(identity.record_id)
             .expect("structural vvar custody record")
             .snapshot
             .terminalized_by_vm_destroy = true;
@@ -5517,10 +5516,9 @@ fn structural_vvar_fork_inheritance_requires_exact_live_custody() {
         "a terminal structural custody record must fail closed",
     );
     {
-        let mut state = transport.custody.state.lock();
+        let mut state = transport.custody.ledger_state();
         state
-            .stage2_records
-            .get_mut(&identity.record_id)
+            .record_mut(identity.record_id)
             .expect("structural vvar custody record")
             .snapshot
             .terminalized_by_vm_destroy = false;
