@@ -249,7 +249,24 @@ impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
 /// carrier makes while it holds its own custody around the ledger's.
 pub struct CarrierVmLedgerGuard<'a, B: CarrierCustodyBrand> {
     state: parking_lot::MutexGuard<'a, CarrierVmLedgerState>,
+    /// The generation [`CarrierVmLedger::lock_destroying`] terminalized.
+    destroying: Option<CarrierVmGeneration>,
     brand: core::marker::PhantomData<fn() -> B>,
+}
+
+/// Proof that [`CarrierVmLedger::lock_destroying`] checked the exact
+/// Destroying generation and terminalized its records. Only that lock mints
+/// one, so a [`CarrierVmHandle::release_destroyed`] cannot skip it:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::carrier_custody::DestroyingTerminalized;
+/// use carrick_core::mm::retirement::CarrierVmGeneration;
+/// let _ = DestroyingTerminalized { generation: CarrierVmGeneration(1) };
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub struct DestroyingTerminalized {
+    generation: CarrierVmGeneration,
 }
 
 impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
@@ -266,6 +283,13 @@ impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
     /// Edit the exact record `id` under the carrier's seal.
     pub fn record_mut(&mut self, id: CarrierStage2RecordId) -> Option<&mut CarrierStage2Record> {
         self.state.stage2_records.get_mut(&id)
+    }
+
+    /// The proof that this lock terminalized its Destroying generation;
+    /// `None` for a plain [`CarrierVmLedger::lock`].
+    pub fn terminalized(&self) -> Option<DestroyingTerminalized> {
+        self.destroying
+            .map(|generation| DestroyingTerminalized { generation })
     }
 
     /// Remove the exact record `id` and its extent index entry.
@@ -313,6 +337,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     pub fn lock(&self, _seal: &B::Seal) -> CarrierVmLedgerGuard<'_, B> {
         CarrierVmLedgerGuard {
             state: self.state.lock(),
+            destroying: None,
             brand: core::marker::PhantomData,
         }
     }
@@ -474,6 +499,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         state.terminalize_generation(generation);
         Ok(CarrierVmLedgerGuard {
             state,
+            destroying: Some(generation),
             brand: core::marker::PhantomData,
         })
     }
@@ -931,12 +957,13 @@ pub trait CarrierVmHandle {
     /// Release the carrier custody bound to `generation`. Take the
     /// carrier's outer locks first, then [`CarrierVmLedger::lock_destroying`]
     /// (it re-checks the exact generation and terminalizes its records);
-    /// return what must outlive the physical proof.
+    /// return what must outlive the physical proof, with that guard's
+    /// [`CarrierVmLedgerGuard::terminalized`] proof.
     fn release_destroyed(
         &self,
         seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
         generation: CarrierVmGeneration,
-    ) -> Result<Self::Released, CarrierVmCustodyError>;
+    ) -> Result<(Self::Released, DestroyingTerminalized), CarrierVmCustodyError>;
 
     /// Prove every physical grant into the destroyed VM settled. A failure
     /// retains the exact Destroying generation.
@@ -964,7 +991,10 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     // Join physical callbacks before publishing Vacant: a successor VM
     // must never race an old callback through the process-global ABI view.
     vm.join_physical_callbacks(seal);
-    let released = vm.release_destroyed(seal, generation)?;
+    let (released, terminalized) = vm.release_destroyed(seal, generation)?;
+    if terminalized.generation != generation {
+        return Err(CarrierVmCustodyError::StaleGeneration);
+    }
     vm.settle_physical_grants(seal)
         .map_err(|UnsettledPhysicalGrants| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
     drop(released);

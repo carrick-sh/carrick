@@ -1277,11 +1277,20 @@ where
         &self,
         seal: &HvfCustodySeal,
         generation: CarrierVmGeneration,
-    ) -> Result<crate::fork_stock::ForkStockHostCustody, CarrierVmCustodyError> {
+    ) -> Result<
+        (
+            crate::fork_stock::ForkStockHostCustody,
+            carrick_aarch64::carrier_custody::DestroyingTerminalized,
+        ),
+        CarrierVmCustodyError,
+    > {
         let custody = self.custody;
         // Match grant publication/return: aperture precedes lifecycle state.
         let mut metadata = custody.metadata_aperture.lock();
         let mut state = custody.state.lock_destroying(seal, generation)?;
+        let terminalized = state
+            .terminalized()
+            .ok_or(CarrierVmCustodyError::StaleGeneration)?;
         if let CarrierFramePoolState::Active(pool) = std::mem::replace(
             &mut *custody.frame_pool.lock(),
             CarrierFramePoolState::Uninitialized,
@@ -1297,13 +1306,14 @@ where
         metadata.release_destroyed_vm(generation.0, |identity| {
             let _ = state.remove_record(identity.record_id);
         });
-        Ok(std::mem::replace(
+        let stock = std::mem::replace(
             &mut *custody.fork_stock.lock(),
             crate::fork_stock::ForkStockHostCustody::with_asids(
                 custody.transfer_carrier,
                 custody.asids.clone(),
             ),
-        ))
+        );
+        Ok((stock, terminalized))
     }
 
     fn settle_physical_grants(
