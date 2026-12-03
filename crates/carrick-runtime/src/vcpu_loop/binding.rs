@@ -11643,9 +11643,17 @@ mod tests {
         admit_notified(region, child_mm.raw(), ROOT + 0x4000_0000, 1, 0);
         carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
         let _clear_region = ClearRegion;
-        carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(Arc::new(
-            FreeCompletions,
-        ));
+        // A `GuestGrant` carrier (row 7): the settlement is installed.
+        assert!(
+            carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(
+                carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
+                    (1 << 16) | (1 << 8) | 1,
+                    1,
+                    (1 << 20) | (1 << 32),
+                ),
+                Arc::new(FreeCompletions),
+            )
+        );
         let zone: &'static carrick_el1_abi::ZoneTables = region.zone();
         carrick_kernel::el1_zone::with_test_zone(zone, || {
             let pool = carrick_el1_abi::cow_grant_pool_host().unwrap();
