@@ -14569,14 +14569,13 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
         }
     }
     let _clear_region = ClearRegion(region_ptr);
-    let record = carrick_aarch64::el1_carrier_capabilities::<
-        crate::hvf_aarch64_engine::HvfAarch64Vmm,
-    >(
-        carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-        carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
-        carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
-        carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
-    );
+    let record =
+        carrick_aarch64::el1_carrier_capabilities::<crate::hvf_aarch64_engine::HvfAarch64Vmm>(
+            carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
+            carrick_guest_arch::carrier_capabilities::CpuCount::new(core::num::NonZeroU8::MIN),
+            carrick_guest_arch::carrier_capabilities::VcpuBudget::new(core::num::NonZeroU32::MIN),
+            carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
+        );
     assert!(
         carrick_el1_abi::zone_tables()
             .expect("mapped zone")
