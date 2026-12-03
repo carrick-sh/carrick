@@ -43,16 +43,20 @@ impl TestVm {
     }
 }
 
+/// The double's released custody. It holds its ledger weakly: custody
+/// parked in the ledger must not keep the ledger alive, or a dropped
+/// ledger's parked custody could never be observed.
 struct Released(
-    std::sync::Arc<Ledger>,
+    std::sync::Weak<Ledger>,
     std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 );
 impl Drop for Released {
     fn drop(&mut self) {
-        let lifecycle = self.0.lock(&SEAL).lifecycle();
-        self.1
-            .lock()
-            .push(format!("released-dropped:{lifecycle:?}"));
+        let event = match self.0.upgrade() {
+            Some(ledger) => format!("released-dropped:{:?}", ledger.lock(&SEAL).lifecycle()),
+            None => "released-dropped:ledger-gone".to_owned(),
+        };
+        self.1.lock().push(event);
     }
 }
 
@@ -88,7 +92,7 @@ impl CarrierVmHandle for TestVm {
         self.event("release_destroyed");
         Ok((
             Released(
-                std::sync::Arc::clone(&self.ledger),
+                std::sync::Arc::downgrade(&self.ledger),
                 std::sync::Arc::clone(&self.events),
             ),
             terminalized,
@@ -929,4 +933,70 @@ fn unsettled_physical_grants_keep_the_released_custody_alive() {
     );
     assert!(!ledger.has_parked_release());
     assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+}
+
+/// Review P0 1 on #3536 round 3: after a refused physical proof, the
+/// carrier's own destroy entry (HVF's carrier exit and execve rebuild call
+/// `destroy_vm_with_custody` with the Live target) must retry the exact
+/// Destroying generation's parked custody and reach Vacant, without a
+/// second raw destroy or a second release.
+#[test]
+fn live_destroy_entry_retries_a_parked_destroying_generation_to_vacant() {
+    let (ledger, generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.settle_ok.set(false);
+    assert_eq!(
+        destroy_live(&vm),
+        Err(CarrierVmDestroyError::Transition {
+            transition: "commit_destroy",
+            error: CarrierVmCustodyError::UnsettledPhysicalGrants,
+        })
+    );
+    assert!(ledger.has_parked_release());
+
+    vm.events.lock().clear();
+    vm.settle_ok.set(true);
+    assert_eq!(destroy_live(&vm), Ok(()), "the carrier's entry retries");
+    let destroying = format!("{:?}", CarrierVmLifecycle::Destroying(generation));
+    assert_eq!(
+        *vm.events.lock(),
+        vec![
+            format!("join:{destroying}"),
+            "settle".to_owned(),
+            format!("released-dropped:{destroying}"),
+            format!("vm_released:{:?}", CarrierVmLifecycle::Vacant),
+        ],
+        "no second raw destroy or release; the release publishes once, at Vacant"
+    );
+    assert!(!ledger.has_parked_release());
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+
+    // Vacant is done: the entry has nothing left to destroy or publish.
+    vm.events.lock().clear();
+    assert_eq!(destroy_live(&vm), Ok(()));
+    assert!(vm.events.lock().is_empty(), "{:?}", vm.events.lock());
+}
+
+/// Review P0 2 on #3536 round 3: a ledger dropped while a refused commit's
+/// released custody is parked must not free it (HVF's owns fork-stock
+/// backing, which only the physical proof may release): the custody leaks.
+#[test]
+fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
+    let (ledger, _generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.settle_ok.set(false);
+    assert!(destroy_live(&vm).is_err());
+    assert!(ledger.has_parked_release());
+    let events = std::sync::Arc::clone(&vm.events);
+    events.lock().clear();
+    drop(vm);
+    drop(ledger);
+    assert!(
+        !events
+            .lock()
+            .iter()
+            .any(|event| event.starts_with("released-dropped")),
+        "parked custody freed without its physical proof: {:?}",
+        events.lock()
+    );
 }
