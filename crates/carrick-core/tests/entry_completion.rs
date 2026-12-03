@@ -2653,3 +2653,70 @@ fn service_park_refuses_owner_slot_take_and_restore() {
         );
     }
 }
+
+#[test]
+fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
+    use carrick_core::wait::{GatedSwitchIn, admit_gated_switch_in, space_access};
+    use carrick_sched_core::{OwedPasses, ShortLockSpin};
+
+    let zone = compact_zone();
+    let (slot, record, binding) = running_compact(&zone, 11);
+    let mm = core::num::NonZeroU64::new(binding.mm.raw()).unwrap();
+    let complete = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, _>| {
+        let _ = owned.into_parts();
+    };
+    let entry = zone.space_entry(mm).unwrap();
+    entry
+        .admit_notifications(core::num::NonZeroU64::MIN, &ShortLockSpin, &complete)
+        .unwrap();
+    let access = space_access(&zone, slot, |_, _, effects| {
+        let _ = effects.deliver_handbacks(&mut |_| {});
+    });
+
+    let passes = OwedPasses::new();
+    let address = 0x1000;
+    let guard = zone
+        .lock(
+            ZoneTables::<carrick_sched_core::ParkedContextWords>::bucket_of(mm.get(), address),
+            &ShortLockSpin,
+        )
+        .unwrap();
+    let seq = zone.next_seq(record);
+    zone.enqueue(&guard, record, seq, mm.get(), address, u32::MAX, 0)
+        .unwrap();
+    zone.set_deadline(record, 500);
+    zone.arm_timer(slot, record, seq).unwrap();
+    assert!(zone.publish_guest_park(&guard, slot, record, seq));
+    drop(guard);
+    zone.clear_current(slot);
+
+    let result = 0xa92e_175b_c643_f08d;
+    assert_eq!(
+        zone.expire_timer(
+            slot,
+            500,
+            result,
+            &complete,
+            &passes,
+            &mut Default::default()
+        ),
+        Ok(true)
+    );
+    let switched = zone.switch_in_full(slot, &passes).unwrap();
+    access.raise(entry.index());
+    let mut installs = 0;
+    let admitted = admit_gated_switch_in(&zone, slot, mm, switched, &complete, || {
+        installs += 1;
+        let installed = zone.install_space(slot, mm.get()).is_some();
+        if installs == 1 {
+            assert!(!installed);
+            access.lower(entry.index());
+        }
+        installed
+    });
+    assert!(matches!(admitted, GatedSwitchIn::Ready(Some(word)) if word == result));
+    assert_eq!(installs, 2);
+    assert!(zone.running_record(slot, record).unwrap().unswitch(&passes));
+    let resumed = zone.switch_in_full(slot, &passes).unwrap();
+    assert_eq!(zone.commit_switch_in(slot, resumed), None);
+}
