@@ -11398,4 +11398,30 @@ mod carrier_record_admission_tests {
             );
         }
     }
+
+    /// CPL0 serves rows 2-6 unconditionally; a caller must not stamp a
+    /// refusal that the carrier will never enforce.
+    #[test]
+    fn x86_stamp_refusing_a_served_row_is_refused_unstamped() {
+        let base = x86_record().encode_policies();
+        let facts = (2u64 << 16) | (2 << 8) | 2;
+        for (shift, row) in [
+            (0, PolicyConflict::ProcessFork),
+            (4, PolicyConflict::ExecVenue),
+            (8, PolicyConflict::SignalDelivery),
+            (12, PolicyConflict::TimerDelivery),
+            (16, PolicyConflict::JobControl),
+        ] {
+            let zone = zone();
+            let policies = (base & !(0xf << shift)) | (2 << shift);
+            let record = CarrierCapabilities::decode_from_wire(facts, 1_000_000_007, policies)
+                .expect("decodable refusal");
+            assert_eq!(
+                publish_x86_cpl0_carrier_capabilities(&zone, record),
+                Err(X86CapabilityStampError::Conflict(row)),
+                "row at policy shift {shift} was admitted"
+            );
+            assert_eq!(zone.carrier_capabilities(), None);
+        }
+    }
 }
