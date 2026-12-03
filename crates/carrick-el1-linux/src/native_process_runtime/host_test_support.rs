@@ -2242,7 +2242,7 @@ impl NativeServiceCapacityFixture {
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), fixture.record.id);
+        assert_eq!(selected, fixture.record.id);
         let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
             .unwrap()
             .words;
@@ -3053,7 +3053,7 @@ fn carrier_work_wake_preserves_the_completed_syscall_result() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words
@@ -3288,7 +3288,7 @@ fn refused_exec_case_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: the prepared-service wake selected this exact record.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
@@ -3386,7 +3386,7 @@ fn lost_exec_fatal_signal_case_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: the prepared-service wake selected this exact record.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
@@ -3597,7 +3597,7 @@ fn prepare_signal_sibling_with_generation<C: ProcessContext + 'static>(
             .zone
             .switch_in(slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), record);
+        assert_eq!(selected, record);
         record
     } else {
         fixture.zone.current_or_new(slot, identity).unwrap()
@@ -5035,7 +5035,7 @@ mod anonymous_wait_cancellation_tests {
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), fixture.record.id);
+        assert_eq!(selected, fixture.record.id);
         // SAFETY: the production service completion selected this exact root record.
         let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
             .unwrap()
@@ -5320,7 +5320,7 @@ fn native_exec_successor_retracts_exec_cancellation_before_owner_wait() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: `switch_in_full` handed this exact selected record to the test
     // lane, which retains it until the entry below consumes the continuation.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -5469,7 +5469,7 @@ fn sole_member_exec_closes_admission_before_adopting_successor() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -5552,7 +5552,7 @@ fn exec_succeeds_when_task_keys_are_not_namespace_tids() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -5630,7 +5630,7 @@ fn exec_closes_over_predecessor_gate(gate: carrick_el1_abi::GateState) {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -5709,7 +5709,7 @@ fn exec_after_sibling_drain(parked_read: bool) {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: the root record was selected by this lane and remains retained
     // until `resume_checkpoint` publishes the owned exec-drain continuation.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -5755,7 +5755,7 @@ fn exec_after_sibling_drain(parked_read: bool) {
             .zone
             .switch_in(sibling_resume_slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), sibling.record.id);
+        assert_eq!(selected, sibling.record.id);
         let sibling_source = BornInZoneSource {
             zone: fixture.zone,
             slot: sibling_resume_slot,
@@ -5833,7 +5833,7 @@ fn exec_after_sibling_drain(parked_read: bool) {
         .zone
         .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let resumed_source = BornInZoneSource {
         zone: fixture.zone,
         slot: resume_slot,
@@ -6000,7 +6000,7 @@ fn non_leader_exec_adopts_after_leader_drain_for<
         .zone
         .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), sibling.record.id);
+    assert_eq!(selected, sibling.record.id);
     // SAFETY: sibling record was selected by this lane and remains retained
     // until `resume_checkpoint` parks it in `park_exec_closing`.
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
@@ -6271,7 +6271,7 @@ fn non_leader_exec_adopts_after_leader_drain_for<
         .zone
         .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), sibling.record.id);
+    assert_eq!(selected, sibling.record.id);
     if fixture.zone.installed_space(resume_slot) != 1 {
         fixture.zone.install_space(resume_slot, 1).unwrap();
     }
@@ -6385,7 +6385,7 @@ fn exec_folds_drained_sibling_receipt_before_validation_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: leader record was selected by this lane and remains retained
     // until `resume_checkpoint` enters `start_exec_closing`.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
@@ -6437,7 +6437,7 @@ fn exec_folds_drained_sibling_receipt_before_validation_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: leader record was selected on `fixture.slot`.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
@@ -6643,7 +6643,7 @@ fn concurrent_native_exec_checkpoint_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -6674,7 +6674,7 @@ fn concurrent_native_exec_checkpoint_for<
         .zone
         .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), sibling.record.id);
+    assert_eq!(selected, sibling.record.id);
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
         .unwrap()
         .words;
@@ -6731,7 +6731,7 @@ fn concurrent_native_exec_checkpoint_for<
         .zone
         .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -6838,7 +6838,7 @@ fn exec_drain_is_upgraded_by_terminal_sibling_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -6914,7 +6914,7 @@ fn exec_drain_is_upgraded_by_terminal_sibling_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -6989,7 +6989,7 @@ fn exec_drain_is_upgraded_by_terminal_sibling_for<
         .zone
         .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), sibling.record.id);
+    assert_eq!(selected, sibling.record.id);
     let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
         .unwrap()
         .words;
@@ -8854,7 +8854,7 @@ fn parent_reaps_then_execs_child(namespace_census: bool) {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), child_record.id);
+    assert_eq!(selected, child_record.id);
     // SAFETY: the prepared-service wake selected this exact child record.
     let saved = unsafe { fixture.runtime.record_binding(child_record) }
         .unwrap()
@@ -10776,7 +10776,7 @@ fn retained_poll_output_owner_wait(
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -11423,7 +11423,7 @@ fn retained_ipc_supply_for<
                 .zone
                 .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
                 .unwrap();
-            assert_eq!(selected.record(), fixture.record.id);
+            assert_eq!(selected, fixture.record.id);
             let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
                 .unwrap()
                 .words;
@@ -11550,7 +11550,7 @@ fn retained_ipc_supply_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -11579,7 +11579,7 @@ fn retained_ipc_supply_for<
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), fixture.record.id);
+        assert_eq!(selected, fixture.record.id);
         let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
             .unwrap()
             .words;
@@ -11832,7 +11832,7 @@ fn retained_ipc_terminal_close_for<
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(selected.record(), fixture.record.id);
+        assert_eq!(selected, fixture.record.id);
         // SAFETY: the production service completion selected this exact root record.
         let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
             .unwrap()
@@ -11971,7 +11971,7 @@ fn retained_ipc_terminal_close_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     // SAFETY: the sibling's terminal notification woke this exact closing owner.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
@@ -12274,7 +12274,7 @@ fn readiness_record_cancelled_for<
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()
         .words;
@@ -12864,7 +12864,7 @@ fn host_request_during_owner_wait_park_yields_then_reparks() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record(), fixture.record.id);
+    assert_eq!(selected, fixture.record.id);
     {
         let mut entry = fixture
             .runtime
@@ -15126,7 +15126,7 @@ fn native_futex_atomic_owner_retry_keeps_deadline_and_key_scope() {
     );
     let selected = fixture
         .zone
-        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     assert_eq!(
         fixture.zone.commit_switch_in(fixture.slot, selected),
@@ -15629,7 +15629,7 @@ fn contended_service_before_the_owners_rerun(
     let reselect = || {
         let selected = fixture
             .zone
-            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
         assert_eq!(selected.record(), record.id);
         assert_eq!(

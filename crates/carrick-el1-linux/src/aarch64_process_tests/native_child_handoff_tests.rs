@@ -2763,7 +2763,7 @@ fn forked_child_futex_wake_places_a_waiter_pinned_to_a_stopped_vcpu_on_it() {
     fixture.zone.install_space(other, child_mm).unwrap();
     let selected = fixture
         .zone
-        .switch_in(other, &carrick_sched_core::OwedPasses::new())
+        .switch_in_full(other, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     assert_eq!(selected.record(), waiter);
     assert_eq!(fixture.zone.commit_switch_in(other, selected), Some(0));

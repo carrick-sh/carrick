@@ -828,7 +828,7 @@ fn arm_woken_sigsuspend_inline_carrier_ack_preserves_eintr() {
     );
     let switched = fixture
         .zone
-        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
     assert_eq!(switched.record(), owner_record);
     assert_eq!(

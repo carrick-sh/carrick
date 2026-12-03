@@ -28,7 +28,7 @@ fn x86_switch_in_after_another_process_admits_under_the_selected_owner() {
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    let record = fixture.zone.record_ref(selected.record());
+    let record = fixture.zone.record_ref(selected);
     assert_ne!(record, fixture.record, "the fork child is selected");
     let runtime = fixture
         .registry
@@ -36,7 +36,7 @@ fn x86_switch_in_after_another_process_admits_under_the_selected_owner() {
         .expect("runtime_for_record: the selected record is registered");
     // SAFETY: switch_in_full transferred this exact record to this slot.
     let state = unsafe { runtime.record_binding(record) }.unwrap();
-    let identity = fixture.zone.record(selected.record()).identity();
+    let identity = fixture.zone.record(selected).identity();
     fixture
         .zone
         .install_space(fixture.slot, state.address.mm.raw().get())
