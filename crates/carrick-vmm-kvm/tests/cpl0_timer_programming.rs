@@ -45,19 +45,22 @@ fn run_point(rounds: u32) -> (u32, u64, u64) {
 #[test]
 fn serial_host_nanosleep_timer_arms_do_not_reenable_apic() {
     const TEST: &str = "serial_host_nanosleep_timer_arms_do_not_reenable_apic";
+    // Print the inapplicability on the parent test process; the bounded
+    // runner captures successful child stderr and does not forward it.
+    if let Ok(kvm) = kvm_ioctls::Kvm::new()
+        && !kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer)
+    {
+        eprintln!(
+            "KVM lacks TSC-deadline support; this mode-specific cost fixture is inapplicable"
+        );
+        return;
+    }
     if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(120))
     {
         return;
     }
     // This budget is for the qualified TSC-deadline route: its one xAPIC
     // LVT write per arm differs from the fallback's three MMIO writes.
-    let kvm = kvm_ioctls::Kvm::new().expect("open KVM");
-    if !kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer) {
-        eprintln!(
-            "KVM lacks TSC-deadline support; this mode-specific cost fixture is inapplicable"
-        );
-        return;
-    }
     let points: Vec<_> = SCALE_POINTS.into_iter().map(run_point).collect();
     for (rounds, emulations, exits) in &points {
         eprintln!("nanosleeps={rounds} kvm_emulations={emulations} kvm_exits={exits}");
