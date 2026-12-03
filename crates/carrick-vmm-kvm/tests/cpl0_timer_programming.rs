@@ -13,6 +13,9 @@ const SCALE_POINTS: [u32; 3] = [16, 64, 256];
 // remaining APIC LVT, EOI and wake operations fit below twelve emulations;
 // repeatedly enabling the APIC adds at least two writes per arm.
 const EMULATIONS_PER_SLEEP: u64 = 12;
+// A run that bypasses most timer arms (for example after host descheduling)
+// cannot certify an upper cost bound. Reject it instead of reporting green.
+const MIN_EMULATIONS_PER_SLEEP: u64 = 7;
 // KVM also counts intercepted CPUID separately from MMIO emulation. The
 // production sleep path uses about fifteen exits per iteration after setup;
 // re-reading timer capability on every arm crosses this independent bound.
@@ -46,6 +49,13 @@ fn serial_host_nanosleep_timer_arms_do_not_reenable_apic() {
     {
         return;
     }
+    // This budget is for the qualified TSC-deadline route: its one xAPIC
+    // LVT write per arm differs from the fallback's three MMIO writes.
+    let kvm = kvm_ioctls::Kvm::new().expect("open KVM");
+    assert!(
+        kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer),
+        "timer cost fixture requires KVM TSC-deadline support"
+    );
     let points: Vec<_> = SCALE_POINTS.into_iter().map(run_point).collect();
     for (rounds, emulations, exits) in &points {
         eprintln!("nanosleeps={rounds} kvm_emulations={emulations} kvm_exits={exits}");
@@ -55,6 +65,11 @@ fn serial_host_nanosleep_timer_arms_do_not_reenable_apic() {
         let extra = emulations.saturating_sub(base.1);
         let extra_exits = exits.saturating_sub(base.2);
         let sleeps = u64::from(rounds - base.0);
+        assert!(
+            extra >= sleeps * MIN_EMULATIONS_PER_SLEEP,
+            "timer cost fixture did not exercise enough live timer arms: \
+             {extra} emulations for {sleeps} more nanosleeps"
+        );
         assert!(
             extra <= sleeps * EMULATIONS_PER_SLEEP,
             "WorkBudgetExceeded: {extra} extra emulated instructions for {sleeps} more \
