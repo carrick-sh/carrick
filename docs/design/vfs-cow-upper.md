@@ -410,7 +410,7 @@ The layer comes in three steps. Each step is one PR, and each is red-first on
    - finally the `CARRICK_FS_CACHED_LOWER=0` opt-out, after one release train
      with no regression ("no V2 beside V3").
 
-   The attached exec overlay (`exec_overlay`, `prepare.rs:1580`) and managed
+   The attached exec overlay (`exec_overlay`, `prepare.rs:1577`) and managed
    detached containers keep their stable scratch as the upper, and bind the
    same cache entry as the lower.
 
