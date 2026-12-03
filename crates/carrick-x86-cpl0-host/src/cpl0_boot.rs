@@ -464,14 +464,44 @@ pub enum X86CapabilityStampError {
     AlreadyStamped,
 }
 
-/// Admit `capabilities` against [`X86_CPL0_IMPLEMENTED_POLICIES`], then
+/// Require every policy row to match [`X86_CPL0_IMPLEMENTED_POLICIES`], then
 /// stamp it once into a stopped carrier's zone before any CPL0 instruction.
+/// CPL0 has no refusal boundary for rows 2-6, so a narrower stamp there
+/// would promise an ENOSYS that the ring cannot deliver.
 pub fn publish_x86_cpl0_carrier_capabilities(
     zone: &X86Cpl0Zone,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), X86CapabilityStampError> {
+    let implemented = X86_CPL0_IMPLEMENTED_POLICIES;
+    use carrick_guest_arch::carrier_capabilities::PolicyConflict;
+    for (matches, row) in [
+        (
+            capabilities.process_fork() == implemented.process_fork,
+            PolicyConflict::ProcessFork,
+        ),
+        (
+            capabilities.exec_venue() == implemented.exec_venue,
+            PolicyConflict::ExecVenue,
+        ),
+        (
+            capabilities.signal_delivery() == implemented.signal_delivery,
+            PolicyConflict::SignalDelivery,
+        ),
+        (
+            capabilities.timer_delivery() == implemented.timer_delivery,
+            PolicyConflict::TimerDelivery,
+        ),
+        (
+            capabilities.job_control() == implemented.job_control,
+            PolicyConflict::JobControl,
+        ),
+    ] {
+        if !matches {
+            return Err(X86CapabilityStampError::Conflict(row));
+        }
+    }
     capabilities
-        .admit(X86_CPL0_IMPLEMENTED_POLICIES)
+        .admit(implemented)
         .map_err(X86CapabilityStampError::Conflict)?;
     if zone.publish_carrier_capabilities(capabilities) {
         Ok(())
