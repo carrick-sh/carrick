@@ -476,10 +476,13 @@ pub struct CpuBinding {
     pub icr_failing_since: AtomicU64,
 }
 const _: () = {
+    assert!(core::mem::size_of::<ApicTimerStateCell>() == 8);
+    assert!(core::mem::align_of::<ApicTimerStateCell>() == 8);
     assert!(core::mem::offset_of!(CpuBinding, kernel_stack) == 0);
     assert!(core::mem::offset_of!(CpuBinding, user_stack) == 8);
     assert!(core::mem::offset_of!(CpuBinding, self_address) == 16);
     assert!(core::mem::offset_of!(CpuBinding, cpu_slot) == 88);
+    assert!(core::mem::offset_of!(CpuBinding, apic_timer_hz) == 112);
     assert!(core::mem::offset_of!(CpuBinding, fault_active) == 136);
     assert!(core::mem::offset_of!(CpuBinding, fault_frame) == 144);
     assert!(core::mem::offset_of!(CpuBinding, fault_address) == 152);
