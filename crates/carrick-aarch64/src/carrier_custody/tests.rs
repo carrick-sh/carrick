@@ -987,6 +987,7 @@ fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
     vm.settle_ok.set(false);
     assert!(destroy_live(&vm).is_err());
     assert!(ledger.has_parked_release());
+    let leaked = leaked_parked_releases();
     let events = std::sync::Arc::clone(&vm.events);
     events.lock().clear();
     drop(vm);
@@ -998,5 +999,9 @@ fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
             .any(|event| event.starts_with("released-dropped")),
         "parked custody freed without its physical proof: {:?}",
         events.lock()
+    );
+    assert!(
+        leaked_parked_releases() > leaked,
+        "the leaked custody is counted"
     );
 }
