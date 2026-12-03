@@ -119,7 +119,7 @@ pub fn schedule(slot: SlotId) -> ! {
             // so it parks on the Gate's release keeping everything it resumes
             // with, and its next switch-in resumes as this one would have.
             while source.zone.install_space(slot, mm_raw).is_none() {
-                match park_on_gate(source, slot, selected.record, mm_raw) {
+                match park_on_gate(source, slot, selected, mm_raw) {
                     RetainedDeferral::Parked => continue 'schedule,
                     RetainedDeferral::Rerun => {}
                     RetainedDeferral::Refused => fatal_boot!(),
@@ -553,7 +553,7 @@ fn ticks(backend: &mut x86::X86Backend, ns: u64) -> u64 {
 fn park_on_gate(
     source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
     slot: SlotId,
-    record: carrick_sched_core::RecordId,
+    switched: carrick_sched_core::SwitchedIn,
     mm: u64,
 ) -> RetainedDeferral {
     let zone = source.zone;
@@ -575,7 +575,7 @@ fn park_on_gate(
         slot,
         &lease,
         carrick_sched_core::spaces::notification::SpaceWaitCause::Gate,
-        record,
+        switched,
         &|effects| native_process::release(zone, carrick_sched_core::Waker::El1 { slot }, effects),
         gate_raised,
     )

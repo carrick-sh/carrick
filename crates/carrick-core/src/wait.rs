@@ -552,7 +552,7 @@ pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
     slot: SlotId,
     source: &SpaceNotificationLease<'_, C>,
     cause: SpaceWaitCause,
-    record: RecordId,
+    switched: carrick_sched_core::SwitchedIn,
     completion: &dyn Fn(OwnedObjectWakeEffects<'_, C>),
     refused: impl Fn() -> bool,
 ) -> RetainedDeferral {
@@ -572,7 +572,7 @@ pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
     let Ok(guard) = guard else {
         return RetainedDeferral::Refused;
     };
-    match guard.park_retained_rechecked(observed, record, || {
+    match guard.park_retained_rechecked(observed, switched, || {
         source.is_live() && source.observe(cause) == observed
     }) {
         Ok(()) => {
