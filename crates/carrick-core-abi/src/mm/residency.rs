@@ -1656,7 +1656,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             FrameGrantResidencyIdentity,
             u64,
         ) -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<(usize, FrameGrantResidencyIdentity, u64, T)> {
         for probe in 0..GRANT_PROBES {
             let slot = Self::probe(mm_key, bucket, class, probe);
             let record = &segment.slots[slot];
@@ -1675,7 +1675,12 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                         )
                         && record.state.load(Ordering::Acquire) == epoch
                     {
-                        return Some(found);
+                        return Some((
+                            segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                            identity,
+                            epoch,
+                            found,
+                        ));
                     }
                 }
                 _ => {}
@@ -1702,33 +1707,30 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(found) = self.scan_bucket(
+                    if let Some((slot, identity, epoch, bit)) = self.scan_bucket(
                         segment,
                         segment_index,
                         mm_key,
                         candidate,
                         class,
-                        &|slot, record, identity, epoch| {
+                        &|_, record, identity, _| {
                             if page >= identity.semantic_base
                                 && page - identity.semantic_base < identity.len
                                 && accept(record)
                             {
-                                let bit =
-                                    ((page - identity.semantic_base) / GRANT_PAGE_SIZE) as usize;
-                                Some(FrameGrantResidencyPage {
-                                    slot,
-                                    identity,
-                                    expected_ipa: identity.physical_ipa
-                                        + bit as u64 * GRANT_PAGE_SIZE,
-                                    epoch,
-                                    bit,
-                                })
+                                Some(((page - identity.semantic_base) / GRANT_PAGE_SIZE) as usize)
                             } else {
                                 None
                             }
                         },
                     ) {
-                        return Some(found);
+                        return Some(FrameGrantResidencyPage {
+                            slot,
+                            identity,
+                            expected_ipa: identity.physical_ipa + bit as u64 * GRANT_PAGE_SIZE,
+                            epoch,
+                            bit,
+                        });
                     }
                 }
                 pause::at(Point::Scanned { class });
@@ -2334,6 +2336,7 @@ mod tests {
                 || table.try_publish(grant),
             );
             assert!(slot.is_ok());
+            assert!(probes.get() > 0, "overlap work bypassed the measured scan");
             assert!(
                 probes.get() <= 2 * pages as usize + 32,
                 "{pages} page grant's overlap validation visited {} candidates",
@@ -2371,14 +2374,20 @@ mod tests {
             if pages == 16 {
                 let preceding = self::table();
                 let span = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + 3 * GRANT_PAGE_SIZE,
                     len: 2 * GRANT_PAGE_SIZE,
                     ..grant
                 };
                 assert!(preceding.try_publish(span).is_ok());
                 let shifted = FrameGrantResidencyIdentity {
-                    semantic_base: grant.semantic_base + GRANT_PAGE_SIZE,
+                    semantic_base: grant.semantic_base + 4 * GRANT_PAGE_SIZE,
                     ..grant
                 };
+                assert_ne!(
+                    span.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    shifted.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    "the overlap must cross a class-one bucket boundary"
+                );
                 assert_eq!(
                     preceding.try_publish(shifted),
                     Err(FrameGrantResidencyRefusal::Overlap),
