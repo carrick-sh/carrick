@@ -10,6 +10,11 @@
  *   WAIT_BUSY     the copy is Busy once; the injected-copy census must show
  *                 one refusal, and for rusage one owned rerun of the
  *                 retained answer
+ *   WAIT_PEER_ENTRY  (#3532) the child's CPU runs its scheduler entry after
+ *                 its exit inside the parent's park window: after the
+ *                 parent's edit park, before the parent's own entry. Exit 80 + s:
+ *                 the ordering ended in state s, never ran, so nothing was
+ *                 proven.
  * Either way the guest then sees the child's pid and status, and a second
  * wait4 reports ECHILD: the zombie was reaped exactly once.
  */
@@ -17,9 +22,16 @@
 #define INJECT_WAIT_PARK_CENSUS -493     /* 0x...fe13 */
 #define INJECT_OWNED_COPY_BUSY_ONCE -485 /* 0x...fe1b */
 #define INJECT_OWNED_COPY_CENSUS -484    /* 0x...fe1c */
+#define INJECT_PEER_ENTRY_AT_EDIT_PARK -397 /* 0x...fe73 */
 .global _start
 .text
 _start:
+#if defined(WAIT_PEER_ENTRY)
+    mov $INJECT_PEER_ENTRY_AT_EDIT_PARK, %rax
+    syscall
+    test %rax, %rax
+    jnz fail_inject
+#endif
     mov $57, %eax
     syscall
     test %rax, %rax
@@ -30,6 +42,25 @@ _start:
     movl $0, status(%rip)
     movq $-1, rusage(%rip)
     movq $0, info(%rip)
+#if defined(WAIT_PEER_ENTRY)
+    /* This CPU never parks before the wait4: the child runs, exits and
+     * re-enters its scheduler on the other CPU.
+     * waitid(P_ALL, 0, &info, WEXITED | WNOWAIT | WNOHANG, NULL) until the
+     * zombie is reported (si_pid nonzero). */
+2:
+    movq $0, info+16(%rip)
+    xor %edi, %edi
+    xor %esi, %esi
+    lea info(%rip), %rdx
+    mov $0x01000005, %r10d
+    xor %r8d, %r8d
+    mov $247, %eax
+    syscall
+    test %rax, %rax
+    jnz errno_exit
+    cmpl $0, info+16(%rip)
+    je 2b
+#else
     /* waitid(P_ALL, 0, &info, WEXITED | WNOWAIT, NULL) */
     xor %edi, %edi
     xor %esi, %esi
@@ -40,6 +71,17 @@ _start:
     syscall
     test %rax, %rax
     jnz errno_exit
+#endif
+#if defined(WAIT_PEER_ENTRY)
+    /* The exited child's CPU is held at its scheduler entry (state 2)
+     * before the wait4 below parks: its entry then runs inside the park's
+     * window, never before it nor after the parent's own entry. */
+1:
+    mov $INJECT_PEER_ENTRY_AT_EDIT_PARK, %rax
+    syscall
+    cmp $2, %rax
+    jne 1b
+#endif
     mov $INJECT_WAIT_PARK_CENSUS, %rax
     syscall
     mov %rax, %r13
@@ -104,6 +146,12 @@ _start:
     syscall
     cmp $-10, %rax
     jne fail_reaped
+#if defined(WAIT_PEER_ENTRY)
+    mov $INJECT_PEER_ENTRY_AT_EDIT_PARK, %rax
+    syscall
+    cmp $4, %rax
+    jne fail_vacuous
+#endif
     mov $7, %edi
     jmp exit
 child:
@@ -129,6 +177,9 @@ fail_census:
     jmp exit
 fail_reaped:
     mov $94, %edi
+    jmp exit
+fail_vacuous:
+    lea 80(%rax), %rdi
 exit:
     mov $231, %eax
     syscall

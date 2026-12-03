@@ -34,7 +34,11 @@ pub fn schedule(slot: SlotId) -> ! {
         source.zone.cpu_leave_slot(slot, now);
     }
     #[cfg(feature = "test-support")]
+    crate::test_support::order_peer_entry_at_edit_park(slot, current);
+    #[cfg(feature = "test-support")]
     crate::anonymous::release_injected_edit_wait(source, current);
+    #[cfg(feature = "test-support")]
+    crate::test_support::pass_peer_entry_at_edit_park(slot);
     #[cfg(feature = "test-support")]
     crate::test_support::signal_parked_member(source, current);
     #[cfg(feature = "test-support")]
