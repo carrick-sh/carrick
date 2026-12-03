@@ -336,7 +336,9 @@ impl CarrierCapabilities {
     ///
     /// A row may refuse more than its venue implements (fail closed), never
     /// advertise more: advertising a served policy the venue refuses is a
-    /// conflict. Every backend calls this before any guest instruction runs.
+    /// conflict. COW supply (row 7) has no honourable refusing side on a
+    /// grant venue, so it must match exactly. Every backend calls this
+    /// before any guest instruction runs.
     pub const fn admit(self, implemented: ImplementedPolicies) -> Result<(), PolicyConflict> {
         if matches!(self.process_fork, ProcessFork::Native)
             && matches!(implemented.process_fork, ProcessFork::Refused)
@@ -366,9 +368,12 @@ impl CarrierCapabilities {
         {
             return Err(PolicyConflict::JobControl);
         }
-        if matches!(self.cow_supply, CowSupply::GuestGrant)
-            && matches!(implemented.cow_supply, CowSupply::HostOnly)
-        {
+        // Row 7 must match exactly. A `GuestGrant` venue's guest-owned
+        // descriptor lane leaves in-ring copies into armed COW pages to the
+        // carrier's grant supply, with no host fallback, so it cannot honour
+        // a `HostOnly` stamp by refusing grants; and a `HostOnly` venue has
+        // no grant supply to advertise.
+        if self.cow_supply as u8 != implemented.cow_supply as u8 {
             return Err(PolicyConflict::CowSupply);
         }
         if matches!(self.private_file_venue, PrivateFileVenue::OwnerGrant)
@@ -769,6 +774,39 @@ mod layout_manifest {
         let refusing = CarrierCapabilities::decode_from_wire((1 << 16) | (1 << 8) | 3, 1, 0)
             .expect("decodable");
         assert_eq!(refusing.admit(REFUSING), Ok(()));
-        assert_eq!(refusing.admit(all), Ok(()));
+        assert_eq!(
+            refusing.admit(ImplementedPolicies {
+                cow_supply: CowSupply::HostOnly,
+                ..all
+            }),
+            Ok(())
+        );
+    }
+
+    /// Row 7 admits only an exact match: a grant venue (HVF) refuses a
+    /// `HostOnly` stamp, which its live supply could not honour, and a
+    /// host-only venue refuses `GuestGrant`.
+    #[test]
+    fn cow_supply_admits_only_its_exact_venue() {
+        let grant_venue = ImplementedPolicies {
+            cow_supply: CowSupply::GuestGrant,
+            ..REFUSING
+        };
+        let host_only = CarrierCapabilities::decode_from_wire(
+            (1 << 16) | (1 << 8) | 3,
+            1,
+            (CowSupply::HostOnly as u64) << 20,
+        )
+        .expect("decodable");
+        let guest_grant = CarrierCapabilities::decode_from_wire(
+            (1 << 16) | (1 << 8) | 3,
+            1,
+            (CowSupply::GuestGrant as u64) << 20,
+        )
+        .expect("decodable");
+        assert_eq!(host_only.admit(grant_venue), Err(PolicyConflict::CowSupply));
+        assert_eq!(guest_grant.admit(grant_venue), Ok(()));
+        assert_eq!(host_only.admit(REFUSING), Ok(()));
+        assert_eq!(guest_grant.admit(REFUSING), Err(PolicyConflict::CowSupply));
     }
 }

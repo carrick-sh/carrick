@@ -842,9 +842,7 @@ pub fn install_guest_cow_settlement(
     record: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
     settlement: Arc<dyn carrick_el1_abi::CowGrantSettlement>,
 ) -> bool {
-    let granted = record.is_some_and(|record| {
-        record.cow_supply() == carrick_core_abi::carrier_capabilities::CowSupply::GuestGrant
-    });
+    let granted = carrick_core_abi::CowSupplyAdmission::of_record(record).is_some();
     *GUEST_COW_SETTLEMENT.write() = granted.then_some(settlement);
     granted
 }

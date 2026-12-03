@@ -12787,6 +12787,35 @@ mod guest_cow {
     use carrick_mmu_core::aarch64::SubstrateGpa;
     use carrick_mmu_core::aarch64::descriptor_txn::{PrimaryTableWords, TableMaintenance};
 
+    /// Row 7's admission of a `GuestGrant` carrier, which HVF's stamp is.
+    fn granted() -> carrick_el1_abi::CowSupplyAdmission {
+        use carrick_core_abi::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
+            SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+        };
+        carrick_el1_abi::CowSupplyAdmission::of_record(Some(CarrierCapabilities::new(
+            CarrierCapabilitiesInit {
+                executors: ThreadExecutors::Siblings,
+                cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                    core::num::NonZeroU64::MIN,
+                ),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::GuestGrant,
+                private_file_venue: PrivateFileVenue::OwnerGrant,
+                owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+                ring_records: RingRecords::Accepted,
+            },
+        )))
+        .expect("a GuestGrant record admits guest COW supply")
+    }
+
     const PA: u64 = 0x0000_FFFF_FFFF_F000;
     const AP: u64 = 0b11 << 6;
     const AP_RO_EL0: u64 = 0b11 << 6;
@@ -12967,7 +12996,7 @@ mod guest_cow {
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
 
         assert_eq!(
-            provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap(),
+            provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap(),
             1
         );
         let grant = pool.ready(mm).next().expect("published grant");
@@ -13104,7 +13133,7 @@ mod guest_cow {
         let (mut child, pool) = forked_guest_child(746, 0x9a01_3300_0000, 0x9b01_3300_0000);
         let mm = child.snapshot.mm.get();
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
-        provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
+        provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap();
         let grant = pool.ready(mm).next().unwrap();
         child
             .owners
@@ -13154,7 +13183,7 @@ mod guest_cow {
             authority.old_frame_mappings = mappings;
             child.state.cow_runtime.write().as_mut().unwrap().authority = Arc::new(authority);
             let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
-            provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
+            provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap();
             let grant = pool.ready(child.snapshot.mm.get()).next().unwrap();
             child
                 .owners
@@ -13203,19 +13232,31 @@ mod guest_cow {
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
         assert!(
-            !refill_guest_cow_pool(&child.state, &custody, pool, TEST_VA, |_| false).unwrap(),
+            !refill_guest_cow_pool(&child.state, &custody, pool, granted(), TEST_VA, |_| false)
+                .unwrap(),
             "EL1 cannot install an unpublished MM: no grants for it"
         );
         assert!(
-            !refill_guest_cow_pool(&child.state, &custody, pool, TEST_VA + 0x10_0000, |_| true)
-                .unwrap(),
+            !refill_guest_cow_pool(
+                &child.state,
+                &custody,
+                pool,
+                granted(),
+                TEST_VA + 0x10_0000,
+                |_| true
+            )
+            .unwrap(),
             "an unarmed page is the host's"
         );
         assert_eq!(pool.ready(mm).count(), 0);
-        assert!(refill_guest_cow_pool(&child.state, &custody, pool, TEST_VA, |_| true).unwrap());
+        assert!(
+            refill_guest_cow_pool(&child.state, &custody, pool, granted(), TEST_VA, |_| true)
+                .unwrap()
+        );
         assert_eq!(pool.ready(mm).count(), GUEST_COW_FIRST_BATCH);
         assert!(
-            !refill_guest_cow_pool(&child.state, &custody, pool, TEST_VA, |_| true).unwrap(),
+            !refill_guest_cow_pool(&child.state, &custody, pool, granted(), TEST_VA, |_| true)
+                .unwrap(),
             "EL1 declined with grants in the pool: the host resolves it"
         );
         let spaces = AddressSpaces::new();
@@ -13227,7 +13268,10 @@ mod guest_cow {
                 .push((grant.physical_ipa, CowArmedRanges::COMPOUND_SIZE));
             assert!(pool.revoke(&excluded, &grant));
         }
-        assert!(refill_guest_cow_pool(&child.state, &custody, pool, TEST_VA, |_| true).unwrap());
+        assert!(
+            refill_guest_cow_pool(&child.state, &custody, pool, granted(), TEST_VA, |_| true)
+                .unwrap()
+        );
         assert_eq!(
             pool.ready(mm).count(),
             2 * GUEST_COW_FIRST_BATCH,
@@ -13423,7 +13467,7 @@ mod guest_cow {
             forked_guest_child_with(751, 0x9a01_3700_0000, 0x9b01_3700_0000, true);
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
-        provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
+        provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap();
         let grant = pool.ready(mm).next().unwrap();
         child
             .owners
@@ -13484,7 +13528,7 @@ mod guest_cow {
         }
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
-        provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
+        provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap();
         let grant = pool.ready(mm).next().unwrap();
         child
             .owners
@@ -13572,7 +13616,7 @@ mod guest_cow {
         child.state.cow_armed.lock().hvf_mut().restore(Vec::new());
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
-        provision_guest_cow_grants(&child.state, &custody, pool, 1, 0).unwrap();
+        provision_guest_cow_grants(&child.state, &custody, pool, granted(), 1, 0).unwrap();
         let grant = pool.ready(mm).next().unwrap();
         child
             .owners
@@ -13675,7 +13719,7 @@ mod guest_cow {
         let root = child.owners.0[0].0;
         let custody = Arc::clone(legacy_test_carrier_vm_custody_arc());
         let mm = child.snapshot.mm.get();
-        provision_guest_cow_grants(&child.state, &custody, pool, 2, 0).unwrap();
+        provision_guest_cow_grants(&child.state, &custody, pool, granted(), 2, 0).unwrap();
         for grant in pool.ready(mm).collect::<Vec<_>>() {
             child
                 .owners
@@ -13955,6 +13999,7 @@ mod guest_cow {
                 &child.state,
                 legacy_test_carrier_vm_custody_arc(),
                 pool,
+                granted(),
                 4,
                 0
             )

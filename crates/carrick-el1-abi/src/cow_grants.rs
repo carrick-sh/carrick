@@ -3,7 +3,7 @@
 use carrick_core_abi::COW_GRANT_SIZE;
 pub use carrick_core_abi::{
     COW_DECLINE_REASONS, COW_GRANT_POOL_SLOTS, COW_GRANT_PROBES, COW_GRANT_PROTOCOL_VERSION,
-    CowDecline, CowGrantPool, CowGrantRecord, CowGrantSettlement,
+    CowDecline, CowGrantPool, CowGrantRecord, CowGrantSettlement, CowSupplyAdmission,
 };
 
 /// Offset of [`CowGrantPool`] in the EL1 region: the unused heap window
@@ -43,6 +43,13 @@ pub fn cow_grant_pool_host() -> Option<&'static CowGrantPool> {
     // clears the region pointer; the pool holds only atomics, all-zero is an
     // empty pool, and the offset preserves its alignment.
     Some(unsafe { &*((ptr + EL1_COW_GRANT_POOL_OFFSET as usize) as *const CowGrantPool) })
+}
+
+/// Row 7's admission for a host grant supplier, read from the mapped
+/// zone's stamped carrier record: `None` unless the carrier advertises
+/// `CowSupply::GuestGrant`. Every host refill of the pool requires it.
+pub fn cow_supply_admission_host() -> Option<CowSupplyAdmission> {
+    crate::zone_tables().and_then(CowSupplyAdmission::of_zone)
 }
 
 /// Guest view of the pool. Call only while executing in the installed

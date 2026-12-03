@@ -1309,6 +1309,14 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
         } else {
             1
         };
+        // Row 7 decides whether this carrier issues guest COW grants at all.
+        // Admission pins HVF's stamp to `GuestGrant`, so a refill without the
+        // record's permission is a broken invariant, never a guest errno.
+        let admission = if refill == 0 {
+            None
+        } else {
+            Some(carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| stale())?)
+        };
         let owner = carrick_hal::GuestFrameOwner {
             native_mm: carrick_guest_arch::MmGeneration::new(
                 core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
@@ -1370,6 +1378,7 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                         grants.publish_cow(
                             staged.with_backing(retained),
                             pool,
+                            admission.ok_or_else(stale)?,
                             exclusion.proof(),
                             tables,
                         )

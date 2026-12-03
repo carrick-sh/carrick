@@ -2292,10 +2292,16 @@ impl PublicationContext<'static> {
         {
             return Ok(true);
         }
+        // Row 7: admission pins HVF's stamp to `GuestGrant`; a record that
+        // withholds the permission is a broken invariant, not a refusal.
+        let admission = carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| {
+            TrapError::Hypervisor("guest COW transfer refill without row 7 admission".to_owned())
+        })?;
         Ok(super::guest_cow::provision_guest_cow_grants(
             &self.state,
             &self.custody,
             pool,
+            admission,
             1,
             split_tables,
         )? != 0)
