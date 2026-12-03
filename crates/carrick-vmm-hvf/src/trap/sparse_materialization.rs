@@ -2270,6 +2270,11 @@ impl PublicationContext<'static> {
     /// `fault_page` is the COW write's page, or `None` for owner maintenance
     /// (retired backing never splits a block).
     pub(super) fn refill_transfer_cow(&self, fault_page: Option<u64>) -> Result<bool, TrapError> {
+        // A transfer with guest COW authority must never turn a missing
+        // aperture into a guest-facing decline before checking row 7.
+        carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| {
+            TrapError::Hypervisor("guest COW transfer refill without row 7 admission".to_owned())
+        })?;
         let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
             return Ok(false);
         };
@@ -2280,6 +2285,11 @@ impl PublicationContext<'static> {
         pool: &carrick_el1_abi::CowGrantPool,
         fault_page: Option<u64>,
     ) -> Result<bool, TrapError> {
+        // Check before the ready-pool fast path as well: a stale grant does
+        // not authorize supply under a record that withholds row 7.
+        let admission = carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| {
+            TrapError::Hypervisor("guest COW transfer refill without row 7 admission".to_owned())
+        })?;
         // The exact EL1 receipt classified a live COW run. Supply physical
         // inventory, and the split tables a first write into an armed block
         // needs (#2276); the live terminal names how many.
@@ -2292,11 +2302,6 @@ impl PublicationContext<'static> {
         {
             return Ok(true);
         }
-        // Row 7: admission pins HVF's stamp to `GuestGrant`; a record that
-        // withholds the permission is a broken invariant, not a refusal.
-        let admission = carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| {
-            TrapError::Hypervisor("guest COW transfer refill without row 7 admission".to_owned())
-        })?;
         Ok(super::guest_cow::provision_guest_cow_grants(
             &self.state,
             &self.custody,

@@ -2173,15 +2173,15 @@ fn service_native_cow_supply(
         crate::trap::MmAuthority::NativeChild(_) => return Ok(denied),
         crate::trap::MmAuthority::Refused => return Ok(denied),
     };
-    let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
-        return Ok(denied);
-    };
     // Row 7 of the carrier record decides whether this carrier issues guest
     // COW grants. Admission pins HVF's stamp to `GuestGrant`, so a record
     // withholding it is a broken invariant, never a denied (EFAULT) copy.
     let admission = carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| {
         TrapError::Hypervisor("guest COW supply without row 7 admission".to_owned())
     })?;
+    let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
+        return Ok(denied);
+    };
     // A first write into an armed block is served only by a grant carrying
     // its split tables (#2276); an unarmed fault takes any ready grant.
     let split_tables = crate::trap::guest_cow_fault_split(&state, address);
