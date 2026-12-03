@@ -35,8 +35,8 @@ use carrick_sched_core::process::wait::{
     WaitLive, WaitQuery, WaitReadiness, WaitSelection, WaitZombie,
 };
 use carrick_sched_core::process::{
-    ChildExitSignal, ProcessContext, ProcessRelations, RlimitSet, SessionId, TaskId, TaskIdentity,
-    TaskKey, TaskLifecycle, TaskRusage, Zombie,
+    ChildExitSignal, ProcessContext, ProcessGroupId, ProcessRelations, RlimitSet, SessionId,
+    TaskId, TaskIdentity, TaskKey, TaskLifecycle, TaskRusage, Zombie,
 };
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -802,6 +802,144 @@ impl<C: Copy + Ord, U: Clone, N: NativeProcessCustody, F: GuestProcessFailure>
                 && row.has_thread(tid)
         })
     }
+    /// setpgid(2)/setsid(2): move `task`'s membership in the shared
+    /// registry together with its identity and revision, under this one
+    /// owner borrow. Birth admission (`admit_process_birth`) and exit
+    /// retirement (`remove_group_member`) read the group and session from the
+    /// registry, so an identity changed only in the task's metadata leaves the
+    /// process unable to fork (`BirthError::IdentityMissing`, #3543) and its
+    /// exit retiring the wrong group. The left group, and then its session,
+    /// retire when emptied. The revision advances, so a sibling thread's
+    /// fork that captured the old identity is refused and reruns.
+    pub fn change_process_group(
+        &mut self,
+        task: TaskKey,
+        change: ProcessGroupChange,
+    ) -> Result<(), ProcessGroupChangeRefusal> {
+        let row = self
+            .registry
+            .tasks
+            .get(&task.id)
+            .filter(|row| row.metadata.key == task && row.lifecycle() == TaskLifecycle::Live)
+            .ok_or(ProcessGroupChangeRefusal::Unknown)?;
+        let container = row.metadata.container;
+        let old_group = row.metadata.identity.process_group;
+        let old_session = row.metadata.identity.session;
+        let namespace_pid = row.metadata.namespace_pid;
+        let revision = row
+            .native
+            .next_revision(row.revision)
+            .map_err(|_| ProcessGroupChangeRefusal::Revision)?;
+        let (group, session, namespace_group, namespace_session) = match change {
+            ProcessGroupChange::Join { namespace_group } => {
+                let group = *self
+                    .registry
+                    .process_group_by_namespace
+                    .get(&(container, namespace_group))
+                    .ok_or(ProcessGroupChangeRefusal::NoSuchGroup)?;
+                if !self
+                    .registry
+                    .sessions
+                    .get(&old_session)
+                    .is_some_and(|record| record.process_groups.contains(&group))
+                {
+                    return Err(ProcessGroupChangeRefusal::NoSuchGroup);
+                }
+                (
+                    group,
+                    old_session,
+                    namespace_group,
+                    row.metadata.namespace_session,
+                )
+            }
+            ProcessGroupChange::Lead => {
+                let group = ProcessGroupId::from_leader(task.id);
+                if group != old_group
+                    && (self.registry.process_groups.contains_key(&group)
+                        || self
+                            .registry
+                            .process_group_by_namespace
+                            .contains_key(&(container, namespace_pid)))
+                {
+                    return Err(ProcessGroupChangeRefusal::InUse);
+                }
+                (
+                    group,
+                    old_session,
+                    namespace_pid,
+                    row.metadata.namespace_session,
+                )
+            }
+            ProcessGroupChange::NewSession => {
+                let group = ProcessGroupId::from_leader(task.id);
+                let session = SessionId::from_leader(task.id);
+                if self.registry.process_groups.contains_key(&group)
+                    || self.registry.sessions.contains_key(&session)
+                    || self
+                        .registry
+                        .process_group_by_namespace
+                        .contains_key(&(container, namespace_pid))
+                    || self
+                        .registry
+                        .session_by_namespace
+                        .contains_key(&(container, namespace_pid))
+                {
+                    return Err(ProcessGroupChangeRefusal::InUse);
+                }
+                (group, session, namespace_pid, namespace_pid)
+            }
+        };
+        if group == old_group && session == old_session {
+            return Ok(());
+        }
+        // The row was validated above under this same borrow; update it
+        // before any registry record changes, so no refusal is partial.
+        let row = self
+            .registry
+            .tasks
+            .get_mut(&task.id)
+            .ok_or(ProcessGroupChangeRefusal::Unknown)?;
+        row.metadata.identity.process_group = group;
+        row.metadata.identity.session = session;
+        row.metadata.namespace_process_group = namespace_group;
+        row.metadata.namespace_session = namespace_session;
+        row.revision = revision;
+        // Publish the destination first: a session the task leaves can only
+        // retire after its own group record has moved.
+        if session != old_session {
+            self.registry.publish_session(
+                session,
+                SessionRecord {
+                    object: (),
+                    process_groups: BTreeSet::new(),
+                    container,
+                    namespace_id: namespace_session,
+                },
+            );
+        }
+        match self.registry.process_groups.get_mut(&group) {
+            Some(record) => {
+                record.members.insert(task);
+            }
+            None => {
+                self.registry.publish_process_group(
+                    group,
+                    ProcessGroupRecord {
+                        object: (),
+                        members: BTreeSet::from([task]),
+                        container,
+                        namespace_id: namespace_group,
+                    },
+                );
+                if let Some(record) = self.registry.sessions.get_mut(&session) {
+                    record.process_groups.insert(group);
+                }
+            }
+        }
+        self.registry
+            .remove_group_member(old_group, old_session, task);
+        Ok(())
+    }
     pub fn group_exists_in_session(&self, session: u32, pgid: u32) -> bool {
         self.registry.tasks.values().any(|row| {
             row.lifecycle() == TaskLifecycle::Live
@@ -1024,6 +1162,32 @@ impl<C: Copy + Ord, U: Clone, N: NativeProcessCustody, F: GuestProcessFailure>
     ) -> Option<ExitParentTarget<N::SignalTarget>> {
         self.registry.select_exit_parent(permit)
     }
+}
+
+/// The membership a [`GuestProcessOwner::change_process_group`] publishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessGroupChange {
+    /// setpgid(2) into the caller's session's existing group with this
+    /// visible id.
+    Join { namespace_group: u32 },
+    /// setpgid(2) into a new group led by the task, in its session.
+    Lead,
+    /// setsid(2): a new session and group led by the task.
+    NewSession,
+}
+
+/// Why a process-group change published nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessGroupChangeRefusal {
+    /// The task is not live under this exact key (ESRCH).
+    Unknown,
+    /// No group with that id in the caller's session (EPERM).
+    NoSuchGroup,
+    /// The task's own id already names a group or session (EPERM).
+    InUse,
+    /// The task's revision cannot advance: its kernel accounting is
+    /// exhausted (ENOMEM).
+    Revision,
 }
 
 #[must_use = "publish admitted custody or release admission without graph publication"]

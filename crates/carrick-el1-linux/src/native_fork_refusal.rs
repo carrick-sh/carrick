@@ -42,6 +42,77 @@ pub enum NativeForkCause {
     /// The kernel heap could not hold the fork's custody rows
     /// ([`NativeForkStage::Custody`], on both ISAs): ENOMEM, as `fork(2)`.
     KernelMemory,
+    /// The shared registry refused the child's publication
+    /// ([`NativeForkStage::BirthPublication`]), with the registry's reason.
+    Birth(BirthRefusal),
+}
+
+/// The shared registry's birth admission refusal, without its resource
+/// payload: what [`NativeForkStage::BirthPublication`] refused and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BirthRefusal {
+    CallerGone,
+    CallerRevision,
+    ParentGone,
+    ParentRevision,
+    Reservation,
+    Busy(carrick_sched_core::process::TaskId),
+    Collision(carrick_sched_core::process::TaskId),
+    IdentityMissing,
+    ParentMismatch,
+    Resource,
+    /// A registry error other than a birth admission.
+    Registry,
+}
+
+impl BirthRefusal {
+    /// Only a publication that moved the caller or parent since its
+    /// snapshot, a reservation another operation holds, or a caller that is
+    /// exiting (its exit cancels the retained fork) is "not now": each names
+    /// another owner's progress, and the fork reruns from a fresh snapshot.
+    /// A refusal no rerun can change is never contention (#3543): retrying
+    /// it would prepare and abort the child's MM forever.
+    pub fn error(self) -> super::native_process_runtime::NativeProcessError {
+        use super::native_process_runtime::NativeProcessError as E;
+        match self {
+            Self::CallerRevision
+            | Self::ParentRevision
+            | Self::Busy(_)
+            | Self::CallerGone
+            | Self::ParentGone => E::Busy,
+            // The parent's revision cannot advance: a resource limit.
+            Self::Resource => E::Exhausted,
+            // The registry disagrees with the task it admitted from: a group
+            // or session missing from the graph, a reused child id, a lost
+            // reservation, or a foreign parent. A broken invariant.
+            Self::Reservation
+            | Self::Collision(_)
+            | Self::IdentityMissing
+            | Self::ParentMismatch
+            | Self::Registry => E::Invalid,
+        }
+    }
+}
+
+impl<E> From<&crate::process_owner::GuestProcessError<E>> for BirthRefusal {
+    fn from(error: &crate::process_owner::GuestProcessError<E>) -> Self {
+        use carrick_sched_core::process::birth::BirthError as B;
+        match error {
+            crate::process_owner::GuestProcessError::Birth(birth) => match birth {
+                B::CallerGone => Self::CallerGone,
+                B::CallerRevision => Self::CallerRevision,
+                B::ParentGone => Self::ParentGone,
+                B::ParentRevision => Self::ParentRevision,
+                B::Reservation => Self::Reservation,
+                B::Busy(id) => Self::Busy(*id),
+                B::Collision(id) => Self::Collision(*id),
+                B::IdentityMissing => Self::IdentityMissing,
+                B::ParentMismatch => Self::ParentMismatch,
+                B::Resource(_) => Self::Resource,
+            },
+            _ => Self::Registry,
+        }
+    }
 }
 
 impl From<MmError> for NativeForkCause {
@@ -89,6 +160,7 @@ impl NativeForkRefusal {
             NativeForkCause::NodeBank(S::Invalid) => E::Invalid,
             NativeForkCause::SpacesFull => E::Exhausted,
             NativeForkCause::KernelMemory => E::NoMemory,
+            NativeForkCause::Birth(refusal) => refusal.error(),
             NativeForkCause::Mm(error) => mm_error(error),
             NativeForkCause::Reservation(refusal) => reservation_error(refusal),
             NativeForkCause::Fork(error) => fork_error(error),

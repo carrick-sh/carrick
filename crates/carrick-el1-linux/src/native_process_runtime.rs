@@ -1330,6 +1330,16 @@ pub struct NativeExecSuccessor<M, C: ProcessContext> {
 mod test_support;
 #[cfg(any(test, feature = "host-test"))]
 pub(crate) use test_support::seed_fixture_namespace;
+
+/// The errno setpgid(2)/setsid(2) answer for a refused group change.
+fn process_group_change_errno(refusal: crate::process_owner::ProcessGroupChangeRefusal) -> i64 {
+    use crate::process_owner::ProcessGroupChangeRefusal as R;
+    match refusal {
+        R::Unknown => carrick_personality_linux::identity::ESRCH,
+        R::NoSuchGroup | R::InUse => carrick_personality_linux::identity::EPERM,
+        R::Revision => carrick_personality_linux::identity::ENOMEM,
+    }
+}
 fn namespace_error(
     error: carrick_sched_core::process::identity_allocator::IdError,
 ) -> NativeProcessError {
@@ -10654,9 +10664,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Err(failure) => {
                 drop(member_registration);
                 let (error, prep) = match failure {
-                    ForkTryError::Admission(_, prep) => {
-                        (busy(NativeForkStage::BirthPublication), prep)
-                    }
+                    ForkTryError::Admission(error, prep) => (
+                        super::native_fork_refusal::refused(
+                            NativeForkStage::BirthPublication,
+                            super::native_fork_refusal::NativeForkCause::Birth((&error).into()),
+                        ),
+                        prep,
+                    ),
                     ForkTryError::Commit(error, prep) => (
                         at_busy_site(NativeForkStage::CommitChildService, error),
                         prep,
@@ -12382,36 +12396,27 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         if is_session_leader {
             return Err(carrick_personality_linux::identity::EPERM);
         }
-        if new_pgid != target_pid
-            && !graph
-                .owner
-                .group_exists_in_session(caller_session, new_pgid)
-        {
-            return Err(carrick_personality_linux::identity::EPERM);
-        }
-
-        let target = if target_pid == caller_pid {
-            graph
-                .owner
-                .task_mut(self.key)
-                .map_err(|_| carrick_personality_linux::identity::ESRCH)?
+        let target_key = if target_pid == caller_pid {
+            self.key
         } else {
             graph
                 .owner
                 .namespace_key(self.key, target_pid)
                 .ok()
                 .flatten()
-                .and_then(|key| graph.owner.task_mut(key).ok())
-                .filter(|row| row.native().resources().control.visible_tid().is_some())
                 .ok_or(carrick_personality_linux::identity::ESRCH)?
         };
-        target.metadata_mut().namespace_process_group = new_pgid;
-        if let Ok(gid) =
-            carrick_sched_core::process::ProcessGroupId::from_abi_positive(new_pgid as i32)
-        {
-            target.metadata_mut().identity.process_group = gid;
-        }
-        Ok(())
+        let change = if new_pgid == target_pid {
+            crate::process_owner::ProcessGroupChange::Lead
+        } else {
+            crate::process_owner::ProcessGroupChange::Join {
+                namespace_group: new_pgid,
+            }
+        };
+        graph
+            .owner
+            .change_process_group(target_key, change)
+            .map_err(process_group_change_errno)
     }
 
     fn get_sid(&self, pid: i32) -> Result<u32, i64> {
@@ -12440,21 +12445,19 @@ impl<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>
         let mut graph = self.runtime.graph.lock();
         let task = graph
             .owner
-            .task_mut(self.key)
+            .task(self.key)
             .map_err(|_| carrick_personality_linux::identity::ESRCH)?;
         let pid = task.metadata().namespace_pid;
         if pid == task.metadata().namespace_process_group {
             return Err(carrick_personality_linux::identity::EPERM);
         }
-        task.metadata_mut().namespace_session = pid;
-        task.metadata_mut().namespace_process_group = pid;
-        if let Ok(sid) = carrick_sched_core::process::SessionId::from_abi_positive(pid as i32) {
-            task.metadata_mut().identity.session = sid;
-        }
-        if let Ok(gid) = carrick_sched_core::process::ProcessGroupId::from_abi_positive(pid as i32)
-        {
-            task.metadata_mut().identity.process_group = gid;
-        }
+        graph
+            .owner
+            .change_process_group(
+                self.key,
+                crate::process_owner::ProcessGroupChange::NewSession,
+            )
+            .map_err(process_group_change_errno)?;
         Ok(pid)
     }
 
