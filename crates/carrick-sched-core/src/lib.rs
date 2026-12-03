@@ -3378,17 +3378,19 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// boot-time memory backing is populated by GPA writes.
     pub fn encode_carrier_capabilities_slot(
         capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-    ) -> [u8; 24] {
+    ) -> [u8; 32] {
         let slot = CarrierCapabilitiesSlot {
             state: AtomicU32::new(0),
             facts: AtomicU64::new(0),
             frequency: AtomicU64::new(0),
+            policies: AtomicU64::new(0),
         };
         let _ = slot.publish(capabilities);
-        let mut bytes = [0u8; 24];
+        let mut bytes = [0u8; 32];
         bytes[0..4].copy_from_slice(&slot.state.load(Ordering::Relaxed).to_ne_bytes());
         bytes[8..16].copy_from_slice(&slot.facts.load(Ordering::Relaxed).to_ne_bytes());
         bytes[16..24].copy_from_slice(&slot.frequency.load(Ordering::Relaxed).to_ne_bytes());
+        bytes[24..32].copy_from_slice(&slot.policies.load(Ordering::Relaxed).to_ne_bytes());
         bytes
     }
     /// Borrow the carrier's birth source for no longer than this actual zone.
