@@ -521,9 +521,58 @@ pub fn space_access<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
     })
 }
 
+/// Result of admitting a selected thread through its MM gate.
+#[must_use]
+#[derive(Debug)]
+pub enum GatedSwitchIn {
+    Ready(Option<u64>),
+    Parked,
+    Refused(carrick_sched_core::SwitchedIn),
+}
+
+/// Try to install the selected thread's MM. A raised gate parks the selection
+/// on the exact release, or retries the install if it already lowered. The
+/// result leaves scheduler custody only after the install succeeds.
+#[inline(never)]
+pub fn admit_gated_switch_in<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    mm: core::num::NonZeroU64,
+    mut switched: carrick_sched_core::SwitchedIn,
+    completion: &dyn Fn(OwnedObjectWakeEffects<'_, C>),
+    mut install: impl FnMut() -> bool,
+) -> GatedSwitchIn {
+    while !install() {
+        let Some(entry) = zone.space_entry(mm) else {
+            return GatedSwitchIn::Refused(switched);
+        };
+        let index = entry.index();
+        let gate_raised = || zone.spaces.gate(index) != 0;
+        if !gate_raised() && zone.spaces.installed_grant(index, mm.get()).is_none() {
+            return GatedSwitchIn::Refused(switched);
+        }
+        let Ok(lease) = entry.live_notifications() else {
+            return GatedSwitchIn::Refused(switched);
+        };
+        match defer_switched_in_record(
+            zone,
+            &lease,
+            SpaceWaitCause::Gate,
+            switched,
+            completion,
+            gate_raised,
+        ) {
+            RetainedDeferral::Parked => return GatedSwitchIn::Parked,
+            RetainedDeferral::Rerun(retry) => switched = retry,
+            RetainedDeferral::Refused(refused) => return GatedSwitchIn::Refused(refused),
+        }
+    }
+    GatedSwitchIn::Ready(zone.commit_switch_in(slot, switched))
+}
+
 /// What became of a switched-in record its address space refused to run.
 #[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
-pub enum RetainedDeferral {
+enum RetainedDeferral {
     /// It waits on the refusal's release with its settled wait untouched;
     /// the slot no longer holds it.
     Parked,
@@ -541,7 +590,7 @@ pub enum RetainedDeferral {
 /// ([`carrick_sched_core::object_wait::ObjectWaitGuard::park_retained_rechecked`]),
 /// so its next switch-in resumes exactly as this one would have. A release
 /// between the observation and the enrolment reruns instead of sleeping.
-pub fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
+fn defer_switched_in_record<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,
     source: &SpaceNotificationLease<'_, C>,
     cause: SpaceWaitCause,
