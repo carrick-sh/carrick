@@ -2039,6 +2039,57 @@ mod tests {
         assert_eq!(event.signum, carrick_abi::LINUX_SIGTERM);
     }
 
+    /// #3531: a stop the kernel itself queued (thread-directed `SIGSTOP`, or a
+    /// process-directed tty `SIGTTIN`) reaches the runner's pre-entry decision
+    /// through the real dispatcher pending queues. Under
+    /// `JobControl::Refused` it must end the run (an error naming the row)
+    /// before the guest is re-entered, never be discarded; ignored signals and
+    /// `SIGCONT` ahead of it are still discarded.
+    #[test]
+    fn kernel_queued_stop_ends_the_run_before_reentry_under_refused_job_control() {
+        use carrick_guest_arch::carrier_capabilities::JobControl;
+
+        for (stop, process_directed) in [
+            (carrick_abi::LINUX_SIGSTOP, false),
+            (carrick_abi::LINUX_SIGTTIN, true),
+        ] {
+            let dispatcher = SyscallDispatcher::new();
+            let context = dispatcher
+                .capture_one_task_context()
+                .expect("capture root KernelContext");
+            let tid = context.thread().registry_id();
+
+            // Discarded signals alone never end the run.
+            dispatcher.mark_signal_pending(&context, tid, carrick_abi::LINUX_SIGCONT);
+            dispatcher.mark_signal_pending(&context, tid, carrick_abi::LINUX_SIGCHLD);
+            assert_eq!(
+                default_signal_death(&dispatcher, &context, JobControl::Refused),
+                Ok(None),
+                "SIGCONT and default-ignore signals are discarded before re-entry"
+            );
+
+            dispatcher.mark_signal_pending(&context, tid, carrick_abi::LINUX_SIGCHLD);
+            if process_directed {
+                dispatcher.mark_process_signal_pending(&context, stop);
+            } else {
+                dispatcher.mark_signal_pending(&context, tid, stop);
+            }
+            let verdict = default_signal_death(&dispatcher, &context, JobControl::Refused);
+            let error = verdict.expect_err(
+                "a kernel-queued stop under JobControl::Refused must end the run before re-entry",
+            );
+            assert!(
+                error.contains(&format!("pending stop signal {stop}")) && error.contains("Refused"),
+                "the refusal names the stop and the job-control row: {error}"
+            );
+            assert_eq!(
+                dispatcher.take_deliverable_pending(&context, tid),
+                None,
+                "the stop was consumed by the decision, not left for re-entry"
+            );
+        }
+    }
+
     #[test]
     fn soft_signal_glue_binds_pump_wake_without_refusal() {
         let _lock = SOFT_SIGNAL_TEST_LOCK
