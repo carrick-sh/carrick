@@ -14643,6 +14643,14 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
     let grants = pool.ready(mm.raw()).collect::<Vec<_>>();
     assert_eq!(grants.len(), 1);
     assert!(pool.ready(mm.raw() + 1).next().is_none());
+    // A ready grant cannot bypass row 7 when the mapped stamp disappears.
+    assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(region_ptr));
+    assert!(matches!(
+        context.refill_transfer_cow_in(&pool, None),
+        Err(TrapError::Hypervisor(ref message)) if message.contains("row 7 admission")
+    ));
+    assert_eq!(pool.ready(mm.raw()).collect::<Vec<_>>(), grants);
+    carrick_el1_abi::record_el1_region_host_ptr(region_ptr);
     let grant = grants[0];
     installed
         .owners
