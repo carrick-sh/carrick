@@ -1089,25 +1089,41 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         if !identity.valid() {
             return Err(FrameGrantResidencyRefusal::InvalidIdentity);
         }
-        // All size classes share one table. One scan over live intervals
-        // checks the whole proposed grant; checking each page through every
-        // class multiplied a 2 MiB publication into 512 full lookups. The
-        // exact-MM editor excludes concurrent changes to this MM. A peer MM
-        // may reuse a row while we scan, so authenticate its state epoch on
-        // both sides of the identity read.
+        // All size classes share one table. Visit only the hash buckets
+        // whose rows can overlap the proposed interval, once per class.
+        // Looking up every covered page rescanned the same larger classes
+        // up to 512 times. A one-page grant still inspects only its nearby
+        // buckets rather than walking every row in the table.
         let end = identity.semantic_base + identity.len;
-        for record in self.slots() {
-            let epoch = record.state.load(Ordering::Acquire);
-            if epoch & GRANT_STATE_MASK != GRANT_LIVE {
-                continue;
-            }
-            let other = record.identity();
-            if other.mm_key == identity.mm_key
-                && identity.semantic_base < other.semantic_base + other.len
-                && other.semantic_base < end
-                && record.state.load(Ordering::Acquire) == epoch
+        for (segment_index, segment) in self.segments().enumerate() {
+            for class in 0..=EL1_FRAME_GRANT_TARGET_SIZE
+                .div_ceil(GRANT_PAGE_SIZE)
+                .trailing_zeros()
             {
-                return Err(FrameGrantResidencyRefusal::Overlap);
+                let grain = GRANT_PAGE_SIZE << class;
+                let first = identity.semantic_base / grain;
+                let last = (end - 1) / grain;
+                // A row's length is at most this class's grain. It can start
+                // in the bucket before `first`, then extend into the grant.
+                for bucket in first.saturating_sub(1)..=last {
+                    if self
+                        .scan_bucket(
+                            segment,
+                            segment_index,
+                            identity.mm_key,
+                            bucket,
+                            class,
+                            &|_, _, other, _| {
+                                (identity.semantic_base < other.semantic_base + other.len
+                                    && other.semantic_base < end)
+                                    .then_some(())
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(FrameGrantResidencyRefusal::Overlap);
+                    }
+                }
             }
         }
         let reservation = self
@@ -1624,6 +1640,50 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         }
     }
 
+    /// One hash chain shared by page lookup and interval overlap admission.
+    /// The state epoch authenticates the row after the predicate reads its
+    /// identity; a peer MM may retire and reuse this slot concurrently.
+    fn scan_bucket<T>(
+        &self,
+        segment: &ResidencySegment,
+        segment_index: usize,
+        mm_key: u64,
+        bucket: u64,
+        class: u32,
+        accept: &impl Fn(
+            usize,
+            &FrameGrantResidencyRecord,
+            FrameGrantResidencyIdentity,
+            u64,
+        ) -> Option<T>,
+    ) -> Option<T> {
+        for probe in 0..GRANT_PROBES {
+            let slot = Self::probe(mm_key, bucket, class, probe);
+            let record = &segment.slots[slot];
+            pause::at(Point::Probe { class });
+            let epoch = record.state.load(Ordering::Acquire);
+            match epoch & GRANT_STATE_MASK {
+                GRANT_EMPTY => break,
+                GRANT_LIVE => {
+                    let identity = record.identity();
+                    if identity.mm_key == mm_key
+                        && let Some(found) = accept(
+                            segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                            record,
+                            identity,
+                            epoch,
+                        )
+                        && record.state.load(Ordering::Acquire) == epoch
+                    {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// One pass of [`Self::find_row`].
     fn scan_row(
         &self,
@@ -1642,34 +1702,33 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     .into_iter()
                     .flatten()
                 {
-                    for probe in 0..GRANT_PROBES {
-                        let slot = Self::probe(mm_key, candidate, class, probe);
-                        let record = &segment.slots[slot];
-                        let epoch = record.state.load(Ordering::Acquire);
-                        match epoch & GRANT_STATE_MASK {
-                            GRANT_EMPTY => break,
-                            GRANT_LIVE => {
-                                let identity = record.identity();
-                                if identity.mm_key == mm_key
-                                    && page >= identity.semantic_base
-                                    && page - identity.semantic_base < identity.len
-                                    && accept(record)
-                                    && record.state.load(Ordering::Acquire) == epoch
-                                {
-                                    let bit = ((page - identity.semantic_base) / GRANT_PAGE_SIZE)
-                                        as usize;
-                                    return Some(FrameGrantResidencyPage {
-                                        slot: segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
-                                        identity,
-                                        expected_ipa: identity.physical_ipa
-                                            + bit as u64 * GRANT_PAGE_SIZE,
-                                        epoch,
-                                        bit,
-                                    });
-                                }
+                    if let Some(found) = self.scan_bucket(
+                        segment,
+                        segment_index,
+                        mm_key,
+                        candidate,
+                        class,
+                        &|slot, record, identity, epoch| {
+                            if page >= identity.semantic_base
+                                && page - identity.semantic_base < identity.len
+                                && accept(record)
+                            {
+                                let bit =
+                                    ((page - identity.semantic_base) / GRANT_PAGE_SIZE) as usize;
+                                Some(FrameGrantResidencyPage {
+                                    slot,
+                                    identity,
+                                    expected_ipa: identity.physical_ipa
+                                        + bit as u64 * GRANT_PAGE_SIZE,
+                                    epoch,
+                                    bit,
+                                })
+                            } else {
+                                None
                             }
-                            _ => {}
-                        }
+                        },
+                    ) {
+                        return Some(found);
                     }
                 }
                 pause::at(Point::Scanned { class });
@@ -2250,8 +2309,8 @@ mod tests {
     }
 
     /// A full grant is one admission, so overlap validation must not rescan
-    /// every size class for each of its 512 pages. Count the production
-    /// `try_publish` scan points; the hook only observes, never changes it.
+    /// every size class for each of its 512 pages. Count actual hash-chain
+    /// candidates through production `try_publish`; the hook only observes.
     #[test]
     fn full_grant_publication_has_bounded_overlap_work() {
         use std::{cell::Cell, rc::Rc};
@@ -2264,11 +2323,11 @@ mod tests {
                 len: pages * GRANT_PAGE_SIZE,
                 ..identity()
             };
-            let scans = Rc::new(Cell::new(0_usize));
-            let observed = Rc::clone(&scans);
+            let probes = Rc::new(Cell::new(0_usize));
+            let observed = Rc::clone(&probes);
             let slot = pause::with(
                 move |point| {
-                    if matches!(point, Point::Scanned { .. }) {
+                    if matches!(point, Point::Probe { .. }) {
                         observed.set(observed.get() + 1);
                     }
                 },
@@ -2276,9 +2335,9 @@ mod tests {
             );
             assert!(slot.is_ok());
             assert!(
-                scans.get() <= 32,
-                "{pages} page grant's overlap validation scanned {} size classes",
-                scans.get()
+                probes.get() <= 2 * pages as usize + 32,
+                "{pages} page grant's overlap validation visited {} candidates",
+                probes.get()
             );
             for address in [
                 grant.semantic_base,
@@ -2301,6 +2360,31 @@ mod tests {
                 ..overlap
             };
             assert!(table.try_publish(adjacent).is_ok());
+
+            let blocked = self::table();
+            assert!(blocked.try_publish(overlap).is_ok());
+            assert_eq!(
+                blocked.try_publish(grant),
+                Err(FrameGrantResidencyRefusal::Overlap),
+                "the grant must see a one-page row at its final page"
+            );
+            if pages == 16 {
+                let preceding = self::table();
+                let span = FrameGrantResidencyIdentity {
+                    len: 2 * GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert!(preceding.try_publish(span).is_ok());
+                let shifted = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert_eq!(
+                    preceding.try_publish(shifted),
+                    Err(FrameGrantResidencyRefusal::Overlap),
+                    "a row from the preceding class bucket spans into the grant"
+                );
+            }
         }
     }
 

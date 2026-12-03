@@ -8,7 +8,7 @@ semantic_authority = [
 ]
 fixture = "carrick-core-abi::mm::residency::tests::full_grant_publication_has_bounded_overlap_work"
 scale_points = [1, 16, 512]
-rationale = "A grant is one interval admission, independent of how many 4 KiB pages it covers. The exact-MM editor excludes competing publications for that MM. The VM-free witness calls the production try_publish entry and counts size-class scans without changing its decisions; a one-page, sixteen-page and full 2 MiB grant each require bounded overlap work. It also checks the first and last pages, an overlapping final page, and an adjacent non-overlapping grant."
+rationale = "A grant is one interval admission. For each grant-size class, overlap validation visits only the hash buckets that can intersect the interval, without repeating all classes for every covered page. The exact-MM editor excludes competing publications for that MM. The VM-free witness calls production try_publish and counts actual hash-chain candidates without changing its decisions; the 1, 16, and 512-page cases each allow at most 2 * pages + 32 visits on an empty segment. It also checks the first and last pages, overlap in both publication orders at the final page, and an adjacent non-overlapping grant."
 structural_budgets = []
 
 [bindings]
@@ -17,5 +17,5 @@ vm_free = [
 ]
 
 [bindings.unresolved]
-embed_structural = "The VM-free work witness is the registered structural budget; signed guest first-touch promotion is pending."
+embed_structural = "The VM-free test asserts the work bound directly; a signed guest first-touch promotion is pending."
 docker = "The named Go scoreboard row compares the whole runtime with the native Docker oracle; this contract does not claim that one grant admission alone closes the row ratio."
