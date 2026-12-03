@@ -1059,7 +1059,7 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
             generation
         }
         CarrierVmDestroyTarget::Creating(generation) => {
-            if ledger.creating_generation() != Some(generation) {
+            if ledger.creating_generation() == Some(generation) {
                 return Err(CarrierVmDestroyError::NoExactCreating(generation));
             }
             generation
