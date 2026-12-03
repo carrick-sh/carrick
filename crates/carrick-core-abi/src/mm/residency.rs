@@ -1666,7 +1666,11 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                 GRANT_EMPTY => break,
                 GRANT_LIVE => {
                     let identity = record.identity();
+                    // The identity fields are separate relaxed atomics. A
+                    // peer MM may reuse the slot between those loads; do not
+                    // let a predicate perform arithmetic on a torn snapshot.
                     if identity.mm_key == mm_key
+                        && record.state.load(Ordering::Acquire) == epoch
                         && let Some(found) = accept(
                             segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
                             record,
