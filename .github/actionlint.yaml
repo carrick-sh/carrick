@@ -20,3 +20,7 @@ paths:
       # actionlint 1.7.12's schema. Only this unknown key is waived; drop the
       # waiver once a pinned actionlint knows it.
       - 'unexpected key "cache-mode" for "(workflow|job)" section'
+  .github/workflows/soft-a64-suites.yml:
+    ignore:
+      # Same unknown `cache-mode` key as soft-a64-dispatch.yml.
+      - 'unexpected key "cache-mode" for "(workflow|job)" section'
