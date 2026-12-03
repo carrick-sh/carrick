@@ -207,6 +207,21 @@ pub struct EpollState {
 const QUEUED: u32 = 1;
 const DISABLED: u32 = 2;
 
+/// Atomic byte storage for the opaque token in the shared IPC record.
+#[repr(transparent)]
+struct AtomicEpollUserData(AtomicU64);
+
+impl AtomicEpollUserData {
+    fn load(&self) -> EpollUserData {
+        EpollUserData::from_le_bytes(self.0.load(Ordering::Relaxed).to_le_bytes())
+    }
+
+    fn store(&self, data: EpollUserData) {
+        self.0
+            .store(u64::from_le_bytes(data.to_le_bytes()), Ordering::Relaxed);
+    }
+}
+
 /// One zone epoll item. Fields written under the epoll's lock: interest
 /// links, `ready_next` while on the ordered list, `events`, `data` and
 /// `DISABLED`. Under the member's lock: member links. `QUEUED` is the
@@ -222,7 +237,7 @@ pub struct IpcEpollItem {
     /// carrier socket. Socket publishers write it under the epoll lock.
     member: AtomicU64,
     file_key: AtomicU64,
-    data: AtomicU64,
+    data: AtomicEpollUserData,
     set_word: AtomicU64,
     events: AtomicU32,
     fd: AtomicU32,
@@ -252,7 +267,7 @@ impl IpcEpollItem {
         }
         Some(EpollReport {
             events: report,
-            data: EpollUserData::from_guest(self.data.load(Ordering::Relaxed)),
+            data: self.data.load(),
             set_word: self.set_word.load(Ordering::Relaxed),
         })
     }
@@ -705,7 +720,7 @@ impl<'a> IpcRegion<'a> {
             .ok_or(IpcError::ZoneLimit)?;
         item.generation.store(generation, Ordering::Release);
         item.events.store(report.events, Ordering::Relaxed);
-        item.data.store(report.data.raw(), Ordering::Relaxed);
+        item.data.store(report.data);
         item.set_word.store(report.set_word, Ordering::Relaxed);
         item.flags.fetch_and(!DISABLED, Ordering::Relaxed);
         let wake = guard.publish_host_socket(target.number, item, level, true);
@@ -796,7 +811,7 @@ impl<'a> IpcRegion<'a> {
         let mut epoll_guard = self.lock_epoll(epoll, wait)?;
         let item = self.live_item(target).ok_or(EpollCtlError::NotFound)?;
         item.events.store(events, Ordering::Relaxed);
-        item.data.store(data.raw(), Ordering::Relaxed);
+        item.data.store(data);
         item.set_word.store(0, Ordering::Relaxed);
         item.flags.fetch_and(!DISABLED, Ordering::AcqRel);
         let wake = (level & (events | events::ALWAYS) != 0
@@ -1513,7 +1528,7 @@ impl<'a> IpcObjectGuard<'a> {
         item.file_key.store(file_key, Ordering::Relaxed);
         item.fd.store(fd as u32, Ordering::Relaxed);
         item.events.store(events, Ordering::Relaxed);
-        item.data.store(data.raw(), Ordering::Relaxed);
+        item.data.store(data);
         item.set_word.store(set_word, Ordering::Relaxed);
         item.flags.store(0, Ordering::Relaxed);
         item.ready_next.store(0, Ordering::Relaxed);

@@ -30,11 +30,19 @@ impl EpollUserData {
     pub const ZERO: Self = Self([0; 8]);
 
     pub const fn from_guest(raw: u64) -> Self {
-        Self(raw.to_le_bytes())
+        Self::from_le_bytes(raw.to_le_bytes())
+    }
+
+    pub const fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn to_le_bytes(self) -> [u8; 8] {
+        self.0
     }
 
     pub const fn raw(self) -> u64 {
-        u64::from_le_bytes(self.0)
+        u64::from_le_bytes(self.to_le_bytes())
     }
 }
 

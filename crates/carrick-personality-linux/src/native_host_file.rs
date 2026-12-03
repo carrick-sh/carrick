@@ -46,6 +46,44 @@ pub use socket::{
 };
 const PAGE_BYTES: u64 = 4096;
 
+/// Payload of a host-file crossing for a native epoll socket registration.
+pub struct EpollSocketCtl {
+    pub op: u64,
+    pub target: i32,
+    pub events: u32,
+    pub data: carrick_syscall_abi::EpollUserData,
+}
+
+impl EpollSocketCtl {
+    pub const fn into_header(self, table: [u64; 3], epfd: i32) -> HostFileHeader {
+        HostFileHeader {
+            op: HostFileOp::EpollSocketCtl,
+            table,
+            fd: epfd,
+            flags: self.events,
+            args: [
+                self.op,
+                self.target as u32 as u64,
+                u64::from_le_bytes(self.data.to_le_bytes()),
+                0,
+            ],
+        }
+    }
+
+    pub const fn from_header(header: HostFileHeader) -> Option<Self> {
+        if !matches!(header.op, HostFileOp::EpollSocketCtl) {
+            return None;
+        }
+        let [op, target, data, _] = header.args;
+        Some(Self {
+            op,
+            target: target as i32,
+            events: header.flags,
+            data: carrick_syscall_abi::EpollUserData::from_le_bytes(data.to_le_bytes()),
+        })
+    }
+}
+
 /// Access mode of the open description a descriptor names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DescriptionAccess {
