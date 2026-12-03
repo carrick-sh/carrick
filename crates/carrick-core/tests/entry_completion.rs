@@ -2676,10 +2676,7 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
     let passes = OwedPasses::new();
     let address = 0x1000;
     let guard = zone
-        .lock(
-            ZoneTables::<carrick_sched_core::ParkedContextWords>::bucket_of(mm.get(), address),
-            &ShortLockSpin,
-        )
+        .lock(ZoneTables::bucket_of(mm.get(), address), &ShortLockSpin)
         .unwrap();
     let seq = zone.next_seq(record);
     zone.enqueue(&guard, record, seq, mm.get(), address, u32::MAX, 0)
