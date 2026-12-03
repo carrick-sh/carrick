@@ -7036,6 +7036,16 @@ fn zone_pipe_ppoll_multi_fd_blocks_until_second_pipe_write() {
 }
 
 #[test]
+fn zone_pipe_poll_alias_does_not_widen_interest() {
+    zone_pipe_poll_wake(&["-DUSE_POLL", "-DALIAS_MIXED_EVENTS_POLL"]);
+}
+
+#[test]
+fn zone_pipe_ppoll_alias_does_not_widen_interest() {
+    zone_pipe_poll_wake(&["-DALIAS_MIXED_EVENTS_POLL"]);
+}
+
+#[test]
 fn zone_pipe_ppoll_blocks_until_last_writer_closes() {
     zone_pipe_poll_wake(&["-DWAKE_BY_CLOSE"]);
 }

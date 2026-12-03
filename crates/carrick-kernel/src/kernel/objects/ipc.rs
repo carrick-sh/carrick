@@ -481,6 +481,11 @@ impl FileTable {
     /// EL1 `pipe2`, `eventfd2` or `epoll_create1`; #1671): a hold on the
     /// slot's exact OFD, its backing and the slot's close-on-exec. `None`
     /// when the slot is empty, unpublished, or host-backed (the host's own).
+    pub(crate) fn ipc_table_id(&self) -> Option<fd::TableId> {
+        let ipc = self.ipc.lock();
+        ipc.as_ref()?.as_ref().ok().map(|b| b.table.id())
+    }
+
     pub(crate) fn ipc_ring_description(&self, number: i32) -> Option<RingDescription> {
         let (owner, table) = self.ipc_owner_table()?;
         Self::ring_description_in(owner, table, number).map(|(ring, _)| ring)
