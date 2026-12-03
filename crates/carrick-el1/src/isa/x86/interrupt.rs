@@ -1215,19 +1215,40 @@ impl InterruptBackend for X86Backend {
     }
     fn arm_timer(&mut self, deadline: Option<Deadline>) -> Result<(), Self::Error> {
         let binding = super::context::current_cpu_binding().ok_or(ArchError::Unbound)?;
-        // SAFETY: this exact CPL0 CPU has its xAPIC mapped by bootstrap.
-        unsafe { interrupts::hardware::enable() };
-        if has_tsc_deadline() {
+        // The binding belongs to this vCPU incarnation, so both the APIC
+        // enable and the CPUID capability read are needed only on its first
+        // arm. In particular SVM intercepts CPUID and emulates both APIC
+        // enable writes; repeating those on every scheduler boundary makes
+        // a timer-intensive guest pay three needless VM exits per arm.
+        const TSC_DEADLINE: u64 = 1;
+        const APIC_UNCALIBRATED: u64 = 2;
+        let mut apic_state = binding.apic_timer_hz.load(Ordering::Acquire);
+        if apic_state == 0 {
+            let tsc_deadline = has_tsc_deadline();
+            // SAFETY: this exact CPL0 CPU has its xAPIC mapped by bootstrap.
+            // The caller has interrupts masked; publish the state only after
+            // the APIC writes complete, so an interrupt cannot see a false
+            // initialized state.
+            unsafe { interrupts::hardware::enable() };
+            apic_state = if tsc_deadline {
+                TSC_DEADLINE
+            } else {
+                APIC_UNCALIBRATED
+            };
+            binding.apic_timer_hz.store(apic_state, Ordering::Release);
+        }
+        if apic_state == TSC_DEADLINE {
             // SAFETY: CPUID qualified IA32_TSC_DEADLINE; the argument uses
             // the same absolute TSC domain as `counter()`.
             unsafe { interrupts::hardware::arm_tsc_deadline(deadline.map(|d| d.0.raw())) };
         } else {
             let tsc_hz = self.frequency()?.raw().get();
-            let mut apic_hz = binding.apic_timer_hz.load(Ordering::Acquire);
-            if deadline.is_some() && apic_hz == 0 {
+            let mut apic_hz = apic_state;
+            if deadline.is_some() && apic_hz == APIC_UNCALIBRATED {
                 // SAFETY: this CPU owns its mapped xAPIC timer while stopped
                 // in CPL0. The measured rate is retained for later arms.
                 apic_hz = unsafe { interrupts::hardware::measure_timer_rate(tsc_hz) }
+                    .filter(|rate| *rate > APIC_UNCALIBRATED)
                     .ok_or(ArchError::Unbound)?;
                 binding.apic_timer_hz.store(apic_hz, Ordering::Release);
             }
