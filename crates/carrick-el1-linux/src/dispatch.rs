@@ -57,10 +57,22 @@ fn futex_lifecycle_effect(
 pub trait GuestDispatchFrame: SyscallFrame {
     fn native_number(&self) -> carrick_guest_arch::NativeOrdinal;
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet;
+    /// The carrier-wide record this venue booted under. Where the zone lives
+    /// is ISA mechanics; every policy below is decided from it here, before
+    /// any per-call mechanic runs. `None` reads each row at its refusing value.
+    fn carrier_record(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        None
+    }
     /// Whether this execution venue settles owed work at an owned wait's
     /// park boundary and after restoring a signal frame before guest return.
+    /// Row 17 of the carrier record decides it for the whole carrier.
     fn settles_owed_work_at_continuation_boundary(&self) -> bool {
-        false
+        self.carrier_record().is_some_and(|record| {
+            record.owed_work_boundary()
+                == carrick_core_abi::carrier_capabilities::OwedWorkBoundary::ContinuationBoundary
+        })
     }
     fn crossing_strict(&self, arm_policy: impl FnOnce() -> bool) -> bool {
         match self.crossing_set() {
@@ -94,7 +106,18 @@ pub trait GuestDispatchFrame: SyscallFrame {
     /// reruns the call once the carrier settles it. Only a native owner's
     /// venue does; a ring owner that keeps an operation for the rerun asks
     /// first, before any effect.
+    ///
+    /// Row 18 of the carrier record decides first: an `Unrouted` carrier
+    /// never publishes one, whatever its frame state. Only then does the
+    /// per-call mechanic ([`Self::ring_record_venue_ready`]) answer.
     fn accepts_ring_record(&self) -> bool {
+        self.carrier_record().is_some_and(|record| {
+            record.ring_records() == carrick_core_abi::carrier_capabilities::RingRecords::Accepted
+        }) && self.ring_record_venue_ready()
+    }
+    /// Per-call mechanic behind [`Self::accepts_ring_record`]: whether this
+    /// call's venue can publish a ring record right now. Never called alone.
+    fn ring_record_venue_ready(&self) -> bool {
         false
     }
     /// Retain a host record the ring built for the current call. Called
@@ -259,7 +282,15 @@ impl GuestDispatchFrame for TrapFrame {
     /// The set is then "not now": it stages nothing (its host members leave
     /// the call unrouted, effect-free) and the replay builds it again.
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    fn accepts_ring_record(&self) -> bool {
+    fn carrier_record(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        // SAFETY: ARM entry maps the retained zone for the lifetime of EL1.
+        unsafe { &*(carrick_el1_abi::EL1_ZONE_BASE as *const carrick_el1_abi::ZoneTables) }
+            .carrier_capabilities()
+    }
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    fn ring_record_venue_ready(&self) -> bool {
         (self.esr >> 26) & 0x3f == 0x15
             && arm_native_entry(self).is_some_and(|(task, ..)| {
                 // SAFETY: ARM entry maps the ABI aperture for the lifetime of EL1.
@@ -271,9 +302,16 @@ impl GuestDispatchFrame for TrapFrame {
     fn stage_ring_record(&mut self, record: alloc::boxed::Box<[u8]>) {
         arm_ring_record::stage(self.slot as usize, record);
     }
-    /// A host test stands in for the native venue that publishes the record.
+    /// A host test stands in for the carrier record and the native venue
+    /// that publishes the record.
     #[cfg(test)]
-    fn accepts_ring_record(&self) -> bool {
+    fn carrier_record(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        test_ring_record::record()
+    }
+    #[cfg(test)]
+    fn ring_record_venue_ready(&self) -> bool {
         test_ring_record::accepts()
     }
     #[cfg(test)]
@@ -2182,6 +2220,40 @@ pub(crate) mod test_ring_record {
 
     std::thread_local! {
         static CELL: RefCell<Option<Option<Box<[u8]>>>> = const { RefCell::new(None) };
+        static ROW_18: core::cell::Cell<carrick_core_abi::carrier_capabilities::RingRecords> =
+            const { core::cell::Cell::new(carrick_core_abi::carrier_capabilities::RingRecords::Accepted) };
+    }
+
+    /// Stamp this thread's test carrier record with `rows` for row 18.
+    pub(crate) fn stamp_ring_records(rows: carrick_core_abi::carrier_capabilities::RingRecords) {
+        ROW_18.with(|cell| cell.set(rows));
+    }
+
+    /// The ARM carrier record a test frame boots under: the HVF/KVM ARM
+    /// policies, with this thread's row 18.
+    pub(super) fn record() -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        use carrick_core_abi::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, SignalDelivery,
+            ThreadExecutors, TimerDelivery, VcpuBudget,
+        };
+        Some(CarrierCapabilities::new(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::MIN,
+            ),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: ROW_18.with(core::cell::Cell::get),
+        }))
     }
 
     /// Publish records on this thread's frames, with none staged.

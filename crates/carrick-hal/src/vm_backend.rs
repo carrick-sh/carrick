@@ -46,7 +46,20 @@ pub fn reap_child_vm(host_pid: u32) {
     }
 }
 
-pub use carrick_guest_arch::carrier_capabilities::ForkRamStrategy;
+/// COW-inherit vs eager full-RAM copy at `fork(2)`. POLICY only: the shared fork
+/// path (aarch64 or x86) reads this to decide *whether* to freeze; the per-backend
+/// copy MECHANISM stays in the backend (aarch64's `rebuild_child_after_fork`, x86's
+/// `freeze_ram`/`rebuild_child_vm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkRamStrategy {
+    /// KVM `MAP_PRIVATE` / NVMM host-fork COW: the child inherits RAM for free,
+    /// nothing is copied.
+    Cow,
+    /// A backend whose guest RAM is `MAP_SHARED` / kernel-owned non-COW (HVF's
+    /// windows; bhyve's sysmem): the parent freezes the segment pre-fork and the
+    /// child rebuilds a fresh VM from it.
+    EagerCopy,
+}
 
 /// The ISA-NEUTRAL slice of the per-VMM backend trait. The supertrait of both
 /// `Aarch64Vmm` and `X86Vmm`: every method here is signature-identical across the

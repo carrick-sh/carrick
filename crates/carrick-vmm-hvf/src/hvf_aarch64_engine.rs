@@ -519,9 +519,8 @@ pub fn bring_up_with_cpu_count(
     let capabilities = {
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-            PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
-            TimerDelivery, VcpuBudget,
+            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords,
+            SignalDelivery, TimerDelivery, VcpuBudget,
         };
         CarrierCapabilities::new(CarrierCapabilitiesInit {
             executors: carrick_el1_abi::ThreadExecutors::Siblings,
@@ -535,12 +534,8 @@ pub fn bring_up_with_cpu_count(
             job_control: JobControl::Served,
             cow_supply: CowSupply::GuestGrant,
             private_file_venue: PrivateFileVenue::OwnerGrant,
-            host_file_venue: HostFileVenue::RingService,
             owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
             ring_records: RingRecords::Accepted,
-            shared_futex_location: SharedFutexLocation::Direct,
-            fork_ram_strategy: ForkRamStrategy::EagerCopy,
-            owner_copy_reach: OwnerCopyReach::All,
         })
     };
     publish_el1_carrier_capabilities(&state, image, capabilities)?;
@@ -594,7 +589,7 @@ fn publish_el1_carrier_capabilities(
             .cast::<carrick_el1_abi::ZoneTables>();
         // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
         let zone = unsafe { &*zone };
-        carrick_aarch64::stamp_el1_carrier_capabilities(zone, capabilities)?;
+        carrick_aarch64::stamp_el1_carrier_capabilities::<HvfAarch64Vmm>(zone, capabilities)?;
     }
     Ok(())
 }
@@ -1452,6 +1447,27 @@ fn hvpatch_discard_admits(persistent: bool, va: u64, len: usize) -> bool {
 }
 
 impl Aarch64Vmm for HvfAarch64Vmm {
+    // HVF overrides `prepare_exec_address_space` (exact exec replacement),
+    // `frame_cow_authority` (guest COW grant) and `private_file_view_granule`
+    // (owner frame grant) below.
+    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+        use carrick_guest_arch::carrier_capabilities::{
+            CowSupply, ExecVenue, ImplementedPolicies, JobControl, OwedWorkBoundary,
+            PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery, TimerDelivery,
+        };
+        ImplementedPolicies {
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::GuestGrant,
+            private_file_venue: PrivateFileVenue::OwnerGrant,
+            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            ring_records: RingRecords::Accepted,
+        }
+    };
+
     fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
         let frequency = core::num::NonZeroU64::new(crate::trap::host_counter_frequency())
             .ok_or_else(|| {

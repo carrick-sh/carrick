@@ -166,8 +166,13 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet {
         carrick_personality_linux::crossing::HostCrossingSet::X86
     }
-    fn settles_owed_work_at_continuation_boundary(&self) -> bool {
-        true
+    fn carrier_record(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        let zone = carrick_el1::isa::x86_kernel_layout().zone.raw();
+        // SAFETY: boot retains the compact zone throughout execution.
+        unsafe { &*(zone as *const carrick_el1::memory::reservations::X86Cpl0Zone) }
+            .carrier_capabilities()
     }
     fn rerun_after_owed_work(&mut self) -> bool {
         // The crossing table may already have written its refusal into RAX.
@@ -262,7 +267,7 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
         )
     }
 
-    fn accepts_ring_record(&self) -> bool {
+    fn ring_record_venue_ready(&self) -> bool {
         self.host_file.is_some() && self.staged.is_none()
     }
 

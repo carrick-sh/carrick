@@ -2020,9 +2020,8 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     let capabilities = zone.carrier_capabilities().expect("boot stamp");
     {
         use carrick_guest_arch::carrier_capabilities::{
-            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
-            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
-            SignalDelivery, TimerDelivery,
+            CowSupply, ExecVenue, JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork,
+            RingRecords, SignalDelivery, TimerDelivery,
         };
         assert_eq!(
             capabilities.executors(),
@@ -2044,26 +2043,12 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
             capabilities.private_file_venue(),
             PrivateFileVenue::HostEager
         );
-        assert_eq!(capabilities.host_file_venue(), HostFileVenue::Refused);
         assert_eq!(
             capabilities.owed_work_boundary(),
             OwedWorkBoundary::ForwardOriginal
         );
         assert_eq!(capabilities.ring_records(), RingRecords::Unrouted);
-        assert_eq!(
-            capabilities.shared_futex_location(),
-            SharedFutexLocation::Direct
-        );
-        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::Cow);
         // The record and the backend's live answer must not drift.
-        assert_eq!(
-            engine.backend().fork_ram_strategy(),
-            capabilities.fork_ram_strategy()
-        );
-        assert_eq!(
-            capabilities.owner_copy_reach(),
-            OwnerCopyReach::PortalAdmitted
-        );
     }
     assert!(!zone.publish_carrier_capabilities(capabilities));
     // This x86-host test executor stops at the first EL1 instruction outside
@@ -2109,6 +2094,47 @@ fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
         matches!(&err, TrapError::Hypervisor(reason)
             if reason.contains("carrier capabilities missing before ARM guest entry")),
         "expected fail-closed missing-capabilities error, got {err:?}"
+    );
+}
+
+/// Admission ties the stamp to the backend: a decodable record whose exec
+/// row advertises `NativeSuccessor` on the soft carrier (which keeps the
+/// trait's refusing `prepare_exec_address_space`) is refused at the
+/// production guest entry, before any guest instruction, naming the row.
+#[test]
+fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
+    use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
+    let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    let slot = carrick_el1_abi::EL1_ZONE_BASE
+        + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
+    let pointer = engine
+        .backend()
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .expect("retained carrier zone");
+    // SAFETY: this test owns the stopped engine and its retained zone mapping.
+    let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
+    let stamped = zone.carrier_capabilities().expect("boot stamp");
+    // Rewrite only the policy word (slot offset 24): exec row = NativeSuccessor.
+    let policies = (stamped.encode_policies() & !(0xf << 4)) | (1 << 4);
+    engine
+        .backend()
+        .write_gpa(slot + 24, &policies.to_ne_bytes())
+        .expect("rewrite the stopped carrier's policy word");
+    let conflicting = zone.carrier_capabilities().expect("still decodable");
+    assert_eq!(
+        conflicting.exec_venue(),
+        carrick_guest_arch::carrier_capabilities::ExecVenue::NativeSuccessor
+    );
+    let err = engine
+        .next_syscall()
+        .expect_err("a conflicting stamp must be refused before guest entry");
+    assert!(
+        matches!(&err, TrapError::Hypervisor(reason)
+            if reason.contains("advertise ExecVenue beyond the backend's implementation")),
+        "expected the exec-row admission refusal, got {err:?}"
     );
 }
 

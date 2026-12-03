@@ -833,9 +833,20 @@ static GUEST_COW_SETTLEMENT: parking_lot::RwLock<
     Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
 > = parking_lot::RwLock::new(None);
 
-/// Install the carrier's guest COW settlement (replacing a previous one).
-pub fn install_guest_cow_settlement(settlement: Arc<dyn carrick_el1_abi::CowGrantSettlement>) {
-    *GUEST_COW_SETTLEMENT.write() = Some(settlement);
+/// Install the carrier's guest COW settlement (replacing a previous one),
+/// as row 7 of its carrier record decides: only a `GuestGrant` carrier
+/// installs it. An unstamped or `HostOnly` record clears the global
+/// fallback, so no host exclusion runs a settlement the carrier never
+/// advertised. Returns whether the settlement is installed.
+pub fn install_guest_cow_settlement(
+    record: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+    settlement: Arc<dyn carrick_el1_abi::CowGrantSettlement>,
+) -> bool {
+    let granted = record.is_some_and(|record| {
+        record.cow_supply() == carrick_core_abi::carrier_capabilities::CowSupply::GuestGrant
+    });
+    *GUEST_COW_SETTLEMENT.write() = granted.then_some(settlement);
+    granted
 }
 
 fn guest_cow_settlement() -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {

@@ -11438,9 +11438,8 @@ fn delegated_host_mmap_fails_stale_when_its_carrier_generation_is_gone_at_map() 
 fn owner_grant_carrier_capabilities() -> carrick_core_abi::carrier_capabilities::CarrierCapabilities
 {
     use carrick_core_abi::carrier_capabilities::{
-        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        OwedWorkBoundary, PrivateFileVenue, ProcessFork, RingRecords, SignalDelivery,
         ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     CarrierCapabilities::new(CarrierCapabilitiesInit {
@@ -11455,11 +11454,7 @@ fn owner_grant_carrier_capabilities() -> carrick_core_abi::carrier_capabilities:
         job_control: JobControl::Served,
         cow_supply: CowSupply::HostOnly,
         private_file_venue: PrivateFileVenue::OwnerGrant,
-        host_file_venue: HostFileVenue::RingService,
         owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
         ring_records: RingRecords::Accepted,
-        shared_futex_location: SharedFutexLocation::Direct,
-        fork_ram_strategy: ForkRamStrategy::Cow,
-        owner_copy_reach: OwnerCopyReach::All,
     })
 }

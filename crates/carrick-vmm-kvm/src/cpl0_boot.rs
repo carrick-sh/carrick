@@ -1263,38 +1263,12 @@ impl Cpl0Carrier {
                 .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
-        let capabilities = {
-            use carrick_core_abi::carrier_capabilities::{
-                CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-                PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
-                TimerDelivery, VcpuBudget,
-            };
-            CarrierCapabilities::new(CarrierCapabilitiesInit {
-                executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
-                cpu_count: CpuCount::new(
-                    std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
-                ),
-                vcpu_budget: VcpuBudget::new(
-                    std::num::NonZeroU32::new(2)
-                        .ok_or_else(|| fail("carrier vCPU budget is zero"))?,
-                ),
-                counter_frequency: frequency,
-                process_fork: ProcessFork::Native,
-                exec_venue: ExecVenue::NativeSuccessor,
-                signal_delivery: SignalDelivery::Full,
-                timer_delivery: TimerDelivery::Full,
-                job_control: JobControl::Served,
-                cow_supply: CowSupply::HostOnly,
-                private_file_venue: PrivateFileVenue::HostEager,
-                host_file_venue: HostFileVenue::RingService,
-                owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
-                ring_records: RingRecords::Accepted,
-                shared_futex_location: SharedFutexLocation::Direct,
-                fork_ram_strategy: ForkRamStrategy::Cow,
-                owner_copy_reach: OwnerCopyReach::All,
-            })
-        };
+        let capabilities = carrick_x86_cpl0_host::cpl0_boot::x86_cpl0_carrier_capabilities(
+            carrick_el1_abi::ThreadExecutors::RingScheduled,
+            std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
+            std::num::NonZeroU32::new(2).ok_or_else(|| fail("carrier vCPU budget is zero"))?,
+            frequency,
+        );
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
@@ -1303,9 +1277,11 @@ impl Cpl0Carrier {
             .ok_or_else(|| fail("carrier capability zone backing"))?
             .cast::<X86Cpl0Zone>();
         // SAFETY: the stopped carrier owns initialized, retained zone storage.
-        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
-            return Err(fail("carrier capabilities already stamped before boot"));
-        }
+        carrick_x86_cpl0_host::cpl0_boot::publish_x86_cpl0_carrier_capabilities(
+            unsafe { &*zone },
+            capabilities,
+        )
+        .map_err(|_| fail("carrier capabilities refused or already stamped before boot"))?;
         let lifecycle = ram
             .host_ptr(META_GPA, size_of::<ThreadLifecyclePage>())
             .ok_or_else(|| fail("carrier lifecycle page backing"))?

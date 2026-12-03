@@ -408,38 +408,12 @@ impl SoftCarrier {
         }
         let frequency = NonZeroU64::new(hz)
             .ok_or_else(|| fail("soft carrier counter frequency absent or zero"))?;
-        let capabilities = {
-            use carrick_guest_arch::carrier_capabilities::{
-                CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-                ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
-                PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
-                TimerDelivery, VcpuBudget,
-            };
-            CarrierCapabilities::new(CarrierCapabilitiesInit {
-                executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
-                cpu_count: CpuCount::new(
-                    core::num::NonZeroU8::new(2).ok_or_else(|| fail("soft carrier CPU count"))?,
-                ),
-                vcpu_budget: VcpuBudget::new(
-                    core::num::NonZeroU32::new(2)
-                        .ok_or_else(|| fail("soft carrier vCPU budget"))?,
-                ),
-                counter_frequency: carrick_guest_arch::CounterFrequency::new(frequency),
-                process_fork: ProcessFork::Native,
-                exec_venue: ExecVenue::NativeSuccessor,
-                signal_delivery: SignalDelivery::Full,
-                timer_delivery: TimerDelivery::Full,
-                job_control: JobControl::Served,
-                cow_supply: CowSupply::HostOnly,
-                private_file_venue: PrivateFileVenue::HostEager,
-                host_file_venue: HostFileVenue::RingService,
-                owed_work_boundary: OwedWorkBoundary::ContinuationBoundary,
-                ring_records: RingRecords::Accepted,
-                shared_futex_location: SharedFutexLocation::Host,
-                fork_ram_strategy: ForkRamStrategy::Cow,
-                owner_copy_reach: OwnerCopyReach::All,
-            })
-        };
+        let capabilities = carrick_x86_cpl0_host::cpl0_boot::x86_cpl0_carrier_capabilities(
+            carrick_el1_abi::ThreadExecutors::RingScheduled,
+            core::num::NonZeroU8::new(2).ok_or_else(|| fail("soft carrier CPU count"))?,
+            core::num::NonZeroU32::new(2).ok_or_else(|| fail("soft carrier vCPU budget"))?,
+            carrick_guest_arch::CounterFrequency::new(frequency),
+        );
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
@@ -448,11 +422,11 @@ impl SoftCarrier {
             .ok_or_else(|| fail("soft carrier capability zone backing"))?
             .cast::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>();
         // SAFETY: this stopped soft carrier owns the initialized zone.
-        if !unsafe { &*zone }.publish_carrier_capabilities(capabilities) {
-            return Err(fail(
-                "soft carrier capabilities already stamped before boot",
-            ));
-        }
+        carrick_x86_cpl0_host::cpl0_boot::publish_x86_cpl0_carrier_capabilities(
+            unsafe { &*zone },
+            capabilities,
+        )
+        .map_err(|_| fail("soft carrier capabilities refused or already stamped before boot"))?;
         let lifecycle = ram
             .host_ptr(META_GPA, size_of::<carrick_el1_abi::ThreadLifecyclePage>())
             .ok_or_else(|| fail("soft carrier lifecycle page backing"))?

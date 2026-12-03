@@ -56,9 +56,8 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
     let facts = carrier.carrier_capabilities().expect("one boot stamp");
     {
         use carrick_guest_arch::carrier_capabilities::{
-            CowSupply, ExecVenue, ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary,
-            OwnerCopyReach, PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation,
-            SignalDelivery, TimerDelivery,
+            CowSupply, ExecVenue, JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork,
+            RingRecords, SignalDelivery, TimerDelivery,
         };
         assert_eq!(
             facts.executors(),
@@ -74,15 +73,11 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
         assert_eq!(facts.job_control(), JobControl::Served);
         assert_eq!(facts.cow_supply(), CowSupply::HostOnly);
         assert_eq!(facts.private_file_venue(), PrivateFileVenue::HostEager);
-        assert_eq!(facts.host_file_venue(), HostFileVenue::RingService);
         assert_eq!(
             facts.owed_work_boundary(),
             OwedWorkBoundary::ContinuationBoundary
         );
         assert_eq!(facts.ring_records(), RingRecords::Accepted);
-        assert_eq!(facts.shared_futex_location(), SharedFutexLocation::Host);
-        assert_eq!(facts.fork_ram_strategy(), ForkRamStrategy::Cow);
-        assert_eq!(facts.owner_copy_reach(), OwnerCopyReach::All);
     }
 }
 
