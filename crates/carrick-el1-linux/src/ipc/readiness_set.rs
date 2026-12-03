@@ -126,6 +126,33 @@ const fn select_events(interest: i16) -> u32 {
     requested
 }
 
+/// The epoll events an item requests for a poll(2)/ppoll(2) `events` mask.
+/// ERR and HUP are always reported; [`poll_ready`] masks to `events | ERR | HUP`.
+const fn poll_events(interest: i16) -> u32 {
+    const POLL_MASK: u32 = events::IN
+        | events::PRI
+        | events::OUT
+        | events::RDNORM
+        | events::RDBAND
+        | events::WRNORM
+        | events::WRBAND
+        | events::RDHUP;
+    events::ET | ((interest as u16 as u32) & POLL_MASK)
+}
+
+/// Linux poll(2)/ppoll(2) `revents` from an epoll level report.
+pub const fn poll_ready(requested: i16, level: u32) -> i16 {
+    (level as i16)
+        & (requested | crate::file_table::LINUX_POLLERR | crate::file_table::LINUX_POLLHUP)
+}
+
+fn item_ready(kind: IpcOpKind, requested: i16, level: u32) -> i16 {
+    match kind {
+        IpcOpKind::PollWait => poll_ready(requested, level),
+        _ => select_ready(requested, level),
+    }
+}
+
 /// The transient epoll a set operation's pinned description names.
 pub fn transient_epoll<W: LockWait>(
     region: &IpcRegion<'_>,
@@ -158,10 +185,23 @@ pub fn harvest_ready(
     epoll: IpcObjectHandle,
     wait: &impl LockWait,
 ) -> Result<Vec<SelectReady>, IpcError> {
+    harvest_ready_for(region, epoll, IpcOpKind::SelectWait, wait)
+}
+
+/// Harvest a readiness set for either `SelectWait` or `PollWait`.
+pub fn harvest_ready_for(
+    region: &IpcRegion<'_>,
+    epoll: IpcObjectHandle,
+    kind: IpcOpKind,
+    wait: &impl LockWait,
+) -> Result<Vec<SelectReady>, IpcError> {
     let items = region.epoll_zone_items(epoll, wait)? as usize;
-    collect_ready(items.max(1), items.saturating_add(1), |reports, taken| {
-        region.epoll_harvest(epoll, reports, taken, wait)
-    })
+    collect_ready(
+        items.max(1),
+        items.saturating_add(1),
+        kind,
+        |reports, taken| region.epoll_harvest(epoll, reports, taken, wait),
+    )
 }
 
 /// Scans the EL1 harvest allows a set: one window of
@@ -173,7 +213,7 @@ const EL1_HARVEST_SCANS: usize = IPC_EPOLL_ITEMS.div_ceil(EL1_HARVEST_WINDOW) + 
 const EL1_HARVEST_WINDOW: usize = 32;
 
 /// Scan the set's ready list until a scan is not truncated (at most
-/// `scans` times), merging each scan's reports by descriptor (the OR of
+/// `scans` times), merging each scan's reports by descriptor/slot (the OR of
 /// their classes). Each scan opens a new harvest epoch, so an edge
 /// republished between two scans reports its item twice; the merge keeps
 /// it one descriptor of the answer. A set larger than one window (more
@@ -181,6 +221,7 @@ const EL1_HARVEST_WINDOW: usize = 32;
 pub(super) fn collect_ready<R: From<IpcError>>(
     window: usize,
     scans: usize,
+    kind: IpcOpKind,
     mut scan: impl FnMut(&mut [EpollReport], &mut [EpollItemRef]) -> Result<EpollHarvest, R>,
 ) -> Result<Vec<SelectReady>, R> {
     let mut reports = Vec::new();
@@ -201,7 +242,7 @@ pub(super) fn collect_ready<R: From<IpcError>>(
         };
         for report in &reports[..harvest.reported] {
             let word = SetWord::from_raw(report.set_word);
-            let classes = select_ready(word.interest, report.events);
+            let classes = item_ready(kind, word.interest, report.events);
             if classes == 0 {
                 continue;
             }
@@ -253,6 +294,7 @@ fn harvest_in_ring<E: IpcExecution>(
     collect_ready(
         EL1_HARVEST_WINDOW,
         EL1_HARVEST_SCANS,
+        op.kind,
         |reports, taken| match harvest(sched, region, epoll, op, reports, taken) {
             Harvest::Ready(harvest) => Ok(harvest),
             Harvest::WaitForRelease(_, key, observed) => {
@@ -314,13 +356,29 @@ pub fn recorded_answer(
     Ok(ready)
 }
 
+/// Descriptors named by a readiness set call at entry.
+pub(super) enum SetInput {
+    /// Read, write and except bitmaps, `layout.words` each (empty when no
+    /// descriptor is named).
+    Select(Vec<u64>),
+    /// Decoded `struct pollfd` entries copied in once at entry.
+    Poll(Vec<crate::file_table::PollFd>),
+}
+
+impl SetInput {
+    fn poll_nfds(&self) -> u64 {
+        match self {
+            Self::Select(_) => 0,
+            Self::Poll(fds) => fds.len() as u64,
+        }
+    }
+}
+
 /// What a fresh set call accepted at entry.
 pub(super) struct SetCall {
     pub kind: IpcOpKind,
     pub layout: IpcSelectOutput,
-    /// Read, write and except bitmaps, `layout.words` each (empty when no
-    /// descriptor is named).
-    pub sets: Vec<u64>,
+    pub input: SetInput,
     pub timeout: IpcUserVa,
     pub deadline: IpcCounterDeadline,
     /// A pselect6/ppoll mask not yet armed (a slot-wait replay armed it already).
@@ -334,7 +392,29 @@ enum Build {
     Unrouted,
 }
 
-/// Serve a select over several descriptors from its entry.
+/// Flags stored in `op.select.ready` for readiness-set operations (unused by
+/// sets otherwise; single-description host settlement uses it for non-set ops).
+const SET_FLAG_POLL_NVAL: i16 = 1 << 0;
+const SET_FLAG_ZONE_ALIASED: i16 = 1 << 1;
+
+struct ZoneEnrol {
+    member: IpcObjectHandle,
+    kind: EpollMember,
+    item_key: i32,
+    file_key: u64,
+    interest: i16,
+    epoll_events: u32,
+}
+
+struct BuiltSet {
+    pin: OfdPin,
+    epoll: IpcObjectHandle,
+    hosts: Vec<ReadinessSetEntry>,
+    nval_slots: Vec<usize>,
+    aliased: bool,
+}
+
+/// Serve a select or poll over a descriptor set from its entry.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn serve<E: IpcExecution, M: UserCopy>(
@@ -350,10 +430,31 @@ pub(super) fn serve<E: IpcExecution, M: UserCopy>(
     let region = &venue.region;
     loop {
         let carrier = frame.accepts_ring_record();
-        let (pin, epoll, hosts) = match build(sched, region, table, &call, carrier) {
+        let BuiltSet {
+            pin,
+            epoll,
+            hosts,
+            nval_slots,
+            aliased,
+        } = match build(sched, region, table, &call, carrier) {
             Ok(built) => built,
             Err(Build::Errno(errno)) => return poll_result(frame, errno.guest_retval()),
             Err(Build::Unrouted) => return IpcServed::Forward,
+        };
+        let has_nval = !nval_slots.is_empty();
+        let mut select_layout = call.layout;
+        if has_nval {
+            // Marks a PollWait that encountered at least one BadFd slot so a
+            // host-staged rerun never parks and still marks absent slots POLLNVAL.
+            select_layout.ready |= SET_FLAG_POLL_NVAL;
+        }
+        if aliased {
+            select_layout.ready |= SET_FLAG_ZONE_ALIASED;
+        }
+        let deadline = if has_nval {
+            IpcCounterDeadline::at(sched.now())
+        } else {
+            call.deadline
         };
         let op = IpcOperation {
             kind: call.kind,
@@ -361,11 +462,16 @@ pub(super) fn serve<E: IpcExecution, M: UserCopy>(
             object: epoll.to_raw(),
             task: task_key(sched.task()),
             mm: mm_key(sched.task()),
-            buf: call.timeout,
+            buf: if call.kind == IpcOpKind::PollWait {
+                IpcUserVa(call.arg0)
+            } else {
+                call.timeout
+            },
+            value: carrick_el1_abi::ipc::IpcEventValue(call.input.poll_nfds()),
             orig_x0: call.arg0,
-            select: call.layout,
+            select: select_layout,
             nr: frame.native_number().raw() as u32,
-            deadline: call.deadline,
+            deadline,
             ..IpcOperation::EMPTY
         };
         if !hosts.is_empty() {
@@ -387,12 +493,14 @@ pub(super) fn serve<E: IpcExecution, M: UserCopy>(
             sched,
             frame,
             region,
+            table,
             user,
             output,
             keep_sigmask,
             op,
             None,
             &mut call.sigmask,
+            &nval_slots,
         ) {
             Some(served) => return served,
             // A slot was released before the arena park: build again.
@@ -408,6 +516,7 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
     venue: &IpcVenue<'_>,
+    table: TableId,
     user: &mut M,
     output: &mut Option<PollOutput>,
     keep_sigmask: &mut bool,
@@ -420,12 +529,14 @@ pub(super) fn resume<E: IpcExecution, M: UserCopy>(
         sched,
         frame,
         region,
+        table,
         user,
         output,
         keep_sigmask,
         op,
         Some(token),
         &mut None,
+        &[],
     )
     .unwrap_or_else(|| {
         crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
@@ -523,13 +634,14 @@ fn host_record(
 /// Host-backed members are returned for the carrier's record, and only
 /// when `carrier` (the venue publishes ring records); otherwise a host
 /// member leaves the call unrouted.
+#[inline(never)]
 fn build<E: IpcExecution>(
     sched: &mut E,
     region: &IpcRegion<'_>,
     table: TableId,
     call: &SetCall,
     carrier: bool,
-) -> Result<(OfdPin, IpcObjectHandle, Vec<ReadinessSetEntry>), Build> {
+) -> Result<BuiltSet, Build> {
     let epoll = loop {
         let seen = region.object_count();
         match region.create_transient_epoll(&EL1_WAIT) {
@@ -559,7 +671,13 @@ fn build<E: IpcExecution>(
         }
     };
     match enrol(sched, region, table, call, epoll, carrier) {
-        Ok(hosts) => Ok((pin, epoll.object(), hosts)),
+        Ok((hosts, nval_slots, aliased)) => Ok(BuiltSet {
+            pin,
+            epoll: epoll.object(),
+            hosts,
+            nval_slots,
+            aliased,
+        }),
         Err(refused) => {
             // The description's final release destroys the epoll and
             // unlinks every item enrolled so far.
@@ -569,6 +687,90 @@ fn build<E: IpcExecution>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn enrol_one<E: IpcExecution>(
+    sched: &mut E,
+    region: &IpcRegion<'_>,
+    table: TableId,
+    carrier: bool,
+    dedup_zone: bool,
+    guest_fd: i32,
+    item_key: i32,
+    interest: i16,
+    epoll_events: u32,
+    hosts: &mut Vec<ReadinessSetEntry>,
+    zones: &mut Vec<ZoneEnrol>,
+    aliased: &mut bool,
+) -> Result<bool, Build> {
+    let authority = region.fd(EL1_WAIT);
+    let (pin, description) = loop {
+        match authority.pin(table, Fd(guest_fd)) {
+            Ok(pinned) => break pinned,
+            Err(FdError::BadFd) => return Ok(false),
+            // Freed and reused under the pin: drop it and resolve again.
+            Err(FdError::PinRaced(raw)) => {
+                release_pin(sched, OfdPin::from_raw(raw), region);
+            }
+            Err(_) => return Err(Build::Unrouted),
+        }
+    };
+    let key = pin.key();
+    let file_key = (u64::from(key.index) << 32) | (key.generation & u64::from(u32::MAX));
+    let word = SetWord {
+        fd: item_key,
+        interest,
+        ready: 0,
+    };
+    if let Some(IpcBacking::Host(token)) = IpcBacking::decode(description.backing) {
+        // The carrier registers it by the token pinned now, never by
+        // the number again.
+        release_pin(sched, pin, region);
+        if !carrier || hosts.try_reserve(1).is_err() {
+            return Err(Build::Unrouted);
+        }
+        hosts.push(ReadinessSetEntry {
+            token: token.get(),
+            file_key,
+            fd: item_key,
+            events: epoll_events,
+            data: word.to_raw(),
+        });
+        return Ok(true);
+    }
+    let Some((member, kind)) =
+        IpcBacking::decode(description.backing).and_then(EpollMember::of_backing)
+    else {
+        release_pin(sched, pin, region);
+        return Err(Build::Unrouted);
+    };
+    release_pin(sched, pin, region);
+    // Deduplicate aliased descriptors pointing to the same zone object (e.g.
+    // dup()'d pipe ends) in PollWait so a single set uses at most one epoll
+    // link per member.
+    if dedup_zone
+        && let Some(existing) = zones
+            .iter_mut()
+            .find(|z| z.member == member && z.kind == kind)
+    {
+        existing.epoll_events |= epoll_events;
+        existing.interest |= interest;
+        *aliased = true;
+    } else {
+        if zones.try_reserve(1).is_err() {
+            return Err(Build::Errno(carrick_abi::LINUX_ENOMEM));
+        }
+        zones.push(ZoneEnrol {
+            member,
+            kind,
+            item_key,
+            file_key,
+            interest,
+            epoll_events,
+        });
+    }
+    Ok(true)
+}
+
 fn enrol<E: IpcExecution>(
     sched: &mut E,
     region: &IpcRegion<'_>,
@@ -576,85 +778,176 @@ fn enrol<E: IpcExecution>(
     call: &SetCall,
     epoll: TransientEpollHandle,
     carrier: bool,
-) -> Result<Vec<ReadinessSetEntry>, Build> {
+) -> Result<(Vec<ReadinessSetEntry>, Vec<usize>, bool), Build> {
     let mut hosts = Vec::new();
-    if call.sets.is_empty() {
-        return Ok(hosts);
-    }
-    let authority = region.fd(EL1_WAIT);
-    let words = call.layout.words as usize;
-    for index in 0..words {
-        let mut any = call.sets[index] | call.sets[words + index] | call.sets[2 * words + index];
-        while any != 0 {
-            let bit = any.trailing_zeros() as usize;
-            any &= any - 1;
-            let interest = SELECT_INTERESTS
-                .iter()
-                .enumerate()
-                .filter(|&(set, _)| call.sets[set * words + index] & (1 << bit) != 0)
-                .fold(0, |interest, (_, &class)| interest | class);
-            let fd = (index * 64 + bit) as i32;
-            let (pin, description) = loop {
-                match authority.pin(table, Fd(fd)) {
-                    Ok(pinned) => break pinned,
-                    Err(FdError::BadFd) => {
+    let mut nval_slots = Vec::new();
+    let mut zones = Vec::new();
+    let mut aliased = false;
+    match &call.input {
+        SetInput::Select(sets) => {
+            if sets.is_empty() {
+                return Ok((hosts, nval_slots, false));
+            }
+            let words = call.layout.words as usize;
+            for index in 0..words {
+                let mut any = sets[index] | sets[words + index] | sets[2 * words + index];
+                while any != 0 {
+                    let bit = any.trailing_zeros() as usize;
+                    any &= any - 1;
+                    let interest = SELECT_INTERESTS
+                        .iter()
+                        .enumerate()
+                        .filter(|&(set, _)| sets[set * words + index] & (1 << bit) != 0)
+                        .fold(0, |interest, (_, &class)| interest | class);
+                    let fd = (index * 64 + bit) as i32;
+                    if !enrol_one(
+                        sched,
+                        region,
+                        table,
+                        carrier,
+                        false,
+                        fd,
+                        fd,
+                        interest,
+                        select_events(interest),
+                        &mut hosts,
+                        &mut zones,
+                        &mut aliased,
+                    )? {
                         return Err(Build::Errno(carrick_syscall_abi::LINUX_EBADF));
                     }
-                    // Freed and reused under the pin: drop it and resolve again.
-                    Err(FdError::PinRaced(raw)) => {
-                        release_pin(sched, OfdPin::from_raw(raw), region);
-                    }
-                    Err(_) => return Err(Build::Unrouted),
                 }
-            };
-            let key = pin.key();
-            let file_key = (u64::from(key.index) << 32) | (key.generation & u64::from(u32::MAX));
-            let word = SetWord {
-                fd,
-                interest,
-                ready: 0,
-            };
-            if let Some(IpcBacking::Host(token)) = IpcBacking::decode(description.backing) {
-                // The carrier registers it by the token pinned now, never by
-                // the number again.
-                release_pin(sched, pin, region);
-                if !carrier || hosts.try_reserve(1).is_err() {
-                    return Err(Build::Unrouted);
-                }
-                hosts.push(ReadinessSetEntry {
-                    token: token.get(),
-                    file_key,
-                    fd,
-                    events: select_events(interest),
-                    data: word.to_raw(),
-                });
-                continue;
             }
-            let added = IpcBacking::decode(description.backing)
-                .and_then(EpollMember::of_backing)
-                .map(|(member, kind)| {
-                    region.epoll_add_set_item(
-                        epoll,
-                        member,
-                        kind,
-                        fd,
-                        file_key,
-                        select_events(interest),
-                        word.to_raw(),
-                        &EL1_WAIT,
-                    )
-                });
-            // The item holds the member by generation; its last close
-            // detaches the item, as for any epoll.
-            release_pin(sched, pin, region);
-            // An already-ready member queued its item on an epoll nobody
-            // waits on yet: the harvest below reports it.
-            if !matches!(added, Some(Ok(_))) {
-                return Err(Build::Unrouted);
+        }
+        SetInput::Poll(pollfds) => {
+            for (slot, entry) in pollfds.iter().enumerate() {
+                if entry.fd < 0 {
+                    continue;
+                }
+                let Ok(slot_key) = i32::try_from(slot) else {
+                    return Err(Build::Unrouted);
+                };
+                if !enrol_one(
+                    sched,
+                    region,
+                    table,
+                    carrier,
+                    true,
+                    entry.fd,
+                    slot_key,
+                    entry.events,
+                    poll_events(entry.events),
+                    &mut hosts,
+                    &mut zones,
+                    &mut aliased,
+                )? {
+                    if nval_slots.try_reserve(1).is_err() {
+                        return Err(Build::Errno(carrick_abi::LINUX_ENOMEM));
+                    }
+                    nval_slots.push(slot);
+                }
             }
         }
     }
-    Ok(hosts)
+    for zone in zones {
+        let word = SetWord {
+            fd: zone.item_key,
+            interest: zone.interest,
+            ready: 0,
+        };
+        let added = region.epoll_add_set_item(
+            epoll,
+            zone.member,
+            zone.kind,
+            zone.item_key,
+            zone.file_key,
+            zone.epoll_events,
+            word.to_raw(),
+            &EL1_WAIT,
+        );
+        if added.is_err() {
+            return Err(Build::Unrouted);
+        }
+    }
+    Ok((hosts, nval_slots, aliased))
+}
+
+#[inline(never)]
+fn complete_poll_set_output<M: UserCopy>(
+    region: &IpcRegion<'_>,
+    table: TableId,
+    user: &mut M,
+    op: &IpcOperation,
+    ready: &[SelectReady],
+    nval_slots: &[usize],
+) -> Result<(Option<PollOutput>, i64), LinuxErrno> {
+    let nfds = op.value.0 as usize;
+    if nfds == 0 {
+        return Ok((None, 0));
+    }
+    let mut revents = Vec::new();
+    revents
+        .try_reserve_exact(nfds)
+        .map_err(|_| carrick_abi::LINUX_ENOMEM)?;
+    revents.resize(nfds, 0i16);
+    for entry in ready {
+        if let Ok(slot) = usize::try_from(entry.fd)
+            && let Some(slot_revents) = revents.get_mut(slot)
+        {
+            *slot_revents |= entry.ready;
+        }
+    }
+    for &slot in nval_slots {
+        if let Some(slot_revents) = revents.get_mut(slot) {
+            *slot_revents = crate::file_table::LINUX_POLLNVAL;
+        }
+    }
+    let need_nval_rescan = nval_slots.is_empty() && (op.select.ready & SET_FLAG_POLL_NVAL != 0);
+    let need_alias_rescan = op.select.ready & SET_FLAG_ZONE_ALIASED != 0;
+    if need_nval_rescan || need_alias_rescan {
+        let authority = region.fd(EL1_WAIT);
+        for (slot, slot_revents) in revents.iter_mut().enumerate() {
+            let Some(entry_va) = op.buf.0.checked_add(
+                (slot as u64)
+                    .saturating_mul(core::mem::size_of::<crate::file_table::PollFd>() as u64),
+            ) else {
+                break;
+            };
+            let mut raw = [0u8; 6];
+            if !user.copy_in(&mut raw, entry_va) {
+                break;
+            }
+            let fd = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let events = i16::from_ne_bytes([raw[4], raw[5]]);
+            if fd < 0 {
+                continue;
+            }
+            match authority.get(table, Fd(fd)) {
+                Err(FdError::BadFd) if need_nval_rescan && *slot_revents == 0 => {
+                    *slot_revents = crate::file_table::LINUX_POLLNVAL;
+                }
+                Ok(description) if need_alias_rescan => {
+                    if let Some((member, kind)) =
+                        IpcBacking::decode(description.backing).and_then(EpollMember::of_backing)
+                        && let Ok(mut guard) = region.lock(member, &EL1_WAIT)
+                        && let Ok(level) = guard.member_level(kind)
+                    {
+                        *slot_revents |= poll_ready(events, level);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let result = revents.iter().filter(|&&r| r != 0).count() as i64;
+    Ok((
+        Some(PollOutput::PollArray {
+            address: op.buf,
+            revents,
+            result,
+        }),
+        result,
+    ))
 }
 
 /// Probe and park until the set answers, its deadline passes or a signal
@@ -665,12 +958,14 @@ fn wait<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
     region: &IpcRegion<'_>,
+    table: TableId,
     user: &mut M,
     output: &mut Option<PollOutput>,
     keep_sigmask: &mut bool,
     op: IpcOperation,
     mut token: Option<IpcOpToken>,
     sigmask: &mut Option<u64>,
+    nval_slots: &[usize],
 ) -> Option<IpcServed> {
     let epoll = IpcObjectHandle::from_raw(op.object);
     let retire = |sched: &mut E, token: Option<IpcOpToken>, op: &IpcOperation| match token {
@@ -723,10 +1018,21 @@ fn wait<E: IpcExecution, M: UserCopy>(
             }
         };
         let deadline = op.deadline;
-        if !ready.is_empty() || deadline.get().is_some_and(|end| sched.now() >= end) {
+        if !ready.is_empty()
+            || !nval_slots.is_empty()
+            || deadline.get().is_some_and(|end| sched.now() >= end)
+        {
             retire(sched, token, &op);
             if op.kind == IpcOpKind::PollWait {
-                return Some(poll_result(frame, 0));
+                return Some(
+                    match complete_poll_set_output(region, table, user, &op, &ready, nval_slots) {
+                        Ok((answer, result)) => {
+                            *output = answer;
+                            poll_result(frame, result)
+                        }
+                        Err(errno) => poll_result(frame, errno.guest_retval()),
+                    },
+                );
             }
             let result = ready
                 .iter()

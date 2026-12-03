@@ -17,6 +17,11 @@
 # #2848: empty-set select/pselect6 and nfds=0 poll/ppoll park on the same
 # transient epoll owner with zero items, honoring deadline, sigmask and EINTR.
 # Guest semantics and budgets are unchanged.
+# #3555 / #2018: multi-fd, sigmask, and host-backed poll/ppoll route through the
+# same ring readiness-set transient-epoll owner (with zone-alias deduplication
+# and host-settlement revents copyout), serving loopback TCP sockets and multi-
+# pipe PollSelector waits without falling through to ENOSYS. Guest semantics
+# and budgets are unchanged.
 schema_version = 1
 id = "kernel.el1.poll-select-owner"
 title = "One readiness owner for zone and mixed waitsets"
@@ -47,9 +52,11 @@ vm_free = [
   "carrick-el1-linux::native_process_runtime::host_test_support::native_arm_pselect6_set_host_settlement (a parked set settled by the host through the same epoll harvest: timeout, signal, stop that keeps the wait, stop after EOF)",
   "carrick-el1-linux::native_process_runtime::host_test_support::{production_trap_frame_ppoll_retains_completed_output_across_owner_wait,poll_revents_crossing_a_page_retains_partial_copy_and_fault}",
   "carrick-el1-linux::ipc::tests::arm_empty_set_pselect6_and_ppoll_sleep_and_interrupt",
+  "carrick-el1-linux::ipc::tests::{production_zone_ppoll_multi_fd_parks_and_dedups_dups,production_zone_ppoll_host_descriptor_stages_readiness_set_ctl}",
 ]
 
 embed = [
+  "carrick-vmm-kvm::cpl0_initial_mm::{zone_pipe_poll_multi_fd_blocks_until_second_pipe_write,zone_pipe_ppoll_multi_fd_blocks_until_second_pipe_write}",
   "carrick-vmm-kvm::cpl0_shared_entry::native_child_pselect6_times_out_then_reports_eof (x86 pselect6 timeout clears the set and remaining time, and EOF is readable)",
   "carrick-vmm-kvm::cpl0_shared_entry::native_child_select_timeval_wakes_on_sibling_pipe_write (x86 select timeval normalization, invalid negative fraction, and remaining-time copyout)",
   "carrick-vmm-kvm::cpl0_shared_entry::{native_child_pselect6_wakes_on_parent_pipe_write,native_child_pselect6_wakes_on_exec_successor_write,native_exec_child_pselect6_wakes_on_parent_pipe_write,native_child_pselect6_sigmask_holds_a_signal_until_the_wait_ends,native_two_children_pselect6_release_default_pool_capacity}",
