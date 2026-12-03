@@ -1445,7 +1445,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
     }
     #[cfg(feature = "test-support")]
     fn note_owner_wait_parked(&mut self) {
-        crate::test_support::publish_edit_park();
+        crate::test_support::publish_edit_park(self.slot);
     }
     /// Test images can lag one read of the production counter.
     #[cfg(feature = "test-support")]
