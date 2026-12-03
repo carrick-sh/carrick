@@ -1,23 +1,35 @@
 //! External carrier probe for the neutral destroy protocol (#3368 S3-P2a
-//! cluster 6, review P0 on #3536). A carrier crate of its own brand holds
-//! two ledgers and returns, from `release_destroyed`, the terminalization
-//! proof minted by a decoy ledger in the same Destroying generation. The
-//! target ledger's mapped stage-2 record was never terminalized, so
-//! `commit_destroy` must refuse the foreign proof and retain the exact
-//! Destroying generation: publishing Vacant would let a successor be
-//! admitted over a live record. A carrier that replays a proof its own
-//! ledger minted in an earlier Destroying round of the same generation is
-//! refused the same way, by the record check under the Vacant publish.
+//! cluster 6, review P0s on #3536).
+//!
+//! Round 1: a carrier of its own brand holding two ledgers could return,
+//! from `release_destroyed`, a terminalization proof minted by a decoy
+//! ledger. Round 3 makes that a type error: the proof is branded with the
+//! destroy round's invariant lifetime, and only the `DestroyingLedger`
+//! handle `commit_destroy` gives the carrier for the target can mint it
+//! (the `compile_fail` doctests in `carrier_custody.rs` pin the decoy, the
+//! hand-built handle, the swapped proof and the replayed proof). What
+//! remains at runtime is driven here from outside the crate:
+//!
+//! - a carrier that holds a decoy can only terminalize the target, and the
+//!   decoy is untouched;
+//! - a refusal after the carrier released its custody (here a carrier that
+//!   un-terminalizes a record under the terminal lock) keeps that custody
+//!   alive, parked in the target ledger, retains the exact Destroying
+//!   generation, refuses Live, and the retry through `commit_destroy`
+//!   succeeds and drops the custody exactly once.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use carrick_aarch64::carrier_custody::{
     CarrierCustodyBrand, CarrierVmCustodyError, CarrierVmHandle, CarrierVmLedger,
-    CarrierVmLifecycle, DestroyingTerminalized, UnsettledPhysicalGrants, commit_destroy,
+    CarrierVmLifecycle, DestroyingLedger, DestroyingTerminalized, UnsettledPhysicalGrants,
+    commit_destroy,
 };
 use carrick_aarch64::stage2::Stage2Status;
 use carrick_core::mm::retirement::{
-    CarrierLogicalOwner, CarrierStage2RecordSpec, CarrierVmGeneration,
+    CarrierLogicalOwner, CarrierStage2RecordId, CarrierStage2RecordSpec, CarrierVmGeneration,
 };
 
 struct ProbeBrand;
@@ -25,30 +37,44 @@ struct ProbeSeal(());
 const SEAL: ProbeSeal = ProbeSeal(());
 impl CarrierCustodyBrand for ProbeBrand {
     type Seal = ProbeSeal;
+    type Released = Released;
 }
 
 type Ledger = CarrierVmLedger<ProbeBrand>;
 
-/// Where a probe carrier's `release_destroyed` gets its proof.
-enum ProofSource {
-    /// `lock_destroying` on the target, as HVF does.
-    Target,
-    /// `lock_destroying` on the decoy ledger of the same brand.
-    Decoy,
-    /// A proof the target minted in an earlier Destroying round.
-    Stashed(std::cell::RefCell<Option<DestroyingTerminalized>>),
+/// Released custody whose drop is counted.
+struct Released(std::sync::Arc<AtomicUsize>);
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
-/// A carrier whose `ledger()` is the target.
+/// A carrier whose `ledger()` is the target, holding a decoy of the same
+/// brand at the same Destroying generation.
 struct CrossLedgerVm {
     target: Ledger,
     decoy: Ledger,
-    source: ProofSource,
+    /// A record the carrier un-terminalizes under the terminal lock.
+    sabotage: std::cell::Cell<Option<CarrierStage2RecordId>>,
+    releases: AtomicUsize,
+    dropped: std::sync::Arc<AtomicUsize>,
+}
+
+impl CrossLedgerVm {
+    fn new(target: Ledger, decoy: Ledger) -> Self {
+        Self {
+            target,
+            decoy,
+            sabotage: std::cell::Cell::new(None),
+            releases: AtomicUsize::new(0),
+            dropped: std::sync::Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 impl CarrierVmHandle for CrossLedgerVm {
     type Brand = ProbeBrand;
-    type Released = ();
 
     fn ledger(&self, _seal: &ProbeSeal) -> &Ledger {
         &self.target
@@ -62,22 +88,27 @@ impl CarrierVmHandle for CrossLedgerVm {
 
     fn join_physical_callbacks(&self, _seal: &ProbeSeal) {}
 
-    fn release_destroyed(
+    fn release_destroyed<'id>(
         &self,
         seal: &ProbeSeal,
-        generation: CarrierVmGeneration,
-    ) -> Result<((), DestroyingTerminalized), CarrierVmCustodyError> {
-        let ledger = match &self.source {
-            ProofSource::Target => &self.target,
-            ProofSource::Decoy => &self.decoy,
-            ProofSource::Stashed(proof) => {
-                let proof = proof.borrow_mut().take().expect("a stashed proof");
-                return Ok(((), proof));
-            }
-        };
-        let guard = ledger.lock_destroying(seal, generation)?;
-        let proof = guard.terminalized().expect("lock_destroying mints a proof");
-        Ok(((), proof))
+        destroying: DestroyingLedger<'id, '_, ProbeBrand>,
+    ) -> Result<(Released, DestroyingTerminalized<'id>), CarrierVmCustodyError> {
+        // The decoy is reachable, but only through a plain lock, which
+        // mints no proof; the one proof is the target handle's.
+        drop(self.decoy.lock(seal));
+        let mut guard = destroying.lock(seal)?;
+        if let Some(id) = self.sabotage.get() {
+            guard
+                .record_mut(id)
+                .expect("sabotaged record")
+                .snapshot
+                .terminalized_by_vm_destroy = false;
+        }
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Ok((
+            Released(std::sync::Arc::clone(&self.dropped)),
+            guard.terminalized(),
+        ))
     }
 
     fn settle_physical_grants(&self, _seal: &ProbeSeal) -> Result<(), UnsettledPhysicalGrants> {
@@ -96,7 +127,7 @@ fn live() -> (Ledger, CarrierVmGeneration) {
     (ledger, generation)
 }
 
-fn register_mapped(ledger: &Ledger, generation: CarrierVmGeneration) {
+fn register_mapped(ledger: &Ledger, generation: CarrierVmGeneration) -> CarrierStage2RecordId {
     ledger
         .register_stage2_record(
             &SEAL,
@@ -115,21 +146,22 @@ fn register_mapped(ledger: &Ledger, generation: CarrierVmGeneration) {
                 }),
             },
         )
-        .expect("admit a mapped Live record");
+        .expect("admit a mapped Live record")
+        .record_id
 }
 
 /// A ledger Live then Destroying at its first generation, with one mapped
 /// stage-2 record of that generation.
-fn destroying_with_mapped_record() -> (Ledger, CarrierVmGeneration) {
+fn destroying_with_mapped_record() -> (Ledger, CarrierVmGeneration, CarrierStage2RecordId) {
     let (ledger, generation) = live();
-    register_mapped(&ledger, generation);
+    let record = register_mapped(&ledger, generation);
     ledger
         .begin_destroy(&SEAL, generation)
         .expect("Live -> Destroying");
-    (ledger, generation)
+    (ledger, generation, record)
 }
 
-fn target_has_live_mapped_record(ledger: &Ledger) -> bool {
+fn has_live_mapped_record(ledger: &Ledger) -> bool {
     ledger.stage2_record_identities().iter().any(|identity| {
         ledger
             .stage2_record_snapshot(identity.record_id)
@@ -138,102 +170,73 @@ fn target_has_live_mapped_record(ledger: &Ledger) -> bool {
 }
 
 #[test]
-fn commit_destroy_refuses_a_terminalization_proof_minted_by_another_ledger() {
-    let (target, generation) = destroying_with_mapped_record();
-    let (decoy, decoy_generation) = destroying_with_mapped_record();
+fn a_carrier_holding_a_decoy_terminalizes_only_the_target() {
+    let (target, generation, _) = destroying_with_mapped_record();
+    let (decoy, decoy_generation, _) = destroying_with_mapped_record();
     assert_eq!(generation, decoy_generation, "same Destroying generation");
-    let vm = CrossLedgerVm {
-        target,
-        decoy,
-        source: ProofSource::Decoy,
-    };
-
-    let result = commit_destroy(&SEAL, &vm, generation);
-
-    assert_eq!(
-        result,
-        Err(CarrierVmCustodyError::ForeignLedgerProof),
-        "a decoy's proof must not authorize the target's destroy"
-    );
-    assert_eq!(
-        vm.target.lock(&SEAL).lifecycle(),
-        CarrierVmLifecycle::Destroying(generation),
-        "the exact Destroying generation is retained"
-    );
-    assert!(
-        target_has_live_mapped_record(&vm.target),
-        "the target's record was never terminalized"
-    );
-    assert_eq!(
-        vm.target.begin_create(&SEAL),
-        Err(CarrierVmCustodyError::LifecycleConflict),
-        "no successor is admitted over the live record"
-    );
-}
-
-#[test]
-fn commit_destroy_accepts_the_target_ledgers_own_proof() {
-    let (target, generation) = destroying_with_mapped_record();
-    let (decoy, _) = destroying_with_mapped_record();
-    let vm = CrossLedgerVm {
-        target,
-        decoy,
-        source: ProofSource::Target,
-    };
+    let vm = CrossLedgerVm::new(target, decoy);
 
     assert_eq!(commit_destroy(&SEAL, &vm, generation), Ok(()));
     assert_eq!(
         vm.target.lock(&SEAL).lifecycle(),
         CarrierVmLifecycle::Vacant
     );
-    assert!(!target_has_live_mapped_record(&vm.target));
+    assert!(!has_live_mapped_record(&vm.target));
+    assert_eq!(vm.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(
         vm.decoy.lock(&SEAL).lifecycle(),
         CarrierVmLifecycle::Destroying(generation),
         "the decoy is untouched"
     );
+    assert!(has_live_mapped_record(&vm.decoy), "the decoy is untouched");
 }
 
 #[test]
-fn commit_destroy_refuses_a_replayed_proof_from_an_earlier_destroying_round() {
-    let (target, generation) = live();
-    let (decoy, _) = live();
-    // The ledger stays at one address for the whole test, so the replayed
-    // proof carries the target's own identity.
-    let vm = CrossLedgerVm {
-        target,
-        decoy,
-        source: ProofSource::Stashed(std::cell::RefCell::new(None)),
-    };
-    vm.target
-        .begin_destroy(&SEAL, generation)
-        .expect("first Live -> Destroying");
-    let stashed = vm
-        .target
-        .lock_destroying(&SEAL, generation)
-        .expect("first terminal lock")
-        .terminalized()
-        .expect("lock_destroying mints a proof");
-    let ProofSource::Stashed(slot) = &vm.source else {
-        unreachable!()
-    };
-    *slot.borrow_mut() = Some(stashed);
-    vm.target
-        .abort_destroy(&SEAL, generation)
-        .expect("backend destroy failed: Destroying -> Live");
-    register_mapped(&vm.target, generation);
-    vm.target
-        .begin_destroy(&SEAL, generation)
-        .expect("second Live -> Destroying");
+fn a_refused_commit_keeps_released_custody_and_the_retry_commits() {
+    let (target, generation, record) = destroying_with_mapped_record();
+    let (decoy, _, _) = destroying_with_mapped_record();
+    let vm = CrossLedgerVm::new(target, decoy);
+    vm.sabotage.set(Some(record));
 
     assert_eq!(
         commit_destroy(&SEAL, &vm, generation),
         Err(CarrierVmCustodyError::UnterminalizedRecord),
-        "a proof from before the record was admitted must not authorize Vacant"
+        "Vacant must not be published over a live record"
     );
+    assert_eq!(
+        vm.dropped.load(Ordering::SeqCst),
+        0,
+        "the refusal must not drop the released custody"
+    );
+    assert!(vm.target.has_parked_release());
     assert_eq!(
         vm.target.lock(&SEAL).lifecycle(),
         CarrierVmLifecycle::Destroying(generation)
     );
-    assert!(target_has_live_mapped_record(&vm.target));
+    assert_eq!(
+        vm.target.abort_destroy(&SEAL, generation),
+        Err(CarrierVmCustodyError::ReleasedCustodyParked),
+        "released custody cannot return to Live"
+    );
+    assert_eq!(
+        vm.target.begin_create(&SEAL),
+        Err(CarrierVmCustodyError::LifecycleConflict),
+        "no successor is admitted"
+    );
+    assert!(
+        !vm.decoy.has_parked_release(),
+        "custody parks in the target"
+    );
+
+    // Retry through the same entry: the parked custody is taken back, the
+    // generation re-terminalized, and the carrier releases nothing twice.
+    assert_eq!(commit_destroy(&SEAL, &vm, generation), Ok(()));
+    assert_eq!(vm.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(vm.dropped.load(Ordering::SeqCst), 1);
+    assert!(!vm.target.has_parked_release());
+    assert!(!has_live_mapped_record(&vm.target));
+    assert_eq!(
+        vm.target.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Vacant
+    );
 }

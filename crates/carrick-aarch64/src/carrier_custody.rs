@@ -27,6 +27,7 @@
 //! struct Seal(());
 //! impl CarrierCustodyBrand for Brand {
 //!     type Seal = Seal;
+//!     type Released = ();
 //! }
 //! let ledger = CarrierVmLedger::<Brand>::new(&Seal(()));
 //! let generation = ledger.begin_create(&Seal(())).unwrap();
@@ -42,6 +43,7 @@
 //! struct Seal(());
 //! impl CarrierCustodyBrand for Brand {
 //!     type Seal = Seal;
+//!     type Released = ();
 //! }
 //! struct Other;
 //! let _ = CarrierVmLedger::<Brand>::new(&Other);
@@ -63,8 +65,108 @@
 //! struct Brand;
 //! impl carrick_aarch64::carrier_custody::CarrierCustodyBrand for Brand {
 //!     type Seal = ();
+//!     type Released = ();
 //! }
-//! let _ = CarrierVmLedger::<Brand> { state: todo!(), brand: todo!() };
+//! let _ = CarrierVmLedger::<Brand> { state: todo!(), parked: todo!(), brand: todo!() };
+//! ```
+//!
+//! ## Destroy terminalization is bound to the target ledger
+//!
+//! [`commit_destroy`] hands the carrier's
+//! [`CarrierVmHandle::release_destroyed`] a [`DestroyingLedger`] for the
+//! ledger it destroys, branded with a fresh invariant lifetime `'id`. Only
+//! that handle mints the [`DestroyingTerminalized<'id>`] proof the carrier
+//! must return, so a proof minted by another ledger (a decoy of the same
+//! brand, or an earlier destroy round) is a type error. A plain lock mints
+//! no proof:
+//!
+//! ```compile_fail,E0599
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+//! struct Brand;
+//! struct Seal(());
+//! impl CarrierCustodyBrand for Brand {
+//!     type Seal = Seal;
+//!     type Released = ();
+//! }
+//! let decoy = CarrierVmLedger::<Brand>::new(&Seal(()));
+//! let _ = decoy.lock(&Seal(())).terminalized();
+//! ```
+//!
+//! The terminal lock itself is the ledger's own, so a carrier cannot open
+//! one on a decoy:
+//!
+//! ```compile_fail,E0624
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+//! use carrick_core::mm::retirement::CarrierVmGeneration;
+//! struct Brand;
+//! struct Seal(());
+//! impl CarrierCustodyBrand for Brand {
+//!     type Seal = Seal;
+//!     type Released = ();
+//! }
+//! let decoy = CarrierVmLedger::<Brand>::new(&Seal(()));
+//! let _ = decoy.lock_destroying(CarrierVmGeneration(1));
+//! ```
+//!
+//! Nor can it build a destroying handle for a ledger of its choosing:
+//!
+//! ```compile_fail,E0451
+//! use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger, DestroyingLedger};
+//! use carrick_core::mm::retirement::CarrierVmGeneration;
+//! struct Brand;
+//! impl CarrierCustodyBrand for Brand {
+//!     type Seal = ();
+//!     type Released = ();
+//! }
+//! let decoy = CarrierVmLedger::<Brand>::new(&());
+//! let _ = DestroyingLedger { ledger: &decoy, generation: CarrierVmGeneration(1), id: core::marker::PhantomData };
+//! ```
+//!
+//! Given the target's handle and a second one (here a decoy's), the decoy's
+//! proof does not pass for the target's, whichever brand outlives the
+//! other: the brands are invariant lifetimes ("lifetime may not live long
+//! enough"; rustc gives this borrow error no code). A covariant brand would
+//! accept the first, a contravariant one the second:
+//!
+//! ```compile_fail
+//! use carrick_aarch64::carrier_custody::{
+//!     CarrierCustodyBrand, DestroyingLedger, DestroyingTerminalized,
+//! };
+//! fn swap<'target, 'decoy: 'target, 'l, B: CarrierCustodyBrand>(
+//!     seal: &B::Seal,
+//!     _target: DestroyingLedger<'target, 'l, B>,
+//!     decoy: DestroyingLedger<'decoy, 'l, B>,
+//! ) -> DestroyingTerminalized<'target> {
+//!     decoy.lock(seal).unwrap().terminalized()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use carrick_aarch64::carrier_custody::{
+//!     CarrierCustodyBrand, DestroyingLedger, DestroyingTerminalized,
+//! };
+//! fn swap<'target: 'decoy, 'decoy, 'l, B: CarrierCustodyBrand>(
+//!     seal: &B::Seal,
+//!     _target: DestroyingLedger<'target, 'l, B>,
+//!     decoy: DestroyingLedger<'decoy, 'l, B>,
+//! ) -> DestroyingTerminalized<'target> {
+//!     decoy.lock(seal).unwrap().terminalized()
+//! }
+//! ```
+//!
+//! A proof cannot be kept past its destroy round to replay later:
+//!
+//! ```compile_fail
+//! use carrick_aarch64::carrier_custody::{
+//!     CarrierCustodyBrand, DestroyingLedger, DestroyingTerminalized,
+//! };
+//! fn stash<'id, B: CarrierCustodyBrand>(
+//!     seal: &B::Seal,
+//!     destroying: DestroyingLedger<'id, '_, B>,
+//!     slot: &mut Option<DestroyingTerminalized<'static>>,
+//! ) {
+//!     *slot = Some(destroying.lock(seal).unwrap().terminalized());
+//! }
 //! ```
 
 use carrick_core::mm::retirement::{
@@ -82,6 +184,11 @@ use crate::stage2::Stage2Status;
 pub trait CarrierCustodyBrand {
     /// The carrier-held authority to build, advance and edit custody.
     type Seal;
+    /// The carrier custody a destroyed generation retires
+    /// ([`CarrierVmHandle::release_destroyed`]). It is dropped only after
+    /// the carrier's physical proof; a refused destroy commit parks it in
+    /// the ledger being destroyed until a retried [`commit_destroy`].
+    type Released;
 }
 
 /// A refused VM lifecycle transition.
@@ -94,14 +201,16 @@ pub enum CarrierVmCustodyError {
     /// No generation number is left.
     GenerationExhausted,
     /// The carrier could not prove its physical grants settled; the exact
-    /// Destroying generation is retained.
+    /// Destroying generation and the carrier's released custody are
+    /// retained, and [`commit_destroy`] retries.
     UnsettledPhysicalGrants,
-    /// The terminalization proof was minted by a different ledger than the
-    /// one being destroyed; the exact Destroying generation is retained.
-    ForeignLedgerProof,
     /// A record of the Destroying generation is not terminalized; the exact
-    /// Destroying generation is retained.
+    /// Destroying generation and the carrier's released custody are
+    /// retained, and [`commit_destroy`] retries.
     UnterminalizedRecord,
+    /// The ledger holds the released custody of a destroy that has not
+    /// committed: the generation cannot return to Live.
+    ReleasedCustodyParked,
 }
 
 /// The carrier VM's lifecycle.
@@ -240,22 +349,28 @@ pub enum Stage2PublishError {
 /// later generation can begin creation.
 pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
     state: parking_lot::Mutex<CarrierVmLedgerState>,
+    /// The carrier's released custody of a Destroying generation whose
+    /// commit was refused after the release: it outlives the physical
+    /// proof, and only [`commit_destroy`] of that generation takes it back.
+    /// Lock order: `state`, then `parked`.
+    parked: parking_lot::Mutex<Option<ParkedRelease<B::Released>>>,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
-/// A ledger's identity: its address. It binds a [`DestroyingTerminalized`]
-/// proof to the ledger that minted it. [`commit_destroy`] borrows the
-/// target ledger for the whole destroy, so no other live ledger shares its
-/// identity; a proof kept past its ledger's lifetime (or an earlier
-/// Destroying round) is refused by the record check under the Vacant
-/// publish instead.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CarrierVmLedgerId(usize);
+/// Released custody parked in the ledger it was released from.
+struct ParkedRelease<R> {
+    generation: CarrierVmGeneration,
+    released: R,
+}
 
 impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CarrierVmLedger")
             .field("state", &self.state)
+            .field(
+                "parked",
+                &self.parked.lock().as_ref().map(|parked| parked.generation),
+            )
             .finish()
     }
 }
@@ -264,29 +379,110 @@ impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
 /// carrier makes while it holds its own custody around the ledger's.
 pub struct CarrierVmLedgerGuard<'a, B: CarrierCustodyBrand> {
     state: parking_lot::MutexGuard<'a, CarrierVmLedgerState>,
-    /// The generation [`CarrierVmLedger::lock_destroying`] terminalized.
-    destroying: Option<CarrierVmGeneration>,
-    /// The ledger this lock belongs to.
-    ledger: CarrierVmLedgerId,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
-/// Proof that [`CarrierVmLedger::lock_destroying`] checked the exact
-/// Destroying generation and terminalized its records. Only that lock mints
-/// one, and it names the ledger that minted it, so a
-/// [`CarrierVmHandle::release_destroyed`] can neither skip it nor hand in a
-/// proof from another ledger of the same brand:
+/// An invariant lifetime brand: `'id` can be neither shortened nor
+/// lengthened, so two brands unify only when they are the same.
+type IdBrand<'id> = core::marker::PhantomData<fn(&'id ()) -> &'id ()>;
+
+/// The one ledger a [`commit_destroy`] destroys, at its exact Destroying
+/// generation, branded with that destroy round's fresh `'id`. Only
+/// [`commit_destroy`] builds one, and only [`Self::lock`] on it mints the
+/// round's [`DestroyingTerminalized<'id>`] proof.
+#[must_use]
+pub struct DestroyingLedger<'id, 'l, B: CarrierCustodyBrand> {
+    ledger: &'l CarrierVmLedger<B>,
+    generation: CarrierVmGeneration,
+    id: IdBrand<'id>,
+}
+
+impl<'id, 'l, B: CarrierCustodyBrand> DestroyingLedger<'id, 'l, B> {
+    /// Run `release` with a handle on `ledger` branded by a fresh `'id`: the
+    /// proof it returns can only come from that handle.
+    fn scope<R, E>(
+        ledger: &'l CarrierVmLedger<B>,
+        generation: CarrierVmGeneration,
+        release: impl for<'fresh> FnOnce(
+            DestroyingLedger<'fresh, 'l, B>,
+        ) -> Result<(R, DestroyingTerminalized<'fresh>), E>,
+    ) -> Result<R, E> {
+        release(DestroyingLedger {
+            ledger,
+            generation,
+            id: core::marker::PhantomData,
+        })
+        .map(|(released, DestroyingTerminalized { id: _ })| released)
+    }
+
+    /// The Destroying generation this round destroys.
+    pub fn generation(&self) -> CarrierVmGeneration {
+        self.generation
+    }
+
+    /// Lock the ledger for the terminal release: re-check the exact
+    /// Destroying generation, then terminalize every record of it. The
+    /// carrier releases its generation-bound custody under this guard.
+    pub fn lock(
+        self,
+        _seal: &B::Seal,
+    ) -> Result<CarrierVmDestroyingGuard<'id, 'l, B>, CarrierVmCustodyError> {
+        Ok(CarrierVmDestroyingGuard {
+            guard: self.ledger.lock_destroying(self.generation)?,
+            id: self.id,
+        })
+    }
+}
+
+/// The ledger's lock on the Destroying generation of one destroy round, with
+/// that generation's records terminalized.
+pub struct CarrierVmDestroyingGuard<'id, 'l, B: CarrierCustodyBrand> {
+    guard: CarrierVmLedgerGuard<'l, B>,
+    id: IdBrand<'id>,
+}
+
+impl<'id, 'l, B: CarrierCustodyBrand> CarrierVmDestroyingGuard<'id, 'l, B> {
+    /// The proof that this lock terminalized its round's generation.
+    pub fn terminalized(&self) -> DestroyingTerminalized<'id> {
+        DestroyingTerminalized { id: self.id }
+    }
+}
+
+impl<'l, B: CarrierCustodyBrand> core::ops::Deref for CarrierVmDestroyingGuard<'_, 'l, B> {
+    type Target = CarrierVmLedgerGuard<'l, B>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<B: CarrierCustodyBrand> core::ops::DerefMut for CarrierVmDestroyingGuard<'_, '_, B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+/// Proof that the [`DestroyingLedger`] of destroy round `'id` was locked:
+/// the round's exact Destroying generation was checked and its records
+/// terminalized. Only [`CarrierVmDestroyingGuard::terminalized`] mints one,
+/// and its brand ties it to the ledger [`commit_destroy`] destroys, so a
+/// [`CarrierVmHandle::release_destroyed`] can neither skip the lock nor hand
+/// in a proof from another ledger or another round:
 ///
 /// ```compile_fail,E0451
 /// use carrick_aarch64::carrier_custody::DestroyingTerminalized;
-/// use carrick_core::mm::retirement::CarrierVmGeneration;
-/// let _ = DestroyingTerminalized { generation: CarrierVmGeneration(1) };
+/// let _: DestroyingTerminalized<'static> =
+///     DestroyingTerminalized { id: core::marker::PhantomData };
 /// ```
-#[derive(Debug, Eq, PartialEq)]
 #[must_use]
-pub struct DestroyingTerminalized {
-    generation: CarrierVmGeneration,
-    ledger: CarrierVmLedgerId,
+pub struct DestroyingTerminalized<'id> {
+    id: IdBrand<'id>,
+}
+
+impl core::fmt::Debug for DestroyingTerminalized<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DestroyingTerminalized")
+    }
 }
 
 impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
@@ -305,15 +501,6 @@ impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
         self.state.stage2_records.get_mut(&id)
     }
 
-    /// The proof that this lock terminalized its Destroying generation;
-    /// `None` for a plain [`CarrierVmLedger::lock`].
-    pub fn terminalized(&self) -> Option<DestroyingTerminalized> {
-        self.destroying.map(|generation| DestroyingTerminalized {
-            generation,
-            ledger: self.ledger,
-        })
-    }
-
     /// Remove the exact record `id` and its extent index entry.
     pub fn remove_record(&mut self, id: CarrierStage2RecordId) -> Option<CarrierStage2Record> {
         self.state.remove_record(id)
@@ -327,10 +514,6 @@ impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
 }
 
 impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
-    fn id(&self) -> CarrierVmLedgerId {
-        CarrierVmLedgerId(core::ptr::from_ref(self).addr())
-    }
-
     /// A Vacant ledger whose first generation is 1.
     pub fn new(_seal: &B::Seal) -> Self {
         Self {
@@ -343,6 +526,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
                 stage2_records: std::collections::BTreeMap::new(),
                 stage2_extent_index: std::collections::BTreeMap::new(),
             }),
+            parked: parking_lot::Mutex::new(None),
             brand: core::marker::PhantomData,
         }
     }
@@ -363,8 +547,6 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     pub fn lock(&self, _seal: &B::Seal) -> CarrierVmLedgerGuard<'_, B> {
         CarrierVmLedgerGuard {
             state: self.state.lock(),
-            destroying: None,
-            ledger: self.id(),
             brand: core::marker::PhantomData,
         }
     }
@@ -476,7 +658,8 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     }
 
     /// `Destroying(generation) → Live(generation)`: the backend destroy
-    /// failed, so the exact VM is still live.
+    /// failed, so the exact VM is still live. Refused once the carrier's
+    /// custody of the generation was released into the ledger.
     pub fn abort_destroy(
         &self,
         _seal: &B::Seal,
@@ -485,6 +668,9 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         let mut state = self.state.lock();
         match state.lifecycle {
             CarrierVmLifecycle::Destroying(current) if current == generation => {
+                if self.parked.lock().is_some() {
+                    return Err(CarrierVmCustodyError::ReleasedCustodyParked);
+                }
                 state.lifecycle = CarrierVmLifecycle::Live(generation);
                 Ok(())
             }
@@ -513,12 +699,10 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     }
 
     /// Lock the ledger for the terminal release of `Destroying(generation)`:
-    /// check the exact generation, then terminalize every record of it. The
-    /// carrier releases its own generation-bound custody under this guard
-    /// ([`CarrierVmHandle::release_destroyed`]).
-    pub fn lock_destroying(
+    /// check the exact generation, then terminalize every record of it.
+    /// Reached only through [`DestroyingLedger::lock`].
+    fn lock_destroying(
         &self,
-        _seal: &B::Seal,
         generation: CarrierVmGeneration,
     ) -> Result<CarrierVmLedgerGuard<'_, B>, CarrierVmCustodyError> {
         let mut state = self.state.lock();
@@ -526,10 +710,46 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         state.terminalize_generation(generation);
         Ok(CarrierVmLedgerGuard {
             state,
-            destroying: Some(generation),
-            ledger: self.id(),
             brand: core::marker::PhantomData,
         })
+    }
+
+    /// Take back the custody a refused commit of `Destroying(generation)`
+    /// parked, re-terminalizing the generation's records under the same
+    /// lock. `Ok(None)` when nothing is parked.
+    fn resume_parked(
+        &self,
+        generation: CarrierVmGeneration,
+    ) -> Result<Option<B::Released>, CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        Self::destroying_check(state.lifecycle, generation)?;
+        let mut parked = self.parked.lock();
+        match parked.as_ref() {
+            None => Ok(None),
+            Some(held) if held.generation == generation => {
+                state.terminalize_generation(generation);
+                Ok(parked.take().map(|held| held.released))
+            }
+            Some(_) => Err(CarrierVmCustodyError::StaleGeneration),
+        }
+    }
+
+    /// Park the released custody of `Destroying(generation)` after a refused
+    /// commit, for [`commit_destroy`] to take back.
+    fn park(&self, generation: CarrierVmGeneration, released: B::Released) {
+        let previous = self.parked.lock().replace(ParkedRelease {
+            generation,
+            released,
+        });
+        debug_assert!(
+            previous.is_none(),
+            "a destroy round parks only custody it took back first"
+        );
+    }
+
+    /// Whether the released custody of a refused destroy commit is parked.
+    pub fn has_parked_release(&self) -> bool {
+        self.parked.lock().is_some()
     }
 
     /// The Live generation, if any.
@@ -934,23 +1154,31 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         retirement::settle_record_retirement(record, identity, backend_result)
     }
 
-    fn finish_destroy(&self, generation: CarrierVmGeneration) -> Result<(), CarrierVmCustodyError> {
-        let mut state = self.state.lock();
+    /// Vacant admits a successor: the ledger must still be at the exact
+    /// Destroying generation, and no record of it may claim a live mapping.
+    fn terminal_check(
+        state: &CarrierVmLedgerState,
+        generation: CarrierVmGeneration,
+    ) -> Result<(), CarrierVmCustodyError> {
         match state.lifecycle {
             CarrierVmLifecycle::Destroying(current) if current == generation => {
-                // Vacant admits a successor: no record of the destroyed
-                // generation may still claim a live mapping.
                 if state.stage2_records.values().any(|record| {
                     record.snapshot.vm_generation == generation
                         && !record.snapshot.terminalized_by_vm_destroy
                 }) {
                     return Err(CarrierVmCustodyError::UnterminalizedRecord);
                 }
-                state.lifecycle = CarrierVmLifecycle::Vacant;
                 Ok(())
             }
             _ => Err(CarrierVmCustodyError::StaleGeneration),
         }
+    }
+
+    fn finish_destroy(&self, generation: CarrierVmGeneration) -> Result<(), CarrierVmCustodyError> {
+        let mut state = self.state.lock();
+        Self::terminal_check(&state, generation)?;
+        state.lifecycle = CarrierVmLifecycle::Vacant;
+        Ok(())
     }
 }
 
@@ -967,11 +1195,11 @@ pub struct UnsettledPhysicalGrants;
 /// [`Self::Brand`] and seal crate-private, so another crate can implement
 /// the trait only for a brand of its own, never as that carrier.
 pub trait CarrierVmHandle {
-    /// The carrier's custody owner key.
+    /// The carrier's custody owner key. Its
+    /// [`CarrierCustodyBrand::Released`] is the custody a destroyed
+    /// generation retires, dropped only after the carrier's physical proof
+    /// ([`Self::settle_physical_grants`]).
     type Brand: CarrierCustodyBrand;
-    /// The carrier custody a destroyed generation retires, dropped only
-    /// after the carrier's physical proof ([`Self::settle_physical_grants`]).
-    type Released;
 
     /// This VM slot's ledger.
     fn ledger(
@@ -990,16 +1218,24 @@ pub trait CarrierVmHandle {
     /// VM's mappings, before any successor can be admitted.
     fn join_physical_callbacks(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
 
-    /// Release the carrier custody bound to `generation`. Take the
-    /// carrier's outer locks first, then [`CarrierVmLedger::lock_destroying`]
-    /// (it re-checks the exact generation and terminalizes its records);
-    /// return what must outlive the physical proof, with that guard's
-    /// [`CarrierVmLedgerGuard::terminalized`] proof.
-    fn release_destroyed(
+    /// Release the carrier custody bound to `destroying`'s generation. Take
+    /// the carrier's outer locks first, then [`DestroyingLedger::lock`] (it
+    /// re-checks the exact generation and terminalizes its records); return
+    /// what must outlive the physical proof, with that guard's
+    /// [`CarrierVmDestroyingGuard::terminalized`] proof. The proof's `'id`
+    /// is this round's: no other ledger's guard can mint it.
+    #[allow(clippy::type_complexity)]
+    fn release_destroyed<'id>(
         &self,
         seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
-        generation: CarrierVmGeneration,
-    ) -> Result<(Self::Released, DestroyingTerminalized), CarrierVmCustodyError>;
+        destroying: DestroyingLedger<'id, '_, Self::Brand>,
+    ) -> Result<
+        (
+            <Self::Brand as CarrierCustodyBrand>::Released,
+            DestroyingTerminalized<'id>,
+        ),
+        CarrierVmCustodyError,
+    >;
 
     /// Prove every physical grant into the destroyed VM settled. A failure
     /// retains the exact Destroying generation.
@@ -1015,8 +1251,14 @@ pub trait CarrierVmHandle {
 /// Commit the destroy of `Destroying(generation)`: join the carrier's
 /// physical callbacks, release its generation-bound custody with the
 /// ledger's records terminalized, prove the physical grants settled, and
-/// only then publish Vacant. A failed proof retains the exact Destroying
-/// generation, which cannot admit a successor or free unknown backing.
+/// only then drop the released custody and publish Vacant.
+///
+/// The carrier's release is bound to this ledger by type
+/// ([`DestroyingLedger`]). Every refusal after the release parks the
+/// released custody in this ledger and retains the exact Destroying
+/// generation, which cannot admit a successor, return to Live or free
+/// unknown backing. Calling `commit_destroy` again for that generation is
+/// the retry: it takes the parked custody back instead of releasing again.
 pub fn commit_destroy<V: CarrierVmHandle>(
     seal: &<V::Brand as CarrierCustodyBrand>::Seal,
     vm: &V,
@@ -1027,15 +1269,24 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     // Join physical callbacks before publishing Vacant: a successor VM
     // must never race an old callback through the process-global ABI view.
     vm.join_physical_callbacks(seal);
-    let (released, terminalized) = vm.release_destroyed(seal, generation)?;
-    if terminalized.ledger != ledger.id() {
-        return Err(CarrierVmCustodyError::ForeignLedgerProof);
+    let released = match ledger.resume_parked(generation)? {
+        Some(released) => released,
+        None => DestroyingLedger::scope(ledger, generation, |destroying| {
+            vm.release_destroyed(seal, destroying)
+        })?,
+    };
+    if vm.settle_physical_grants(seal).is_err() {
+        ledger.park(generation, released);
+        return Err(CarrierVmCustodyError::UnsettledPhysicalGrants);
     }
-    if terminalized.generation != generation {
-        return Err(CarrierVmCustodyError::StaleGeneration);
+    if let Err(error) =
+        CarrierVmLedger::<V::Brand>::terminal_check(&ledger.state.lock(), generation)
+    {
+        ledger.park(generation, released);
+        return Err(error);
     }
-    vm.settle_physical_grants(seal)
-        .map_err(|UnsettledPhysicalGrants| CarrierVmCustodyError::UnsettledPhysicalGrants)?;
+    // Dropping the custody may settle record pins through the ledger, so it
+    // runs outside the ledger lock; the Vacant publish re-checks.
     drop(released);
     ledger.finish_destroy(generation)
 }
