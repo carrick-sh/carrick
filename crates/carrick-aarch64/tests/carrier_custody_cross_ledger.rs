@@ -197,27 +197,34 @@ fn commit_destroy_accepts_the_target_ledgers_own_proof() {
 #[test]
 fn commit_destroy_refuses_a_replayed_proof_from_an_earlier_destroying_round() {
     let (target, generation) = live();
-    target
+    let (decoy, _) = live();
+    // The ledger stays at one address for the whole test, so the replayed
+    // proof carries the target's own identity.
+    let vm = CrossLedgerVm {
+        target,
+        decoy,
+        source: ProofSource::Stashed(std::cell::RefCell::new(None)),
+    };
+    vm.target
         .begin_destroy(&SEAL, generation)
         .expect("first Live -> Destroying");
-    let stashed = target
+    let stashed = vm
+        .target
         .lock_destroying(&SEAL, generation)
         .expect("first terminal lock")
         .terminalized()
         .expect("lock_destroying mints a proof");
-    target
+    let ProofSource::Stashed(slot) = &vm.source else {
+        unreachable!()
+    };
+    *slot.borrow_mut() = Some(stashed);
+    vm.target
         .abort_destroy(&SEAL, generation)
         .expect("backend destroy failed: Destroying -> Live");
-    register_mapped(&target, generation);
-    target
+    register_mapped(&vm.target, generation);
+    vm.target
         .begin_destroy(&SEAL, generation)
         .expect("second Live -> Destroying");
-    let (decoy, _) = live();
-    let vm = CrossLedgerVm {
-        target,
-        decoy,
-        source: ProofSource::Stashed(std::cell::RefCell::new(Some(stashed))),
-    };
 
     assert_eq!(
         commit_destroy(&SEAL, &vm, generation),

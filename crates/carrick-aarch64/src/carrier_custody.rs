@@ -239,29 +239,22 @@ pub enum Stage2PublishError {
 /// of the exact generation; a successful destroy must be committed before a
 /// later generation can begin creation.
 pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
-    /// This ledger's process-unique identity, which binds every
-    /// [`DestroyingTerminalized`] proof to the ledger that minted it.
-    id: CarrierVmLedgerId,
     state: parking_lot::Mutex<CarrierVmLedgerState>,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
-/// A ledger's identity. Allocated once per ledger and never reused, so a
-/// proof outlives neither its ledger's identity nor an address reuse.
+/// A ledger's identity: its address. It binds a [`DestroyingTerminalized`]
+/// proof to the ledger that minted it. [`commit_destroy`] borrows the
+/// target ledger for the whole destroy, so no other live ledger shares its
+/// identity; a proof kept past its ledger's lifetime (or an earlier
+/// Destroying round) is refused by the record check under the Vacant
+/// publish instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CarrierVmLedgerId(u64);
-
-impl CarrierVmLedgerId {
-    fn allocate() -> Self {
-        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
-    }
-}
+struct CarrierVmLedgerId(usize);
 
 impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CarrierVmLedger")
-            .field("id", &self.id)
             .field("state", &self.state)
             .finish()
     }
@@ -334,10 +327,13 @@ impl<B: CarrierCustodyBrand> CarrierVmLedgerGuard<'_, B> {
 }
 
 impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
+    fn id(&self) -> CarrierVmLedgerId {
+        CarrierVmLedgerId(core::ptr::from_ref(self).addr())
+    }
+
     /// A Vacant ledger whose first generation is 1.
     pub fn new(_seal: &B::Seal) -> Self {
         Self {
-            id: CarrierVmLedgerId::allocate(),
             state: parking_lot::Mutex::new(CarrierVmLedgerState {
                 next_generation: 1,
                 lifecycle: CarrierVmLifecycle::Vacant,
@@ -368,7 +364,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         CarrierVmLedgerGuard {
             state: self.state.lock(),
             destroying: None,
-            ledger: self.id,
+            ledger: self.id(),
             brand: core::marker::PhantomData,
         }
     }
@@ -531,7 +527,7 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         Ok(CarrierVmLedgerGuard {
             state,
             destroying: Some(generation),
-            ledger: self.id,
+            ledger: self.id(),
             brand: core::marker::PhantomData,
         })
     }
@@ -1032,7 +1028,7 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     // must never race an old callback through the process-global ABI view.
     vm.join_physical_callbacks(seal);
     let (released, terminalized) = vm.release_destroyed(seal, generation)?;
-    if terminalized.ledger != ledger.id {
+    if terminalized.ledger != ledger.id() {
         return Err(CarrierVmCustodyError::ForeignLedgerProof);
     }
     if terminalized.generation != generation {

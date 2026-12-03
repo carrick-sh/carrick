@@ -860,7 +860,7 @@ fn only_a_destroying_lock_mints_the_terminalization_proof() {
         guard.terminalized(),
         Some(DestroyingTerminalized {
             generation,
-            ledger: ledger.id,
+            ledger: ledger.id(),
         })
     );
 }
