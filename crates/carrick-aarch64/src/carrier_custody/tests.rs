@@ -81,13 +81,19 @@ impl CarrierVmHandle for TestVm {
         &self,
         seal: &TestSeal,
         generation: CarrierVmGeneration,
-    ) -> Result<Released, CarrierVmCustodyError> {
+    ) -> Result<(Released, DestroyingTerminalized), CarrierVmCustodyError> {
         let guard = self.ledger.lock_destroying(seal, generation)?;
+        let terminalized = guard
+            .terminalized()
+            .ok_or(CarrierVmCustodyError::StaleGeneration)?;
         drop(guard);
         self.event("release_destroyed");
-        Ok(Released(
-            std::sync::Arc::clone(&self.ledger),
-            std::rc::Rc::clone(&self.events),
+        Ok((
+            Released(
+                std::sync::Arc::clone(&self.ledger),
+                std::rc::Rc::clone(&self.events),
+            ),
+            terminalized,
         ))
     }
 
@@ -841,5 +847,17 @@ fn logical_owners_and_record_ids_are_monotonic_and_distinct() {
             }
         ),
         Err(CarrierStage2RecordError::InvalidExtent)
+    );
+}
+
+#[test]
+fn only_a_destroying_lock_mints_the_terminalization_proof() {
+    let (ledger, generation) = live_ledger();
+    assert_eq!(ledger.lock(&SEAL).terminalized(), None);
+    ledger.begin_destroy(&SEAL, generation).unwrap();
+    let guard = ledger.lock_destroying(&SEAL, generation).unwrap();
+    assert_eq!(
+        guard.terminalized(),
+        Some(DestroyingTerminalized { generation })
     );
 }
