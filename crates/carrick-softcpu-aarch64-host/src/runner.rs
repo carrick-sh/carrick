@@ -1405,9 +1405,16 @@ where
         .vm_mut()
         .bind_kernel_frame_inventory(&kernel, init_ctx.shared().mm().id());
     drop(init_ctx);
-    let capabilities = carrick_el1_abi::zone_tables()
-        .and_then(|zone| zone.carrier_capabilities())
-        .ok_or_else(|| "soft carrier capabilities missing before syscall dispatch".to_owned())?;
+    let capabilities = carrick_hal::GuestVmBackend::host_ptr(
+        engine.backend(),
+        carrick_el1_abi::EL1_ZONE_BASE,
+        std::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+    )
+    // SAFETY: this engine retains its mapped, initialized zone for the
+    // entire drive; the zone address and length are checked by host_ptr.
+    .and_then(|ptr| unsafe { ptr.cast::<carrick_el1_abi::ZoneTables>().as_ref() })
+    .and_then(|zone| zone.carrier_capabilities())
+    .ok_or_else(|| "soft carrier capabilities missing before syscall dispatch".to_owned())?;
 
     while syscall_turns < max_syscalls {
         // Settle the host-work doorbell EL1 or an owed kick rang before this

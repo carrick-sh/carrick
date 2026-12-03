@@ -2068,11 +2068,8 @@ fn standalone_soft_driver_reads_its_own_stamped_zone() {
     assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
     let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
     let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
-    let result = carrick_softcpu_aarch64_host::drive_single_process_engine(
-        engine,
-        &mut dispatcher,
-        0,
-    );
+    let result =
+        carrick_softcpu_aarch64_host::drive_single_process_engine(engine, &mut dispatcher, 0);
     let Err(error) = result else {
         panic!("a zero syscall budget must end the standalone drive");
     };
