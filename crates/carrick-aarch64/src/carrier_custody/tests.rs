@@ -1,0 +1,833 @@
+//! The carrier VM custody protocol, moved with its tests from
+//! `carrick-vmm-hvf/src/trap/carrier_custody.rs` (#3368 S3-P2a cluster 6,
+//! rule 16). They drive the neutral ledger and the neutral destroy protocol
+//! through a carrier double of [`CarrierVmHandle`] (`cfg(test)` only), so
+//! they run in hosted CI.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use super::*;
+use carrick_core::mm::retirement::{CarrierLogicalOwner, CarrierStage2RecordSpec};
+
+struct TestBrand;
+struct TestSeal(());
+const SEAL: TestSeal = TestSeal(());
+impl CarrierCustodyBrand for TestBrand {
+    type Seal = TestSeal;
+}
+
+type Ledger = CarrierVmLedger<TestBrand>;
+
+/// A carrier double: a ledger, a scripted raw-destroy status, a scripted
+/// physical proof and an ordered record of what the protocol asked of it.
+struct TestVm {
+    ledger: std::sync::Arc<Ledger>,
+    destroy_status: std::cell::Cell<u32>,
+    settle_ok: std::cell::Cell<bool>,
+    events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl TestVm {
+    fn new(ledger: std::sync::Arc<Ledger>) -> Self {
+        Self {
+            ledger,
+            destroy_status: std::cell::Cell::new(0),
+            settle_ok: std::cell::Cell::new(true),
+            events: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        }
+    }
+
+    fn event(&self, event: impl Into<String>) {
+        self.events.borrow_mut().push(event.into());
+    }
+}
+
+struct Released(
+    std::sync::Arc<Ledger>,
+    std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+);
+impl Drop for Released {
+    fn drop(&mut self) {
+        let lifecycle = self.0.lock(&SEAL).lifecycle();
+        self.1
+            .borrow_mut()
+            .push(format!("released-dropped:{lifecycle:?}"));
+    }
+}
+
+impl CarrierVmHandle for TestVm {
+    type Brand = TestBrand;
+    type Released = Released;
+
+    fn ledger(&self, _seal: &TestSeal) -> &Ledger {
+        &self.ledger
+    }
+
+    fn destroy_vm(&self, _seal: &TestSeal) -> Stage2Status {
+        self.event("destroy_vm");
+        Stage2Status::from_raw(self.destroy_status.get())
+    }
+
+    fn destroy_begun(&self, _seal: &TestSeal) {
+        self.event("destroy_begun");
+    }
+
+    fn join_physical_callbacks(&self, _seal: &TestSeal) {
+        let lifecycle = self.ledger.lock(&SEAL).lifecycle();
+        self.event(format!("join:{lifecycle:?}"));
+    }
+
+    fn release_destroyed(
+        &self,
+        seal: &TestSeal,
+        generation: CarrierVmGeneration,
+    ) -> Result<Released, CarrierVmCustodyError> {
+        let guard = self.ledger.lock_destroying(seal, generation)?;
+        drop(guard);
+        self.event("release_destroyed");
+        Ok(Released(
+            std::sync::Arc::clone(&self.ledger),
+            std::rc::Rc::clone(&self.events),
+        ))
+    }
+
+    fn settle_physical_grants(&self, _seal: &TestSeal) -> Result<(), ()> {
+        self.event("settle");
+        if self.settle_ok.get() {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn vm_released(&self, _seal: &TestSeal) {
+        let lifecycle = self.ledger.lock(&SEAL).lifecycle();
+        self.event(format!("vm_released:{lifecycle:?}"));
+    }
+}
+
+fn live_ledger() -> (std::sync::Arc<Ledger>, CarrierVmGeneration) {
+    let ledger = std::sync::Arc::new(Ledger::new(&SEAL));
+    let generation = ledger.begin_create(&SEAL).expect("begin VM create");
+    ledger
+        .commit_create(&SEAL, generation, || {})
+        .expect("publish VM generation");
+    (ledger, generation)
+}
+
+fn stage2_spec(
+    vm_generation: CarrierVmGeneration,
+    owner_generation: u64,
+) -> CarrierStage2RecordSpec {
+    CarrierStage2RecordSpec {
+        vm_generation,
+        ipa: 0x4000,
+        len: 0x4000,
+        host_addr: 0x1234_0000,
+        mapped: true,
+        backend_map_installed: true,
+        release_ipa: true,
+        perms: crate::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+        logical_owner: Some(CarrierLogicalOwner {
+            id: 7,
+            generation: owner_generation,
+        }),
+    }
+}
+
+fn destroy_live(vm: &TestVm) -> Result<(), CarrierVmDestroyError> {
+    destroy_vm_with_custody(&SEAL, vm, CarrierVmDestroyTarget::Live)
+}
+
+#[derive(Debug)]
+struct TestVenue(
+    std::sync::Weak<Ledger>,
+    std::sync::Arc<parking_lot::Mutex<Vec<RecordPinRelease>>>,
+);
+impl RecordPinVenue for TestVenue {
+    fn release_pin(&self, identity: CarrierStage2RecordIdentity) {
+        if let Some(ledger) = self.0.upgrade()
+            && let Some(outcome) = ledger.release_stage2_pin(&SEAL, identity)
+        {
+            self.1.lock().push(outcome);
+        }
+    }
+}
+
+#[test]
+fn post_raw_create_failures_never_publish_live_and_terminalize_exact_setup_generation() {
+    for stage in ["initial-vcpu", "shared-wait-map", "exec-reconcile"] {
+        let ledger = Ledger::new(&SEAL);
+        let generation = ledger.begin_create(&SEAL).expect("begin injected create");
+        let identity = ledger
+            .register_stage2_record(&SEAL, stage2_spec(generation, 70))
+            .expect("setup may register exact Creating-generation records");
+        assert_eq!(
+            ledger.live_generation(),
+            None,
+            "{stage} published too early"
+        );
+
+        ledger
+            .abort_created_vm_after_raw_destroy(&SEAL, generation)
+            .expect("injected post-create failure rolls back exact raw VM");
+        assert_eq!(ledger.live_generation(), None);
+        assert!(
+            ledger
+                .stage2_record_snapshot(identity.record_id)
+                .is_some_and(|snapshot| {
+                    snapshot.vm_generation == generation && snapshot.terminalized_by_vm_destroy
+                })
+        );
+        assert!(
+            ledger.begin_create(&SEAL).is_ok(),
+            "{stage} did not restore Vacant"
+        );
+    }
+}
+
+#[test]
+fn creating_target_destroy_terminalizes_the_setup_generation_and_keeps_it_on_failure() {
+    let ledger = std::sync::Arc::new(Ledger::new(&SEAL));
+    let generation = ledger.begin_create(&SEAL).expect("begin create");
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 72))
+        .expect("setup record");
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.destroy_status.set(0xfae9_4001);
+    assert_eq!(
+        destroy_vm_with_custody(&SEAL, &vm, CarrierVmDestroyTarget::Creating(generation)),
+        Err(CarrierVmDestroyError::Backend {
+            status: Stage2Status::from_raw(0xfae9_4001),
+            target: CarrierVmDestroyTarget::Creating(generation),
+        })
+    );
+    assert_eq!(
+        ledger.creating_generation(),
+        Some(generation),
+        "exact Creating custody retained"
+    );
+    assert!(
+        !ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .terminalized_by_vm_destroy
+    );
+    assert_eq!(
+        destroy_vm_with_custody(
+            &SEAL,
+            &vm,
+            CarrierVmDestroyTarget::Creating(CarrierVmGeneration(generation.0 + 1))
+        ),
+        Err(CarrierVmDestroyError::NoExactCreating(CarrierVmGeneration(
+            generation.0 + 1
+        )))
+    );
+    vm.destroy_status.set(0);
+    destroy_vm_with_custody(&SEAL, &vm, CarrierVmDestroyTarget::Creating(generation))
+        .expect("raw destroy of the setup VM");
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+    assert!(
+        ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .terminalized_by_vm_destroy
+    );
+    assert!(
+        !vm.events
+            .borrow()
+            .iter()
+            .any(|event| event == "destroy_begun"),
+        "a Creating rollback is not a Live destroy"
+    );
+}
+
+#[test]
+fn abort_destroy_preserves_the_exact_live_generation_for_retry() {
+    let (ledger, generation) = live_ledger();
+    ledger
+        .begin_destroy(&SEAL, generation)
+        .expect("begin first VM destroy");
+    ledger
+        .abort_destroy(&SEAL, generation)
+        .expect("failed backend destroy restores custody");
+    assert_eq!(ledger.live_generation(), Some(generation));
+    ledger
+        .begin_destroy(&SEAL, generation)
+        .expect("same generation remains retryable");
+}
+
+#[test]
+fn committed_destroy_prevents_a_stale_generation_from_mutating_its_successor() {
+    let (ledger, first) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    ledger
+        .begin_destroy(&SEAL, first)
+        .expect("begin first destroy");
+    assert_eq!(
+        ledger.begin_create(&SEAL),
+        Err(CarrierVmCustodyError::LifecycleConflict)
+    );
+
+    commit_destroy(&SEAL, &vm, first).expect("terminalize first VM generation");
+    let second = ledger
+        .begin_create(&SEAL)
+        .expect("begin successor VM create");
+    assert_ne!(first, second);
+    ledger
+        .commit_create(&SEAL, second, || {})
+        .expect("publish successor VM generation");
+
+    assert_eq!(
+        ledger.begin_destroy(&SEAL, first),
+        Err(CarrierVmCustodyError::StaleGeneration)
+    );
+    assert_eq!(
+        commit_destroy(&SEAL, &vm, first),
+        Err(CarrierVmCustodyError::StaleGeneration)
+    );
+    assert_eq!(ledger.live_generation(), Some(second));
+}
+
+#[test]
+fn commit_destroy_joins_releases_and_proves_before_publishing_vacant() {
+    let (ledger, generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    ledger
+        .begin_destroy(&SEAL, generation)
+        .expect("begin destroy");
+    commit_destroy(&SEAL, &vm, generation).expect("commit destroy");
+    let destroying = format!("{:?}", CarrierVmLifecycle::Destroying(generation));
+    assert_eq!(
+        *vm.events.borrow(),
+        vec![
+            format!("join:{destroying}"),
+            "release_destroyed".to_owned(),
+            "settle".to_owned(),
+            format!("released-dropped:{destroying}"),
+        ],
+        "callbacks join, custody releases and the proof settles before Vacant"
+    );
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+}
+
+#[test]
+fn unsettled_physical_grants_retain_the_exact_destroying_generation() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 73))
+        .expect("record");
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.settle_ok.set(false);
+    assert_eq!(
+        destroy_live(&vm),
+        Err(CarrierVmDestroyError::Transition {
+            transition: "commit_destroy",
+            error: CarrierVmCustodyError::UnsettledPhysicalGrants,
+        })
+    );
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(generation),
+        "a failed proof cannot admit a successor"
+    );
+    assert_eq!(
+        ledger.begin_create(&SEAL),
+        Err(CarrierVmCustodyError::LifecycleConflict)
+    );
+    assert!(
+        ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .terminalized_by_vm_destroy
+    );
+    assert!(
+        !vm.events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("vm_released"))
+    );
+    vm.settle_ok.set(true);
+    commit_destroy(&SEAL, &vm, generation).expect("retry commits the exact generation");
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+}
+
+#[test]
+fn aborted_create_returns_custody_to_vacant_without_reusing_the_generation() {
+    let ledger = Ledger::new(&SEAL);
+    let failed = ledger.begin_create(&SEAL).expect("begin failed VM create");
+    ledger
+        .abort_create(&SEAL, failed)
+        .expect("failed backend create returns custody");
+    let successor = ledger.begin_create(&SEAL).expect("retry VM create");
+    assert_ne!(failed, successor);
+    ledger
+        .commit_create(&SEAL, successor, || {})
+        .expect("publish retry generation");
+    assert_eq!(ledger.live_generation(), Some(successor));
+}
+
+#[test]
+fn commit_create_runs_its_live_hook_before_publication_and_only_for_the_exact_generation() {
+    let ledger = Ledger::new(&SEAL);
+    let generation = ledger.begin_create(&SEAL).expect("begin");
+    let ran = std::cell::Cell::new(false);
+    assert_eq!(
+        ledger.commit_create(&SEAL, CarrierVmGeneration(generation.0 + 9), || ran
+            .set(true)),
+        Err(CarrierVmCustodyError::StaleGeneration)
+    );
+    assert!(
+        !ran.get(),
+        "a stale commit must not reset the successor's waits"
+    );
+    let seen = std::cell::Cell::new(None);
+    ledger
+        .commit_create(&SEAL, generation, || seen.set(Some(())))
+        .expect("commit");
+    assert!(seen.get().is_some());
+    assert_eq!(ledger.live_generation(), Some(generation));
+}
+
+#[test]
+fn backend_destroy_failure_preserves_live_custody_and_skips_release_publication() {
+    let (ledger, generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.destroy_status.set(0xfae9_4001);
+    assert_eq!(
+        destroy_live(&vm),
+        Err(CarrierVmDestroyError::Backend {
+            status: Stage2Status::from_raw(0xfae9_4001),
+            target: CarrierVmDestroyTarget::Live,
+        })
+    );
+    assert_eq!(ledger.live_generation(), Some(generation));
+    assert!(
+        !vm.events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("vm_released"))
+    );
+    assert_eq!(
+        ledger.begin_create(&SEAL),
+        Err(CarrierVmCustodyError::LifecycleConflict),
+        "failed destroy must not admit a successor VM"
+    );
+}
+
+#[test]
+fn backend_destroy_success_terminalizes_before_release_publication() {
+    let (ledger, _) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    destroy_live(&vm).expect("destroy transaction succeeds");
+    assert_eq!(
+        vm.events.borrow().last().map(String::as_str),
+        Some(format!("vm_released:{:?}", CarrierVmLifecycle::Vacant).as_str()),
+        "release is published after Vacant"
+    );
+    assert_eq!(
+        vm.events.borrow().first().map(String::as_str),
+        Some("destroy_begun")
+    );
+    assert!(ledger.begin_create(&SEAL).is_ok());
+}
+
+#[test]
+fn persistent_unmap_failure_retains_the_exact_record_for_retry() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 11))
+        .expect("register exact stage-2 record");
+    let second = ledger
+        .register_stage2_record(
+            &SEAL,
+            CarrierStage2RecordSpec {
+                ipa: 0x8000,
+                host_addr: 0x5678_0000,
+                ..stage2_spec(generation, 12)
+            },
+        )
+        .expect("register second exact stage-2 record");
+    assert_ne!(identity.record_id, second.record_id);
+    let injected = CarrierStage2BackendError::HvReturn(0xfae9_4001);
+
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| Err(injected)),
+        CarrierStage2RetireOutcome::RetryPending(injected)
+    );
+    let retained = ledger
+        .stage2_record_snapshot(identity.record_id)
+        .expect("failed unmap record remains in carrier custody");
+    assert_eq!(retained.vm_generation, generation);
+    assert_eq!(retained.ipa, 0x4000);
+    assert_eq!(retained.len, 0x4000);
+    assert_eq!(retained.host_addr, 0x1234_0000);
+    assert!(retained.mapped);
+    assert!(retained.release_ipa);
+    assert_eq!(retained.logical_owner, identity.logical_owner);
+    assert_eq!(retained.retry_pending, Some(injected));
+
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| Ok(())),
+        CarrierStage2RetireOutcome::RetiredUnmapped
+    );
+    assert!(
+        !ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .mapped
+    );
+}
+
+#[test]
+fn last_pin_drop_is_non_panicking_and_only_marks_retry_eligibility() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 21))
+        .expect("register pinned record");
+    let outcomes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let venue = || {
+        TestVenue(
+            std::sync::Arc::downgrade(&ledger),
+            std::sync::Arc::clone(&outcomes),
+        )
+    };
+    let pin = ledger
+        .pin_stage2_record(&SEAL, identity, venue())
+        .expect("pin exact record");
+    let unmap_calls = std::cell::Cell::new(0_u32);
+
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| {
+            unmap_calls.set(unmap_calls.get() + 1);
+            Ok(())
+        }),
+        CarrierStage2RetireOutcome::DeferredActivePins
+    );
+    assert_eq!(unmap_calls.get(), 0);
+    assert!(matches!(
+        ledger.pin_stage2_record(&SEAL, identity, venue()),
+        Err(CarrierStage2PinError::RetirementRequested)
+    ));
+    drop(pin);
+    assert_eq!(*outcomes.lock(), vec![RecordPinRelease::ReadyToRetry]);
+    let eligible = ledger
+        .stage2_record_snapshot(identity.record_id)
+        .expect("last-pin drop retains record");
+    assert_eq!(eligible.pin_count, 0);
+    assert!(eligible.retry_eligible);
+    assert!(eligible.mapped);
+
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| {
+            unmap_calls.set(unmap_calls.get() + 1);
+            Ok(())
+        }),
+        CarrierStage2RetireOutcome::RetiredUnmapped
+    );
+    assert_eq!(unmap_calls.get(), 1);
+}
+
+#[test]
+fn pins_follow_the_exact_live_generation() {
+    let ledger = std::sync::Arc::new(Ledger::new(&SEAL));
+    let generation = ledger.begin_create(&SEAL).unwrap();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 22))
+        .unwrap();
+    let outcomes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let venue = || {
+        TestVenue(
+            std::sync::Arc::downgrade(&ledger),
+            std::sync::Arc::clone(&outcomes),
+        )
+    };
+    assert!(matches!(
+        ledger.pin_stage2_record(&SEAL, identity, venue()),
+        Err(CarrierStage2PinError::VmNotLive)
+    ));
+    ledger.commit_create(&SEAL, generation, || {}).unwrap();
+    assert!(matches!(
+        ledger.pin_stage2_record(
+            &SEAL,
+            CarrierStage2RecordIdentity {
+                vm_generation: CarrierVmGeneration(generation.0 + 1),
+                ..identity
+            },
+            venue()
+        ),
+        Err(CarrierStage2PinError::VmGenerationMismatch)
+    ));
+    let pin = ledger.pin_stage2_record(&SEAL, identity, venue()).unwrap();
+    assert_eq!(
+        ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .pin_count,
+        1
+    );
+    drop(pin);
+    assert_eq!(*outcomes.lock(), vec![RecordPinRelease::StillHeld]);
+    assert_eq!(
+        ledger
+            .stage2_record_snapshot(identity.record_id)
+            .unwrap()
+            .pin_count,
+        0
+    );
+}
+
+#[test]
+fn successful_vm_destroy_terminalizes_generation_without_post_destroy_unmap() {
+    let (ledger, generation) = live_ledger();
+    let first = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 31))
+        .expect("register first record");
+    let second = ledger
+        .register_stage2_record(
+            &SEAL,
+            CarrierStage2RecordSpec {
+                ipa: 0xc000,
+                host_addr: 0x9abc_0000,
+                ..stage2_spec(generation, 32)
+            },
+        )
+        .expect("register second record");
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    destroy_live(&vm).expect("destroy exact generation");
+    let post_destroy_unmaps = std::cell::Cell::new(0_u32);
+    for identity in [first, second] {
+        assert_eq!(
+            ledger.retire_stage2_record_using(&SEAL, identity, |_, _| {
+                post_destroy_unmaps.set(post_destroy_unmaps.get() + 1);
+                Ok(())
+            }),
+            CarrierStage2RetireOutcome::TerminalizedByVmDestroy
+        );
+    }
+    assert_eq!(post_destroy_unmaps.get(), 0);
+}
+
+#[test]
+fn failed_vm_destroy_preserves_records_and_live_generation() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 41))
+        .expect("register record");
+    let before = ledger.stage2_record_snapshot(identity.record_id).unwrap();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.destroy_status.set(0xfae9_4001);
+    assert!(destroy_live(&vm).is_err());
+    assert_eq!(ledger.live_generation(), Some(generation));
+    assert_eq!(
+        ledger.stage2_record_snapshot(identity.record_id),
+        Some(before)
+    );
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| Ok(())),
+        CarrierStage2RetireOutcome::RetiredUnmapped
+    );
+}
+
+#[test]
+fn cross_generation_same_key_rejects_old_vm_and_owner_identities() {
+    let (ledger, first_generation) = live_ledger();
+    let first = ledger
+        .register_stage2_record(&SEAL, stage2_spec(first_generation, 51))
+        .expect("register predecessor record");
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    destroy_live(&vm).expect("destroy predecessor VM");
+    let second_generation = ledger.begin_create(&SEAL).expect("begin successor create");
+    ledger
+        .commit_create(&SEAL, second_generation, || {})
+        .expect("publish successor generation");
+    let second = ledger
+        .register_stage2_record(&SEAL, stage2_spec(second_generation, 52))
+        .expect("register same-key successor");
+    assert_ne!(first.record_id, second.record_id);
+    let unmap_calls = std::cell::Cell::new(0_u32);
+    assert_eq!(
+        ledger.retire_stage2_record_using(
+            &SEAL,
+            CarrierStage2RecordIdentity {
+                vm_generation: first_generation,
+                ..second
+            },
+            |_, _| {
+                unmap_calls.set(unmap_calls.get() + 1);
+                Ok(())
+            },
+        ),
+        CarrierStage2RetireOutcome::VmGenerationMismatch
+    );
+    assert_eq!(
+        ledger.retire_stage2_record_using(
+            &SEAL,
+            CarrierStage2RecordIdentity {
+                logical_owner: first.logical_owner,
+                ..second
+            },
+            |_, _| {
+                unmap_calls.set(unmap_calls.get() + 1);
+                Ok(())
+            },
+        ),
+        CarrierStage2RetireOutcome::OwnerGenerationMismatch
+    );
+    assert_eq!(unmap_calls.get(), 0);
+    assert!(
+        ledger
+            .stage2_record_snapshot(second.record_id)
+            .unwrap()
+            .mapped
+    );
+}
+
+#[test]
+fn terminal_release_claim_aborts_for_retry_and_commits_removal_exactly_once() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 61))
+        .expect("record");
+    assert_eq!(
+        ledger.claim_terminal_stage2_release(&SEAL, identity),
+        Err(CarrierStage2RecordError::RecordNotTerminal),
+        "a mapped record is not terminal"
+    );
+    assert_eq!(
+        ledger.retire_stage2_record_using(&SEAL, identity, |_, _| Ok(())),
+        CarrierStage2RetireOutcome::RetiredUnmapped
+    );
+    assert_eq!(
+        ledger.claim_terminal_stage2_release(&SEAL, identity),
+        Ok(Some((0x4000, 0x4000)))
+    );
+    assert_eq!(
+        ledger.claim_terminal_stage2_release(&SEAL, identity),
+        Err(CarrierStage2RecordError::ReleaseInFlight)
+    );
+    ledger.abort_terminal_stage2_release(&SEAL, identity);
+    let snapshot = ledger.stage2_record_snapshot(identity.record_id).unwrap();
+    assert!(snapshot.release_ipa && !snapshot.release_in_flight && snapshot.release_retry_pending);
+    assert_eq!(
+        ledger.claim_terminal_stage2_release(&SEAL, identity),
+        Ok(Some((0x4000, 0x4000)))
+    );
+    ledger.commit_terminal_stage2_release(&SEAL, identity);
+    assert!(ledger.stage2_record_snapshot(identity.record_id).is_none());
+    assert_eq!(ledger.stage2_record_covering(0x4000, 0x4000), None);
+    assert_eq!(
+        ledger.claim_terminal_stage2_release(&SEAL, identity),
+        Err(CarrierStage2RecordError::RecordNotFound),
+        "removed identity cannot release twice"
+    );
+}
+
+#[test]
+fn terminal_release_claim_blocks_generation_rebind_until_abort() {
+    let (ledger, generation) = live_ledger();
+    let identity = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 91))
+        .expect("register G1 record");
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    destroy_live(&vm).expect("destroy G1");
+    let g2 = ledger.begin_create(&SEAL).expect("begin G2 replay");
+    assert!(
+        ledger
+            .claim_terminal_stage2_release(&SEAL, identity)
+            .expect("claim exact terminal release")
+            .is_some()
+    );
+    let perms = stage2_spec(identity.vm_generation, 91).perms;
+    assert_eq!(
+        ledger.rebind_terminal_stage2_record(&SEAL, identity, 0x1234_0000, perms),
+        Err(CarrierStage2RecordError::ReleaseInFlight)
+    );
+    ledger.abort_terminal_stage2_release(&SEAL, identity);
+    let rebound = ledger
+        .rebind_terminal_stage2_record(&SEAL, identity, 0x1234_0000, perms)
+        .expect("rebind after abort");
+    assert_eq!(rebound.vm_generation, g2);
+    assert_eq!(rebound.logical_owner, identity.logical_owner);
+    assert_eq!(ledger.stage2_record_covering(0x4000, 0x4000), Some(rebound));
+    let old = ledger.stage2_record_snapshot(identity.record_id).unwrap();
+    assert!(old.superseded_by_rebind && !old.release_ipa);
+    assert_eq!(
+        ledger.rebind_terminal_stage2_record(&SEAL, rebound, 0x1234_0000, perms),
+        Err(CarrierStage2RecordError::RecordNotTerminal)
+    );
+}
+
+#[test]
+fn publish_removes_the_unpublished_record_on_a_failed_map_and_refuses_before_mapping() {
+    let (ledger, generation) = live_ledger();
+    let mapped = std::cell::Cell::new(0_u32);
+    assert_eq!(
+        ledger.publish_stage2_record_using(&SEAL, stage2_spec(generation, 81), |_| {
+            mapped.set(mapped.get() + 1);
+            Stage2Status::from_raw(0xfae9_4003)
+        }),
+        Err(Stage2PublishError::Map(Stage2Status::from_raw(0xfae9_4003)))
+    );
+    assert!(ledger.stage2_record_identities().is_empty());
+    assert_eq!(ledger.stage2_record_covering(0x4000, 0x4000), None);
+    assert_eq!(
+        ledger.publish_stage2_record_using(
+            &SEAL,
+            stage2_spec(CarrierVmGeneration(generation.0 + 1), 82),
+            |_| {
+                mapped.set(mapped.get() + 1);
+                Stage2Status::SUCCESS
+            }
+        ),
+        Err(Stage2PublishError::Admission(
+            CarrierStage2RecordError::VmGenerationMismatch
+        ))
+    );
+    assert_eq!(
+        mapped.get(),
+        1,
+        "a refused admission never reaches the backend"
+    );
+    let identity = ledger
+        .publish_stage2_record_using(&SEAL, stage2_spec(generation, 83), |_| {
+            Stage2Status::SUCCESS
+        })
+        .expect("publish");
+    assert_eq!(
+        ledger.stage2_record_covering(0x4000, 0x4000),
+        Some(identity)
+    );
+    assert_eq!(ledger.stage2_record_covering(0x4000, 0x4001), None);
+}
+
+#[test]
+fn logical_owners_and_record_ids_are_monotonic_and_distinct() {
+    let (ledger, generation) = live_ledger();
+    let a = ledger.allocate_logical_owner(&SEAL).unwrap();
+    let b = ledger.allocate_logical_owner(&SEAL).unwrap();
+    assert_ne!(a.id, b.id);
+    assert!(b.generation > a.generation);
+    let x = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 1))
+        .unwrap();
+    let y = ledger
+        .register_stage2_record(&SEAL, stage2_spec(generation, 2))
+        .unwrap();
+    assert!(y.record_id.0 > x.record_id.0);
+    assert_eq!(
+        ledger.remove_terminal_stage2_record(&SEAL, y),
+        None,
+        "a mapped record is not removable"
+    );
+    assert_eq!(
+        ledger.register_stage2_record(
+            &SEAL,
+            CarrierStage2RecordSpec {
+                len: 0,
+                ..stage2_spec(generation, 3)
+            }
+        ),
+        Err(CarrierStage2RecordError::InvalidExtent)
+    );
+}
