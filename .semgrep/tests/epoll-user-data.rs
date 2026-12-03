@@ -32,3 +32,13 @@ struct EpollReport {
 pub struct LinuxEpollEvent {
     pub data: u64,
 }
+
+// ruleid: carrick-no-raw-epoll-record-data
+struct RawAtomicEpollItem {
+    data: AtomicU64,
+}
+
+// ok: carrick-no-raw-epoll-record-data
+struct TypedAtomicEpollItem {
+    data: AtomicEpollUserData,
+}

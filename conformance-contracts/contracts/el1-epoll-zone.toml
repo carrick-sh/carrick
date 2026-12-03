@@ -45,6 +45,10 @@ sleeps and is woken by the writer's wake callback. Carrick must do the
 same in the zone: an eventfd round trip between two threads through such
 an epoll costs no host exit in steady state.
 
+The shared IPC item stores guest data through a typed atomic slot. The
+native socket crossing has a typed payload whose wire codec carries the
+eight data bytes in the existing host-file argument word.
+
 Native sockets are real crossings. Their interest, ready list, event cookies
 and waits still live in the shared epoll record. The carrier enrolls the
 host source before sampling it, and publishes only the affected
