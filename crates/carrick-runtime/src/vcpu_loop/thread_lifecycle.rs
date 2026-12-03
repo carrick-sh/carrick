@@ -45,10 +45,6 @@ impl<A: Aarch64CarrierMetadata> CarrierReservationAccess for CarrierRetainedMeta
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
         A::guest_cow_settlement(&self.0)
     }
-
-    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-        A::private_file_venue(&self.0)
-    }
 }
 
 pub(super) type CarrierLifecycleMappings<A> =
@@ -143,10 +139,6 @@ mod tests {
 
         fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
             self.settlement.clone()
-        }
-
-        fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-            carrick_guest_mem::PrivateFileVenue::OwnerGrant
         }
     }
 

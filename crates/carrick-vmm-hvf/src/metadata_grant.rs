@@ -577,11 +577,6 @@ impl carrick_aarch64::persistent::Aarch64CarrierMetadata for CarrierMetadataAcce
             Arc::clone(&self.carrier),
         )))
     }
-
-    /// HVF's transfer custody serves owner file grants.
-    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-        carrick_guest_mem::PrivateFileVenue::OwnerGrant
-    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -317,7 +317,4 @@ pub trait Aarch64CarrierMetadata:
     fn guest_cow_settlement(
         &self,
     ) -> Option<std::sync::Arc<dyn carrick_el1_abi::CowGrantSettlement>>;
-    /// The venue this carrier's transfer custody serves private file pages
-    /// through.
-    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue;
 }

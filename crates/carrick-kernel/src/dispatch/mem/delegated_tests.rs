@@ -10804,9 +10804,6 @@ impl super::el1_reservations::CarrierReservationAccess for Aperture {
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
         None
     }
-    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-        carrick_guest_mem::PrivateFileVenue::OwnerGrant
-    }
 }
 
 /// The production provider, every call passed through to it, with a peer's
@@ -10861,6 +10858,14 @@ fn peer_supplies_a_bank(carrier: &Carrier, grants: &Grants) {
 /// its shared pool then exhausted by guest mappings.
 fn bank_root(dispatcher: &SyscallDispatcher, banks: u32) -> (Root, Aperture) {
     let carrier = Carrier::new();
+    // The production provider reads row 8 from the carrier record: this
+    // carrier's owner frame grant serves private file pages.
+    assert!(
+        carrier
+            .table
+            .zone()
+            .publish_carrier_capabilities(owner_grant_carrier_capabilities())
+    );
     let mm = carrier.publish(dispatcher);
     let aperture = Aperture {
         carrier: carrier.clone(),
@@ -11426,4 +11431,35 @@ fn delegated_host_mmap_fails_stale_when_its_carrier_generation_is_gone_at_map() 
     assert_eq!(aperture.maps.load(Ordering::Acquire), 1);
     let table: &SharedReservations = &root.carrier.table;
     assert_eq!(table.storage_generation(), 0);
+}
+
+/// A carrier record for a fixture whose owner frame grant serves private
+/// file pages (row 8 `OwnerGrant`); the other rows name a served carrier.
+fn owner_grant_carrier_capabilities() -> carrick_core_abi::carrier_capabilities::CarrierCapabilities
+{
+    use carrick_core_abi::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+        ForkRamStrategy, HostFileVenue, JobControl, OwedWorkBoundary, OwnerCopyReach,
+        PrivateFileVenue, ProcessFork, RingRecords, SharedFutexLocation, SignalDelivery,
+        ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    CarrierCapabilities::new(CarrierCapabilitiesInit {
+        executors: ThreadExecutors::Siblings,
+        cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+        counter_frequency: carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
+        process_fork: ProcessFork::Native,
+        exec_venue: ExecVenue::NativeSuccessor,
+        signal_delivery: SignalDelivery::Full,
+        timer_delivery: TimerDelivery::Full,
+        job_control: JobControl::Served,
+        cow_supply: CowSupply::HostOnly,
+        private_file_venue: PrivateFileVenue::OwnerGrant,
+        host_file_venue: HostFileVenue::RingService,
+        owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+        ring_records: RingRecords::Accepted,
+        shared_futex_location: SharedFutexLocation::Direct,
+        fork_ram_strategy: ForkRamStrategy::Cow,
+        owner_copy_reach: OwnerCopyReach::All,
+    })
 }
