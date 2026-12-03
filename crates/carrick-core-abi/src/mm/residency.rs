@@ -2238,6 +2238,45 @@ mod tests {
         }
     }
 
+    /// A full grant is one admission, so overlap validation must not rescan
+    /// every size class for each of its 512 pages. Count the production
+    /// `try_publish` scan points; the hook only observes, never changes it.
+    #[test]
+    fn full_grant_publication_has_bounded_overlap_work() {
+        use std::{cell::Cell, rc::Rc};
+
+        let table = table();
+        let large = FrameGrantResidencyIdentity {
+            semantic_base: 0x40_0000,
+            physical_ipa: 0x80_0000,
+            len: EL1_FRAME_GRANT_TARGET_SIZE,
+            ..identity()
+        };
+        let scans = Rc::new(Cell::new(0_usize));
+        let observed = Rc::clone(&scans);
+        let slot = pause::with(
+            move |point| {
+                if matches!(point, Point::Scanned { .. }) {
+                    observed.set(observed.get() + 1);
+                }
+            },
+            || table.try_publish(large),
+        );
+        assert!(slot.is_ok());
+        assert!(
+            scans.get() <= 32,
+            "one grant's overlap validation scanned {} size classes",
+            scans.get()
+        );
+        assert_eq!(
+            table
+                .lookup(large.mm_key, large.semantic_base)
+                .unwrap()
+                .identity,
+            large
+        );
+    }
+
     #[test]
     fn full_residency_preserves_live_rows_and_reuses_retired_slots() {
         let table = table();
