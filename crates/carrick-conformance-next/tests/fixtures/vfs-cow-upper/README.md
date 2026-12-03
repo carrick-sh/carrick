@@ -35,3 +35,20 @@ The committed stdout is a native x86_64 Docker diagnostic (overlay2) and
 stays `pending` until that bless. The x86 KVM lane runs the
 `x86_64-unknown-linux-musl` build of the same source through
 `carrick run --mount`.
+
+Some rows depend on the oracle kernel's overlay configuration:
+
+| Row | Depends on |
+|---|---|
+| `rename_lower_dir_errno` | `redirect_dir` (off gives `EXDEV`) |
+| `*_ino_stable` | all layers on one filesystem, or `xino` |
+| `copyup_write_prefd_content` | Linux 4.19 or later |
+| `tmpfile_*` | Linux 6.6 or later |
+
+The bless records the kernel and the overlay module parameters
+(`redirect_dir`, `index`, `xino_auto`, `metacopy`). The design note
+explains which rows Carrick pins as its own choice.
+
+`whiteout_recreate_new_ino` pins overlay behaviour, where the lower inode
+stays alive. It is not a general Linux guarantee: plain Linux may reuse a
+freed inode number.

@@ -17,9 +17,17 @@ and defer the problem.
 guest filesystem call through the layered `RootFsVfs`. That path already does
 copy-up on write, whiteouts, an opaque-directory filter and readdir merge.
 Linux, FreeBSD and NetBSD are hard-wired off
-(`crates/carrick-runtime/src/execute.rs:136-150`). They fall into the per-file
-replication in `layer_cache::replicate_tree`, which is the source of the 418k
-host syscalls per `go version` on ext4 measured in #3546.
+(`crates/carrick-runtime/src/execute.rs:136-150`). Linux and FreeBSD fall into
+the per-file replication in `layer_cache::replicate_tree`, which is the source
+of the 418k host syscalls per `go version` on ext4 measured in #3546.
+`replicate_tree` is `cfg(linux, freebsd)` (`layer_cache.rs:340`). On NetBSD,
+`clone_children_into` returns `Unsupported` (`:310`), and every run does a
+full tar extraction instead.
+
+**The existing layered root is also not correct yet.** With it enabled on
+Linux, the contract probe finds lost metadata changes, `EROFS` and `ENOENT`
+answers, and **data loss on a lower-directory rename** (#3577). macOS uses it
+by default and has not been probed (see the Carrick verdicts below).
 
 Phase 2 is therefore not a new mechanism. It has four parts:
 
@@ -61,7 +69,7 @@ Call chain from `carrick run`:
 
 1. `crates/carrick-cli/src/commands.rs:142` (`Commands::Run`) calls
    `Runtime::execute_on`.
-2. `crates/carrick-runtime/src/prepare.rs:1782` `execute_on` calls
+2. `crates/carrick-runtime/src/prepare.rs:1783` `execute_on` calls
    `prepare_on` (`:1796`), then `prepare_with_lease` (`:1812`), then
    `prepare_host_backend` (`:1571`).
 3. `prepare_host_backend` creates the backend with `HostFsBackend::new`,
@@ -120,7 +128,9 @@ Call chain from `carrick run`:
   absent from a never-published upper.
 - The immutable-lower fast open is `try_immutable_lower_absolute_open`
   (`crates/carrick-kernel/src/dispatch/fs/open.rs:1059`, contract
-  `kernel.vfs.immutable-lower-open`). It is gated to macOS today.
+  `kernel.vfs.immutable-lower-open`). It is gated by `CARRICK_FS_TRUSTED_LANE`
+  (`open.rs:19`), not by a macOS `cfg`. It is reachable only with a cached
+  lower, so in practice it is macOS-only today.
 - `DentryCache` (`crates/carrick-vfs/src/vfs/dentry.rs:221`; the coherence
   model is at `:1-38`) keys dentries by (parent, name) and inodes by host
   (dev, ino).
@@ -128,7 +138,8 @@ Call chain from `carrick run`:
   (`crates/carrick-vfs/src/vfs/namespace_mutation.rs:11`). It reserves the
   parent set; a conflicting reservation waits on a host `Condvar`.
 - Copy-up today is `create_file_from_rootfs` (`host.rs:5740`). It is called
-  from `rootfs.rs:1600` (open for write) and on rename and link (`:799`). It
+  from `crates/carrick-vfs/src/vfs/rootfs.rs:1600` (open for write) and on
+  rename and link (`vfs/rootfs.rs:799`). It
   reads the whole lower file into memory and then calls `set_file_contents`
   and `set_mode`: it neither streams nor reflinks.
 - `st_ino` comes from the host inode when a real stat exists
@@ -143,7 +154,8 @@ Call chain from `carrick run`:
   `user.carrick.has_whiteouts` (`:4101`). The functions are
   `write_whiteout_normalized` (`:3246`), `clear_whiteout_normalized` (`:3231`)
   and `is_whiteouted_normalized` (`:3195`). The layered readdir merge is
-  `rootfs.rs:2313`, `:2499`.
+  `vfs/rootfs.rs:2312` (`readdir`) and `:2338` (`readdir_bounded`). The rmdir
+  emptiness check is `vfs/rootfs.rs:2499`.
 
 ### Private-file grants and `PrivateFileVenue`
 
@@ -154,7 +166,7 @@ Call chain from `carrick run`:
 - The provider trait is at
   `crates/carrick-kernel/src/dispatch/mem/el1_reservations/provider.rs:121`
   and `el1_reservations/carrier.rs:41`. The implementations are
-  `mm_authority.rs:1535`,
+  `crates/carrick-kernel/src/dispatch/mm_authority.rs:1535`,
   `crates/carrick-runtime/src/vcpu_loop/thread_lifecycle.rs:49` and
   `crates/carrick-aarch64/src/persistent.rs:322`.
 - `PrivateFileMapEntry` and `PrivateFileBacking { Description, LoadedImage }`
@@ -256,19 +268,19 @@ which uses the per-run copy, recorded in the PR.
 | Copy-up on open-for-write and append | Write lands, content `13.8\ncow\n`, `st_ino` and `st_dev` unchanged | Same. Copy-up at the write-mode open. |
 | Copy-up on chmod, chown, truncate, utimensat, setxattr | All succeed. Mode `100600`, owner `1:2`, exact nanosecond times, `user.*` xattr readable, `st_ino` unchanged. | Same. A metadata change copies data plus metadata; the guest mode and owner stay in the `user.carrick.*` xattrs as today. |
 | A read-only descriptor opened **before** copy-up | `fstat` identity unchanged, and reads return the **new** bytes (6.12 overlayfs stacks file operations on the real file) | Match. At copy-up the table re-targets every open description of that lower identity, under the description's own lock, to the upper host fd, keeping each offset. Descriptions are Carrick-owned (`OpenDescription`), so this is an in-zone edit with no host-side trick. |
-| `mmap` of a lower file, then a write through another fd | `MAP_SHARED` and `MAP_PRIVATE` views both keep the **lower** bytes; a path read sees the new bytes | Match. A mapping stays bound to its lower source (`backing.rs:745-750`); copy-up never re-targets a mapping. |
+| `mmap` of a lower file, then a write through another fd | `MAP_SHARED` and `MAP_PRIVATE` views both keep the **lower** bytes; a path read sees the new bytes | Match. A mapping stays bound to the description it was made from, and copy-up never re-targets a mapping. On Linux hosts the lower fd backs the alias directly (`host_fd_can_back_shared_alias`, `backing.rs:759`); on Darwin/HVF the snapshot path (`backing.rs:745-751`) gives the same answer for a lower that cannot change. The x86 layered experiment already matches this row. |
 | Unlink a lower file | `ENOENT` afterwards; recreating it gives a new inode with size 0 | Same: a sidecar whiteout, cleared by the create. |
 | rmdir a lower directory, then mkdir | rmdir succeeds after the children are unlinked; the new directory lists empty (opaque) | Same: whiteout, then an opaque marker on the new upper directory. |
 | rmdir a non-empty lower directory | `ENOTEMPTY` (39) | Same. The emptiness check counts merged entries minus whiteouts. |
 | Rename a lower **file** (same directory, across directories, over a lower file) | Succeeds; `st_ino` and size unchanged; the source is `ENOENT` | Same: copy-up into the target, whiteout at the source, and the target name keeps the guest inode. |
-| Rename a lower **directory** | **`EXDEV` (18)**; the source tree is untouched (overlay2 has no `redirect_dir`) | **Proposed: match Docker (`EXDEV`).** `mv`, Go's `os.Rename` callers, Python `shutil.move` and npm all fall back to copy and delete on `EXDEV`. The alternative is a recursive copy-up and rename, which Docker does not do and which costs O(tree). **Escalated on #3573** as a guest-visible fork. Renaming an upper directory is `0`. |
+| Rename a lower **directory** | **`EXDEV` (18)**; the source child still resolves (`rename_lower_dir_source_child_stat_errno=0`). This depends on the kernel: overlay `redirect_dir` is off on this host and by default | **Proposed: match Docker (`EXDEV`).** `mv`, Go's `os.Rename` callers, Python `shutil.move` and npm all fall back to copy and delete on `EXDEV`. The alternative is a recursive copy-up and rename, which Docker does not do and which costs O(tree). **Escalated on #3573** as a guest-visible fork. Renaming an upper directory is `0`. |
 | Hard link to a lower file | Succeeds; `nlink` 2 on both names; same `st_ino`, equal to the original lower inode; writes through the link show through the source | Same: copy-up the source, then a host `linkat` inside the upper, keeping the guest inode. |
 | `st_dev` | One value for `/`, lower files and copied-up files | Already a constant (`stat.rs:208`). Keep it. |
 | `st_ino` across copy-up | Stable (all layers on one fs, so overlay reports the lower inode) | Match; see the next section. |
 | Directory `nlink` | 2 before; **1** once the directory is merged (after a mkdir in it) | Match: report 1 for a directory present in both layers, as overlayfs does. `find` treats 1 as "unknown" and is correct either way. Low risk; a contract row. |
-| readdir merge | Union of upper and lower, minus whiteouts, with correct `d_type`; no order is guaranteed | Same (`rootfs.rs:2313`). The probe sorts. Order is not pinned: Linux overlayfs order is cache-dependent, and nothing in Go, Python or Node depends on it. |
+| readdir merge | Union of upper and lower, minus whiteouts, with correct `d_type`; no order is guaranteed | Same (`vfs/rootfs.rs:2312`). The probe sorts. Order is not pinned: Linux overlayfs order is cache-dependent, and nothing in Go, Python or Node depends on it. |
 | `O_TMPFILE` in a lower directory and in `/tmp` | Works in both (overlayfs on kernel 6.6 and later) | Same: anonymous fd in the upper (`open_anon_fd`); `linkat` materializes it in the upper. |
-| `statfs` | `f_type` `0x794c7630` (overlay); free blocks and inodes from the upper filesystem | Same. Free space comes from the scratch volume, as Docker reports the upper. |
+| `statfs` | `f_type` `0x794c7630` (overlay); free blocks and inodes from the upper filesystem | `f_type` already matches. **Gap:** `FsIdentity::Overlay::statfs` (`vfs/mod.rs:256-270`) returns constants today (1,048,576 blocks, half free). Phase 2 reports the scratch volume's real free blocks and inodes, as Docker reports the upper's. |
 | setxattr namespace | `user.*` allowed | Same. `user.carrick.*` stays reserved and hidden, as today. |
 
 ## Keeping `st_ino` and `st_dev` stable
@@ -369,7 +381,7 @@ publish, which is ordinary read-versus-write ordering.
 
 | Host | Lower | Copy-up primitive | Whiteout and metadata storage | Notes |
 |---|---|---|---|---|
-| macOS (APFS) | cache dir on the scratch volume | `clonefile` (O(1)) | sidecar whiteouts and `user.carrick.*` xattrs | Default today; behaviour unchanged apart from the gap fixes |
+| macOS (APFS) | cache dir on the scratch volume | `clonefile` (O(1)) | sidecar whiteouts and `user.carrick.*` xattrs | Default today. The same gap fixes apply, and macOS needs its own run of the probe (#3577 may already be live there). |
 | Linux ext4 | same | `copy_file_range` (in-kernel copy, O(size) for the first-written file only) | same; ext4 and xfs support `user.*` xattrs | The #3546 host; the 10x startup target |
 | Linux btrfs and xfs (reflink) | same | `FICLONE` (O(1)) | same | |
 | Linux tmpfs scratch | same | `copy_file_range` | `user.*` xattrs need kernel 6.6 or later; earlier kernels already fall back as today | |
@@ -419,7 +431,10 @@ The layer comes in three steps. Each step is one PR, and each is red-first on
 All runs below used the same x86 KVM worker on ext4 without reflink, with
 the image cache warm. Each run held the host `gate` lease and was stamped
 with `CARRICK_RUN_ID`. The release binary was built from main `f2fbd58a2`
-(SHA-256 `200b71c4…37c7`).
+(SHA-256 `200b71c4…37c7`). The experiment and the wall-clock pairs below used a
+second binary: the same source plus the throwaway patch (SHA-256
+`3f90c24e…`). Both arms of each pair ran that binary, selected by
+`CARRICK_FS_CACHED_LOWER=0` or `=1`.
 
 **Baseline (the per-run copy, current main).** A `strace -f -c` of
 `carrick run golang:1.23 go version` printed `go version go1.23.12
@@ -430,10 +445,12 @@ main contributors were:
 |---|---:|
 | `statx` | 93,877 |
 | `openat` | 62,849 |
-| `ioctl` | 42,801 (28,391 of them failed `FICLONE`) |
+| `ioctl` | 42,801 (28,391 errors; most likely the refused `FICLONE` per file) |
 | `chmod` | 34,542 |
 | `unlink` | 29,631 |
 | `copy_file_range` | 28,082 |
+| `close` | 62,838 |
+| `llistxattr` | 32,809 |
 
 This matches #3546's 417,891. A cold run, which also builds the cache entry,
 made 1,299,970. The budget is **at most 41,917** (a cut of more than 10x)
@@ -443,14 +460,16 @@ for the warm run, with the same guest output.
 throwaway local patch, not part of this PR: `cached_lower_enabled` returns
 true for `CARRICK_FS_CACHED_LOWER=1`. The same `strace -f -c` run made
 **17,545 host syscalls**, a 23.9x cut. The remainder is mostly carrier
-`ioctl` (KVM_RUN, 13,586) and `futex`, not filesystem work.
+`ioctl` calls (13,586 in total; the run loop is the likely caller, but this
+breakdown does not separate them). `futex` waits account for most of the time,
+not of the count. Neither is per-file work.
 
 Five interleaved wall-clock pairs on one host:
 
 | Arm | Wall time per run |
 |---|---|
 | Copy | 2.80, 2.85, 2.67, 2.69, 2.80 s |
-| Layered | 0.86, 0.78, 0.64, 0.58, 0.64 s |
+| Layered | 0.86, 0.78 (exit 125, #3249), 0.64, 0.58, 0.64 s |
 
 That **suggests** a 4x faster startup; it is not a quiet-host performance
 claim. Two things follow from it:
@@ -461,14 +480,26 @@ claim. Two things follow from it:
   that mode (`carrick-x86-cached` in the PR):
   - chmod and chown are silently dropped (mode stays `100644`, owner `0:0`);
   - `truncate` of a lower file returns `EROFS` (30);
-  - `utimensat` is dropped;
+  - `utimensat` ignores the requested times, and the file reports roughly the
+    current time;
   - `setxattr` returns `ENOENT` (2);
   - a file recreated over a whiteout is invisible to `stat` and `readdir`;
-  - `st_ino` changes on copy-up, rename and link;
+  - `st_ino` changes on copy-up, rename and link, and a directory's `st_ino`
+    changes once it is merged (`dir_ino_stable=false`);
+  - **a lower-directory rename returns 0 and loses the children under both
+    names** (data loss, #3577);
   - a read-only descriptor opened before copy-up keeps the old bytes.
 
-  Those rows are phase 2's work list. Separately, the faster startup exposed
-  the x86 teardown death tracked in #3249 in 3 of 8 runs.
+  It shares the copy path's `dir_nlink`, rename and `O_TMPFILE` (#3575)
+  differences. Those rows are phase 2's work list. Separately, the faster
+  startup exposed the x86 teardown death tracked in #3249: it hit 3 of 8
+  sequential runs, plus layered pair 2 above.
+
+**What is not probed.** The macOS HVF default (the same layered root) and the
+ARM signed case have not run: this worker has no Mac. The contract's
+signed-embed binding is red today only because of its `status == "blessed"`
+assertion. Row-level divergence is witnessed by the x86 `carrick run` of the
+same probe source (with the `x86_64` musl build), not by that binding.
 
 ## Carrick today (the per-run copy), against the Docker diagnostic
 
@@ -479,7 +510,7 @@ matches all rows except these:
 |---|---|---|---|
 | `whiteout_recreate_new_ino` | true | false | The per-run file is really deleted, and ext4 reuses its inode |
 | `dir_nlink_after_mkdir` | 1 | 3 | A real directory |
-| `rename_lower_dir_errno` | 18 | 0 | A real directory |
+| `rename_lower_dir_errno`, `rename_lower_dir_child_stat_errno`, `rename_lower_dir_source_child_stat_errno` | 18, 2, 0 (`EXDEV`, source intact) | 0, 0, 2 (moved) | A real directory |
 | `tmpfile_*_errno` | 0 | 20 (`ENOTDIR`) | A pre-existing O_TMPFILE gap, follow-up |
 | `mmap_{shared,private}_after_copyup` | lower bytes | new bytes | The write lands in the same host inode |
 

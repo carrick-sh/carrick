@@ -317,6 +317,14 @@ fn row_rename() {
         )
     };
     println!("rename_lower_file_cross_dir_errno={}", rc(r as i64));
+    println!(
+        "rename_lower_file_cross_dir_source_errno={}",
+        stat_errno("/usr/share/base-files/profile.md5sums")
+    );
+    println!(
+        "rename_lower_file_cross_dir_target_bytes={}",
+        read_path("/tmp/profile.md5sums").len()
+    );
     let r = unsafe {
         libc::rename(
             c("/usr/share/doc/base-files").as_ptr(),
@@ -327,6 +335,12 @@ fn row_rename() {
     println!(
         "rename_lower_dir_child_stat_errno={}",
         stat_errno("/usr/share/doc/base-files.moved/copyright")
+    );
+    // Whatever the rename answered, the directory's children must survive
+    // under exactly one of the two names.
+    println!(
+        "rename_lower_dir_source_child_stat_errno={}",
+        stat_errno("/usr/share/doc/base-files/copyright")
     );
     let r = unsafe { libc::mkdir(c("/tmp/upperdir").as_ptr(), 0o755) };
     println!("rename_upper_dir_mkdir_errno={}", rc(r as i64));
