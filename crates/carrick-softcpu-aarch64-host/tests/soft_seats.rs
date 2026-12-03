@@ -304,8 +304,21 @@ fn soft_bare_image_bring_up_does_not_require_el1_carrier_zone() {
         .expect("initial stack")
         .with_el0_trampoline()
         .expect("bare image trampoline");
-    SoftAarch64Vmm::bring_up_with_executor(&image, None, None, TerminatorExecutor)
+    let engine = SoftAarch64Vmm::bring_up_with_executor(&image, None, None, TerminatorExecutor)
         .expect("bare soft carrier bring-up");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+    let result = carrick_softcpu_aarch64_host::drive_single_process_engine(
+        engine,
+        &mut dispatcher,
+        0,
+    );
+    let Err(error) = result else {
+        panic!("zero syscall budget must end the production standalone driver");
+    };
+    assert_eq!(
+        error,
+        "single-process syscall budget (0) exhausted after 0 dispatches"
+    );
 }
 
 fn program_idle_wait(vcpu: &mut impl Aarch64Vcpu, root: u64, cval: u64, ctl: u64) {
