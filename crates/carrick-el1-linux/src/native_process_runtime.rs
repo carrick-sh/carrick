@@ -15934,9 +15934,9 @@ mod tests {
             Ok(true)
         );
         let selected = zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
             .unwrap();
-        assert_eq!(zone.record_ref(selected.record()), timer.record);
+        assert_eq!(zone.record_ref(selected), timer.record);
         let mut entry = runtime
             .enter(source, &task, words(address), &mut service)
             .unwrap();
@@ -16604,9 +16604,9 @@ mod tests {
             );
             drop(entry);
             let selected = zone
-                .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+                .switch_in(slot, &carrick_sched_core::OwedPasses::new())
                 .unwrap();
-            assert_eq!(selected.record(), home);
+            assert_eq!(selected, home);
             let mut entry = runtime
                 .enter(source, &task, words(address), &mut service)
                 .unwrap();
@@ -20360,9 +20360,9 @@ mod tests {
                 Ok(true)
             );
             let selected = zone
-                .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+                .switch_in(slot, &carrick_sched_core::OwedPasses::new())
                 .expect("timer must wake semop");
-            assert_eq!(zone.record_ref(selected.record()), entry.record);
+            assert_eq!(zone.record_ref(selected), entry.record);
             assert!(
                 matches!(entry.resume_pending_wait(), Some(LifecycleOutcome::Returned { result, .. }) if result.raw() == carrick_syscall_abi::LINUX_EAGAIN.guest_retval())
             );
@@ -20418,9 +20418,9 @@ mod tests {
                 .unwrap();
         }
         let selected = zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
             .expect("signal must wake the owned IPC continuation");
-        assert_eq!(zone.record_ref(selected.record()), entry.record);
+        assert_eq!(zone.record_ref(selected), entry.record);
         assert!(
             matches!(entry.resume_pending_wait(), Some(LifecycleOutcome::Returned { result, .. }) if result.raw() == carrick_syscall_abi::LINUX_EINTR.guest_retval())
         );
@@ -20963,9 +20963,9 @@ mod tests {
         assert_eq!(entry.service.committed_children.len(), 1);
         let (committed_task, committed_execution) = entry.service.committed_children[0];
         let switched = zone
-            .switch_in_full(slot, &carrick_sched_core::OwedPasses::new())
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
             .expect("runnable forked child");
-        let child_identity = zone.record(switched.record()).identity();
+        let child_identity = zone.record(switched).identity();
         assert_eq!(committed_task.get(), 102);
         assert_ne!(
             committed_task, committed_execution,

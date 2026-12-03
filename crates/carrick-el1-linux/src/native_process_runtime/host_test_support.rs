@@ -2398,6 +2398,7 @@ impl<C: ProcessContext + 'static> NativeServiceCapacityFixture<C> {
             .zone
             .install_space(fixture.slot, identity.mm)
             .unwrap();
+        let _ = fixture.zone.commit_switch_in(fixture.slot, selected);
         fixture.task.set(
             carrick_el1_abi::El1TaskId::from_linux_tid(identity.tid as i32),
             carrick_core_abi::SnapshotGeneration::from_raw(identity.generation),
@@ -2415,7 +2416,7 @@ impl<C: ProcessContext + 'static> NativeServiceCapacityFixture<C> {
             .publish_lifecycle(identity.lifecycle_page, identity.control_slot);
         // SAFETY: the selected exact record is OnCpu on the fixture's only slot.
         Some((record, address, unsafe {
-            *fixture.zone.record(selected.record()).ctx_mut()
+            *fixture.zone.record(record.id).ctx_mut()
         }))
     }
 }
