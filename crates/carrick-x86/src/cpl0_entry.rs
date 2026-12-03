@@ -3,7 +3,37 @@
 use carrick_guest_arch::{
     CpuId, GuestIsa, NativeAbi, NativeEntrySnapshot, X86Register, X86Registers,
 };
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+/// Per-vCPU timer initialization and fallback rate, with the same ABI as one
+/// atomic word. Safe callers can construct only the uninitialized state.
+///
+/// ```compile_fail,E0599
+/// use carrick_x86::cpl0_entry::CpuBinding;
+/// fn forge_deadline(binding: &CpuBinding) {
+///     binding.apic_timer_hz.store(1, core::sync::atomic::Ordering::Release);
+/// }
+/// ```
+#[repr(transparent)]
+pub struct ApicTimerStateCell(AtomicU64);
+
+impl ApicTimerStateCell {
+    pub const fn uninitialized() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// # Safety
+    /// The caller must own the current vCPU binding. Publishing 1 requires
+    /// CPUID qualification of TSC-deadline; publishing 2 requires completed
+    /// APIC enable; larger values require a measured fallback timer rate.
+    pub unsafe fn publish(&self, state: u64) {
+        self.0.store(state, Ordering::Release);
+    }
+}
 
 /// One xAPIC destination published for an issued scheduler CPU slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -410,7 +440,7 @@ pub struct CpuBinding {
     /// Local timer state: 0 before APIC enable, 1 for qualified TSC-deadline
     /// mode, 2 for enabled xAPIC before rate measurement, otherwise the
     /// measured xAPIC hertz. The binding is new for each vCPU incarnation.
-    pub apic_timer_hz: AtomicU64,
+    pub apic_timer_hz: ApicTimerStateCell,
     /// Coalesced native interrupt reasons awaiting the shared scheduler.
     /// The IRQ entry publishes here before completing the xAPIC ISR.
     pub pending_irqs: AtomicU32,

@@ -9474,7 +9474,7 @@ fn bootstrap_cpu_binding(index: usize, scheduler_witness: u64) -> CpuBinding {
         cpu_slot: index as u32,
         tsc_hz: AtomicU64::new(0),
         wake_routes_address: METADATA_VA + ROUTES_OFFSET,
-        apic_timer_hz: AtomicU64::new(0),
+        apic_timer_hz: carrick_x86::cpl0_entry::ApicTimerStateCell::uninitialized(),
         pending_irqs: AtomicU32::new(0),
         shootdown_table_address: METADATA_VA + SHOOTDOWN_OFFSET,
         fault_active: AtomicU64::new(0),

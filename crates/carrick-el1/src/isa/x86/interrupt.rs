@@ -1222,7 +1222,7 @@ impl InterruptBackend for X86Backend {
         // a timer-intensive guest pay three needless VM exits per arm.
         const TSC_DEADLINE: u64 = 1;
         const APIC_UNCALIBRATED: u64 = 2;
-        let mut apic_state = binding.apic_timer_hz.load(Ordering::Acquire);
+        let mut apic_state = binding.apic_timer_hz.load();
         if apic_state == 0 {
             let tsc_deadline = has_tsc_deadline();
             // SAFETY: this exact CPL0 CPU has its xAPIC mapped by bootstrap.
@@ -1235,7 +1235,9 @@ impl InterruptBackend for X86Backend {
             } else {
                 APIC_UNCALIBRATED
             };
-            binding.apic_timer_hz.store(apic_state, Ordering::Release);
+            // SAFETY: this vCPU's CPUID was read and its APIC was enabled
+            // before the qualified mode is published to the binding.
+            unsafe { binding.apic_timer_hz.publish(apic_state) };
         }
         if apic_state == TSC_DEADLINE {
             // SAFETY: CPUID qualified IA32_TSC_DEADLINE; the argument uses
@@ -1250,7 +1252,9 @@ impl InterruptBackend for X86Backend {
                 apic_hz = unsafe { interrupts::hardware::measure_timer_rate(tsc_hz) }
                     .filter(|rate| *rate > APIC_UNCALIBRATED)
                     .ok_or(ArchError::Unbound)?;
-                binding.apic_timer_hz.store(apic_hz, Ordering::Release);
+                // SAFETY: the rate was measured on this exact vCPU and is
+                // larger than the reserved initialization states.
+                unsafe { binding.apic_timer_hz.publish(apic_hz) };
             }
             let ticks = deadline
                 .map(|d| {
