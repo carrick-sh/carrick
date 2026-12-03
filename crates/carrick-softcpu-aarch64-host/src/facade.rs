@@ -123,8 +123,11 @@ pub fn soft_carrier_capabilities()
         host_file_venue: HostFileVenue::Refused,
         owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
         ring_records: RingRecords::Unrouted,
-        shared_futex_location: SharedFutexLocation::Host,
-        fork_ram_strategy: ForkRamStrategy::EagerCopy,
+        // The soft stage-2 serves shared futex words directly
+        // (`shared_futex_location` below) and its windows fork by COW
+        // (`fork_ram_strategy` below): the record names the same answers.
+        shared_futex_location: SharedFutexLocation::Direct,
+        fork_ram_strategy: ForkRamStrategy::Cow,
         owner_copy_reach: OwnerCopyReach::PortalAdmitted,
     }))
 }
@@ -1986,12 +1989,6 @@ impl CarrierReservationAccess for SoftRetainedMetadata {
     /// The soft carrier publishes no guest COW grants (#3061).
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
         None
-    }
-
-    /// The soft carrier serves no owner file grant yet (#1236 step 1b), so
-    /// its delegated root's private file rows stay host-owned.
-    fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
-        carrick_guest_mem::PrivateFileVenue::HostEager
     }
 }
 

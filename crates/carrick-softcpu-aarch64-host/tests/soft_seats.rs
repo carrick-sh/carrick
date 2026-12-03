@@ -2052,9 +2052,14 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
         assert_eq!(capabilities.ring_records(), RingRecords::Unrouted);
         assert_eq!(
             capabilities.shared_futex_location(),
-            SharedFutexLocation::Host
+            SharedFutexLocation::Direct
         );
-        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::EagerCopy);
+        assert_eq!(capabilities.fork_ram_strategy(), ForkRamStrategy::Cow);
+        // The record and the backend's live answer must not drift.
+        assert_eq!(
+            engine.backend().fork_ram_strategy(),
+            capabilities.fork_ram_strategy()
+        );
         assert_eq!(
             capabilities.owner_copy_reach(),
             OwnerCopyReach::PortalAdmitted
