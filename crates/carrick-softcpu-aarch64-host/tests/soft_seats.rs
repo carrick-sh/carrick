@@ -292,6 +292,7 @@ where
 
 #[test]
 fn soft_bare_image_bring_up_does_not_require_el1_carrier_zone() {
+    let _carrier_lock = lock_soft_carrier_test();
     let image = AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
         .expect("load the bare witness ELF")
         .with_vdso_auxv(false)
@@ -2086,6 +2087,32 @@ fn standalone_soft_driver_reads_its_own_stamped_zone() {
     assert_eq!(
         error,
         "single-process syscall budget (0) exhausted after 0 dispatches"
+    );
+}
+
+#[test]
+fn standalone_soft_driver_refuses_a_mapped_zone_without_stamp() {
+    use carrick_hal::GuestVmBackend as _;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    engine
+        .backend()
+        .write_gpa(
+            carrick_el1_abi::EL1_ZONE_BASE
+                + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64,
+            &[0u8; 24],
+        )
+        .expect("clear the mapped zone's carrier record");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+    let result =
+        carrick_softcpu_aarch64_host::drive_single_process_engine(engine, &mut dispatcher, 0);
+    let Err(error) = result else {
+        panic!("a mapped zone without a stamp must be refused before dispatch");
+    };
+    assert_eq!(
+        error,
+        "soft carrier capabilities missing before syscall dispatch"
     );
 }
 
