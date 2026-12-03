@@ -414,12 +414,78 @@ The layer comes in three steps. Each step is one PR, and each is red-first on
    detached containers keep their stable scratch as the upper, and bind the
    same cache entry as the lower.
 
-## Startup-cost baseline
+## Startup-cost baseline and what the existing layer already buys
 
-See "Startup-cost witness" in the PR, which records the command, the binary
-SHA-256 and the full `strace -f -c` table. The layer must cut the total host
-syscall count for `golang:1.23 go version` by more than 10x from this baseline
-on a non-reflink ext4 host, with the guest output unchanged.
+All runs below used the same x86 KVM worker on ext4 without reflink, with
+the image cache warm. Each run held the host `gate` lease and was stamped
+with `CARRICK_RUN_ID`. The release binary was built from main `f2fbd58a2`
+(SHA-256 `200b71c4…37c7`).
+
+**Baseline (the per-run copy, current main).** A `strace -f -c` of
+`carrick run golang:1.23 go version` printed `go version go1.23.12
+linux/amd64` and exited 0. It made **419,174 host syscalls** in total. The
+main contributors were:
+
+| Syscall | Calls |
+|---|---:|
+| `statx` | 93,877 |
+| `openat` | 62,849 |
+| `ioctl` | 42,801 (28,391 of them failed `FICLONE`) |
+| `chmod` | 34,542 |
+| `unlink` | 29,631 |
+| `copy_file_range` | 28,082 |
+
+This matches #3546's 417,891. A cold run, which also builds the cache entry,
+made 1,299,970. The budget is **at most 41,917** (a cut of more than 10x)
+for the warm run, with the same guest output.
+
+**Experiment: the existing layered root, enabled on Linux.** This was a
+throwaway local patch, not part of this PR: `cached_lower_enabled` returns
+true for `CARRICK_FS_CACHED_LOWER=1`. The same `strace -f -c` run made
+**17,545 host syscalls**, a 23.9x cut. The remainder is mostly carrier
+`ioctl` (KVM_RUN, 13,586) and `futex`, not filesystem work.
+
+Five interleaved wall-clock pairs on one host:
+
+| Arm | Wall time per run |
+|---|---|
+| Copy | 2.80, 2.85, 2.67, 2.69, 2.80 s |
+| Layered | 0.86, 0.78, 0.64, 0.58, 0.64 s |
+
+That **suggests** a 4x faster startup; it is not a quiet-host performance
+claim. Two things follow from it:
+
+- The mechanism the owner chose already exists, and it meets the syscall
+  budget with no new layer.
+- It is not yet correct on Linux. The contract probe found these failures in
+  that mode (`carrick-x86-cached` in the PR):
+  - chmod and chown are silently dropped (mode stays `100644`, owner `0:0`);
+  - `truncate` of a lower file returns `EROFS` (30);
+  - `utimensat` is dropped;
+  - `setxattr` returns `ENOENT` (2);
+  - a file recreated over a whiteout is invisible to `stat` and `readdir`;
+  - `st_ino` changes on copy-up, rename and link;
+  - a read-only descriptor opened before copy-up keeps the old bytes.
+
+  Those rows are phase 2's work list. Separately, the faster startup exposed
+  the x86 teardown death tracked in #3249 in 3 of 8 runs.
+
+## Carrick today (the per-run copy), against the Docker diagnostic
+
+The same probe source ran through production `carrick run` on x86 KVM. It
+matches all rows except these:
+
+| Row | Docker overlay2 | Carrick today | Why |
+|---|---|---|---|
+| `whiteout_recreate_new_ino` | true | false | The per-run file is really deleted, and ext4 reuses its inode |
+| `dir_nlink_after_mkdir` | 1 | 3 | A real directory |
+| `rename_lower_dir_errno` | 18 | 0 | A real directory |
+| `tmpfile_*_errno` | 0 | 20 (`ENOTDIR`) | A pre-existing O_TMPFILE gap, follow-up |
+| `mmap_{shared,private}_after_copyup` | lower bytes | new bytes | The write lands in the same host inode |
+
+The per-run copy already matches Docker for copy-up on write and metadata,
+whiteouts, opaque directories, the readdir merge, file renames, hard links,
+inode and device stability, and `statfs`. Phase 2 must keep all of those.
 
 ## Open questions for the director and owner
 
