@@ -1351,6 +1351,10 @@ where
             CarrierVmDestroyError::NoLiveGeneration => TrapError::Hypervisor(format!(
                 "{context}: carrier VM custody has no live generation"
             )),
+            CarrierVmDestroyError::DestroyInFlight(generation) => TrapError::Hypervisor(format!(
+                "{context}: carrier VM custody is destroying generation {generation:?} \
+                 with no parked custody"
+            )),
             CarrierVmDestroyError::NoExactCreating(generation) => TrapError::Hypervisor(format!(
                 "{context}: carrier VM custody has no exact Creating generation {generation:?}"
             )),

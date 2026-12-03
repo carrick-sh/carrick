@@ -363,6 +363,36 @@ struct ParkedRelease<R> {
     released: R,
 }
 
+/// How many parked released custodies a dropped ledger leaked.
+static LEAKED_PARKED_RELEASES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// How many ledgers were dropped with a refused destroy's released custody
+/// still parked. Each leaked that custody rather than free it (see the
+/// ledger's `Drop`). Process-wide and monotonic, for diagnostics.
+pub fn leaked_parked_releases() -> u64 {
+    LEAKED_PARKED_RELEASES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// A ledger dropped while a refused destroy's released custody is parked
+/// never frees that custody: the carrier's physical proof
+/// ([`CarrierVmHandle::settle_physical_grants`]) has not succeeded, so the
+/// backing it owns (HVF's fork-stock arenas) may still be reachable by the
+/// destroyed VM's grants. Leaking it is safe; freeing it early is not. The
+/// leak is counted in [`leaked_parked_releases`].
+impl<B: CarrierCustodyBrand> Drop for CarrierVmLedger<B> {
+    fn drop(&mut self) {
+        if let Some(ParkedRelease {
+            generation: _,
+            released,
+        }) = self.parked.get_mut().take()
+        {
+            core::mem::forget(released);
+            LEAKED_PARKED_RELEASES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl<B: CarrierCustodyBrand> core::fmt::Debug for CarrierVmLedger<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CarrierVmLedger")
@@ -750,6 +780,40 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     /// Whether the released custody of a refused destroy commit is parked.
     pub fn has_parked_release(&self) -> bool {
         self.parked.lock().is_some()
+    }
+
+    /// The one entry of a Live-target destroy, a match on the lifecycle
+    /// under one lock: `Live` begins (`Live → Destroying`); `Destroying`
+    /// with its own parked custody takes that custody back for the retried
+    /// commit (re-terminalizing the generation's records); `Vacant` has
+    /// nothing left to destroy. Anything else is refused.
+    fn enter_live_destroy(&self) -> Result<LiveDestroyEntry<B::Released>, CarrierVmDestroyError> {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            CarrierVmLifecycle::Live(generation) => {
+                state.lifecycle = CarrierVmLifecycle::Destroying(generation);
+                Ok(LiveDestroyEntry::Begin(generation))
+            }
+            CarrierVmLifecycle::Destroying(generation) => {
+                let mut parked = self.parked.lock();
+                match parked.take() {
+                    Some(held) if held.generation == generation => {
+                        state.terminalize_generation(generation);
+                        Ok(LiveDestroyEntry::RetryParked(generation, held.released))
+                    }
+                    Some(held) => {
+                        *parked = Some(held);
+                        Err(CarrierVmDestroyError::Transition {
+                            transition: "resume_parked",
+                            error: CarrierVmCustodyError::StaleGeneration,
+                        })
+                    }
+                    None => Err(CarrierVmDestroyError::DestroyInFlight(generation)),
+                }
+            }
+            CarrierVmLifecycle::Vacant => Ok(LiveDestroyEntry::Vacant),
+            CarrierVmLifecycle::Creating(_) => Err(CarrierVmDestroyError::NoLiveGeneration),
+        }
     }
 
     /// The Live generation, if any.
@@ -1264,12 +1328,23 @@ pub fn commit_destroy<V: CarrierVmHandle>(
     vm: &V,
     generation: CarrierVmGeneration,
 ) -> Result<(), CarrierVmCustodyError> {
+    let resumed = vm.ledger(seal).resume_parked(generation)?;
+    commit_resumed(seal, vm, generation, resumed)
+}
+
+/// [`commit_destroy`] of `Destroying(generation)` once its parked custody,
+/// if any, was taken back (`resumed`): it releases only when nothing was.
+fn commit_resumed<V: CarrierVmHandle>(
+    seal: &<V::Brand as CarrierCustodyBrand>::Seal,
+    vm: &V,
+    generation: CarrierVmGeneration,
+    resumed: Option<<V::Brand as CarrierCustodyBrand>::Released>,
+) -> Result<(), CarrierVmCustodyError> {
     let ledger = vm.ledger(seal);
-    CarrierVmLedger::<V::Brand>::destroying_check(ledger.lock(seal).lifecycle(), generation)?;
     // Join physical callbacks before publishing Vacant: a successor VM
     // must never race an old callback through the process-global ABI view.
     vm.join_physical_callbacks(seal);
-    let released = match ledger.resume_parked(generation)? {
+    let released = match resumed {
         Some(released) => released,
         None => DestroyingLedger::scope(ledger, generation, |destroying| {
             vm.release_destroyed(seal, destroying)
@@ -1300,11 +1375,25 @@ pub enum CarrierVmDestroyTarget {
     Creating(CarrierVmGeneration),
 }
 
+/// Where a Live-target [`destroy_vm_with_custody`] enters, by lifecycle.
+enum LiveDestroyEntry<R> {
+    /// `Live(generation)` became `Destroying(generation)`: destroy the VM.
+    Begin(CarrierVmGeneration),
+    /// The VM of `Destroying(generation)` is already destroyed and a refused
+    /// commit parked its released custody, taken back here: retry the commit.
+    RetryParked(CarrierVmGeneration, R),
+    /// No VM and no custody left: the destroy is done.
+    Vacant,
+}
+
 /// Why a [`destroy_vm_with_custody`] failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarrierVmDestroyError {
-    /// No Live generation to destroy.
+    /// The ledger is Creating: no Live generation to destroy.
     NoLiveGeneration,
+    /// The ledger is Destroying this generation with no parked custody:
+    /// another destroy of it has not finished.
+    DestroyInFlight(CarrierVmGeneration),
     /// The ledger is not Creating at the named generation.
     NoExactCreating(CarrierVmGeneration),
     /// A ledger transition was refused.
@@ -1325,7 +1414,10 @@ pub enum CarrierVmDestroyError {
 
 /// Destroy the carrier's VM under custody. A Live target goes
 /// `Live → Destroying`, runs the raw destroy, and commits
-/// ([`commit_destroy`]) or restores `Live` on failure. A Creating target
+/// ([`commit_destroy`]) or restores `Live` on failure. A Live target that
+/// finds `Destroying` with its refused commit's parked custody retries that
+/// commit (the VM is already destroyed), and one that finds `Vacant` is
+/// done. A Creating target
 /// keeps its exact Creating custody on failure and, on success,
 /// terminalizes the generation's records and returns to Vacant.
 pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
@@ -1338,16 +1430,19 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
         move |error| CarrierVmDestroyError::Transition { transition, error }
     };
     let generation = match target {
-        CarrierVmDestroyTarget::Live => {
-            let generation = ledger
-                .live_generation()
-                .ok_or(CarrierVmDestroyError::NoLiveGeneration)?;
-            ledger
-                .begin_destroy(seal, generation)
-                .map_err(transition("begin_destroy"))?;
-            vm.destroy_begun(seal);
-            generation
-        }
+        CarrierVmDestroyTarget::Live => match ledger.enter_live_destroy()? {
+            LiveDestroyEntry::Begin(generation) => {
+                vm.destroy_begun(seal);
+                generation
+            }
+            LiveDestroyEntry::RetryParked(generation, released) => {
+                commit_resumed(seal, vm, generation, Some(released))
+                    .map_err(transition("commit_destroy"))?;
+                vm.vm_released(seal);
+                return Ok(());
+            }
+            LiveDestroyEntry::Vacant => return Ok(()),
+        },
         CarrierVmDestroyTarget::Creating(generation) => {
             if ledger.creating_generation() != Some(generation) {
                 return Err(CarrierVmDestroyError::NoExactCreating(generation));
