@@ -1478,6 +1478,11 @@ fn stale_root(slot: SlotId, mm: u64, live: u64, expected: u64) -> ! {
 #[derive(Clone, Debug)]
 pub struct FakeCpu {
     pub after_wait_enqueue: Option<fn()>,
+    /// Host-test rendezvous at the next `set_translation` (once): a switch-in
+    /// moves to the maintenance root right before its install, so a test
+    /// can pause the incoming space between the placement hint and the
+    /// install (#3519).
+    pub on_set_translation: Option<fn(u64)>,
     pub resume_once: Option<ResumeAction>,
     pub host_work_once: Option<carrick_el1_abi::Action>,
     pub host_work_boundaries: std::vec::Vec<RecordId>,
@@ -1512,6 +1517,7 @@ impl Default for FakeCpu {
     fn default() -> Self {
         Self {
             after_wait_enqueue: None,
+            on_set_translation: None,
             resume_once: None,
             host_work_once: None,
             host_work_boundaries: std::vec::Vec::new(),
@@ -1608,6 +1614,9 @@ impl ThreadCpu for FakeCpu {
     fn set_translation(&mut self, ttbr0: u64, ttbr1: u64) {
         self.ttbr = (ttbr0, ttbr1);
         self.translations.push((ttbr0, ttbr1));
+        if let Some(hook) = self.on_set_translation.take() {
+            hook(ttbr0);
+        }
     }
 
     /// A stand-in that never installed a root reports none.
