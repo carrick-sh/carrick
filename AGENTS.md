@@ -41,9 +41,9 @@ tools truncate long files, and an unread rule doesn't bind. Depth lives in
    commit on its test with `&&`.
 10. **Base on GitHub main** (`https://github.com/carrick-sh/carrick`), never a
     host mirror. Commit after each step: red witness, fix, proof.
-11. **Flaky is a defect.** A verdict that changes between runs, or with load,
-    gets a `flaky` issue with the run ids. Never retry until green, and never
-    add it to `known_gaps`.
+11. **Flaky is a defect; a load-sensitive one is architectural:** a missing
+    ordering, ownership or wake edge. Fix the structure, never with a wait,
+    sleep, retry or timeout. File `flaky` with run ids; never add to `known_gaps`.
 12. **Never shut down cloudmac;** it is shared with CI.
 
 ## What Carrick is
