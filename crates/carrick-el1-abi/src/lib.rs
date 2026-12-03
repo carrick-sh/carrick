@@ -1074,7 +1074,9 @@ pub fn check_image_abi(image: &[u8]) -> Result<ImageHeader, ImageAbiError> {
 /// size, alignment and field offsets, and the region layout. Computed at
 /// compile time; the EL1 image embeds its copy and the host refuses an image
 /// whose copy differs.
-pub const EL1_ABI_LAYOUT_HASH: u64 = {
+pub const EL1_ABI_LAYOUT_HASH: u64 = image_layout_hash(ipc::IPC_LAYOUT_HASH);
+
+const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
     let facts: &[u64] = &[
         // Keep the ARM EL1 layout hash stable across x86-only boot-header bumps (was X86_INITIAL_BOOT_VERSION = 8).
         8,
@@ -1153,7 +1155,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         EL1_IPC_POOL_BASE,
         EL1_IPC_POOL_SPAN,
         EL1_IPC_TABLE_MAP_OFFSET,
-        ipc::IPC_LAYOUT_HASH,
+        ipc_layout_hash,
         core::mem::size_of::<ipc_tables::IpcTableMap>() as u64,
         ipc_tables::RETIREMENT_OWNER_OFFSET,
         ipc_tables::RETIREMENT_PROTOCOL_VERSION,
@@ -1339,7 +1341,7 @@ pub const EL1_ABI_LAYOUT_HASH: u64 = {
         &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         &EL1_ABI_BOUNDARY_FACTS,
     ])
-};
+}
 
 #[cfg(not(feature = "loom"))]
 const _: () = {
@@ -6568,6 +6570,21 @@ mod tests {
         image[24..32].copy_from_slice(&60u64.to_le_bytes());
         image[4..8].copy_from_slice(&IMAGE_VERSION.to_le_bytes());
         assert_eq!(check_image_abi(&image), Err(ImageAbiError::HashOutOfBounds));
+    }
+
+    #[test]
+    fn image_with_size_only_epoll_item_fingerprint_is_refused() {
+        let old_hash = image_layout_hash(ipc::IPC_LAYOUT_HASH_WITHOUT_EPOLL_FIELDS);
+        let mut image = [0u8; 64];
+        image[0..4].copy_from_slice(&IMAGE_MAGIC);
+        image[4..8].copy_from_slice(&IMAGE_VERSION.to_le_bytes());
+        image[24..32].copy_from_slice(&40u64.to_le_bytes());
+        image[40..48].copy_from_slice(&old_hash.to_le_bytes());
+        assert!(matches!(
+            check_image_abi(&image),
+            Err(ImageAbiError::LayoutMismatch { expected, found })
+                if expected == EL1_ABI_LAYOUT_HASH && found == old_hash
+        ));
     }
 
     #[test]

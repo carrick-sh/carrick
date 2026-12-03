@@ -777,35 +777,22 @@ const LAYOUT_FACTS: &[u64] = &[
     FILE_LOCKS_PRESENT,
 ];
 
-/// FNV-1a over `LAYOUT_FACTS` and the fd core's layout facts. Written into
-/// the header by the initializing venue; an attach compiled with a different
-/// layout fails closed.
-pub const IPC_LAYOUT_HASH: u64 = {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    let locks = LAYOUT_FACTS.len() + fd::LAYOUT_FACTS.len() + vectors::VECTOR_LAYOUT.len();
-    let n = locks + fd::record_lock::LAYOUT_FACTS.len();
-    while i < n {
-        let mut word = if i < LAYOUT_FACTS.len() {
-            LAYOUT_FACTS[i]
-        } else if i < LAYOUT_FACTS.len() + fd::LAYOUT_FACTS.len() {
-            fd::LAYOUT_FACTS[i - LAYOUT_FACTS.len()]
-        } else if i < locks {
-            vectors::VECTOR_LAYOUT[i - LAYOUT_FACTS.len() - fd::LAYOUT_FACTS.len()]
-        } else {
-            fd::record_lock::LAYOUT_FACTS[i - locks]
-        };
-        let mut b = 0;
-        while b < 8 {
-            hash ^= word & 0xff;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            word >>= 8;
-            b += 1;
-        }
-        i += 1;
-    }
-    hash
-};
+/// Fingerprint written into the IPC header by the initializing venue. An
+/// attach compiled with a different shared layout fails closed.
+pub const IPC_LAYOUT_HASH: u64 = ipc_layout_hash(&[]);
+
+const fn ipc_layout_hash(epoll_item_facts: &[u64]) -> u64 {
+    crate::hash_layout_facts(&[
+        LAYOUT_FACTS,
+        &fd::LAYOUT_FACTS,
+        vectors::VECTOR_LAYOUT,
+        &fd::record_lock::LAYOUT_FACTS,
+        epoll_item_facts,
+    ])
+}
+
+#[cfg(test)]
+pub(crate) const IPC_LAYOUT_HASH_WITHOUT_EPOLL_FIELDS: u64 = ipc_layout_hash(&[]);
 
 // ------------------------------------------------------------ continuation
 
