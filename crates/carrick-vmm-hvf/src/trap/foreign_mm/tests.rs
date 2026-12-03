@@ -14615,6 +14615,10 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
 
     let pool = carrick_el1_abi::CowGrantPool::new();
     assert!(matches!(
+        context.refill_transfer_cow(None),
+        Err(TrapError::Hypervisor(ref message)) if message.contains("row 7 admission")
+    ));
+    assert!(matches!(
         context.refill_transfer_cow_in(&pool, None),
         Err(TrapError::Hypervisor(ref message)) if message.contains("row 7 admission")
     ));
