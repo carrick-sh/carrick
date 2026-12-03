@@ -836,6 +836,15 @@ fn fork_rounds_beyond_stock(flags: &[&str]) {
     }
 }
 
+/// #3543: a process that left its group by setsid(2) or setpgid(2) forks
+/// and reaps a grandchild. Its new group and session must be in the shared
+/// registry: a birth admission refused `IdentityMissing` was rerun as
+/// "not now" forever, so main never finished this run.
+#[test]
+fn mounted_static_x86_fork_after_setsid_and_setpgid_matches_native() {
+    compare_mounted_assembly_with_native("x86_setsid_fork.S", b"S\n");
+}
+
 #[test]
 fn mounted_static_x86_getpid_matches_guest_gettid() {
     compare_mounted_assembly_with_native("x86_dispatch_getpid.S", b"D\n");

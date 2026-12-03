@@ -1899,3 +1899,87 @@ fn pending_reparented_child_charges_adopter_once_and_never_departed_parent() {
     ));
     assert_eq!(owner.task(root).unwrap().children_rusage(), charged);
 }
+
+/// #3543: setsid(2) and setpgid(2) move the mover's membership in the
+/// shared registry. Birth admission reads the group and session there, so
+/// before this the mover's every fork was refused `IdentityMissing`.
+#[test]
+fn group_changes_publish_registry_membership_so_the_mover_forks() {
+    let mut owner = owner();
+    let root = key(1, 1);
+    let (leader, joiner) = (key(2, 2), key(3, 3));
+    birth(&mut owner, root, leader, Rc::new(Cell::new(0)));
+    birth(&mut owner, root, joiner, Rc::new(Cell::new(0)));
+    let before = owner.capture_parent(leader).unwrap();
+    owner
+        .change_process_group(leader, ProcessGroupChange::NewSession)
+        .unwrap();
+    owner
+        .change_process_group(joiner, ProcessGroupChange::Lead)
+        .unwrap();
+    let stale_row = task(
+        key(6, 6),
+        Some(leader),
+        Rc::new(Cell::new(0)),
+        1,
+        Rc::new(RefCell::new(Vec::new())),
+    );
+    // The change advanced the revision: a fork that captured the old
+    // identity is refused for a rerun, never published into a dead group.
+    assert!(matches!(
+        owner.admit_child(before, before, &stale_row, BirthAttachment::Parent, None),
+        Err(GuestProcessError::Birth(BirthError::CallerRevision))
+    ));
+    for (mover, grandchild, session) in [
+        (leader, key(4, 4), SessionId::from_leader(leader.id)),
+        (joiner, key(5, 5), SessionId::from_leader(root.id)),
+    ] {
+        let row = owner.task(mover).unwrap();
+        let identity = row.metadata().identity;
+        assert_eq!(
+            identity.process_group,
+            ProcessGroupId::from_leader(mover.id)
+        );
+        assert_eq!(identity.session, session);
+        assert_eq!(
+            row.metadata().namespace_process_group,
+            mover.id.raw() as u32
+        );
+        let snapshot = owner.capture_parent(mover).unwrap();
+        let mut child = task(
+            grandchild,
+            Some(mover),
+            Rc::new(Cell::new(0)),
+            1,
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        child.metadata_mut().identity = identity;
+        owner
+            .admit_child(snapshot, snapshot, &child, BirthAttachment::Parent, None)
+            .unwrap()
+            .publish(child);
+    }
+    // The joiner's grandchild is in the root's session: it may rejoin the
+    // root's group. The leader's is not, and the leader leads its group.
+    assert_eq!(
+        owner.change_process_group(key(5, 5), ProcessGroupChange::Join { namespace_group: 1 }),
+        Ok(())
+    );
+    assert_eq!(
+        owner
+            .task(key(5, 5))
+            .unwrap()
+            .metadata()
+            .identity
+            .process_group,
+        ProcessGroupId::from_leader(root.id)
+    );
+    assert_eq!(
+        owner.change_process_group(key(4, 4), ProcessGroupChange::Join { namespace_group: 1 }),
+        Err(ProcessGroupChangeRefusal::NoSuchGroup)
+    );
+    assert_eq!(
+        owner.change_process_group(leader, ProcessGroupChange::NewSession),
+        Err(ProcessGroupChangeRefusal::InUse)
+    );
+}
