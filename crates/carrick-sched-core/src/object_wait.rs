@@ -1607,7 +1607,8 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     /// refused the install) until this queue's release, without touching
     /// what it resumes with. Unlike every other park, the record's wait is
     /// already over: its operation token, completion flags, deadline,
-    /// handback and result stay exactly as its switch-in found them, and a
+    /// handback and result stay exactly as its switch-in found them (the
+    /// wake `switched` consumed goes back on the record, #3519), and a
     /// wake only queues it again (`ZoneTables::mark_woken`), so its next
     /// switch-in sees the same resume. A host claim treats it as the woken
     /// thread it is (`settle_claimed_handback`), never as an interrupted wait.
@@ -1618,9 +1619,10 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     pub fn park_retained_rechecked(
         &self,
         snapshot: ObjectWaitSnapshot,
-        record: RecordId,
+        switched: crate::SwitchedIn,
         still_blocked: impl FnOnce() -> bool,
     ) -> Result<(), ObjectWaitError> {
+        let record = switched.record;
         if snapshot.key != self.key {
             return Err(ObjectWaitError::Stale);
         }
@@ -1666,10 +1668,12 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
             return Err(ObjectWaitError::Changed);
         }
-        if !self
-            .zone
-            .publish_retained_park(record, self.zone.next_seq(record), observed)
-        {
+        if !self.zone.publish_retained_park(
+            record,
+            self.zone.next_seq(record),
+            observed,
+            switched.consumed,
+        ) {
             return Err(ObjectWaitError::Occupied);
         }
         rollback.armed = false;
@@ -6239,6 +6243,10 @@ mod host_tests {
     }
 
     fn switched_in_expired_operation(zone: &ZoneTables) -> RecordId {
+        switch_in_expired_operation(zone).record
+    }
+
+    fn switch_in_expired_operation(zone: &ZoneTables) -> crate::SwitchedIn {
         let record = park_home_until(zone, 1, 1_000);
         assert_eq!(
             zone.expire_timer(
@@ -6258,20 +6266,20 @@ mod host_tests {
         assert_eq!(switched.result, None);
         // A word no release writes, so an overwritten result is visible.
         zone.record(record).seed_result_for_test(0x66);
-        record
+        switched
     }
 
     fn park_retained(
         zone: &ZoneTables,
         index: u32,
-        record: RecordId,
+        switched: crate::SwitchedIn,
     ) -> Result<(), ObjectWaitError> {
         let guard = zone
             .object_wait(key(index), &SpinForever, &|owned| {
                 let _ = owned.into_parts();
             })
             .unwrap();
-        let parked = guard.park_retained_rechecked(guard.snapshot(), record, || true);
+        let parked = guard.park_retained_rechecked(guard.snapshot(), switched, || true);
         drop(guard);
         if parked.is_ok() {
             zone.clear_current(SLOT);
@@ -6299,11 +6307,12 @@ mod host_tests {
     #[test]
     fn retained_park_resumes_its_settled_wait_after_a_host_release() {
         let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
+        let switched = switch_in_expired_operation(&zone);
+        let record = switched.record;
         let rec = zone.record(record);
         let before = retained_state(rec);
         let deadline = rec.deadline();
-        park_retained(&zone, 2, record).unwrap();
+        park_retained(&zone, 2, switched).unwrap();
         assert!(matches!(rec.claim(), Claim::Parked { .. }));
         assert_eq!(
             zone.timer_deadline(SLOT),
@@ -6335,7 +6344,8 @@ mod host_tests {
     #[test]
     fn retained_park_keeps_a_woken_result_through_an_el1_release() {
         let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
+        let switched = switch_in_expired_operation(&zone);
+        let record = switched.record;
         let rec = zone.record(record);
         // SAFETY: the test owns the switched-in context.
         assert!(unsafe { rec.take_object_operation() }.is_some());
@@ -6343,7 +6353,7 @@ mod host_tests {
             rec.store_owner_wake(Handback::Woken, Some(0x55)),
             crate::OwnerWake::Written
         );
-        park_retained(&zone, 2, record).unwrap();
+        park_retained(&zone, 2, switched).unwrap();
         let guard = zone
             .object_wait(key(2), &SpinForever, &|owned| {
                 let _ = owned.into_parts();
@@ -6373,14 +6383,15 @@ mod host_tests {
         };
         zone.bind_object_wait_with_completion(key(5), &SpinForever, &completion)
             .unwrap();
-        let record = switched_in_expired_operation(&zone);
+        let switched = switch_in_expired_operation(&zone);
+        let record = switched.record;
         let rec = zone.record(record);
         let before = retained_state(rec);
         let guard = zone
             .object_wait_with_completion(key(5), &SpinForever, &completion)
             .unwrap();
         guard
-            .park_retained_rechecked(guard.snapshot(), record, || true)
+            .park_retained_rechecked(guard.snapshot(), switched, || true)
             .unwrap();
         drop(guard);
         zone.clear_current(SLOT);
@@ -6404,7 +6415,8 @@ mod host_tests {
     #[test]
     fn retained_park_host_claim_keeps_the_settled_wait() {
         let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
+        let switched = switch_in_expired_operation(&zone);
+        let record = switched.record;
         let rec = zone.record(record);
         // SAFETY: the test owns the switched-in context.
         assert!(unsafe { rec.take_object_operation() }.is_some());
@@ -6412,7 +6424,7 @@ mod host_tests {
             rec.store_owner_wake(Handback::Woken, None),
             crate::OwnerWake::Written
         );
-        park_retained(&zone, 2, record).unwrap();
+        park_retained(&zone, 2, switched).unwrap();
         assert_eq!(
             zone.claim_for_host(
                 zone.record_ref(record),
@@ -6436,7 +6448,8 @@ mod host_tests {
     #[test]
     fn retained_park_rerun_leaves_the_record_running_unchanged() {
         let zone = fixture(true);
-        let record = switched_in_expired_operation(&zone);
+        let switched = switch_in_expired_operation(&zone);
+        let record = switched.record;
         let rec = zone.record(record);
         let before = retained_state(rec);
         let guard = zone
@@ -6445,7 +6458,7 @@ mod host_tests {
             })
             .unwrap();
         assert_eq!(
-            guard.park_retained_rechecked(guard.snapshot(), record, || false),
+            guard.park_retained_rechecked(guard.snapshot(), switched, || false),
             Err(ObjectWaitError::Changed)
         );
         drop(guard);

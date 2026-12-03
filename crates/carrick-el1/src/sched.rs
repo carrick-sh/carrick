@@ -675,14 +675,14 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         if zone.current_affinity_excludes_cpu(slot) {
             // The frame still belongs to the previous task. Requeue the
             // target's saved context without saving these old registers.
-            self.owing(|passes| zone.unswitch(slot, switched.record, passes));
+            self.owing(|passes| zone.unswitch_refused(slot, switched, passes));
             let mut effects = WakeEffects::default();
             zone.migrate_queued(slot, &mut effects);
             self.send_sgis(&effects);
             return LoadResult::NeedsHost;
         }
         if !self.enter_space(rec.identity().mm, rec.has_native_execution_owner()) {
-            self.owing(|passes| zone.unswitch(slot, switched.record, passes));
+            self.owing(|passes| zone.unswitch_refused(slot, switched, passes));
             return LoadResult::NeedsHost;
         }
         zone.cpu_bind_record(

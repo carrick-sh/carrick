@@ -1097,6 +1097,28 @@ mod record {
             let _ = self.write_owner_wake_raw(previous, None);
         }
 
+        /// Hand back the wake `consumed` took from this record at a
+        /// switch-in that is being undone (#3519): only while the record
+        /// still holds the `Resumed` that consumption left, so a handback
+        /// written since (a cancel, a host request) is never overwritten.
+        /// The `result` word was never cleared, so the next switch-in
+        /// delivers the same result. True when a wake was handed back.
+        pub(super) fn return_consumed_wake(&self, consumed: super::ConsumedWake) -> bool {
+            let Some(raw) = consumed.raw() else {
+                return false;
+            };
+            self.handback.load(Ordering::Acquire) == super::Handback::Resumed as u32
+                && self.write_owner_wake_raw(raw, None) == OwnerWake::Written
+        }
+
+        /// Consume the wake [`Self::return_consumed_wake`] handed back, as
+        /// the switch-in did, when the undo that handed it back failed.
+        pub(super) fn retake_consumed_wake(&self, consumed: super::ConsumedWake) {
+            if consumed.raw().is_some() {
+                let _ = self.write_owner_wake_raw(super::Handback::Resumed as u32, None);
+            }
+        }
+
         #[cfg(all(test, feature = "loom"))]
         pub(super) unsafe fn new_zeroed_for_loom() -> Self {
             Self {
@@ -1324,13 +1346,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
 
     /// The syscall result a selection hands this record, for every
     /// switch-in (`switch_in_full` and a steal): `None` resumes its saved
-    /// context unchanged.
-    fn take_switch_in_result(&self) -> Option<u64> {
+    /// context unchanged. The [`ConsumedWake`] names the wake handback the
+    /// switch-in consumed (#3401), which an undo of this switch-in hands
+    /// back (#3519).
+    fn take_switch_in_result(&self) -> (Option<u64>, ConsumedWake) {
         match self.handback() {
             // A pending native service resumes at its own continuation and
             // owns its result; the owner's wake state waits for the owner.
-            _ if self.service_parked() => None,
-            Some(Handback::Resumed) => None,
+            _ if self.service_parked() => (None, ConsumedWake::NONE),
+            Some(Handback::Resumed) => (None, ConsumedWake::NONE),
             Some(Handback::Signal | Handback::Timeout)
                 if self.is_native_owned()
                     && matches!(
@@ -1341,13 +1365,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
                         )
                     ) =>
             {
-                None
+                (None, ConsumedWake::NONE)
             }
-            Some(Handback::Woken | Handback::Timeout | Handback::Signal) => {
+            Some(kind @ (Handback::Woken | Handback::Timeout | Handback::Signal)) => {
                 let _ = self.store_owner_wake(Handback::Resumed, None);
-                Some(self.result())
+                (Some(self.result()), ConsumedWake::of(kind))
             }
-            _ => Some(self.result()),
+            _ => (Some(self.result()), ConsumedWake::NONE),
         }
     }
 
@@ -2575,6 +2599,39 @@ pub struct SwitchedIn {
     /// the host believes, and keeps the record (`current`) for its next park;
     /// the slot's executor releases it at the next exit.
     pub home: bool,
+    /// The wake handback this switch-in consumed. Only the scheduler reads
+    /// it: an undo of this switch-in ([`ZoneTables::unswitch_refused`],
+    /// [`object_wait::ObjectWaitGuard::park_retained_rechecked`]) hands it
+    /// back, so the record's next switch-in delivers `result` again (#3519).
+    consumed: ConsumedWake,
+}
+
+/// A wake handback a switch-in consumed (#3401): the raw [`Handback`], or 0
+/// when it consumed none. Sealed: built only by the scheduler's switch-ins
+/// and read only by the undos that hand it back (#3519).
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+///
+/// One byte, so [`SwitchedIn`] keeps its size: the EL1 stack budget counts
+/// every frame that carries one.
+pub struct ConsumedWake(u8);
+
+impl ConsumedWake {
+    const NONE: Self = Self(0);
+
+    /// Only a wake kind (`Woken`, `Timeout`, `Signal`) is ever consumed.
+    const fn of(kind: Handback) -> Self {
+        Self(kind as u32 as u8)
+    }
+
+    fn raw(self) -> Option<u32> {
+        (self.0 != 0).then_some(u32::from(self.0))
+    }
 }
 
 /// Who performs a wake.
@@ -4292,11 +4349,28 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// ([`object_wait::ObjectWaitGuard::park_retained_rechecked`]): the
     /// record keeps its handback and deadline, and no timer is armed (its
     /// wait already ended; only the queue's release ends this park).
-    pub(crate) fn publish_retained_park(&self, record: RecordId, seq: u32, from: Claim) -> bool {
+    /// The deferral undoes the switch-in that found its install refused, so
+    /// the wake that switch-in consumed (`consumed`) goes back on the record
+    /// before the park publishes, and its next switch-in delivers it (#3519).
+    pub(crate) fn publish_retained_park(
+        &self,
+        record: RecordId,
+        seq: u32,
+        from: Claim,
+        consumed: ConsumedWake,
+    ) -> bool {
         if !matches!(from, Claim::OnCpu { .. }) {
             return false;
         }
-        self.publish_link_park(record, seq, from, None)
+        let rec = self.record(record);
+        let returned = rec.return_consumed_wake(consumed);
+        if self.publish_link_park(record, seq, from, None) {
+            return true;
+        }
+        if returned {
+            rec.retake_consumed_wake(consumed);
+        }
+        false
     }
 
     /// [`Self::publish_object_park`] for a native service's link-only park
@@ -5613,6 +5687,29 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.unswitch_with(slot, record, &SpinForever, || {}, passes)
     }
 
+    /// EL1: [`Self::unswitch`] for the switch-in `switched` that cannot run
+    /// (its address space refused the install, or the slot's affinity
+    /// excludes it): the switch-in is undone, so the wake it consumed goes
+    /// back on the record with it, and its next switch-in delivers the same
+    /// result (#3519). Returns whether this call published the queued record.
+    pub fn unswitch_refused(
+        &self,
+        slot: SlotId,
+        switched: SwitchedIn,
+        passes: &OwedPasses,
+    ) -> bool {
+        let rec = self.record(switched.record);
+        self.unswitch_with(
+            slot,
+            switched.record,
+            &SpinForever,
+            || {
+                let _ = rec.return_consumed_wake(switched.consumed);
+            },
+            passes,
+        )
+    }
+
     /// [`Self::unswitch`], waiting for the slot lock as `wait` says. False:
     /// `record` was not switched in on `slot` (or the lock was not taken),
     /// and nothing changed.
@@ -5717,11 +5814,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.current.store(record.raw(), Ordering::Release);
         rec.last_slot.store(slot.plus_one(), Ordering::Relaxed);
         self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-        let result = rec.take_switch_in_result();
+        let (result, consumed) = rec.take_switch_in_result();
         Some(SwitchedIn {
             record,
             result,
             home: s.host_record.load(Ordering::Acquire) == record.raw(),
+            consumed,
         })
     }
 
@@ -6902,11 +7000,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             t.current.store(record.raw(), Ordering::Release);
             rec.last_slot.store(thief.plus_one(), Ordering::Relaxed);
             self.counters.el1_switches.fetch_add(1, Ordering::Relaxed);
-            let result = rec.take_switch_in_result();
+            let (result, consumed) = rec.take_switch_in_result();
             return Some(SwitchedIn {
                 record,
                 result,
                 home: false,
+                consumed,
             });
         }
         None
