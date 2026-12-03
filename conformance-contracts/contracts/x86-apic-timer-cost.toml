@@ -13,7 +13,7 @@ rationale = """
 The production scheduler arms the local timer to serve each nanosleep. Its
 per-vCPU APIC enable and CPUID capability are invariant across arms. KVM's
 in-kernel `insn_emulation` count includes xAPIC MMIO; the live three-point
-fixture requires KVM TSC-deadline support and budgets at most twelve
+fixture reports inapplicable without KVM TSC-deadline support and budgets at most twelve
 incremental emulations and sixteen total KVM exits per sleep for timer LVT,
 EOI and scheduler wake work. Repeating APIC enable adds two MMIO writes on
 every arm; repeating CPUID adds independent exits. The fixture runs through
