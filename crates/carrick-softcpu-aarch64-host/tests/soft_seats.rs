@@ -2060,6 +2060,28 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     );
 }
 
+/// A caller of the public standalone driver need not install the process-
+/// global EL1 aperture: its already-brought-up engine owns the stamped zone.
+#[test]
+fn standalone_soft_driver_reads_its_own_stamped_zone() {
+    let _carrier_lock = lock_soft_carrier_test();
+    assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
+    let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+    let result = carrick_softcpu_aarch64_host::drive_single_process_engine(
+        engine,
+        &mut dispatcher,
+        0,
+    );
+    let Err(error) = result else {
+        panic!("a zero syscall budget must end the standalone drive");
+    };
+    assert_eq!(
+        error,
+        "single-process syscall budget (0) exhausted after 0 dispatches"
+    );
+}
+
 #[test]
 fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
     use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
