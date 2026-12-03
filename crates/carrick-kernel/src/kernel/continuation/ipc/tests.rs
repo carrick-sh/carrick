@@ -2061,3 +2061,203 @@ fn el1_ipc_readv_handback_fault_preserves_only_the_secured_prefix() {
         assert_eq!(w.region.descriptor_allocations(), baseline);
     }
 }
+
+/// #3555 / PR #3569 P0-2: a parked `PollWait` set mixing a host-backed fd,
+/// dup'd zone fds with distinct `events`, and a closed fd, settled by the host
+/// path (`complete_handback` / `interrupt`), must produce the exact per-slot
+/// `revents` and return count matching Linux.
+#[test]
+fn host_complete_readiness_mixed_poll_set_handles_aliases_and_pollnval() {
+    use crate::dispatch::copyout::owner_fixture::OwnerRefusingMemory;
+    use carrick_abi::{LINUX_POLLIN, LINUX_POLLNVAL, LINUX_POLLOUT};
+    use carrick_el1_abi::ipc::epoll::{EpollMember, EpollReport, events};
+    use carrick_el1_abi::ipc_tables::IpcTableMap;
+    use carrick_el1_linux::ipc::readiness_set::{
+        SET_FLAG_POLL_NVAL, SET_FLAG_ZONE_ALIASED, SetWord,
+    };
+
+    let dispatcher = crate::dispatch::SyscallDispatcher::new();
+    let context = dispatcher.capture_one_task_context().unwrap();
+    let owner = context.kernel().ipc().unwrap();
+    // SAFETY: zero-initialized atomics form a valid empty IpcTableMap.
+    let map: &'static IpcTableMap =
+        unsafe { &*std::alloc::alloc_zeroed(Layout::new::<IpcTableMap>()).cast::<IpcTableMap>() };
+    context
+        .resources()
+        .files()
+        .publish_ipc(std::sync::Arc::clone(&owner), map)
+        .unwrap();
+    let region = owner.region();
+    let table = TableId::from_raw(
+        map.lookup(context.resources().files().id().raw())
+            .expect("published IPC file table"),
+    );
+
+    // Free implicit stdio 0..2 so slots 0..3 fit inside the initial capacity-4 table.
+    for stdio in 0..3 {
+        let _ = region.fd(HostIpcWait).close(table, Fd(stdio));
+    }
+    // Create a readable zone pipe and two dup'd read ends.
+    let pipe = owner.create_pipe(4096).unwrap();
+    owner.ensure_pipe_storage(pipe).unwrap();
+    let r1 = region
+        .fd(HostIpcWait)
+        .open(
+            table,
+            Fd(0),
+            Description::new(
+                IpcBacking::Pipe {
+                    object: pipe,
+                    end: End::Reader,
+                }
+                .encode(),
+                AccessMode::ReadOnly,
+                StatusFlags::default(),
+            ),
+            false,
+        )
+        .unwrap();
+    let r1_dup1 = region.fd(HostIpcWait).dup(table, r1).unwrap();
+    let r1_dup2 = region.fd(HostIpcWait).dup(table, r1).unwrap();
+    assert_eq!(
+        region
+            .lock(pipe, &HostIpcWait)
+            .unwrap()
+            .pipe()
+            .unwrap()
+            .try_write(b"x")
+            .result,
+        Ok(1)
+    );
+
+    // Create a host-backed fd in the same table.
+    let host_token = owner.retain_host_resource(Box::new(42u64)).unwrap();
+    let host_fd = region
+        .fd(HostIpcWait)
+        .open(
+            table,
+            Fd(3),
+            Description::new(
+                IpcBacking::Host(host_token).encode(),
+                AccessMode::ReadWrite,
+                StatusFlags::default(),
+            ),
+            false,
+        )
+        .unwrap();
+    let bad_fd = 99i32;
+
+    // Build transient epoll mirroring readiness_set::enrol:
+    // - slot 0 (r1, events=0), slot 1 (r1_dup1, POLLIN), slot 2 (r1_dup2, POLLOUT)
+    //   dedup'd into one zone item on slot 0 with widened union interest.
+    // - slot 3 (host_fd, POLLIN) as a host socket item already readable.
+    // - slot 4 (bad_fd, POLLIN) absent -> POLLNVAL.
+    let transient = region.create_transient_epoll(&HostIpcWait).unwrap();
+    let epoll = transient.object();
+    let epoll_pin = region
+        .fd(HostIpcWait)
+        .create_pinned(Description::new(
+            IpcBacking::Epoll { object: epoll }.encode(),
+            AccessMode::ReadWrite,
+            StatusFlags::default(),
+        ))
+        .unwrap();
+    let zone_word = SetWord {
+        fd: 0,
+        interest: LINUX_POLLIN | LINUX_POLLOUT,
+        ready: 0,
+    };
+    region
+        .epoll_add_set_item(
+            transient,
+            pipe,
+            EpollMember::PipeReader,
+            0,
+            1,
+            events::ET | events::IN | events::OUT,
+            zone_word.to_raw(),
+            &HostIpcWait,
+        )
+        .unwrap();
+    let host_word = SetWord {
+        fd: 3,
+        interest: LINUX_POLLIN,
+        ready: 0,
+    };
+    region
+        .epoll_add_host_socket(
+            epoll,
+            Fd(3),
+            2,
+            EpollReport {
+                events: events::ET | events::IN,
+                set_word: host_word.to_raw(),
+                ..EpollReport::default()
+            },
+            events::IN,
+            &HostIpcWait,
+        )
+        .unwrap();
+
+    let mut select = carrick_el1_abi::ipc::IpcSelectOutput::EMPTY;
+    select.ready = SET_FLAG_POLL_NVAL | SET_FLAG_ZONE_ALIASED;
+    let op = IpcOperation {
+        kind: IpcOpKind::PollWait,
+        pin: epoll_pin.into_raw(),
+        object: epoll.to_raw(),
+        task: IpcTaskKey(1),
+        mm: MM,
+        buf: IpcUserVa(BUF),
+        value: carrick_el1_abi::ipc::IpcEventValue(5),
+        orig_x0: BUF,
+        select,
+        nr: 73,
+        handback: IpcHandback::Continue,
+        ..IpcOperation::EMPTY
+    };
+    let token = region.begin_operation(op).unwrap();
+
+    // Populate guest struct pollfd[5] at BUF.
+    let pollfds: [(i32, i16, i16); 5] = [
+        (r1.0, 0, 0x5555),
+        (r1_dup1.0, LINUX_POLLIN, 0x5555),
+        (r1_dup2.0, LINUX_POLLOUT, 0x5555),
+        (host_fd.0, LINUX_POLLIN, 0x5555),
+        (bad_fd, LINUX_POLLIN, 0x5555),
+    ];
+    let mut memory = OwnerRefusingMemory::new(BUF, 4096, 0);
+    for (slot, &(fd, ev, rev)) in pollfds.iter().enumerate() {
+        let addr = BUF + (slot as u64) * 8;
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&fd.to_ne_bytes());
+        raw[4..6].copy_from_slice(&ev.to_ne_bytes());
+        raw[6..8].copy_from_slice(&rev.to_ne_bytes());
+        memory.inner.write_bytes(addr, &raw).unwrap();
+    }
+
+    let service = ZoneHostServices::new(context.kernel()).unwrap();
+    let outcome =
+        complete_handback(&context, &region, token, MM, &mut memory, None, &service).unwrap();
+    let got: Vec<i16> = (0..5)
+        .map(|slot| {
+            let bytes = memory
+                .inner
+                .read_bytes(BUF + (slot as u64) * 8 + 6, 2)
+                .unwrap();
+            i16::from_ne_bytes([bytes[0], bytes[1]])
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![0, LINUX_POLLIN, 0, LINUX_POLLIN, LINUX_POLLNVAL],
+        "per-slot revents must match Linux without widening aliases or dropping POLLNVAL (outcome={outcome:?})"
+    );
+    assert_eq!(
+        outcome,
+        IpcHostOutcome::Complete {
+            result: 3,
+            sigpipe: false,
+        },
+        "mixed set must count slot 1 (dup POLLIN), slot 3 (host POLLIN), and slot 4 (POLLNVAL)"
+    );
+}

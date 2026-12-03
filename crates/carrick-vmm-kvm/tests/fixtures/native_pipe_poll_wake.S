@@ -157,6 +157,21 @@ single_pselect_poller:
     test %rax, %rax
     jnz fail_pipe
 #endif
+#ifdef ALIAS_MIXED_EVENTS_POLL
+    /* dup(fds[0]) -> r13d, dup(fds[1]) -> r14d for mixed-events alias checks. */
+    mov fds(%rip), %edi
+    mov $32, %eax                  /* dup */
+    syscall
+    test %eax, %eax
+    js fail_pipe
+    mov %eax, %r13d
+    mov fds+4(%rip), %edi
+    mov $32, %eax                  /* dup */
+    syscall
+    test %eax, %eax
+    js fail_pipe
+    mov %eax, %r14d
+#endif
 #ifdef USE_EPOLL
     xor %edi, %edi
     mov $291, %eax                 /* epoll_create1(0) */
@@ -264,6 +279,18 @@ poller:
     movw $0x5a5a, pfd+14(%rip)
     lea pfd(%rip), %rdi
     mov $2, %esi
+#elif defined(ALIAS_MIXED_EVENTS_POLL)
+    /* pfd[0] = { fds[0], 0,      0x5a5a },
+     * pfd[1] = { dup(fds[0]), POLLIN, 0x5a5a } (child writes to fds[1]). */
+    mov fds(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $0, pfd+4(%rip)
+    movw $0x5a5a, pfd+6(%rip)
+    mov %r13d, pfd+8(%rip)
+    movw $1, pfd+12(%rip)
+    movw $0x5a5a, pfd+14(%rip)
+    lea pfd(%rip), %rdi
+    mov $2, %esi
 #else
     /* pollfd = { fd: fds[0], events: POLLIN, revents: 0x5a5a } */
     mov fds(%rip), %eax
@@ -354,9 +381,9 @@ poller:
     movabs $0x923456789abcdef0, %rdx
     cmpq %rdx, epoll_event+4(%rip)
     jne fail_revents
-#elif defined(MULTI_FD_POLL)
+#elif defined(MULTI_FD_POLL) || defined(ALIAS_MIXED_EVENTS_POLL)
     movzwl pfd+6(%rip), %eax
-    test %eax, %eax                /* slot 0 (fds2[0]) revents == 0 */
+    test %eax, %eax                /* slot 0 revents == 0 */
     jnz fail_revents
     movzwl pfd+14(%rip), %eax
 #ifdef WAKE_BY_CLOSE
@@ -386,6 +413,72 @@ poller:
     jne fail_fields
     cmpw $1, pfd+12(%rip)
     jne fail_fields
+#elif defined(ALIAS_MIXED_EVENTS_POLL)
+    mov fds(%rip), %eax
+    cmp pfd(%rip), %eax
+    jne fail_fields
+    cmpw $0, pfd+4(%rip)
+    jne fail_fields
+    cmp pfd+8(%rip), %r13d
+    jne fail_fields
+    cmpw $1, pfd+12(%rip)
+    jne fail_fields
+    /* Second check (already readable): [{fds[0], POLLOUT}, {dup(fds[0]), POLLIN}] -> 1, (0, POLLIN). */
+    mov fds(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $4, pfd+4(%rip)           /* POLLOUT */
+    movw $0x5a5a, pfd+6(%rip)
+    mov %r13d, pfd+8(%rip)
+    movw $1, pfd+12(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+14(%rip)
+    lea pfd(%rip), %rdi
+    mov $2, %esi
+#ifdef USE_POLL
+    xor %edx, %edx
+    mov $7, %eax
+#else
+    lea zero_ts(%rip), %rdx
+    xor %r10d, %r10d
+    mov $8, %r8d
+    mov $271, %eax
+#endif
+    syscall
+    cmp $1, %rax
+    jne fail_result
+    movzwl pfd+6(%rip), %eax
+    test %eax, %eax
+    jnz fail_revents
+    movzwl pfd+14(%rip), %eax
+    cmp $1, %eax
+    jne fail_revents
+    /* Third check (writable pipe): [{fds[1], 0}, {dup(fds[1]), POLLOUT}] -> 1, (0, POLLOUT). */
+    mov fds+4(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $0, pfd+4(%rip)
+    movw $0x5a5a, pfd+6(%rip)
+    mov %r14d, pfd+8(%rip)
+    movw $4, pfd+12(%rip)          /* POLLOUT */
+    movw $0x5a5a, pfd+14(%rip)
+    lea pfd(%rip), %rdi
+    mov $2, %esi
+#ifdef USE_POLL
+    xor %edx, %edx
+    mov $7, %eax
+#else
+    lea zero_ts(%rip), %rdx
+    xor %r10d, %r10d
+    mov $8, %r8d
+    mov $271, %eax
+#endif
+    syscall
+    cmp $1, %rax
+    jne fail_result
+    movzwl pfd+6(%rip), %eax
+    test %eax, %eax
+    jnz fail_revents
+    movzwl pfd+14(%rip), %eax
+    cmp $4, %eax                   /* POLLOUT */
+    jne fail_revents
 #else
     mov fds(%rip), %eax
     cmp pfd(%rip), %eax
