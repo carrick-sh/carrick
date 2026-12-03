@@ -2206,6 +2206,7 @@ fn soft_cpu_runs_dynamic_glibc_hello_through_production_dispatch() {
         argv: vec![b"/hello".to_vec()],
         envp: Vec::new(),
         rootfs_dir: Some(&root_dir),
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2250,6 +2251,7 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
         argv: vec![b"/hello".to_vec()],
         envp: Vec::new(),
         rootfs_dir: Some(&root_dir),
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2362,6 +2364,7 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
         argv: vec![b"/musl-hello".to_vec()],
         envp: Vec::new(),
         rootfs_dir: None,
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2546,6 +2549,7 @@ fn run_alias_fixture(shape: &str, expected: &str) {
         argv: vec![b"/read-only-alias".to_vec(), shape.as_bytes().to_vec()],
         envp: Vec::new(),
         rootfs_dir: None,
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2659,6 +2663,7 @@ fn run_default_sigsegv_alias_fixture(shape: &str, expected_si_code: i32) {
         argv: vec![b"/read-only-alias".to_vec(), shape.as_bytes().to_vec()],
         envp: Vec::new(),
         rootfs_dir: None,
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2840,6 +2845,7 @@ fn soft_cpu_runs_dynamic_cpython_through_production_dispatch() {
         ],
         envp: vec![b"HOME=/tmp".to_vec()],
         rootfs_dir: Some(&root_dir),
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
@@ -2938,6 +2944,7 @@ fn soft_run_resolves_the_pip_row_and_runs_its_python_through_production_dispatch
         argv: python.argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
         envp: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
         rootfs_dir: Some(&root_dir),
+        workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };

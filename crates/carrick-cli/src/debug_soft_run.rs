@@ -31,6 +31,8 @@ pub(crate) struct SoftRunOptions<'a> {
     pub(crate) rootfs: &'a Path,
     /// The production EL1 ELF; default `CARRICK_A64_ELF`.
     pub(crate) el1_elf: Option<&'a Path>,
+    /// Initial guest working directory inside the rootfs (absolute path).
+    pub(crate) workdir: Option<&'a str>,
     /// `KEY=VALUE` guest environment entries.
     pub(crate) env: &'a [String],
     pub(crate) max_syscalls: usize,
@@ -77,6 +79,12 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
     for entry in options.env {
         ensure!(entry.contains('='), "--env {entry:?} is not KEY=VALUE");
     }
+    if let Some(workdir) = options.workdir {
+        ensure!(
+            workdir.starts_with('/'),
+            "--workdir {workdir:?} must be an absolute guest path"
+        );
+    }
     let el1_path = match options.el1_elf {
         Some(path) => path.to_path_buf(),
         None => std::env::var_os("CARRICK_A64_ELF").map(PathBuf::from).context(
@@ -115,6 +123,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             .map(|entry| entry.as_bytes().to_vec())
             .collect(),
         rootfs_dir: Some(options.rootfs),
+        workdir: options.workdir,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: options.max_syscalls,
     };

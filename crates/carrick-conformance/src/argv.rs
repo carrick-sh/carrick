@@ -298,3 +298,101 @@ exec "$@"
     });
     Ok(argv)
 }
+
+/// Merge `NAME=VALUE` environment entries in precedence order (later entries
+/// override earlier ones with the same key), starting with a standard POSIX
+/// `PATH`. Used by `soft_a64_argv` so `carrick debug soft-run` gets the exact
+/// merged image + suite environment without duplicate keys.
+fn merged_soft_env(rootfs_env: &[String], suite: &Suite) -> Vec<String> {
+    let mut entries: Vec<(String, String)> = vec![(
+        "PATH".to_string(),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+    )];
+    let mut insert = |key: &str, val: &str| {
+        if let Some(slot) = entries.iter_mut().find(|(k, _)| k == key) {
+            slot.1.clear();
+            slot.1.push_str(val);
+        } else {
+            entries.push((key.to_string(), val.to_string()));
+        }
+    };
+    for raw in rootfs_env {
+        if let Some((key, val)) = raw.split_once('=')
+            && !key.is_empty()
+        {
+            insert(key, val);
+        }
+    }
+    for kv in suite.env.iter().chain(&suite.env_carrick) {
+        insert(&kv.key, &kv.val);
+    }
+    entries
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// Build the `carrick debug soft-run` argv for one suite on `--lane soft-a64`.
+///
+/// Mirrors `native_argv` and `carrick_argv`: combines image defaults from the
+/// exported OCI rootfs with suite overrides (`workdir`, `env`, `env_carrick`,
+/// `entrypoint`, `cmd`) and disables the syscall watchdog (`--max-syscalls
+/// usize::MAX`) so the per-suite timeout is the authoritative bound.
+pub fn soft_a64_argv(
+    suite: &Suite,
+    carrick_bin: &str,
+    rootfs: &crate::native::NativeRootfs,
+    el1_elf: &std::path::Path,
+) -> Vec<String> {
+    let mut a = vec![
+        carrick_bin.to_string(),
+        "debug".to_string(),
+        "soft-run".to_string(),
+        "--rootfs".to_string(),
+        rootfs.root.to_string_lossy().into_owned(),
+        "--el1-elf".to_string(),
+        el1_elf.to_string_lossy().into_owned(),
+        "--max-syscalls".to_string(),
+        usize::MAX.to_string(),
+    ];
+    let workdir = suite
+        .workdir
+        .as_deref()
+        .or(rootfs.workdir.as_deref().filter(|dir| !dir.is_empty()));
+    if let Some(w) = workdir {
+        a.push("--workdir".to_string());
+        a.push(w.to_string());
+    }
+    for entry in merged_soft_env(&rootfs.env, suite) {
+        a.push("--env".to_string());
+        a.push(entry);
+    }
+    a.push("--".to_string());
+    let entrypoint = suite.entrypoint.as_ref().and_then(|ep| ep.for_carrick());
+    match entrypoint {
+        Some(ep) if !ep.is_empty() => a.push(ep),
+        Some(_) => {}
+        None => a.extend(rootfs.entrypoint.iter().cloned()),
+    }
+    if suite.cmd.is_empty() {
+        a.extend(rootfs.cmd.iter().cloned());
+    } else {
+        a.extend(effective_cmd(suite));
+    }
+    a
+}
+
+/// Placeholder `debug soft-run` argv for `--dry-run` before any OCI rootfs is
+/// exported.
+pub fn soft_a64_dry_run_argv(suite: &Suite, carrick_bin: &str) -> Vec<String> {
+    let placeholder = crate::native::NativeRootfs {
+        root: std::path::PathBuf::from(format!("<rootfs:{}>", suite.image)),
+        ..Default::default()
+    };
+    soft_a64_argv(
+        suite,
+        carrick_bin,
+        &placeholder,
+        std::path::Path::new("<CARRICK_A64_ELF>"),
+    )
+}

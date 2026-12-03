@@ -290,3 +290,82 @@ carrick_flags = ["--fs", "host"]
         "a verdict flip between finished samples must be listed as unstable: {unstable:?}"
     );
 }
+
+#[test]
+fn suiteboard_soft_a64_sharded_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let pins = dir.path().join("pins.toml");
+    fs::write(
+        &pins,
+        "\"localhost:5005/carrick-go-conformance:1.24\" = \"localhost:5005/carrick-go-conformance@sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n",
+    )
+    .unwrap();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run_shard = |shard: &str, runs: &str| {
+        Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+            .current_dir(&repo_root)
+            .args([
+                "--lane",
+                "soft-a64",
+                "--tier",
+                "full",
+                "--ecosystem",
+                "go",
+                "--suite",
+                "go-archive_tar",
+                "--suite",
+                "go-bufio",
+                "--runs",
+                runs,
+                "--shard",
+                shard,
+                "--dry-run",
+            ])
+            .arg("--suiteboard-images")
+            .arg(&pins)
+            .output()
+            .unwrap()
+    };
+
+    let s1 = run_shard("1/2", "1");
+    let s2 = run_shard("2/2", "1");
+    assert!(
+        s1.status.success(),
+        "shard 1/2 failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        s2.status.success(),
+        "shard 2/2 failed: {}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let out1 = String::from_utf8_lossy(&s1.stdout);
+    let out2 = String::from_utf8_lossy(&s2.stdout);
+    assert!(out1.contains("debug soft-run"), "{out1}");
+    assert!(out2.contains("debug soft-run"), "{out2}");
+    assert!(out1.contains("--platform linux/arm64"), "{out1}");
+    assert!(out2.contains("--platform linux/arm64"), "{out2}");
+    let has_tar_1 = out1.contains("go-archive_tar");
+    let has_tar_2 = out2.contains("go-archive_tar");
+    let has_bufio_1 = out1.contains("go-bufio");
+    let has_bufio_2 = out2.contains("go-bufio");
+    assert_ne!(
+        has_tar_1, has_tar_2,
+        "shards must be disjoint for go-archive_tar"
+    );
+    assert_ne!(
+        has_bufio_1, has_bufio_2,
+        "shards must be disjoint for go-bufio"
+    );
+    assert!(
+        (has_tar_1 && has_bufio_2) || (has_tar_2 && has_bufio_1),
+        "shards must partition both rows"
+    );
+
+    // Multi-sample sharded suiteboard runs must be rejected (shard::merge requires unique names).
+    let multi = run_shard("1/2", "2");
+    assert!(
+        !multi.status.success(),
+        "sharded suiteboard with --runs 2 must be rejected"
+    );
+}

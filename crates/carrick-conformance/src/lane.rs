@@ -57,6 +57,14 @@ pub struct LocalNvmmConfig {
     pub timeout_scale: f64,
 }
 
+/// Direct Linux/arm64 soft AArch64 lane configuration (`carrick debug soft-run`).
+/// Runs AArch64 guests through the production EL1 image and kernel dispatcher
+/// on a Linux arm64 host (no `/dev/kvm`, no HVF).
+#[derive(Clone, Debug)]
+pub struct LocalSoftA64Config {
+    pub timeout_scale: f64,
+}
+
 pub use crate::argv::DockerPlatform;
 
 /// The selected lane. `Hvf` is the single local macOS lane; `Kvm` carries the
@@ -68,6 +76,7 @@ pub enum Lane {
     KvmLocal(LocalKvmConfig),
     BhyveLocal(LocalBhyveConfig),
     NvmmLocal(LocalNvmmConfig),
+    SoftA64(LocalSoftA64Config),
 }
 
 impl Lane {
@@ -75,7 +84,10 @@ impl Lane {
     /// engine lanes have no census transport yet; their absence is coverage
     /// debt, not a new workload verdict.
     pub fn emits_syscall_census(&self) -> bool {
-        matches!(self, Self::Hvf | Self::Kvm(_) | Self::KvmLocal(_))
+        matches!(
+            self,
+            Self::Hvf | Self::Kvm(_) | Self::KvmLocal(_) | Self::SoftA64(_)
+        )
     }
 
     pub fn is_lima_kvm(&self) -> bool {
@@ -85,13 +97,17 @@ impl Lane {
     pub fn needs_local_registry_env(&self) -> bool {
         matches!(
             self,
-            Lane::Hvf | Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_)
+            Lane::Hvf
+                | Lane::KvmLocal(_)
+                | Lane::BhyveLocal(_)
+                | Lane::NvmmLocal(_)
+                | Lane::SoftA64(_)
         )
     }
 
     pub fn docker_platform(&self) -> DockerPlatform {
         match self {
-            Lane::Hvf | Lane::Kvm(_) => DockerPlatform::LinuxArm64,
+            Lane::Hvf | Lane::Kvm(_) | Lane::SoftA64(_) => DockerPlatform::LinuxArm64,
             Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_) => {
                 DockerPlatform::LinuxAmd64
             }
@@ -109,6 +125,7 @@ impl Lane {
             Lane::KvmLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::BhyveLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::NvmmLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
+            Lane::SoftA64(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
         }
     }
 }
@@ -160,6 +177,7 @@ pub fn carrick_invocation_argv(
     let base = carrick_argv(suite, carrick_bin, run_id); // [carrick_bin, "run", …flags…, image, …cmd]
     match lane {
         Lane::Hvf => base,
+        Lane::SoftA64(_) => crate::argv::soft_a64_dry_run_argv(suite, carrick_bin),
         Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_) => {
             carrick_argv_with_platform(base, &suite.image, DockerPlatform::LinuxAmd64)
         }
@@ -302,8 +320,11 @@ pub fn lane_from_args(
         "nvmm-local" | "netbsd-nvmm" => Ok(Lane::NvmmLocal(LocalNvmmConfig {
             timeout_scale: local_timeout_scale,
         })),
+        "soft-a64" | "soft-aarch64" => Ok(Lane::SoftA64(LocalSoftA64Config {
+            timeout_scale: local_timeout_scale,
+        })),
         _ => Err(format!(
-            "unrecognized lane {lane:?}; expected hvf, kvm, kvm-local, linux-kvm, bhyve-local, freebsd-bhyve, nvmm-local, or netbsd-nvmm"
+            "unrecognized lane {lane:?}; expected hvf, kvm, kvm-local, linux-kvm, bhyve-local, freebsd-bhyve, nvmm-local, netbsd-nvmm, soft-a64, or soft-aarch64"
         )),
     }
 }
@@ -584,6 +605,140 @@ mod tests {
         let lane_argv =
             carrick_invocation_argv(&s, "target/release/carrick", "conf-1-2", &Lane::Hvf);
         assert_eq!(plain, lane_argv);
+    }
+
+    #[test]
+    fn soft_a64_lane_parses_uses_arm64_oracle_and_emits_census() {
+        for name in ["soft-a64", "soft-aarch64"] {
+            let lane = lane_from_args(name, "carrick", "host.lima.internal", 2.0, 1.5)
+                .expect("soft-a64 lane parses");
+            assert_eq!(lane.docker_platform(), DockerPlatform::LinuxArm64);
+            assert!(lane.emits_syscall_census());
+            assert!(lane.needs_local_registry_env());
+            assert_eq!(lane.scaled_timeout(10), 15);
+            let argv = carrick_invocation_argv(&demo_suite(), "/bin/carrick", "sb-1-c00", &lane);
+            assert_no_backend_selection(&argv);
+            assert_eq!(&argv[0..3], &["/bin/carrick", "debug", "soft-run"]);
+        }
+    }
+
+    #[test]
+    fn soft_a64_argv_wires_rootfs_el1_workdir_merged_env_and_entrypoint() {
+        let suite: Suite = toml::from_str(
+            r#"
+name = "node-app-smoke"
+ecosystem = "node"
+image = "localhost:5005/carrick-nodejs-conformance@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+cmd = ["--runner", "docker", "--suite", "app-smoke"]
+verdict = "tap"
+tier = "smoke"
+weight = "heavy"
+timeout_s = 180
+workdir = "/opt/work"
+
+[[env]]
+key = "SHARED"
+val = "suite"
+
+[[env_carrick]]
+key = "SHARED"
+val = "carrick-wins"
+"#,
+        )
+        .expect("parse suite");
+        let rootfs = crate::native::NativeRootfs {
+            root: std::path::PathBuf::from("/tmp/exported-root"),
+            image_digest: "sha256:deadbeef".into(),
+            env: vec![
+                "PATH=/opt/nodejs-conformance/bin:/usr/bin".into(),
+                "SHARED=image".into(),
+                "FROM_IMAGE=1".into(),
+            ],
+            entrypoint: vec!["/usr/local/bin/nodejs-conformance".into()],
+            cmd: vec!["--help".into()],
+            workdir: Some("/opt/nodejs-conformance".into()),
+            ..Default::default()
+        };
+        let argv = crate::argv::soft_a64_argv(
+            &suite,
+            "/bin/carrick",
+            &rootfs,
+            std::path::Path::new("/tmp/carrick-el1"),
+        );
+        assert_no_backend_selection(&argv);
+        assert_eq!(&argv[0..3], &["/bin/carrick", "debug", "soft-run"]);
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--rootfs", "/tmp/exported-root"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--el1-elf", "/tmp/carrick-el1"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["--workdir", "/opt/work"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--env", "PATH=/opt/nodejs-conformance/bin:/usr/bin"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["--env", "FROM_IMAGE=1"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--env", "SHARED=carrick-wins"])
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|tok| tok == "SHARED=image" || tok == "SHARED=suite"),
+            "env override must deduplicate earlier keys: {argv:?}"
+        );
+        let sep = argv
+            .iter()
+            .position(|tok| tok == "--")
+            .expect("argv separator");
+        assert_eq!(
+            &argv[sep + 1..],
+            &[
+                "/usr/local/bin/nodejs-conformance",
+                "--runner",
+                "docker",
+                "--suite",
+                "app-smoke",
+            ]
+        );
+    }
+
+    #[test]
+    fn load_rootfs_map_accepts_valid_and_rejects_invalid_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).expect("mkdir root");
+        let map_path = dir.path().join("map.json");
+        let valid = serde_json::json!({
+            "localhost:5050/cpython-test@sha256:aaaa": {
+                "root": root,
+                "image_digest": "sha256:aaaa",
+                "env": ["PATH=/usr/local/bin:/usr/bin"],
+                "entrypoint": [],
+                "cmd": ["python3"],
+                "workdir": "/"
+            }
+        });
+        std::fs::write(&map_path, serde_json::to_vec(&valid).expect("json")).expect("write");
+        let loaded = crate::native::load_rootfs_map(&map_path).expect("load valid map");
+        assert_eq!(loaded.len(), 1);
+
+        let bad_digest = serde_json::json!({
+            "localhost:5050/cpython-test@sha256:aaaa": {
+                "root": root,
+                "image_digest": "not-sha256",
+                "env": [],
+                "entrypoint": [],
+                "cmd": [],
+                "workdir": null
+            }
+        });
+        std::fs::write(&map_path, serde_json::to_vec(&bad_digest).expect("json")).expect("write");
+        assert!(crate::native::load_rootfs_map(&map_path).is_err());
     }
 }
 

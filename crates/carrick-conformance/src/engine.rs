@@ -312,24 +312,48 @@ pub fn docker_dry_run(
     docker_argv(suite, run_id, platform)
 }
 
+/// Timeout inputs for one Carrick suite execution.
+#[derive(Clone, Copy)]
+pub struct CarrickTimeoutPolicy {
+    pub fast_timeout_s: u64,
+    pub timeout_cap_s: Option<u64>,
+    pub oracle_elapsed_ms: Option<u64>,
+}
+
+/// Context needed to execute a suite on `Lane::SoftA64` (`carrick debug soft-run`).
+#[derive(Clone, Copy)]
+pub struct SoftRunContext<'a> {
+    pub rootfs: &'a crate::native::NativeRootfs,
+    pub el1_elf: &'a Path,
+}
+
 pub fn run_carrick(
     suite: &Suite,
     carrick_bin: &str,
     run_id: &str,
     lane: &crate::lane::Lane,
-    fast_timeout_s: u64,
-    timeout_cap_s: Option<u64>,
-    oracle_elapsed_ms: Option<u64>,
+    timeout: CarrickTimeoutPolicy,
+    soft_ctx: Option<SoftRunContext<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let deadline = effective_carrick_timeout_s(
         suite.timeout_s,
-        fast_timeout_s,
-        timeout_cap_s,
-        oracle_elapsed_ms,
+        timeout.fast_timeout_s,
+        timeout.timeout_cap_s,
+        timeout.oracle_elapsed_ms,
     );
     let mut effective_suite = suite.clone();
     effective_suite.timeout_s = deadline.effective_s;
-    let argv = crate::lane::carrick_invocation_argv(&effective_suite, carrick_bin, run_id, lane);
+    let argv = if matches!(lane, crate::lane::Lane::SoftA64(_)) {
+        let soft = soft_ctx.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--lane soft-a64 requires an exported rootfs and EL1 ELF for {}",
+                suite.name
+            )
+        })?;
+        crate::argv::soft_a64_argv(&effective_suite, carrick_bin, soft.rootfs, soft.el1_elf)
+    } else {
+        crate::lane::carrick_invocation_argv(&effective_suite, carrick_bin, run_id, lane)
+    };
     // SAFE: argv comes from the version-controlled manifest (suites.toml), not external
     // input; `Command::args` passes each token literally (no shell), so there is no
     // metacharacter interpolation / injection surface.
@@ -340,6 +364,11 @@ pub fn run_carrick(
     // CARRICK_RUN_ID deliberately has precedence over --name, which otherwise
     // makes every concurrent case share one cleanup identity.
     clear_inherited_carrick_run_id(&mut cmd);
+    if matches!(lane, crate::lane::Lane::SoftA64(_)) {
+        // `debug soft-run` takes its census scope from CARRICK_RUN_ID rather
+        // than `--name`.
+        cmd.env("CARRICK_RUN_ID", run_id);
+    }
     // Hvf still sets the insecure-registry env on the LOCAL process; Kvm already
     // carried it INTO the guest argv (`env …`), so only set it for Hvf.
     if lane.needs_local_registry_env()
@@ -629,6 +658,7 @@ pub(crate) enum ExecutionCleanup {
     KvmLocal,
     BhyveLocal,
     NvmmLocal,
+    SoftA64,
     NativeInit(PathBuf),
 }
 
@@ -640,6 +670,7 @@ impl ExecutionCleanup {
             crate::lane::Lane::KvmLocal(_) => ExecutionCleanup::KvmLocal,
             crate::lane::Lane::BhyveLocal(_) => ExecutionCleanup::BhyveLocal,
             crate::lane::Lane::NvmmLocal(_) => ExecutionCleanup::NvmmLocal,
+            crate::lane::Lane::SoftA64(_) => ExecutionCleanup::SoftA64,
         }
     }
 }
@@ -1062,6 +1093,11 @@ fn kill_scoped(
                     .stderr(Stdio::null())
                     .status();
             }
+        }
+        (Engine::Carrick, Some(ExecutionCleanup::SoftA64)) => {
+            // `debug soft-run` runs in a single host process inside its own
+            // process group (`process_group(0)`), which was already SIGKILLed
+            // above.
         }
         (Engine::Carrick, Some(ExecutionCleanup::Hvf) | None) => {
             // Belt for a guest that escaped its group (setpgid/setsid): the
