@@ -1885,4 +1885,404 @@ mod tests {
             ForeignInstructionContentStatus::Changed
         );
     }
+
+    // ---- Cluster 3 tests ported from carrick-vmm-hvf (rule 16). Each one drives
+    // moved logic with a portable owner and names the mutant it kills.
+
+    fn ported_snapshot(
+        mm: u64,
+        asid: u16,
+        root: u64,
+        revisions: (u64, u64, u64),
+        mapping: u64,
+    ) -> CarrierForeignMmSnapshot<TestBrand> {
+        CarrierForeignMmSnapshot::from_parts(
+            &TEST_SEAL,
+            CarrierForeignMmSnapshotParts {
+                mm: ForeignMmId::from_kernel_allocation(NonZeroU64::new(mm).unwrap()),
+                binding: CarrierForeignMmBinding::new(
+                    &TEST_SEAL,
+                    ForeignAsid::from_kernel_allocation(NonZeroU16::new(asid).unwrap()),
+                    Gpa::new(root),
+                ),
+                backend_revision: ForeignBackendRevision::from_authority_raw(revisions.0),
+                vma_revision: ForeignVmaRevision::from_authority_raw(revisions.1),
+                frame_inventory_revision: ForeignFrameInventoryRevision::from_authority_raw(
+                    revisions.2,
+                ),
+                mapping_ids: vec![MappingId::from_kernel_allocation(
+                    NonZeroU64::new(mapping).unwrap(),
+                )],
+                executable_ranges: vec![
+                    ForeignExecutableRange::from_kernel_projection(
+                        GuestVa::new(0x0000_a000_4000_0000),
+                        GuestVa::new(0x0000_a000_4000_4000),
+                    )
+                    .unwrap(),
+                ],
+                readable_ranges: vec![
+                    ForeignReadableRange::from_kernel_projection(
+                        GuestVa::new(0x0000_b000_5000_0000),
+                        GuestVa::new(0x0000_b000_5000_2000),
+                    )
+                    .unwrap(),
+                ],
+            },
+        )
+    }
+
+    /// Ported from HVF `structural_backing_owner_lifecycle_and_retained_backing`
+    /// (its neutral half). Kills: `extent_for` testing `end < extent_end`
+    /// (exact-fit refused), dropping the `checked_add` overflow refusal, and
+    /// `read_bytes` ignoring `offset` in its owner-length bound.
+    #[test]
+    fn retained_backing_extent_for_and_read_bytes_bound_the_exact_extent() {
+        let base = 0x0000_8800_1000_0000_u64;
+        let mut owner = OwnedBufferOwner::new(0x4000, 0x8000_0000_0000_0005);
+        let payload = *b"structural_extent_retention_payload!";
+        owner.buf[..payload.len()].copy_from_slice(&payload);
+        owner.buf[0x3ff8..].copy_from_slice(&0x8123_4567_89ab_cdef_u64.to_le_bytes());
+        let backing = RetainedForeignMmBacking::<TestBrand, OwnedBufferOwner>::new(
+            &TEST_SEAL,
+            vec![RetainedForeignExtent::new(
+                &TEST_SEAL,
+                (base, 0x4000),
+                owner,
+            )],
+        );
+
+        // Exact fit and the last byte are inside; one past the end is not.
+        assert_eq!(
+            backing.extent_for(base, 0x4000).unwrap().key(),
+            (base, 0x4000)
+        );
+        assert!(backing.extent_for(base + 0x3fff, 1).is_ok());
+        assert_eq!(
+            backing.extent_for(base + 0x3fff, 2).map(|e| e.key()),
+            Err(ForeignMmTransportError::OwnerStale)
+        );
+        assert_eq!(
+            backing.extent_for(base - 1, 1).map(|e| e.key()),
+            Err(ForeignMmTransportError::OwnerStale)
+        );
+        assert_eq!(
+            backing.extent_for(base + 0x1_0000, 0x4000).map(|e| e.key()),
+            Err(ForeignMmTransportError::OwnerStale)
+        );
+        // An IPA+len that wraps u64 is refused, not wrapped into a match.
+        let wrapping = RetainedForeignMmBacking::<TestBrand, OwnedBufferOwner>::new(
+            &TEST_SEAL,
+            vec![RetainedForeignExtent::new(
+                &TEST_SEAL,
+                (0, u64::MAX),
+                OwnedBufferOwner::new(0x10, 9),
+            )],
+        );
+        assert_eq!(
+            wrapping.extent_for(u64::MAX - 0xf, 0x20).map(|e| e.key()),
+            Err(ForeignMmTransportError::OwnerStale)
+        );
+
+        let mut buf = [0u8; 36];
+        assert_eq!(backing.read_bytes(base, 0, &mut buf).unwrap(), 36);
+        assert_eq!(buf, payload);
+        let mut tail = [0u8; 8];
+        assert_eq!(backing.read_bytes(base, 0x3ff8, &mut tail).unwrap(), 8);
+        assert_eq!(u64::from_le_bytes(tail), 0x8123_4567_89ab_cdef);
+        // The extent covers [base, base+8) but offset+len overruns the owner.
+        assert!(backing.read_bytes(base, 0x3ff9, &mut tail).is_err());
+        let mut oversized = vec![0u8; 0x4001];
+        assert!(backing.read_bytes(base, 0, &mut oversized).is_err());
+
+        // copy_from_pinned_owner keys the offset on the extent base and
+        // returns the full 64-bit owner generation (high bit kept).
+        let mut dst = [0u8; 8];
+        let generation = copy_from_pinned_owner(&backing, base + 0x3ff8, &mut dst).unwrap();
+        assert_eq!(u64::from_le_bytes(dst), 0x8123_4567_89ab_cdef);
+        assert_eq!(generation.raw_for_probe(), 0x8000_0000_0000_0005);
+    }
+
+    /// Ported from HVF `foreign_mm_read_retries_each_stale_revision_domain`
+    /// and `retained_foreign_lease_rejects_unrelated_or_tampered_successor_snapshot`.
+    /// Kills dropping any single clause of `CarrierForeignMmSnapshot::matches`
+    /// (and so of receipt authentication), and `with_updated_inventory`
+    /// carrying the old inventory or dropping another domain.
+    #[test]
+    fn snapshot_matches_refuses_each_domain_and_inventory_update_moves_only_inventory() {
+        let base = ported_snapshot(
+            0x8000_0000_0000_0021,
+            0x8a1,
+            0x0000_9a01_3000_0000,
+            (3, 4, 5),
+            7,
+        );
+        assert!(base.matches(&base.clone()));
+        let variants = [
+            (
+                "mm",
+                ported_snapshot(
+                    0x8000_0000_0000_0022,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 5),
+                    7,
+                ),
+            ),
+            (
+                "asid",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a2,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 5),
+                    7,
+                ),
+            ),
+            (
+                "root",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3200_0000,
+                    (3, 4, 5),
+                    7,
+                ),
+            ),
+            (
+                "backend",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (6, 4, 5),
+                    7,
+                ),
+            ),
+            (
+                "vma",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 6, 5),
+                    7,
+                ),
+            ),
+            (
+                "inventory",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 6),
+                    7,
+                ),
+            ),
+            (
+                "mapping",
+                ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 5),
+                    8,
+                ),
+            ),
+            ("exec", {
+                let mut parts = ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 5),
+                    7,
+                );
+                parts.executable_ranges.clear();
+                parts
+            }),
+            ("readable", {
+                let mut parts = ported_snapshot(
+                    0x8000_0000_0000_0021,
+                    0x8a1,
+                    0x0000_9a01_3000_0000,
+                    (3, 4, 5),
+                    7,
+                );
+                parts.readable_ranges.clear();
+                parts
+            }),
+        ];
+        for (domain, variant) in &variants {
+            assert!(!base.matches(variant), "{domain} change must not match");
+            let receipt = CarrierForeignMmReceipt::new(&TEST_SEAL, base.clone(), 4, Vec::new());
+            assert!(
+                !receipt.authenticates(variant),
+                "{domain} change must not authenticate the receipt"
+            );
+        }
+
+        let successor = base.with_updated_inventory(
+            &TEST_SEAL,
+            vec![MappingId::from_kernel_allocation(
+                NonZeroU64::new(8).unwrap(),
+            )],
+            ForeignFrameInventoryRevision::from_authority_raw(6),
+        );
+        assert!(!base.matches(&successor));
+        assert_eq!(successor.frame_inventory_revision().raw_for_probe(), 6);
+        // Every non-inventory domain is the base's.
+        let expected = ported_snapshot(
+            0x8000_0000_0000_0021,
+            0x8a1,
+            0x0000_9a01_3000_0000,
+            (3, 4, 6),
+            8,
+        );
+        assert!(successor.matches(&expected));
+    }
+
+    struct ScriptedLiveAuthority {
+        observed: CarrierForeignMmSnapshot<TestBrand>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl carrick_hal::ForeignMmLiveAuthority for ScriptedLiveAuthority {
+        fn snapshot(
+            &self,
+            _deadline: std::time::Instant,
+        ) -> Result<Box<dyn carrick_hal::ForeignMmSnapshot>, ForeignMmTransportError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(self.observed.clone()))
+        }
+    }
+
+    /// Ported from HVF `foreign_mm_read_deadline_bounds_mutation_coordinator_contention`
+    /// (the neutral deadline arm). Kills: skipping the expired-deadline refusal,
+    /// and returning `true` without comparing the observed snapshot.
+    #[test]
+    fn live_snapshot_matches_refuses_an_expired_deadline_and_compares_observed() {
+        let expected = ported_snapshot(0x31, 0x8a1, 0x0000_9a01_3000_0000, (3, 4, 5), 7);
+        let authority = ScriptedLiveAuthority {
+            observed: expected.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(
+            live_snapshot_matches(&authority, &expected, future),
+            Ok(true)
+        );
+        let stale = ported_snapshot(0x31, 0x8a1, 0x0000_9a01_3000_0000, (3, 9, 5), 7);
+        assert_eq!(live_snapshot_matches(&authority, &stale, future), Ok(false));
+        let calls = authority.calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            live_snapshot_matches(&authority, &expected, std::time::Instant::now()),
+            Err(ForeignMmTransportError::TimedOut)
+        );
+        // An expired deadline refuses before touching the live authority.
+        assert_eq!(
+            authority.calls.load(std::sync::atomic::Ordering::Relaxed),
+            calls
+        );
+    }
+
+    struct PortedEl1Target(crate::Stage1Authority);
+
+    impl el1_publication::ForeignEl1Target for PortedEl1Target {
+        fn page_tables_authority(&self) -> crate::Stage1Authority {
+            self.0.clone()
+        }
+        fn descriptor_txn_slots(&self) -> Option<&'static carrick_el1_abi::DescriptorTxnSlots> {
+            None
+        }
+    }
+
+    /// Records the binding admission was asked for, then refuses it with a
+    /// sentinel so reaching admission is observable.
+    #[derive(Default)]
+    struct AdmissionProbe {
+        admitted: Vec<ForeignMmBinding>,
+    }
+
+    impl carrick_hal::ForeignMmInvalidator for AdmissionProbe {
+        fn invalidate_exact_asid(
+            &mut self,
+            _binding: ForeignMmBinding,
+            _deadline: std::time::Instant,
+        ) -> Result<(), ForeignMmTransportError> {
+            panic!("authentication must never invalidate");
+        }
+        fn admit_borrowed_ttbr0(
+            &mut self,
+            binding: ForeignMmBinding,
+        ) -> Result<Box<dyn carrick_guest_mem::BorrowedTtbr0Admission>, ForeignMmTransportError>
+        {
+            self.admitted.push(binding);
+            Err(ForeignMmTransportError::Retry)
+        }
+    }
+
+    fn ported_el1_target(base: u64) -> PortedEl1Target {
+        PortedEl1Target(crate::Stage1Authority::new_with_manager(Some(
+            carrick_mmu_core::aarch64::PageTableManager::new(
+                carrick_mem::memory::stage1_hvpatch_page_tables(),
+                base,
+                carrick_mem::memory::AARCH64_LINUX_PAGE_TABLE_LAYOUT,
+            ),
+        )))
+    }
+
+    /// Ported from HVF `foreign_el1_publisher_authenticates_the_exact_target_before_submission`
+    /// (the authentication arms; the lent-vCPU submission stays in HVF).
+    /// Kills: dropping the guest-owner check, dropping the live-root check, and
+    /// admitting a binding other than the requested ASID and root.
+    #[test]
+    fn foreign_el1_publisher_authenticates_owner_and_exact_root_before_admission() {
+        let target_root = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let target = ported_el1_target(target_root);
+        let mm =
+            ForeignMmId::from_kernel_allocation(NonZeroU64::new(0x8000_0000_0000_0720).unwrap());
+        let asid = ForeignAsid::from_kernel_allocation(NonZeroU16::new(0x8a1).unwrap());
+        let binding =
+            CarrierForeignMmBinding::<TestBrand>::new(&TEST_SEAL, asid, Gpa::new(target_root));
+        let mut probe = AdmissionProbe::default();
+
+        // Host-owned target: never reaches EL1 admission.
+        assert!(matches!(
+            el1_publication::ForeignEl1Publisher::authenticate(
+                &TEST_SEAL, &mut probe, &target, mm, binding
+            ),
+            Err(ForeignMmTransportError::AuthorityUnavailable)
+        ));
+        assert!(probe.admitted.is_empty());
+
+        target
+            .0
+            .select_live_descriptor_owner(carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest);
+        // Another MM's root under the target's identity is not the target.
+        let wrong_root = CarrierForeignMmBinding::<TestBrand>::new(
+            &TEST_SEAL,
+            asid,
+            Gpa::new(target_root + 0x20_0000),
+        );
+        assert!(matches!(
+            el1_publication::ForeignEl1Publisher::authenticate(
+                &TEST_SEAL, &mut probe, &target, mm, wrong_root
+            ),
+            Err(ForeignMmTransportError::MissingBinding)
+        ));
+        assert!(probe.admitted.is_empty());
+
+        // The exact target reaches admission with exactly its own binding.
+        assert!(matches!(
+            el1_publication::ForeignEl1Publisher::authenticate(
+                &TEST_SEAL, &mut probe, &target, mm, binding
+            ),
+            Err(ForeignMmTransportError::Retry)
+        ));
+        assert_eq!(
+            probe.admitted,
+            vec![ForeignMmBinding::for_aarch64(asid, Gpa::new(target_root))]
+        );
+    }
 }
