@@ -2224,6 +2224,18 @@ pub(crate) mod test_ring_record {
             const { core::cell::Cell::new(carrick_core_abi::carrier_capabilities::RingRecords::Accepted) };
     }
 
+    std::thread_local! {
+        static ROW_17: core::cell::Cell<carrick_core_abi::carrier_capabilities::OwedWorkBoundary> =
+            const { core::cell::Cell::new(carrick_core_abi::carrier_capabilities::OwedWorkBoundary::ForwardOriginal) };
+    }
+
+    /// Stamp this thread's test carrier record with `boundary` for row 17.
+    pub(crate) fn stamp_owed_work_boundary(
+        boundary: carrick_core_abi::carrier_capabilities::OwedWorkBoundary,
+    ) {
+        ROW_17.with(|cell| cell.set(boundary));
+    }
+
     /// Stamp this thread's test carrier record with `rows` for row 18.
     pub(crate) fn stamp_ring_records(rows: carrick_core_abi::carrier_capabilities::RingRecords) {
         ROW_18.with(|cell| cell.set(rows));
@@ -2234,8 +2246,8 @@ pub(crate) mod test_ring_record {
     pub(super) fn record() -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
-            JobControl, OwedWorkBoundary, PrivateFileVenue, ProcessFork, SignalDelivery,
-            ThreadExecutors, TimerDelivery, VcpuBudget,
+            JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
+            TimerDelivery, VcpuBudget,
         };
         Some(CarrierCapabilities::new(CarrierCapabilitiesInit {
             executors: ThreadExecutors::Siblings,
@@ -2251,7 +2263,7 @@ pub(crate) mod test_ring_record {
             job_control: JobControl::Served,
             cow_supply: CowSupply::HostOnly,
             private_file_venue: PrivateFileVenue::HostEager,
-            owed_work_boundary: OwedWorkBoundary::ForwardOriginal,
+            owed_work_boundary: ROW_17.with(core::cell::Cell::get),
             ring_records: ROW_18.with(core::cell::Cell::get),
         }))
     }
@@ -10432,5 +10444,36 @@ mod tests {
             &counters,
             || true
         ));
+    }
+}
+
+#[cfg(test)]
+mod carrier_record_rows {
+    use super::GuestDispatchFrame;
+    use carrick_core_abi::carrier_capabilities::{OwedWorkBoundary, RingRecords};
+
+    /// Rows 17 and 18 are answered by the record for the whole carrier:
+    /// the same frame, in the same per-call state, flips with the record.
+    #[test]
+    fn owed_work_boundary_and_ring_records_follow_the_record() {
+        let frame = carrick_el1_abi::TrapFrame::default();
+        super::test_ring_record::accept();
+        for (boundary, settles) in [
+            (OwedWorkBoundary::ContinuationBoundary, true),
+            (OwedWorkBoundary::ForwardOriginal, false),
+        ] {
+            super::test_ring_record::stamp_owed_work_boundary(boundary);
+            assert_eq!(frame.settles_owed_work_at_continuation_boundary(), settles);
+        }
+        for (rows, accepts) in [
+            (RingRecords::Accepted, true),
+            (RingRecords::Unrouted, false),
+        ] {
+            super::test_ring_record::stamp_ring_records(rows);
+            assert!(frame.ring_record_venue_ready(), "the venue itself is ready");
+            assert_eq!(frame.accepts_ring_record(), accepts);
+        }
+        super::test_ring_record::stamp_owed_work_boundary(OwedWorkBoundary::ForwardOriginal);
+        super::test_ring_record::stamp_ring_records(RingRecords::Accepted);
     }
 }
