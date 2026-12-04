@@ -87,6 +87,13 @@ pub(crate) fn current_thread_token() -> usize {
 #[derive(Debug)]
 struct TerminalLine(AtomicBool);
 
+/// Monotonic code-invalidation epoch on its own cache line: read per cached
+/// block entry and bumped only when a code page is written, cleared or retired.
+/// `0` is reserved for overflow (forces full `ExtentTable` re-authentication).
+#[repr(C, align(128))]
+#[derive(Debug)]
+struct CodeEpochLine(AtomicU64);
+
 /// The invalidation domain of one physical inventory: the neutral served
 /// table, one slot per member, the terminal flag and the kick count.
 #[derive(Debug)]
@@ -96,6 +103,8 @@ pub(crate) struct SoftDomain<W: ServedWord = AtomicU64> {
     /// Set once, when a retirement could not be published: every member
     /// refuses to translate from then on.
     terminal: TerminalLine,
+    /// Bumped on any code-page write, clear or extent removal.
+    code_epoch: CodeEpochLine,
     /// Kicks issued by retirements (a retirement-path RMW, never per block).
     kicks: AtomicU64,
 }
@@ -125,6 +134,7 @@ impl<W: ServedWord> SoftDomainHandle<W> {
             table: ServedTable::with_domain(nonce),
             slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
             terminal: TerminalLine(AtomicBool::new(false)),
+            code_epoch: CodeEpochLine(AtomicU64::new(1)),
             kicks: AtomicU64::new(0),
         })))
     }
@@ -158,6 +168,29 @@ impl<W: ServedWord> SoftDomainHandle<W> {
 
     pub(crate) fn is_terminal(&self) -> bool {
         self.0.terminal.0.load(Ordering::Acquire)
+    }
+
+    /// Whether `seat` belongs to this invalidation domain (lock-free pointer check).
+    pub fn is_member(&self, seat: &SoftVcpuSeat<W>) -> bool {
+        seat.belongs_to(self)
+    }
+
+    pub(crate) fn code_epoch(&self) -> u64 {
+        self.0.code_epoch.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_code_epoch(&self) {
+        let _ = self
+            .0
+            .code_epoch
+            .0
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                if cur == 0 || cur == u64::MAX {
+                    Some(0)
+                } else {
+                    Some(cur + 1)
+                }
+            });
     }
 
     #[cfg(test)]
@@ -279,6 +312,7 @@ pub struct SoftVcpuSeat<W: ServedWord = AtomicU64> {
     seat: MemberSeat<SoftDomainHandle<W>, SOFT_VCPU_MEMBERS, W>,
     domain: SoftDomainHandle<W>,
     running: bool,
+    enters: u64,
 }
 
 impl<W: ServedWord> SoftVcpuSeat<W> {
@@ -306,6 +340,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
                         seat,
                         domain: domain.clone(),
                         running: false,
+                        enters: 0,
                     });
                 }
                 Err(SeatError::Claimed) => {}
@@ -335,6 +370,17 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         &self.domain.0.slots[self.seat.cpu().raw() as usize]
     }
 
+    /// Number of times this seat transitioned from parked to running.
+    pub fn enter_count(&self) -> u64 {
+        self.enters
+    }
+
+    /// Current code-invalidation epoch of this seat's domain (`0` means
+    /// exhausted/unvalidated and requires full `ExtentTable` authentication).
+    pub fn code_epoch(&self) -> u64 {
+        self.domain.code_epoch()
+    }
+
     fn enter(&mut self, tlb: &mut SoftTlb) {
         // Clear any advisory exit flag left from before this CPU parked,
         // before `seat.enter` sets `running = 1` and serves `owed`: a kick
@@ -347,6 +393,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         let mut venue = self.domain.venue(Some(tlb), no_relax as NoRelax);
         let Ok(()) = self.seat.enter(&mut venue);
         self.running = true;
+        self.enters = self.enters.saturating_add(1);
     }
 
     /// Block entry without a guard. A parked CPU enters (serving what it owes

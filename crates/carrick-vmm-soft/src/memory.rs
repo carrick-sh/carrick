@@ -39,6 +39,7 @@ const BOOT_GENERATION: OwnerGeneration = OwnerGeneration::FIRST;
 pub struct SoftVm {
     slots: Arc<Mutex<SlotTable>>,
     extents: Arc<RwLock<ExtentTable>>,
+    domain: carrick_softmmu::SoftDomainHandle,
     cluster: Arc<ApicCluster>,
     placement: Arc<RwLock<Option<Arc<PublishedPlacement>>>>,
     sync_lock: Arc<Mutex<()>>,
@@ -80,9 +81,11 @@ impl SoftVm {
     pub fn new() -> Self {
         #[allow(clippy::expect_used)]
         let extents = ExtentTable::new().expect("fresh soft ExtentTable domain");
+        let domain = extents.domain_handle();
         Self {
             slots: Arc::new(Mutex::new(SlotTable::default())),
             extents: Arc::new(RwLock::new(extents)),
+            domain,
             cluster: Arc::new(ApicCluster::new()),
             placement: Arc::new(RwLock::new(None)),
             sync_lock: Arc::new(Mutex::new(())),
@@ -110,6 +113,10 @@ impl SoftVm {
     pub fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
         let guard = self.extents.read().unwrap_or_else(PoisonError::into_inner);
         f(&guard)
+    }
+
+    pub fn is_seat_member(&self, seat: &carrick_softmmu::SoftVcpuSeat) -> bool {
+        self.domain.is_member(seat)
     }
 
     pub fn with_extents_mut<R>(&self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
@@ -476,6 +483,9 @@ unsafe impl SoftMmuMemory for SoftCarrierMemory {
     }
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         self.vm.with_extents_mut(f)
+    }
+    fn is_seat_member(&self, seat: &carrick_softmmu::SoftVcpuSeat) -> bool {
+        self.vm.is_seat_member(seat)
     }
 }
 

@@ -1278,3 +1278,215 @@ fn hlt_blocked_interrupts_park_without_host_exit_spin() {
         worker.join().unwrap();
     }
 }
+
+#[derive(Debug)]
+struct CountingTscClock {
+    ticks: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl CountingTscClock {
+    fn new(initial: u64) -> Self {
+        Self {
+            ticks: std::sync::atomic::AtomicU64::new(initial),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl carrick_softcpu_x86::TscClock for CountingTscClock {
+    fn now_tsc(&self, _tsc_hz: u64) -> u64 {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ticks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn wait_until(
+        &self,
+        _deadline_tsc: Option<u64>,
+        _tsc_hz: u64,
+        _node: &carrick_softcpu_x86::ApicNode,
+        _max_wait: Duration,
+        ready: &dyn Fn() -> bool,
+    ) -> bool {
+        ready()
+    }
+}
+
+#[test]
+fn hotpath_cached_block_reuses_prepared_instructions_and_keeps_seat_entered() {
+    // 500-iteration loop with push/pop (exercises softcpu_step_complex + translate_for_mem):
+    //   50        push rax
+    //   58        pop rax
+    //   48 ff c9  dec rcx
+    //   75 f9     jnz -7
+    //   f4        hlt
+    let code: &[u8] = &[0x50, 0x58, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xf4];
+    let (mut machine, _, _) = setup_apic_machine(0, code);
+    machine.context_mut().gpr[reg::RCX] = 500;
+    let exit = machine.run(2000).unwrap();
+    assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+    assert_eq!(machine.context().gpr[reg::RCX], 0);
+    assert!(
+        machine.cpu().preparation_count() <= machine.cpu().translation_count(),
+        "cached blocks must not re-run prepare_block on hits: preparations={} translations={}",
+        machine.cpu().preparation_count(),
+        machine.cpu().translation_count(),
+    );
+    assert!(
+        machine.cpu().seat_enter_count() <= 2,
+        "SoftMachine::run must keep SoftVcpuSeat entered across blocks: enters={}",
+        machine.cpu().seat_enter_count(),
+    );
+}
+
+#[test]
+fn hotpath_disarmed_apic_timer_skips_clock_read_and_armed_polls_once_per_block() {
+    // 200-iteration loop:
+    //   48 ff c9  dec rcx
+    //   75 fb     jnz -5
+    //   f4        hlt
+    let code: &[u8] = &[0x48, 0xff, 0xc9, 0x75, 0xfb, 0xf4];
+
+    // Case 1: disarmed APIC timer must not call TscClock::now_tsc() per block.
+    let clock = Arc::new(CountingTscClock::new(1_000));
+    let (mut machine, _, _) = setup_apic_machine(0, code);
+    machine.set_clock(clock.clone());
+    machine.context_mut().gpr[reg::RCX] = 200;
+    let exit = machine.run(1000).unwrap();
+    assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+    assert_eq!(
+        clock.reads(),
+        0,
+        "disarmed APIC timer should not poll TscClock::now_tsc() on every block"
+    );
+
+    // Case 2: armed future one-shot APIC timer polls at most once per block (not twice).
+    let clock2 = Arc::new(CountingTscClock::new(1_000));
+    let (mut machine2, _, _) = setup_apic_machine(0, code);
+    machine2.set_clock(clock2.clone());
+    machine2
+        .context_mut()
+        .lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+    machine2.context_mut().lapic_mmio_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        &(0x50u32 | LAPIC_LVT_TIMER_MODE_ONESHOT).to_le_bytes(),
+    );
+    machine2
+        .context_mut()
+        .lapic_mmio_write(LAPIC_TIMER_ICR_OFFSET, &0x0fff_ffffu32.to_le_bytes());
+    let reads_before = clock2.reads();
+    machine2.context_mut().gpr[reg::RCX] = 200;
+    let exit2 = machine2.run(1000).unwrap();
+    assert!(matches!(exit2, SoftMachineExit::Hlt { .. }));
+    let reads_during = clock2.reads() - reads_before;
+    assert!(
+        reads_during <= 220,
+        "armed APIC timer should poll once per block, not twice: reads={reads_during}"
+    );
+}
+
+struct CountingExtentsMemory {
+    inner: ApicTestMemory,
+    domain: carrick_softmmu::SoftDomainHandle,
+    extents_reads: std::sync::atomic::AtomicU64,
+}
+
+unsafe impl SoftMmuMemory for CountingExtentsMemory {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.extents_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.with_extents(f)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.inner.with_extents_mut(f)
+    }
+    fn is_seat_member(&self, seat: &carrick_softcpu_x86::SoftVcpuSeat) -> bool {
+        self.domain.is_member(seat)
+    }
+}
+
+#[test]
+fn hotpath_cached_block_and_complex_mem_skip_extent_lock_when_code_epoch_unchanged() {
+    // 500-iteration loop with push/pop (complex mem) on cached block:
+    //   50        push rax
+    //   58        pop rax
+    //   48 ff c9  dec rcx
+    //   75 f9     jnz -7
+    //   f4        hlt
+    let code: &[u8] = &[0x50, 0x58, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xf4];
+    let (machine, _, _) = setup_apic_machine(0, code);
+    let (cpu, inner) = machine.into_parts();
+    let domain = inner.with_extents(ExtentTable::domain_handle);
+    let mem = CountingExtentsMemory {
+        inner,
+        domain,
+        extents_reads: std::sync::atomic::AtomicU64::new(0),
+    };
+    let mut machine = SoftMachine::from_parts(cpu, mem);
+    // Warm up translations, write-plane debt from initial code-page activation, and TLB.
+    for _ in 0..2 {
+        machine.context_mut().rip = CODE_VA;
+        machine.context_mut().halted = false;
+        machine.context_mut().gpr[reg::RCX] = 50;
+        let exit = machine.run(200).unwrap();
+        assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+        assert_eq!(machine.context().gpr[reg::RCX], 0);
+    }
+    let reads_after_warmup = machine
+        .mem()
+        .extents_reads
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    // Re-run 500 iterations on the warm cache & TLB: must take zero with_extents calls.
+    machine.context_mut().rip = CODE_VA;
+    machine.context_mut().halted = false;
+    machine.context_mut().gpr[reg::RCX] = 500;
+    let exit2 = machine.run(2000).unwrap();
+    assert!(matches!(exit2, SoftMachineExit::Hlt { .. }));
+    assert_eq!(machine.context().gpr[reg::RCX], 0);
+    let reads_during_hot_loop = machine
+        .mem()
+        .extents_reads
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - reads_after_warmup;
+    assert_eq!(
+        reads_during_hot_loop, 0,
+        "cached blocks + TLB-hit complex mem must take zero with_extents calls when code_epoch is unchanged"
+    );
+}
+
+#[test]
+fn hotpath_integer_block_skips_simd_while_sse_block_preserves_xmm() {
+    // Integer loop followed by SSE paddq xmm0, xmm1 and hlt:
+    //   48 ff c9        dec rcx
+    //   75 fb           jnz -5
+    //   66 0f d4 c1     paddq xmm0, xmm1
+    //   f4              hlt
+    let code: &[u8] = &[0x48, 0xff, 0xc9, 0x75, 0xfb, 0x66, 0x0f, 0xd4, 0xc1, 0xf4];
+    let (mut machine, _, _) = setup_apic_machine(0, code);
+    machine.context_mut().gpr[reg::RCX] = 50;
+    // Seed guest XMM0 = (0x1122334455667788, 0x0102030405060708), XMM1 = (1, 2).
+    let xmm0_lo: u64 = 0x1122_3344_5566_7788;
+    let xmm0_hi: u64 = 0x0102_0304_0506_0708;
+    let xmm1_lo: u64 = 1;
+    let xmm1_hi: u64 = 2;
+    machine.context_mut().fxsave.0[160..168].copy_from_slice(&xmm0_lo.to_le_bytes());
+    machine.context_mut().fxsave.0[168..176].copy_from_slice(&xmm0_hi.to_le_bytes());
+    machine.context_mut().fxsave.0[176..184].copy_from_slice(&xmm1_lo.to_le_bytes());
+    machine.context_mut().fxsave.0[184..192].copy_from_slice(&xmm1_hi.to_le_bytes());
+    let exit = machine.run(500).unwrap();
+    assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+    assert_eq!(machine.context().gpr[reg::RCX], 0);
+    let got_lo = u64::from_le_bytes(machine.context().fxsave.0[160..168].try_into().unwrap());
+    let got_hi = u64::from_le_bytes(machine.context().fxsave.0[168..176].try_into().unwrap());
+    assert_eq!(got_lo, xmm0_lo + xmm1_lo);
+    assert_eq!(got_hi, xmm0_hi + xmm1_hi);
+}

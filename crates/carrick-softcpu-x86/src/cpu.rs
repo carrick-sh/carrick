@@ -68,8 +68,10 @@ pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
 
 struct CachedBlock {
     plan: std::sync::Arc<PlannedBlock>,
+    prepared: std::sync::Arc<crate::context::PreparedBlock>,
     _code: JitCodeBuffer,
     entry: crate::mmu::HostVa,
+    validated_epoch: core::cell::Cell<u64>,
 }
 
 /// Level 0 x86_64 soft vCPU.
@@ -91,6 +93,7 @@ pub struct SoftCpu {
     cpuid: Box<dyn CpuidAuthority>,
     translations: u64,
     emissions: u64,
+    preparations: u64,
     blocks: BlockCache<BlockKey, CachedBlock>,
     pub max_block_insns: usize,
     pub max_block_span: usize,
@@ -301,6 +304,7 @@ impl SoftCpu {
             cpuid,
             translations: 0,
             emissions: 0,
+            preparations: 0,
             blocks: BlockCache::new(ResidencyBudget::for_owner(X86_RESIDENCY)),
             max_block_insns: 64,
             max_block_span: 4096,
@@ -404,6 +408,16 @@ impl SoftCpu {
         self.translations
     }
 
+    /// Block instruction-preparation passes performed.
+    pub fn preparation_count(&self) -> u64 {
+        self.preparations
+    }
+
+    /// Number of times this CPU's invalidation seat transitioned from parked to running.
+    pub fn seat_enter_count(&self) -> u64 {
+        self.ctx.seat.enter_count()
+    }
+
     /// Resident translated code now, and its high-water mark.
     pub fn code_residency(&self) -> ResidencyCensus {
         self.blocks.census()
@@ -425,6 +439,23 @@ impl SoftCpu {
         self.run().step_block(mem)
     }
 
+    /// Park this CPU's invalidation seat (safe when already parked).
+    pub(crate) fn park_seat(&mut self) {
+        self.ctx.seat.park();
+    }
+
+    /// One block on a running CPU, skipping the initial APIC timer poll when
+    /// the caller (`SoftMachine`) already polled it at this boundary.
+    ///
+    /// # Safety
+    /// Called only by a guard (`RunningCpu` / `RunningMachine`) whose drop parks the seat.
+    pub(crate) unsafe fn step_block_in_run_polled<M: SoftMmuMemory>(
+        &mut self,
+        mem: &mut M,
+    ) -> Result<SoftCpuExit, EmitError> {
+        unsafe { self.step_block_in_run_inner(mem, false) }
+    }
+
     /// One block on a running CPU. Block entry is the invalidation safe
     /// point: it enters a parked CPU (serving what it owes) and otherwise
     /// checks its own debt with own-line loads, flushing only when owed.
@@ -435,16 +466,27 @@ impl SoftCpu {
         &mut self,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
+        unsafe { self.step_block_in_run_inner(mem, true) }
+    }
+
+    unsafe fn step_block_in_run_inner<M: SoftMmuMemory>(
+        &mut self,
+        mem: &mut M,
+        poll_timer: bool,
+    ) -> Result<SoftCpuExit, EmitError> {
         self.ctx.pending_exception = None;
         self.ctx.icebp_trap = false;
         self.ctx.debug_register_fault = false;
         self.ctx.halted = false;
-        let _ = self.ctx.poll_apic_timer();
+        if poll_timer {
+            let _ = self.ctx.poll_apic_timer();
+        }
         crate::context::prepare_gateway(self.ctx.rip)?;
-        if !mem.with_extents(|extents| extents.is_member(&self.ctx.seat)) {
+        if !mem.is_seat_member(&self.ctx.seat) {
             return Err(EmitError::ForeignInventory { va: self.ctx.rip });
         }
-        // SAFETY: the caller is a `RunningCpu`, which parks on drop.
+        // SAFETY: the caller is a running guard (`RunningCpu` / `RunningMachine`)
+        // whose drop parks the CPU.
         unsafe { self.ctx.seat.block_entry_unguarded(&mut self.ctx.tlb) }
             .map_err(|InventoryTerminal| EmitError::InventoryTerminal { va: self.ctx.rip })?;
         self.ctx.reset_bounce();
@@ -480,26 +522,48 @@ impl SoftCpu {
                 || (self.ctx.cr0 & 0xc) != 0,
         );
         // Re-authenticate execute permission and physical identity through the live
-        // TLB. Retirement/shootdown invalidates that TLB; writes bump frame code
-        // generation. No guest pointer or mapping authority is cached here.
+        // TLB. Retirement/shootdown invalidates that TLB; writes/clears bump the
+        // domain's code_epoch. No guest pointer or mapping authority is cached here.
+        let domain_code_epoch = self.ctx.seat.code_epoch();
         let key = (rip, limits);
+        let key_hash = ((rip.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
         let cached = self
             .blocks
-            .get(&key)
+            .get_hashed(&key, key_hash)
             .filter(|b| {
-                b.plan
-                    .code_pages
-                    .iter()
-                    .all(|page| crate::mmu::code_page_matches(&mut self.ctx, mem, page))
+                let epoch_fresh =
+                    domain_code_epoch != 0 && b.validated_epoch.get() == domain_code_epoch;
+                let extents_ok = epoch_fresh
+                    || mem.with_extents(|extents| {
+                        b.plan
+                            .code_pages
+                            .iter()
+                            .all(|page| extents.code_page_matches(page.frame, page.generation))
+                    });
+                if !extents_ok {
+                    return false;
+                }
+                let tlb_ok = b.plan.code_pages.iter().all(|page| {
+                    crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page)
+                });
+                if tlb_ok && !epoch_fresh && domain_code_epoch != 0 {
+                    b.validated_epoch.set(domain_code_epoch);
+                }
+                tlb_ok
             })
-            .map(|b| (b.plan.clone(), b.entry));
-        let planned = if let Some(b) = &cached {
-            Ok(b.0.clone())
-        } else {
-            self.translations += 1;
-            plan_block_from_memory(rip, max_i, max_s, &mut self.ctx, mem).map(std::sync::Arc::new)
+            .map(|b| (b.plan.clone(), b.prepared.clone(), b.entry));
+        let (b, cached_hit) = match cached {
+            Some((plan, prepared, entry)) => (Ok(plan), Some((prepared, entry))),
+            None => {
+                self.translations += 1;
+                (
+                    plan_block_from_memory(rip, max_i, max_s, &mut self.ctx, mem)
+                        .map(std::sync::Arc::new),
+                    None,
+                )
+            }
         };
-        match planned {
+        match b {
             Ok(b) => {
                 let single_step = self.ctx.rflags & (1 << 8) != 0;
                 let had_sti_shadow = self.ctx.interrupt_shadow;
@@ -511,8 +575,14 @@ impl SoftCpu {
                         ..
                     }
                 );
-                let entry = if let Some((_, entry)) = cached {
-                    entry
+                let (prepared, entry) = if let Some((cached_prepared, entry)) = cached_hit {
+                    if cached_prepared.has_deferred_avx {
+                        self.preparations += 1;
+                        let fresh = std::sync::Arc::new(self.ctx.prepare_block(&b)?);
+                        (fresh, entry)
+                    } else {
+                        (cached_prepared, entry)
+                    }
                 } else {
                     let emitted = emit_block(&b)?;
                     self.emissions += 1;
@@ -522,6 +592,8 @@ impl SoftCpu {
                             detail: "translated block exceeds JIT buffer capacity".to_string(),
                         });
                     }
+                    self.preparations += 1;
+                    let prepared = std::sync::Arc::new(self.ctx.prepare_block(&b)?);
                     let mut code = JitCodeBuffer::new(emitted.code.len()).ok_or_else(|| {
                         EmitError::EncodeFailed {
                             va: rip,
@@ -536,18 +608,21 @@ impl SoftCpu {
                             })?;
                     let entry = crate::mmu::HostVa::new(entry as usize);
                     let bytes = CodeBytes::new(code.mapped_bytes());
+                    let post_plan_epoch = self.ctx.seat.code_epoch();
                     self.blocks.insert(
                         key,
                         CachedBlock {
                             plan: b.clone(),
+                            prepared: prepared.clone(),
                             _code: code,
                             entry,
+                            validated_epoch: core::cell::Cell::new(post_plan_epoch),
                         },
                         bytes,
                     );
-                    entry
+                    (prepared, entry)
                 };
-                let result = self.execute_block_at(&b, mem, entry)?;
+                let result = self.execute_block_at(&b, &prepared, mem, entry)?;
                 if had_sti_shadow {
                     self.ctx.interrupt_shadow = false;
                 }
@@ -588,23 +663,27 @@ impl SoftCpu {
                 va: planned.start,
                 detail: "test translation publication failed".to_string(),
             })?;
-        self.execute_block_at(planned, mem, crate::mmu::HostVa::new(entry as usize))
+        crate::context::prepare_gateway(planned.start)?;
+        self.preparations += 1;
+        let prepared = self.ctx.prepare_block(planned)?;
+        self.execute_block_at(
+            planned,
+            &prepared,
+            mem,
+            crate::mmu::HostVa::new(entry as usize),
+        )
     }
 
     fn execute_block_at<M: SoftMmuMemory>(
         &mut self,
         planned: &PlannedBlock,
+        prepared: &crate::context::PreparedBlock,
         mem: &mut M,
         exec_addr: crate::mmu::HostVa,
     ) -> Result<SoftCpuExit, EmitError> {
         if (self.ctx.cr0 & 0xc) != 0
+            && prepared.first_is_legacy_xmm
             && let Some(first) = planned.insns.first()
-            && !crate::avx::supported(&first.raw)
-            && first.raw.encoding() != iced_x86::EncodingKind::VEX
-            && (0..first.raw.op_count()).any(|i| {
-                first.raw.op_kind(i) == iced_x86::OpKind::Register
-                    && first.raw.op_register(i).is_xmm()
-            })
         {
             if (self.ctx.cr0 & (1 << 2)) != 0 {
                 return self.raise(X86Exception::invalid_opcode(first.va));
@@ -613,11 +692,12 @@ impl SoftCpu {
                 return self.raise(X86Exception::device_not_available(first.va));
             }
         }
-        // Secure all host executable resources before any guest instruction runs.
-        crate::context::prepare_gateway(planned.start)?;
-        self.ctx.prepare_block(planned)?;
-        // SAFETY: entry belongs to an RX buffer owned by this CPU for this call.
-        let raw_exit = unsafe { self.ctx.execute(mem, exec_addr.raw() as u64, planned) }?;
+        // SAFETY: entry belongs to an RX buffer owned by this CPU for this call
+        // and `prepared.insns` outlives the call.
+        let raw_exit = unsafe {
+            self.ctx
+                .execute(mem, exec_addr.raw() as u64, planned, prepared)
+        }?;
 
         self.ctx.fxsave.0[28..32].copy_from_slice(&GUEST_MXCSR_MASK.to_le_bytes());
         self.ctx.sync_tlb_tag_bits();
