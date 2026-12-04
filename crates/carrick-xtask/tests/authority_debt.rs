@@ -171,6 +171,28 @@ fn qualified_cross_file_backend_reexport_is_counted() {
 }
 
 #[test]
+fn qualified_cross_file_parent_glob_backend_reexport_is_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub use carrick_hal::carrier::CarrierBackend as Backend; pub mod bridge { pub use super::*; } mod planted;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("planted.rs"),
+        "struct Planted; impl crate::bridge::Backend for Planted {}",
+    )
+    .unwrap();
+    let census = load_census(temp.path()).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site.owner.contains("Planted as crate::bridge::Backend")
+    }));
+}
+
+#[test]
 fn named_macro_cannot_hide_a_capability_mint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

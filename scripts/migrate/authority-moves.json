@@ -309,6 +309,26 @@
   ],
   "authority_debt_admissions": [
     {
+      "owner": "carrick_softcpu_aarch64_host::facade::<SoftArmCarrier as carrick_hal::carrier::CarrierBackend>",
+      "issue": 3592
+    },
+    {
+      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::<HvfCarrier as carrick_hal::carrier::CarrierBackend>",
+      "issue": 3592
+    },
+    {
+      "owner": "carrick_vmm_kvm::cpl0_boot::<KvmX86Carrier as carrick_hal::carrier::CarrierBackend>",
+      "issue": 3592
+    },
+    {
+      "owner": "carrick_vmm_kvm::kvm_aarch64_engine::<KvmArmCarrier as carrick_hal::carrier::CarrierBackend>",
+      "issue": 3592
+    },
+    {
+      "owner": "carrick_vmm_soft::carrier::<SoftX86Carrier as carrick_hal::carrier::CarrierBackend>",
+      "issue": 3592
+    },
+    {
       "owner": "carrick_hal::carrier::CarrierTopology<B>::capabilities",
       "issue": 3592
     },
