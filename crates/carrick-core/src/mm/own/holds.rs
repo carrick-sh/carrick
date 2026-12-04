@@ -111,9 +111,10 @@ impl<S> HoldRetirement<S> {
 #[derive(Clone, Debug)]
 pub struct SlotHolds<S, C> {
     slots: BTreeMap<S, Holds<C>>,
+    classes: BTreeMap<S, usize>,
     by_mm: BTreeMap<MmKey, BTreeSet<S>>,
-    vacated_by_mm: BTreeMap<MmKey, BTreeSet<S>>,
-    vacated_owner: BTreeMap<S, MmKey>,
+    vacated_by_mm: BTreeMap<(MmKey, usize), BTreeSet<S>>,
+    vacated_owner: BTreeMap<S, (MmKey, usize)>,
 }
 
 impl<S: Copy + Ord, C: DrainContext> Default for SlotHolds<S, C> {
@@ -126,6 +127,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
     pub const fn new() -> Self {
         Self {
             slots: BTreeMap::new(),
+            classes: BTreeMap::new(),
             by_mm: BTreeMap::new(),
             vacated_by_mm: BTreeMap::new(),
             vacated_owner: BTreeMap::new(),
@@ -133,12 +135,12 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
     }
 
     fn refresh_vacated(&mut self, slot: S) {
-        if let Some(mm) = self.vacated_owner.remove(&slot)
-            && let Some(slots) = self.vacated_by_mm.get_mut(&mm)
+        if let Some(key) = self.vacated_owner.remove(&slot)
+            && let Some(slots) = self.vacated_by_mm.get_mut(&key)
         {
             slots.remove(&slot);
             if slots.is_empty() {
-                self.vacated_by_mm.remove(&mm);
+                self.vacated_by_mm.remove(&key);
             }
         }
         let owner = self.slots.get(&slot).and_then(|holds| {
@@ -148,18 +150,30 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             (holds.aliases.is_empty() && holds.drains.iter().all(|drain| drain.mm() == mm))
                 .then_some(mm)
         });
-        if let Some(mm) = owner {
-            self.vacated_owner.insert(slot, mm);
-            self.vacated_by_mm.entry(mm).or_default().insert(slot);
+        if let Some(mm) = owner
+            && let Some(&class) = self.classes.get(&slot)
+        {
+            self.vacated_owner.insert(slot, (mm, class));
+            self.vacated_by_mm
+                .entry((mm, class))
+                .or_default()
+                .insert(slot);
         }
     }
 
     /// A newly installed slot, held by nothing yet.
     pub fn register(&mut self, slot: S) -> Result<(), HoldError> {
+        self.register_class(slot, 0)
+    }
+
+    /// Register a slot with an immutable backing-size class. The carrier
+    /// searches vacated slots in that class without visiting other sizes.
+    pub fn register_class(&mut self, slot: S, class: usize) -> Result<(), HoldError> {
         if self.slots.contains_key(&slot) {
             return Err(HoldError::DuplicateSlot);
         }
         self.slots.insert(slot, Holds::new());
+        self.classes.insert(slot, class);
         Ok(())
     }
 
@@ -264,6 +278,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             .collect();
         self.slots.remove(&slot);
         self.refresh_vacated(slot);
+        self.classes.remove(&slot);
         for mm in holders {
             if let Some(slots) = self.by_mm.get_mut(&mm) {
                 slots.remove(&slot);
@@ -347,37 +362,47 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
     /// Only slots whose sole remaining holder is `mm`'s admission and own
     /// drain debts. Live aliases never enter this index, so a new grant does
     /// not scan every live mapping in a growing address space.
-    pub fn vacated_slots(&self, mm: MmKey) -> impl Iterator<Item = S> + '_ {
-        self.vacated_by_mm.get(&mm).into_iter().flatten().copied()
+    pub fn vacated_slots(&self, mm: MmKey, class: usize) -> impl Iterator<Item = S> + '_ {
+        self.vacated_by_mm
+            .get(&(mm, class))
+            .into_iter()
+            .flatten()
+            .copied()
     }
 
     /// H1 to H3.
     pub fn check_invariants(&self) -> Result<(), &'static str> {
-        for (&slot, &mm) in &self.vacated_owner {
+        for (&slot, &(mm, class)) in &self.vacated_owner {
             if !self.vacated_by(slot, mm) {
                 return Err("H4: vacated index names a live slot");
             }
+            if self.classes.get(&slot) != Some(&class) {
+                return Err("H4: vacated index names the wrong size class");
+            }
             if !self
                 .vacated_by_mm
-                .get(&mm)
+                .get(&(mm, class))
                 .is_some_and(|slots| slots.contains(&slot))
             {
                 return Err("H4: vacated reverse index misses a slot");
             }
         }
-        for (&mm, slots) in &self.vacated_by_mm {
+        for (&key, slots) in &self.vacated_by_mm {
             if slots.is_empty()
                 || slots
                     .iter()
-                    .any(|slot| self.vacated_owner.get(slot) != Some(&mm))
+                    .any(|slot| self.vacated_owner.get(slot) != Some(&key))
             {
                 return Err("H4: vacated index has a stale owner");
             }
         }
         for (&slot, holds) in &self.slots {
+            let Some(&class) = self.classes.get(&slot) else {
+                return Err("H4: registered slot has no size class");
+            };
             if let &[mm] = holds.admitted.as_slice()
                 && self.vacated_by(slot, mm)
-                && self.vacated_owner.get(&slot) != Some(&mm)
+                && self.vacated_owner.get(&slot) != Some(&(mm, class))
             {
                 return Err("H4: vacated slot is missing from index");
             }
@@ -539,14 +564,41 @@ mod tests {
             holds.admit(slot, mm(1)).unwrap();
             holds.alias(slot, mm(1)).unwrap();
         }
-        assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
+        assert_eq!(holds.vacated_slots(mm(1), 0).count(), 0);
         holds.unalias(73, mm(1), Ctx(mm(1), 0)).unwrap();
         assert_eq!(
-            holds.vacated_slots(mm(1)).collect::<Vec<_>>().as_slice(),
+            holds.vacated_slots(mm(1), 0).collect::<Vec<_>>().as_slice(),
             &[73]
         );
         holds.reclaim(73, mm(1)).unwrap();
-        assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
+        assert_eq!(holds.vacated_slots(mm(1), 0).count(), 0);
+        holds.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn vacated_index_separates_backing_size_classes() {
+        let mut holds = SlotHolds::<u32, Ctx>::new();
+        for (slot, class) in [(7, 4096), (8, 8192)] {
+            holds.register_class(slot, class).unwrap();
+            holds.admit(slot, mm(1)).unwrap();
+            holds.alias(slot, mm(1)).unwrap();
+            holds.unalias(slot, mm(1), Ctx(mm(1), 0)).unwrap();
+        }
+        assert_eq!(
+            holds
+                .vacated_slots(mm(1), 4096)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &[7]
+        );
+        assert_eq!(
+            holds
+                .vacated_slots(mm(1), 8192)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &[8]
+        );
+        assert_eq!(holds.vacated_slots(mm(1), 16384).count(), 0);
         holds.check_invariants().unwrap();
     }
 
