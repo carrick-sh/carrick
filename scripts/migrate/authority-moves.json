@@ -317,6 +317,10 @@
       "issue": 3592
     },
     {
+      "owner": "carrick_sched_core::CarrierCapabilitiesSlot::read",
+      "issue": 3592
+    },
+    {
       "owner": "carrick_vmm_soft::build_program::main",
       "issue": 671
     },
