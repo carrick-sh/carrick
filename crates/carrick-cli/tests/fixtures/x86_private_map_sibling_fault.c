@@ -70,15 +70,21 @@ static volatile long posted = -1;
 static volatile long read_done = -1;
 static volatile int last;
 static volatile int expect_fault;
+static volatile long sibling_tid;
+static volatile unsigned long fault_addr;
 
 static unsigned long pattern(unsigned long round, unsigned long page) {
     return 0xa5a5000000000000UL | (round << 16) | page;
 }
 #define MARKER 0x5a5a5a5a00c0ffeeUL
 
-static void on_segv(int sig) {
-    (void)sig;
-    if (!expect_fault) {
+// Linux x86_64 siginfo_t: si_code is the signed word at byte 8 and
+// si_addr is the pointer at byte 16. SEGV_MAPERR is 1.
+static void on_segv(int sig, void *info, void *context) {
+    (void)context;
+    if (!expect_fault || sig != 11 || sc(186, 0, 0, 0, 0, 0, 0) != sibling_tid ||
+        *(int *)((char *)info + 8) != 1 ||
+        *(unsigned long *)((char *)info + 16) != fault_addr) {
         quit(93);
     }
     sc(1, 1, (long)"A\n", 2, 0, 0, 0);
@@ -87,6 +93,7 @@ static void on_segv(int sig) {
 
 static void sibling(void *unused) {
     (void)unused;
+    sibling_tid = sc(186, 0, 0, 0, 0, 0, 0);
     for (long round = 0;; round++) {
         while (posted < round && !last) {
         }
@@ -103,9 +110,10 @@ static void sibling(void *unused) {
     }
     // A first-page-only invalidation must fail this last-page probe.
     volatile unsigned long *words = (volatile unsigned long *)map_addr;
+    volatile unsigned long *fault_word = words + (MAP_LEN / PAGE - 1) * WORDS;
+    fault_addr = (unsigned long)fault_word;
     expect_fault = 1;
-    unsigned long page = MAP_LEN / PAGE - 1;
-    unsigned long word = words[page * WORDS];
+    unsigned long word = *fault_word;
     quit(word == MARKER ? 96 : (word >> 48) == 0xa5a5 ? 95 : 94);
 }
 
@@ -126,7 +134,8 @@ static unsigned long fresh_map(unsigned long hint) {
 
 void start_c(void) {
     // struct kernel_sigaction: handler, flags, restorer, mask.
-    unsigned long action[4] = {(unsigned long)on_segv, 0x04000000UL /* SA_RESTORER */,
+    unsigned long action[4] = {(unsigned long)on_segv,
+                               0x04000004UL /* SA_RESTORER | SA_SIGINFO */,
                                (unsigned long)restorer, 0};
     if (sc(13, 11, (long)action, 0, 8, 0, 0) != 0) {
         quit(99);
