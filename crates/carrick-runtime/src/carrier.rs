@@ -2086,7 +2086,7 @@ pub(crate) mod tests {
         } else {
             (1u64 << ncpu) - 1
         };
-        for (ncpu, expected) in [(ncpu, expected)] {
+        {
             let carrier = CarrierRuntime::new_for_tests().expect("carrier");
             carrier
                 .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(ncpu)))
