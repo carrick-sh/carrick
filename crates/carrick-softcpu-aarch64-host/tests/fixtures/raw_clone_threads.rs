@@ -4,8 +4,8 @@
 //!
 //! 1. The first thread stores `0x5a` and leaves with a raw `exit` (93) while
 //!    the root is still live: a non-last thread's exit. Its
-//!    `CLONE_CHILD_CLEARTID` word is cleared and woken, and the root joins on
-//!    it with `futex` (98).
+//!    `CLONE_CHILD_CLEARTID` word is cleared, and the root joins on that
+//!    state, using a bounded `futex` wait (98) if it observes the live tid.
 //! 2. The second thread spins forever, counting. The root waits (a timed
 //!    `futex` wait on a word nobody wakes) until the count moves: two live
 //!    threads.
@@ -137,8 +137,8 @@ fn main() {
         println!("first clone={first}");
         std::process::exit(11);
     }
-    // Join: the exit clears FIRST_TID and wakes it (a shared wake, as
-    // glibc's join waits).
+    // Join: the exit clears FIRST_TID. If the root sees the live tid, it
+    // waits for a shared futex wake; the cleared word is the assertion.
     let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let tid = FIRST_TID.load(Ordering::Acquire);

@@ -2426,8 +2426,7 @@ struct ThreadRow {
 /// which must print `native_expected` and exit 0) and as the soft root
 /// through the production entry
 /// ([`carrick_softcpu_aarch64_host::run_single_process`]). A soft run still
-/// going at [`TWO_THREAD_BOUND`] is the #3352 hang: it prints the zone
-/// census and ends the binary red.
+/// going at [`TWO_THREAD_BOUND`] is the #3352 hang: it ends the binary red.
 fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -> ThreadRow {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
@@ -2435,33 +2434,32 @@ fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -
         let dir = tempfile::tempdir().expect("native oracle directory");
         let path = dir.path().join(tag);
         carrick_test_support::executable::write_executable_mode(&path, &user_elf, 0o755);
-        let native_child = std::process::Command::new(&path)
+        let mut native_child = std::process::Command::new(&path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("start the native oracle");
-        let native_pid = native_child.id();
-        let (native_sender, native_receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = native_sender.send(native_child.wait_with_output());
-        });
-        let native = match native_receiver.recv_timeout(TWO_THREAD_BOUND) {
-            Ok(output) => output.expect("collect the native oracle output"),
-            Err(error) => {
-                // The waiter still owns the child, so its PID cannot be reused.
-                unsafe { libc::kill(native_pid as i32, libc::SIGKILL) };
-                if let Ok(Ok(output)) =
-                    native_receiver.recv_timeout(std::time::Duration::from_secs(5))
-                {
-                    println!(
-                        "{tag}: timed-out native stdout={:?} stderr={:?}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                panic!("{tag}: native oracle exceeded {TWO_THREAD_BOUND:?}: {error}");
+        let native_deadline = std::time::Instant::now() + TWO_THREAD_BOUND;
+        loop {
+            if native_child.try_wait().expect("wait for the native oracle").is_some() {
+                break;
             }
-        };
+            if std::time::Instant::now() >= native_deadline {
+                native_child.kill().expect("kill the timed-out native oracle");
+                let output = native_child
+                    .wait_with_output()
+                    .expect("collect the timed-out native oracle output");
+                panic!(
+                    "{tag}: native oracle exceeded {TWO_THREAD_BOUND:?}; stdout={:?} stderr={:?}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let native = native_child
+            .wait_with_output()
+            .expect("collect the native oracle output");
         println!(
             "{tag}: native status={} stdout={:?} stderr={:?}",
             native.status,
@@ -2513,7 +2511,6 @@ fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -
                 "{tag}: HANG: no exit after {:?}; the root waits on a thread the soft carrier never runs (#3352)",
                 started.elapsed()
             );
-            println!("{tag}: zone census at the hang:\n{}", hang_census());
             std::process::exit(101);
         }
     };
@@ -2533,66 +2530,6 @@ fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -
         row.stderr
     );
     row
-}
-
-/// The live soft carrier's in-guest zone and per-slot current-task census
-/// (the `carrick debug zonedump` rendering), plus EL1's nonzero served,
-/// forwarded and lifecycle-decline counters, read from the published EL1
-/// aperture while the hung run still owns it. Torn reads are possible; it
-/// only names the hang, never decides a row.
-fn hang_census() -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let base = carrick_el1_abi::get_el1_region_host_ptr();
-    if base == 0 {
-        return "no published EL1 aperture".to_owned();
-    }
-    match carrick_kernel::el1_zone::zone() {
-        Some(zone) => {
-            let _ = zone.write_census(&mut out);
-        }
-        None => out.push_str("no carrier zone\n"),
-    }
-    // SAFETY: the hung run keeps the aperture published and mapped; this is
-    // a racy diagnostic read of its retained current-task array.
-    let tasks = unsafe {
-        core::slice::from_raw_parts(
-            (base + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize)
-                as *const carrick_el1_abi::CurrentTask,
-            carrick_el1_abi::EL1_STACK_SLOTS as usize,
-        )
-    };
-    let _ = carrick_el1_abi::write_current_tasks_census(tasks, &mut out);
-    let counters = base + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize;
-    for (name, offset, len) in [
-        (
-            "served",
-            core::mem::offset_of!(carrick_el1_abi::Counters, served),
-            512,
-        ),
-        (
-            "forwarded",
-            core::mem::offset_of!(carrick_el1_abi::Counters, forwarded),
-            512,
-        ),
-        (
-            "lifecycle_declines",
-            core::mem::offset_of!(carrick_el1_abi::Counters, lifecycle_declines),
-            carrick_el1_abi::LifecycleDecline::COUNT,
-        ),
-    ] {
-        let counts: Vec<(usize, u64)> = (0..len)
-            .filter_map(|index| {
-                // SAFETY: as above, a racy read of EL1's live counter page.
-                let count = unsafe {
-                    core::ptr::read_volatile((counters + offset + index * 8) as *const u64)
-                };
-                (count != 0).then_some((index, count))
-            })
-            .collect();
-        let _ = writeln!(out, "el1 {name}: {counts:?}");
-    }
-    out
 }
 
 /// The count of ring-served `clone` (220) calls in `row`.
@@ -2654,7 +2591,7 @@ fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
 
 /// #3352, raw: a raw thread `clone` with no libc thread runtime
 /// (`tests/fixtures/raw_clone_threads.rs`: on Linux the first thread
-/// raw-`exit`s while the root lives and its cleared tid word wakes the
+/// raw-`exit`s while the root lives and its cleared tid word completes the
 /// root's join, a second spins while the root waits for its count, and the
 /// root `exit_group`s with the worker running). On the root-only soft
 /// carrier the first raw clone is answered `-EAGAIN` in ring, before any tid
