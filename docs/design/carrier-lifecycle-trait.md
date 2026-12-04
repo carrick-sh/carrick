@@ -44,7 +44,7 @@ starts. Each is now a section of this note:
 | Amendment | Where | Summary |
 |---|---|---|
 | 1. A capability constructor that the topology can call and backends can't | 2.2.1 | Rust has no friend crates, so there are two layers. The only safe mint is private inside `carrick-hal`; backends reach only "derive and stamp from measured or compiled inputs". The lower record constructor becomes `unsafe`, and its callers are a new zero-ceiling authority-debt family outside the mint and the slot codec. |
-| 2. A named host release source for `Contended`, with its enrol, probe-once and rerun operation | 2.8 | There are two arena sources: the permit budget, and Hypervisor.framework VM capacity (`vm_slots`, made a true residency ledger). A release epoch is woken through `carrick-host::shared_word`. Holder exit is observed by a register-then-verify exit watch. The operation is release leases, enrol, probe once, park, rerun. The timed retry is deleted. Foreign-only capacity is a typed refusal, escalated to the director. |
+| 2. A named host release source for `Contended`, with its enrol, probe-once and rerun operation | 2.8 | *Superseded in round 3: VM capacity now uses a per-user host ledger, not the arena's `vm_slots`.* Round 2 had two arena sources: the permit budget, and Hypervisor.framework VM capacity (`vm_slots`, made a true residency ledger). A release epoch is woken through `carrick-host::shared_word`. Holder exit is observed by a register-then-verify exit watch. The operation is release leases, enrol, probe once, park, rerun. The timed retry is deleted. Foreign-only capacity is a typed refusal, escalated to the director. |
 | 3. Who arms and disarms the kick, and in what order | 2.3.1 | `arm_run_kick`/`disarm_run_kick` are kept. The executor owns them. A linear `ArmedKick` token (owning a kick-handle clone, borrowing nothing) orders arm, then the final checks, then `run`, and its drop disarms. |
 | 4. #3589 conditional on its diagnosis; moved logic lands with its tests | 3, 4.3 | #3589's outcome is a table keyed on the diagnosis. The executor slices run S3a → S3b (soft A64 joins the shared executor) → S6 (soft A64 fork venue) → S3c (HVF moves, with every test of moved logic ported in the same PR). |
 
@@ -59,12 +59,23 @@ depends on it.
 
 | P0 | Fix | Where |
 |---|---|---|
-| 1. The per-run arena's `vm_slots` cannot see other Carrick runs | Hypervisor.framework capacity moves to a **host ledger**: one `MAP_SHARED` file per user under the existing per-uid `/tmp/carrick-kernel-<uid>/` rendezvous root, keyed by the boot session, with no owning process. It has typed row states (`Free`, `Claiming`, `Resident`, `Exiting`), `flock`-guarded init only, and register-then-verify crash reclaim. `vm_slots` leaves the arena. `HOST_CAPACITY_FOREIGN` now means "no live Carrick holder in the user's host ledger". | 2.8.1, 2.8.2 |
+| 1. The per-run arena's `vm_slots` cannot see other Carrick runs | Hypervisor.framework capacity moves to a **host ledger**: one `MAP_SHARED` file per user in the passwd home's cache directory (not `/tmp`, which is cleaned and can be squatted), keyed by the boot session, with no owning process. It has typed row states (`Free`, `Claiming`, `Resident`, `Exiting`), one row per VM, never per vCPU. Only the claim's winner writes a generation-tagged start identity. Init alone takes `flock`, and crash reclaim is register-then-verify. Every verdict and park first checks the release count against the last probe's baseline. `vm_slots` leaves the arena. `HOST_CAPACITY_FOREIGN` now means "no live Carrick holder in the user's host ledger". | 2.8.1, 2.8.2 |
 | 2. Joining the exit watcher can wait on a live holder | The watcher waits on one host set that always contains a level-triggered **cancel** (kqueue `EVFILT_USER`, or a Linux `eventfd` beside the pidfds), and blocks nowhere else. The order is: wait on the word, fire the cancel, join, drop the set. A wake is typed `Released` or `HoldersChanged`, so a wake with no release never re-probes the hypervisor. | 2.8.3 |
 
 The witnesses (2.8.5) include a live holder destroying its VM while the
 waiter is parked: hosted as component witness W1, and on HVF by `dtrace`
 `stop()` on the holder after its release. The cross-run case is W3.
+
+An independent read-only pre-review of the first round-3 draft found five
+more P0s. All are closed in 2.8:
+- a release lost between a `HoldersChanged` wake and the new ticket (W8);
+- a wrong `HOST_CAPACITY_FOREIGN` when the sole holder leaves between the
+  probe and the verdict (W7);
+- racing claimers corrupting the start identity (W9);
+- a dead `Claiming` owner's capacity coming back with no release edge;
+- vCPU creation with no row rule, which could deadlock two runs. A row is
+  now a VM, and vCPU `HV_NO_RESOURCES` is a typed refusal pending S3c's
+  probe.
 
 ## 1. Existing-mechanism inventory
 
@@ -230,24 +241,6 @@ Backend selection: `carrick-kernel/src/page_profile.rs:20` has only
 `carrick debug soft-run`; soft x86, KVM ARM, bhyve and NVMM are not reachable
 from `prepare` at all.
 
-### 1.10 Host contention mechanisms (round 3, for 2.8)
-
-| Mechanism | Path | Used by 2.8 as |
-|---|---|---|
-| Per-run kernel arena, an unlinked per-pid temp file | `carrick-kernel-arena/src/arena.rs:1`, `:120–145` | keeps `permits` (per run); loses `vm_slots` (`:61`) |
-| Permit slot pack and `free_exact` | `arena.rs:82–86`; `carrick-vmm-hvf/src/trap/vcpu_admission.rs:539` | the host ledger's row protocol, moved |
-| HVF reading `vm_slots` from the arena | `vcpu_admission.rs:403–412` `new_shared_global_vm` | deleted; replaced by the host ledger |
-| Timed `HV_NO_RESOURCES` retry | `vcpu_admission.rs:823–849`, `:928–930` | deleted |
-| Cross-process shared-word wait and wake | `carrick-host/src/shared_word.rs:13`, `:77`; Darwin page-keyed `SHARED` ops `carrick-host/src/ulock.rs:6–18` | the ledger's `wake_word` |
-| Per-uid fixed-`/tmp` rendezvous root, 0700, with stale-owner rules | `carrick-kernel/src/kernel/debug/endpoint.rs:1–37`, `:296–322` | moved to `carrick-host::rendezvous`; the ledger's directory |
-| Process exit by pidfd | `carrick-portable/src/lib.rs:2086` `process_exit_fd` | Linux exit watch |
-| kqueue `proc_exit` and `user` events | `carrick-host-bsd/src/kqueue.rs` (`proc_exit`, `user`); the register-then-watch shape at `carrick-kernel/src/dispatch/sysv.rs:6549` | Darwin and FreeBSD exit watch and cancel |
-| HVF lifecycle USDT (`vm-destroy-begin/end` phases) | `carrick-observability/src/probes.rs:5659` | fires before the row free, so S3c adds `carrier-vm-released` after it |
-
-No existing mechanism is host-wide per user, so the ledger file is new. Its
-directory, its slot protocol, its wake and its exit watches are all
-existing code.
-
 ### 1.9 Duplication summary
 
 | Mechanism | Copies | Approximate duplicated production lines |
@@ -260,6 +253,25 @@ existing code.
 | Exec staging and settlement | 2 (ARM inventory, x86 `exec_service`) | ~600 protocol per side (page-table work excluded) |
 | Thread-birth venue | 3 (HVF task-only, x86 ring, soft A64 refusing) | ~600 task-only logic, aarch64-only |
 | Kick and idle-lane | 8 trait descriptions, 2 owned-kick/idle implementations | ~350 |
+
+### 1.10 Host contention mechanisms (round 3, for 2.8)
+
+| Mechanism | Path | Used by 2.8 as |
+|---|---|---|
+| Per-run kernel arena, an unlinked per-pid temp file | `carrick-kernel-arena/src/arena.rs:1`, `:120–145` | keeps `permits` (per run); loses `vm_slots` (`:61`) |
+| Permit slot pack and `free_exact` | `arena.rs:82–86`; `carrick-vmm-hvf/src/trap/vcpu_admission.rs:539` | the host ledger's row protocol, moved |
+| HVF reading `vm_slots` from the arena | `vcpu_admission.rs:403–412` `new_shared_global_vm` | deleted; replaced by the host ledger |
+| Timed `HV_NO_RESOURCES` retry | `vcpu_admission.rs:823–849`, `:928–930` | deleted |
+| Cross-process shared-word wait and wake | `carrick-host/src/shared_word.rs:13`, `:77`; Darwin page-keyed `SHARED` ops `carrick-host/src/ulock.rs:6–18` | the ledger's `wake_word` |
+| Per-uid 0700 rendezvous directory helpers; the reason not to use `$TMPDIR` | `carrick-kernel/src/kernel/debug/endpoint.rs:1–37`, `:296–322` | helpers moved to `carrick-host::rendezvous`, with a passwd-home base for the ledger |
+| Passwd home lookup (`getpwuid`) | `carrick-xtask/src/ci_scaler/mac.rs:844` (tooling only) | the ledger directory's base; a small `carrick-host` helper |
+| Process exit by pidfd | `carrick-portable/src/lib.rs:2086` `process_exit_fd` | Linux exit watch |
+| kqueue `proc_exit` and `user` events | `carrick-host-bsd/src/kqueue.rs` (`proc_exit`, `user`); the register-then-watch shape at `carrick-kernel/src/dispatch/sysv.rs:6549` | Darwin and FreeBSD exit watch and cancel |
+| HVF lifecycle USDT (`vm-destroy-begin/end` phases) | `carrick-observability/src/probes.rs:5659` | fires before the row free, so S3c adds `carrier-vm-released` after it |
+
+No existing runtime mechanism is host-wide per user, so the ledger file is new. Its
+directory, its slot protocol, its wake and its exit watches are all
+existing code.
 
 ## 2. Trait and type design
 
@@ -801,7 +813,7 @@ section only:
 
 | P0 | Round 2 said | Round 3 says |
 |---|---|---|
-| `vm_slots` can't see other runs | VM capacity is tracked in the arena's `vm_slots`. But the arena is created per run (`carrick-kernel-arena/src/arena.rs:1`, `:120–145`, a temp file named by pid), so another run's VMs were invisible: a wrong `HOST_CAPACITY_FOREIGN`, and no wake from that run's release. | VM capacity moves to a **host ledger**: one file-backed `MAP_SHARED` region per user, keyed by the host's boot session, shared by every Carrick run of that user (2.8.1). `vm_slots` leaves the per-run arena. `HOST_CAPACITY_FOREIGN` means "no live Carrick holder in the host ledger". |
+| `vm_slots` can't see other runs | VM capacity is tracked in the arena's `vm_slots`. But the arena is created per run (`carrick-kernel-arena/src/arena.rs:1`, `:120–145`, a temp file named by pid), so another run's VMs were invisible: a wrong `HOST_CAPACITY_FOREIGN`, and no wake from that run's release. | VM capacity moves to a **host ledger**: one file-backed `MAP_SHARED` region per user, in the user's passwd home, keyed by the host's boot session, and shared by every Carrick run of that user (2.8.1). `vm_slots` leaves the per-run arena. `HOST_CAPACITY_FOREIGN` means "no live Carrick holder in the host ledger". |
 | The watcher join can hang | One watcher thread waited on holder exits and was joined when `park` returned. A live holder that destroys its VM bumps the epoch but does not exit, so the join waited for an exit that might never come. | The watcher waits on a set that always contains a **cancel event**, and it never blocks anywhere else. The waiter wakes, cancels, then joins (2.8.3). A live holder's destroy is witness W1 (2.8.5). |
 
 **Where waiting happens.** HVF refuses vCPU creation after the first run
@@ -836,7 +848,7 @@ pub trait HostReleaseSource: sealed::Sealed {   // implementors live in carrick-
 ```
 
 The in-process ledger of 2.5.1 is the trivial instance: one process, no
-exit watch, and every wake is `Released`.
+exit watch, and no `r_probe` baseline. Every wake reruns the operation, so it reports `Released`.
 
 #### 2.8.1 Two resources, two scopes
 
@@ -856,29 +868,48 @@ not per run, so its ledger cannot live in the arena.
 **The host ledger.** It is the existing slot protocol, moved to a region
 every run of a user can map.
 
-- **Path.** `/tmp/carrick-kernel-<uid>/host/hvf-vm-ledger.v1`. It sits
-  under the per-uid 0700 root that the kernel debug endpoint already owns
-  (`carrick-kernel/src/kernel/debug/endpoint.rs:1–37`, `:296–322`). That
-  module already explains why a rendezvous between independent processes
-  uses a fixed `/tmp` base rather than `$TMPDIR`: `$TMPDIR` differs under
-  `sudo`, launch contexts and harnesses. `base_directory`, `uid_component`
-  and `create_private_dir` move from that module to `carrick-host::rendezvous`,
-  and both users call them. They are moved, not copied. The base-directory
-  override variable moves with them, so hosted tests can point two
-  processes at one temp base.
-- **Trust boundary: the uid.** The file is 0600 in a 0700 directory. On
-  open, the owner is checked with `fstat` (uid equals `getuid()`, mode
-  0600, a regular file, opened with `O_NOFOLLOW`). A mismatch is
-  `Refused(HOST_LEDGER_INVALID)`. Another user cannot forge or erase rows.
-  The cost is that **another user's Carrick runs are invisible** and count as
-  foreign. `carrick trace` keeps its traced child under the caller's uid
-  (`carrick-cli/src/trace_cli.rs:9–27`), so tracing does not split the
-  ledger. A plain `sudo carrick run` does split it. That is escalated in the
-  "For the director" list, with the alternative.
+- **Path.** `<home>/Library/Caches/carrick/hvf-vm-ledger.v1` on Darwin,
+  and `<home>/.cache/carrick/hvf-vm-ledger.v1` elsewhere. `<home>` is
+  `getpwuid(getuid())->pw_dir`, read from the passwd database and never
+  from `$HOME`. It is the same for every process of the uid, whatever its
+  environment, `sudo` setting or harness. That is the reason the kernel
+  debug endpoint gives for not using `$TMPDIR`
+  (`carrick-kernel/src/kernel/debug/endpoint.rs:1–37`).
+  - **Not `/tmp`.** The pre-review raised two problems with `/tmp`. macOS's
+    periodic `/tmp` cleaning can delete a file that a long-lived holder maps
+    but no longer touches, which splits the rendezvous. And another uid can
+    squat `/tmp/carrick-kernel-<uid>` and deny every run. A home cache
+    directory has neither problem.
+  - **Rendezvous helpers.** The directory helpers (`create_private_dir`,
+    which re-applies 0700 below a shared parent; `endpoint.rs:296–322`)
+    move to `carrick-host::rendezvous` and gain a passwd-home base. They are
+    moved, not copied. A test-only base override, behind `cfg(test)` and the
+    hosted harness feature, lets two processes share one temp base.
+- **Trust boundary: the uid.**
+  - The directory is 0700 and the file 0600. On open, both are checked with
+    `fstat`/`fstatat`: owner uid equal to `getuid()`, the exact mode, and a
+    regular file opened with `O_NOFOLLOW`. A mismatch is
+    `Refused(HOST_LEDGER_INVALID)`. Another user cannot forge, erase or
+    squat the ledger.
+  - The cost is that **another user's Carrick runs are invisible** and count
+    as foreign.
+  - `carrick trace` keeps its traced child under the caller's uid
+    (`carrick-cli/src/trace_cli.rs:9–27`), so tracing does not split the
+    ledger. A plain `sudo carrick run` does, because it runs as root with
+    root's home. That is escalated in the "For the director" list, with the
+    alternative.
+- **The ledger is never moved under a live mapping.** Every `observe`
+  compares the path's device and inode with the mapped fd's. A mismatch
+  means someone replaced the file under live holders, and the result is
+  `Refused(HOST_LEDGER_INVALID)`. Rerunning against a different file would
+  give wrong verdicts.
 - **Host identity.** The header records the boot session:
-  `kern.bootsessionuuid` on Darwin, `/proc/sys/kernel/random/boot_id` on
-  Linux, and `kern.boottime` on FreeBSD. A file from an earlier boot is
-  reset: no process from that boot can still hold capacity.
+  `kern.bootsessionuuid` on Darwin and `/proc/sys/kernel/random/boot_id` on
+  Linux. A file from an earlier boot is reset: no process from that boot
+  can still hold capacity. FreeBSD has no boot UUID. `kern.boottime` moves
+  when the wall clock is stepped, so it is not used. A FreeBSD hypervisor
+  backend with a shared budget would need its own boot identity first. None
+  exists today; only HVF reports a shared budget.
 - **Layout** (`#[repr(C)]`, size and offsets pinned as literals, as in
   2.2.1):
 
@@ -891,12 +922,13 @@ every run of a user can map.
       next_generation: AtomicU32,   // starts at 1; 0 = no owner
       wake_word: AtomicU32,         // the shared_word every waiter parks on
       released: AtomicU64,          // counts only capacity-returning frees
-      rows: [HostVmRow; 128],       // 128 > the measured 127-VM ceiling
+      parked: AtomicU32,            // waiters inside park; diagnostic, read by zonedump and the witnesses
+      rows: [HostVmRow; 128],       // one row per VM, never per vCPU; 128 > the measured 127-VM ceiling
   }
   #[repr(C)]
   struct HostVmRow {
       owner: AtomicU64,             // state:2 | generation:30 | pid:32, today's pack (arena.rs:82–86)
-      owner_start: AtomicU64,       // owner's process start identity; written before owner
+      start: AtomicU64,             // generation:30 | start identity:34; written only by the claim's winner
   }
   ```
 
@@ -905,14 +937,35 @@ every run of a user can map.
   | State | Holds Hypervisor.framework capacity | Entered | Left |
   |---|---|---|---|
   | `Free` | no | — | claim, before `hv_vm_create` |
-  | `Claiming` | not yet | claim | `Resident` on `Ok`; `Free` on any error (`ClaimAbandoned`) |
+  | `Claiming` | maybe: from `hv_vm_create` returning `Ok` until `Resident` is published | claim | `Resident` on `Ok`; `Free` on a known error (`ClaimAbandoned`, not a release); `Free` on the owner's death (**a release**, because the create may have succeeded) |
   | `Resident` | yes | `hv_vm_create` returned `Ok` | `Free` after `hv_vm_destroy` returns; `Exiting` at cooperative release |
   | `Exiting` | yes: the `ManuallyDrop` VM lives until the process exits | cooperative release at process exit (`hvf_aarch64_engine.rs:1402`) | `Free` after the owner's exit is observed |
 
-  Every transition is a compare-exchange on the exact packed value, the
-  generation-guarded `free_exact` of today (`vcpu_admission.rs:539`). When
-  a holder's own destroy and a watcher's exit reclaim race, exactly one
-  exchange wins, and only the winner bumps.
+  - **Claiming a row.** The claimer compare-exchanges `owner` from 0 to
+    `Claiming(pid, g)`. Only the winner then stores
+    `start = g | start_identity`. A loser never writes `start`, so it cannot
+    leave its identity in the winner's row.
+  - **Reading a claim.** A reader trusts `start` only when its generation
+    equals the owner word's generation. Otherwise the start is unpublished:
+    the claim is younger than one store.
+    - The reader registers the pid's exit watch first, which pins the pid on
+      Linux, then re-reads `start` once.
+    - If the start is still unpublished, the row is a live `Claiming`
+      holder, and its next transition bumps the word.
+    - The only residual is the claimer dying between its compare-exchange
+      and the very next store, *and* its pid being reused before any reader
+      registers. Then the row is held until the reusing process exits, and
+      it is reclaimed at that exit. The residual is named in
+      `carrier-admission-parked` (start unpublished) so that `carrick trace`
+      shows it.
+  - **Freeing a row.** Every free matches `(pid, generation)` in any state,
+    like today's `free_exact` (`vcpu_admission.rs:539`). The state it swapped
+    out decides whether `released` is incremented. If a holder's own destroy
+    and a watcher's exit reclaim race, exactly one exchange wins, and only
+    the winner counts and bumps.
+  - **`Resident → Exiting`** is a `(pid, generation)` exchange that does not
+    bump the word: capacity has not moved.
+
 - **Owner and lifetime.** No process owns the file. Each row is owned by the
   process that claimed it. The file is never unlinked: unlinking a live
   rendezvous splits it, and AGENTS.md forbids unlinking a live lock file
@@ -932,7 +985,7 @@ every run of a user can map.
 - **The arena loses `vm_slots`.** `ArenaLayout::vm_slots` (`arena.rs:61`)
   and `PermitRegion::new_shared_global_vm` (`vcpu_admission.rs:403–412`) are
   deleted, and `ARENA_VERSION` goes to 8. The permit section gains its
-  `wake_word`, and `PERMIT_VERSION` goes to 2. Round 2's `owner_start` and
+  `wake_word`, and `PERMIT_VERSION` goes to 2. Round 2's `owner_start` (now the tagged `start`) and
   `Exiting` move to the host ledger, which is the only table that needs
   them.
 
@@ -947,11 +1000,16 @@ a non-private `futex`, keyed on inode and offset. A park is
 `shared_word::wait(&wake_word, snapshot, 0)`: no timeout, and the loop
 continues only while the word still equals the snapshot.
 
-**What releases capacity.** A row leaves a capacity-holding state in
-exactly two places. Each increments `released`, then bumps the word:
+**What releases capacity.** A row leaves a state that may hold capacity
+in exactly two places. Each increments `released`, then bumps the word:
 1. after `hv_vm_destroy` returns (carrier exit or exec rebuild; the 2.5.1
    ledger commit);
-2. after the owner's exit is observed (2.8.3).
+2. after the owner's exit is observed (2.8.3), from `Resident`, `Exiting`
+   **or `Claiming`**. A dead claimer's create may have succeeded, so its
+   reclaim counts as a release.
+
+Only a live claimer's abandon after a known error leaves `released`
+unchanged.
 
 Cooperative release at exit frees only permits. It moves the process's
 rows to `Exiting` and does not free them.
@@ -964,17 +1022,38 @@ or a wrong `HOST_CAPACITY_FOREIGN` verdict.
 - S3c qualifies the fact first with a standalone HVF probe: fill to
   capacity, SIGKILL one holder, then call `hv_vm_create` immediately on
   `NOTE_EXIT`.
-- The same probe qualifies the second Darwin fact the ledger rests on: a
-  `SHARED` wait in one process is woken by a `SHARED` wake in an unrelated
-  process that mapped the same file by path, not by inheritance.
+- The same probe qualifies three more Darwin facts the ledger rests on:
+  - a `SHARED` wait in one process is woken by a `SHARED` wake in an
+    unrelated process that mapped the same file by path, not by
+    inheritance;
+  - `EVFILT_PROC`/`NOTE_EXIT` registers on, and fires for, an unrelated
+    process of the same uid;
+  - **`hv_vcpu_create` never returns `HV_NO_RESOURCES` in a process whose
+    `hv_vm_create` succeeded**, below the per-VM maximum. The 127 ceiling
+    counts VMs: 508 vCPUs ran at 127 VMs (`vcpu_admission.rs:40–50`). 2.8.2
+    relies on this fact.
 - If either fact fails, S3c is blocked until a real host edge is found. The
   note does not paper over it with a retry.
 
 #### 2.8.2 The operation
 
-This is the AGENTS.md contention rule, made concrete for
-`HV_NO_RESOURCES`. The permit-full case is the same, over the per-run
+This is the AGENTS.md contention rule, made concrete for `HV_NO_RESOURCES`
+from `hv_vm_create`. The permit-full case is the same, over the per-run
 `permits` table, with the run's own processes as holders.
+
+**A row is a VM, never a vCPU.** Only `create_vm` claims a row.
+`create_cpu` claims none.
+- An `HV_NO_RESOURCES` from `hv_vcpu_create`, below the per-VM maximum, in a
+  process whose VM exists, is `Refused(InvariantKind { domain:
+  "carrier-admission", code: VCPU_CAPACITY_AFTER_VM })`. It contradicts the
+  measured fact that S3c's probe qualifies (2.8.1).
+- *Why not park:* a vCPU waiter already holds its VM's capacity. Two such
+  runs would each see the other as a live holder and park forever.
+- If the probe shows the fact is false, S3c is blocked, and vCPU contention
+  is redesigned as "roll back the VM, then wait as a VM waiter". That design
+  has its own livelock question, so it is not adopted on speculation.
+
+**The steps.**
 
 1. **Keep the owned operation:** the 2.5.1 ledger's `Creating(g)` and the
    `CpuSlot`.
@@ -983,44 +1062,63 @@ This is the AGENTS.md contention rule, made concrete for
    permit and no ledger row, so waiters never wait on one another.
 3. **Enrol:** `ticket = vm_source.observe()`. It reads `wake_word`, then
    `released`, then the rows, in that order (`Acquire`). It is taken after
-   step 2 and before step 4.
-4. **Probe once:** claim a row as `Claiming`, acquire a permit, and run one
-   `hv_vm_create`/`hv_vcpu_create`.
-   - `Ok`: the row becomes `Resident`, and the word is bumped
-     (`HoldersChanged`). The result is `Ready`, and the ticket is
-     discharged as `OperationCompleted`.
+   step 2 and before step 4. The ticket's `released` value is the **probe
+   baseline `r_probe`**.
+4. **Probe once.** Acquire the permit **first**. A full permit table is the
+   per-run case and parks holding no row. Then claim a row as `Claiming`,
+   and run one `hv_vm_create`.
+   - `Ok`: the row becomes `Resident`, and the word is bumped. The result is
+     `Ready`, and the ticket is discharged as `OperationCompleted`.
    - Another error: the row is abandoned, and the result is `Refused`, as
      today.
    - No free row: all 128 rows are Carrick claims, so a Carrick holder
      exists. Go to step 5 without calling the hypervisor.
 5. **`HV_NO_RESOURCES`:** free the permit (permit word only), and abandon the
-   `Claiming` row. Abandoning bumps the word but **not** `released`: the
-   row never held capacity. Then classify against the ledger, other than
-   this process's own rows. Each listed owner's liveness is checked by
-   register-then-verify; a dead owner's rows are reclaimed at once, which
-   bumps the word, so the park below returns immediately.
+   `Claiming` row. The abandon bumps the word, not `released`. Then
+   classify. Classification reads the ledger, excluding this process's own
+   rows. Each listed owner is checked by register-then-verify, and a dead
+   owner's rows are reclaimed at once (2.8.1).
+   - **Release check, always first.** If `released != r_probe`, capacity
+     has come back since the probe, possibly through this classifier's own
+     reclaim. Rerun from step 3. This check is what keeps the verdict below
+     from being wrong.
    - **Some live `Resident` or `Exiting` row:** a Carrick holder exists.
      The result is `Contended(ticket)`.
    - **Only live `Claiming` rows:** another run is mid-probe. Its outcome
-     will bump the word (`Resident` or abandoned), so the result is
-     `Contended(ticket)`.
-   - **No live row at all:** no Carrick run anywhere in the user's ledger
-     holds capacity. No Carrick release can come, so the result is
+     will bump the word, so the result is `Contended(ticket)`.
+   - **No live row, and `released == r_probe`:** no Carrick run anywhere in
+     the user's ledger holds capacity, and none has released any since this
+     probe. The result is
      `Refused(InvariantKind { domain: "carrier-admission", code: HOST_CAPACITY_FOREIGN })`,
      before any guest instruction, with a USDT count.
-6. **Park** (2.8.3), then act on the wake:
-   - `Released`: `released` moved since the snapshot. Rerun from step 3.
-   - `HoldersChanged`: only the holder set moved (a publish or an
-     abandon). Take a new ticket and rerun from step 5's classification,
-     **without** a new hypervisor call. This is what stops two waiters from
-     waking each other forever: an abandon wakes the other waiter, but it
-     reclassifies without probing, and so it causes no further abandon.
+6. **Park** (2.8.3), then act on the wake. Both cases compare against
+   `r_probe`, **the baseline from the last hypervisor probe**, not against
+   the latest ticket:
+   - `Released` (`released != r_probe`): rerun from step 3.
+   - `HoldersChanged` (`released == r_probe`; only a publish, an abandon or
+     a non-releasing reclaim): take a new ticket that **keeps `r_probe`**,
+     and rerun from step 5's classification. There is no new hypervisor
+     call.
 
-No wake is lost. The snapshot precedes the probe, so any event after it,
-whether a release, a publish, an abandon or a reclaim, has already moved the
-word, and the park returns at once. There is no deadline, no sleep and no
-retry budget. Every wake is a distinct real ledger transition, so there is
-no polling, and a wake with no release never re-enters the hypervisor.
+   Keeping the baseline closes a lost wake. A release can land after a
+   `HoldersChanged` wake and before the new ticket. A fresh baseline would
+   absorb it, and the waiter would park behind the remaining holders with
+   the capacity already free. With `r_probe` kept, step 5's release check
+   sees it and reruns.
+
+   A `HoldersChanged` wake never re-probes, so an abandon cannot make two
+   waiters wake each other forever.
+
+**No wake is lost.** The baseline is taken before the probe, and the
+release check runs before every park and every verdict. Any release after
+the probe therefore either reruns the probe directly, or has already moved
+the word, so the park returns at once.
+- There is no deadline, no sleep and no retry budget.
+- Every wake is a distinct real ledger transition, so there is no polling.
+- A wake with no release never re-enters the hypervisor.
+- Every publish wakes every parked waiter, so they all reclassify. That
+  wake-up is bounded by the number of publishes and is counted by the USDT
+  event `carrier-admission-reclassify`.
 
 **What a waiter can still miss, stated plainly.** A non-Carrick release is
 not an edge. A run that is parked behind a live Carrick holder may miss
@@ -1056,7 +1154,7 @@ owns one host wait set and a cancel event:
 
 | Host | Exit watch (register, then verify) | Cancel event |
 |---|---|---|
-| Darwin, FreeBSD | `EVFILT_PROC`/`NOTE_EXIT` on one kqueue (`carrick-host-bsd/src/kqueue.rs` `proc_exit`, the shape `dispatch/sysv.rs:6549` already uses), then compare the live start identity | `EVFILT_USER` registered with `EV_CLEAR` off, fired with `NOTE_TRIGGER` (`kqueue.rs` `user`) |
+| Darwin, FreeBSD | `EVFILT_PROC`/`NOTE_EXIT` on one kqueue (`carrick-host-bsd/src/kqueue.rs` `proc_exit`; `dispatch/sysv.rs:6549` registers the same watch and then checks the parent pid, which is the shape followed here), then compare the live start identity | `EVFILT_USER` registered with `EV_CLEAR` off, fired with `NOTE_TRIGGER` (`kqueue.rs` `user`) |
 | Linux | `pidfd_open` (`carrick_portable::process_exit_fd`, `carrick-portable/src/lib.rs:2086`), then verify the start identity; the pidfd pins the pid, so the check is race-free | an `eventfd`, polled with the pidfds in one `poll` |
 
 The cancel is level-triggered on both hosts: once fired it stays ready.
@@ -1071,7 +1169,7 @@ freed rows and bumped the word.
 
 **The park, in order:**
 1. **Build the set** on the waiter thread, from the ticket's holder set,
-   excluding this process. Register, then verify, each owner. Any
+   excluding this process, and increment the ledger's `parked`. Register, then verify, each owner. Any
    `AlreadyGone` reclaims that owner's rows through `free_exact`; a reclaim
    of a capacity-holding row increments `released`, and any reclaim bumps
    the word.
@@ -1093,11 +1191,11 @@ freed rows and bumped the word.
 5. **The waiter joins** the watcher. After step 4, the watcher is either
    finished or will see the cancel on its next host wait. So the join waits
    for at most one nonblocking loop body, and **never for a holder's exit**.
-6. **Drop the set** after the join: close the kqueue or the pidfds and the
+6. **Drop the set** after the join, and decrement `parked`: close the kqueue or the pidfds and the
    eventfd. That deregisters every exit watch. The set outlives the watcher
    because the scope ends first.
-7. **Classify the wake:** `Released` if `released` moved since the ticket,
-   otherwise `HoldersChanged`.
+7. **Classify the wake:** `Released` if `released` differs from the
+   ticket's `r_probe`, otherwise `HoldersChanged` (2.8.2, step 6).
 
 **The round-2 hang, replayed.** Holder H is alive and holds the only
 Carrick row. Waiter W parks. H calls `hv_vm_destroy`, frees its row
@@ -1123,7 +1221,7 @@ KVM's per-VM vCPU maximum is a static cap, `per_vm_vcpu_max`.
 The host ledger, its row states, `free_exact`, the classification and the
 operation all move from `vcpu_admission.rs` (macOS-only today) into
 `carrick-hal::carrier::admission`. The per-OS exit watch and its cancel are
-in `carrick-host::host_proc`, and the per-uid rendezvous root is in
+in `carrick-host::host_proc`, and the ledger directory helpers are in
 `carrick-host::rendezvous`. All of that builds and is tested on Linux. Only
 HVF reports `Some`, and only HVF maps `HV_NO_RESOURCES` to step 5.
 
@@ -1137,18 +1235,25 @@ base (the moved override variable), with real `futex`, `pidfd` and
   `HV_NO_RESOURCES` while a test-controlled count says capacity is full.
 - These are component witnesses of the neutral operation. They are **not**
   production-entry claims, and they are not counted as HVF evidence.
-- "Parked" is observed from outside, read-only: the waiter's thread is in
-  state `S` on `futex_wait` (`/proc/<pid>/task/<tid>/stat` and `wchan`). No
-  hook redirects execution.
+- "Parked" is observed from outside, read-only. The harness reads the
+  ledger's `parked` count, which the production park itself maintains (2.8.3).
+  No hook redirects execution.
+- Where an interleaving must land inside a window, either the probe
+  closure (the stand-in for the hypervisor) blocks on a harness pipe, or a
+  batch `gdb` breakpoint stops the process. Nothing in the neutral
+  operation is redirected.
 
 | Witness | Setup | Pass | Mutant that must turn it red |
 |---|---|---|---|
 | **W1: live holder destroys while the waiter is parked** | Holder H, a separate process, publishes `Resident`. W probes, gets `HV_NO_RESOURCES`, and parks. H then frees its row as a destroy would, and stays alive, blocked on a pipe the harness holds. | W returns from `park` with `Released`, its watcher ends `Cancelled`, W's join completes, and W reruns its probe exactly once, **all while H is still alive** (H's pidfd is not readable when W finishes). | (a) Join without firing the cancel: W does not finish while H lives. (b) Destroy frees the row without bumping the word: W stays parked. |
 | **W2: holder SIGKILLed** | As W1, but the harness SIGKILLs H. | The watcher reclaims H's row, increments `released`, bumps, and ends `ReclaimedExit`. W reruns once. | Watcher frees the row without bumping: W stays parked. |
 | **W3: cross-run holder (P0 1)** | H and W each create their **own per-run arena** (distinct run tokens) and share only the host ledger. | W classifies `Contended`, never `HOST_CAPACITY_FOREIGN`, and boots after H's release. | Back the ledger with the per-run arena, as round 2 did: W returns `HOST_CAPACITY_FOREIGN`. |
-| **W4: two mid-probe waiters** | A and B, with no `Resident` row, both get `HV_NO_RESOURCES` while the other is `Claiming`. | Both end `HOST_CAPACITY_FOREIGN`. Each makes exactly one probe call. | Abandon increments `released`: the two waiters re-probe each other indefinitely (the probe count exceeds 1). |
+| **W4: two mid-probe waiters** | A and B, with no `Resident` row. Both probe closures block on a harness barrier until both rows are `Claiming`. Then A's returns `HV_NO_RESOURCES`, then B's. | Both end `HOST_CAPACITY_FOREIGN`. Each makes exactly one probe call. | Abandon increments `released`: B's abandon makes A re-probe, so A's probe count exceeds 1. |
 | **W5: holder appears after the snapshot** | W parks behind H1. H2 publishes, then is SIGKILLed. | The publish wakes W as `HoldersChanged` with no probe call. W re-arms with H2 in the set; H2's death wakes it as `Released`, and it reruns once. | Publish does not bump: H2's death is never watched, and W stays parked. |
-| **W6: stale ledger** | A file with another boot session; a row whose pid is live but whose start identity differs. | The ledger is reset on open, and the reused-pid row is reclaimed at classification. | Liveness by `kill(pid, 0)` only: the reused-pid row keeps W parked. |
+| **W6: stale ledger** | A file with another boot session holding a `Resident` row for a live pid; separately, a row whose pid is live but whose published start differs. | The ledger is reset on open, and the reused-pid row is reclaimed at classification. W boots. | (a) Skip the boot-session check: the old row keeps W parked. (b) Liveness by `kill(pid, 0)` only: the reused-pid row keeps W parked. |
+| **W7: the holder leaves between probe and verdict** | H is the sole holder. W's probe closure returns `HV_NO_RESOURCES`, then blocks on a harness pipe. The harness has H free its row (and, in a second case, SIGKILLs H), then releases W. | W reruns from step 3 and boots. It never returns `HOST_CAPACITY_FOREIGN`. | Drop step 5's release check: W returns `HOST_CAPACITY_FOREIGN` with capacity free. |
+| **W8: a release between a `HoldersChanged` wake and the new ticket** | W parks behind H1. H2 publishes. The harness stops W with a real debugger: a batch `gdb` breakpoint on W's second `observe` call. While W is stopped there, H1 frees its row. Then the harness continues W. There is no hook in the product. | W sees `released != r_probe` and reruns its probe once. | Re-baseline `r_probe` on each ticket: W parks behind H2. |
+| **W9: racing claimers** | Two processes claim the same free row in a tight loop, each from a barrier, for 10,000 rounds. | Every published `start` carries the winner's generation, and no live holder is ever reclaimed. | Write `start` before the owner exchange: a loser's identity lands in a winner's row, and a live holder is reclaimed. |
 
 The harness's own bound on each witness is a test failure bound. It is not
 part of the product.
@@ -1171,9 +1276,13 @@ pass until HVF CI returns.
 - In further runs, one holder exits normally and one is SIGKILLed. Each
   time the parked run boots.
 - Mutants (a) to (c) must each leave the run parked until the harness
-  bound: (a) take the snapshot after the probe; (b) free the row at
-  cooperative release; (c) join the watcher before firing the cancel. In
-  (c), the run parks only until the stopped holder is killed.
+  bound:
+  - (a) Take the snapshot after the probe. The witness stops the *waiter*
+    with `dtrace` `stop()` on its probe's return, releases a holder, then
+    resumes the waiter. A late snapshot absorbs that release.
+  - (b) Free the row at cooperative release.
+  - (c) Join the watcher before firing the cancel. In (c), the run parks
+    only until the stopped holder is killed.
 
 **The limit.** `HV_NO_RESOURCES` exists only on HVF, so the
 production-entry witness exists only on HVF. That is a backend mechanic,
@@ -1344,12 +1453,13 @@ settled. Round 3 changes one ruled item and raises new ones.
 
 **Round 3, needing a ruling (2.8, hard to undo):**
 
-1. **A new host-wide file, per user.** `/tmp/carrick-kernel-<uid>/host/hvf-vm-ledger.v1`
-   is a cross-process, cross-run layout. Every Carrick build that runs on
-   one machine at the same time must agree on it, so a layout change means a
-   new file name. *Alternative:* a launchd or system daemon that owns the
-   capacity count. That adds a privileged component and a new failure mode
-   (the daemon itself), so it is rejected here.
+1. **A new host-wide file, per user.** `<home>/Library/Caches/carrick/hvf-vm-ledger.v1`
+   (`<home>/.cache/carrick/` off Darwin), where `<home>` comes from the
+   passwd database. It is a cross-process, cross-run layout. Every Carrick
+   build that runs on one machine at the same time must agree on it, so a
+   layout change means a new file name. *Alternative:* a launchd or system
+   daemon that owns the capacity count. That adds a privileged component
+   and a new failure mode (the daemon itself), so it is rejected here.
 2. **The trust boundary is the uid.** Another user's Carrick runs, and a
    `sudo carrick run`, are invisible to this user's ledger and count as
    foreign. When they hold the last capacity, this run fails fast with
@@ -1361,9 +1471,14 @@ settled. Round 3 changes one ruled item and raises new ones.
    boundary, and revisit only on evidence of multi-user HVF hosts.
 3. **The round-2 arena change is revised.** `vm_slots` leaves the arena
    (`ARENA_VERSION` 8). The permit section gains only its `wake_word`
-   (`PERMIT_VERSION` 2). `owner_start` and `Exiting` move to the host
+   (`PERMIT_VERSION` 2). `owner_start` (as the tagged `start`) and `Exiting` move to the host
    ledger. The guest ABI does not change.
-4. **Still open from round 2: a cross-run wait cycle.** A holder blocked on
+4. **vCPU `HV_NO_RESOURCES` becomes a typed refusal** (`VCPU_CAPACITY_AFTER_VM`).
+   Today it is retried. The measured evidence says it cannot happen below
+   the per-VM maximum once the VM exists, and S3c's probe must confirm
+   that. *Alternative:* roll back the VM and wait as a VM waiter. That is
+   kept in reserve, because it has its own livelock question.
+5. **Still open from round 2: a cross-run wait cycle.** A holder blocked on
    the parked run parks forever under the contract; today it fails after
    10 s. Does it need a typed verdict, and on what evidence, given that no
    timeout is allowed? Round 3 adds a related, narrower limit: a parked run
