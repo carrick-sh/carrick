@@ -411,8 +411,8 @@ impl<
             // The census counted these tables with this editor released
             // since: a sibling's fault linked a table the census did not
             // see, without moving the generation or operation sequence
-            // checked above. Contention: the fork reruns from a fresh
-            // census, never answers ENOMEM (#3623).
+            // checked above. Report contention so the caller may rerun from
+            // a fresh census rather than answering ENOMEM (#3623).
             carrick_core::mm::fork::ForkError::Outgrown => MmError::ParentChanged,
             other => MmError::from(other),
         })?;

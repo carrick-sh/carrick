@@ -3491,10 +3491,10 @@ fn owner_fork_child_drops_only_reservation_placeholders() {
 /// before the stock crossing, which runs with the parent's editor released.
 /// A sibling's fault in an already-mapped range links a new page table
 /// without moving the parent's generation or operation sequence. Prepare
-/// then finds more tables than its census counted: the parent changed, so
-/// the fork reruns from a fresh census ("not now"), never answers ENOMEM.
+/// then finds more tables than its census counted and reports ParentChanged.
+/// A fresh census can prepare; the guest caller's rerun is a separate path.
 #[test]
-fn owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_census() {
+fn owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
     let region = Region::new();
     let spaces = AddressSpaces::new();
     let parent = admit_kind(&region, &spaces, 77, ROOT, 1, 0, false);
@@ -3523,7 +3523,7 @@ fn owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_census() 
         Some(MmError::ParentChanged),
         "the grown parent is contention, never ENOMEM"
     );
-    // The rerun's census counts the grown tables and prepares.
+    // A fresh census counts the grown tables and prepares.
     let scratch = portal.census_fork(request, &words, 0).unwrap();
     let plan = portal
         .prepare_fork(request, scratch, &words, no_cow(), 0)
