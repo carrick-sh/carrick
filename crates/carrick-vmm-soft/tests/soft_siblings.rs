@@ -118,7 +118,29 @@ fn soft_x86_production_boot_uses_topology_count() {
             Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
             "an absent peer must be refused without entering the soft CPU"
         );
+        assert_eq!(
+            carrier
+                .into_worker_parts()
+                .expect("worker handoff")
+                .cpu_count(),
+            1
+        );
     }
+}
+
+#[test]
+fn soft_x86_one_cpu_worker_handoff() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .arg("--exact")
+        .arg("soft_x86_production_boot_uses_topology_count")
+        .env("CARRICK_EXPOSED_CPUS", "1")
+        .output()
+        .expect("one CPU production boot subprocess");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
