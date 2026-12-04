@@ -2916,6 +2916,30 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 })
                 .map(|(_, module)| module.clone())
                 .collect();
+            if path.segments.len() > 1 {
+                let module = path
+                    .segments
+                    .iter()
+                    .take(path.segments.len() - 1)
+                    .map(|segment| segment.ident.unraw().to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let module = if let Some(rest) = module.strip_prefix("crate::") {
+                    format!("{}::{rest}", self.krate)
+                } else if let Some(rest) = module.strip_prefix("self::") {
+                    format!("{scope}::{rest}")
+                } else if let Some(rest) = module.strip_prefix("super::") {
+                    format!(
+                        "{}::{rest}",
+                        scope
+                            .rsplit_once("::")
+                            .map_or(scope.as_str(), |(parent, _)| parent)
+                    )
+                } else {
+                    module
+                };
+                candidates.push(module);
+            }
             let mut seen = BTreeSet::new();
             let mut index = 0;
             while index < candidates.len() {
