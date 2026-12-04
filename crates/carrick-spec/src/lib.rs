@@ -322,6 +322,25 @@ impl clap::ValueEnum for ExecBackendRequest {
     }
 }
 
+/// Virtual CPU backend requested by `--vcpu` / `CARRICK_VCPU` (#1486).
+///
+/// Orthogonal to [`ExecBackendRequest`]: `hvpatch` runs the same guest kernel
+/// on either a hardware hypervisor or the VM-free soft CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ::serde::Serialize, ::serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum VcpuBackendRequest {
+    /// Require a hardware hypervisor (HVF on macOS, KVM on Linux).
+    Hardware,
+    /// Run on the VM-free soft CPU (Linux x86_64 CPL0).
+    Soft,
+    /// Prefer hardware when hypervisor capability is present; choose `soft`
+    /// only when hypervisor capability is absent (never after a hardware open
+    /// error).
+    #[default]
+    Auto,
+}
+
 // Relocated to `carrick-guest-mem` (see the note there) so the extracted
 // native-DSR crates can embed these leaf types without inheriting this
 // crate's oci-client/reqwest graph; re-exported so every
@@ -978,6 +997,9 @@ pub struct RunSpec {
     /// Execution backend requested by CLI/API policy.
     #[serde(default)]
     pub exec_backend: ExecBackendRequest,
+    /// Virtual CPU backend requested by `--vcpu` / `CARRICK_VCPU` (#1486).
+    #[serde(default)]
+    pub vcpu: VcpuBackendRequest,
 }
 
 /// Versioned native Linux OCI materialization authority. The native oracle key
