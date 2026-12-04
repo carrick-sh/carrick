@@ -12,13 +12,33 @@ use carrick_core::mm::retirement::{CarrierLogicalOwner, CarrierStage2RecordSpec}
 struct TestBrand;
 struct TestSeal(());
 const SEAL: TestSeal = TestSeal(());
+struct AtomicStatus(std::sync::atomic::AtomicU32);
+impl AtomicStatus {
+    fn new(value: u32) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(value))
+    }
+    fn set(&self, value: u32) {
+        self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn get(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+struct AtomicProof(std::sync::atomic::AtomicBool);
+impl AtomicProof {
+    fn new(value: bool) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(value))
+    }
+    fn set(&self, value: bool) {
+        self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 impl CarrierCustodyBrand for TestBrand {
     type Seal = TestSeal;
     type Released = Released;
-
-    fn parked_release_leaked(generation: CarrierVmGeneration, released: &Released) {
-        released.1.lock().push(format!("leaked:{generation:?}"));
-    }
 }
 
 type Ledger = CarrierVmLedger<TestBrand>;
@@ -27,8 +47,11 @@ type Ledger = CarrierVmLedger<TestBrand>;
 /// physical proof and an ordered record of what the protocol asked of it.
 struct TestVm {
     ledger: std::sync::Arc<Ledger>,
-    destroy_status: std::cell::Cell<u32>,
-    settle_ok: std::cell::Cell<bool>,
+    destroy_status: AtomicStatus,
+    settle_ok: AtomicProof,
+    release_ok: AtomicProof,
+    destroy_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    settle_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     events: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
@@ -36,8 +59,11 @@ impl TestVm {
     fn new(ledger: std::sync::Arc<Ledger>) -> Self {
         Self {
             ledger,
-            destroy_status: std::cell::Cell::new(0),
-            settle_ok: std::cell::Cell::new(true),
+            destroy_status: AtomicStatus::new(0),
+            settle_ok: AtomicProof::new(true),
+            release_ok: AtomicProof::new(true),
+            destroy_hold: parking_lot::Mutex::new(None),
+            settle_hold: parking_lot::Mutex::new(None),
             events: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
@@ -73,6 +99,10 @@ impl CarrierVmHandle for TestVm {
 
     fn destroy_vm(&self, _seal: &TestSeal) -> Stage2Status {
         self.event("destroy_vm");
+        if let Some(hold) = self.destroy_hold.lock().take() {
+            hold.wait();
+            hold.wait();
+        }
         Stage2Status::from_raw(self.destroy_status.get())
     }
 
@@ -90,6 +120,10 @@ impl CarrierVmHandle for TestVm {
         seal: &TestSeal,
         destroying: DestroyingLedger<'id, '_, TestBrand>,
     ) -> Result<(Released, DestroyingTerminalized<'id>), CarrierVmCustodyError> {
+        if !self.release_ok.get() {
+            self.event("release_refused");
+            return Err(CarrierVmCustodyError::LifecycleConflict);
+        }
         let guard = destroying.lock(seal)?;
         let terminalized = guard.terminalized();
         drop(guard);
@@ -105,6 +139,10 @@ impl CarrierVmHandle for TestVm {
 
     fn settle_physical_grants(&self, _seal: &TestSeal) -> Result<(), UnsettledPhysicalGrants> {
         self.event("settle");
+        if let Some(hold) = self.settle_hold.lock().take() {
+            hold.wait();
+            hold.wait();
+        }
         if self.settle_ok.get() {
             Ok(())
         } else {
@@ -981,6 +1019,106 @@ fn live_destroy_entry_retries_a_parked_destroying_generation_to_vacant() {
     assert!(vm.events.lock().is_empty(), "{:?}", vm.events.lock());
 }
 
+/// Two live callers enter the production destroy protocol while the first
+/// owns the release. A direct duplicate commit is refused without moving a
+/// value; the second destroy enrols on the release edge and then succeeds.
+#[test]
+fn concurrent_destroy_and_commit_keep_one_release_owner() {
+    let (ledger, generation) = live_ledger();
+    let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
+    let hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *vm.settle_hold.lock() = Some(std::sync::Arc::clone(&hold));
+    let first_vm = std::sync::Arc::clone(&vm);
+    let first = std::thread::spawn(move || destroy_live(&first_vm));
+    hold.wait(); // The first caller owns Released and is inside the proof.
+
+    assert!(commit_destroy(&SEAL, &*vm, generation).is_err());
+    assert!(!ledger.has_parked_release());
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(generation)
+    );
+    let second_vm = std::sync::Arc::clone(&vm);
+    let second = std::thread::spawn(move || destroy_live(&second_vm));
+    hold.wait();
+    assert_eq!(first.join().expect("first destroy thread"), Ok(()));
+    assert_eq!(second.join().expect("second destroy thread"), Ok(()));
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+    let events = vm.events.lock();
+    assert_eq!(
+        events.iter().filter(|event| *event == "destroy_vm").count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "release_destroyed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("released-dropped"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn raw_destroy_in_flight_refuses_a_second_commit() {
+    let (ledger, generation) = live_ledger();
+    let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
+    let hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *vm.destroy_hold.lock() = Some(std::sync::Arc::clone(&hold));
+    let first_vm = std::sync::Arc::clone(&vm);
+    let first = std::thread::spawn(move || destroy_live(&first_vm));
+    hold.wait();
+    assert!(commit_destroy(&SEAL, &*vm, generation).is_err());
+    assert!(!ledger.has_parked_release());
+    hold.wait();
+    assert_eq!(first.join().expect("destroy thread"), Ok(()));
+    let events = vm.events.lock();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "release_destroyed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn release_refusal_reenters_through_the_live_destroy_entry() {
+    let (ledger, generation) = live_ledger();
+    let vm = TestVm::new(std::sync::Arc::clone(&ledger));
+    vm.release_ok.set(false);
+    assert_eq!(
+        destroy_live(&vm),
+        Err(CarrierVmDestroyError::Transition {
+            transition: "commit_destroy",
+            error: CarrierVmCustodyError::LifecycleConflict,
+        })
+    );
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(generation)
+    );
+    vm.events.lock().clear();
+    vm.release_ok.set(true);
+    assert_eq!(destroy_live(&vm), Ok(()));
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+    let events = vm.events.lock();
+    assert!(!events.iter().any(|event| event == "destroy_vm"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "release_destroyed")
+            .count(),
+        1
+    );
+}
+
 /// Review P0 2 on #3536 round 3: a ledger dropped while a refused commit's
 /// released custody is parked must not free it (HVF's owns fork-stock
 /// backing, which only the physical proof may release): the custody leaks.
@@ -1003,9 +1141,5 @@ fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
         "parked custody freed without its physical proof: {:?}",
         events.lock()
     );
-    assert_eq!(
-        *events.lock(),
-        vec![format!("leaked:{generation:?}")],
-        "the leak is reported once, for the exact Destroying generation"
-    );
+    let _ = generation;
 }
