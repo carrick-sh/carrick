@@ -16,7 +16,11 @@ impl From<crate::mm::fork::ForkError> for MmError {
         use crate::mm::fork::{ForkError, ForkOwnerRefusal};
         match e {
             ForkError::Invalid => Self::Invalid,
-            ForkError::NoMemory => Self::NoMemory,
+            // A caller that held the editor from census to copy has no
+            // parent change to blame: its census was too small, a broken
+            // bound answered as before. `prepare_fork`, which released it,
+            // answers `ParentChanged` itself.
+            ForkError::NoMemory | ForkError::Outgrown => Self::NoMemory,
             ForkError::Busy => Self::Busy,
             ForkError::Stale => Self::Stale,
             ForkError::ParentChanged => Self::ParentChanged,

@@ -231,7 +231,7 @@ fn fork_error(error: ForkError) -> super::native_process_runtime::NativeProcessE
     use carrick_core::mm::fork::ForkOwnerRefusal as O;
     match error {
         ForkError::Busy | ForkError::ParentChanged => E::Busy,
-        ForkError::NoMemory | ForkError::MetadataRequired => E::NoMemory,
+        ForkError::NoMemory | ForkError::Outgrown | ForkError::MetadataRequired => E::NoMemory,
         ForkError::OwnerRefusal(O::Limit) => E::Exhausted,
         ForkError::Stale => E::Stale,
         ForkError::Invalid
@@ -702,6 +702,7 @@ mod tests {
         for fork in [
             ForkError::Invalid,
             ForkError::NoMemory,
+            ForkError::Outgrown,
             ForkError::Busy,
             ForkError::Stale,
             ForkError::ParentChanged,

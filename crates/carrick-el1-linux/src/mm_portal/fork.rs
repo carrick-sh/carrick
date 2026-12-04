@@ -406,7 +406,16 @@ impl<
                 base: 0,
                 child_offset: 0,
             },
-        )?;
+        )
+        .map_err(|error| match error {
+            // The census counted these tables with this editor released
+            // since: a sibling's fault linked a table the census did not
+            // see, without moving the generation or operation sequence
+            // checked above. Contention: the fork reruns from a fresh
+            // census, never answers ENOMEM (#3623).
+            carrick_core::mm::fork::ForkError::Outgrown => MmError::ParentChanged,
+            other => MmError::from(other),
+        })?;
         if scratch.reads.iter().any(|(pa, _)| {
             request.child_tables.contains(*pa) || request.parent_tables.contains(*pa)
         }) {
