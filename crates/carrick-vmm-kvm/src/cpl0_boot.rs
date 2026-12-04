@@ -716,7 +716,7 @@ impl Cpl0Carrier {
         self.custody.birth_serial_source()
     }
 
-    /// The in-kernel KVM statistics of this carrier's two vCPUs, scoped to
+    /// The in-kernel KVM statistics of this carrier's live vCPUs, scoped to
     /// this carrier: the handle outlives the run that consumes the carrier,
     /// so a witness reads exactly the exits its own guest caused. An absent
     /// `KVM_GET_STATS_FD` is an error, never an empty census.
@@ -739,7 +739,7 @@ impl Cpl0Carrier {
         self.custody.bind_initial_task_identity(identity)
     }
 
-    /// Transfer the two physical CPUs to executor adapters after completing
+    /// Transfer the topology's physical CPUs to executor adapters after completing
     /// the bootstrap I/O steps. The returned root image is the state to
     /// publish under the kernel scheduler's first execution lease.
     pub fn into_worker_parts(

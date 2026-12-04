@@ -2787,11 +2787,22 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.current_owner = previous_owner
             .as_ref()
             .map(|parent| format!("{parent}::{name}"));
-        if item.trait_.as_ref().is_some_and(|(_, path, _)| {
-            path.segments
-                .last()
-                .is_some_and(|segment| segment.ident == "CarrierBackend")
-        }) {
+        let carrier_backend = item.trait_.as_ref().is_some_and(|(_, path, _)| {
+            let ty = syn::Type::Path(syn::TypePath {
+                qself: None,
+                path: path.clone(),
+            });
+            authority_type(
+                &ty,
+                &self.census.aliases,
+                &self.census.projections,
+                &self.prefix(),
+                &mut self.census.alias_resolution,
+                &["CarrierBackend"],
+                true,
+            )
+        });
+        if carrier_backend {
             self.census.capability_mints.push(ApiSite {
                 file: self.file.clone(),
                 line: item.span().start().line,
