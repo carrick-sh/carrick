@@ -1092,7 +1092,7 @@ impl ForkReserveFlight {
 
 /// Busy is host contention, never a guest refusal. The caller enrols on the
 /// reserve release and probes once before rerunning the retained crossing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForkReserveStartError {
     Busy(ForkReserveRelease),
     Refused(ForkStockRefusal),
@@ -1105,8 +1105,16 @@ impl PartialEq<ForkStockRefusal> for ForkReserveStartError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ForkReserveRelease(NonZeroU64);
+#[derive(Clone, Debug)]
+pub struct ForkReserveRelease(Arc<ForkReserveFlight>);
+
+impl PartialEq for ForkReserveRelease {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ForkReserveRelease {}
 
 impl<C> AdmittedForkCustody<C> {
     pub fn completion(&self) -> carrick_el1_abi::PortalForkCompletion {
@@ -3592,10 +3600,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             return match self
                 .reserve_flights
                 .get(&serial)
-                .map(|flight| flight.status())
+                .map(|flight| (flight.status(), Arc::clone(flight)))
             {
-                Some(ForkReserveFlightStatus::InFlight) => {
-                    Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)))
+                Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(flight)))
                 }
                 _ => Err(ForkReserveStartError::Broken),
             };
@@ -3637,10 +3645,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             return match self
                 .reserve_flights
                 .get(&serial)
-                .map(|flight| flight.status())
+                .map(|flight| (flight.status(), Arc::clone(flight)))
             {
-                Some(ForkReserveFlightStatus::InFlight) => {
-                    Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)))
+                Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(flight)))
                 }
                 _ => Err(ForkReserveStartError::Broken),
             };
@@ -3705,7 +3713,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.pending[index].reserving = None;
         self.reserving_children.remove(&ticket.child_key);
         let result = if settlement.words != ticket.settlement_words {
-            Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid))
+            // This wire record is not the crossing that minted the ticket.
+            // Release the reservation, but leave the foreign reply untouched.
+            Err(ForkStockRefusal::Invalid)
         } else {
             match retained {
                 Err(refusal) => Err(self.refuse_settlement(settlement, refusal)),
@@ -3741,15 +3751,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// this probe; otherwise the waiter runs once at completion.
     pub fn enrol_reserve_release(
         &mut self,
-        observed: ForkReserveRelease,
+        observed: &ForkReserveRelease,
         wake: StockReleaseWake,
     ) -> bool {
-        if let Some(flight) = self.reserve_flights.get(&observed.0) {
-            flight.enrol(wake)
-        } else {
-            wake.deliver();
-            true
-        }
+        observed.0.enrol(wake)
     }
 
     /// Synchronous adapter for carriers whose backend custody still shares
@@ -3836,10 +3841,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 match self
                     .reserve_flights
                     .get(&serial)
-                    .map(|flight| flight.status())
+                    .map(|flight| (flight.status(), Arc::clone(flight)))
                 {
-                    Some(ForkReserveFlightStatus::InFlight) => {
-                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(serial))
+                    Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(flight))
                     }
                     _ => ForkStockServiceError::AbandonedReserve,
                 },
@@ -3899,10 +3904,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 match self
                     .reserve_flights
                     .get(&serial)
-                    .map(|flight| flight.status())
+                    .map(|flight| (flight.status(), Arc::clone(flight)))
                 {
-                    Some(ForkReserveFlightStatus::InFlight) => {
-                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(serial))
+                    Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(flight))
                     }
                     _ => ForkStockServiceError::AbandonedReserve,
                 },

@@ -52,7 +52,7 @@ fn reserve_ticket_busy_wakes_once_and_late_enrolment_probes_release() {
             |_| true,
             |_| true,
         ),
-        Err(ForkStockServiceError::ReserveInFlight(observed)),
+        Err(ForkStockServiceError::ReserveInFlight(observed.clone())),
         "abort may not retire a loan while its backend action is in flight"
     );
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -62,12 +62,12 @@ fn reserve_ticket_busy_wakes_once_and_late_enrolment_probes_release() {
             wakes.fetch_add(1, Ordering::AcqRel);
         })
     };
-    assert!(!stock.enrol_reserve_release(observed, wake(&wakes)));
+    assert!(!stock.enrol_reserve_release(&observed, wake(&wakes)));
     stock
         .complete_reserve_custody(ticket, &mut first, Ok(()))
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
-    assert!(stock.enrol_reserve_release(observed, wake(&wakes)));
+    assert!(stock.enrol_reserve_release(&observed, wake(&wakes)));
     assert_eq!(wakes.load(Ordering::Acquire), 2);
     assert_eq!(
         stock
@@ -124,7 +124,7 @@ fn reserve_release_is_scoped_to_its_exact_holder() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&wakes);
     assert!(!stock.enrol_reserve_release(
-        observed,
+        &observed,
         StockReleaseWake::new(move || {
             counted.fetch_add(1, Ordering::AcqRel);
         }),
@@ -180,7 +180,7 @@ fn reserve_release_cannot_enrol_on_another_stock_with_the_same_serial() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&wakes);
     assert!(!second_stock.enrol_reserve_release(
-        observed,
+        &observed,
         StockReleaseWake::new(move || {
             counted.fetch_add(1, Ordering::AcqRel);
         }),
@@ -230,7 +230,7 @@ fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
     stock
         .complete_reserve_custody(ticket, &mut first_record, Ok(()))
         .unwrap();
-    assert!(stock.enrol_reserve_release(observed, StockReleaseWake::new(|| {})));
+    assert!(stock.enrol_reserve_release(&observed, StockReleaseWake::new(|| {})));
     assert_eq!(
         stock
             .begin_reserve_custody(peer, &mut second_record, |_| true, |_| true)
@@ -340,7 +340,7 @@ fn abandoned_reserve_ticket_wakes_contender_and_fails_closed() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&wakes);
     assert!(!stock.enrol_reserve_release(
-        observed,
+        &observed,
         StockReleaseWake::new(move || {
             counted.fetch_add(1, Ordering::AcqRel);
         }),
@@ -418,7 +418,7 @@ fn reserve_ticket_explorer_covers_refusal_completion_and_abandonment() {
                 counted.fetch_add(1, Ordering::AcqRel);
             });
             if enrol_first {
-                assert!(!stock.enrol_reserve_release(observed, wake.clone()));
+                assert!(!stock.enrol_reserve_release(&observed, wake.clone()));
             }
             match outcome {
                 0 => {
@@ -463,7 +463,7 @@ fn reserve_ticket_explorer_covers_refusal_completion_and_abandonment() {
                 }
             }
             if !enrol_first {
-                assert!(stock.enrol_reserve_release(observed, wake));
+                assert!(stock.enrol_reserve_release(&observed, wake));
             }
             assert_eq!(wakes.load(Ordering::Acquire), 1);
         }
@@ -536,7 +536,7 @@ fn reserve_ticket_loom_no_lost_release_across_two_live_threads() {
                 let wake = StockReleaseWake::new(move || {
                     wakes.fetch_add(1, Ordering::AcqRel);
                 });
-                stock.lock().unwrap().enrol_reserve_release(observed, wake);
+                stock.lock().unwrap().enrol_reserve_release(&observed, wake);
                 true
             })
         };
