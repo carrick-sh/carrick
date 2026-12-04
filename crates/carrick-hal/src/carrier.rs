@@ -152,11 +152,9 @@ pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
         .min(usize::from(limits.image_cpu_capacity.get()))
         .min(limits.per_vm_vcpu_max.get() as usize);
     let count = NonZeroU8::new(count as u8).unwrap_or(NonZeroU8::MIN);
-    let budget = NonZeroU32::new(u32::from(count.get()).min(limits.per_vm_vcpu_max.get()))
-        .unwrap_or(NonZeroU32::MIN);
     CarrierTopology {
         cpu_count: CpuCount::new(count),
-        vcpu_budget: VcpuBudget::new(budget),
+        vcpu_budget: VcpuBudget::new(limits.per_vm_vcpu_max),
         backend: core::marker::PhantomData,
     }
 }
