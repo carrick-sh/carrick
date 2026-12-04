@@ -1863,8 +1863,10 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     /// `mm`'s own vacated private slot of exactly `len` bytes, if it has one
     /// (#3623): an owner-grant window whose every alias `mm` unmapped and
     /// that no other MM holds in any way ([`SlotHolds::vacated_by`]).
-    /// Bootstrap memory, file windows, COW arena chunks, slots an inheritor
-    /// ever named and slots holding a CR3/table arena are never vacated.
+    /// Bootstrap memory, file windows, COW arena chunks and slots holding a
+    /// CR3/table arena are never vacated, nor is a slot an inheritor still
+    /// holds by an alias or an undrained debt (the holds ledger), nor one
+    /// with a live inherited identity.
     /// The lowest such slot is chosen, so the choice does not depend on
     /// which CPU unmapped first.
     pub fn vacated_private(
@@ -1907,11 +1909,13 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     ///
     /// # Safety
     /// The caller holds an exclusion of `mm`'s editor, so no guest edit of
-    /// `mm` runs, and every alias `mm` unlinked from the slot was retired by
-    /// a guest descriptor edit whose receipt followed its cross-CPU drain
-    /// (`execute_native_descriptor_txn`): no translation of the slot's
-    /// frames survives in any context of `mm`. The drain debts are that
-    /// drain, already acknowledged.
+    /// `mm` runs, and every alias `mm` unlinked from the slot was either
+    /// retired in ring (munmap's retirement invalidates the range on every
+    /// CPU running `mm`, or locally, before the owed return is journaled:
+    /// `InitialWords::invalidate_range`) or unlinked by a host edit whose
+    /// drain its caller ran under the same exclusion: no translation of the
+    /// slot's frames survives in any context of `mm`. The drain debts are
+    /// those drains, already acknowledged.
     pub unsafe fn reclaim_vacated(
         &mut self,
         mm: NonZeroU64,
@@ -1939,6 +1943,9 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 std::io::Error::last_os_error()
             )));
         }
+        // A carrier that caches decoded guest code per page (the soft CPU)
+        // must forget the old bytes; KVM ignores it.
+        self.vm.host_wrote_ram(extent.base, extent.len);
         if let Err(reason) = self.holds.reclaim(handle.slot, key(mm)) {
             self.quarantined = true;
             return Err(hold_error(reason));
