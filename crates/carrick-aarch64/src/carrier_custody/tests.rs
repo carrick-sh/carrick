@@ -52,6 +52,7 @@ struct TestVm {
     release_ok: AtomicProof,
     destroy_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     settle_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    released_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     events: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
@@ -64,6 +65,7 @@ impl TestVm {
             release_ok: AtomicProof::new(true),
             destroy_hold: parking_lot::Mutex::new(None),
             settle_hold: parking_lot::Mutex::new(None),
+            released_hold: parking_lot::Mutex::new(None),
             events: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
@@ -153,6 +155,10 @@ impl CarrierVmHandle for TestVm {
     fn vm_released(&self, _seal: &TestSeal) {
         let lifecycle = self.ledger.lock(&SEAL).lifecycle();
         self.event(format!("vm_released:{lifecycle:?}"));
+        if let Some(hold) = self.released_hold.lock().take() {
+            hold.wait();
+            hold.wait();
+        }
     }
 }
 
@@ -367,6 +373,7 @@ fn commit_destroy_joins_releases_and_proves_before_publishing_vacant() {
             "release_destroyed".to_owned(),
             "settle".to_owned(),
             format!("released-dropped:{destroying}"),
+            format!("vm_released:{destroying}"),
         ],
         "callbacks join, custody releases and the proof settles before Vacant"
     );
@@ -478,20 +485,48 @@ fn backend_destroy_failure_preserves_live_custody_and_skips_release_publication(
 }
 
 #[test]
-fn backend_destroy_success_terminalizes_before_release_publication() {
-    let (ledger, _) = live_ledger();
+fn backend_destroy_success_publishes_release_before_vacant() {
+    let (ledger, generation) = live_ledger();
     let vm = TestVm::new(std::sync::Arc::clone(&ledger));
     destroy_live(&vm).expect("destroy transaction succeeds");
     assert_eq!(
         vm.events.lock().last().map(String::as_str),
-        Some(format!("vm_released:{:?}", CarrierVmLifecycle::Vacant).as_str()),
-        "release is published after Vacant"
+        Some(
+            format!(
+                "vm_released:{:?}",
+                CarrierVmLifecycle::Destroying(generation)
+            )
+            .as_str()
+        ),
+        "release is published while the generation still bars a successor"
     );
     assert_eq!(
         vm.events.lock().first().map(String::as_str),
         Some("destroy_begun")
     );
     assert!(ledger.begin_create(&SEAL).is_ok());
+}
+
+#[test]
+fn release_publication_blocks_successor_admission_until_complete() {
+    let (ledger, generation) = live_ledger();
+    let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
+    let hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *vm.released_hold.lock() = Some(std::sync::Arc::clone(&hold));
+    let first_vm = std::sync::Arc::clone(&vm);
+    let first = std::thread::spawn(move || destroy_live(&first_vm));
+    hold.wait();
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Destroying(generation)
+    );
+    assert_eq!(
+        ledger.begin_create(&SEAL),
+        Err(CarrierVmCustodyError::LifecycleConflict)
+    );
+    hold.wait();
+    assert_eq!(first.join().expect("destroy thread"), Ok(()));
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
 }
 
 #[test]
@@ -970,6 +1005,7 @@ fn unsettled_physical_grants_keep_the_released_custody_alive() {
             format!("join:{destroying}"),
             "settle".to_owned(),
             format!("released-dropped:{destroying}"),
+            format!("vm_released:{destroying}"),
         ],
         "the retry releases nothing twice and drops the custody once, after the proof"
     );
@@ -1006,9 +1042,9 @@ fn live_destroy_entry_retries_a_parked_destroying_generation_to_vacant() {
             format!("join:{destroying}"),
             "settle".to_owned(),
             format!("released-dropped:{destroying}"),
-            format!("vm_released:{:?}", CarrierVmLifecycle::Vacant),
+            format!("vm_released:{destroying}"),
         ],
-        "no second raw destroy or release; the release publishes once, at Vacant"
+        "no second raw destroy or release; the release publishes once before Vacant"
     );
     assert!(!ledger.has_parked_release());
     assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
@@ -1039,11 +1075,23 @@ fn concurrent_destroy_and_commit_keep_one_release_owner() {
         CarrierVmLifecycle::Destroying(generation)
     );
     let second_vm = std::sync::Arc::clone(&vm);
+    let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *ledger.waiter_resume_hold.lock() = Some(std::sync::Arc::clone(&resume));
     let second = std::thread::spawn(move || destroy_live(&second_vm));
+    ledger.wait_for_registered_waiter();
     hold.wait();
     assert_eq!(first.join().expect("first destroy thread"), Ok(()));
+    resume.wait();
+    let successor = ledger.begin_create(&SEAL).expect("admit successor");
+    ledger
+        .commit_create(&SEAL, successor, || {})
+        .expect("publish successor");
+    resume.wait();
     assert_eq!(second.join().expect("second destroy thread"), Ok(()));
-    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Live(successor)
+    );
     let events = vm.events.lock();
     assert_eq!(
         events.iter().filter(|event| *event == "destroy_vm").count(),
@@ -1075,6 +1123,7 @@ fn raw_destroy_in_flight_refuses_a_second_commit() {
     let first = std::thread::spawn(move || destroy_live(&first_vm));
     hold.wait();
     assert!(commit_destroy(&SEAL, &*vm, generation).is_err());
+    assert!(ledger.abort_destroy(&SEAL, generation).is_err());
     assert!(!ledger.has_parked_release());
     hold.wait();
     assert_eq!(first.join().expect("destroy thread"), Ok(()));

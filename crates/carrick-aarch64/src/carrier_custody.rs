@@ -364,10 +364,14 @@ pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
     state: parking_lot::Mutex<CarrierVmLedgerState>,
     /// The carrier's released custody of a Destroying generation whose
     /// commit was refused after the release: it outlives the physical
-    /// proof, and only [`commit_destroy`] of that generation takes it back.
-    /// Lock order: `state`, then `parked`.
+    /// proof, and only the release owner of that generation takes it back.
+    /// Lock order: `state`, then `release`.
     release: parking_lot::Mutex<ReleaseSlot<B::Released>>,
     release_changed: parking_lot::Condvar,
+    #[cfg(test)]
+    waiter_registered: parking_lot::Condvar,
+    #[cfg(test)]
+    waiter_resume_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
@@ -390,6 +394,8 @@ enum ReleasePhase<R> {
 struct ReleaseSlot<R> {
     phase: ReleasePhase<R>,
     epoch: u64,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// The only authority allowed to finish or park an in-flight release.
@@ -402,6 +408,9 @@ struct ReleaseOwner<'a, B: CarrierCustodyBrand> {
 
 impl<B: CarrierCustodyBrand> Drop for ReleaseOwner<'_, B> {
     fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
         let mut slot = self.ledger.release.lock();
         debug_assert!(matches!(slot.phase, ReleasePhase::Releasing(g) if g == self.generation));
         slot.phase = match self.released.take() {
@@ -599,8 +608,14 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
             release: parking_lot::Mutex::new(ReleaseSlot {
                 phase: ReleasePhase::Never,
                 epoch: 0,
+                #[cfg(test)]
+                waiters: 0,
             }),
             release_changed: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            waiter_registered: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            waiter_resume_hold: parking_lot::Mutex::new(None),
             brand: core::marker::PhantomData,
         }
     }
@@ -742,16 +757,19 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         let mut state = self.state.lock();
         match state.lifecycle {
             CarrierVmLifecycle::Destroying(current) if current == generation => {
-                if matches!(
-                    self.release.lock().phase,
+                let mut slot = self.release.lock();
+                match slot.phase {
+                    ReleasePhase::Never => {}
+                    ReleasePhase::RawDestroyInFlight(_) => {
+                        return Err(CarrierVmCustodyError::DestroyInFlight);
+                    }
                     ReleasePhase::Parked(_)
-                        | ReleasePhase::Releasing(_)
-                        | ReleasePhase::ReadyToRelease(_)
-                ) {
-                    return Err(CarrierVmCustodyError::ReleasedCustodyParked);
+                    | ReleasePhase::Releasing(_)
+                    | ReleasePhase::ReadyToRelease(_) => {
+                        return Err(CarrierVmCustodyError::ReleasedCustodyParked);
+                    }
                 }
                 state.lifecycle = CarrierVmLifecycle::Live(generation);
-                let mut slot = self.release.lock();
                 slot.phase = ReleasePhase::Never;
                 slot.epoch = slot.epoch.wrapping_add(1);
                 self.release_changed.notify_all();
@@ -847,14 +865,50 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         }
     }
 
+    /// Only the production caller that ran raw destroy may roll that attempt
+    /// back after a backend refusal. A public abort cannot claim RawInFlight.
+    fn abort_raw_destroy(&self, generation: CarrierVmGeneration) {
+        let mut state = self.state.lock();
+        let mut slot = self.release.lock();
+        debug_assert!(
+            matches!(state.lifecycle, CarrierVmLifecycle::Destroying(g) if g == generation)
+        );
+        debug_assert!(matches!(slot.phase, ReleasePhase::RawDestroyInFlight(g) if g == generation));
+        state.lifecycle = CarrierVmLifecycle::Live(generation);
+        slot.phase = ReleasePhase::Never;
+        slot.epoch = slot.epoch.wrapping_add(1);
+        self.release_changed.notify_all();
+    }
+
     /// Enrol on the release edge, then probe its epoch once under the wait
     /// lock. A completed release cannot be missed between entry and enrolment.
     fn await_release_edge(&self, observed: u64) {
         let mut slot = self.release.lock();
         if slot.epoch == observed {
+            #[cfg(test)]
+            {
+                slot.waiters += 1;
+                self.waiter_registered.notify_all();
+            }
             self.release_changed
                 .wait_while(&mut slot, |slot| slot.epoch == observed);
+            #[cfg(test)]
+            {
+                slot.waiters -= 1;
+                drop(slot);
+                if let Some(hold) = self.waiter_resume_hold.lock().take() {
+                    hold.wait();
+                    hold.wait();
+                }
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn wait_for_registered_waiter(&self) {
+        let mut slot = self.release.lock();
+        self.waiter_registered
+            .wait_while(&mut slot, |slot| slot.waiters == 0);
     }
 
     fn await_inflight_release(&self) {
@@ -868,16 +922,29 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
 
     /// Whether the released custody of a refused destroy commit is parked.
     pub fn has_parked_release(&self) -> bool {
-        matches!(self.release.lock().phase, ReleasePhase::Parked(_))
+        let slot = self.release.lock();
+        matches!(slot.phase, ReleasePhase::Parked(_))
     }
 
-    /// The one entry of a Live-target destroy, a match on the lifecycle
-    /// under one lock: `Live` begins (`Live → Destroying`); `Destroying`
-    /// with its own parked custody takes that custody back for the retried
-    /// commit (re-terminalizing the generation's records); `Vacant` has
-    /// nothing left to destroy. Anything else is refused.
-    fn enter_live_destroy(&self) -> Result<LiveDestroyEntry, CarrierVmDestroyError> {
+    /// The one entry of a Live-target destroy. A retry keeps its first
+    /// observed generation, so a successor cannot be mistaken for its VM.
+    /// `Live` begins raw destruction; `Destroying` with retained custody
+    /// retries the release; `Vacant` means that generation is done.
+    fn enter_live_destroy(
+        &self,
+        expected: Option<CarrierVmGeneration>,
+    ) -> Result<LiveDestroyEntry, CarrierVmDestroyError> {
         let mut state = self.state.lock();
+        if let Some(expected) = expected {
+            let current = match state.lifecycle {
+                CarrierVmLifecycle::Live(generation)
+                | CarrierVmLifecycle::Destroying(generation) => Some(generation),
+                CarrierVmLifecycle::Creating(_) | CarrierVmLifecycle::Vacant => None,
+            };
+            if current != Some(expected) {
+                return Ok(LiveDestroyEntry::Vacant);
+            }
+        }
         match state.lifecycle {
             CarrierVmLifecycle::Live(generation) => {
                 state.lifecycle = CarrierVmLifecycle::Destroying(generation);
@@ -903,7 +970,9 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
                     }),
                     ReleasePhase::Never
                     | ReleasePhase::RawDestroyInFlight(_)
-                    | ReleasePhase::Releasing(_) => Ok(LiveDestroyEntry::Busy(slot.epoch)),
+                    | ReleasePhase::Releasing(_) => {
+                        Ok(LiveDestroyEntry::ReleasePending(generation, slot.epoch))
+                    }
                 }
             }
             CarrierVmLifecycle::Vacant => Ok(LiveDestroyEntry::Vacant),
@@ -1333,10 +1402,16 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         }
     }
 
-    fn finish_destroy(&self, generation: CarrierVmGeneration) -> Result<(), CarrierVmCustodyError> {
+    fn finish_destroy(&self, owner: &mut ReleaseOwner<'_, B>) -> Result<(), CarrierVmCustodyError> {
         let mut state = self.state.lock();
-        Self::terminal_check(&state, generation)?;
+        Self::terminal_check(&state, owner.generation)?;
+        let mut slot = self.release.lock();
+        debug_assert!(matches!(slot.phase, ReleasePhase::Releasing(g) if g == owner.generation));
+        slot.phase = ReleasePhase::Never;
+        owner.completed = true;
         state.lifecycle = CarrierVmLifecycle::Vacant;
+        slot.epoch = slot.epoch.wrapping_add(1);
+        self.release_changed.notify_all();
         Ok(())
     }
 }
@@ -1403,7 +1478,8 @@ pub trait CarrierVmHandle {
         seal: &<Self::Brand as CarrierCustodyBrand>::Seal,
     ) -> Result<(), UnsettledPhysicalGrants>;
 
-    /// The VM is gone and custody is Vacant: publish the release.
+    /// Publish the physical VM release while the ledger still bars a
+    /// successor. This callback must not re-enter the ledger.
     fn vm_released(&self, seal: &<Self::Brand as CarrierCustodyBrand>::Seal);
 }
 
@@ -1446,18 +1522,12 @@ fn commit_owned<V: CarrierVmHandle>(
     if vm.settle_physical_grants(seal).is_err() {
         return Err(CarrierVmCustodyError::UnsettledPhysicalGrants);
     }
-    if let Err(error) =
-        CarrierVmLedger::<V::Brand>::terminal_check(&ledger.state.lock(), generation)
-    {
-        return Err(error);
-    }
+    CarrierVmLedger::<V::Brand>::terminal_check(&ledger.state.lock(), generation)?;
     // Dropping the custody may settle record pins through the ledger, so it
     // runs outside the ledger lock; the Vacant publish re-checks.
     drop(owner.released.take());
-    let result = ledger.finish_destroy(generation);
-    owner.completed = result.is_ok();
-    drop(owner);
-    result
+    vm.vm_released(seal);
+    ledger.finish_destroy(&mut owner)
 }
 
 /// Which generation a [`destroy_vm_with_custody`] destroys.
@@ -1478,7 +1548,7 @@ enum LiveDestroyEntry {
     RetryRelease(CarrierVmGeneration),
     /// Another caller owns the raw destroy or release. The epoch identifies
     /// the release edge to enrol on before probing and rerunning.
-    Busy(u64),
+    ReleasePending(CarrierVmGeneration, u64),
     /// No VM and no custody left: the destroy is done.
     Vacant,
 }
@@ -1524,27 +1594,38 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
         move |error| CarrierVmDestroyError::Transition { transition, error }
     };
     let generation = match target {
-        CarrierVmDestroyTarget::Live => loop {
-            match ledger.enter_live_destroy()? {
-                LiveDestroyEntry::Begin(generation) => {
-                    vm.destroy_begun(seal);
-                    break generation;
-                }
-                LiveDestroyEntry::RetryRelease(generation) => {
-                    match commit_destroy(seal, vm, generation) {
-                        Err(CarrierVmCustodyError::DestroyInFlight) => {
-                            ledger.await_inflight_release();
-                            continue;
-                        }
-                        result => result.map_err(transition("commit_destroy"))?,
+        CarrierVmDestroyTarget::Live => {
+            let mut expected = None;
+            loop {
+                match ledger.enter_live_destroy(expected)? {
+                    LiveDestroyEntry::Begin(generation) => {
+                        vm.destroy_begun(seal);
+                        break generation;
                     }
-                    vm.vm_released(seal);
-                    return Ok(());
+                    LiveDestroyEntry::RetryRelease(generation) => {
+                        expected = Some(generation);
+                        let owner = match ledger.claim_release(generation) {
+                            Err(CarrierVmCustodyError::DestroyInFlight) => {
+                                ledger.await_inflight_release();
+                                continue;
+                            }
+                            Err(
+                                CarrierVmCustodyError::LifecycleConflict
+                                | CarrierVmCustodyError::StaleGeneration,
+                            ) => continue,
+                            result => result.map_err(transition("commit_destroy"))?,
+                        };
+                        commit_owned(seal, vm, owner).map_err(transition("commit_destroy"))?;
+                        return Ok(());
+                    }
+                    LiveDestroyEntry::Vacant => return Ok(()),
+                    LiveDestroyEntry::ReleasePending(generation, epoch) => {
+                        expected = Some(generation);
+                        ledger.await_release_edge(epoch);
+                    }
                 }
-                LiveDestroyEntry::Vacant => return Ok(()),
-                LiveDestroyEntry::Busy(epoch) => ledger.await_release_edge(epoch),
             }
-        },
+        }
         CarrierVmDestroyTarget::Creating(generation) => {
             if ledger.creating_generation() != Some(generation) {
                 return Err(CarrierVmDestroyError::NoExactCreating(generation));
@@ -1556,9 +1637,7 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
     let status = vm.destroy_vm(seal);
     if status != 0 {
         if matches!(target, CarrierVmDestroyTarget::Live) {
-            ledger
-                .abort_destroy(seal, generation)
-                .map_err(transition("abort_destroy"))?;
+            ledger.abort_raw_destroy(generation);
         }
         return Err(CarrierVmDestroyError::Backend { status, target });
     }
@@ -1567,7 +1646,6 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
         CarrierVmDestroyTarget::Live => {
             let owner = ledger.raw_destroy_finished(generation);
             commit_owned(seal, vm, owner).map_err(transition("commit_destroy"))?;
-            vm.vm_released(seal);
             Ok(())
         }
         CarrierVmDestroyTarget::Creating(_) => ledger
