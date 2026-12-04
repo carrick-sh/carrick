@@ -2998,9 +2998,19 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                                     .map(|part| part.ident.unraw().to_string())
                                     .collect::<Vec<_>>()
                                     .join("::");
-                                let (resolved, _) =
+                                let (resolved, relative) =
                                     resolve_module_path(&path, alias_scope, &self.krate);
                                 candidates.push(format!("{resolved}{suffix}"));
+                                if relative {
+                                    let mut parent = alias_scope;
+                                    loop {
+                                        candidates.push(format!("{parent}::{resolved}{suffix}"));
+                                        let Some((outer, _)) = parent.rsplit_once("::") else {
+                                            break;
+                                        };
+                                        parent = outer;
+                                    }
+                                }
                             }
                         }
                     }

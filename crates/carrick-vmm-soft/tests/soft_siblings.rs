@@ -72,8 +72,19 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
             facts.executors(),
             carrick_el1_abi::ThreadExecutors::RingScheduled
         );
-        assert_eq!(facts.cpu_count().get().get(), 2);
-        assert_eq!(facts.vcpu_budget().get().get(), 2);
+        let expected = std::env::var("CARRICK_EXPOSED_CPUS")
+            .ok()
+            .map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|count| count.get())
+                        .unwrap_or(1)
+                },
+                |value| value.parse::<usize>().expect("CPU exposure"),
+            )
+            .min(2) as u8;
+        assert_eq!(facts.cpu_count().get().get(), expected);
+        assert_eq!(facts.vcpu_budget().get().get(), u32::from(expected));
         assert_ne!(facts.counter_frequency().raw().get(), 0);
         assert_eq!(facts.process_fork(), ProcessFork::Native);
         assert_eq!(facts.exec_venue(), ExecVenue::NativeSuccessor);

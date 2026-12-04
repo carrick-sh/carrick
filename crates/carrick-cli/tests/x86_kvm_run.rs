@@ -467,6 +467,8 @@ fn production_kvm_guest_affinity_matches_carrier_topology() {
 #include <sys/syscall.h>
 #include <unistd.h>
 int main(void) {
+    unsigned long initial = 0;
+    if (syscall(SYS_sched_getaffinity, 0, sizeof initial, &initial) < 0) return 84;
     unsigned long cpu0 = 1;
     if (syscall(SYS_sched_setaffinity, 0, sizeof cpu0, &cpu0) != 0) return 83;
     unsigned long cpu1 = 2;
@@ -475,6 +477,9 @@ int main(void) {
     if (result == 0) count = '2';
     else if (errno == EINVAL) count = '1';
     else return 80 + errno;
+    if ((count == '1' && initial != 1) || (count == '2' && initial != 3)) return 85;
+    unsigned long cpu2 = 4;
+    if (syscall(SYS_sched_setaffinity, 0, sizeof cpu2, &cpu2) != -1 || errno != EINVAL) return 86;
     if (write(1, &count, 1) != 1) return 81;
     if (write(1, "\n", 1) != 1) return 82;
     return 0;

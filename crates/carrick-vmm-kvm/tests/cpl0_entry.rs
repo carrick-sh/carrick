@@ -182,7 +182,15 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
 fn production_kvm_boot_publishes_ring_scheduled_capability() {
     let expected_cpus = std::env::var("CARRICK_EXPOSED_CPUS")
         .ok()
-        .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"));
+        .map_or_else(
+            || {
+                std::thread::available_parallelism()
+                    .map(|count| count.get())
+                    .unwrap_or(1)
+            },
+            |value| value.parse::<usize>().expect("CPU exposure"),
+        )
+        .min(2);
     assert!(matches!(expected_cpus, 1 | 2));
     let carrier = Cpl0Carrier::boot_production(physical_inventory(), 0x20_000, None)
         .expect("production KVM boot");
