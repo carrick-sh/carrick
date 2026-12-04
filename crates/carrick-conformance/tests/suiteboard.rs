@@ -369,3 +369,317 @@ fn suiteboard_soft_a64_sharded_dry_run() {
         "sharded suiteboard with --runs 2 must be rejected"
     );
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn soft_a64_shard_bounds_hanging_row_and_writes_results() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-carrick");
+    fs::write(
+        &fake_bin,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-hang*) exec sleep 5 ;;
+esac
+printf 'TAP version 13\n1..1\nok 1 - passes after hang\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"aarch64","complete":true,"rows":[]}}' >&2
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let fake_elf = dir.path().join("carrick-el1");
+    fs::write(&fake_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+    let root_dir = dir.path().join("rootfs");
+    fs::create_dir(&root_dir).unwrap();
+
+    let digest = "0".repeat(64);
+    let image = format!("localhost:5005/fixture@sha256:{digest}");
+    let rootfs_map = dir.path().join("rootfs-map.json");
+    fs::write(
+        &rootfs_map,
+        serde_json::to_vec(&serde_json::json!({
+            &image: {
+                "root": root_dir,
+                "image_digest": format!("sha256:{digest}"),
+                "env": [],
+                "entrypoint": [],
+                "cmd": [],
+                "workdir": "/"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let manifest = dir.path().join("suites.toml");
+    let cache = dir.path().join("oracle.jsonl");
+    let results = dir.path().join("shard-1.jsonl");
+    let mut specs = String::new();
+    let mut rows = String::new();
+    for name in ["fixture-hang", "fixture-pass"] {
+        specs.push_str(&format!(
+            r#"
+[[suite]]
+name = "{name}"
+ecosystem = "node"
+image = "{image}"
+cmd = ["{name}"]
+verdict = "tap"
+tier = "full"
+weight = "light"
+timeout_s = 300
+carrick_flags = ["--fs", "host"]
+"#
+        ));
+        let key = format!(
+            r#"{{"docker_platform":"linux/arm64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":300}}"#
+        );
+        rows.push_str(
+            &serde_json::json!({
+                "name": name,
+                "key": key,
+                "elapsed_ms": 200,
+                "served_ordinals": [],
+                "result": {
+                    "result": "success",
+                    "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
+                    "ids": {"tap:1:passes after hang#1": "ok"}
+                }
+            })
+            .to_string(),
+        );
+        rows.push('\n');
+    }
+    fs::write(&manifest, specs).unwrap();
+    fs::write(&cache, rows).unwrap();
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            "soft-a64",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--shard",
+            "1/1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+            "--carrick-timeout-cap-s",
+            "1",
+        ])
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--el1-elf")
+        .arg(&fake_elf)
+        .arg("--soft-rootfs-map")
+        .arg(&rootfs_map)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&results)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "hanging row was not killed at 1s cap (elapsed {elapsed:?}): {stderr}"
+    );
+    assert!(
+        results.with_extension("header.json").exists(),
+        "shard header must be written: {stderr}"
+    );
+
+    let observations: Vec<Value> = fs::read_to_string(&results)
+        .unwrap_or_else(|e| panic!("shard results missing ({e}): {stderr}"))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        observations.len(),
+        2,
+        "both rows must be recorded: {stderr}"
+    );
+
+    let hang = observations
+        .iter()
+        .find(|row| row["name"] == "fixture-hang")
+        .expect("fixture-hang row");
+    assert_eq!(hang["verdict"], "hung", "{hang}");
+    assert_eq!(hang["carrick"]["result"], "truncated", "{hang}");
+    assert!(
+        hang["perf"]["carrick_ms"].as_u64().unwrap_or(u64::MAX) < 4_000,
+        "hang row should be cut off near 1s cap: {hang}"
+    );
+
+    let pass = observations
+        .iter()
+        .find(|row| row["name"] == "fixture-pass")
+        .expect("fixture-pass row");
+    assert_eq!(pass["verdict"], "match", "{pass}");
+    assert_eq!(pass["carrick"]["result"], "success", "{pass}");
+}
+
+#[test]
+#[ignore = "requires /dev/kvm: run with --ignored on a KVM host"]
+fn suiteboard_shard_bounds_hanging_row_and_writes_results() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    assert!(
+        std::path::Path::new("/dev/kvm").exists(),
+        "suiteboard live fixture requires /dev/kvm: run it on a KVM host, never skip silently"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-carrick");
+    fs::write(
+        &fake_bin,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-hang*) exec sleep 5 ;;
+esac
+printf 'TAP version 13\n1..1\nok 1 - passes after hang\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"x86_64","complete":true,"rows":[]}}' >&2
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let digest = "0".repeat(64);
+    let image = format!("localhost:5005/fixture@sha256:{digest}");
+    let manifest = dir.path().join("suites.toml");
+    let cache = dir.path().join("oracle.jsonl");
+    let results = dir.path().join("shard-1.jsonl");
+    let mut specs = String::new();
+    let mut rows = String::new();
+    for name in ["fixture-hang", "fixture-pass"] {
+        specs.push_str(&format!(
+            r#"
+[[suite]]
+name = "{name}"
+ecosystem = "node"
+image = "{image}"
+cmd = ["{name}"]
+verdict = "tap"
+tier = "full"
+weight = "light"
+timeout_s = 300
+carrick_flags = ["--fs", "host"]
+"#
+        ));
+        let key = format!(
+            r#"{{"docker_platform":"linux/amd64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":300}}"#
+        );
+        rows.push_str(
+            &serde_json::json!({
+                "name": name,
+                "key": key,
+                "elapsed_ms": 200,
+                "served_ordinals": [],
+                "result": {
+                    "result": "success",
+                    "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
+                    "ids": {"tap:1:passes after hang#1": "ok"}
+                }
+            })
+            .to_string(),
+        );
+        rows.push('\n');
+    }
+    fs::write(&manifest, specs).unwrap();
+    fs::write(&cache, rows).unwrap();
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            "kvm-local",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--shard",
+            "1/1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+            "--carrick-timeout-cap-s",
+            "1",
+        ])
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&results)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "hanging row was not killed at 1s cap (elapsed {elapsed:?}): {stderr}"
+    );
+    assert!(
+        results.with_extension("header.json").exists(),
+        "shard header must be written: {stderr}"
+    );
+
+    let observations: Vec<Value> = fs::read_to_string(&results)
+        .unwrap_or_else(|e| panic!("shard results missing ({e}): {stderr}"))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        observations.len(),
+        2,
+        "both rows must be recorded: {stderr}"
+    );
+
+    let hang = observations
+        .iter()
+        .find(|row| row["name"] == "fixture-hang")
+        .expect("fixture-hang row");
+    assert_eq!(hang["verdict"], "hung", "{hang}");
+    assert_eq!(hang["carrick"]["result"], "truncated", "{hang}");
+    assert!(
+        hang["perf"]["carrick_ms"].as_u64().unwrap_or(u64::MAX) < 4_000,
+        "hang row should be cut off near 1s cap: {hang}"
+    );
+
+    let pass = observations
+        .iter()
+        .find(|row| row["name"] == "fixture-pass")
+        .expect("fixture-pass row");
+    assert_eq!(pass["verdict"], "match", "{pass}");
+    assert_eq!(pass["carrick"]["result"], "success", "{pass}");
+}

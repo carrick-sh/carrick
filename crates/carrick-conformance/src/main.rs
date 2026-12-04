@@ -742,18 +742,20 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     if args.dry_run {
+        let (dry_fast_timeout_s, dry_timeout_cap_s) = effective_timeout_args(
+            suiteboard,
+            &lane,
+            args.carrick_fast_timeout_s,
+            args.carrick_timeout_cap_s,
+        );
         for s in &selected {
             let c = engine::carrick_dry_run(
                 s,
                 &args.carrick_bin.to_string_lossy(),
                 &format!("conf-{}-cN", std::process::id()),
                 &lane,
-                args.carrick_fast_timeout_s,
-                if suiteboard {
-                    Some(0)
-                } else {
-                    args.carrick_timeout_cap_s
-                },
+                dry_fast_timeout_s,
+                dry_timeout_cap_s,
             );
             let d = oracle_context.argv(
                 s,
@@ -878,11 +880,12 @@ fn run() -> anyhow::Result<ExitCode> {
         selected = selected.into_iter().cycle().take(n).collect();
     }
     let n = selected.len();
-    let timeout_cap_s = if suiteboard {
-        Some(0)
-    } else {
-        args.carrick_timeout_cap_s
-    };
+    let (effective_fast_timeout_s, timeout_cap_s) = effective_timeout_args(
+        suiteboard,
+        &lane,
+        args.carrick_fast_timeout_s,
+        args.carrick_timeout_cap_s,
+    );
     let workers = worker_count(args.workers);
     let cpython_workers = cpython_worker_count(args.cpython_workers, workers);
     let lanes = SchedulerLanes::new(cpython_workers);
@@ -1088,7 +1091,7 @@ fn run() -> anyhow::Result<ExitCode> {
     // ---- Phase 1: ALL carrick (weight-aware; never overlapping docker). ----
     eprintln!(
         "phase 1/4: {n} carrick runs (workers={workers}, cpython-workers={cpython_workers}, fast-timeout={}s; cached slow rows get 2x oracle + 2s; hard-cap={:?})",
-        args.carrick_fast_timeout_s, args.carrick_timeout_cap_s
+        effective_fast_timeout_s, timeout_cap_s
     );
     let all_indices: Vec<usize> = (0..n).collect();
     let run_suite = |i: usize| {
@@ -1103,7 +1106,7 @@ fn run() -> anyhow::Result<ExitCode> {
             &run_id,
             &lane,
             engine::CarrickTimeoutPolicy {
-                fast_timeout_s: args.carrick_fast_timeout_s,
+                fast_timeout_s: effective_fast_timeout_s,
                 timeout_cap_s,
                 oracle_elapsed_ms: timeout_elapsed[i],
             },
@@ -3221,6 +3224,29 @@ fn walk_newest(dir: &Path, newest: &mut Option<std::time::SystemTime>) {
     }
 }
 
+/// Resolve `(fast_timeout_s, timeout_cap_s)` for Phase 1 and `--dry-run`.
+///
+/// Suiteboard runs default to each suite's declared budget (`Some(0)`), except
+/// `Lane::SoftA64` which defaults to [`lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S`]
+/// so a shard full of hanging rows finishes and writes its results well before
+/// the CI job limit (#3602). An explicit `--carrick-timeout-cap-s` always wins:
+/// `Some(cap)` (`cap > 0`) caps long rows without loosening shorter ones, and
+/// `Some(0)` restores the full declared deadline.
+fn effective_timeout_args(
+    suiteboard: bool,
+    lane: &lane::Lane,
+    fast_timeout_s: u64,
+    timeout_cap_s: Option<u64>,
+) -> (u64, Option<u64>) {
+    if !suiteboard {
+        return (fast_timeout_s, timeout_cap_s);
+    }
+    match timeout_cap_s.or_else(|| lane.default_suiteboard_timeout_cap_s()) {
+        Some(cap) if cap > 0 => (cap, Some(cap)),
+        _ => (fast_timeout_s, Some(0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// `--oracle-fill` defaults to the CLOSURE profile, and names only the two
@@ -4078,6 +4104,41 @@ mod tests {
 
         let uncapped = Args::parse_from(["carrick-conformance", "--carrick-timeout-cap-s", "0"]);
         assert_eq!(uncapped.carrick_timeout_cap_s, Some(0));
+    }
+
+    #[test]
+    fn suiteboard_honors_explicit_timeout_cap_and_defaults_to_declared() {
+        let hvf = lane::Lane::Hvf;
+        let soft = lane::Lane::SoftA64(lane::LocalSoftA64Config { timeout_scale: 1.0 });
+
+        assert_eq!(effective_timeout_args(false, &hvf, 5, None), (5, None));
+        assert_eq!(
+            effective_timeout_args(false, &hvf, 5, Some(15)),
+            (5, Some(15))
+        );
+        assert_eq!(effective_timeout_args(true, &hvf, 5, None), (5, Some(0)));
+        assert_eq!(effective_timeout_args(true, &hvf, 5, Some(0)), (5, Some(0)));
+        assert_eq!(
+            effective_timeout_args(true, &hvf, 5, Some(60)),
+            (60, Some(60))
+        );
+        // SoftA64 suiteboard runs default to the per-row cap, while explicit
+        // `--carrick-timeout-cap-s 0` still opts into the full declared budget.
+        assert_eq!(
+            effective_timeout_args(true, &soft, 5, None),
+            (
+                lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S,
+                Some(lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S)
+            )
+        );
+        assert_eq!(
+            effective_timeout_args(true, &soft, 5, Some(0)),
+            (5, Some(0))
+        );
+        assert_eq!(
+            effective_timeout_args(true, &soft, 5, Some(30)),
+            (30, Some(30))
+        );
     }
 
     #[test]
