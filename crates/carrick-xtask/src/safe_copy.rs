@@ -348,6 +348,18 @@ pub fn repository(
                     if name != "pack"
                         && !(name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()))
                     {
+                        // Git creates these directories while receiving or repacking
+                        // objects. A snapshot taken across that mutation cannot claim
+                        // a consistent object/ref set, so refuse the copy explicitly.
+                        // Open without following links and require a real directory;
+                        // similarly named files remain unexpected repository data.
+                        if (name.starts_with("incoming-") || name.starts_with("tmp_objdir-"))
+                            && crate::prune_fs::open(&file, &entry, false)?
+                                .metadata()?
+                                .is_dir()
+                        {
+                            return Err(ScalerError::TransientObjectDirectory(name.to_owned()));
+                        }
                         return Err(ScalerError::UnexpectedObjectDirectory(name.to_owned()));
                     }
                     let child = crate::prune_fs::open(&file, &entry, true)?;
