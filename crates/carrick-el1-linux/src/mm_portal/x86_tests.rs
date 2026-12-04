@@ -474,13 +474,14 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
     let arenas = [&parent_tables, &child, &supply];
     let words = X86ForkWords { arenas: &arenas };
     let scratch = ForkScratch::new(request, portal.fork_mapping_count(parent, 0).unwrap()).unwrap();
-    let plan = if moved {
+    let mut unpublished = if moved {
         // A sibling's edit during the crossing claims the next sequence.
         let sibling = portal
             .root(parent, 0)
             .unwrap()
             .next_transfer_sequence()
             .unwrap();
+        let parent_gen_before = portal.root(parent, 0).unwrap().generation();
         assert!(matches!(
             portal.prepare_fork(
                 request,
@@ -492,10 +493,11 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
             Err(MmError::ParentChanged)
         ));
         // A census-sized scratch the moved parent outgrew is the one
-        // fallback, typed as contention, never NoMemory (ENOMEM).
+        // fallback, typed as contention, never NoMemory (ENOMEM), and must
+        // not advance the parent's operation sequence.
         assert_eq!(
             portal
-                .prepare_loaned_fork(
+                .prepare_and_publish_loaned_fork(
                     request,
                     ForkScratch::new(request, 0).unwrap(),
                     &words,
@@ -503,18 +505,24 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
                     0,
                 )
                 .err(),
-            Some(MmError::RebaseOutgrewLoan)
+            Some(crate::mm_portal::LoanedForkError::Prepare(
+                MmError::RebaseOutgrewLoan
+            ))
         );
-        let plan = portal
-            .prepare_loaned_fork(
+        assert_eq!(
+            portal.root(parent, 0).unwrap().operation_sequence(),
+            sibling.get()
+        );
+        let unpublished = portal
+            .prepare_and_publish_loaned_fork(
                 request,
                 scratch,
                 &words,
                 &carrick_el1_abi::CowGrantPool::new(),
                 0,
             )
-            .expect("a loaned fork rebases a moved parent and keeps its loan");
-        let rebased = plan.request();
+            .expect("a loaned fork rebases and publishes a moved parent under one editor");
+        let rebased = unpublished.completion().request;
         assert_eq!(rebased.identity(), request.identity());
         assert!(
             rebased.operation.sequence > sibling,
@@ -524,13 +532,10 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
             rebased.operation.sequence.get(),
             portal.root(parent, 0).unwrap().operation_sequence()
         );
-        assert_eq!(
-            rebased.parent_generation,
-            portal.root(parent, 0).unwrap().generation()
-        );
-        plan
+        assert_eq!(rebased.parent_generation, parent_gen_before);
+        unpublished
     } else {
-        portal
+        let plan = portal
             .prepare_fork(
                 request,
                 scratch,
@@ -538,9 +543,9 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
                 &carrick_el1_abi::CowGrantPool::new(),
                 0,
             )
-            .unwrap()
+            .unwrap();
+        portal.publish_fork(plan, &words, 0).unwrap()
     };
-    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
     if shape != X86ForkLeaf::MixedLarge {
         assert_eq!(unpublished.completion().parent_tables_used, 0, "{shape:?}");
     }

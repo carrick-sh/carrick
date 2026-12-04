@@ -126,6 +126,11 @@ impl<B: OwnerForkMmu> core::ops::DerefMut for UnpublishedEl1Child<B> {
 }
 
 impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
+    /// Inherited physical custody rows selected during preparation.
+    pub fn custody(&self) -> &[PortalForkCustody] {
+        &self.inner.scratch.custody
+    }
+
     pub fn commit<
         P: PinnedMetadataExtent,
         Policy: ReservationPolicy,
@@ -189,8 +194,22 @@ enum ForkSnapshotRule {
     RebaseUnderEditor,
 }
 
+/// Which phase of [`NativeForkPortal::prepare_and_publish_loaned_fork`]
+/// refused, so the venue keeps exact stage accounting and scrubs loaned
+/// tables only after `publish` ran (#3079).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoanedForkError {
+    Prepare(MmError),
+    Publish(MmError),
+}
+
+enum ForkPrepareOutcome<B: OwnerForkMmu> {
+    Prepared(PreparedOwnerFork<B>),
+    Published(UnpublishedEl1Child<B>),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prepare_owner_fork<
+fn run_owner_fork_prepare<
     P: PinnedMetadataExtent,
     B: OwnerForkMmu,
     Policy: ReservationPolicy,
@@ -206,32 +225,70 @@ fn prepare_owner_fork<
     cow: &carrick_el1_abi::CowGrantPool,
     worker: u32,
     rule: ForkSnapshotRule,
-) -> Result<PreparedOwnerFork<B>, MmError> {
+    publish: bool,
+) -> Result<ForkPrepareOutcome<B>, LoanedForkError> {
     if !request.valid() || request.operation.carrier != portal.carrier {
-        return Err(MmError::Invalid);
+        return Err(LoanedForkError::Prepare(MmError::Invalid));
     }
-    let handle = portal.admitted_handle(request.operation.mm, worker)?;
+    let handle = portal
+        .admitted_handle(request.operation.mm, worker)
+        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
     if handle.incarnation() != request.operation.incarnation {
-        return Err(MmError::Stale);
+        return Err(LoanedForkError::Prepare(MmError::Stale));
     }
-    let pending = portal.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
-    let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
-    let editor = portal.editor_for(handle, worker)?;
+    let pending = portal
+        .observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)
+        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+    let selection = if publish {
+        portal
+            .observe_wait(handle, carrick_core_abi::PortalWaitCause::Selection)
+            .map_err(LoanedForkError::Prepare)?
+    } else {
+        None
+    };
+    let owner =
+        NonZeroU64::new(u64::from(worker) + 1).ok_or(LoanedForkError::Prepare(MmError::Invalid))?;
+    let parent_index = if publish {
+        Some(
+            portal
+                .spaces
+                .find(request.operation.mm.raw())
+                .ok_or(LoanedForkError::Prepare(MmError::Stale))?,
+        )
+    } else {
+        None
+    };
+    let editor = portal
+        .editor_for(handle, worker)
+        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+    // The fork gate (#3422): check before copying tables when publishing under
+    // this same held editor, so a bound selection parks immediately without
+    // walking the page tables or leaving any gap between prepare and publish.
+    if let Some(index) = parent_index
+        && portal.spaces.bound_selections(index) != 0
+    {
+        return Err(LoanedForkError::Prepare(
+            selection.map_or(MmError::Busy, MmError::Wait),
+        ));
+    }
     let grant = editor.grant();
     let child_index = portal
         .spaces
         .find(request.child_mm.raw())
-        .ok_or(MmError::Stale)?;
+        .ok_or(LoanedForkError::Prepare(MmError::Stale))?;
     let child_editor = portal
-        .space_access(worker)?
+        .space_access(worker)
+        .map_err(LoanedForkError::Prepare)?
         .try_begin_closed_child_edit(child_index, request.child_mm.raw(), owner)
-        .ok_or(MmError::Busy)?;
+        .ok_or(LoanedForkError::Prepare(MmError::Busy))?;
     if child_editor.grant().ttbr0 & B::ADDRESS_MASK != request.child_tables.base {
-        return Err(MmError::Stale);
+        return Err(LoanedForkError::Prepare(MmError::Stale));
     }
-    let mut root = portal.root_for(handle, worker)?;
+    let mut root = portal
+        .root_for(handle, worker)
+        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
     if root.incarnation().raw() != request.operation.incarnation.get() {
-        return Err(MmError::Stale);
+        return Err(LoanedForkError::Prepare(MmError::Stale));
     }
     // The request's snapshot precedes the stock crossing, which ran
     // with this editor released, so a sibling may have edited the parent
@@ -239,17 +296,19 @@ fn prepare_owner_fork<
     let moved = root.generation() != request.parent_generation
         || root.operation_sequence() != request.operation.sequence.get();
     if moved && rule == ForkSnapshotRule::Exact {
-        return Err(MmError::ParentChanged);
+        return Err(LoanedForkError::Prepare(MmError::ParentChanged));
     }
     if !root.fork_ready() {
-        return Err(pending.map_or(MmError::Busy, MmError::Wait));
+        return Err(LoanedForkError::Prepare(
+            pending.map_or(MmError::Busy, MmError::Wait),
+        ));
     }
     let outgrown = |error: MmError| {
-        if moved && error == MmError::NoMemory {
+        LoanedForkError::Prepare(if moved && error == MmError::NoMemory {
             MmError::RebaseOutgrewLoan
         } else {
             error
-        }
+        })
     };
     // A completed guest COW of the parent that the carrier has not yet
     // settled leaves a replacement leaf the carrier still has to
@@ -260,13 +319,14 @@ fn prepare_owner_fork<
     // "not now": the venue asks its carrier for it and the fork reruns
     // after it (#2890, #2947).
     if cow.has_completions_for(request.operation.mm.raw()) {
-        return Err(MmError::CowUnsettled);
+        return Err(LoanedForkError::Prepare(MmError::CowUnsettled));
     }
-    let child = portal.child_root(request.child_mm, worker)?;
+    let child = portal
+        .child_root(request.child_mm, worker)
+        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
     if child.is_admitted() {
-        return Err(MmError::Stale);
+        return Err(LoanedForkError::Prepare(MmError::Stale));
     }
-    drop(child);
     let mut capacity_refused = false;
     root.observe_mappings(&mut |mapping| {
         if scratch.mappings.len() == scratch.mappings.capacity() {
@@ -288,7 +348,8 @@ fn prepare_owner_fork<
                 generation: source.generation(),
             });
         }
-    })?;
+    })
+    .map_err(|e| LoanedForkError::Prepare(e.into()))?;
     if capacity_refused {
         return Err(outgrown(MmError::NoMemory));
     }
@@ -311,7 +372,7 @@ fn prepare_owner_fork<
         .iter()
         .any(|(pa, _)| request.child_tables.contains(*pa) || request.parent_tables.contains(*pa))
     {
-        return Err(MmError::Stale);
+        return Err(LoanedForkError::Prepare(MmError::Stale));
     }
     // A loaned fork keeps its loan: with the parent's editor and root
     // held, nothing else can move the parent, so once the census-sized
@@ -319,16 +380,37 @@ fn prepare_owner_fork<
     // generation and claims a fresh operation sequence. Refusals above
     // return without advancing the parent's sequence (#3079).
     if moved {
-        let sequence = root.next_transfer_sequence()?;
+        let sequence = root
+            .next_transfer_sequence()
+            .map_err(|e| LoanedForkError::Prepare(e.into()))?;
         request = request.rebased(carrick_core_abi::PortalForkSnapshot {
             generation: root.generation(),
             sequence,
         });
     }
-    drop(root);
+    let plan = PreparedOwnerFork::new(request, parent_root, scratch);
+    if !publish {
+        drop(child);
+        drop(root);
+        drop(child_editor);
+        drop(editor);
+        return Ok(ForkPrepareOutcome::Prepared(plan));
+    }
+    let child_incarnation = NonZeroU64::new(child.incarnation().raw())
+        .ok_or(LoanedForkError::Prepare(MmError::Stale))?;
+    let child_handle = unsafe {
+        El1MmHandle::from_admitted_owner(portal.carrier, request.child_mm, child_incarnation)
+    };
+    let mmap_next = editor.mmap_next();
+    let brk = root.brk_current();
+    let inner = plan
+        .publish(words, root, child, child_handle)
+        .map_err(|e| LoanedForkError::Publish(e.into()))?;
+    child_editor.set_mmap_next(mmap_next);
+    child_editor.set_brk_current(brk);
     drop(child_editor);
     drop(editor);
-    Ok(PreparedOwnerFork::new(request, parent_root, scratch))
+    Ok(ForkPrepareOutcome::Published(UnpublishedEl1Child { inner }))
 }
 
 pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeForkMmu> {
@@ -354,21 +436,21 @@ pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeFork
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<PreparedOwnerFork<B>, MmError>;
-    /// [`Self::prepare_fork`] for a request the fork stock loaned. A parent
-    /// edited during the stock crossing is no reason to return the loan:
-    /// holding the parent's editor and root, the owner rebases the request
-    /// to the parent's current generation and a fresh operation sequence,
-    /// and the settlement binds the request by identity (#3079). Only a
+    /// Rebase a loaned request if the parent moved during the stock crossing,
+    /// prepare, and publish under the same held parent editor and root (#3079).
+    /// Because no host crossing occurs between prepare and publish on the
+    /// loaned path, holding the editor across both eliminates every sibling
+    /// `ParentChanged` and `Wait` refusal between prepare and publish. Only a
     /// parent that outgrew the loan's arenas or scratch falls back, as
-    /// [`MmError::RebaseOutgrewLoan`].
-    fn prepare_loaned_fork<W: LiveDescriptorWords + ?Sized>(
+    /// [`LoanedForkError::Prepare`]`(`[`MmError::RebaseOutgrewLoan`]`)`.
+    fn prepare_and_publish_loaned_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
         scratch: ForkScratch,
         words: &W,
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
-    ) -> Result<PreparedOwnerFork<B>, MmError>;
+    ) -> Result<UnpublishedEl1Child<B>, LoanedForkError>;
     fn publish_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         plan: PreparedOwnerFork<B>,
@@ -484,7 +566,7 @@ impl<
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<PreparedOwnerFork<B>, MmError> {
-        prepare_owner_fork(
+        match run_owner_fork_prepare(
             self,
             request,
             scratch,
@@ -492,17 +574,22 @@ impl<
             cow,
             worker,
             ForkSnapshotRule::Exact,
-        )
+            false,
+        ) {
+            Ok(ForkPrepareOutcome::Prepared(plan)) => Ok(plan),
+            Ok(ForkPrepareOutcome::Published(_)) => Err(MmError::Invalid),
+            Err(LoanedForkError::Prepare(e) | LoanedForkError::Publish(e)) => Err(e),
+        }
     }
-    fn prepare_loaned_fork<W: LiveDescriptorWords + ?Sized>(
+    fn prepare_and_publish_loaned_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
         scratch: ForkScratch,
         words: &W,
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
-    ) -> Result<PreparedOwnerFork<B>, MmError> {
-        prepare_owner_fork(
+    ) -> Result<UnpublishedEl1Child<B>, LoanedForkError> {
+        match run_owner_fork_prepare(
             self,
             request,
             scratch,
@@ -510,7 +597,12 @@ impl<
             cow,
             worker,
             ForkSnapshotRule::RebaseUnderEditor,
-        )
+            true,
+        ) {
+            Ok(ForkPrepareOutcome::Published(child)) => Ok(child),
+            Ok(ForkPrepareOutcome::Prepared(_)) => Err(LoanedForkError::Prepare(MmError::Invalid)),
+            Err(e) => Err(e),
+        }
     }
     /// Physical custody is acquired from `plan.custody()` with no owner lock.
     /// After that effect, this phase revalidates every live parent word before
