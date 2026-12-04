@@ -10860,12 +10860,12 @@ fn bank_root(dispatcher: &SyscallDispatcher, banks: u32) -> (Root, Aperture) {
     let carrier = Carrier::new();
     // The production provider reads row 8 from the carrier record: this
     // carrier's owner frame grant serves private file pages.
-    assert!(
+    assert!(unsafe {
         carrier
             .table
             .zone()
             .publish_carrier_capabilities(owner_grant_carrier_capabilities())
-    );
+    });
     let mm = carrier.publish(dispatcher);
     let aperture = Aperture {
         carrier: carrier.clone(),

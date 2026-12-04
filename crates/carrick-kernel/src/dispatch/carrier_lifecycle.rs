@@ -400,7 +400,7 @@ mod tests {
                     })
                 }
             };
-            assert!(zone.publish_carrier_capabilities(capabilities));
+            assert!(unsafe { zone.publish_carrier_capabilities(capabilities) });
             Self {
                 region: std::ptr::NonNull::from(&mut *backing),
                 _backing: backing,
