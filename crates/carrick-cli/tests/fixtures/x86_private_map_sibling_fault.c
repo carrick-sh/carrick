@@ -5,7 +5,6 @@
 // last one: after the unmap, the mapping thread maps a fresh map at another
 // address and stores a marker in every page. The sibling probes the last
 // unmapped page, so an invalidation that covers only the first page fails.
-// NO_MARKER omits that final map, to measure whether it took another slot.
 //
 // Linux answers that read with SIGSEGV (munmap(2): later references to the
 // range fault). The sibling's handler prints `A` and exits 7. A read that
@@ -158,10 +157,6 @@ void start_c(void) {
         }
         unmapped = map;
     }
-#ifdef NO_MARKER
-    sc(1, 1, (long)"A\n", 2, 0, 0, 0);
-    quit(7);
-#endif
     // A fresh map well away from the unmapped one may take its vacated slot.
     unsigned long fresh = fresh_map(unmapped + (64UL << 20));
     if (fresh <= unmapped + MAP_LEN && fresh + MAP_LEN > unmapped) {
