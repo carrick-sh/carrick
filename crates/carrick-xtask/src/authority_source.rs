@@ -906,6 +906,48 @@ fn macro_tokens_contain_impl(tokens: TokenStream) -> bool {
         _ => false,
     })
 }
+
+fn macro_tokens_name_crate_backend_alias(
+    tokens: TokenStream,
+    aliases: &BTreeMap<String, Vec<syn::Type>>,
+    projections: &Projections,
+    scope: &str,
+    resolution: &mut AliasResolution,
+) -> bool {
+    fn identifiers(tokens: TokenStream, names: &mut BTreeSet<String>) {
+        for token in tokens {
+            match token {
+                TokenTree::Ident(name) => {
+                    names.insert(name.unraw().to_string());
+                }
+                TokenTree::Group(group) => identifiers(group.stream(), names),
+                _ => {}
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    identifiers(tokens, &mut names);
+    aliases.iter().any(|(key, targets)| {
+        key.rsplit_once("::").is_some_and(|(alias_scope, name)| {
+            scope
+                .strip_prefix(alias_scope)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("::"))
+                && names.contains(name)
+        })
+            && targets.iter().any(|target| {
+                let alias_scope = key.rsplit_once("::").map_or(scope, |(parent, _)| parent);
+                authority_type(
+                    target,
+                    aliases,
+                    projections,
+                    alias_scope,
+                    resolution,
+                    &["CarrierBackend"],
+                    false,
+                )
+            })
+    })
+}
 // Recover import aliases and logical declarations from literal Rust macro
 // inputs with the same parser. File classification uses the independent token
 // literal census above, whether or not these inputs parse as Rust syntax.
@@ -3366,6 +3408,24 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // An opaque invocation can pass an imported backend trait to a macro
+        // whose definition supplies `impl $trait for ...`. The invocation has
+        // no `impl` token of its own, so inspect its actual type arguments.
+        let scope = self.prefix();
+        if macro_tokens_name_crate_backend_alias(
+            mac.tokens.clone(),
+            &self.census.aliases,
+            &self.census.projections,
+            &scope,
+            &mut self.census.alias_resolution,
+        ) {
+            self.census.unknown_apis.push(format!(
+                "authority macro {}::{} has no compiler-resolved call owner",
+                scope,
+                semantic_tokens(&mac.path)
+            ));
+            return;
+        }
         if let Some(input) = super::authority_macro::parse(&mac.path, mac.tokens.clone()) {
             input.visit(self);
         } else {
