@@ -69,26 +69,66 @@ mod execve_tests {
         new_kvm_trap_engine(&image).expect("bring up test engine")
     }
 
+    /// The carrier record a booted engine's zone retains. Asserts the online
+    /// mask the ring's `sched_getaffinity` reads is the stamped CPU count.
+    fn stamped_carrier_facts(
+        engine: &KvmTrapEngine,
+    ) -> carrick_guest_arch::carrier_capabilities::CarrierCapabilities {
+        let ptr = engine
+            .backend()
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .expect("retained EL1 zone");
+        // SAFETY: the calling test owns the stopped VM's aligned EL1 zone.
+        let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+        let record = zone
+            .carrier_capabilities()
+            .expect("carrier facts before guest entry");
+        assert_eq!(
+            zone.carrier_affinity_mask(),
+            Some(u64::MAX >> (64 - record.cpu_count().get().get())),
+            "the production boot or exec must publish the stamped online mask"
+        );
+        record
+    }
+
+    /// Re-run the calling test alone in a child with `exposed` CPUs. Returns
+    /// `true` in the parent, once the child has passed.
+    fn isolated_with_exposure(marker: &str, exposed: &str) -> bool {
+        if std::env::var(marker).as_deref() == Ok("1") {
+            return false;
+        }
+        let current = std::thread::current();
+        let name = current.name().expect("named test thread");
+        let status = std::process::Command::new("timeout")
+            .arg("30")
+            .arg(std::env::current_exe().expect("test executable"))
+            .args(["--exact", name, "--nocapture"])
+            .env(marker, "1")
+            .env("RUST_TEST_THREADS", "1")
+            .env("CARRICK_EXPOSED_CPUS", exposed)
+            .status()
+            .expect("isolated KVM ARM topology witness");
+        assert!(status.success(), "KVM ARM topology witness: {status}");
+        true
+    }
+
+    /// The KVM ARM row of the #3592 multi-CPU publication witness: a
+    /// production EL1 boot with three exposed CPUs stamps three and publishes
+    /// the three-CPU online mask before the guest's first instruction. That
+    /// mask is the one the ring's `sched_getaffinity` answers from. The guest
+    /// call itself is witnessed on the soft carrier
+    /// (`soft_topology.rs`): this backend has no kernel runtime on Linux
+    /// arm64 to admit the process the ring call needs.
     #[test]
-    fn kvm_el1_boot_and_exec_keep_the_carrier_record() {
+    fn kvm_el1_boot_publishes_a_three_cpu_stamped_topology() {
         if !kvm_available() {
-            eprintln!("SKIP kvm_el1_boot_and_exec_keep_the_carrier_record: no /dev/kvm");
+            eprintln!("SKIP kvm_el1_boot_publishes_a_three_cpu_stamped_topology: no /dev/kvm");
             return;
         }
-        const CHILD: &str = "CARRICK_KVM_ARM_TOPOLOGY_CHILD";
-        if std::env::var(CHILD).as_deref() != Ok("1") {
-            let current = std::thread::current();
-            let name = current.name().expect("named test thread");
-            let status = std::process::Command::new("timeout")
-                .arg("30")
-                .arg(std::env::current_exe().expect("test executable"))
-                .args(["--exact", name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_TEST_THREADS", "1")
-                .env("CARRICK_EXPOSED_CPUS", "1")
-                .status()
-                .expect("isolated KVM ARM exec witness");
-            assert!(status.success(), "KVM ARM exec witness: {status}");
+        if isolated_with_exposure("CARRICK_KVM_ARM_THREE_CPU_CHILD", "3") {
             return;
         }
         let image = AddressSpace::load_elf_bytes(INITIAL_ELF)
@@ -96,26 +136,41 @@ mod execve_tests {
             .with_el1_region()
             .expect("install EL1 image");
         let mut engine = new_kvm_trap_engine(&image).expect("production KVM EL1 boot");
-        let facts = |engine: &KvmTrapEngine| {
-            let ptr = engine
-                .backend()
-                .host_ptr(
-                    carrick_el1_abi::EL1_ZONE_BASE,
-                    core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-                )
-                .expect("retained EL1 zone");
-            // SAFETY: this test owns the stopped VM's aligned EL1 zone.
-            let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
-            let record = zone
-                .carrier_capabilities()
-                .expect("carrier facts before guest entry");
-            assert_eq!(
-                zone.carrier_affinity_mask(),
-                Some(u64::MAX >> (64 - record.cpu_count().get().get())),
-                "the production boot or exec must publish the stamped online mask"
-            );
-            record
-        };
+        let record = stamped_carrier_facts(&engine);
+        assert_eq!(record.cpu_count().get().get(), 3);
+        assert_eq!(record.vcpu_budget().get().get(), 3);
+        let ptr = engine
+            .backend()
+            .host_ptr(
+                carrick_el1_abi::EL1_ZONE_BASE,
+                core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+            )
+            .expect("retained EL1 zone");
+        // SAFETY: this test owns the stopped VM's aligned EL1 zone.
+        let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+        assert_eq!(zone.carrier_cpu_count(), Some(3));
+        assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
+        engine
+            .next_syscall()
+            .expect("guest entry on the three-CPU carrier")
+            .expect("first guest syscall");
+    }
+
+    #[test]
+    fn kvm_el1_boot_and_exec_keep_the_carrier_record() {
+        if !kvm_available() {
+            eprintln!("SKIP kvm_el1_boot_and_exec_keep_the_carrier_record: no /dev/kvm");
+            return;
+        }
+        if isolated_with_exposure("CARRICK_KVM_ARM_TOPOLOGY_CHILD", "1") {
+            return;
+        }
+        let image = AddressSpace::load_elf_bytes(INITIAL_ELF)
+            .expect("load initial ELF")
+            .with_el1_region()
+            .expect("install EL1 image");
+        let mut engine = new_kvm_trap_engine(&image).expect("production KVM EL1 boot");
+        let facts = stamped_carrier_facts;
         let before = facts(&engine);
         assert_eq!(before.cpu_count().get().get(), 1);
         assert_eq!(
