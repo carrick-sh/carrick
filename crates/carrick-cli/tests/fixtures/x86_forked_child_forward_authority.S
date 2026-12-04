@@ -13,9 +13,17 @@
  *                         child exits with the negated result, the parent
  *                         reaps status 38<<8 and the run exits 7.
  *   CHILD_POLL_WAIT       child ppoll({1, POLLIN}, 50 ms): stdout never
- *                         becomes readable, so the host readiness crossing
- *                         must wait, and a wait needs the child's own
- *                         execution lease; the run is refused.
+ *                         becomes readable, so the wait runs the 50 ms
+ *                         timeout in ring via ReadinessSetCtl (no host
+ *                         forward token or SyscallTrap exit), child exits 0,
+ *                         parent reaps status 0 and exits 7.
+ *   CHILD_STDIO_RELEASE   parent pipe2(p, 0), fork, close(1), write(p[1], "P"),
+ *                         wait4; child read(p[0], 1) then close(1). The
+ *                         child holds the last reference to host-bound
+ *                         stdout, so close(1) fires HostObjectReleaseCrossing
+ *                         (a legitimate idle-lane SyscallTrap exit) while
+ *                         the parent is parked in wait4. Exit 7 when the
+ *                         idle lane budget allows it.
  *   CHILD_STDOUT_REDIRECT child dup2(2, 1) then write(1, "P"): fd 1 resolves
  *                         through the child's own table to the stderr
  *                         binding, so "P" reaches stderr and host stdout
@@ -29,13 +37,13 @@
 .global _start
 .text
 _start:
-#ifdef CHILD_PIPE_DUP2_STDOUT
+#if defined(CHILD_PIPE_DUP2_STDOUT) || defined(CHILD_STDIO_RELEASE)
     lea pipefd(%rip), %rdi
     xor %esi, %esi
     mov $293, %eax
     syscall
     test %eax, %eax
-#ifdef CHILD_PIPE_UNFAULTED_COW
+#if defined(CHILD_PIPE_UNFAULTED_COW) || defined(CHILD_STDIO_RELEASE)
     jnz failure
 #else
     jz 1f
@@ -49,6 +57,22 @@ _start:
     test %eax, %eax
     js failure
     jz child
+#ifdef CHILD_STDIO_RELEASE
+    mov %eax, %ebx
+    mov $1, %edi
+    mov $3, %eax
+    syscall
+    test %eax, %eax
+    jnz failure
+    mov pipefd+4(%rip), %edi
+    lea message(%rip), %rsi
+    mov $1, %edx
+    mov $1, %eax
+    syscall
+    cmp $1, %rax
+    jne failure
+    mov %ebx, %eax
+#endif
 #ifdef CHILD_PIPE_DUP2_STDOUT
     mov %eax, %ebx
 #ifndef CHILD_PIPE_UNFAULTED_COW
@@ -116,6 +140,20 @@ child:
     syscall
     test %rax, %rax
     js child_failure
+#endif
+#ifdef CHILD_STDIO_RELEASE
+    mov pipefd(%rip), %edi
+    lea buffer(%rip), %rsi
+    mov $1, %edx
+    xor %eax, %eax
+    syscall
+    cmp $1, %rax
+    jne child_failure
+    mov $1, %edi
+    mov $3, %eax
+    syscall
+    test %eax, %eax
+    jnz child_failure
 #endif
 #ifdef CHILD_STDOUT_REDIRECT
     mov $2, %edi
