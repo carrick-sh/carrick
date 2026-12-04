@@ -2103,6 +2103,7 @@ pub(crate) mod tests {
             std::process::Command::new(std::env::current_exe().expect("test executable"))
                 .args(["--exact", name, "--nocapture"])
                 .env(FIXTURE, name)
+                .env("RUST_TEST_THREADS", "1")
                 .envs(environment.iter().copied())
                 .spawn()
                 .expect("spawn isolated fixture process"),
@@ -2192,6 +2193,8 @@ pub(crate) mod tests {
         let carrier =
             CarrierRuntime::allocate(CarrierOwnerKind::Explicit, false).expect("allocate carrier");
         assert_eq!(carrier.guest_cpu_count(), 1);
+        // SAFETY: this exact-test child has one libtest worker; allocation
+        // captures topology without starting any host threads.
         unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         carrier
             .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(1)))
