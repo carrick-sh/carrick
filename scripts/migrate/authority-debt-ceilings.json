@@ -35795,6 +35795,13 @@
     {
       "family": "contention_variant",
       "operation": "contention_variant:Busy",
+      "owner": "carrick_hal::fork_stock::ForkReserveStartError",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "contention_variant",
+      "operation": "contention_variant:Busy",
       "owner": "carrick_core::mm::fault::RootFaultAdmission",
       "lane": "shared",
       "ceiling": 1
