@@ -1,0 +1,10 @@
+/var/lib/carrick-conductor/repo/target-el1/debug/deps/log-5896b10c1aed8ec8.d: /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/lib.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/macros.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/serde.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/__private_api.rs
+
+/var/lib/carrick-conductor/repo/target-el1/debug/deps/liblog-5896b10c1aed8ec8.rlib: /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/lib.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/macros.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/serde.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/__private_api.rs
+
+/var/lib/carrick-conductor/repo/target-el1/debug/deps/liblog-5896b10c1aed8ec8.rmeta: /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/lib.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/macros.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/serde.rs /var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/__private_api.rs
+
+/var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/lib.rs:
+/var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/macros.rs:
+/var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/serde.rs:
+/var/lib/carrick-conductor/rust/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.29/src/__private_api.rs:
