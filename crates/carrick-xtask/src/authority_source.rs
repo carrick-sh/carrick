@@ -1465,6 +1465,7 @@ impl SourceCensus {
         }
         // Parse aliases before any methods: a later type alias or renamed
         // lock import cannot make a raw storage accessor opaque to the census.
+        let mut all_glob_imports = Vec::new();
         for (path, syntax) in &parsed {
             let relative = path
                 .strip_prefix(root)
@@ -1498,6 +1499,10 @@ impl SourceCensus {
                 ]
             });
             for modules in incarnations {
+                let (krate, module_path) = modules
+                    .split_first()
+                    .ok_or_else(|| DebtError::Policy("missing declared crate owner".into()))?;
+                all_glob_imports.extend(collect_glob_imports(syntax, krate, module_path));
                 let mut collector = AliasCollector {
                     aliases: &mut result.aliases,
                     projections: &mut result.projections,
@@ -1560,7 +1565,6 @@ impl SourceCensus {
                 let (krate, modules) = modules
                     .split_first()
                     .ok_or_else(|| DebtError::Policy("missing declared crate owner".into()))?;
-                let glob_imports = collect_glob_imports(&syntax, krate, modules);
                 let mut scanner = Scanner {
                     census: &mut result,
                     file: relative.clone(),
@@ -1571,7 +1575,7 @@ impl SourceCensus {
                     current_owner: None,
                     bindings: BTreeMap::new(),
                     generic_types: BTreeSet::new(),
-                    glob_imports,
+                    glob_imports: &all_glob_imports,
                 };
                 scanner.visit_file(&syntax);
             }
@@ -2387,7 +2391,7 @@ struct Scanner<'a> {
     current_owner: Option<String>,
     bindings: ReceiverBindings,
     generic_types: BTreeSet<String>,
-    glob_imports: Vec<(String, String)>,
+    glob_imports: &'a [(String, String)],
 }
 impl Scanner<'_> {
     fn capability_mint(&mut self, operation: &str, span: Span) {
