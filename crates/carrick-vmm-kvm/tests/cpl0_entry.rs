@@ -34,6 +34,25 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
+fn run_with_two_exposed_cpus(test: &str) -> bool {
+    if std::env::var("CARRICK_TWO_CPU_FIXTURE_TEST").as_deref() == Ok(test) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env("CARRICK_EXPOSED_CPUS", "2")
+        .env("CARRICK_TWO_CPU_FIXTURE_TEST", test)
+        .output()
+        .expect("run two-CPU fixture in a fresh process");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 fn user_access_program(index: u64) -> (Vec<u8>, Vec<i64>) {
     let mapped = 0x3_1000 + index * 0x1_0000;
     let code = 0x1_0000 + index * 0x1000;
@@ -3137,6 +3156,11 @@ fn stopped_reader_owing_a_retirement() -> (Cpl0Carrier, u64, u64) {
 /// refused this stop as a carrier fatal before.
 #[test]
 fn stopped_cpl3_cpu_delivering_an_interrupt_settles_shootdown_debt_before_user_code() {
+    if run_with_two_exposed_cpus(
+        "stopped_cpl3_cpu_delivering_an_interrupt_settles_shootdown_debt_before_user_code",
+    ) {
+        return;
+    }
     use carrick_vmm_kvm::cpl0_boot::{PendingEvent, StoppedCpu};
     use carrick_x86::interrupts::RESCHED_VECTOR;
     let (mut carrier, generation, checks_before) = stopped_reader_owing_a_retirement();
@@ -3181,6 +3205,11 @@ fn stopped_cpl3_cpu_delivering_an_interrupt_settles_shootdown_debt_before_user_c
 /// KICKs are taken.
 #[test]
 fn stopped_cpl3_cpu_delivering_a_kick_settles_shootdown_debt_before_user_code() {
+    if run_with_two_exposed_cpus(
+        "stopped_cpl3_cpu_delivering_a_kick_settles_shootdown_debt_before_user_code",
+    ) {
+        return;
+    }
     use carrick_vmm_kvm::cpl0_boot::{PendingEvent, StoppedCpu};
     use carrick_x86::interrupts::KICK_VECTOR;
     let (mut carrier, generation, checks_before) = stopped_reader_owing_a_retirement();
@@ -3221,6 +3250,11 @@ fn stopped_cpl3_cpu_delivering_a_kick_settles_shootdown_debt_before_user_code() 
 /// carrier fatal before.
 #[test]
 fn stopped_cpl3_cpu_in_an_interrupt_shadow_settles_shootdown_debt_before_user_code() {
+    if run_with_two_exposed_cpus(
+        "stopped_cpl3_cpu_in_an_interrupt_shadow_settles_shootdown_debt_before_user_code",
+    ) {
+        return;
+    }
     use carrick_vmm_kvm::cpl0_boot::StoppedCpu;
     let (mut carrier, generation, checks_before) = stopped_reader_owing_a_retirement();
     carrier
@@ -3251,6 +3285,9 @@ fn stopped_cpl3_cpu_in_an_interrupt_shadow_settles_shootdown_debt_before_user_co
 
 #[test]
 fn two_running_vcpus_drop_stale_translation_on_shootdown() {
+    if run_with_two_exposed_cpus("two_running_vcpus_drop_stale_translation_on_shootdown") {
+        return;
+    }
     let mut editor = Vec::new();
     for phase in [2_u64, 3] {
         editor.extend_from_slice(&[0x48, 0xbf]); // mov rdi, phase
