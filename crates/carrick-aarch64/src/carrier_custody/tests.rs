@@ -1185,21 +1185,29 @@ fn parked_retry_claim_loser_keeps_the_old_generation() {
         .commit_create(&SEAL, successor, || {})
         .expect("publish successor");
     assert_ne!(generation, successor);
+    let successor_proof = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *vm.settle_hold.lock() = Some(std::sync::Arc::clone(&successor_proof));
+    let successor_vm = std::sync::Arc::clone(&vm);
+    let successor_destroy = std::thread::spawn(move || destroy_live(&successor_vm));
+    successor_proof.wait(); // The successor is Releasing; its owner cannot publish yet.
     conflict.wait();
     assert_eq!(received.recv().expect("loser result"), Ok(()));
-    first.join().expect("first destroy thread");
-    second.join().expect("second destroy thread");
     assert_eq!(
         ledger.lock(&SEAL).lifecycle(),
-        CarrierVmLifecycle::Live(successor)
+        CarrierVmLifecycle::Destroying(successor)
     );
+    successor_proof.wait();
+    assert_eq!(successor_destroy.join().expect("successor destroy"), Ok(()));
+    first.join().expect("first destroy thread");
+    second.join().expect("second destroy thread");
+    assert_eq!(ledger.lock(&SEAL).lifecycle(), CarrierVmLifecycle::Vacant);
     assert_eq!(
         vm.events
             .lock()
             .iter()
             .filter(|event| *event == "destroy_vm")
             .count(),
-        1
+        2
     );
 }
 
