@@ -58,6 +58,48 @@
       "ceiling": 1
     },
     {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_softcpu_aarch64_host::facade::soft_stamped_slot",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_softcpu_aarch64_host::facade::SoftAarch64Vmm<X>::bring_up_with_executor",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::publish_el1_carrier_capabilities",
+      "lane": "hvf",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_bytes_inner",
+      "lane": "kvm",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_vmm_kvm::kvm_aarch64_engine::publish_carrier_facts",
+      "lane": "kvm",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:slot_from_raw",
+      "owner": "carrick_vmm_soft::carrier::SoftCarrier::boot",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
       "family": "fatal_carrier_fault",
       "operation": "fatal:IPC",
       "owner": "carrick_kernel::el1_ipc::HostIpc::region",

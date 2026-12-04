@@ -2509,6 +2509,7 @@ impl Scanner<'_> {
                 | "encode_carrier_capabilities_slot"
                 | "decode_from_wire"
                 | "impl_CarrierBackend"
+                | "slot_from_raw"
         ) {
             return;
         }
@@ -3574,6 +3575,13 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        let segments: Vec<_> = path.path.segments.iter().collect();
+        if segments.len() >= 2
+            && segments[segments.len() - 2].ident.unraw() == "CarrierCapabilitiesSlot"
+            && segments[segments.len() - 1].ident.unraw() == "from_raw"
+        {
+            self.capability_mint("slot_from_raw", path.span());
+        }
         if let Some(segment) = path.path.segments.last() {
             self.capability_mint(&segment.ident.unraw().to_string(), path.span());
         }

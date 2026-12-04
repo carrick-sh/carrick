@@ -108,6 +108,12 @@ pub struct CarrierTopology<B: CarrierBackend> {
     vcpu_budget: VcpuBudget,
     backend: core::marker::PhantomData<fn() -> B>,
 }
+impl<B: CarrierBackend> Copy for CarrierTopology<B> {}
+impl<B: CarrierBackend> Clone for CarrierTopology<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 impl<B: CarrierBackend> CarrierTopology<B> {
     pub const fn cpu_count(&self) -> CpuCount {
         self.cpu_count
@@ -154,7 +160,7 @@ pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
     let count = NonZeroU8::new(count as u8).unwrap_or(NonZeroU8::MIN);
     CarrierTopology {
         cpu_count: CpuCount::new(count),
-        vcpu_budget: VcpuBudget::new(limits.per_vm_vcpu_max),
+        vcpu_budget: VcpuBudget::new(NonZeroU32::from(count)),
         backend: core::marker::PhantomData,
     }
 }
@@ -240,10 +246,10 @@ mod tests {
     }
 
     #[test]
-    fn image_cpu_exposure_does_not_consume_spare_executor_budget() {
+    fn image_cpu_exposure_is_the_executor_budget() {
         let topology = carrier_topology(&Cpl0);
         assert_eq!(topology.cpu_count().get().get(), 2);
-        assert_eq!(topology.vcpu_budget().get().get(), 4);
+        assert_eq!(topology.vcpu_budget().get().get(), 2);
     }
 
     #[test]

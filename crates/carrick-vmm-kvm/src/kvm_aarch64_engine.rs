@@ -62,6 +62,7 @@ impl carrick_hal::carrier::CarrierBackend for KvmArmCarrier {
 /// at the EL1 trampoline (the first `next_syscall` runs into EL0). Mirrors the
 /// x86 lane's `bring_up` → `X86EngineCore::from_parts`.
 pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
+    let topology = carrick_hal::carrier::carrier_topology(&KvmArmCarrier);
     let BroughtUp {
         vm,
         vcpu,
@@ -75,6 +76,7 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
     let capabilities = publish_carrier_facts(
         image,
         &ram,
+        &topology,
         carrick_guest_arch::CounterFrequency::new(frequency),
         None,
     )?;
@@ -82,6 +84,7 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         vm,
         ram,
         capabilities,
+        topology,
     };
     Ok(Aarch64EngineCore::from_parts(vmm, vcpu))
 }
@@ -89,6 +92,7 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
 fn publish_carrier_facts(
     image: &AddressSpace,
     ram: &GuestRam,
+    topology: &carrick_hal::carrier::CarrierTopology<KvmArmCarrier>,
     counter: carrick_guest_arch::CounterFrequency,
     expected: Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities>,
 ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
@@ -109,10 +113,9 @@ fn publish_carrier_facts(
         None
     };
     let slot = zone.map_or(&local_slot, |zone| zone.carrier_capabilities_slot());
-    let topology = carrick_hal::carrier::carrier_topology(&KvmArmCarrier);
     let branded =
         unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(slot) };
-    carrick_hal::carrier::stamp_carrier_capabilities::<KvmArmCarrier>(&topology, &branded, counter)
+    carrick_hal::carrier::stamp_carrier_capabilities::<KvmArmCarrier>(topology, &branded, counter)
         .map_err(|error| TrapError::Hypervisor(format!("KVM ARM capability stamp: {error:?}")))?;
     let record = slot.read().ok_or_else(|| {
         TrapError::Hypervisor("KVM ARM capability stamp missing after publication".into())
@@ -320,6 +323,7 @@ pub struct KvmAarch64Vmm {
     vm: KvmVm,
     ram: GuestRam,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    topology: carrick_hal::carrier::CarrierTopology<KvmArmCarrier>,
 }
 
 impl GuestVmBackend for KvmAarch64Vmm {
@@ -596,6 +600,7 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         publish_carrier_facts(
             new_image,
             &new_ram,
+            &self.topology,
             self.capabilities.counter_frequency(),
             Some(self.capabilities),
         )?;
@@ -677,6 +682,7 @@ impl Aarch64Vmm for KvmAarch64Vmm {
             windows: self.ram.shared_windows(),
             protections: self.ram.shared_protections(),
             capabilities: self.capabilities,
+            topology: self.topology,
             // Reserve the sibling's VCPU_LIVE slot NOW — this runs while the parent
             // is suspended at the trapped clone, BEFORE the guest can race ahead
             // into execve, closing the materialization blind window (9/60
@@ -706,6 +712,7 @@ impl Aarch64Vmm for KvmAarch64Vmm {
                 vm,
                 ram,
                 capabilities: builder.capabilities,
+                topology: builder.topology,
             },
             vcpu,
         ))
@@ -751,6 +758,7 @@ pub struct KvmAarch64SiblingBuilder {
     /// `mprotect(PROT_NONE)`. Carried into the sibling's `GuestRam`.
     protections: Arc<MemoryProtections>,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    topology: carrick_hal::carrier::CarrierTopology<KvmArmCarrier>,
     /// The sibling's reserved `VCPU_LIVE` slot, acquired HERE (synchronously with
     /// the trapped clone) so the execve drain can see the sibling before its host
     /// thread constructs a vCPU. Consumed at materialization; dropped-unmaterialized

@@ -60,6 +60,38 @@ fn planted_capability_mint_is_attributed_to_its_production_owner() {
 }
 
 #[test]
+fn cross_brand_slot_from_raw_is_a_capability_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("crates/carrick-vmm-kvm/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub fn planted(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(raw) }; }\n",
+    )
+    .unwrap();
+    let census = load_census(temp.path()).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_vmm_kvm::planted"
+            && site.operation == "carrier_capability_mint:slot_from_raw"
+            && site.lane == Lane::Kvm
+    }));
+    let error = carrick_xtask::authority_debt::verify_source(
+        temp.path(),
+        tools_root(),
+        &AuthorityDebtCeilings {
+            schema: 1,
+            counters: vec![],
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("unknown authority API/owner cohort"),
+        "{error}"
+    );
+}
+
+#[test]
 fn planted_safe_wire_decode_is_still_counted_as_a_mint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

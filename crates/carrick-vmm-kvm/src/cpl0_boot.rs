@@ -298,6 +298,7 @@ impl ProductionRunContext {
 pub struct Cpl0Carrier {
     pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
+    topology: carrick_hal::carrier::CarrierTopology<KvmX86Carrier>,
     /// The delta-free realtime calibration published at load, if any.
     realtime_host_off: Option<u64>,
 }
@@ -771,6 +772,7 @@ impl Cpl0Carrier {
         let Self {
             cpus,
             custody,
+            topology: _,
             realtime_host_off: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
@@ -1299,6 +1301,7 @@ impl Cpl0Carrier {
         unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         Ok(Self {
             cpus,
+            topology,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -1329,6 +1332,10 @@ impl Cpl0Carrier {
     ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
         self.metadata::<X86Cpl0Zone>(carrick_core_abi::X86_CPL0_ZONE_OFFSET)
             .carrier_capabilities()
+    }
+
+    pub fn vcpu_budget(&self) -> usize {
+        self.topology.vcpu_budget().get().get() as usize
     }
     pub(crate) fn binding(&self, index: usize) -> &CpuBinding {
         self.metadata(BINDING_OFFSET + index as u64 * STRIDE)
