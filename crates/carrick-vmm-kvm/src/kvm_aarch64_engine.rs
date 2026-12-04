@@ -115,7 +115,9 @@ fn publish_carrier_facts(
         TrapError::Hypervisor("KVM ARM capability stamp missing after publication".into())
     })?;
     if expected.is_some_and(|old| old != record) {
-        return Err(TrapError::Hypervisor("KVM ARM capability topology changed at exec".into()));
+        return Err(TrapError::Hypervisor(
+            "KVM ARM capability topology changed at exec".into(),
+        ));
     }
     Ok(record)
 }
