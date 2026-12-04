@@ -3636,7 +3636,9 @@ mod tests {
         assert_eq!(rename(38, b"missing", b"new", 0), -2);
         assert_eq!(rename(38, b"", b"new", 0), -2);
         assert_eq!(rename(38, b"target", b"/tmp", 0), -21);
-        assert_eq!(rename(38, b"/etc", b"target", 0), -38);
+        // A lower directory onto a file: ENOTDIR comes before EXDEV, as on
+        // Docker overlay2 (#3577).
+        assert_eq!(rename(38, b"/etc", b"target", 0), -20);
         assert_eq!(rename(38, b"target", b"/etc/ld.so.cache/x", 0), -20);
         assert_eq!(rename(38, b"target", &[b'x'; 256], 0), -36);
         assert_eq!(rename(276, b"target", b"x", 4), -22);
@@ -3683,7 +3685,21 @@ mod tests {
                     &[(1, old), (3, new)],
                 )
             };
-            assert_eq!(rename(b"/tmp", b"/moved-tmp"), -38);
+            // A directory created in the upper still needs the task's name
+            // publication, so a native caller stays refused before effects.
+            assert_eq!(
+                fixture.child_call(
+                    &authority,
+                    34,
+                    [FDCWD as u64, 0, 0o755, 0, 0, 0],
+                    &[(1, b"upper-dir")],
+                ),
+                0
+            );
+            assert_eq!(rename(b"upper-dir", b"/moved-dir"), -38);
+            assert_eq!(fixture.venue_open(&authority, b"/moved-dir", 0, 0), -2);
+            // A lower directory is answered EXDEV before any effect (#3577).
+            assert_eq!(rename(b"/tmp", b"/moved-tmp"), -18);
             assert_eq!(fixture.venue_contents(&authority, b"old"), b"kept");
             assert_eq!(fixture.venue_open(&authority, b"/moved-tmp", 0, 0), -2);
             if matches!(upper, Upper::Memory) {
@@ -3721,6 +3737,59 @@ mod tests {
                 assert_eq!(rename(b"old-link", b"new-link"), 0);
                 assert_eq!(fixture.venue_contents(&authority, b"new-link"), b"kept");
             }
+        }
+    }
+
+    /// #3577: through the production venue (ring staging, then the carrier's
+    /// host-file service), a fork child's rename of a lower-backed directory
+    /// in the layered root answers EXDEV, as Docker overlay2 does, and keeps
+    /// the source and its children. Before the fix it was a counted ENOSYS
+    /// refusal, which `mv` cannot fall back from.
+    #[test]
+    fn native_child_rename_of_lower_directory_answers_exdev_and_keeps_children() {
+        for upper in [Upper::Memory, Upper::Host] {
+            let fixture = mutation_child(upper);
+            let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+            let rename = |old: &[u8], new: &[u8], flags: u64| {
+                fixture.child_call(
+                    &authority,
+                    276,
+                    [FDCWD as u64, 0, FDCWD as u64, 0, flags, 0],
+                    &[(1, old), (3, new)],
+                )
+            };
+            // Lower-only directory, renamed within its parent.
+            assert_eq!(rename(b"/usr/lib", b"/usr/lib.moved", 0), -18, "{upper:?}");
+            assert_eq!(
+                fixture.venue_contents(&authority, b"/usr/lib/libc.so.6"),
+                b"\x7fELF-libc-bytes"
+            );
+            assert_eq!(fixture.venue_open(&authority, b"/usr/lib.moved", 0, 0), -2);
+            // Onto a non-empty lower directory: EXDEV before ENOTEMPTY.
+            assert_eq!(rename(b"/usr/lib", b"/etc", 0), -18, "{upper:?}");
+            // RENAME_NOREPLACE onto a free name, and RENAME_EXCHANGE with a
+            // lower directory on either side, are the same refused move.
+            assert_eq!(rename(b"/usr/lib", b"/usr/lib2", 1), -18, "{upper:?}");
+            assert_eq!(rename(b"/usr/lib", b"/etc/ld.so.cache", 2), -18, "{upper:?}");
+            assert_eq!(rename(b"/etc/ld.so.cache", b"/usr/lib", 2), -18, "{upper:?}");
+            assert_eq!(
+                fixture.venue_contents(&authority, b"/etc/ld.so.cache"),
+                b"cache"
+            );
+            // The same name is still the no-op.
+            assert_eq!(rename(b"/usr/lib", b"/usr/lib", 0), 0, "{upper:?}");
+            // A merged directory (an upper child beside lower children) is
+            // still lower-backed: EXDEV, and both children survive.
+            let created = fixture.venue_open(&authority, b"/etc/upper-child", CREATE, 0o644);
+            assert!(created >= 0, "{upper:?}: create upper child: {created}");
+            assert_eq!(fixture.venue_write(created, b"upper"), 5);
+            assert_eq!(rename(b"/etc", b"/etc.moved", 0), -18, "{upper:?}");
+            assert_eq!(fixture.venue_contents(&authority, b"/etc/upper-child"), b"upper");
+            assert_eq!(
+                fixture.venue_contents(&authority, b"/etc/ld.so.cache"),
+                b"cache"
+            );
+            assert_eq!(fixture.venue_open(&authority, b"/etc.moved", 0, 0), -2);
         }
     }
 
