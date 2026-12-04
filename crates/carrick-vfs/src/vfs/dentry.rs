@@ -258,6 +258,20 @@ pub struct DentryCache {
     /// Entries are removed on ordinary capacity eviction; a dangling entry (its dir already gone)
     /// is harmless and self-heals on the next lookup.
     orphaned_dirs: RwLock<HashMap<InodeIdentity, DentryId>>,
+    /// Fast-path count of recorded copy-up origin inodes so normal lookups
+    /// pay zero lock overhead when no lower file has been copied up.
+    origin_inode_count: AtomicUsize,
+    /// Maps a copied-up upper host identity `(dev, ino)` (and its upper `ino`)
+    /// to its stable guest `st_ino` (the original lower host inode). Never
+    /// evicted during the run so `stat`/`fstat`/`getdents64` keep reporting
+    /// the original inode across cache invalidations and subsequent renames.
+    origin_inodes: RwLock<OriginInodeMap>,
+}
+
+#[derive(Default)]
+struct OriginInodeMap {
+    by_identity: HashMap<InodeIdentity, u64>,
+    by_upper_ino: HashMap<u64, u64>,
 }
 
 /// The cache lock order is entries, then inodes, then dirs. Callers needing
@@ -462,7 +476,47 @@ impl DentryCache {
             dirs: RwLock::new(dirs),
             path_to_dir_id: RwLock::new(path_to_dir_id),
             orphaned_dirs: RwLock::new(HashMap::new()),
+            origin_inode_count: AtomicUsize::new(0),
+            origin_inodes: RwLock::new(OriginInodeMap::default()),
         }
+    }
+
+    pub fn record_origin_inode(&self, upper: InodeIdentity, guest_ino: u64) {
+        let mut map = self.origin_inodes.write();
+        map.by_identity.insert(upper, guest_ino);
+        map.by_upper_ino.insert(upper.ino, guest_ino);
+        self.origin_inode_count
+            .store(map.by_identity.len(), Ordering::Release);
+    }
+
+    pub fn remove_origin_inode(&self, upper: InodeIdentity) {
+        let mut map = self.origin_inodes.write();
+        map.by_identity.remove(&upper);
+        map.by_upper_ino.remove(&upper.ino);
+        self.origin_inode_count
+            .store(map.by_identity.len(), Ordering::Release);
+    }
+
+    pub fn has_origin_inodes(&self) -> bool {
+        self.origin_inode_count.load(Ordering::Acquire) != 0
+    }
+
+    pub fn guest_ino_for_host(&self, dev: u64, ino: u64) -> Option<u64> {
+        if self.origin_inode_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.origin_inodes
+            .read()
+            .by_identity
+            .get(&InodeIdentity::new(dev, ino))
+            .copied()
+    }
+
+    pub fn guest_ino_for_upper_ino(&self, ino: u64) -> Option<u64> {
+        if self.origin_inode_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.origin_inodes.read().by_upper_ino.get(&ino).copied()
     }
 
     pub fn approx_memory_bytes(&self) -> usize {
@@ -2632,7 +2686,13 @@ impl DentryCache {
             return Err(LINUX_ENOTDIR);
         }
         let record = self.get_or_refresh_inode(&resolved, backend, rootfs)?;
-        let st = resolved.dentry.to_real_stat(&record);
+        let mut st = resolved.dentry.to_real_stat(&record);
+        if !resolved.dentry.is_lower
+            && let Some(guest_ino) =
+                self.guest_ino_for_host(resolved.dentry.dev, resolved.dentry.ino)
+        {
+            st.ino = guest_ino;
+        }
         if !self.is_shared {
             let mut fp = self.fast_path.write();
             let map = if effective_follow {
@@ -2704,10 +2764,17 @@ impl DentryCache {
         }
         self.host_opens.fetch_add(1, Ordering::Relaxed);
         let record = self.get_or_refresh_inode(&resolved, backend, rootfs)?;
+        let mut st = resolved.dentry.to_real_stat(&record);
+        if !resolved.dentry.is_lower
+            && let Some(guest_ino) =
+                self.guest_ino_for_host(resolved.dentry.dev, resolved.dentry.ino)
+        {
+            st.ino = guest_ino;
+        }
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
         Ok((
             fd,
-            resolved.dentry.to_real_stat(&record),
+            st,
             resolved.canonical_path,
             if resolved.dentry.is_lower {
                 carrick_guest_mem::PrivateFileSource::ImmutableLower

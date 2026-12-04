@@ -290,7 +290,7 @@ impl<'a> FsView<'a> {
                 && !path.starts_with("/sys")
                 && !path.split('/').any(|c| c == "..")
                 && self.dac_overrides_permissions()
-                && let Some(real) = self.fs.rootfs_vfs.overlay.stat_cache_lookup(path)
+                && let Some(real) = self.fs.rootfs_vfs.overlay_stat_cache_lookup(path)
             {
                 // An in-zone file's cached record may predate its in-zone
                 // writes: write them back and take the slow path.
@@ -397,7 +397,7 @@ impl<'a> FsView<'a> {
                 && !resolved.starts_with("/sys")
                 && !resolved.split('/').any(|c| c == "..")
                 && self.dac_overrides_permissions()
-                && let Some(real) = self.fs.rootfs_vfs.overlay.stat_cache_lookup(&resolved)
+                && let Some(real) = self.fs.rootfs_vfs.overlay_stat_cache_lookup(&resolved)
             {
                 if !crate::el1_delegation::sync_path(self.fs, &resolved) {
                     return Ok(PathLookup {
@@ -724,7 +724,7 @@ impl<'a> FsView<'a> {
 
                 let follow =
                     !at_flags.contains(carrick_abi::LinuxAtFlags::SYMLINK_NOFOLLOW) || requires_dir;
-                if let Some(real) = self.fs.rootfs_vfs.overlay.real_stat(&resolved, follow) {
+                if let Some(real) = self.fs.rootfs_vfs.overlay_real_stat(&resolved, follow) {
                     if requires_dir && real.kind != RootFsEntryKind::Directory {
                         return Err(LINUX_ENOTDIR);
                     }
@@ -753,7 +753,7 @@ impl<'a> FsView<'a> {
                     resolved
                 };
 
-                if let Some(real) = self.fs.rootfs_vfs.overlay.real_stat(&path, follow) {
+                if let Some(real) = self.fs.rootfs_vfs.overlay_real_stat(&path, follow) {
                     if requires_dir && real.kind != RootFsEntryKind::Directory {
                         return Err(LINUX_ENOTDIR);
                     }

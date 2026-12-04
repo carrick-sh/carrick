@@ -797,6 +797,43 @@ pub trait FsBackend: Send + Sync {
     /// ftruncate writeback and by rename-into-overlay.
     fn set_file_contents(&self, path: &str, contents: Vec<u8>) -> Result<(), BackendError>;
 
+    /// Atomically materialize a lower regular file at `to`, replacing any
+    /// existing regular file or symlink at `to` without clobbering an existing
+    /// inode. Preserves `mode`, optional `(uid, gid)`, and optional
+    /// `(atime, mtime)`, and clears any whiteout at `to`.
+    ///
+    /// `on_staged` is invoked with the newly staged upper `InodeIdentity`
+    /// before the publishing rename so the caller can register its origin
+    /// inode with zero race window.
+    fn replace_file_from_lower(
+        &self,
+        to: &str,
+        contents: Vec<u8>,
+        mode: u32,
+        uid_gid: Option<(carrick_abi::NsUid, carrick_abi::NsGid)>,
+        times: Option<((i64, i64), (i64, i64))>,
+        on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
+    ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
+        let _ = (uid_gid, times, on_staged);
+        self.set_file_contents(to, contents)?;
+        let _ = self.set_mode(to, mode);
+        Ok(None)
+    }
+
+    /// Atomically materialize a lower symlink at `to`, replacing any existing
+    /// regular file or symlink at `to` and clearing any whiteout at `to`.
+    fn replace_symlink_from_lower(
+        &self,
+        to: &str,
+        target: &str,
+        on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
+    ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
+        let _ = on_staged;
+        let _ = self.remove_entry(to);
+        self.symlink(target, to)?;
+        Ok(None)
+    }
+
     /// Apply a dirty byte range to `path`, growing the file to `final_size`
     /// when needed. Backends with mutable storage should override this to avoid
     /// whole-file replacement; the default preserves the old behavior.
