@@ -1776,6 +1776,303 @@ fn arm_fork_after_a_reaped_vfork_child_creates_a_child() {
     }
 }
 
+/// #3589: a host-loaded root (`!is_native_owned()`) whose `fork` meets an
+/// unsettled guest COW completion (`MmError::CowUnsettled` -> `PrepareService`
+/// `Busy`) retains `clone(0x0120_0011)` on `ServiceOperation::CarrierWork`,
+/// settles COW on the carrier, resumes through `finish_host_resume` ->
+/// `yield_current_to_host`, and transfers back to the host via
+/// `take_host_wanted` with `Handback::Resumed`. Before the fix,
+/// `yield_current_to_host` left `handback` unset so `take_host_wanted` stamped
+/// `Handback::Woken` (result `0`) and `resume_zone` clobbered `x0` from
+/// `0x0120_0011` to `0`, turning the retried `clone` into `-38` (`ENOSYS`).
+#[test]
+fn serial_host_arm_root_fork_busy_cow_unsettled_preserves_clone_flags_across_host_handback() {
+    use carrick_kernel::kernel::mm_occupancy::{
+        install_guest_cow_settlement, settle_unsettled_guest_cow,
+    };
+
+    struct FreeCompletions;
+    impl carrick_el1_abi::CowGrantSettlement for FreeCompletions {
+        fn settle(&self, excluded: &carrick_sched_core::ExcludedEditor<'_>) {
+            let Some(pool) = carrick_el1_abi::cow_grant_pool_host() else {
+                return;
+            };
+            let settled: Vec<_> = pool.completions(excluded).collect();
+            for completion in settled {
+                assert!(pool.finish(excluded, &completion.grant));
+            }
+        }
+        fn release(&self, excluded: &carrick_sched_core::ExcludedEditor<'_>) {
+            if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
+                pool.release_mm(excluded);
+            }
+        }
+    }
+    struct RestoreRegion(usize);
+    impl Drop for RestoreRegion {
+        fn drop(&mut self) {
+            carrick_el1_abi::record_el1_region_host_ptr(self.0);
+        }
+    }
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    fixture.zone.spaces.set_idle_ttbr(0x30000);
+    let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
+    carrick_el1_abi::record_el1_region_host_ptr(fixture.region.ptr.as_ptr() as usize);
+    let guest_grant = carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
+        (1 << 16) | (1 << 8) | 1,
+        1,
+        1 << 20,
+    );
+    assert!(install_guest_cow_settlement(
+        guest_grant,
+        std::sync::Arc::new(FreeCompletions),
+    ));
+
+    let pool = carrick_el1_abi::cow_grant_pool_host().expect("fixture region holds cow pool");
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    pool.publish(
+        1,
+        0x8_0000_4000,
+        carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+            frame_id: nz(10),
+            mapping_id: nz(11),
+            owner_generation: nz(12),
+            inventory_revision: nz(13),
+        },
+    )
+    .unwrap();
+    let grant = pool.claim(1, 0).unwrap();
+    assert!(pool.complete(&carrick_core_abi::CowGrantCompletion {
+        purpose: carrick_core_abi::CowGrantPurpose::UserWrite,
+        grant,
+        span_va: 0x4000_1000,
+        span_len: 0x3000,
+        old_ipa: 0x9_0000_1000,
+        new_ipa: grant.physical_ipa + 0x1000,
+        tables_linked: 0,
+    }));
+    assert!(pool.has_completions_for(1));
+
+    let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        TestStockCrossing::new(&[
+            0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000,
+            0x29000, 0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+        ]),
+    )
+    .with_words(words);
+    fixture
+        .enter(
+            fixture.control,
+            fixture_ttbr0(fixture),
+            &mut service,
+            |_| (),
+        )
+        .unwrap();
+    let original = fixture.control.zone_record().expect("admitted root record");
+    let identity = fixture.zone.record(original.id).identity();
+    let saved_initial = unsafe { *fixture.zone.record(original.id).ctx_mut() };
+    fixture.zone.discard_unpublished(fixture.slot, original.id);
+    let host_id = fixture
+        .zone
+        .current_or_new(fixture.slot, identity)
+        .expect("fresh host-loaded root record");
+    let root_record = fixture.zone.record_ref(host_id);
+    unsafe {
+        *fixture.zone.record(host_id).ctx_mut() = saved_initial;
+    }
+    fixture.control.bind_zone_record(root_record);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    registry()
+        .rehome_entry(
+            source,
+            &fixture.task,
+            fixture.address,
+            fixture.page,
+            fixture.control,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fixture.zone.record(root_record.id).is_native_owned(),
+        "root must be host-loaded, as dash PID 1 is on HVF"
+    );
+
+    // 1. First fork attempt hits CowUnsettled -> PrepareService Busy -> retains
+    //    on CarrierWork (`CompletionRoute::Suspended`).
+    let tid_word = carrick_test_support::GuestUserBuffer::from_value(0u32);
+    let mut cpu = crate::sched::FakeCpu::default();
+    let mut fork = carrick_el1_abi::TrapFrame::default();
+    fork.elr = 0x400004;
+    fork.x[8] = 220;
+    fork.x[0] = 0x0120_0011;
+    fork.x[4] = tid_word.arg();
+    let route = arm_call_with_cpu(fixture, fixture.control, &mut service, &mut fork, &mut cpu)
+        .expect("Busy fork enters through production adapter");
+    assert_eq!(
+        route,
+        carrick_personality_linux::dispatch::CompletionRoute::Suspended,
+        "PrepareService Busy must park on CarrierWork, never answer an errno"
+    );
+    assert!(
+        fixture.zone.record(root_record.id).service_parked(),
+        "root record must be service-parked awaiting CarrierWork"
+    );
+
+    // 2. Host settles the zone exit (`unhome`) and finishes `CarrierWork`:
+    //    settle mm=1's COW completions and acknowledge the service ticket.
+    let _ = fixture.zone.unhome(fixture.slot, root_record.id, 0);
+    let notice = fixture
+        .task
+        .service_notice
+        .take()
+        .unwrap()
+        .expect("CarrierWork service notice");
+    let queue = fixture
+        .zone
+        .object_wait(
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(root_record).unwrap(),
+            &carrick_sched_core::ShortLockSpin,
+            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+        )
+        .unwrap();
+    let ticket = unsafe {
+        carrick_core_abi::service::ServiceCell::claim_notice(
+            &fixture.control.service,
+            notice,
+            NonZeroU64::MIN,
+            fixture.zone.record(root_record.id).identity(),
+        )
+    }
+    .unwrap();
+    assert!(matches!(
+        ticket.request().operation,
+        carrick_core_abi::service::ServiceOperation::CarrierWork {
+            entry: carrick_sched_core::object_wait::OwnerEntry::Syscall,
+            demand: carrick_core_abi::service::CarrierDemand::Work,
+        }
+    ));
+    drop(queue);
+    carrick_kernel::el1_zone::with_test_zone(fixture.zone, || {
+        let mm = carrick_kernel::kernel::MmId::from_raw_u64(1).unwrap();
+        let _ = settle_unsettled_guest_cow(carrick_el1_abi::cow_grant_pool_host(), mm);
+    });
+    assert!(
+        !pool.has_completions_for(1),
+        "CarrierWork settlement must drain mm=1's COW completions"
+    );
+    ticket
+        .complete(true)
+        .unwrap_or_else(|_| panic!("CarrierWork completion refused"));
+    let mut effects = carrick_sched_core::WakeEffects::default();
+    fixture
+        .zone
+        .object_wait(
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(root_record).unwrap(),
+            &carrick_sched_core::ShortLockSpin,
+            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+        )
+        .unwrap()
+        .notify_object(fixture.slot, &mut effects)
+        .unwrap();
+
+    // 3. Scheduler switches the woken host-loaded root in: `resume_selected` ->
+    //    `resume_checkpoint` -> `finish_host_resume` -> `yield_current_to_host`.
+    let passes = carrick_sched_core::OwedPasses::new();
+    let switched = fixture
+        .zone
+        .switch_in_full(fixture.slot, &passes)
+        .expect("woken root record is queued for its native checkpoint");
+    assert_eq!(switched.record(), root_record.id);
+    let _ = fixture.zone.commit_switch_in(fixture.slot, switched);
+    let runtime = registry()
+        .for_record(fixture.zone, root_record)
+        .expect("root runtime registered");
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let resumed = crate::aarch64_process::resume_selected(
+        &runtime,
+        registry(),
+        source,
+        &fixture.task,
+        root_record.id,
+        &mut service,
+    );
+    assert!(
+        matches!(
+            resumed,
+            crate::native_process_runtime::NativeResume::Left(None)
+        ),
+        "host-loaded root must yield back to host executor after RetrySyscall"
+    );
+
+    // 4. Host takes the yielded record (`take_host_wanted`): `handback` MUST be
+    //    `Handback::Resumed` so `resume_zone` preserves `x0 = 0x0120_0011` and
+    //    never overwrites it with `0` from `Handback::Woken`.
+    let mut taken = Vec::new();
+    assert_eq!(
+        fixture
+            .zone
+            .take_host_wanted(fixture.slot, &mut |r| taken.push(r), &passes),
+        1
+    );
+    assert_eq!(taken, vec![root_record]);
+    let rec = fixture.zone.record(root_record.id);
+    let handback = rec.handback();
+    assert_eq!(
+        handback,
+        Some(carrick_sched_core::Handback::Resumed),
+        "yield_current_to_host must preserve Handback::Resumed so resume_zone keeps clone flags in x0"
+    );
+    let saved = unsafe { *rec.ctx_mut() };
+    let mut retry_x0 = saved.native.x[0];
+    if rec.resume_disposition() == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
+        && handback == Some(carrick_sched_core::Handback::Woken)
+    {
+        retry_x0 = rec.result();
+    }
+    assert_eq!(
+        retry_x0, 0x0120_0011,
+        "clone flags must survive host handback"
+    );
+    assert_eq!(saved.native.pc, 0x400000, "RetrySyscall rewinds PC to SVC");
+    fixture.zone.free_record(root_record.id);
+
+    // 5. Re-issue the retried `clone` through the production ARM vector: Busy
+    //    once, then success (`pid > 0`), never `-38` (`ENOSYS`).
+    let mut retry = carrick_el1_abi::TrapFrame::default();
+    retry.elr = 0x400004;
+    retry.x[8] = 220;
+    retry.x[0] = retry_x0;
+    retry.x[4] = tid_word.arg();
+    let route = arm_call_with_cpu(fixture, fixture.control, &mut service, &mut retry, &mut cpu)
+        .expect("retried fork enters through production adapter");
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut retry,
+        &carrick_el1_abi::Counters::default(),
+        core::slice::from_ref(&fixture.task),
+        || true,
+    );
+    assert_ne!(action, carrick_el1_abi::Action::Forward);
+    let child_pid = retry.x[0] as i64;
+    assert!(
+        child_pid > 0,
+        "retried fork after CarrierWork COW settlement must create a child, got {child_pid}"
+    );
+}
+
 /// #2276: a host-loaded root's zero-stack vfork leaves a child live while a
 /// host-born sibling crosses for `clock_gettime` into the root's armed
 /// private L2 block.  The real owner-copyout path must resolve that COW, its
