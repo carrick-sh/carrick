@@ -2912,9 +2912,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .as_ref()
                 .is_some_and(|admitted| admitted.child_key == successor_key)
         }) {
+            // Reserve has answered, but the child cannot execute until its
+            // exact commit publishes it. The same-key exec remains an owner
+            // invariant failure throughout this interval.
             return refuse(
                 &mut self.tags,
-                ForkStockServiceError::StaleExecution,
+                ForkStockServiceError::InvalidExecTarget,
                 successor_physical,
             );
         }
