@@ -77,6 +77,8 @@ pub enum ScalerError {
     Kvm { version: i32, errno: i32 },
     #[error("{0}")]
     Guard(&'static str),
+    #[error("unexpected object directory: {0:?}")]
+    UnexpectedObjectDirectory(String),
     #[error("{0}")]
     Usage(String),
     #[error("I/O: {0}")]
