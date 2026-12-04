@@ -202,6 +202,165 @@ fn fork_preparation_busy_once_then_forks_aarch64() {
     >(arm_words);
 }
 
+/// #3589: a host-loaded root (`!is_native_owned()`) whose fork preparation
+/// hits `Busy` parks on `ServiceOperation::CarrierWork`, settles, switches in
+/// through `switch_in_full` + `commit_switch_in` (clearing `handback`), and
+/// resumes through `resume_checkpoint` -> `finish_host_resume` ->
+/// `yield_current_to_host`. `take_host_wanted` must observe `Handback::Resumed`
+/// (never `Woken`), and the saved context must keep its rewound PC and exact
+/// arg0 verbatim across both x86 and AArch64.
+fn host_owned_fork_preparation_busy_preserves_handback_and_arg0<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    check_saved: fn(&C),
+) {
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = prepare_signal_sibling(&fixture, true);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: sibling.slot,
+    };
+    fixture
+        .registry
+        .register_thread(
+            source,
+            sibling.task,
+            fixture.address,
+            fixture.page,
+            sibling.control,
+        )
+        .unwrap();
+    assert!(
+        !fixture.zone.record(sibling.record.id).is_native_owned(),
+        "host-loaded thread must stay host-owned so finish_host_resume yields to host"
+    );
+    let initial = make_words(fixture.address);
+    let mut service = fixture.service();
+    service.waker_slot = sibling.slot;
+    fail_prepare_mm(&[NativeProcessError::Busy]);
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                sibling.task,
+                fixture.address,
+                &initial,
+                &mut service,
+            )
+            .unwrap();
+        let outcome = entry.fork(ProcessForkChildTid::NONE);
+        assert_eq!(
+            outcome_kind(&outcome),
+            "Transferred",
+            "a Busy fork preparation must park on CarrierWork"
+        );
+        assert!(entry.take_run_failure().is_none());
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    assert!(fixture.zone.slot(sibling.slot).current().is_none());
+    assert!(matches!(
+        complete_carrier_work(fixture.zone, sibling.task, sibling.slot, sibling.record),
+        carrick_core_abi::service::ServiceOperation::CarrierWork { .. }
+    ));
+
+    let passes = carrick_sched_core::OwedPasses::new();
+    let switched = fixture.zone.switch_in_full(sibling.slot, &passes).unwrap();
+    assert_eq!(switched.record(), sibling.record.id);
+    let _ = fixture.zone.commit_switch_in(sibling.slot, switched);
+    // SAFETY: this slot holds `sibling.record` OnCpu after `switch_in_full`.
+    let saved = unsafe { *fixture.zone.record(sibling.record.id).ctx_mut() };
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    assert!(matches!(
+        entry.resume_checkpoint(|_| Ok(None)),
+        Ok(NativeResume::Left(None))
+    ));
+    drop(entry);
+
+    let mut taken = Vec::new();
+    assert_eq!(
+        fixture
+            .zone
+            .take_host_wanted(sibling.slot, &mut |r| taken.push(r), &passes),
+        1
+    );
+    assert_eq!(taken, [sibling.record]);
+    assert_eq!(
+        fixture.zone.record(sibling.record.id).handback(),
+        Some(carrick_sched_core::Handback::Resumed),
+        "yield_current_to_host must stamp Handback::Resumed so take_host_wanted does not stamp Woken over arg0"
+    );
+    // SAFETY: `take_host_wanted` transferred exclusive Host ownership of `sibling.record`.
+    let handed_back = unsafe { *fixture.zone.record(sibling.record.id).ctx_mut() };
+    check_saved(&handed_back);
+}
+
+const HIGH_BIT_CLONE_FLAGS: u64 = 0x8000_0000_0120_0011;
+
+fn x86_clone_words(address: AddressContext<RootGpa>) -> ParkedContextWords {
+    let mut ctx = words(address);
+    ctx.frame[carrick_sched_core::X86ParkedGpr::Rdi as usize] = HIGH_BIT_CLONE_FLAGS;
+    ctx.frame[carrick_sched_core::X86ParkedGpr::Rax as usize] = 56;
+    ctx.frame[15] = 0x401002;
+    ctx
+}
+
+fn arm_clone_words(address: AddressContext<RootGpa>) -> carrick_sched_core::Aarch64ParkedContext {
+    let mut ctx = carrick_el1_abi::ThreadCtx::ZERO;
+    ctx.x[0] = HIGH_BIT_CLONE_FLAGS;
+    ctx.x[8] = 220;
+    ctx.pc = 0x401004;
+    carrick_sched_core::Aarch64ParkedContext::from_parts(ctx, address)
+}
+
+#[test]
+fn host_owned_fork_preparation_busy_preserves_handback_and_arg0_x86() {
+    host_owned_fork_preparation_busy_preserves_handback_and_arg0::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(x86_clone_words, |saved| {
+        assert_eq!(
+            saved.frame[carrick_sched_core::X86ParkedGpr::Rdi as usize],
+            HIGH_BIT_CLONE_FLAGS,
+            "x86 rdi (clone flags) must survive host handback verbatim"
+        );
+        assert_eq!(
+            saved.frame[15], 0x401000,
+            "x86 rip must be rewound by 2 bytes to the syscall instruction"
+        );
+    });
+}
+
+#[test]
+fn host_owned_fork_preparation_busy_preserves_handback_and_arg0_aarch64() {
+    host_owned_fork_preparation_busy_preserves_handback_and_arg0::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_clone_words, |saved| {
+        assert_eq!(
+            saved.native.x[0], HIGH_BIT_CLONE_FLAGS,
+            "aarch64 x0 (clone flags) must survive host handback verbatim"
+        );
+        assert_eq!(
+            saved.native.pc, 0x401000,
+            "aarch64 pc must be rewound by 4 bytes to the svc instruction"
+        );
+    });
+}
+
 /// Select the fixture leader's record, letting any queued sibling or child
 /// run first.
 fn select_leader<C: ProcessContext + 'static>(fixture: &NativeSignalFixture<C>) -> C {
