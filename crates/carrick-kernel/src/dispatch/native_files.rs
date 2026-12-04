@@ -3891,6 +3891,195 @@ mod tests {
         }
     }
 
+    /// #3590: through the production native host-file venue (ring staging,
+    /// then the carrier's host-file service), a fork child's rename of a lower
+    /// file in the layered host root succeeds in all three cases (same
+    /// directory, across directories, and over an existing lower file), keeps
+    /// the content and guest `st_ino` (via both `newfstatat` and `fstat`), and
+    /// makes the old name `ENOENT`. Before the fix it was a counted `ENOSYS`
+    /// (-38) because `native_rename_source_supported` checked only the upper.
+    #[test]
+    fn native_child_rename_of_lower_file_succeeds_and_keeps_inode() {
+        let fixture = mutation_child(Upper::Host);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        let stat_ino = |path: &[u8]| -> u64 {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    path,
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let fstat_ino = |fd: i64| -> u64 {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Fstat,
+                    fd as i32,
+                    [0; 4],
+                    b"",
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "fstat fd {fd}");
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let rename = |old: &[u8], new: &[u8], flags: u64| {
+            fixture.child_call(
+                &authority,
+                276,
+                [FDCWD as u64, 0, FDCWD as u64, 0, flags, 0],
+                &[(1, old), (3, new)],
+            )
+        };
+
+        // 1. Same directory: /etc/ld.so.cache -> /etc/ld.so.cache.moved
+        let ino_same = stat_ino(b"/etc/ld.so.cache");
+        assert_eq!(rename(b"/etc/ld.so.cache", b"/etc/ld.so.cache.moved", 0), 0);
+        assert_eq!(
+            fixture.venue_open(&authority, b"/etc/ld.so.cache", 0, 0),
+            -2
+        );
+        assert_eq!(
+            fixture.venue_contents(&authority, b"/etc/ld.so.cache.moved"),
+            b"cache"
+        );
+        assert_eq!(stat_ino(b"/etc/ld.so.cache.moved"), ino_same);
+        let fd = fixture.venue_open(&authority, b"/etc/ld.so.cache.moved", 0, 0);
+        assert!(fd >= 0);
+        assert_eq!(fstat_ino(fd), ino_same);
+
+        // 2. Across directories: /usr/lib/libc.so.6 -> /tmp/libc.so.6
+        let ino_cross = stat_ino(b"/usr/lib/libc.so.6");
+        assert_eq!(rename(b"/usr/lib/libc.so.6", b"/tmp/libc.so.6", 0), 0);
+        assert_eq!(
+            fixture.venue_open(&authority, b"/usr/lib/libc.so.6", 0, 0),
+            -2
+        );
+        assert_eq!(
+            fixture.venue_contents(&authority, b"/tmp/libc.so.6"),
+            b"\x7fELF-libc-bytes"
+        );
+        assert_eq!(stat_ino(b"/tmp/libc.so.6"), ino_cross);
+
+        // 3. Over an existing lower file: fresh fixture so both sides are lower.
+        let over = mutation_child(Upper::Host);
+        let over_auth = authority_of(&over.dispatcher).in_cwd("/");
+        let over_stat_ino = |path: &[u8]| -> u64 {
+            let (rc, bytes) = over.result(
+                Some(&over_auth),
+                record(
+                    over.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    path,
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let ino_src = over_stat_ino(b"/etc/ld.so.cache");
+        let ino_dst_old = over_stat_ino(b"/usr/lib/libc.so.6");
+        assert_ne!(ino_src, ino_dst_old);
+        assert_eq!(
+            over.child_call(
+                &over_auth,
+                38,
+                [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                &[(1, b"/etc/ld.so.cache"), (3, b"/usr/lib/libc.so.6")],
+            ),
+            0
+        );
+        assert_eq!(over.venue_open(&over_auth, b"/etc/ld.so.cache", 0, 0), -2);
+        assert_eq!(
+            over.venue_contents(&over_auth, b"/usr/lib/libc.so.6"),
+            b"cache"
+        );
+        assert_eq!(over_stat_ino(b"/usr/lib/libc.so.6"), ino_src);
+    }
+
+    /// [`native_child_rename_of_lower_file_succeeds_and_keeps_inode`] for an
+    /// x86_64 fork child: `rename(2)` (82) and `renameat2(2)` (316) decoded by
+    /// the production x86 entry decoder reach the same shared `carrick-vfs`
+    /// implementation (#3590).
+    #[test]
+    fn native_x86_child_rename_of_lower_file_succeeds_and_keeps_inode() {
+        let fixture = mutation_child(Upper::Host);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        let stat_ino = |path: &[u8]| -> u64 {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    path,
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let rename = |old: &[u8], new: &[u8]| {
+            fixture.child_call_x86(&authority, 82, [0; 6], &[(0, old), (1, new)])
+        };
+        let renameat2 = |old: &[u8], new: &[u8], flags: u64| {
+            fixture.child_call_x86(
+                &authority,
+                316,
+                [FDCWD as u64, 0, FDCWD as u64, 0, flags, 0],
+                &[(1, old), (3, new)],
+            )
+        };
+
+        let ino_same = stat_ino(b"/etc/ld.so.cache");
+        assert_eq!(rename(b"/etc/ld.so.cache", b"/etc/ld.so.cache.moved"), 0);
+        assert_eq!(
+            fixture.venue_open(&authority, b"/etc/ld.so.cache", 0, 0),
+            -2
+        );
+        assert_eq!(
+            fixture.venue_contents(&authority, b"/etc/ld.so.cache.moved"),
+            b"cache"
+        );
+        assert_eq!(stat_ino(b"/etc/ld.so.cache.moved"), ino_same);
+
+        let ino_cross = stat_ino(b"/usr/lib/libc.so.6");
+        assert_eq!(renameat2(b"/usr/lib/libc.so.6", b"/tmp/libc.so.6", 0), 0);
+        assert_eq!(
+            fixture.venue_open(&authority, b"/usr/lib/libc.so.6", 0, 0),
+            -2
+        );
+        assert_eq!(
+            fixture.venue_contents(&authority, b"/tmp/libc.so.6"),
+            b"\x7fELF-libc-bytes"
+        );
+        assert_eq!(stat_ino(b"/tmp/libc.so.6"), ino_cross);
+
+        // Second rename of the copied-up file keeps the original lower st_ino.
+        assert_eq!(rename(b"/tmp/libc.so.6", b"/tmp/libc.so.6.again"), 0);
+        assert_eq!(stat_ino(b"/tmp/libc.so.6.again"), ino_cross);
+    }
+
     #[test]
     fn native_child_utimens_dispatch_preserves_times_null_and_errno_matrix() {
         use carrick_abi::{LINUX_AT_SYMLINK_NOFOLLOW, LINUX_UTIME_NOW, LINUX_UTIME_OMIT};
