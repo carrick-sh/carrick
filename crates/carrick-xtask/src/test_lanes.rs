@@ -1693,6 +1693,7 @@ mod tests {
         let (targets, _) = resolve(&metadata);
         let justfile = "test:\n    t test-lanes args --lane host\n\
             test-kvm:\n    t test-lanes args --lane kvm\n\
+            test-soft-x86:\n    t test-lanes args --lane soft-x86\n\
             test-integration:\n    cargo test -p a \\\n        --test one\n    cargo test -p b --test two\n";
         let errors = coverage_errors(Path::new("."), justfile, &targets);
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -2358,7 +2359,7 @@ docker = "pending oracle"
         // Complete coverage: add `--bin both-targets` and `--bin alpha` -> check passes.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n\ntest-soft-x86:\n    x test-lanes args --lane soft-x86\n",
         )
         .unwrap();
         check_fixture(root).expect("all lib and named bin units have a lane");
@@ -2446,6 +2447,9 @@ test-shard-b:
 
 test-kvm:
     x test-lanes args --lane kvm
+
+test-soft-x86:
+    x test-lanes args --lane soft-x86
 
 _test-unit-workspace:
     #!/usr/bin/env bash
