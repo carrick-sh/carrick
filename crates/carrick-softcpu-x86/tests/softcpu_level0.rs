@@ -5764,7 +5764,7 @@ fn peer_code_write_during_planning_cannot_stamp_the_stale_block_fresh() {
         peer,
         trigger,
         write_va: alias + 4095,
-        bytes: [0xf4], // hlt replaces the nop
+        bytes: [0xf4], // hlt (#GP at CPL3) replaces the nop
         fired: false,
     };
     cpu.context_mut().rip = va + 4095;
@@ -5774,8 +5774,9 @@ fn peer_code_write_during_planning_cannot_stamp_the_stale_block_fresh() {
     assert_eq!(cpu.translation_count(), 1);
     // Every later entry must see the peer's write.
     cpu.context_mut().rip = va + 4095;
-    assert!(
-        matches!(cpu.step_block(&mut mem).unwrap(), SoftCpuExit::Hlt { rip, .. } if rip == va + 4095),
+    assert_eq!(
+        cpu.step_block(&mut mem).unwrap(),
+        gp(va + 4095),
         "the block planned before the peer's write was re-entered as current"
     );
     assert_eq!(cpu.translation_count(), 2);
