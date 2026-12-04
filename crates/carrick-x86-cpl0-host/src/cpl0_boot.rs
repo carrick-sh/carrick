@@ -7311,6 +7311,7 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     birth_live: BirthSourceRevocation,
     initial_extent: Option<(BackingHandle, usize)>,
     pub(crate) clock_vvar: Option<carrick_mem::vdso::X86NativeVvar>,
+    realtime_host_off: Option<u64>,
     _kernel_region: Option<BackingHandle>,
     files: RetainedFileRegion,
     frame_inventory: Arc<dyn PhysicalFrameInventory>,
@@ -8837,6 +8838,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             birth_live: BirthSourceRevocation::new(),
             initial_extent,
             clock_vvar: None,
+            realtime_host_off: None,
             _kernel_region: kernel_region,
             files: files.0,
             frame_inventory,
@@ -8950,6 +8952,21 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     }
     pub fn set_clock_vvar(&mut self, clock_vvar: Option<carrick_mem::vdso::X86NativeVvar>) {
         self.0.clock_vvar = clock_vvar;
+    }
+
+    pub fn set_realtime_host_off(&mut self, offset: Option<u64>) {
+        self.0.realtime_host_off = offset;
+    }
+
+    /// The ring realtime word's owner after load: the delta-free calibration
+    /// and a publisher into this carrier's zone, for the container's clock
+    /// (`ClockDomain::bind_ring_realtime`). `None` without a calibrated clock.
+    pub fn ring_realtime_word(&self) -> Option<(u64, impl Fn(u64) + Send + Sync + 'static)> {
+        let host_off = self.0.realtime_host_off?;
+        let ram = Arc::clone(&self.0.ram);
+        Some((host_off, move |offset_ns| {
+            let _ = publish_zone_realtime_offset(&ram, offset_ns);
+        }))
     }
 
     pub fn initial_extent(&self) -> Option<(BackingHandle, usize)> {
@@ -10226,6 +10243,29 @@ pub struct KernelEntry {
     pub gs_base: u64,
 }
 
+/// Validate the initial guest-MM extent size requested for a production boot.
+pub fn validate_initial_extent_bytes(initial_extent_bytes: usize) -> Result<(), TrapError> {
+    if initial_extent_bytes == 0
+        || initial_extent_bytes > carrick_core_abi::X86_CPL0_INITIAL_EXTENT_MAX_SIZE as usize
+        || !initial_extent_bytes.is_multiple_of(4096)
+    {
+        return Err(fail("invalid initial guest MM extent size"));
+    }
+    Ok(())
+}
+
+/// Store the ring realtime word in the carrier zone held by `ram`.
+pub fn publish_zone_realtime_offset(ram: &GuestRam, offset_ns: u64) -> Option<()> {
+    let zone = ram.host_ptr(
+        META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+        size_of::<X86Cpl0Zone>(),
+    )?;
+    // SAFETY: `ram` keeps the carrier's metadata window, and the aligned
+    // production zone in it, mapped; the published word is a single atomic.
+    unsafe { &*zone.cast::<X86Cpl0Zone>() }.publish_realtime_offset(offset_ns);
+    Some(())
+}
+
 /// What a stopped CPL0 carrier backend supplies to the shared initial-MM
 /// admission ([`load_guest_mm`]): its custody, and its stopped CPUs' state,
 /// kernel entry and run-to-exit. KVM and the soft carrier implement it.
@@ -10238,6 +10278,80 @@ pub trait Cpl0BootCarrier {
     fn enter_kernel(&mut self, index: usize, entry: KernelEntry) -> Result<(), TrapError>;
     fn run_cpu(&mut self, index: usize) -> Result<VcpuExit, TrapError>;
     fn append_debug_state(&self, index: usize, detail: &mut String);
+}
+
+/// What a stopped production CPL0 carrier backend supplies to the shared
+/// runtime (`carrick-runtime::prepare`): its CPU I/O adapter, its backend
+/// label, its slot-0 TSC reading for native vDSO calibration, and its handoff
+/// into shared [`ProductionWorkerParts`]. Both KVM (`Cpl0Carrier`) and soft
+/// x86 (`SoftCarrier`) implement it (#1486, #3592).
+pub trait ProductionCpl0Carrier: Cpl0BootCarrier + Sized {
+    const BACKEND_LABEL: &'static str;
+    type CpuIo: CarrierCpuIo;
+
+    /// Current TSC value on physical CPU 0 for native vDSO calibration, or
+    /// `None` if raw TSC calibration is unavailable.
+    fn cpu0_tsc(&self) -> Option<u64>;
+
+    /// The executor ceiling the carrier's stamped topology admits, which the
+    /// shared pool uses as its `vcpu_ceiling` (#3598).
+    fn vcpu_budget(&self) -> usize;
+
+    /// Transfer the carrier's physical CPUs to production worker custody.
+    fn into_worker_parts(
+        self,
+        max_exits: usize,
+    ) -> Result<ProductionWorkerParts<Self::CpuIo, Self::Memory>, TrapError>;
+}
+
+/// Map the fast path only for a native clock domain. The supplied
+/// realtime delta is owned by the already admitted container clock.
+pub fn load_guest_mm_for_clock<C: ProductionCpl0Carrier>(
+    carrier: &mut C,
+    image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
+    argv: &[String],
+    env: &[String],
+    limits: InitialReservationLimits,
+    native_realtime_delta: Option<i64>,
+) -> Result<(), TrapError> {
+    let vvar = native_realtime_delta.and_then(|delta| {
+        // SAFETY: `carrier` retains its initialized metadata window until drop.
+        let binding0 = unsafe { carrier.custody().metadata::<CpuBinding>(BINDING_OFFSET) };
+        let freq = NonZeroU64::new(binding0.tsc_hz.load(Ordering::Acquire))?;
+        let tsc = carrier.cpu0_tsc()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let wall_ns = u64::try_from(now.as_nanos()).ok()?;
+        Some(carrick_mem::vdso::X86NativeVvar::new(
+            freq, tsc, wall_ns, delta,
+        ))
+    });
+    let vdso = carrick_mem::vdso::x8664_vdso_image_bytes();
+    let vvar_bytes = vvar.map(carrick_mem::vdso::X86NativeVvar::bytes);
+    let with_vdso = vvar_bytes
+        .as_ref()
+        .and_then(|vvar| image.clone().with_vdso(vvar, &vdso).ok())
+        .filter(|image| image.regions.len() <= carrick_core_abi::X86_INITIAL_MAX_REGIONS);
+    load_guest_mm(
+        carrier,
+        with_vdso.as_ref().unwrap_or(image),
+        argv,
+        env,
+        limits,
+    )?;
+    // The syscall clock reads this ring-owned copy, never the user page.
+    if let Some(vvar) = vvar {
+        publish_zone_realtime_offset(carrier.custody().ram(), vvar.realtime_offset())
+            .ok_or_else(|| fail("realtime calibration zone"))?;
+        carrier.custody_mut().set_realtime_host_off(
+            native_realtime_delta.map(|delta| vvar.realtime_offset().wrapping_sub(delta as u64)),
+        );
+    }
+    carrier
+        .custody_mut()
+        .set_clock_vvar(vvar.filter(|_| with_vdso.is_some()));
+    Ok(())
 }
 
 /// The guest MM owner supplies the executable and stack publication here.
