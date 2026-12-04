@@ -48,6 +48,9 @@ pub enum HoldError {
     ForeignDrain,
     /// The slot still has descriptor aliases, so it cannot be forgotten.
     StillAliased,
+    /// A reclaim named a slot that another MM holds, or that the MM does
+    /// not hold by its admission alone ([`SlotHolds::vacated_by`]).
+    NotVacated,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -241,6 +244,46 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
         Ok(())
     }
 
+    /// Whether `mm` alone holds `slot`, and only by its admission and the
+    /// drain debts of aliases it unlinked: no descriptor of any MM names
+    /// the slot, and no other MM holds it in any way (#3623). Such a slot
+    /// is the MM's own vacated backing, which the MM may take back for a
+    /// fresh grant of its own ([`Self::reclaim`]).
+    pub fn vacated_by(&self, slot: S, mm: MmKey) -> bool {
+        self.slots.get(&slot).is_some_and(|holds| {
+            holds.admitted.as_slice() == [mm]
+                && holds.aliases.is_empty()
+                && holds.drains.iter().all(|drain| drain.mm() == mm)
+        })
+    }
+
+    /// Take back `mm`'s vacated `slot` ([`Self::vacated_by`]) for a fresh
+    /// grant of `mm`: its admission and drain debts go, so the slot is held
+    /// by nothing, exactly as a newly installed slot, until the grant's
+    /// publication admits and aliases it again. Its drain debts are
+    /// discharged by the caller's proof that every context of `mm` already
+    /// drained the unlinked aliases. Refused, changing nothing, unless the
+    /// slot is vacated by `mm`.
+    pub fn reclaim(&mut self, slot: S, mm: MmKey) -> Result<(), HoldError> {
+        let holds = self.slots.get_mut(&slot).ok_or(HoldError::UnknownSlot)?;
+        if !holds.aliases.is_empty() {
+            return Err(HoldError::StillAliased);
+        }
+        if holds.admitted.as_slice() != [mm] || holds.drains.iter().any(|drain| drain.mm() != mm)
+        {
+            return Err(HoldError::NotVacated);
+        }
+        holds.admitted.clear();
+        holds.drains.clear();
+        if let Some(slots) = self.by_mm.get_mut(&mm) {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.by_mm.remove(&mm);
+            }
+        }
+        Ok(())
+    }
+
     /// The MMs admitted to `slot`, in admission order.
     pub fn admitted(&self, slot: S) -> &[MmKey] {
         self.slots
@@ -382,6 +425,45 @@ mod tests {
         holds.check_invariants().unwrap();
     }
 
+    /// #3623: an owner that unmapped its only alias into its own slot may
+    /// take the slot back; a slot any other MM still holds, by an alias,
+    /// an admission or a drain debt, it may not.
+    #[test]
+    fn only_the_owner_reclaims_a_slot_it_alone_vacated() {
+        let mut holds = SlotHolds::<u32, Ctx>::new();
+        holds.register(7).unwrap();
+        holds.admit(7, mm(1)).unwrap();
+        holds.alias(7, mm(1)).unwrap();
+        assert!(!holds.vacated_by(7, mm(1)), "its own alias holds it");
+        assert_eq!(holds.reclaim(7, mm(1)), Err(HoldError::StillAliased));
+        holds.unalias(7, mm(1), Ctx(mm(1), 0)).unwrap();
+        assert!(holds.vacated_by(7, mm(1)));
+        assert!(!holds.vacated_by(7, mm(2)), "only the owner vacated it");
+        assert_eq!(holds.reclaim(7, mm(2)), Err(HoldError::NotVacated));
+        holds.reclaim(7, mm(1)).unwrap();
+        assert!(!holds.is_held(7), "a reclaimed slot is held by nothing");
+        assert!(holds.retirement(mm(1)).held.is_empty());
+        assert_eq!(holds.reclaim(7, mm(1)), Err(HoldError::NotVacated));
+        holds.check_invariants().unwrap();
+
+        // An inheritor's drain debt: the inheritor has not drained.
+        let mut holds = SlotHolds::<u32, Ctx>::new();
+        holds.register(7).unwrap();
+        holds.admit(7, mm(1)).unwrap();
+        holds.alias(7, mm(2)).unwrap();
+        holds.unalias(7, mm(2), Ctx(mm(2), 0)).unwrap();
+        assert!(!holds.vacated_by(7, mm(1)));
+        assert_eq!(holds.reclaim(7, mm(1)), Err(HoldError::NotVacated));
+        // A second admission (a shared slot).
+        let mut holds = SlotHolds::<u32, Ctx>::new();
+        holds.register(7).unwrap();
+        holds.admit(7, mm(1)).unwrap();
+        holds.admit(7, mm(2)).unwrap();
+        assert!(!holds.vacated_by(7, mm(1)));
+        assert_eq!(holds.reclaim(7, mm(1)), Err(HoldError::NotVacated));
+        holds.check_invariants().unwrap();
+    }
+
     #[test]
     fn edits_that_do_not_match_the_ledger_are_refused_and_change_nothing() {
         let mut holds = SlotHolds::<u32, Ctx>::new();
@@ -443,6 +525,7 @@ mod tests {
             Unalias(u32, u64, u8),
             Retire(u64),
             Forget(u32),
+            Reclaim(u32, u64),
         }
         let mut edits = Vec::new();
         for &slot in slots {
@@ -452,6 +535,7 @@ mod tests {
                 for c in 0..contexts {
                     edits.push(Edit::Unalias(slot, m, c));
                 }
+                edits.push(Edit::Reclaim(slot, m));
             }
             if forget {
                 edits.push(Edit::Forget(slot));
@@ -476,7 +560,10 @@ mod tests {
                 let mut model = model.clone();
                 let mut retired = retired.clone();
                 match *edit {
-                    Edit::Admit(_, m) | Edit::Alias(_, m) | Edit::Unalias(_, m, _)
+                    Edit::Admit(_, m)
+                    | Edit::Alias(_, m)
+                    | Edit::Unalias(_, m, _)
+                    | Edit::Reclaim(_, m)
                         if retired.contains(&m) =>
                     {
                         continue;
@@ -544,6 +631,29 @@ mod tests {
                         // named it must drop it (H1).
                         holds.forget(slot).unwrap();
                         model.remove(&slot);
+                    }
+                    Edit::Reclaim(slot, m) => {
+                        // Vacated by `m` (#3623): `m` is the one admission,
+                        // no MM has an alias, and every drain debt is `m`'s.
+                        let vacated = model.get(&slot).is_some_and(|(a, b, c)| {
+                            a.len() == 1
+                                && a.contains(&m)
+                                && b.is_empty()
+                                && c.iter().all(|(owner, _)| *owner == m)
+                        });
+                        assert_eq!(holds.vacated_by(slot, mm(m)), vacated, "{edit:?}");
+                        if !vacated {
+                            let refused = holds.reclaim(slot, mm(m));
+                            assert!(refused.is_err(), "{edit:?}: reclaimed {model:?}");
+                            assert_eq!(project(&holds), model, "{edit:?}: a refusal moved");
+                            holds.check_invariants().unwrap();
+                            continue;
+                        }
+                        holds.reclaim(slot, mm(m)).unwrap();
+                        let entry = model.get_mut(&slot).unwrap();
+                        entry.0.clear();
+                        entry.2.clear();
+                        assert!(!holds.is_held(slot), "{edit:?}: a reclaimed slot is held");
                     }
                     Edit::Retire(m) => {
                         if !retired.insert(m) {
