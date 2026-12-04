@@ -520,6 +520,81 @@ pub fn resize(fd: BorrowedFd<'_>, len: u64) -> Result<(), libc::c_int> {
     admit_resize(fd, len)?.apply()
 }
 
+/// Truncate an already-open regular-file descriptor to 0 bytes through the
+/// host size door, even when `fd` was opened `O_RDONLY` (as for open-time
+/// `O_RDONLY | O_TRUNC` after post-open identity verification). Never performs
+/// an unverified by-path truncate.
+pub fn truncate_fd_to_zero(fd: BorrowedFd<'_>) -> Result<(), libc::c_int> {
+    // SAFETY: `fd` is a valid borrowed descriptor.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 {
+        return Err(last_errno());
+    }
+    if fl & libc::O_ACCMODE != libc::O_RDONLY {
+        return resize(fd, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let writable = reopen_writable_self_fd(fd, 0)?;
+        resize(writable.as_fd(), 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(orig_stat) = fstat(fd.as_raw_fd()) else {
+            return Err(last_errno());
+        };
+        if orig_stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Ok(());
+        }
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `fd` is a valid borrowed descriptor and `buf` holds `PATH_MAX` bytes.
+        if unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_GETPATH,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+            )
+        } < 0
+        {
+            return Err(last_errno());
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let cpath = std::ffi::CString::new(&buf[..end]).map_err(|_| libc::EINVAL)?;
+        // Open writable WITHOUT O_TRUNC, verify `(st_dev, st_ino)` matches `fd`
+        // before resizing so a racing rename can never truncate a replacement.
+        let raw = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW
+                    | libc::O_NOCTTY,
+            )
+        };
+        if raw < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `raw` is a freshly-opened owned descriptor.
+        let writable = unsafe { OwnedFd::from_raw_fd(raw) };
+        let Some(new_stat) = fstat(writable.as_raw_fd()) else {
+            return Err(last_errno());
+        };
+        if new_stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || new_stat.st_dev != orig_stat.st_dev
+            || new_stat.st_ino != orig_stat.st_ino
+        {
+            return Err(libc::ESTALE);
+        }
+        resize(writable.as_fd(), 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = refused();
+        Err(Fenced::ERRNO)
+    }
+}
+
 /// An `open(2)` of a guest file through the door. `open` is the host open
 /// with the flags to use. Without `O_TRUNC`, or on `O_CREAT | O_EXCL` (which
 /// atomically creates a fresh unmapped inode), it runs once with `flags` as

@@ -1138,10 +1138,12 @@ impl SyscallDispatcher {
                 if header.args[1] != carrick_abi::LINUX_RLIM_INFINITY {
                     return Served::Refused;
                 }
-                match self
-                    .fs_view()
-                    .truncate_description(None, description, header.args[0] as i64)
-                {
+                match self.fs_view().truncate_description(
+                    None,
+                    description,
+                    header.args[0] as i64,
+                    false,
+                ) {
                     Ok(outcome) => served_mutation(outcome),
                     Err(super::DispatchError::Errno(errno)) => Served::errno(errno),
                     Err(_) => Served::Refused,

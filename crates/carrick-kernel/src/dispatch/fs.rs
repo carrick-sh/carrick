@@ -2412,7 +2412,7 @@ impl<'a> FsView<'a> {
             if let Some(errno) = this.rlimit_fsize_errno(length) {
                 return Ok(DispatchOutcome::errno(errno));
             }
-            this.truncate_description(Some(cx.kernel), &open_file.description, length)
+            this.truncate_description(Some(cx.kernel), &open_file.description, length, false)
         }
     }
 
@@ -2690,6 +2690,7 @@ impl<'a> FsView<'a> {
         context: Option<&crate::kernel::KernelContext>,
         description: &Arc<crate::kernel::FileDescription>,
         length: i64,
+        allow_readonly_open_trunc: bool,
     ) -> Result<DispatchOutcome, DispatchError> {
         let this = self;
         if length < 0 {
@@ -2725,11 +2726,14 @@ impl<'a> FsView<'a> {
                     metadata,
                     ..
                 } => {
-                    if !*writable {
+                    if !*writable && !allow_readonly_open_trunc {
                         // RO fd is a valid fd opened the wrong way → EINVAL,
                         // not EBADF (ftruncate03). EBADF is for an invalid fd
                         // (handled by open_file→None above).
                         return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+                    }
+                    if allow_readonly_open_trunc && contents.is_immutable_lower() {
+                        return Ok(DispatchOutcome::errno(LINUX_EROFS));
                     }
                     if !contents.accepts_len(length as u64) {
                         return Ok(DispatchOutcome::errno(LINUX_EFBIG));
@@ -2772,7 +2776,19 @@ impl<'a> FsView<'a> {
                             MaterializedChange::Resize(length as u64),
                         ));
                     }
-                    if let Err(errno) = contents.resize(length as u64) {
+                    if !*writable
+                        && allow_readonly_open_trunc
+                        && length == 0
+                        && let Some(raw_fd) = contents.host_backed_fd()
+                    {
+                        // SAFETY: `raw_fd` is owned by `contents` while `open` is held.
+                        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+                        if let Err(errno) = carrick_vfs::host_size::truncate_fd_to_zero(borrowed) {
+                            return Ok(DispatchOutcome::errno(crate::host_to_linux_errno(errno)));
+                        }
+                        this.fs.truncate_host_sparse_extents(raw_fd, 0);
+                        this.invalidate_dentry_host_fd(raw_fd);
+                    } else if let Err(errno) = contents.resize(length as u64) {
                         return Ok(DispatchOutcome::errno(errno));
                     }
                     if *offset > new_len {
@@ -2794,7 +2810,7 @@ impl<'a> FsView<'a> {
                     max_size,
                     ..
                 } => {
-                    if !*writable {
+                    if !*writable && !allow_readonly_open_trunc {
                         return Ok(DispatchOutcome::errno(LINUX_EINVAL));
                     }
                     if length as usize > *max_size {
@@ -2811,22 +2827,35 @@ impl<'a> FsView<'a> {
                     outcome = DispatchOutcome::Returned { value: 0 };
                 }
                 OpenDescription::HostFile {
-                    host_fd, writable, ..
+                    host_fd,
+                    writable,
+                    metadata,
+                    ..
                 } => {
-                    if !*writable {
+                    if !*writable && !allow_readonly_open_trunc {
                         // RO fd → EINVAL (ftruncate03), not EBADF.
                         return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+                    }
+                    if allow_readonly_open_trunc
+                        && host_fd.private_file_source()
+                            == carrick_guest_mem::PrivateFileSource::ImmutableLower
+                    {
+                        return Ok(DispatchOutcome::errno(LINUX_EROFS));
                     }
                     // Real fd: ftruncate the kernel file directly (the
                     // change is visible across fork), through the host size
                     // door: a shrink of a file a shared file window maps is
                     // a counted ENOSYS before the host applies it (#1338 A1).
                     use std::os::fd::AsFd as _;
-                    if let Err(errno) =
+                    let resize_res = if !*writable && allow_readonly_open_trunc && length == 0 {
+                        carrick_vfs::host_size::truncate_fd_to_zero(host_fd.as_fd())
+                    } else {
                         carrick_vfs::host_size::resize(host_fd.as_fd(), length as u64)
-                    {
+                    };
+                    if let Err(errno) = resize_res {
                         return Ok(DispatchOutcome::errno(crate::host_to_linux_errno(errno)));
                     }
+                    metadata.size = length as usize;
                     this.fs
                         .truncate_host_sparse_extents(host_fd.raw(), length as u64);
                     this.invalidate_dentry_host_fd(host_fd.raw());

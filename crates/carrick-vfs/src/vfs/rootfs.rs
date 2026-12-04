@@ -1361,6 +1361,40 @@ impl RootFsVfs {
         self.open_for_dispatch_admitted(path, want_create, want_excl, want_trunc, writable_request)
     }
 
+    /// Copy up and truncate a still-linked immutable lower file for a verified
+    /// `/proc/self/fd/N` `O_RDONLY | O_TRUNC` reopen. Runs under the path's
+    /// namespace batch lock so a racing unlink or rename cannot substitute a
+    /// different file before copy-up:
+    /// - If `path` still resolves to `expected_host` (or was concurrently
+    ///   copied up with origin `expected_guest_ino`), materialises/truncates
+    ///   the upper entry and returns `Ok(Some(OpenDispatchResult))` opened
+    ///   read-only.
+    /// - If `path` was unlinked or replaced by a different object, performs NO
+    ///   mutation and returns `Ok(None)` so the caller falls back to the held
+    ///   description (`EROFS`).
+    pub fn copy_up_lower_for_verified_reopen_truncate(
+        &self,
+        path: &str,
+        expected_host: InodeIdentity,
+        expected_guest_ino: u64,
+    ) -> Result<Option<OpenDispatchResult>, LinuxErrno> {
+        self.with_namespace_batch(&[path], false, |_permit| {
+            let Some(path_host) = self.path_inode_identity(path) else {
+                return Ok(None);
+            };
+            let origin_guest_ino = self.guest_ino_for_host(path_host.dev, path_host.ino);
+            let path_guest_ino = origin_guest_ino.unwrap_or(path_host.ino);
+            let still_expected_lower =
+                path_host == expected_host && path_guest_ino == expected_guest_ino;
+            let concurrently_copied_up = origin_guest_ino == Some(expected_guest_ino);
+            if !still_expected_lower && !concurrently_copied_up {
+                return Ok(None);
+            }
+            self.open_for_dispatch_admitted(path, false, false, true, false)
+                .map(Some)
+        })?
+    }
+
     fn open_for_dispatch_admitted(
         &self,
         path: &str,
@@ -1379,7 +1413,8 @@ impl RootFsVfs {
         // Cross from the backends' sandbox-relative path domain into the
         // guest-absolute one exactly once — see `anchor_metadata_at`.
         result.anchor_metadata_at(path);
-        if writable_request && !matches!(result, OpenDispatchResult::NotFoundCreate) {
+        if (writable_request || want_trunc) && !matches!(result, OpenDispatchResult::NotFoundCreate)
+        {
             self.dentry_cache
                 .entry_created(path, self.path_inode_identity(path));
         }
@@ -1603,7 +1638,10 @@ impl RootFsVfs {
                         .rootfs
                         .as_ref()
                         .expect("rootfs metadata implies rootfs");
-                    if !writable_request && let Some(host_file) = rootfs.open_file_readonly(path) {
+                    if !writable_request
+                        && !want_trunc
+                        && let Some(host_file) = rootfs.open_file_readonly(path)
+                    {
                         use std::os::fd::IntoRawFd as _;
                         return Ok(OpenDispatchResult::HostFile {
                             host_fd: host_file.into_raw_fd(),
@@ -1612,17 +1650,17 @@ impl RootFsVfs {
                             guest_ino: None,
                         });
                     }
-                    if writable_request {
+                    if writable_request || want_trunc {
                         let copied = self.copy_up_lower_entry_admitted(path, want_trunc)?;
                         if let Some((host_fd, host_metadata)) = self
                             .overlay
-                            .open_raw_fd_with_metadata(path, true, false, false)
+                            .open_raw_fd_with_metadata(path, writable_request, false, false)
                             .lowerable()?
                         {
                             return Ok(OpenDispatchResult::HostFile {
                                 host_fd,
                                 metadata: host_metadata,
-                                writable: true,
+                                writable: writable_request,
                                 guest_ino: None,
                             });
                         }
@@ -1636,7 +1674,7 @@ impl RootFsVfs {
                             return Ok(OpenDispatchResult::File {
                                 metadata: md,
                                 contents: Vec::new(),
-                                writable: true,
+                                writable: writable_request,
                             });
                         }
                         let contents = copied.contents.unwrap_or_else(|| Arc::from(&[][..]));
@@ -1649,7 +1687,7 @@ impl RootFsVfs {
                                 base: contents,
                                 dirty: std::collections::BTreeMap::new(),
                             },
-                            writable: true,
+                            writable: writable_request,
                         });
                     }
                     let contents = rootfs.read(path).map_err(crate::vfs::errno::rootfs_errno)?;

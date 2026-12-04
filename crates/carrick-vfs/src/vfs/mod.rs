@@ -1184,6 +1184,13 @@ pub trait Vfs: Send + Sync {
         false
     }
 
+    /// True when this mount is mounted read-only (e.g. `--volume host:guest:ro`),
+    /// so any write-intent or `O_TRUNC` reopen through `/proc/self/fd/N` must
+    /// fail `EROFS` without mutating the backing host file.
+    fn is_readonly(&self) -> bool {
+        false
+    }
+
     fn watch_fd(&self, _path: &str) -> Result<i32, VfsError> {
         Err(carrick_abi::LINUX_ENOSYS)
     }
