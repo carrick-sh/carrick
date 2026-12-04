@@ -562,7 +562,7 @@ pub fn bring_up_with_cpu_count(
 fn publish_el1_carrier_capabilities(
     state: &HvfVmState,
     image: &AddressSpace,
-    topology: &carrick_hal::carrier::CarrierTopology,
+    topology: &carrick_hal::carrier::CarrierTopology<HvfCarrier>,
     counter: carrick_guest_arch::CounterFrequency,
     expected: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
 ) -> Result<carrick_core_abi::carrier_capabilities::CarrierCapabilities, TrapError> {
