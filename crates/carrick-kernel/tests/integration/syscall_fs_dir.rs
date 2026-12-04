@@ -2358,3 +2358,461 @@ fn renameat_of_lower_file_keeps_content_and_inode_in_layered_root() {
         b"loser-body\n"
     );
 }
+
+#[test]
+fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_rename_over() {
+    use carrick_abi::{LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_TRUNC};
+    const UNLINKAT: u64 = 35;
+    const RENAMEAT: u64 = 38;
+    const OPENAT: u64 = 56;
+    const CLOSE: u64 = 57;
+    const READ: u64 = 63;
+    const WRITE: u64 = 64;
+    const NEWFSTATAT: u64 = 79;
+    const FSTAT: u64 = 80;
+    const STATX: u64 = carrick_abi::syscall::nr::STATX.raw();
+    const AT_EMPTY_PATH: u64 = carrick_abi::LINUX_AT_EMPTY_PATH;
+    const STATX_INO: u64 = 0x100;
+    let fdcwd = LINUX_AT_FDCWD as u64;
+
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+    std::fs::create_dir_all(lower.path().join("tmp")).unwrap();
+    std::fs::write(lower.path().join("etc/unlink_src"), b"unlink-lower-body\n").unwrap();
+    std::fs::write(lower.path().join("etc/rename_src"), b"rename-lower-body\n").unwrap();
+    std::fs::write(lower.path().join("etc/ro_lower"), b"ro-lower-body\n").unwrap();
+
+    let upper = tempfile::tempdir().unwrap();
+    let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+    let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+    ));
+
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x3000]);
+    let strings: [(u64, &[u8]); 9] = [
+        (0x4000, b"/etc/unlink_src\0"),
+        (0x4040, b"/etc/unlink_moved\0"),
+        (0x4080, b"/etc/rename_src\0"),
+        (0x40c0, b"/etc/rename_moved\0"),
+        (0x4100, b"/tmp/replacement\0"),
+        (0x4140, b"/etc/ro_lower\0"),
+        (0x4180, b"/tmp/ro_replacement\0"),
+        (0x41c0, b"\0"),
+        (0x4200, b"replacement-body!\n"),
+    ];
+    for (address, bytes) in strings {
+        memory.write_bytes(address, bytes).unwrap();
+    }
+    let proc_path_buf = 0x4300u64;
+    let stat_buf = 0x5000u64;
+    let statx_buf = 0x5100u64;
+    let read_buf = 0x5300u64;
+    let reporter = CompatReporter::default();
+
+    let run = |d: &mut SyscallDispatcher, m: &mut LinearMemory, nr: u64, args: [u64; 6]| match d
+        .dispatch(
+            &d.capture_one_task_context().unwrap(),
+            SyscallRequest::new(nr, SyscallArgs::from(args)),
+            m,
+            &reporter,
+        )
+        .unwrap()
+    {
+        DispatchOutcome::Returned { value } => value as i64,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let path_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, path: u64| -> u64 {
+        assert_eq!(run(d, m, NEWFSTATAT, [fdcwd, path, stat_buf, 0, 0, 0]), 0);
+        let bytes = m
+            .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+            .unwrap();
+        <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .st_ino
+    };
+    let fd_fstat_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> u64 {
+        assert_eq!(run(d, m, FSTAT, [fd as u64, stat_buf, 0, 0, 0, 0]), 0);
+        let bytes = m
+            .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+            .unwrap();
+        <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .st_ino
+    };
+    let fd_statx_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> u64 {
+        assert_eq!(
+            run(
+                d,
+                m,
+                STATX,
+                [fd as u64, 0x41c0, AT_EMPTY_PATH, STATX_INO, statx_buf, 0]
+            ),
+            0
+        );
+        let bytes = m
+            .read_bytes(statx_buf, core::mem::size_of::<carrick_abi::LinuxStatx>())
+            .unwrap();
+        <carrick_abi::LinuxStatx as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .stx_ino
+    };
+    let reopen_proc_fd =
+        |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64, flags: u64| -> i64 {
+            let p = format!("/proc/self/fd/{fd}\0");
+            m.write_bytes(proc_path_buf, p.as_bytes()).unwrap();
+            run(d, m, OPENAT, [fdcwd, proc_path_buf, flags, 0, 0, 0])
+        };
+    let read_fd = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> Vec<u8> {
+        let n = run(d, m, READ, [fd as u64, read_buf, 128, 0, 0, 0]);
+        assert!(n >= 0, "read({fd}) failed: {n}");
+        m.read_bytes(read_buf, n as usize).unwrap()
+    };
+
+    // --- Case 1: copied-up lower file, held fd across unlink, reopen /proc/self/fd/N ---
+    let lower_ino_1 = path_ino(&mut dispatcher, &mut memory, 0x4000);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4000, fdcwd, 0x4040, 0, 0]
+        ),
+        0
+    );
+    let fd1 = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x4040, LINUX_O_RDONLY, 0, 0, 0],
+    );
+    assert!(fd1 >= 0, "open /etc/unlink_moved failed: {fd1}");
+    assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, fd1), lower_ino_1);
+    assert_eq!(fd_statx_ino(&mut dispatcher, &mut memory, fd1), lower_ino_1);
+
+    // Unlink the copied-up upper file (drops origin mapping).
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            UNLINKAT,
+            [fdcwd, 0x4040, 0, 0, 0, 0]
+        ),
+        0
+    );
+
+    // Reopen through /proc/self/fd/<fd1>: must keep the original object and lower_ino_1.
+    let reopened1 = reopen_proc_fd(&mut dispatcher, &mut memory, fd1, LINUX_O_RDONLY);
+    assert!(reopened1 >= 0, "reopen after unlink failed: {reopened1}");
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, reopened1),
+        lower_ino_1,
+        "fstat on /proc/self/fd reopen after unlink must match held fd's pinned guest inode"
+    );
+    assert_eq!(
+        fd_statx_ino(&mut dispatcher, &mut memory, reopened1),
+        lower_ino_1,
+        "statx(AT_EMPTY_PATH) on /proc/self/fd reopen after unlink must match held fd's pinned guest inode"
+    );
+    assert_eq!(
+        read_fd(&mut dispatcher, &mut memory, reopened1),
+        b"unlink-lower-body\n"
+    );
+
+    // Reopening the reopened fd must also keep the pinned guest inode and contents.
+    let reopened1_twice = reopen_proc_fd(&mut dispatcher, &mut memory, reopened1, LINUX_O_RDONLY);
+    assert!(reopened1_twice >= 0);
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, reopened1_twice),
+        lower_ino_1
+    );
+    assert_eq!(
+        fd_statx_ino(&mut dispatcher, &mut memory, reopened1_twice),
+        lower_ino_1
+    );
+    assert_eq!(
+        read_fd(&mut dispatcher, &mut memory, reopened1_twice),
+        b"unlink-lower-body\n"
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [reopened1_twice as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [reopened1 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [fd1 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+
+    // --- Case 2: copied-up lower file, held fd across rename-over, reopen /proc/self/fd/N ---
+    let lower_ino_2 = path_ino(&mut dispatcher, &mut memory, 0x4080);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4080, fdcwd, 0x40c0, 0, 0]
+        ),
+        0
+    );
+    let fd2 = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x40c0, LINUX_O_RDWR, 0, 0, 0],
+    );
+    assert!(fd2 >= 0, "open /etc/rename_moved failed: {fd2}");
+    assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, fd2), lower_ino_2);
+
+    // Create replacement file with distinct content and rename it over /etc/rename_moved.
+    let repl_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [
+            fdcwd,
+            0x4100,
+            LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(repl_fd >= 0);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            WRITE,
+            [repl_fd as u64, 0x4200, 18, 0, 0, 0]
+        ),
+        18
+    );
+    let repl_ino = fd_fstat_ino(&mut dispatcher, &mut memory, repl_fd);
+    assert_ne!(repl_ino, lower_ino_2);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [repl_fd as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4100, fdcwd, 0x40c0, 0, 0]
+        ),
+        0
+    );
+
+    // Reopen through /proc/self/fd/<fd2>: must open the ORIGINAL object, NOT replacement!
+    let reopened2 = reopen_proc_fd(&mut dispatcher, &mut memory, fd2, LINUX_O_RDONLY);
+    assert!(
+        reopened2 >= 0,
+        "reopen after rename-over failed: {reopened2}"
+    );
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, reopened2),
+        lower_ino_2,
+        "fstat on /proc/self/fd reopen after rename-over must match held fd, not replacement"
+    );
+    assert_eq!(
+        fd_statx_ino(&mut dispatcher, &mut memory, reopened2),
+        lower_ino_2,
+        "statx(AT_EMPTY_PATH) on /proc/self/fd reopen after rename-over must match held fd"
+    );
+    assert_eq!(
+        read_fd(&mut dispatcher, &mut memory, reopened2),
+        b"rename-lower-body\n",
+        "read on /proc/self/fd reopen after rename-over must return original contents"
+    );
+    // Reopening a writable fd after rename-over and writing to it must not
+    // touch the replacement file at /etc/rename_moved.
+    let reopened2_rw = reopen_proc_fd(&mut dispatcher, &mut memory, fd2, LINUX_O_RDWR);
+    assert!(
+        reopened2_rw >= 0,
+        "writable reopen of upper host file after rename-over failed: {reopened2_rw}"
+    );
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, reopened2_rw),
+        lower_ino_2
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            WRITE,
+            [reopened2_rw as u64, 0x4200, 4, 0, 0, 0]
+        ),
+        4
+    );
+    let repl_check_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x40c0, LINUX_O_RDONLY, 0, 0, 0],
+    );
+    assert!(repl_check_fd >= 0);
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, repl_check_fd),
+        repl_ino
+    );
+    assert_eq!(
+        read_fd(&mut dispatcher, &mut memory, repl_check_fd),
+        b"replacement-body!\n",
+        "writing to reopened fd must not overwrite replacement file by path"
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [repl_check_fd as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [reopened2_rw as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [reopened2 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [fd2 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+
+    // --- Case 3: plain read-only lower file (never copied up), rename-over, reopen /proc/self/fd/N ---
+    let lower_ino_3 = path_ino(&mut dispatcher, &mut memory, 0x4140);
+    let fd3 = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x4140, LINUX_O_RDONLY, 0, 0, 0],
+    );
+    assert!(fd3 >= 0);
+    let repl3_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [
+            fdcwd,
+            0x4180,
+            LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(repl3_fd >= 0);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            WRITE,
+            [repl3_fd as u64, 0x4200, 18, 0, 0, 0]
+        ),
+        18
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [repl3_fd as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4180, fdcwd, 0x4140, 0, 0]
+        ),
+        0
+    );
+
+    let reopened3 = reopen_proc_fd(&mut dispatcher, &mut memory, fd3, LINUX_O_RDONLY);
+    assert!(reopened3 >= 0);
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, reopened3),
+        lower_ino_3
+    );
+    assert_eq!(
+        fd_statx_ino(&mut dispatcher, &mut memory, reopened3),
+        lower_ino_3
+    );
+    assert_eq!(
+        read_fd(&mut dispatcher, &mut memory, reopened3),
+        b"ro-lower-body\n"
+    );
+    // Writable reopen of an immutable lower fd must not mutate the lower layer.
+    let rw_lower = reopen_proc_fd(&mut dispatcher, &mut memory, fd3, LINUX_O_RDWR);
+    assert!(
+        rw_lower < 0,
+        "writable reopen of immutable lower fd must fail, got {rw_lower}"
+    );
+    assert_eq!(
+        std::fs::read(lower.path().join("etc/ro_lower")).unwrap(),
+        b"ro-lower-body\n"
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [reopened3 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [fd3 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+}
