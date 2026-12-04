@@ -3499,6 +3499,51 @@ fn owner_fork_child_drops_only_reservation_placeholders() {
     unpublished.abort(&portal, &fork_words, 0).unwrap();
 }
 
+/// #3623: the fork's census sizes its scratch from the parent's tables
+/// before the stock crossing, which runs with the parent's editor released.
+/// A sibling's fault in an already-mapped range links a new page table
+/// without moving the parent's generation or operation sequence. Prepare
+/// then finds more tables than its census counted: the parent changed, so
+/// the fork reruns from a fresh census ("not now"), never answers ENOMEM.
+#[test]
+fn owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_census() {
+    let region = Region::new();
+    let spaces = AddressSpaces::new();
+    let parent = admit_kind(&region, &spaces, 77, ROOT, 1, 0, false);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::new(1).unwrap(), region.table(), &spaces, &view);
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let scratch = portal.census_fork(request, &words, 0).unwrap();
+    // The sibling's fault, while the fork's editor is released: a new last
+    // level table under the parent's L2, holding one present leaf. Neither
+    // the generation nor the operation sequence moves.
+    parent_tables.words[1024 + 1].store((ROOT + 4 * 4096) | 3, Ordering::Release);
+    parent_tables.words[2048].store((IPA + 0x20_0000) | RW, Ordering::Release);
+    assert_eq!(
+        portal
+            .prepare_fork(request, scratch, &words, no_cow(), 0)
+            .map(|_| ())
+            .err(),
+        Some(MmError::ParentChanged),
+        "the grown parent is contention, never ENOMEM"
+    );
+    // The rerun's census counts the grown tables and prepares.
+    let scratch = portal.census_fork(request, &words, 0).unwrap();
+    let plan = portal
+        .prepare_fork(request, scratch, &words, no_cow(), 0)
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
+    unpublished.abort(&portal, &words, 0).unwrap();
+}
+
 #[test]
 fn owner_fork_refuses_stale_unchanged_shared_leaf_during_custody() {
     let region = Region::new();
