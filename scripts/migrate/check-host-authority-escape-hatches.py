@@ -66,6 +66,9 @@ ASSEMBLY_BOUNDARIES = frozenset(
         PurePosixPath("crates/carrick-vmm-bhyve/fixtures/bhyve-sigsegv-default/src/main.rs"),
         PurePosixPath("crates/carrick-vmm-bhyve/fixtures/bhyve-sigsegv-gp/src/main.rs"),
         PurePosixPath("crates/carrick-vmm-bhyve/fixtures/bhyve-sigsegv/src/main.rs"),
+        # Guest-only static arm64 ELF (#3352): raw thread clone, futex and
+        # exit SVCs in the guest under test; never a host process.
+        PurePosixPath("crates/carrick-softcpu-aarch64-host/tests/fixtures/raw_clone_threads.rs"),
         PurePosixPath("crates/carrick-vmm-hvf/src/trap/sysreg.rs"),
         PurePosixPath("crates/carrick-vmm-kvm/src/guest_setup.rs"),
         PurePosixPath("crates/carrick-vmm-kvm/src/kvm.rs"),
