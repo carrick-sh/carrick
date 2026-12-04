@@ -68,7 +68,7 @@ Linux x86_64 (`executor.rs:41`). The only concrete KVM name is the alias
 | `load`/`save` (`X86_64V1`, `X86ArchContext`, kernel stack) | `cpl0.rs:1725–1754`, `:1818–1889` | X | the ISA binding's image hooks |
 | `retarget_loaded_task`, `hardware_kick`, `audit_boundary`, `destroy` | `cpl0.rs:1786/1769/1897/1904` | N pattern, X hooks | move |
 | `Cpl0TaskBinding` and its `PersistentTaskBinding` impl (`validate_x86`) | `cpl0.rs:1937–2229` | X | becomes the x86 `IsaTaskBinding` |
-| `Cpl0TaskBindingDirectory` → `TaskBindingDirectory<B>` | `cpl0.rs:2231–2284` | N, except `ExecSuccessorCustody::Cpl0` (`:2271`) | becomes the one directory |
+| `Cpl0TaskBindingDirectory` (already an alias of `TaskBindingDirectory<Cpl0TaskBinding>`) and its resolver impl | `cpl0.rs:2231–2284` | N, except `ExecSuccessorCustody::Cpl0` (`:2271`) | becomes the one directory |
 
 The `PersistentExecutor` contract is `executor/backend.rs:695` (22 methods,
 `:698–792`). `PersistentTaskBinding` is `executor/binding.rs:41`, and
@@ -84,14 +84,14 @@ birth path.**
 
 ### 1.2 `HvpatchPersistentExecutor` and `HvpatchTaskBinding`
 
-- `HvpatchPersistentExecutor<V: Aarch64PersistentCarrier>`: `executor/backend.rs:1209`.
+- `HvpatchPersistentExecutor<V: Aarch64PersistentCarrier>`: struct at `executor/backend.rs:268`, its `PersistentExecutor` impl at `:1209`.
 - `HvpatchTaskBinding` is defined at `vcpu_loop/continuation/quantum.rs:260`.
   The note places it in `binding.rs`; `executor/binding.rs:124` only implements
   `PersistentTaskBinding` for it.
 - `Aarch64PersistentCarrier`: `carrick-aarch64/src/persistent.rs:29`. Its only
   implementor is HVF (`carrick-vmm-hvf/src/hvf_aarch64_engine.rs:2779`). Register load,
   save and run are **not** on this trait. The executor calls `Aarch64EngineCore`
-  directly (`backend.rs:1427` run, `:1620/:1638` snapshot).
+  directly (`backend.rs:1427` run, `:1620`, `:1643` snapshot).
 
 | Piece | Where | S3b or later |
 |---|---|---|
@@ -104,7 +104,7 @@ birth path.**
 | Quantum, settlement and terminal fields | `quantum.rs:268–271`, `:581–669` | stays; S3c renames (note 2.4) |
 | Per-CPU group of `Aarch64PersistentCarrier` | `persistent.rs:46–112` | S3c (HVF's `CarrierCpu`) |
 | Attach and detach of task engines | `persistent.rs:117–130` | S3c |
-| Shared-MM retirements (vfork, `CLONE_VM`) | `persistent.rs:154/207/214`; `retire_detached_shared_mm_edge` `quantum.rs:751` (called at `executor.rs:1381`); `shares_another_process_inventory` branch `backend.rs:469`, `:504–545` | **S6/S3c**: fork-shaped |
+| Shared-MM retirements (vfork, `CLONE_VM`) | `persistent.rs:154/207/214`; `retire_detached_shared_mm_edge` `quantum.rs:751` (called at `executor.rs:1381`); `shares_another_process_inventory` branch `backend.rs:517` (inside `retire_detached_address_space_with`, `:469–545`) | **S6/S3c**: fork-shaped |
 | Fork-child activation: `PreparedVforkChildActivation`, `TaskActivationProof`, `TaskSubmissionShape::ProcessBirth` | `executor/binding.rs:1156–1197`, `:1040`, `:1025`; consumed at `executor/settlement.rs:78`, `executor.rs:1523–1537` | **S6/S3c** |
 | Failed-clone retirement | `backend.rs:1159`, `:1171` | S3c |
 
@@ -113,7 +113,7 @@ birth path.**
 | Item | Where | Note |
 |---|---|---|
 | `run_single_process` → `_with_executor` → `_with_executor_and_setup` | `:957`, `:966`, `:979` | the only production entry. `carrick debug soft-run` calls it (`carrick-cli/src/debug_soft_run.rs:145`) |
-| The root runs on the calling thread | `:1229–1281` (`drive_single_process_syscalls` inline at `:1262`) | no other host thread is spawned |
+| The root runs on the calling thread | `:1229–1281` (`drive_single_process_syscalls` inline at `:1266`) | no other host thread is spawned |
 | `drive_single_process_engine` / `drive_single_process_syscalls` | `:1335` / `:1387` | |
 | `SOFT_CARRIER_ACTIVE` | `:291`; set only by `SoftCarrierLease::try_acquire` (`:309–315`, `AcqRel` CAS); cleared only by its `Drop` (`:318–321`, `Release`); held by `El1ApertureScope._lease` (`:332`); taken at `:989` and `:1344` | **guards process-global state:** `EL1_REGION_HOST_PTR` (`carrick-el1-abi/src/lib.rs:4116`) and the IPC window (`record_ipc_window_host`, `lib.rs:4293`). See risk R4 |
 | One slot | `SOFT_ZONE_SLOT = 0`, `SOFT_ZONE_DRIVER`, `SOFT_ROOT_ASID = 1` (`:359–364`) | |
@@ -135,14 +135,14 @@ read at every block entry (1.4).
 | Seat kick and park | `kick` `:2065`, `raise_sgi` `:2073` (`fetch_or` `Release`), `ring` `:2080`, `park` `:2088` (`Acquire` load `:2090`) | |
 | `SoftKickHandle: VcpuKick`, `raise_kick_sgi` | `facade.rs:2120/2123/2132` | becomes `CarrierCpu::Kick` |
 | Stop word `RunControl(AtomicU8)`: `KICK=1`, `IRQ=2`, `HANDOFF=4` | `carrick-softcpu-aarch64/src/dispatch.rs:42` | setters use `Release` `fetch_or`; take and withdraw use `AcqRel` |
-| Stop word read at block entry | `dispatch.rs:838–855` (`run_inner` `:765`) | checked on every iteration, including the first block: `take(KICK)` → `Stop::Kicked` |
+| Stop word read at block entry | `dispatch.rs:815–826` (`run_inner` `:765`) | checked on every iteration, including the first block: `take(KICK)` → `Stop::Kicked` |
 | `SoftAarch64Vcpu: Aarch64Vcpu`; `run_seated` | `facade.rs:2646`; `:2289` (borrows stage 2 at `:2292`) | the run call `CarrierCpu::run` wraps |
 | `bring_up_with_executor` | `facade.rs:3460` (stamps `:3488–3494`, seat 0 `:3502–3504`) | |
-| `add_vcpu` | `facade.rs:4355–4404` | **not** `cfg(test)`: a production `Aarch64Vmm` method whose only callers are tests (`tests/soft_seats.rs:364` and later). Seats 1..`SOFT_VCPU_MEMBERS` (64, `carrick-core-abi/src/mm/served.rs:18`) |
+| `add_vcpu` | `facade.rs:4355–4404` | **not** `cfg(test)`: a production `Aarch64Vmm` method whose only callers are tests (`tests/soft_seats.rs:364` and later). Seats 1..`SOFT_VCPU_MEMBERS` (`carrick-softmmu/src/retirement.rs:47`, an alias of `SERVED_TABLE_MAX_MEMBERS = 64`, `carrick-core-abi/src/mm/served.rs:18`) |
 | `build_sibling_builder` / `materialize_sibling` refuse | `facade.rs:4422–4431` / `:4433–4441` | |
 | `execve_rebuild` refuses | `facade.rs:4406–4414` | S7 |
 | Trait implementations | `GuestVmBackend` `facade.rs:3903`; `Aarch64Vmm` `:3925`; no `Aarch64PersistentCarrier`; no `Aarch64TaskOnlyCarrier` | |
-| **Stage-2 arbiter** `SeatArbiter<SoftStage2, SoftRunSeat>` | `carrick-softmmu/src/arbiter.rs:26`, held in `ExclusiveStage2` (`facade.rs:1832`) | **single borrow:** one seat runs guest code at a time. `probe` CAS `Acquire`/`Relaxed` (`:201`); release in `SeatBorrow::drop` stores `Release` under the release lock, then `notify_all` (`:126–127`); FIFO tickets (`:195/:231/:262`); a waiting run asks the holder to hand off at its next block boundary. No `SeqCst` anywhere |
+| **Stage-2 arbiter** `SeatArbiter<SoftStage2, SoftRunSeat>` | `carrick-softmmu/src/arbiter.rs:26`, held in `ExclusiveStage2` (`facade.rs:1832`) | **single borrow:** one seat runs guest code at a time. `probe` CAS `Acquire`/`Relaxed` (`:201`); release in `SeatBorrow::drop` stores `Release` under the release lock, then `notify_all` (`:126–127`); FIFO tickets taken in `borrow_when_released` and `borrow_for_run` (`:240–241`, `:265–266`); a waiting run asks the holder to hand off at its next block boundary. No `SeqCst` anywhere |
 
 ### 1.5 Where soft A64 refuses thread `clone` today
 
@@ -324,7 +324,7 @@ Venues: **KVM** = KVM x86 in the worker VM; **SX** = soft x86 (hosted Linux);
 |---|---|---|---|---|---|
 | 1 | `feat(carrier): arm guest entry through a linear ArmedKick` | adds `ArmedKick` to `carrick-hal/src/carrier.rs`; `CarrierCpu::run` takes `&ArmedKick<Self>`; the KVM (`carrick-vmm-kvm/src/carrier_cpu.rs`) and soft x86 (`carrick-vmm-soft/src/backend.rs`) implementors are updated | disarms 1–4 (`cpl0.rs:1447/1463/1470/1475`) become token drops; `arm_loaded_kick` routes through the token | **Executor-level kick between arm and entry (3.1)**, new, on KVM and SX. S3a's CPU-level witnesses (`kvm_x86_armed_kick_before_entry_retires_nothing`, `soft_x86_armed_kick_before_entry_retires_nothing`) keep passing. Doctests `compile_fail,E0451` and `compile_fail,E0061` | KVM, SX; HVF compile |
 | 2 | `refactor(executor): arm the idle lane through ArmedKick` | `arm_guest_idle`/`disarm_guest_idle` → `ArmedKick::arm_idle` | disarm 5 (`cpl0.rs:1928`) | the existing idle-lane population on KVM, including the idle-lane budget witnesses updated by `3260516d00`; mutant: drop the idle arm → the idle kick witness hangs to its bound | KVM, SX |
-| 3 | `refactor(executor): generalize the cpl0 executor into CarrierExecutor` | `git mv executor/cpl0.rs executor/carrier.rs`; x86 calls move behind `CarrierSeat`, `IsaTaskBinding` and `IsaExitService` (2.2) into `executor/carrier/x86.rs`; `Cpl0TaskBindingDirectory` → `TaskBindingDirectory<B>`; gate widened to Linux of both ISAs plus a macOS compile | `Cpl0PersistentExecutor` and `Cpl0PersistentExecutorFactory` as named types (no alias); `prepare.rs:705` names `CarrierExecutorFactory<KvmSeat, X86Binding>` | the existing KVM x86 executor population, base vs head: same tests started and finished (`just test-kvm`); the soft x86 sibling rows. Kill check: the commit-1 witness still kills its mutants | KVM, SX; HVF compile |
+| 3 | `refactor(executor): generalize the cpl0 executor into CarrierExecutor` | `git mv executor/cpl0.rs executor/carrier.rs`; x86 calls move behind `CarrierSeat`, `IsaTaskBinding` and `IsaExitService` (2.2) into `executor/carrier/x86.rs`; the `Cpl0TaskBindingDirectory` alias (`cpl0.rs:2231`, already `TaskBindingDirectory<Cpl0TaskBinding>`) is dropped; gate widened to Linux of both ISAs plus a macOS compile | `Cpl0PersistentExecutor` and `Cpl0PersistentExecutorFactory` as named types (no alias); `prepare.rs:705` names `CarrierExecutorFactory<KvmSeat, X86Binding>` | the existing KVM x86 executor population, base vs head: same tests started and finished (`just test-kvm`); the soft x86 sibling rows. Kill check: the commit-1 witness still kills its mutants | KVM, SX; HVF compile |
 | 4 | `refactor(binding): extract the ARM IsaTaskBinding from HvpatchTaskBinding` | ARM identity, image and COW hooks (1.2 rows marked S3b) from `continuation/quantum.rs` into `executor/carrier/aarch64.rs`; `HvpatchTaskBinding` composes it; `retarget_loaded_task`/`validate_loaded_hardware_identity` (`backend.rs:1497/1564`) call it | the inline checks in `quantum.rs:299–319`, `:550–575`, `:440` | **Moved tests (rule 16):** every test of the moved checks runs on Linux. Candidates to enumerate with a `cfg` census of `executor/tests.rs`: `exec_replacement_keeps_worker_identity_and_swaps_thread_mm_asid_binding` (`:4668`), `worker_hardware_identity_is_create_owned_across_idle_load_save_and_shutdown` (`:4874`), `mismatched_hardware_identity_fails_exact_loaded_claim` (`:6165`), `ordinary_task_load_never_performs_an_asid_invalidation` (`:6271`). Add a hosted ARM identity row: a TTBR1 mismatch with an asymmetric high-bit value (`0x8000_0000_0000_1000` against `0x0000_0000_0000_1000`) is refused; mutant: compare only the low 32 bits | Linux unit; HVF compile |
 | 5 | `feat(softcpu): implement CarrierCpu on a soft A64 seat` | `SoftA64Cpu` over `SoftAarch64Vcpu` (`facade.rs:2646`): `Kick = SoftKickHandle` (`:2120`); `run` = `run_seated` (`:2289`); `arm_run_kick` binds the executor's kick handle to this seat's `RunControl` and fences; `disarm` unbinds and withdraws `KICK` | — | CPU level, mirroring S3a: `soft_a64_armed_kick_before_entry_retires_nothing` in `carrick-softcpu-aarch64-host/tests/soft_seats.rs`. Arm, kick from a second thread, `run` must return `Kicked` with `PC` and `X0..X30` equal to the loaded image. Mutant: `arm_run_kick` a no-op → the guest runs and the PC moves | SA |
 | 6 | `feat(runtime): run soft A64 in the executor pool` | the root path of `run_single_process` (`runner.rs:957–1281`) and `SoftZone` (`:368`) become `CarrierExecutor<SoftA64Cpu, A64Binding>::create`/`load` for slot 0; `SoftStoppedSlot` serves the pool; `carrick debug soft-run` calls the pool entry; `SoftCarrierLease` moves into soft carrier creation (R4) | `run_single_process`, `drive_single_process_engine`, `drive_single_process_syscalls` and the fail-closed arm (`runner.rs:1878–1883`) | every existing `boot_probe.rs`/`soft_seats.rs` row, re-pointed at the pool entry. Same population base vs head, including both #3593 witnesses (still `EAGAIN`: the profile is still `RootOnly`). **Executor-level kick between arm and entry on SA (3.1)** | SA |
@@ -423,7 +423,7 @@ non-ignored component witness from commit 7 instead.
   hides the bug. That is why soft A64 is the venue that has to show it.
 - **R3. Kick latency on the soft seat.** "Return before any guest
   instruction retires" holds because `run_inner` checks `KICK` before the
-  first block (`dispatch.rs:838–855`). A kick that lands mid-block waits until
+  first block (`dispatch.rs:815–826`). A kick that lands mid-block waits until
   the block ends. The bound is the block quantum (`DEFAULT_BLOCK_QUANTUM`,
   `facade.rs:92`), not one instruction. The note's contract asks only about the
   not-yet-entered case, so this is acceptable. Don't overclaim it in the PR.
@@ -463,7 +463,7 @@ non-ignored component witness from commit 7 instead.
 |---|---|
 | S3b "deletes … `SOFT_CARRIER_ACTIVE`" | it guards process-global state; S3b moves it (R4) |
 | S3b "deletes … the five hand-written disarms" (implicitly soft's) | the five are the x86 executor's (`cpl0.rs:1447/1463/1470/1475/1928`); soft arms nothing |
-| 2.3.1: soft A64 "armed" is "the seat's stop word, read by the block runner at entry", new in S3b | the stop word and its entry read already exist (`dispatch.rs:42`, `:838–855`). What is new is binding the executor's kick handle to the seat, plus the fence |
+| 2.3.1: soft A64 "armed" is "the seat's stop word, read by the block runner at entry", new in S3b | the stop word and its entry read already exist (`dispatch.rs:42`, `:815–826`). What is new is binding the executor's kick handle to the seat, plus the fence |
 | S3b makes threads run by joining the executor | it also needs the host-owned birth materializer (1.6, commit 7); without it the flip hangs (C3 on #3352) |
 | `HvpatchTaskBinding` at `binding.rs:124` | defined at `continuation/quantum.rs:260`; `binding.rs:124` is its trait impl |
 | `Cpl0PersistentExecutor` runs over `CarrierCpuBackend` | it runs over the sealed `CarrierCpuIo` through `ProductionCpuLease` |
