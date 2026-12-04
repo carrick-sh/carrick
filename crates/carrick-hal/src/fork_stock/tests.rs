@@ -63,9 +63,7 @@ fn reserve_ticket_busy_wakes_once_and_late_enrolment_probes_release() {
         })
     };
     assert!(!stock.enrol_reserve_release(&observed, wake(&wakes)));
-    stock
-        .complete_reserve_custody(ticket, &mut first, Ok(()))
-        .unwrap();
+    stock.complete_reserve_custody(ticket, Ok(())).unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
     assert!(stock.enrol_reserve_release(&observed, wake(&wakes)));
     assert_eq!(wakes.load(Ordering::Acquire), 2);
@@ -130,11 +128,11 @@ fn reserve_release_is_scoped_to_its_exact_holder() {
         }),
     ));
     stock
-        .complete_reserve_custody(second_ticket, &mut second_record, Ok(()))
+        .complete_reserve_custody(second_ticket, Ok(()))
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 0);
     stock
-        .complete_reserve_custody(first_ticket, &mut first_record, Ok(()))
+        .complete_reserve_custody(first_ticket, Ok(()))
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
 }
@@ -186,11 +184,11 @@ fn reserve_release_cannot_enrol_on_another_stock_with_the_same_serial() {
         }),
     ));
     first_stock
-        .complete_reserve_custody(first_ticket, &mut first_record, Ok(()))
+        .complete_reserve_custody(first_ticket, Ok(()))
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
     second_stock
-        .complete_reserve_custody(second_ticket, &mut second_record, Ok(()))
+        .complete_reserve_custody(second_ticket, Ok(()))
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1);
 }
@@ -227,9 +225,7 @@ fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
         panic!("the child MM must stay in flight with the first ticket");
     };
     assert!(!second_record.is_answered());
-    stock
-        .complete_reserve_custody(ticket, &mut first_record, Ok(()))
-        .unwrap();
+    stock.complete_reserve_custody(ticket, Ok(())).unwrap();
     assert!(stock.enrol_reserve_release(&observed, StockReleaseWake::new(|| {})));
     assert_eq!(
         stock
@@ -241,7 +237,7 @@ fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
 }
 
 #[test]
-fn reserve_ticket_rejects_a_different_same_loan_settlement() {
+fn reserve_ticket_rejects_a_modified_reply_record() {
     let mut stock = stock(UntaggedRoots, 4, 1);
     let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
     let completion = PortalForkCompletion {
@@ -254,40 +250,20 @@ fn reserve_ticket_rejects_a_different_same_loan_settlement() {
         child_tables_used: 4096,
         parent_tables_used: 0,
     };
-    let mut reserved =
-        ForkStockSettlement::reserve(granted, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
-            .unwrap();
-    let ticket = stock
-        .begin_reserve_custody(parent(), &mut reserved, |_| true, |_| true)
-        .unwrap();
-    let mut abort = ForkStockSettlement::abort(granted);
-    assert_eq!(
-        stock
-            .complete_reserve_custody(ticket, &mut abort, Ok(()))
-            .unwrap_err(),
-        ForkStockRefusal::Invalid,
-    );
-    assert!(
-        stock
-            .pending(parent())
-            .unwrap()
-            .admitted_custody()
-            .is_none()
-    );
-    assert!(
-        !abort.is_answered(),
-        "a reserve ticket cannot answer the substituted abort crossing"
-    );
     for changed_word in [2, 6] {
+        let mut reserved = ForkStockSettlement::reserve(
+            granted,
+            completion,
+            KernelVa::new(0xffff_8000_0001_0000),
+            0,
+        )
+        .unwrap();
         let ticket = stock
             .begin_reserve_custody(parent(), &mut reserved, |_| true, |_| true)
             .unwrap();
-        let mut changed = reserved;
-        changed.words[changed_word] ^= 1 << 60;
+        ticket.settlement.words[changed_word] ^= 1 << 60;
         assert_eq!(
-            stock
-                .complete_reserve_custody(ticket, &mut changed, Ok(()))
-                .unwrap_err(),
+            stock.complete_reserve_custody(ticket, Ok(())).unwrap_err(),
             ForkStockRefusal::Invalid,
             "changed wire word {changed_word} must not inherit the ticket",
         );
@@ -299,7 +275,7 @@ fn reserve_ticket_rejects_a_different_same_loan_settlement() {
                 .is_none()
         );
         assert!(
-            !changed.is_answered(),
+            !reserved.is_answered(),
             "a changed wire record cannot inherit the reserve ticket"
         );
     }
@@ -422,9 +398,7 @@ fn reserve_ticket_explorer_covers_refusal_completion_and_abandonment() {
             }
             match outcome {
                 0 => {
-                    stock
-                        .complete_reserve_custody(ticket, &mut first, Ok(()))
-                        .unwrap();
+                    stock.complete_reserve_custody(ticket, Ok(())).unwrap();
                     assert!(
                         stock
                             .pending(parent())
@@ -436,11 +410,7 @@ fn reserve_ticket_explorer_covers_refusal_completion_and_abandonment() {
                 1 => {
                     assert_eq!(
                         stock
-                            .complete_reserve_custody(
-                                ticket,
-                                &mut first,
-                                Err(ForkStockRefusal::Inventory),
-                            )
+                            .complete_reserve_custody(ticket, Err(ForkStockRefusal::Inventory),)
                             .unwrap_err(),
                         ForkStockRefusal::Inventory,
                     );
@@ -499,20 +469,25 @@ fn reserve_ticket_loom_no_lost_release_across_two_live_threads() {
             )
             .unwrap()
         };
-        let mut first = reserve();
-        let ticket = stock
-            .begin_reserve_custody(parent(), &mut first, |_| true, |_| true)
-            .unwrap();
         let stock = Arc::new(Mutex::new(stock));
         let wakes = Arc::new(AtomicUsize::new(0));
+        let (started, observed_start) = loom::sync::mpsc::channel();
         let finisher = {
             let stock = Arc::clone(&stock);
+            let reserve = reserve;
             thread::spawn(move || {
+                let mut first = reserve();
+                let ticket = stock
+                    .lock()
+                    .unwrap()
+                    .begin_reserve_custody(parent(), &mut first, |_| true, |_| true)
+                    .unwrap();
+                started.send(()).unwrap();
                 thread::yield_now(); // Model an unlocked backend action.
                 stock
                     .lock()
                     .unwrap()
-                    .complete_reserve_custody(ticket, &mut first, Ok(()))
+                    .complete_reserve_custody(ticket, Ok(()))
                     .unwrap();
             })
         };
@@ -520,6 +495,7 @@ fn reserve_ticket_loom_no_lost_release_across_two_live_threads() {
             let stock = Arc::clone(&stock);
             let wakes = Arc::clone(&wakes);
             thread::spawn(move || {
+                observed_start.recv().unwrap();
                 let mut second = reserve();
                 let observed = match stock.lock().unwrap().begin_reserve_custody(
                     parent(),

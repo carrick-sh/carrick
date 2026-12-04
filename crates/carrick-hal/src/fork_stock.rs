@@ -1004,9 +1004,8 @@ pub struct AdmittedForkCustody<C> {
 ///     let _ = stock.complete_reserve_custody(ticket, foreign, Ok(()));
 /// }
 /// ```
-#[derive(Debug)]
 #[must_use = "complete this reserve ticket to release concurrent crossings"]
-pub struct ForkReserveTicket {
+pub struct ForkReserveTicket<'a> {
     serial: NonZeroU64,
     loan: ForkStockLoan,
     execution: GrantExecution,
@@ -1018,10 +1017,20 @@ pub struct ForkReserveTicket {
     custody_va: carrick_guest_arch::KernelVa,
     count: u64,
     settlement_words: [u64; 16],
+    settlement: &'a mut ForkStockSettlement,
     flight: Arc<ForkReserveFlight>,
 }
 
-impl ForkReserveTicket {
+impl std::fmt::Debug for ForkReserveTicket<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForkReserveTicket")
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ForkReserveTicket<'_> {
     pub fn backend_request(
         &self,
     ) -> (
@@ -1033,7 +1042,7 @@ impl ForkReserveTicket {
     }
 }
 
-impl Drop for ForkReserveTicket {
+impl Drop for ForkReserveTicket<'_> {
     fn drop(&mut self) {
         // A forgotten completion must wake contenders and leave an explicit
         // broken invariant in the stock, never an eternal Busy marker.
@@ -3584,13 +3593,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     /// Validate the stopped lane and take its exact pending loan before any
     /// backend action. Another crossing sees Busy and may enrol on release.
-    pub fn begin_reserve_custody(
+    pub fn begin_reserve_custody<'a>(
         &mut self,
         execution: GrantExecution,
-        settlement: &mut ForkStockSettlement,
+        settlement: &'a mut ForkStockSettlement,
         is_resolvable: impl Fn(&[RootGpa]) -> bool,
         is_clean: impl Fn(&[RootGpa]) -> bool,
-    ) -> Result<ForkReserveTicket, ForkReserveStartError> {
+    ) -> Result<ForkReserveTicket<'a>, ForkReserveStartError> {
         let loan = match self.settlement_loan(execution) {
             Ok(loan) => loan,
             Err(ForkStockServiceError::StaleExecution) => {
@@ -3698,6 +3707,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             custody_va,
             count,
             settlement_words: settlement.words,
+            settlement,
             flight,
         })
     }
@@ -3706,10 +3716,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// A refusal leaves the loan pending for the guest's exact abort.
     pub fn complete_reserve_custody(
         &mut self,
-        ticket: ForkReserveTicket,
-        settlement: &mut ForkStockSettlement,
+        ticket: ForkReserveTicket<'_>,
         retained: Result<C, ForkStockRefusal>,
     ) -> Result<&AdmittedForkCustody<C>, ForkStockRefusal> {
+        let settlement = &mut *ticket.settlement;
         let index = self
             .pending_index(ticket.execution)
             .filter(|&index| self.pending[index].reserving == Some(ticket.serial))
@@ -3786,7 +3796,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ) -> Result<&AdmittedForkCustody<C>, ForkReserveStartError> {
         let ticket = self.begin_reserve_custody(execution, settlement, is_resolvable, is_clean)?;
         let (request, address, count) = ticket.backend_request();
-        self.complete_reserve_custody(ticket, settlement, retain_physical(request, address, count))
+        self.complete_reserve_custody(ticket, retain_physical(request, address, count))
             .map_err(ForkReserveStartError::Refused)
     }
 
