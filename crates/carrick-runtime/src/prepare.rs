@@ -2698,7 +2698,15 @@ mod tests {
         // child has exited, and CarrierRuntime allocation starts no threads.
         unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         let mut spec = hvpatch_run_spec();
-        spec.process.executable = elf.to_string_lossy().into_owned();
+        // The guest root is a fresh container root, so the host fixture
+        // directory is bind-mounted in; a bare host path exits 127 (#3598).
+        spec.mounts.mounts.push(carrick_spec::Mount {
+            source: Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+                .expect("UTF-8 fixture directory"),
+            target: Utf8PathBuf::from("/fixture"),
+            readonly: true,
+        });
+        spec.process.executable = "/fixture/topology".to_string();
         spec.process.argv = vec![spec.process.executable.clone()];
         spec.process.stdio = StdioMode::Captured;
         spec.process.pid = PidMode::Private;
