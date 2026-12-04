@@ -564,19 +564,25 @@ pub fn carrier_peer_boot<P: Personality>() -> ! {
     let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding() else {
         fatal_boot!()
     };
-    // Every non-boot CPU of the carrier's topology enters here (#3585); the
-    // boot CPU published that topology before the host started any peer.
+    // Every non-boot CPU of the carrier's topology enters here (#3585). The
+    // host stamped that topology in the capabilities before any guest boot
+    // instruction; the boot CPU may not have published its zone copy yet.
     let layout = carrick_el1::isa::x86_kernel_layout();
     // SAFETY: physical bootstrap initialized and retains the compact zone.
     let zone =
         unsafe { &*(layout.zone.raw() as *const carrick_el1::memory::reservations::X86Cpl0Zone) };
-    let (Some(online), Some(cpus)) = (zone.carrier_affinity_mask(), zone.carrier_cpu_count())
-    else {
+    let Some(capabilities) = zone.carrier_capabilities() else {
         fatal_boot!()
     };
-    if binding.cpu_slot == 0 || binding.cpu_slot as usize >= cpus {
+    let cpus = usize::from(capabilities.cpu_count().get().get());
+    if binding.cpu_slot == 0
+        || binding.cpu_slot as usize >= cpus
+        || cpus > carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS
+    {
         fatal_boot!();
     }
+    // Contiguous scheduler CPU IDs `0..cpus`, as the zone publishes them.
+    let online = u64::MAX >> (64 - cpus);
     let Ok(slot_index) = u8::try_from(binding.cpu_slot) else {
         fatal_boot!()
     };

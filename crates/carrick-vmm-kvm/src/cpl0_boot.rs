@@ -948,7 +948,32 @@ impl Cpl0Carrier {
                 Ok(())
             }
             VcpuExit::Kicked => Err(fail("initial peer cancelled")),
-            _ => Err(fail("initial peer readiness exit before READY")),
+            VcpuExit::IoOut {
+                port: FATAL_PORT, ..
+            } => {
+                let detail = carrick_x86_cpl0_host::ring_panic::fatal_port_panic_detail(
+                    self.custody.memory(),
+                    |reg| self.cpus[slot].get_gpr(reg),
+                )?
+                .unwrap_or_else(|| "unreported".to_owned());
+                Err(fail(format!(
+                    "initial peer {slot} fatal before READY: {detail}"
+                )))
+            }
+            other => {
+                let exit = match other {
+                    VcpuExit::IoOut { port, .. } => format!("io port {port:#x}"),
+                    VcpuExit::MmioWrite { gpa, .. } => format!("mmio {gpa:#x}"),
+                    VcpuExit::Exception { syndrome, far } => {
+                        format!("exception {syndrome:#x} at {far:#x}")
+                    }
+                    VcpuExit::Halt => "halt".to_owned(),
+                    VcpuExit::Kicked => "kicked".to_owned(),
+                };
+                Err(fail(format!(
+                    "initial peer {slot} readiness exit before READY: {exit}"
+                )))
+            }
         }
     }
 

@@ -2,12 +2,15 @@
 // `sched_getaffinity`, `sysconf(_SC_NPROCESSORS_ONLN)` (glibc reads
 // `/sys/devices/system/cpu/online`), the `online` file itself and the
 // `/proc/cpuinfo` processor rows must equal the host's online CPUs, as the
-// Docker oracle shows them. Then THREADS live threads spin at a barrier
-// that releases only once every one of them has published the CPU it is
-// running on, and each re-reads its CPU before leaving: the run prints how
-// many distinct CPUs held a spinning thread at once, capped at THREADS, so
-// a guest that runs on fewer CPUs than THREADS prints a smaller number.
-// The native run is the oracle.
+// Docker oracle shows them. Then THREADS live threads each advance their own
+// counter without pause and sample, in ROUNDS short windows, whether every
+// other thread's counter moved inside the window. Threads that really run
+// at the same time see that in almost every window; on fewer CPUs than
+// THREADS one of them is always switched out, so a window sees it move
+// only across a rare context switch. The run prints how many threads saw
+// the others live in at least half of their windows: THREADS when they run
+// on THREADS CPUs at once. No CPU number is read, so the witness does not
+// depend on getcpu. The native run is the oracle.
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -21,22 +24,43 @@
 #define THREADS 3
 #endif
 
+#ifndef ROUNDS
+#define ROUNDS 1000
+#endif
+#define WINDOW 20000
+
 static atomic_int arrived;
-static atomic_int published;
-static int cpu_of[THREADS];
-static int stable[THREADS];
+static _Atomic unsigned long counters[THREADS];
+static int live_rounds[THREADS];
 
 static void *spin(void *arg) {
-    long index = (long)arg;
+    long self = (long)arg;
     atomic_fetch_add(&arrived, 1);
     while (atomic_load(&arrived) < THREADS) {
+        atomic_fetch_add_explicit(&counters[self], 1, memory_order_relaxed);
     }
-    int cpu = sched_getcpu();
-    cpu_of[index] = cpu;
-    atomic_fetch_add(&published, 1);
-    while (atomic_load(&published) < THREADS) {
+    for (int round = 0; round < ROUNDS; round++) {
+        unsigned long before[THREADS];
+        for (int i = 0; i < THREADS; i++) {
+            before[i] = atomic_load_explicit(&counters[i], memory_order_relaxed);
+        }
+        for (int step = 0; step < WINDOW; step++) {
+            atomic_fetch_add_explicit(&counters[self], 1, memory_order_relaxed);
+        }
+        int live = 1;
+        for (int i = 0; i < THREADS; i++) {
+            if (i != self && atomic_load_explicit(&counters[i], memory_order_relaxed) == before[i]) {
+                live = 0;
+            }
+        }
+        live_rounds[self] += live;
     }
-    stable[index] = sched_getcpu() == cpu;
+    // Keep advancing until every thread has finished sampling, so a late
+    // sampler never sees a finished peer as switched out.
+    atomic_fetch_add(&arrived, 1);
+    while (atomic_load(&arrived) < 2 * THREADS) {
+        atomic_fetch_add_explicit(&counters[self], 1, memory_order_relaxed);
+    }
     return NULL;
 }
 
@@ -92,14 +116,10 @@ int main(void) {
     for (int i = 0; i < THREADS; i++) {
         pthread_join(threads[i], NULL);
     }
-    int distinct = 0;
+    int concurrent = 0;
     for (int i = 0; i < THREADS; i++) {
-        int seen = 0;
-        for (int j = 0; j < i; j++) {
-            seen |= cpu_of[j] == cpu_of[i];
-        }
-        distinct += !seen && stable[i];
+        concurrent += live_rounds[i] * 2 >= ROUNDS;
     }
-    printf("concurrent %d\n", distinct);
+    printf("concurrent %d\n", concurrent);
     return 0;
 }
