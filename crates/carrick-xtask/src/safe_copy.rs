@@ -437,6 +437,8 @@ mod tests {
         let target = tmp.path().join("copy");
         std::fs::create_dir(&source).unwrap();
         git(&source, &["init"]).unwrap();
+        git(&source, &["config", "--local", "gc.auto", "0"]).unwrap();
+        git(&source, &["config", "--local", "maintenance.auto", "false"]).unwrap();
         git(&source, &["checkout", "-b", "work/test"]).unwrap();
         std::fs::write(source.join("data"), "ordinary").unwrap();
         git(&source, &["add", "."]).unwrap();
@@ -456,6 +458,31 @@ mod tests {
             git(&target, &["rev-parse", "HEAD"]).unwrap()
         );
         assert!(!marker.exists());
+    }
+    #[test]
+    fn repository_refuses_git_transient_object_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init"]).unwrap();
+        git(&source, &["config", "--local", "gc.auto", "0"]).unwrap();
+        git(&source, &["config", "--local", "maintenance.auto", "false"]).unwrap();
+        std::fs::write(source.join("data"), "ordinary").unwrap();
+        git(&source, &["add", "."]).unwrap();
+        git(&source, &["commit", "-m", "base"]).unwrap();
+        let branch = git(&source, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        let branch = branch.trim();
+        for name in ["incoming-test", "tmp_objdir-test"] {
+            let transient = source.join(".git/objects").join(name);
+            std::fs::create_dir(&transient).unwrap();
+            let target = tmp.path().join(format!("copy-{name}"));
+            let error = repository(&source, &target, branch, None).unwrap_err();
+            assert!(
+                matches!(error, crate::ci_scaler::ScalerError::TransientObjectDirectory(ref found) if found == name),
+                "{error:?}"
+            );
+            std::fs::remove_dir(&transient).unwrap();
+        }
     }
     #[test]
     fn swapped_file_never_reads_sentinel() {
