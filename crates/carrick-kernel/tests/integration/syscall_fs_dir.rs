@@ -2058,3 +2058,122 @@ fn linkat_and_unlinkat_under_bind_mount_use_host_tree() {
     assert!(scratch.path().join("nodejs-bindhard/source.txt").exists());
     assert!(reporter.finish().unhandled_syscalls.is_empty());
 }
+
+/// #3577: the layered root (an immutable lower under a writable upper, the
+/// macOS default) answers a rename of a lower-backed directory with EXDEV, as
+/// Docker overlay2 does, and keeps the directory's children under the source
+/// name. Before the fix the full syscall path materialised an empty target
+/// directory and whited out the source, losing every child under both names.
+#[test]
+fn renameat_of_lower_directory_answers_exdev_and_keeps_children_in_layered_root() {
+    const RENAMEAT: u64 = 38;
+    const RENAMEAT2: u64 = 276;
+    const FACCESSAT: u64 = 48;
+    const MKDIRAT: u64 = 34;
+    const RENAME_EXCHANGE: u64 = 2;
+    let fdcwd = LINUX_AT_FDCWD as u64;
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lower.path().join("usr/share/doc/base-files")).unwrap();
+    std::fs::create_dir_all(lower.path().join("usr/share/doc/adduser")).unwrap();
+    std::fs::write(
+        lower.path().join("usr/share/doc/base-files/copyright"),
+        b"base-files copyright\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lower.path().join("usr/share/doc/adduser/copyright"),
+        b"adduser\n",
+    )
+    .unwrap();
+    std::fs::write(lower.path().join("usr/share/doc/README"), b"lower file\n").unwrap();
+    std::fs::create_dir_all(lower.path().join("tmp")).unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+    let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+    ));
+
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x1000]);
+    let strings: [(u64, &[u8]); 12] = [
+        (0x4000, b"/usr/share/doc/base-files\0"),
+        (0x4040, b"/usr/share/doc/base-files.moved\0"),
+        (0x4080, b"/usr/share/doc/base-files/copyright\0"),
+        (0x40c0, b"/usr/share/doc/base-files.moved/copyright\0"),
+        (0x4100, b"/usr/share/doc/adduser\0"),
+        (0x4140, b"/usr/share/doc/adduser/copyright\0"),
+        (0x4180, b"/usr/share/doc/README\0"),
+        (0x41c0, b"/usr/share/doc/README.moved\0"),
+        (0x4200, b"/tmp/upper-dir\0"),
+        (0x4240, b"/tmp/upper-dir.moved\0"),
+        (0x4280, b"/usr/share/doc/adduser2\0"),
+        (0x42c0, b"/usr/share/doc/adduser/new\0"),
+    ];
+    for (address, bytes) in strings {
+        memory.write_bytes(address, bytes).unwrap();
+    }
+    let reporter = CompatReporter::default();
+    let mut run = |nr: u64, args: [u64; 6]| match dispatcher
+        .dispatch(
+            &dispatcher.capture_one_task_context().unwrap(),
+            SyscallRequest::new(nr, SyscallArgs::from(args)),
+            &mut memory,
+            &reporter,
+        )
+        .unwrap()
+    {
+        DispatchOutcome::Returned { value } => value as i64,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let rename = |run: &mut dyn FnMut(u64, [u64; 6]) -> i64, from: u64, to: u64| {
+        run(RENAMEAT, [fdcwd, from, fdcwd, to, 0, 0])
+    };
+    let exists = |run: &mut dyn FnMut(u64, [u64; 6]) -> i64, path: u64| {
+        run(FACCESSAT, [fdcwd, path, 0, 0, 0, 0])
+    };
+
+    // A lower-only directory: EXDEV, the source and its child intact, no
+    // target created.
+    assert_eq!(rename(&mut run, 0x4000, 0x4040), -18);
+    assert_eq!(exists(&mut run, 0x4000), 0);
+    assert_eq!(exists(&mut run, 0x4080), 0);
+    assert_eq!(exists(&mut run, 0x4040), -2);
+    assert_eq!(exists(&mut run, 0x40c0), -2);
+    // RENAME_EXCHANGE of a lower directory is the same move: EXDEV.
+    assert_eq!(
+        run(
+            RENAMEAT2,
+            [fdcwd, 0x4000, fdcwd, 0x4180, RENAME_EXCHANGE, 0]
+        ),
+        -18
+    );
+    assert_eq!(exists(&mut run, 0x4080), 0);
+    // A merged directory (an upper child copied in beside lower children)
+    // is still lower-backed: EXDEV, and both children survive.
+    let created = run(
+        56,
+        [
+            fdcwd,
+            0x42c0,
+            (LINUX_O_CREAT | LINUX_O_RDWR) as u64,
+            0o644,
+            0,
+            0,
+        ],
+    );
+    assert!(created >= 0, "create upper child: {created}");
+    assert_eq!(rename(&mut run, 0x4100, 0x4280), -18);
+    assert_eq!(exists(&mut run, 0x4140), 0);
+    assert_eq!(exists(&mut run, 0x42c0), 0);
+    assert_eq!(exists(&mut run, 0x4280), -2);
+    // A lower FILE still renames by copy-up.
+    assert_eq!(rename(&mut run, 0x4180, 0x41c0), 0);
+    assert_eq!(exists(&mut run, 0x4180), -2);
+    assert_eq!(exists(&mut run, 0x41c0), 0);
+    // A directory created in the upper still renames.
+    assert_eq!(run(MKDIRAT, [fdcwd, 0x4200, 0o755, 0, 0, 0]), 0);
+    assert_eq!(rename(&mut run, 0x4200, 0x4240), 0);
+    assert_eq!(exists(&mut run, 0x4240), 0);
+    assert_eq!(exists(&mut run, 0x4200), -2);
+}
