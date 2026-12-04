@@ -236,6 +236,18 @@ fn dash_vfork_then_fork_loop_three_rounds() {
     run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
 }
 
+/// A pipeline element forks its command-substitution writer and then reads
+/// that writer's pipe to EOF. Signed HVF hangs here before printing `r1`.
+#[test]
+fn dash_nested_fork_substitution_pipe_reaches_eof() {
+    run_dash_vfork_fork_row(
+        "nested_substitution_pipe",
+        "echo $(echo r1) | cat",
+        "r1\n",
+    )
+    .unwrap_or_else(|row| panic!("{row}"));
+}
+
 #[test]
 fn dash_forks_after_a_vforked_simple_command() {
     let mut failures = Vec::new();
