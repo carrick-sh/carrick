@@ -363,6 +363,25 @@ fn named_macro_cannot_hide_a_capability_mint() {
 }
 
 #[test]
+fn named_macro_cannot_hide_a_slot_from_raw_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "macro_rules! hide_mint { () => { CarrierCapabilitiesSlot::<Foreign>::from_raw(raw) } }\n",
+    )
+    .unwrap();
+    let error = load_census(root).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("authority macro carrick_outside::hide_mint")
+    );
+}
+
+#[test]
 fn named_macro_cannot_hide_a_backend_impl() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

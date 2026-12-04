@@ -847,6 +847,7 @@ fn contains_authority_tokens(
                         | "publish_carrier_capabilities_unchecked"
                         | "encode_carrier_capabilities_slot"
                         | "decode_from_wire"
+                        | "from_raw"
                 )
         }
         _ => false,
@@ -2796,6 +2797,16 @@ impl Scanner<'_> {
             }
             if let TokenTree::Ident(method) = &tokens[index] {
                 let method_name = method.unraw().to_string();
+                if method_name == "from_raw" {
+                    // Opaque token trees have no resolved receiver. Refuse an
+                    // unclassified call rather than letting a slot mint hide
+                    // behind a macro expansion.
+                    self.census.unknown_apis.push(format!(
+                        "{}:{}: unresolved from_raw receiver in opaque macro",
+                        self.file,
+                        method.span().start().line
+                    ));
+                }
                 // Opaque macros can forward a mint function as a value, so a
                 // following comma or closing delimiter is not proof that the
                 // authority operation was unused.
