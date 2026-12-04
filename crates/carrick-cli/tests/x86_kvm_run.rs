@@ -111,7 +111,9 @@ fn compile_dynamic_assembly(
 // production CLI boundary, without depending on a registry or libc startup.
 #[test]
 fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
-    assert!(std::path::Path::new("/dev/kvm").exists(), "requires KVM");
+    if !using_soft_vcpu() {
+        assert!(std::path::Path::new("/dev/kvm").exists(), "requires KVM");
+    }
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("hello");
     compile_assembly("x86_entrypoint_argv.S", &elf);
@@ -297,7 +299,9 @@ fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
 
 #[test]
 fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
-    carrick_test_support::require_kvm!();
+    if !using_soft_vcpu() {
+        carrick_test_support::require_kvm!();
+    }
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("hello");
     // The completed compiler owns all writable ELF descriptors. A writer
@@ -407,7 +411,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
     assert_eq!(
         json["report"]["execution_witness"]["backend"],
-        "kvm-x86-cpl0"
+        expected_backend_label()
     );
     assert!(
         json["report"]["execution_witness"]["guest_entries"]
@@ -1051,7 +1055,7 @@ fn mounted_static_x86_native_executable_link_follows_fork_and_exec() {
     let report: serde_json::Value = serde_json::from_slice(&guest.stdout).unwrap();
     assert_eq!(
         report["report"]["execution_witness"]["backend"],
-        "kvm-x86-cpl0"
+        expected_backend_label()
     );
     assert_eq!(
         report["report"]["execution_witness"]["host_forwards"], 6,
@@ -1990,7 +1994,7 @@ fn mounted_static_x86_fork_children_close_a_pipe_over_stdout() {
     let report: serde_json::Value =
         serde_json::from_slice(envelope).expect("parse CPL0 execution witness JSON");
     let witness = &report["report"]["execution_witness"];
-    assert_eq!(witness["backend"], "kvm-x86-cpl0");
+    assert_eq!(witness["backend"], expected_backend_label());
     assert!(
         witness["guest_refusal_families"]
             .as_array()
@@ -4478,7 +4482,24 @@ fn mounted_static_x86_signal_segv_fault_matches_native() {
     compare_mounted_assembly_with_native("x86_signal_segv_fault.S", b"SC\n");
 }
 
+fn using_soft_vcpu() -> bool {
+    std::env::var("CARRICK_VCPU")
+        .ok()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("soft"))
+}
+
+fn expected_backend_label() -> &'static str {
+    if using_soft_vcpu() {
+        "soft-x86-cpl0"
+    } else {
+        "kvm-x86-cpl0"
+    }
+}
+
 fn skip_without_kvm() -> bool {
+    if using_soft_vcpu() {
+        return false;
+    }
     !carrick_test_support::kvm_host::usable_or_skip()
 }
 
