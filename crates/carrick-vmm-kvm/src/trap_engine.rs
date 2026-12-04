@@ -89,9 +89,16 @@ mod execve_tests {
                 )
                 .expect("retained EL1 zone");
             // SAFETY: this test owns the stopped VM's aligned EL1 zone.
-            unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+            let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+            let record = zone
                 .carrier_capabilities()
-                .expect("carrier facts before guest entry")
+                .expect("carrier facts before guest entry");
+            assert_eq!(
+                zone.carrier_cpu_count(),
+                Some(record.cpu_count().get().get() as usize),
+                "the production boot or exec must publish the stamped online mask"
+            );
+            record
         };
         let before = facts(&engine);
         assert_eq!(
