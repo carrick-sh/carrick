@@ -2476,6 +2476,83 @@ fn host_fork_stock_settles_rebased_completion_and_refuses_stale_or_mismatched_sn
     assert_eq!(stock.live_children(), 1);
 }
 
+/// #3079: `ROOT_FORK_SEED` runs after `prepare_mm` (`reserve_custody`) so
+/// contended reruns never pay it. Binding the root's executable identity onto
+/// the authenticated execution's pending admitted custody before
+/// `commit_admitted` delivers it into the committed child; a foreign or
+/// unreserved execution receives `None`.
+#[test]
+fn pending_admitted_physical_mut_binds_root_seed_executable_into_committed_child() {
+    let mut stock: ForkStock<UntaggedRoots, Option<u64>> = ForkStock::new(
+        CARRIER,
+        ForkControlCapacity::exclusive(0x1_0000_0000),
+        UntaggedRoots,
+    );
+    stock
+        .install(
+            (0..4).map(|n| page(0x20_0000 + n * 4096)).collect(),
+            crate::fork_stock::TableReserve::EMPTY,
+            lifecycles(1),
+        )
+        .unwrap();
+    let mut exchange = ForkStockExchange::new(request(parent(), 302, 2, 1)).unwrap();
+    let granted = stock
+        .loan(&mut NoTableLedger, parent(), &mut exchange, |_| true)
+        .unwrap();
+    assert!(
+        stock.pending_admitted_physical_mut(parent()).is_none(),
+        "unreserved loan has no admitted custody yet"
+    );
+    let completion = PortalForkCompletion {
+        request: granted.request,
+        child: unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, granted.request.child_mm, NonZeroU64::MIN)
+        },
+        parent_generation: ReservationGeneration::INITIAL,
+        child_tables_used: 4096,
+        parent_tables_used: 0,
+    };
+    let mut reserve =
+        ForkStockSettlement::reserve(granted, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap();
+    stock
+        .reserve_custody(
+            parent(),
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(None),
+        )
+        .unwrap();
+
+    // A foreign execution binding cannot mutate the reserved custody.
+    let mut foreign = parent();
+    foreign.binding.task = EntryTaskKey::from_raw(999);
+    assert!(stock.pending_admitted_physical_mut(foreign).is_none());
+
+    // The authenticated execution binds its root executable seed before commit.
+    *stock
+        .pending_admitted_physical_mut(parent())
+        .expect("authenticated execution sees its reserved custody") = Some(0xdead_beef);
+
+    let mut commit = ForkStockSettlement::commit_reserved(granted, completion).unwrap();
+    stock
+        .commit_admitted(&mut NoTableLedger, parent(), &mut commit)
+        .unwrap();
+    let child_op = carrick_el1_abi::PortalOperation {
+        carrier: CARRIER,
+        mm: granted.request.child_mm,
+        incarnation: NonZeroU64::MIN,
+        sequence: NonZeroU64::MIN,
+    };
+    let child_root =
+        RootGpa::page_aligned(FrameGpa::new(granted.request.child_tables.base)).unwrap();
+    assert_eq!(
+        stock.child_custody(child_op, child_root),
+        Some(&Some(0xdead_beef))
+    );
+}
+
 /// Every loan refusal is counted by its typed reason and named, so a run
 /// report says why a fork failed.
 #[test]

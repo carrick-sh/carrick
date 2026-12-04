@@ -2248,7 +2248,11 @@ fn service_root_fork_seed(
             let mut stock = custody.fork_stock.lock();
             stock.root_executables.remove(&cpu);
             if let Some(executable) = executable {
-                stock.root_executables.insert(cpu, (execution, executable));
+                if let Some(admitted) = stock.owner.pending_admitted_physical_mut(execution) {
+                    admitted.sources.bind_executable(executable);
+                } else {
+                    stock.root_executables.insert(cpu, (execution, executable));
+                }
             }
             [METADATA_GRANT_SUCCESS, 0, 0, 0]
         }

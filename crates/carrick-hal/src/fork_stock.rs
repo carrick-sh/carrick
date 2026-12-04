@@ -3441,6 +3441,22 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(pending.loan)
     }
 
+    /// Mutate the physical custody of an authenticated execution's already-
+    /// reserved pending fork loan before `commit_admitted` consumes it. Used
+    /// when `ROOT_FORK_SEED` supplies the root's executable identity after
+    /// `prepare_mm` reserved the child's custody (#3079).
+    pub fn pending_admitted_physical_mut(&mut self, execution: GrantExecution) -> Option<&mut C> {
+        let index = self.pending_index(execution)?;
+        let pending = self.pending.get_mut(index)?;
+        if !pending.execution.is_execution(execution) {
+            return None;
+        }
+        pending
+            .admitted
+            .as_mut()
+            .map(|admitted| &mut admitted.physical)
+    }
+
     fn validate_completion(
         &self,
         execution: GrantExecution,
