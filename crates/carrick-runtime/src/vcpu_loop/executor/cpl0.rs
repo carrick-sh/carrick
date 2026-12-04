@@ -98,7 +98,7 @@ pub(crate) struct Cpl0PersistentExecutorFactory<M: CarrierCpuIo, Mem: CarrierMem
     root_binding: Arc<Cpl0RootBinding>,
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "kvm-pool-test-control")]
-    loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::KickHandle>>,
+    loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::Kick>>,
     #[cfg(feature = "kvm-pool-test-control")]
     injected_death: Option<crate::prepare::KvmInjectedExecutorDeath>,
     #[cfg(feature = "kvm-pool-test-control")]
@@ -296,7 +296,7 @@ pub(crate) struct Cpl0PersistentExecutorConfig<M: CarrierCpuIo, Mem: CarrierMemo
     pub(crate) scheduler: Arc<Scheduler>,
     pub(crate) root_binding: Arc<Cpl0TaskBinding>,
     #[cfg(feature = "kvm-pool-test-control")]
-    pub(crate) loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::KickHandle>>,
+    pub(crate) loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::Kick>>,
     #[cfg(feature = "kvm-pool-test-control")]
     pub(crate) injected_death: Option<crate::prepare::KvmInjectedExecutorDeath>,
     #[cfg(feature = "kvm-pool-test-control")]
@@ -423,7 +423,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutorFactory
 
 pub(crate) struct Cpl0PersistentExecutor<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     physical: ProductionCpuLease<M, Mem>,
-    idle_kick: M::KickHandle,
+    idle_kick: M::Kick,
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
     reporter: Arc<CompatReporter>,
     completed: mpsc::Sender<Result<InitialProcessExit, String>>,
@@ -441,7 +441,7 @@ pub(crate) struct Cpl0PersistentExecutor<M: CarrierCpuIo, Mem: CarrierMemoryIo =
     completion_sent: bool,
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "kvm-pool-test-control")]
-    loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::KickHandle>>,
+    loaded_pre_entry_hook: Option<LoadedPreEntryHook<M::Kick>>,
     #[cfg(feature = "kvm-pool-test-control")]
     injected_death: Option<crate::prepare::KvmInjectedExecutorDeath>,
     #[cfg(feature = "kvm-pool-test-control")]

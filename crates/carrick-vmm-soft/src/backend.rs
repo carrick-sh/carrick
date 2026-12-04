@@ -1,4 +1,4 @@
-//! The soft carrier CPU behind the shared [`CarrierCpuBackend`] seam.
+//! The soft carrier CPU behind the shared [`carrick_hal::CarrierCpu`] seam.
 //!
 //! [`SoftCpuBackend`] is one physical CPL0 CPU of a production carrier: the
 //! shared [`carrick_x86_cpl0_host::carrier_cpu::CarrierCpu`] custody, the
@@ -17,8 +17,10 @@ use carrick_guest_arch::{CpuId, RootGpa};
 use carrick_hal::{TrapError, VcpuExit};
 use carrick_softcpu_x86::{ApicNode, MsrIndex, SoftMachineExit};
 use carrick_x86::cpl0_entry::ShootdownTable;
-use carrick_x86::{GuestCpuidView, SegmentDescriptor, SegmentDpl, X86Reg, X86Seg, X86Vcpu};
-use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuBackend, FixtureWatchdog};
+use carrick_x86::{
+    GuestCpuidView, SegmentDescriptor, SegmentDpl, X86Reg, X86Seg, X86SysReg, X86Vcpu,
+    X86VcpuSnapshot,
+};
 use carrick_x86_cpl0_host::cpl0_boot::{
     META_GPA, ProductionMemberCpu, SHOOTDOWN_OFFSET, StoppedCpu, fail, run_production_member,
 };
@@ -91,7 +93,7 @@ pub struct SoftWatchdog {
 /// The guest interval a fixture run may take before it is a deadline.
 const SOFT_FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
 
-impl FixtureWatchdog for SoftWatchdog {
+impl carrick_hal::CarrierWatchdog for SoftWatchdog {
     fn start() -> Self {
         Self {
             started: Instant::now(),
@@ -207,11 +209,14 @@ impl ProductionMemberCpu for SoftCpuBackend {
     }
 }
 
-impl CarrierCpuBackend for SoftCpuBackend {
-    type KickHandle = SoftKick;
+impl carrick_hal::CarrierCpu for SoftCpuBackend {
+    type Image = X86VcpuSnapshot;
+    type Reg = X86Reg;
+    type SysReg = X86SysReg;
+    type Kick = SoftKick;
     type Watchdog = SoftWatchdog;
 
-    fn for_current_thread_kick() -> Self::KickHandle {
+    fn for_current_thread_kick() -> Self::Kick {
         SoftKick::default()
     }
 
@@ -307,7 +312,7 @@ impl CarrierCpuBackend for SoftCpuBackend {
         Ok(())
     }
 
-    fn arm_run_kick(&mut self, kick: &Self::KickHandle) -> Result<(), TrapError> {
+    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
         let apic_node = self.runner.machine().apic_node();
         *kick
             .0
@@ -322,7 +327,7 @@ impl CarrierCpuBackend for SoftCpuBackend {
         Ok(())
     }
 
-    fn disarm_run_kick(kick: &Self::KickHandle) {
+    fn disarm_run_kick(kick: &Self::Kick) {
         if let Ok(mut node) = kick.0.node.lock() {
             *node = Weak::new();
         }
@@ -332,10 +337,26 @@ impl CarrierCpuBackend for SoftCpuBackend {
         Some(self.run.slot)
     }
 
-    fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+    fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
         SoftCpuView(self.runner.machine().context()).get_gpr(reg)
     }
 
+    fn read_sys_reg(&self, reg: X86SysReg) -> Result<u64, TrapError> {
+        match reg {
+            X86SysReg::Msr(msr) => self.read_msr(msr),
+            X86SysReg::FsBase => Ok(self.runner.machine().context().fs_base()),
+        }
+    }
+
+    fn write_sys_reg(&mut self, reg: X86SysReg, value: u64) -> Result<(), TrapError> {
+        match reg {
+            X86SysReg::Msr(msr) => self.vcpu().write_msr(MsrIndex::new(msr), value),
+            X86SysReg::FsBase => self.vcpu().set_fs_base(value),
+        }
+    }
+}
+
+impl SoftCpuBackend {
     fn read_msr(&self, msr: u32) -> Result<u64, TrapError> {
         let ctx = self.runner.machine().context();
         ctx.msrs()
@@ -344,17 +365,5 @@ impl CarrierCpuBackend for SoftCpuBackend {
                 carrick_softcpu_x86::MsrCapabilities::from_cpuid(&self.cpuid),
             )
             .map_err(|_| fail(format!("soft MSR {msr:#x} unreadable")))
-    }
-
-    fn write_msr(&mut self, msr: u32, value: u64) -> Result<(), TrapError> {
-        self.vcpu().write_msr(MsrIndex::new(msr), value)
-    }
-
-    fn get_fs_base(&self) -> Result<u64, TrapError> {
-        Ok(self.runner.machine().context().fs_base())
-    }
-
-    fn set_fs_base(&mut self, address: u64) -> Result<(), TrapError> {
-        self.vcpu().set_fs_base(address)
     }
 }

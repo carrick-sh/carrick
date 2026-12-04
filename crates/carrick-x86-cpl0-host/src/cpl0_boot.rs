@@ -1,7 +1,7 @@
 //! Shared CPL0 carrier and its retained guest-MM/metadata backing.
 //! Hardware fixtures and the initial production process use the same image;
 //! fixture observation ports remain separate from the production transport.
-use crate::carrier_cpu::{CarrierChildBindings, FixtureWatchdog};
+use crate::carrier_cpu::CarrierChildBindings;
 use crate::carrier_cpu::{
     CarrierCpu, CarrierCpuDebug, CarrierCpuIo, CarrierRootBinding, CarrierRunExit,
 };
@@ -35,6 +35,7 @@ use carrick_el1_abi::{ReservationMm, ReservationRange};
 use carrick_guest_arch::FrameGpa;
 use carrick_guest_arch::{AddressContext, ContextGeneration, MmGeneration, RootGpa, UserVa};
 use carrick_guest_mem::{CurrentMmMemory, GuestMemory, MemoryError};
+use carrick_hal::CarrierWatchdog as _;
 use carrick_hal::{FrameCowAuthority, PhysicalFrameInventory};
 #[cfg(test)]
 use carrick_hal::{FrameEventCapacity, FrameInventoryEvent, MemPerms};
@@ -50,7 +51,7 @@ use carrick_mmu_core::x86::descriptor_txn::{
 use carrick_sched_core::spaces::notification::{SpaceAccess, SpaceReleaseVenue};
 use carrick_sched_core::{SlotId, Waker};
 use carrick_x86::cpl0_entry::*;
-use carrick_x86::{BringupLayout, X86Reg};
+use carrick_x86::{BringupLayout, X86Reg, X86SysReg};
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -5247,7 +5248,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         self.cpu.with_stopped_io(task, |io| {
-            let rsp = io.get_gpr(X86Reg::Rsp)?;
+            let rsp = io.get_reg(X86Reg::Rsp)?;
             if rsp < DIRECT_VA {
                 return Ok(None);
             }
@@ -5306,13 +5307,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         })
     }
 
-    pub fn arm_idle_kick(&mut self, kick: &M::KickHandle) -> Result<(), TrapError> {
+    pub fn arm_idle_kick(&mut self, kick: &M::Kick) -> Result<(), TrapError> {
         self.cpu.arm_idle_kick(kick)
     }
     pub fn arm_loaded_kick(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
-        kick: &M::KickHandle,
+        kick: &M::Kick,
     ) -> Result<(), TrapError> {
         self.cpu.arm_loaded_kick(task, kick)
     }
@@ -5469,7 +5470,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .child_retire_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let live_root = lease.io.get_gpr(X86Reg::Cr3)? & !0xfff;
+                    let live_root = lease.io.get_reg(X86Reg::Cr3)? & !0xfff;
                     let root_gpa = RootGpa::page_aligned(FrameGpa::new(live_root))
                         .ok_or_else(|| fail("unaligned child retire CR3"))?;
                     let retire_result = custody.service_child_retire(&lease);
@@ -5518,7 +5519,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     if let Ok(execution) = custody.physical_execution(&lease) {
                         custody.drain_fork_quarantine(execution)?;
                     } else if let Some(maintenance) = custody.maintenance_root {
-                        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+                        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
                             .ok_or_else(|| fail("work root alignment"))?;
                         if let Some(venue) = carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, maintenance) {
                             custody.drain_fork_quarantine_in(venue)?;
@@ -5529,14 +5530,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 }
                 _ => {
                     if *port == FATAL_PORT
-                        && let Some(detail) = crate::ring_panic::fatal_port_panic_detail(&custody._vm, |reg| lease.io.get_gpr(reg))?
+                        && let Some(detail) = crate::ring_panic::fatal_port_panic_detail(&custody._vm, |reg| lease.io.get_reg(reg))?
                     {
                         return Err(fail(detail));
                     }
                     let detail = format!(
                         "unexpected idle peer physical doorbell {port:#x}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x}",
-                        lease.io.get_gpr(X86Reg::Rax)?, lease.io.get_gpr(X86Reg::Rip)?,
-                        lease.io.get_gpr(X86Reg::Rsp)?, lease.io.get_gpr(X86Reg::Cr3)?,
+                        lease.io.get_reg(X86Reg::Rax)?, lease.io.get_reg(X86Reg::Rip)?,
+                        lease.io.get_reg(X86Reg::Rsp)?, lease.io.get_reg(X86Reg::Cr3)?,
                     );
                     Err(fail(detail))
                 }
@@ -5660,7 +5661,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .map_err(|_| fail("physical custody poisoned"))?;
         let children = self.cpu.child_binding_authority();
         self.cpu.with_forward_io(task, |io, active_binding| {
-            let address = io.get_gpr(X86Reg::Rax)?;
+            let address = io.get_reg(X86Reg::Rax)?;
             let stack_end = checked_stack_end(custody.binding(slot).kernel_stack)
                 .ok_or_else(|| fail("forward kernel stack overflow"))?;
             let gpa = checked_private_stack_frame_gpa(stack_end, address, size_of::<NativeFrame>())
@@ -5822,7 +5823,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             if execution.context.mm != initial.mm {
                 return Err(fail("fork seed requested outside the root"));
             }
-            let address = KernelVa::new(lease.io.get_gpr(X86Reg::Rdi)?);
+            let address = KernelVa::new(lease.io.get_reg(X86Reg::Rdi)?);
             let pointer = custody.native_service_pointer(
                 execution.context,
                 address,
@@ -5971,7 +5972,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .child_retire_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let live_root = lease.io.get_gpr(X86Reg::Cr3)? & !0xfff;
+                    let live_root = lease.io.get_reg(X86Reg::Cr3)? & !0xfff;
                     let root_gpa = RootGpa::page_aligned(FrameGpa::new(live_root))
                         .ok_or_else(|| fail("unaligned child retire CR3"))?;
                     let retire_result = custody.service_child_retire(&lease);
@@ -6017,7 +6018,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     if let Ok(execution) = custody.physical_execution(&lease) {
                         custody.drain_fork_quarantine(execution)?;
                     } else if let Some(maintenance) = custody.maintenance_root {
-                        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+                        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
                             .ok_or_else(|| fail("work root alignment"))?;
                         if let Some(venue) = carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, maintenance) {
                             custody.drain_fork_quarantine_in(venue)?;
@@ -6028,13 +6029,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 }
                 None => {
                     if *port == FATAL_PORT
-                        && let Some(detail) = crate::ring_panic::fatal_port_panic_detail(&custody._vm, |reg| lease.io.get_gpr(reg))?
+                        && let Some(detail) = crate::ring_panic::fatal_port_panic_detail(&custody._vm, |reg| lease.io.get_reg(reg))?
                     {
                         return Err(fail(detail));
                     }
                     let binding = custody.binding(slot);
-                    let rip = lease.io.get_gpr(X86Reg::Rip).unwrap_or(0);
-                    let rax = lease.io.get_gpr(X86Reg::Rax).unwrap_or(0);
+                    let rip = lease.io.get_reg(X86Reg::Rip).unwrap_or(0);
+                    let rax = lease.io.get_reg(X86Reg::Rax).unwrap_or(0);
                     Err(fail(format!(
                         "unexpected physical production port {port:#x} at rip {rip:#x} rax {rax:#x}; outer fault active {}, address {:#x}, reason {}",
                         binding.fault_active.load(Ordering::Acquire),
@@ -7524,7 +7525,7 @@ impl<'a, M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardVenue<'a, M, Mem> {
             .root(mm)
             .ok_or_else(|| fail("stopped forward root"))?;
         let native = custody.binding(cpu);
-        let root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+        let root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
             .ok_or_else(|| fail("stopped forward CR3 alignment"))?;
         let generation = ContextGeneration::new(
             NonZeroU64::new(native.mm_owner_generation.load(Ordering::Acquire))
@@ -7932,11 +7933,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> carrick_hal::x8664_arch::SegmentBase
 {
     type Error = TrapError;
     fn seg_set_fs_base(&mut self, address: u64) -> Result<(), TrapError> {
-        self.lease.io.set_fs_base(address)
+        self.lease.io.write_sys_reg(X86SysReg::FsBase, address)
     }
 
     fn seg_get_fs_base(&self) -> Result<u64, TrapError> {
-        self.lease.io.get_fs_base()
+        self.lease.io.read_sys_reg(X86SysReg::FsBase)
     }
 
     fn seg_set_gs_base(&mut self, address: u64) -> Result<(), TrapError> {
@@ -7944,12 +7945,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> carrick_hal::x8664_arch::SegmentBase
         // binding and KERNEL_GS_BASE holds the user's value until IRET swaps
         // them back. Never replace the live supervisor GS binding here.
         const KERNEL_GS_BASE: u32 = 0xc000_0102;
-        self.lease.io.write_msr(KERNEL_GS_BASE, address)
+        self.lease
+            .io
+            .write_sys_reg(X86SysReg::Msr(KERNEL_GS_BASE), address)
     }
 
     fn seg_get_gs_base(&self) -> Result<u64, TrapError> {
         const KERNEL_GS_BASE: u32 = 0xc000_0102;
-        self.lease.io.read_msr(KERNEL_GS_BASE)
+        self.lease.io.read_sys_reg(X86SysReg::Msr(KERNEL_GS_BASE))
     }
 }
 

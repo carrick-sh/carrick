@@ -137,7 +137,7 @@ impl Watchdog {
         self.expired.load(Ordering::Acquire)
     }
 }
-impl carrick_x86_cpl0_host::carrier_cpu::FixtureWatchdog for Watchdog {
+impl carrick_hal::CarrierWatchdog for Watchdog {
     fn start() -> Self {
         Self::start()
     }

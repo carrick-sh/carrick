@@ -1632,8 +1632,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         lane: ExecSettleLane,
     ) -> Result<NativeExecCrossing, TrapError> {
-        let operation = lease.io.get_gpr(X86Reg::Rdi)?;
-        let address = lease.io.get_gpr(X86Reg::Rax)?;
+        let operation = lease.io.get_reg(X86Reg::Rdi)?;
+        let address = lease.io.get_reg(X86Reg::Rax)?;
         let crossing = match operation {
             carrick_el1_abi::GRANT_OP_EXEC_ADOPT => {
                 self.adopt_native_exec(lease, address)?;
@@ -1994,7 +1994,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         address: u64,
         lane: ExecSettleLane,
     ) -> Result<NativeExecCrossing, TrapError> {
-        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)? & !0xfff))
+        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)? & !0xfff))
             .ok_or_else(|| fail("exec settlement root alignment"))?;
         if self.maintenance_root != Some(live) {
             return Err(fail("exec settlement outside the maintenance root"));
