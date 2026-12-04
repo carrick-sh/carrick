@@ -68,7 +68,8 @@ fn cross_brand_slot_from_raw_is_a_capability_mint() {
         src.join("lib.rs"),
         "use carrick_hal::carrier::CarrierCapabilitiesSlot as Branded;\n\
          pub fn planted(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(raw) }; }\n\
-         pub fn aliased(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { Branded::<KvmArmCarrier>::from_raw(raw) }; }\n",
+         pub fn aliased(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { Branded::<KvmArmCarrier>::from_raw(raw) }; }\n\
+         pub fn qualified(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { <Branded<KvmArmCarrier>>::from_raw(raw) }; }\n",
     )
     .unwrap();
     std::fs::remove_file(temp.path().join("Cargo.toml")).unwrap();
@@ -82,6 +83,10 @@ fn cross_brand_slot_from_raw_is_a_capability_mint() {
     }));
     assert!(census.capability_mints.iter().any(|site| {
         site.owner == "carrick_vmm_kvm::aliased"
+            && site.operation == "carrier_capability_mint:slot_from_raw"
+    }));
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_vmm_kvm::qualified"
             && site.operation == "carrier_capability_mint:slot_from_raw"
     }));
     let error =

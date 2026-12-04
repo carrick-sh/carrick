@@ -3616,29 +3616,39 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        if path.path.segments.len() >= 2
-            && path
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident.unraw() == "from_raw")
+        if path
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident.unraw() == "from_raw")
         {
-            let mut receiver = path.path.clone();
-            receiver.segments.pop();
-            let receiver = syn::Type::Path(syn::TypePath {
-                qself: None,
-                path: receiver,
-            });
+            let receiver = path
+                .qself
+                .as_ref()
+                .map(|qualified| (*qualified.ty).clone())
+                .or_else(|| {
+                    if path.path.segments.len() < 2 {
+                        return None;
+                    }
+                    let mut receiver = path.path.clone();
+                    receiver.segments.pop();
+                    Some(syn::Type::Path(syn::TypePath {
+                        qself: None,
+                        path: receiver,
+                    }))
+                });
             let scope = self.scope();
-            if authority_type(
-                &receiver,
-                &self.census.aliases,
-                &self.census.projections,
-                &scope,
-                &mut self.census.alias_resolution,
-                &["CarrierCapabilitiesSlot"],
-                false,
-            ) {
+            if receiver.is_some_and(|receiver| {
+                authority_type(
+                    &receiver,
+                    &self.census.aliases,
+                    &self.census.projections,
+                    &scope,
+                    &mut self.census.alias_resolution,
+                    &["CarrierCapabilitiesSlot"],
+                    false,
+                )
+            }) {
                 self.capability_mint("slot_from_raw", path.span());
             }
         }
