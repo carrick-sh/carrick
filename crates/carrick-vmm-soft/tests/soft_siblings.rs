@@ -557,3 +557,49 @@ fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
     });
     (exit_code, dispatcher.stdout().to_vec())
 }
+
+/// S3a (#3592) `carrick_hal::CarrierCpu` contract, soft x86: a kick delivered
+/// after `arm_run_kick` returns makes the next guest entry return `Kick`
+/// before any guest instruction retires. Same production custody path as the
+/// KVM twin, `cpl0_initial_mm.rs::kvm_x86_armed_kick_before_entry_retires_nothing`.
+/// The guest's first instruction is `exit_group`, so any retired instruction
+/// would end in a non-kick exit or a moved image.
+#[test]
+fn soft_x86_armed_kick_before_entry_retires_nothing() {
+    let exit_code: &[u8] = &[
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, 231 (exit_group)
+        0x0f, 0x05, // syscall
+        0x0f, 0x0b, // ud2
+    ];
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let carrier = boot_initial_mm(&static_elf(exit_code), &dispatcher, &root).expect("initial MM");
+    let (root_state, factory) = carrier
+        .into_worker_parts()
+        .expect("worker hand-off")
+        .into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut lease = factory.claim(0).expect("root lease");
+    let task = root_state.binding().task();
+    let loaded = root_state.hardware_image();
+    lease.cpu_mut().load(root_state).expect("load root");
+    let kick = SoftKick::default();
+    lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
+    let remote = kick.clone();
+    std::thread::spawn(move || remote.kick())
+        .join()
+        .expect("kicker thread");
+    let exit = lease.cpu_mut().run_loaded(task).expect("run_loaded").exit;
+    <carrick_vmm_soft::SoftCpuBackend as carrick_hal::CarrierCpu>::disarm_run_kick(&kick);
+    let saved = lease
+        .cpu_mut()
+        .save_and_detach(task)
+        .expect("detach after kick")
+        .hardware_image();
+    assert_eq!(exit, CarrierRunExit::Kick);
+    assert_eq!(
+        (saved.rip, saved.rsp, saved.gprs, saved.cr3),
+        (loaded.rip, loaded.rsp, loaded.gprs, loaded.cr3),
+        "no guest instruction may retire after an armed kick"
+    );
+}

@@ -10595,3 +10595,49 @@ fn serial_host_root_renames_lower_file_and_keeps_inode() {
         b"loser-body\n"
     );
 }
+
+/// S3a (#3592) `carrick_hal::CarrierCpu` contract, KVM x86: a kick delivered
+/// after `arm_run_kick` returns makes the next guest entry return `Kick`
+/// before any guest instruction retires. Driven through the production worker
+/// custody (`into_factory`, `claim`, `load`, `arm_loaded_kick`, `run_loaded`,
+/// `save_and_detach`); the kick is sent from a second thread before entry.
+/// The soft x86 twin is `soft_siblings.rs::soft_x86_armed_kick_before_entry_retires_nothing`.
+#[test]
+fn kvm_x86_armed_kick_before_entry_retires_nothing() {
+    use carrick_hal::VcpuKick;
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let elf = native_exit_fixture("native_temporary_table_shortage.S");
+        let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+        let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+        let mut lease = factory.claim(0).expect("root executor");
+        let task = root.binding().task();
+        let loaded = root.hardware_image();
+        lease.cpu_mut().load(root).expect("load root");
+        let kick = carrick_vmm_kvm::KvmKickHandle::for_current_thread();
+        lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
+        let remote = kick.clone();
+        std::thread::spawn(move || remote.kick())
+            .join()
+            .expect("kicker thread");
+        let exit = lease.cpu_mut().run_loaded(task).map(|stopped| stopped.exit);
+        <carrick_vmm_kvm::carrier_cpu::KvmCpuIo as carrick_hal::CarrierCpu>::disarm_run_kick(&kick);
+        let saved = lease
+            .cpu_mut()
+            .save_and_detach(task)
+            .expect("detach after kick")
+            .hardware_image();
+        let _ = tx.send((exit, loaded, saved));
+    });
+    let (exit, loaded, saved) = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("an armed kick must stop the entry; the guest ran on instead");
+    assert_eq!(exit.expect("run_loaded"), CarrierRunExit::Kick);
+    assert_eq!(
+        (saved.rip, saved.rsp, saved.gprs, saved.cr3),
+        (loaded.rip, loaded.rsp, loaded.gprs, loaded.cr3),
+        "no guest instruction may retire after an armed kick"
+    );
+}
