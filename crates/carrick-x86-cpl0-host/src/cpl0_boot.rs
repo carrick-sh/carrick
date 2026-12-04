@@ -10280,6 +10280,92 @@ pub trait Cpl0BootCarrier {
     fn append_debug_state(&self, index: usize, detail: &mut String);
 }
 
+/// Initial register image for starting physical peer CPU 1 before worker
+/// handoff. Neutral code derives these values from custody; each backend
+/// programs them into its own CPU 1 handle (#1486, #3592).
+pub struct InitialPeerLaunch {
+    pub cr3: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub gs_base: u64,
+}
+
+/// Validate production root/MM custody (when `require_production_root` is
+/// true) and start physical peer CPU 1 if the carrier topology exposes a
+/// second seat that has not yet reported `READY`.
+///
+/// Both KVM (`Cpl0Carrier`) and soft x86 (`SoftCarrier`) call this single
+/// neutral handoff sequence (#1486, #3592).
+pub fn prepare_worker_handoff<C: Cpl0BootCarrier>(
+    carrier: &mut C,
+    max_exits: Option<usize>,
+    require_production_root: bool,
+    program_peer: impl FnOnce(&mut C, InitialPeerLaunch) -> Result<(), TrapError>,
+) -> Result<(), TrapError> {
+    if require_production_root {
+        carrier
+            .custody()
+            .initial_task()
+            .ok_or_else(|| fail("worker handoff has no issued root task"))?;
+        let mm = NonZeroU64::new(carrier.custody().initial_mm_key())
+            .ok_or_else(|| fail("initial MM key"))?;
+        carrier
+            .custody()
+            .memory()
+            .root(mm)
+            .ok_or_else(|| fail("worker handoff has no initial MM"))?;
+    }
+    if carrier.cpu_count() < 2 || carrier.custody().peer_ready() {
+        return Ok(());
+    }
+    let Some(peer_entry) = carrier.custody().peer_entry() else {
+        if require_production_root {
+            return Err(fail("initial peer entry absent"));
+        }
+        return Ok(());
+    };
+    if max_exits == Some(0) {
+        return Err(fail("initial peer readiness exit budget exceeded"));
+    }
+    // SAFETY: `carrier` retains its initialized metadata window until drop.
+    let stack = unsafe {
+        carrier
+            .custody()
+            .metadata::<CpuBinding>(BINDING_OFFSET + STRIDE)
+    }
+    .kernel_stack;
+    let mm =
+        NonZeroU64::new(carrier.custody().initial_mm_key()).ok_or_else(|| fail("initial MM"))?;
+    let initial = carrier
+        .custody()
+        .memory()
+        .root(mm)
+        .ok_or_else(|| fail("initial peer root"))?;
+    let launch = InitialPeerLaunch {
+        cr3: initial.root.address().raw(),
+        rip: peer_entry.raw(),
+        rsp: stack
+            .checked_sub(8)
+            .ok_or_else(|| fail("initial peer entry stack"))?,
+        gs_base: METADATA_VA + BINDING_OFFSET + STRIDE,
+    };
+    program_peer(carrier, launch)?;
+    match carrier.run_cpu(1)? {
+        VcpuExit::IoOut {
+            port: carrick_el1_abi::NATIVE_PEER_READY_PORT,
+            ..
+        } => {
+            if carrier.cpu_gpr(1, X86Reg::Rax)? != 1 {
+                return Err(fail("initial peer ready physical slot"));
+            }
+            carrier.custody_mut().admit_peer();
+            Ok(())
+        }
+        VcpuExit::Kicked => Err(fail("initial peer cancelled")),
+        _ => Err(fail("initial peer readiness exit before READY")),
+    }
+}
+
 /// What a stopped production CPL0 carrier backend supplies to the shared
 /// runtime (`carrick-runtime::prepare`): its CPU I/O adapter, its backend
 /// label, its slot-0 TSC reading for native vDSO calibration, and its handoff

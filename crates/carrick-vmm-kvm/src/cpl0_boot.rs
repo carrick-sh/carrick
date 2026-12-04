@@ -783,16 +783,12 @@ impl Cpl0Carrier {
         mut self,
         max_exits: usize,
     ) -> Result<ProductionWorkerParts, TrapError> {
-        // The issued root and its initial MM must exist before the peer starts.
-        self.custody
-            .initial_task()
-            .ok_or_else(|| fail("worker handoff has no issued root task"))?;
-        let mm = NonZeroU64::new(self.initial_mm_key()).ok_or_else(|| fail("initial MM key"))?;
-        self.custody
-            .memory()
-            .root(mm)
-            .ok_or_else(|| fail("worker handoff has no initial MM"))?;
-        self.start_initial_peer(max_exits)?;
+        carrick_x86_cpl0_host::cpl0_boot::prepare_worker_handoff(
+            &mut self,
+            Some(max_exits),
+            true,
+            Self::program_initial_peer,
+        )?;
         for cpu in &mut self.cpus {
             cpu.complete_pending_io_exit()
                 .map_err(|error| fail(format!("complete bootstrap I/O: {error}")))?;
@@ -864,30 +860,14 @@ impl Cpl0Carrier {
         self.custody.ring_realtime_word()
     }
 
-    /// Resume the published initial MM through the existing shared Linux
-    /// personality. Only host-crossing calls leave CPL0 through FORWARD_PORT.
-    fn start_initial_peer(&mut self, max_exits: usize) -> Result<(), TrapError> {
-        if self.cpus.len() == 1 {
-            return Ok(());
-        }
-        // READY is a one-way physical boot receipt. Resuming a bounded run
-        // preserves CPU1's native context; it must never initialize it twice.
-        if self.custody.peer_ready() {
-            return Ok(());
-        }
-        let peer = self
-            .custody
-            .peer_entry()
-            .ok_or_else(|| fail("initial peer entry absent"))?;
-        let stack = self.binding(1).kernel_stack;
-        let initial = self
-            .custody
-            .memory()
-            .root(NonZeroU64::new(self.initial_mm_key()).ok_or_else(|| fail("initial MM"))?)
-            .ok_or_else(|| fail("initial peer root"))?;
+    /// Program CPU 1's KVM registers for the neutral peer handoff.
+    fn program_initial_peer(
+        &mut self,
+        launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
+    ) -> Result<(), TrapError> {
         let cpu = &mut self.cpus[1];
         let mut sregs = cpu.fd().get_sregs().map_err(|e| fail(e.to_string()))?;
-        sregs.cr3 = initial.root.address().raw();
+        sregs.cr3 = launch.cr3;
         sregs.cs = crate::kvm_x86_engine::KvmSegment::from(carrick_x86::SegmentDescriptor::code64(
             carrick_x86::SegmentDpl::Kernel,
         ))
@@ -896,7 +876,7 @@ impl Cpl0Carrier {
             carrick_x86::SegmentDescriptor::flat_data(carrick_x86::SegmentDpl::Kernel, 0),
         )
         .0;
-        sregs.gs.base = METADATA_VA + BINDING_OFFSET + STRIDE;
+        sregs.gs.base = launch.gs_base;
         cpu.fd()
             .set_sregs(&sregs)
             .map_err(|e| fail(e.to_string()))?;
@@ -910,29 +890,11 @@ impl Cpl0Carrier {
             return Err(fail("initial peer UserGS"));
         }
         let mut regs = cpu.fd().get_regs().map_err(|e| fail(e.to_string()))?;
-        regs.rip = peer.raw();
-        regs.rsp = stack
-            .checked_sub(8)
-            .ok_or_else(|| fail("initial peer entry stack"))?;
+        regs.rip = launch.rip;
+        regs.rsp = launch.rsp;
         regs.rflags = 2;
         cpu.fd().set_regs(&regs).map_err(|e| fail(e.to_string()))?;
-        if max_exits == 0 {
-            return Err(fail("initial peer readiness exit budget exceeded"));
-        }
-        match self.run_cpu(1)? {
-            VcpuExit::IoOut {
-                port: carrick_el1_abi::NATIVE_PEER_READY_PORT,
-                ..
-            } => {
-                if self.cpus[1].get_gpr(X86Reg::Rax)? != 1 {
-                    return Err(fail("initial peer ready physical slot"));
-                }
-                self.custody.admit_peer();
-                Ok(())
-            }
-            VcpuExit::Kicked => Err(fail("initial peer cancelled")),
-            _ => Err(fail("initial peer readiness exit before READY")),
-        }
+        Ok(())
     }
 
     /// Exact carrier publication used by both stopped host and guest consumers.

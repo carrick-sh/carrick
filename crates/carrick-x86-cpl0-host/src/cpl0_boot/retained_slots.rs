@@ -47,7 +47,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
     /// Publish retained carrier slots for software MMU carriers; no-op for
     /// hardware carriers.
     pub fn publish_retained_slots(&self) -> Result<(), TrapError> {
-        if !Mem::NEEDS_RETAINED_SLOT_PUBLICATION {
+        if !Mem::needs_retained_slot_publication() {
             return Ok(());
         }
         self.with_retained_slots(Mem::publish_retained_slots)
@@ -58,7 +58,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// Publish retained carrier slots for software MMU carriers before guest
     /// entry; no-op for hardware carriers.
     pub fn publish_retained_slots(&self) -> Result<(), TrapError> {
-        if !Mem::NEEDS_RETAINED_SLOT_PUBLICATION {
+        if !Mem::needs_retained_slot_publication() {
             return Ok(());
         }
         let custody = self

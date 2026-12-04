@@ -42,25 +42,31 @@ fn empty_image_archive() -> Vec<u8> {
     archive
 }
 
-fn compile_assembly(fixture: &str, elf: &std::path::Path) {
+fn compile_fixture(fixture: &str, elf: &std::path::Path, extra_flags: &[&str]) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(fixture);
     let compile = Command::new("cc")
         .timeout(Duration::from_secs(15))
-        .args(["-nostdlib", "-static", "-no-pie", "-o"])
+        .args(["-nostdlib", "-static", "-no-pie"])
+        .args(extra_flags)
+        .arg("-o")
         .arg(elf)
         .arg(&source)
         .output()
-        .expect("compile x86 assembly fixture");
+        .expect("compile x86 fixture");
     assert!(
         compile.status.success(),
-        "compile x86 assembly fixture {}: cc status: {}; stdout: {}; stderr: {}",
+        "compile x86 fixture {}: cc status: {}; stdout: {}; stderr: {}",
         source.display(),
         compile.status,
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
     );
+}
+
+fn compile_assembly(fixture: &str, elf: &std::path::Path) {
+    compile_fixture(fixture, elf, &[]);
 }
 
 #[test]
@@ -176,5 +182,109 @@ fn static_hello_matches_native_without_kvm() {
     assert_eq!(
         witness["host_forwards"], 1,
         "only write crosses host dispatch; exit uses the owned root receipt"
+    );
+}
+
+/// An unserved syscall under `--vcpu soft` returns a prompt typed `-ENOSYS`
+/// refusal counted in `ring_refused_syscalls`, never a hang (#1486).
+#[test]
+fn unserved_syscall_is_typed_refusal_not_hang_under_soft_vcpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("unrouted-syscall");
+    compile_fixture(
+        "x86_unrouted_syscall_counted.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native x86 unrouted syscall oracle");
+    assert_eq!(native.status.code(), Some(7));
+    assert_eq!(native.stdout, b"U\n");
+    assert!(native.stderr.is_empty());
+
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, empty_image_archive()).unwrap();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let home = dir.path().join("home");
+    let load = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .env("CARRICK_HOME", &home)
+        .args(["load", "--input", archive.to_str().unwrap()])
+        .output()
+        .expect("load local image");
+    assert!(
+        load.status.success(),
+        "load stderr: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+
+    let observed = Command::new(&cli)
+        .current_dir(dir.path())
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .timeout(Duration::from_secs(60))
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "x86-soft-unserved-syscall-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/amd64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/hello:ro", elf.display()),
+            "x86-soft-hello:latest",
+        ])
+        .output()
+        .expect("run unserved syscall fixture through carrick --vcpu soft");
+    assert_eq!(
+        observed.status.code(),
+        native.status.code(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&observed.stdout),
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    assert!(
+        observed.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let envelope = observed
+        .stdout
+        .strip_prefix(b"U\n")
+        .expect("guest output before JSON receipt");
+    let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
+    let witness = &json["report"]["execution_witness"];
+    assert_eq!(witness["backend"], "soft-x86-cpl0", "report: {json}");
+    let rows = json["report"]["ring_refused_syscalls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ring refusals in the report: {}", json["report"]));
+    assert!(
+        rows.iter().any(|row| row["native"] == 512
+            && row["name"] == "unknown"
+            && row["caller"] == "root"
+            && row["count"] == 2),
+        "two tuxcalls must appear as one root ring-refusal row of count 2: {rows:?}"
+    );
+    let summary = &json["report"]["summary"];
+    assert_eq!(
+        summary["distinct_ring_refused_syscalls"],
+        rows.len(),
+        "{summary}"
+    );
+    assert_eq!(
+        summary["ring_refused_invocations"].as_u64(),
+        Some(2),
+        "{summary}"
     );
 }
