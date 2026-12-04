@@ -1227,7 +1227,14 @@ impl ForkStockSettlement {
         }
         // The loan names the request; the record names only the snapshot
         // it was prepared against, so no other field can be substituted.
+        // A valid rebase never moves the parent's generation or operation
+        // sequence backward past the loan's own snapshot.
         let snapshot = crate::PortalForkSnapshot::from_words([w[13], w[14]])?;
+        if snapshot.generation.raw() < loan.request.parent_generation.raw()
+            || snapshot.sequence < loan.request.operation.sequence
+        {
+            return None;
+        }
         let completion = crate::PortalForkCompletion {
             request: loan.request.rebased(snapshot),
             // SAFETY: this checked physical receipt names the exact retained
@@ -1609,6 +1616,34 @@ mod tests {
             cleared.words[word] = 0;
             assert!(cleared.reservation(loan).is_none(), "word {word}");
             assert!(!cleared.accept(loan), "word {word}");
+        }
+        // A stale snapshot older than the loan's own generation or sequence is
+        // refused at both construction and host decode.
+        let later_loan = ForkStockLoan {
+            request: rebased,
+            ..loan
+        };
+        let older_gen = rebased.rebased(crate::PortalForkSnapshot {
+            generation: ReservationGeneration::new(snapshot.generation.raw() - 1).unwrap(),
+            sequence: snapshot.sequence,
+        });
+        let older_seq = rebased.rebased(crate::PortalForkSnapshot {
+            generation: snapshot.generation,
+            sequence: NonZeroU64::new(snapshot.sequence.get() - 1).unwrap(),
+        });
+        for regressed in [older_gen, older_seq] {
+            assert!(
+                ForkStockSettlement::reserve(later_loan, completion(regressed), custody, 1)
+                    .is_none()
+            );
+            assert!(
+                ForkStockSettlement::commit_reserved(later_loan, completion(regressed)).is_none()
+            );
+            let mut tampered =
+                ForkStockSettlement::reserve(later_loan, rebased_done, custody, 1).unwrap();
+            tampered.words[13..15].copy_from_slice(&regressed.snapshot().words());
+            assert!(tampered.reservation(later_loan).is_none());
+            assert!(!tampered.accept(later_loan));
         }
         // The snapshot travels as written: generation in 13, sequence in 14.
         assert_eq!(

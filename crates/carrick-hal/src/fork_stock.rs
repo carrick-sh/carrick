@@ -3532,7 +3532,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
                 }
             };
-        let physical = match retain_physical(loan.request, custody_va, count) {
+        let physical = match retain_physical(completion.request, custody_va, count) {
             Ok(physical) => physical,
             Err(refusal) => return Err(self.refuse_settlement(settlement, refusal)),
         };
