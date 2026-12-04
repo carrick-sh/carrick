@@ -11,7 +11,9 @@ scale_points = [3]
 structural_budgets = []
 rationale = """
 A guest sees the host's online CPUs (or CARRICK_EXPOSED_CPUS), as a Docker
-container does. carrick_hal::host_guest_cpu_count is the only derivation;
+container does, up to the carrier's capacity: an x86 CPL0 guest on a host
+with more than CPL0_MAX_CPUS = 8 online CPUs sees 8, and the witness
+compares the native rows at that cap. carrick_hal::host_guest_cpu_count is the only derivation;
 the kernel default, HVF, KVM ARM and the KVM x86 carrier read it. The x86
 CPL0 carrier creates that many vCPUs (bounded by CPL0_MAX_CPUS = 8),
 stamps the count in the carrier capabilities, brings every non-boot CPU up

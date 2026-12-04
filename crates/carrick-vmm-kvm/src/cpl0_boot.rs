@@ -709,8 +709,12 @@ impl Cpl0Carrier {
     /// `CARRICK_EXPOSED_CPUS`), bounded by the CPL0 image's per-CPU
     /// capacity (#3585). The guest's `nproc`, affinity and sysfs follow it.
     pub fn production_cpu_count() -> usize {
-        carrick_hal::host_guest_cpu_count().min(carrick_x86::cpl0_entry::CPL0_MAX_CPUS)
+        carrick_hal::host_guest_cpu_count().min(Self::MAX_CPUS)
     }
+
+    /// The CPL0 image's per-CPU capacity (`CPL0_MAX_CPUS`): a host with more
+    /// online CPUs shows the guest this many (#3585).
+    pub const MAX_CPUS: usize = carrick_x86::cpl0_entry::CPL0_MAX_CPUS;
 
     /// This carrier's physical CPU count, which is its guest topology.
     pub fn guest_cpu_count(&self) -> usize {

@@ -4916,6 +4916,20 @@ mod serial_host {
             .expect("run native x86 CPU topology oracle");
         assert_eq!(native.status.code(), Some(0));
         let native_stdout = String::from_utf8_lossy(&native.stdout).into_owned();
+        // The x86 carrier shows at most the CPL0 image's per-CPU capacity: a
+        // host above it is compared at the cap, a narrowed claim the
+        // `kernel.cpu-topology` contract states.
+        let cap = carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::MAX_CPUS;
+        let native_stdout = native_stdout
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((row @ ("sched_getaffinity" | "nprocessors_onln"), count)) => {
+                    let count: usize = count.parse().expect("native CPU count row");
+                    format!("{row} {}\n", count.min(cap))
+                }
+                _ => format!("{line}\n"),
+            })
+            .collect::<String>();
         assert!(
             native_stdout.contains("concurrent 3\n"),
             "this witness needs a host with three or more online CPUs: {native_stdout}"
@@ -4949,6 +4963,42 @@ mod serial_host {
             String::from_utf8_lossy(&guest.stderr)
         );
         assert_eq!(guest.status.code(), Some(0));
+    }
+
+    /// #3585: a topology above the CPL0 image's per-CPU capacity is shown at
+    /// the cap. `CARRICK_EXPOSED_CPUS=12` stands for a 12-CPU host: the
+    /// guest's affinity and online count both answer 8, the carrier's
+    /// capacity, and the run completes.
+    #[test]
+    fn mounted_static_x86_cpu_topology_above_capacity_is_capped() {
+        if skip_without_kvm() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("cpu-topology-capped");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/x86_cpu_topology.c");
+        x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+        let cap = carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::MAX_CPUS;
+        let (guest, _) = run_mounted_binary_on(
+            &elf,
+            "cpu-topology-capped",
+            false,
+            &empty_image_archive(),
+            None,
+            Duration::from_secs(5),
+            &[],
+            Some(cap + 4),
+        );
+        let stdout = String::from_utf8_lossy(&guest.stdout).into_owned();
+        for row in ["sched_getaffinity", "nprocessors_onln"] {
+            assert!(
+                stdout.contains(&format!("{row} {cap}\n")),
+                "{row} must answer the cap {cap}; stdout: {stdout}; stderr: {}",
+                String::from_utf8_lossy(&guest.stderr)
+            );
+        }
+        assert_eq!(guest.status.code(), Some(0), "stdout: {stdout}");
     }
 
     #[test]
