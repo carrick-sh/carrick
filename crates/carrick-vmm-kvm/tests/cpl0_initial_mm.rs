@@ -10331,3 +10331,200 @@ read_only_alias_kvm_witness!(
     production_caught_sigsegv_unmapped_high_page_reports_maperr_and_resumes,
     "private-unmapped-maperr-resume"
 );
+
+/// #3079 (B) x86 CPL0 production-entry witness: a sibling thread edits the
+/// parent MM (`mprotect` widening an unpopulated page plus `getrandom`
+/// claiming a transfer sequence) while the parent's fork is stopped at its
+/// `FORK_STOCK_PORT` loan doorbell on KVM. The loaned fork rebases in place
+/// under the held parent editor and settles on the real host stock with
+/// 1 loan, 1 reserve, 1 commit, 0 aborts, and a live child that inherits
+/// the rebased protection and passes COW.
+#[test]
+fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
+    use carrick_guest_mem::GuestMemory;
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+    use carrick_vmm_kvm::cpl0_boot::PhysicalProcessExit;
+
+    let elf = native_exit_fixture("native_fork_rebase_during_loan.S");
+    let (parts, root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let cpu1 = carrick_guest_arch::CpuId::new(1);
+    let mut parent = factory.claim(0).expect("root executor");
+    let mut peer = factory.claim(1).expect("peer executor");
+    let task = root.binding().task();
+    parent.cpu_mut().load(root).expect("load root");
+
+    // 1. Root maps its pages, clones the sibling, and pauses at marker 1 so
+    //    we can pin the sibling to CPU 1 before fork(2) begins.
+    run_to_marker(&mut parent, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, cpu1)
+        .expect("pin sibling to CPU 1");
+
+    // 2. Drive the parent's fork(2) through its FORK_STOCK_PORT doorbells up
+    //    to marker 2. Right after servicing the first Loan doorbell, run the
+    //    sibling on CPU 1 to edit the parent MM (mprotect + getrandom transfer
+    //    sequence) and raw-exit before CPU 0 resumes into prepare/publish.
+    let mut loans = 0u64;
+    let mut reserves = 0u64;
+    let mut commits = 0u64;
+    let mut aborts = 0u64;
+    let mut sibling_ran = false;
+    let mut forked_pid = None;
+    for _ in 0..256 {
+        let exit = parent.fixture_run_loaded(task).expect("parent fork").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_el1_abi::FORK_STOCK_PORT =>
+            {
+                let before = factory.fork_stock_counters().expect("counters before");
+                let before_reserves = before.residency.map_or(0, |r| r.checks);
+                let outcome = parent
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("fork stock doorbell");
+                assert!(outcome.is_none(), "parent exited during fork: {outcome:?}");
+                let after = factory.fork_stock_counters().expect("counters after");
+                let after_reserves = after.residency.map_or(0, |r| r.checks);
+                if after.loans == before.loans + 1 {
+                    loans += 1;
+                    if !sibling_ran {
+                        sibling_ran = true;
+                        run_until_idle_within(
+                            256,
+                            &factory,
+                            cpu1,
+                            || {
+                                let peer_exit = peer
+                                    .fixture_run_idle_peer()
+                                    .expect("sibling parent-MM edit");
+                                if matches!(peer_exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                                    assert!(
+                                        peer.service_idle_peer_doorbell(&peer_exit, |_, _| {})
+                                            .expect("sibling doorbell")
+                                            .is_none(),
+                                        "sibling must raw-exit without exiting the process"
+                                    );
+                                }
+                                peer_exit
+                            },
+                            || false,
+                        );
+                    }
+                } else if after_reserves == before_reserves + 1 {
+                    reserves += 1;
+                } else if reserves > commits {
+                    commits += 1;
+                } else {
+                    aborts += 1;
+                }
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                let outcome = parent
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("parent doorbell");
+                assert!(outcome.is_none(), "unexpected parent exit: {outcome:?}");
+            }
+            CarrierRunExit::SyscallTrap => {
+                let ((bytes, child_pid), token) = parent
+                    .capture_forward(task, |venue, frame| {
+                        assert_eq!(frame.rax, 1, "only marker 2 may forward");
+                        assert_eq!((frame.rdi, frame.rdx), (1, 1));
+                        Ok((
+                            venue.read_bytes_raw(frame.rsi, 1).expect("marker 2"),
+                            frame.r12 as i32,
+                        ))
+                    })
+                    .expect("marker 2 forward");
+                assert_eq!(bytes, [2], "expected marker 2 after fork");
+                assert!(
+                    child_pid > sibling_tid.raw() as i32,
+                    "fork must return a live child PID > sibling_tid; got {child_pid}"
+                );
+                parent
+                    .complete_forward(task, token, 1)
+                    .expect("complete marker 2");
+                forked_pid = Some(child_pid);
+                break;
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected parent exit during fork: {other:?}"),
+        }
+    }
+    assert!(sibling_ran, "sibling must edit parent MM during loan");
+    let child_tid = carrick_el1_abi::El1TaskId::from_linux_tid(
+        forked_pid.expect("parent must complete fork and reach marker 2"),
+    );
+
+    // 3. Pin the newborn child to CPU 1 and run it to completion: it verifies
+    //    the sibling's completion flag, exercises COW, writes to the page
+    //    widened from PROT_READ to RW during the loan, and exits 19.
+    factory
+        .fixture_pin_native_thread(child_tid, cpu1)
+        .expect("pin child to CPU 1");
+    run_until_idle_within(
+        512,
+        &factory,
+        cpu1,
+        || {
+            let child_exit = peer.fixture_run_idle_peer().expect("child progress");
+            if matches!(child_exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                assert!(
+                    peer.service_idle_peer_doorbell(&child_exit, |_, _| {})
+                        .expect("child doorbell")
+                        .is_none()
+                );
+            }
+            child_exit
+        },
+        || false,
+    );
+
+    // 4. Parent reaps the child (status 19), checks its COW byte, and exits 7.
+    let mut parent_exit = None;
+    for _ in 0..256 {
+        let exit = parent.fixture_run_loaded(task).expect("parent wait").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                if let Some(done) = parent
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("parent exit doorbell")
+                {
+                    parent_exit = Some(done);
+                    break;
+                }
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected parent exit after fork: {other:?}"),
+        }
+    }
+    assert_eq!(
+        parent_exit,
+        Some(PhysicalProcessExit::Exited(
+            carrick_sched_core::process::TerminationStatus::exited(7)
+        )),
+        "parent must reap live child (exit 19) and exit 7; got {parent_exit:?}"
+    );
+
+    // 5. Assert the rebased fork settled on its single loan: 1 loan, 1 reserve,
+    //    1 commit, 0 aborts (on origin/main without (B), the sibling edit
+    //    triggers ParentChanged, aborting the first loan and taking 2 loans).
+    assert_eq!(
+        (loans, reserves, commits, aborts),
+        (1, 1, 1, 0),
+        "parent MM edit during FORK_STOCK_PORT loan must rebase in place with \
+         (loans, reserves, commits, aborts) == (1, 1, 1, 0), got \
+         ({loans}, {reserves}, {commits}, {aborts})"
+    );
+    let stock = factory.fork_stock_counters().expect("final fork stock");
+    assert_eq!(stock.loans, 1);
+    assert_eq!(stock.capacity_refusals, 0);
+    assert_eq!(stock.invalid_refusals, 0);
+    assert_eq!(stock.stale_refusals, 0);
+    assert!(
+        factory
+            .fork_admission_refusal()
+            .expect("fork admission refusal")
+            .is_none()
+    );
+}
