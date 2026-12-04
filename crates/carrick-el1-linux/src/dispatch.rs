@@ -105,13 +105,6 @@ pub trait GuestDispatchFrame: SyscallFrame {
     fn stage_ring_record(&mut self, _record: alloc::boxed::Box<[u8]>) {
         crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
     }
-    /// Whether this call has already staged a ring record for the carrier to
-    /// publish on `Forward` (e.g. a readiness set's `ReadinessSetCtl`). A
-    /// staged call MUST return `Forward` to the venue and never fall through
-    /// to a second poll/readiness route while its operation token is retained.
-    fn has_staged_ring_record(&self) -> bool {
-        false
-    }
     /// The stage just retained names no host request: the call stays with
     /// its ring owner.
     fn staged_for_ring_owner(&self) -> bool {
@@ -278,10 +271,6 @@ impl GuestDispatchFrame for TrapFrame {
     fn stage_ring_record(&mut self, record: alloc::boxed::Box<[u8]>) {
         arm_ring_record::stage(self.slot as usize, record);
     }
-    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-    fn has_staged_ring_record(&self) -> bool {
-        arm_ring_record::has_staged(self.slot as usize)
-    }
     /// A host test stands in for the native venue that publishes the record.
     #[cfg(test)]
     fn accepts_ring_record(&self) -> bool {
@@ -290,10 +279,6 @@ impl GuestDispatchFrame for TrapFrame {
     #[cfg(test)]
     fn stage_ring_record(&mut self, record: alloc::boxed::Box<[u8]>) {
         test_ring_record::stage(record);
-    }
-    #[cfg(test)]
-    fn has_staged_ring_record(&self) -> bool {
-        test_ring_record::has_staged()
     }
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64
@@ -2208,10 +2193,6 @@ pub(crate) mod test_ring_record {
         CELL.with(|cell| matches!(*cell.borrow(), Some(None)))
     }
 
-    pub(super) fn has_staged() -> bool {
-        CELL.with(|cell| matches!(*cell.borrow(), Some(Some(_))))
-    }
-
     pub(super) fn stage(record: Box<[u8]>) {
         CELL.with(|cell| {
             let mut cell = cell.borrow_mut();
@@ -2303,12 +2284,6 @@ mod arm_ring_record {
     }
 
     /// Stage the ring's record for this slot's open exception.
-    pub(super) fn has_staged(slot: usize) -> bool {
-        CELLS
-            .get(slot)
-            .is_some_and(|cell| !cell.load(Ordering::Acquire).is_null())
-    }
-
     pub(super) fn stage(slot: usize, record: Record) {
         let Some(cell) = CELLS.get(slot) else {
             broken();
@@ -7328,14 +7303,11 @@ impl<
         if !matches!(zone_wait, PollAnswer::Done(FamilyCompletion::Forward)) {
             return zone_wait;
         }
-        if self.frame.has_staged_ring_record()
-            || carrick_personality_linux::dispatch::select_ordinal(self.frame.canonical_ordinal())
-        {
-            // Either readiness_set staged a ReadinessSetCtl record for the
-            // carrier (with its PollWait/SelectWait token retained on the task
-            // record), or this is select/pselect6 which has no second route:
-            // return Forward so the venue publishes the staged record and never
-            // falls through to HostReadinessCrossing with an orphaned token.
+        if carrick_personality_linux::dispatch::select_ordinal(self.frame.canonical_ordinal()) {
+            // A set of host-backed descriptions is the host-readiness
+            // venue's, staged ahead of any route as ppoll's is (#1906). A
+            // set it does not stage is a counted ENOSYS there
+            // (`HostFileCall::unstaged_for`): this caller has no host route.
             return PollAnswer::Done(FamilyCompletion::Forward);
         }
         let Some(task) = current_tasks.get(self.frame.task_index()) else {

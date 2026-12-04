@@ -619,7 +619,6 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
                 .zone()
                 .slot(sched.slot())
                 .current()
-                .or_else(|| sched.zone().slot(sched.slot()).host_record())
                 .and_then(|id| sched.zone().record(id).handback());
             if native_signals {
                 let interrupted = reason == Some(carrick_sched_core::Handback::Signal)
@@ -1211,7 +1210,6 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                 .zone()
                 .slot(sched.slot())
                 .current()
-                .or_else(|| sched.zone().slot(sched.slot()).host_record())
                 .and_then(|id| sched.zone().record(id).handback());
             if reason == Some(carrick_sched_core::Handback::Signal) && user.interrupt_pending_wait()
             {
@@ -3135,7 +3133,6 @@ fn retain_native_operation<E: IpcExecution>(sched: &E, token: IpcOpToken) {
         .zone()
         .slot(sched.slot())
         .current()
-        .or_else(|| sched.zone().slot(sched.slot()).host_record())
         .unwrap_or_else(|| {
             crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
         });
