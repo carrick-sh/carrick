@@ -374,6 +374,10 @@ pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
     waiter_resume_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     before_enrol_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    before_claim_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    claim_conflict_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
@@ -620,6 +624,10 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
             waiter_resume_hold: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_enrol_hold: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_claim_hold: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            claim_conflict_hold: parking_lot::Mutex::new(None),
             brand: core::marker::PhantomData,
         }
     }
@@ -1609,11 +1617,22 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
                     }
                     LiveDestroyEntry::RetryRelease(generation) => {
                         expected = Some(generation);
+                        #[cfg(test)]
+                        let before_claim = { ledger.before_claim_hold.lock().as_ref().cloned() };
+                        #[cfg(test)]
+                        if let Some(hold) = before_claim {
+                            hold.wait();
+                        }
                         let owner = match ledger.claim_release(generation) {
                             Err(CarrierVmCustodyError::DestroyInFlight) => {
                                 // Re-probe the exact generation under the state
                                 // lock. Waiting on the phase alone could enrol
                                 // on a successor's release after this one ends.
+                                #[cfg(test)]
+                                if let Some(hold) = ledger.claim_conflict_hold.lock().take() {
+                                    hold.wait();
+                                    hold.wait();
+                                }
                                 continue;
                             }
                             Err(
