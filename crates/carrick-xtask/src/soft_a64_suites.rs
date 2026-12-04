@@ -37,10 +37,24 @@ pub const SHARD_JOB_LIMIT_S: u64 = 180 * 60;
 /// runner setup, rootfs unpack, and runtime variance (#3602).
 pub const SHARD_TARGET_DURATION_S: u64 = 120 * 60;
 
-/// Stated soft AArch64 interpreter slowdown factor relative to native Docker
-/// linux/arm64 oracle elapsed times (`oracle-cache.timings.jsonl`), used to
-/// estimate expected shard wall time during shard-count planning (#3602).
-pub const SOFT_A64_DURATION_SCALE: u64 = 60;
+/// Per-shard fixed job setup overhead (seconds): checkout, prep artifact
+/// download, and rootfs unpack, calibrated from run `47301409812` (observed
+/// 24–42 s across all 12 CPython shards; median 30 s) (#3602).
+pub const SHARD_SETUP_S: u64 = 30;
+
+/// Per-row fixed soft-a64 startup overhead (seconds), fitted via OLS on the
+/// 222 non-hung CPython rows of run `47301409812` (`carrick_s = 228.35 +
+/// 0.45 * oracle_s`; all non-hung rows crashed during startup/early execution
+/// at 175–324 s, so per-row startup dominated shard wall time) (#3602).
+pub const ROW_SETUP_S: u64 = 228;
+
+/// Soft AArch64 per-oracle-second slope fitted from the 222 non-hung rows of
+/// run `47301409812` (OLS slope `0.45`, rounded up to integer `1`). With
+/// `SHARD_SETUP_S = 30` and `ROW_SETUP_S = 228`, the 12-shard CPython plan
+/// predicts `10,827 s` vs observed `10,814 s` max job wall time (+0.1%) and
+/// `9,666 s` max completed shard (+12.0%) — within 20% of observed. Re-fit
+/// once soft-a64 rows complete past startup (#3602).
+pub const SOFT_A64_DURATION_SCALE: u64 = 1;
 
 /// Upper bound on automatic shard fan-out to stay within hosted runner limits.
 pub const MAX_AUTO_SHARDS: usize = 24;
@@ -243,6 +257,8 @@ pub struct SuitePlan {
     pub filtered: bool,
     pub shard_count: usize,
     pub shards: Vec<usize>,
+    pub shard_setup_s: u64,
+    pub row_setup_s: u64,
     pub soft_duration_scale: u64,
     pub expected_max_shard_s: u64,
     pub image_tag: String,
@@ -295,9 +311,10 @@ fn load_timings(path: &Path) -> Result<BTreeMap<String, u64>, SoftA64SuitesError
     Ok(timings)
 }
 
-/// Longest-first partition max shard oracle load (ms), matching
-/// `carrick-conformance/src/shard.rs::partition`.
-fn max_shard_oracle_ms(
+/// Predicted longest-shard duration (seconds) under the longest-first partition
+/// matching `carrick-conformance/src/shard.rs::partition`:
+/// `SHARD_SETUP_S + row_count * ROW_SETUP_S + ceil(oracle_ms * scale / 1000)`.
+fn max_shard_duration_s(
     names: &[String],
     timings: &BTreeMap<String, u64>,
     shard_count: usize,
@@ -311,7 +328,9 @@ fn max_shard_oracle_ms(
     };
     let mut order = names.to_vec();
     order.sort_by(|a, b| cost(b).cmp(&cost(a)).then_with(|| a.cmp(b)));
-    let mut loads = vec![0_u64; shard_count.max(1)];
+    let k = shard_count.max(1);
+    let mut loads = vec![0_u64; k];
+    let mut counts = vec![0_u64; k];
     for name in order {
         let idx = loads
             .iter()
@@ -319,45 +338,52 @@ fn max_shard_oracle_ms(
             .min_by_key(|(i, load)| (**load, *i))
             .map_or(0, |(i, _)| i);
         loads[idx] = loads[idx].saturating_add(cost(&name));
+        counts[idx] = counts[idx].saturating_add(1);
     }
-    loads.into_iter().max().unwrap_or(0)
+    loads
+        .into_iter()
+        .zip(counts)
+        .map(|(oracle_ms, row_count)| {
+            let scaled_oracle_s = oracle_ms
+                .saturating_mul(SOFT_A64_DURATION_SCALE)
+                .saturating_add(999)
+                .saturating_div(1_000);
+            SHARD_SETUP_S
+                .saturating_add(row_count.saturating_mul(ROW_SETUP_S))
+                .saturating_add(scaled_oracle_s)
+        })
+        .max()
+        .unwrap_or(SHARD_SETUP_S)
 }
 
-fn scaled_shard_duration_s(oracle_ms: u64, scale: u64) -> u64 {
-    oracle_ms
-        .saturating_mul(scale)
-        .saturating_add(999)
-        .saturating_div(1_000)
-}
-
-/// Choose the smallest shard count in `min_shards..=max_shards` whose expected
-/// longest-shard duration (oracle elapsed * `SOFT_A64_DURATION_SCALE`) fits
-/// within [`SHARD_TARGET_DURATION_S`], stopping early if adding shards can no
-/// longer reduce the dominant row's load.
+/// Choose the smallest shard count in `min_shards..=max_shards` whose predicted
+/// longest-shard duration fits within [`SHARD_TARGET_DURATION_S`]. If no shard
+/// count up to `max_shards` fits, return the smallest shard count achieving the
+/// minimum predicted duration.
 fn plan_shard_count(
     selected_rows: &[String],
     timings: &BTreeMap<String, u64>,
     min_shards: usize,
     max_shards: usize,
 ) -> (usize, u64) {
-    let mut best_k = min_shards.max(1);
-    let mut best_oracle_ms = max_shard_oracle_ms(selected_rows, timings, best_k);
-    while best_k < max_shards
-        && scaled_shard_duration_s(best_oracle_ms, SOFT_A64_DURATION_SCALE)
-            > SHARD_TARGET_DURATION_S
-    {
-        let next_k = best_k + 1;
-        let next_oracle_ms = max_shard_oracle_ms(selected_rows, timings, next_k);
-        if next_oracle_ms >= best_oracle_ms {
-            break;
-        }
-        best_k = next_k;
-        best_oracle_ms = next_oracle_ms;
+    let start_k = min_shards.max(1);
+    let end_k = max_shards.max(start_k);
+    let mut best_k = start_k;
+    let mut best_dur = max_shard_duration_s(selected_rows, timings, start_k);
+    if best_dur <= SHARD_TARGET_DURATION_S {
+        return (best_k, best_dur);
     }
-    (
-        best_k,
-        scaled_shard_duration_s(best_oracle_ms, SOFT_A64_DURATION_SCALE),
-    )
+    for k in (start_k + 1)..=end_k {
+        let dur = max_shard_duration_s(selected_rows, timings, k);
+        if dur < best_dur {
+            best_k = k;
+            best_dur = dur;
+        }
+        if dur <= SHARD_TARGET_DURATION_S {
+            return (k, dur);
+        }
+    }
+    (best_k, best_dur)
 }
 
 pub fn build_plan(
@@ -427,11 +453,8 @@ pub fn build_plan(
         }
         Some(n) => {
             let count = n.min(row_count).max(1);
-            let oracle_ms = max_shard_oracle_ms(&selected_rows, &timings, count);
-            (
-                count,
-                scaled_shard_duration_s(oracle_ms, SOFT_A64_DURATION_SCALE),
-            )
+            let dur = max_shard_duration_s(&selected_rows, &timings, count);
+            (count, dur)
         }
         None => {
             let min_shards = if filtered { 1 } else { suite.default_shards() }
@@ -450,6 +473,8 @@ pub fn build_plan(
         filtered,
         shard_count,
         shards,
+        shard_setup_s: SHARD_SETUP_S,
+        row_setup_s: ROW_SETUP_S,
         soft_duration_scale: SOFT_A64_DURATION_SCALE,
         expected_max_shard_s,
         image_tag: spec.image_tag.to_string(),
@@ -532,6 +557,8 @@ fn run_plan(
             .and_then(|()| writeln!(file, "filtered={}", plan.filtered))
             .and_then(|()| writeln!(file, "shard_count={}", plan.shard_count))
             .and_then(|()| writeln!(file, "shards={shards_json}"))
+            .and_then(|()| writeln!(file, "shard_setup_s={}", plan.shard_setup_s))
+            .and_then(|()| writeln!(file, "row_setup_s={}", plan.row_setup_s))
             .and_then(|()| writeln!(file, "soft_duration_scale={}", plan.soft_duration_scale))
             .and_then(|()| writeln!(file, "expected_max_shard_s={}", plan.expected_max_shard_s))
             .and_then(|()| writeln!(file, "image_tag={}", plan.image_tag))
@@ -641,6 +668,8 @@ struct ConformanceRow {
     #[serde(default)]
     perf: Option<ConformancePerf>,
     #[serde(default)]
+    new_diffs: Vec<String>,
+    #[serde(default)]
     carrick_run_id: String,
 }
 
@@ -657,6 +686,7 @@ pub struct RenderedSummary {
     pub timeout: usize,
     pub capped: usize,
     pub not_run: usize,
+    pub shard_crash: usize,
     pub skip: usize,
     pub completed_paired_rows: usize,
     pub completed_guest_ms: u64,
@@ -666,6 +696,7 @@ pub struct RenderedSummary {
     pub timed_out_rows: Vec<String>,
     pub capped_rows: Vec<String>,
     pub not_run_rows: Vec<String>,
+    pub shard_crash_rows: Vec<String>,
 }
 
 pub struct RenderedArtifacts {
@@ -702,6 +733,7 @@ pub fn render_from_jsonl(
     let mut timeout = 0usize;
     let mut capped = 0usize;
     let mut not_run = 0usize;
+    let mut shard_crash = 0usize;
     let mut skip = 0usize;
     let mut completed_paired_rows = 0usize;
     let mut completed_guest_ms = 0u64;
@@ -710,6 +742,7 @@ pub fn render_from_jsonl(
     let mut timed_out_rows = Vec::new();
     let mut capped_rows = Vec::new();
     let mut not_run_rows = Vec::new();
+    let mut shard_crash_rows = Vec::new();
 
     let mut tsv = String::from(
         "suite\trun_id\tguest_outcome\tcomparison\tguest_ms\tdocker_ms\tcompleted_ratio\tguest_pass_fail_skip\tdocker_pass_fail_skip\n",
@@ -718,22 +751,38 @@ pub fn render_from_jsonl(
 
     for row in &rows {
         let is_not_run = row.verdict == "not_run";
+        let is_shard_crash = row.verdict == "shard_crash";
         let is_capped = row.verdict == "capped";
         let is_timeout = !is_not_run
+            && !is_shard_crash
             && !is_capped
             && (row.carrick.result == "truncated"
                 || row.verdict == "timeout"
                 || row.verdict == "hung");
         let is_all_skipped = !is_not_run
+            && !is_shard_crash
             && !is_capped
             && row.carrick.result == "success"
             && row.carrick.totals.passed == 0
             && row.carrick.totals.failed == 0
             && row.carrick.totals.skipped > 0;
 
+        let shard_crash_label = if is_shard_crash {
+            row.new_diffs
+                .iter()
+                .find(|d| d.starts_with("shard crash"))
+                .map(String::as_str)
+                .unwrap_or("shard crash")
+        } else {
+            ""
+        };
+
         if is_not_run {
             not_run += 1;
             not_run_rows.push(row.name.clone());
+        } else if is_shard_crash {
+            shard_crash += 1;
+            shard_crash_rows.push(format!("{} ({shard_crash_label})", row.name));
         } else if is_capped {
             capped += 1;
             capped_rows.push(row.name.clone());
@@ -754,6 +803,7 @@ pub fn render_from_jsonl(
             && !is_timeout
             && !is_capped
             && !is_not_run
+            && !is_shard_crash
         {
             let ratio = row
                 .perf
@@ -787,6 +837,8 @@ pub fn render_from_jsonl(
             .unwrap_or_else(|| "—".into());
         let (guest_outcome, guest_pfs, docker_pfs) = if is_not_run {
             ("not run (job limit)", "—".to_string(), "—".to_string())
+        } else if is_shard_crash {
+            (shard_crash_label, "—".to_string(), "—".to_string())
         } else {
             let outcome = if is_capped {
                 "capped"
@@ -841,7 +893,10 @@ pub fn render_from_jsonl(
         );
     }
 
-    let rows_with_verdict = rows.len().saturating_sub(not_run);
+    let rows_with_verdict = rows
+        .len()
+        .saturating_sub(not_run)
+        .saturating_sub(shard_crash);
     let total_rows = total_manifest_rows.unwrap_or(rows.len());
     let short_head: String = head.chars().take(10).collect();
     let completed_aggregate_ratio =
@@ -855,15 +910,15 @@ pub fn render_from_jsonl(
     );
     let _ = writeln!(
         markdown,
-        "| Population | Snapshot | Rows with verdict | Pass | Fail/abort | Timeout | Capped | Not run (job limit) | Skip |"
+        "| Population | Snapshot | Rows with verdict | Pass | Fail/abort | Timeout | Capped | Not run (job limit) | Shard crash | Skip |"
     );
     let _ = writeln!(
         markdown,
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     let _ = writeln!(
         markdown,
-        "| {}, soft AArch64 | `{short_head}` | {rows_with_verdict}/{total_rows} | {pass} | {fail_abort} | {timeout} | {capped} | {not_run} | {skip} |\n",
+        "| {}, soft AArch64 | `{short_head}` | {rows_with_verdict}/{total_rows} | {pass} | {fail_abort} | {timeout} | {capped} | {not_run} | {shard_crash} | {skip} |\n",
         suite.display_name(),
     );
     let _ = writeln!(markdown, "- **HEAD**: `{head}`");
@@ -903,6 +958,14 @@ pub fn render_from_jsonl(
             not_run_rows.join(", ")
         );
     }
+    if !shard_crash_rows.is_empty() {
+        let _ = writeln!(
+            markdown,
+            "- **Shard crash ({})**: {}",
+            shard_crash_rows.len(),
+            shard_crash_rows.join(", ")
+        );
+    }
     if !pathological_rows.is_empty() {
         let _ = writeln!(
             markdown,
@@ -934,6 +997,7 @@ pub fn render_from_jsonl(
         timeout,
         capped,
         not_run,
+        shard_crash,
         skip,
         completed_paired_rows,
         completed_guest_ms,
@@ -943,6 +1007,7 @@ pub fn render_from_jsonl(
         timed_out_rows,
         capped_rows,
         not_run_rows,
+        shard_crash_rows,
     };
 
     Ok(RenderedArtifacts {
@@ -1027,7 +1092,11 @@ mod tests {
         let cpy = build_plan(&manifest, &timings, LanguageSuite::Cpython, "", None)
             .expect("cpython plan");
         assert_eq!(cpy.total_manifest_rows, 438);
-        assert_eq!(cpy.shard_count, DEFAULT_CPYTHON_SHARDS);
+        assert!(
+            cpy.shard_count > DEFAULT_CPYTHON_SHARDS && cpy.shard_count <= MAX_AUTO_SHARDS,
+            "calibrated model must raise CPython shards above 12 (got {})",
+            cpy.shard_count
+        );
         assert_eq!(cpy.registry_port, 5050);
         assert!(cpy.expected_max_shard_s <= SHARD_TARGET_DURATION_S);
 
@@ -1058,15 +1127,15 @@ mod tests {
             );
         }
 
-        // Synthetic heavy timings: 10 rows of 30s oracle each => 300s * 60x = 18000s (300m).
-        // With target 7200s (120m), 1 shard (300m) and 2 shards (150m) exceed target;
-        // planner must raise to 3 shards (120m <= target).
-        let rows: Vec<String> = (0..10).map(|i| format!("row-{i:02}")).collect();
+        // Synthetic heavy timings: 60 rows of 10s oracle each => per-row cost
+        // 228 + 10 = 238s, total ~14,310s (238.5m) on 1 shard, ~7,170s (119.5m)
+        // on 2 shards <= 7,200s target.
+        let rows: Vec<String> = (0..60).map(|i| format!("row-{i:02}")).collect();
         let synthetic_timings: BTreeMap<String, u64> =
-            rows.iter().map(|r| (r.clone(), 30_000)).collect();
+            rows.iter().map(|r| (r.clone(), 10_000)).collect();
         let (shards, expected_s) = plan_shard_count(&rows, &synthetic_timings, 1, MAX_AUTO_SHARDS);
-        assert_eq!(shards, 3);
-        assert_eq!(expected_s, 7_200);
+        assert_eq!(shards, 2);
+        assert_eq!(expected_s, SHARD_SETUP_S + 30 * (ROW_SETUP_S + 10));
     }
 
     #[test]
@@ -1169,6 +1238,7 @@ mod tests {
         assert_eq!(rendered.summary.timeout, 1);
         assert_eq!(rendered.summary.capped, 1);
         assert_eq!(rendered.summary.not_run, 1);
+        assert_eq!(rendered.summary.shard_crash, 0);
         assert_eq!(rendered.summary.skip, 1);
         assert_eq!(
             rendered.summary.pathological_rows,
@@ -1178,9 +1248,9 @@ mod tests {
         assert_eq!(rendered.summary.capped_rows, vec!["go-slow-capped"]);
         assert_eq!(rendered.summary.not_run_rows, vec!["go-unreached"]);
         assert!(
-            rendered
-                .markdown
-                .contains("| Go, soft AArch64 | `ec709f4092` | 5/194 | 1 | 1 | 1 | 1 | 1 | 1 |")
+            rendered.markdown.contains(
+                "| Go, soft AArch64 | `ec709f4092` | 5/194 | 1 | 1 | 1 | 1 | 1 | 0 | 1 |"
+            )
         );
         assert!(rendered.markdown.contains(
             "| go-archive_tar | sb-1-c00 | success | incomplete | 8000 | 400 | 20.00x | 98/0/0 | 98/0/0 |"
@@ -1223,5 +1293,74 @@ mod tests {
             parsed["localhost:5050/cpython-test@sha256:abcd"]["root"],
             extracted.to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn plan_predicted_max_matches_run_47301409812_observed_within_20_percent() {
+        let manifest = repo_manifest();
+        let timings = repo_timings();
+        let plan = build_plan(&manifest, &timings, LanguageSuite::Cpython, "", Some(12))
+            .expect("cpython 12-shard plan");
+        let observed_max_s: f64 = 10_814.0;
+        let observed_completed_max_s: f64 = 9_666.0;
+        let pred_s = plan.expected_max_shard_s as f64;
+        let rel_err_max = (pred_s - observed_max_s).abs() / observed_max_s;
+        let rel_err_completed =
+            (pred_s - observed_completed_max_s).abs() / observed_completed_max_s;
+        assert!(
+            rel_err_max <= 0.20,
+            "predicted max shard {pred_s:.0}s must be within 20% of observed max {observed_max_s:.0}s (err {:.1}%)",
+            rel_err_max * 100.0
+        );
+        assert!(
+            rel_err_completed <= 0.20,
+            "predicted max shard {pred_s:.0}s must be within 20% of observed completed max {observed_completed_max_s:.0}s (err {:.1}%)",
+            rel_err_completed * 100.0
+        );
+    }
+
+    #[test]
+    fn render_table_reports_shard_crash_distinct_from_not_run_and_names_shard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jsonl = dir.path().join("merged.jsonl");
+        let lines = [
+            serde_json::json!({
+                "name": "cpython-crashed-row",
+                "verdict": "shard_crash",
+                "carrick": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "new_diffs": ["shard crash (shard 3/12)"],
+                "carrick_run_id": ""
+            }),
+            serde_json::json!({
+                "name": "cpython-cancelled-row",
+                "verdict": "not_run",
+                "carrick": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "new_diffs": ["not run (job limit)"],
+                "carrick_run_id": ""
+            }),
+        ];
+        let body: String = lines
+            .iter()
+            .map(|v| format!("{}\n", serde_json::to_string(v).expect("json")))
+            .collect();
+        std::fs::write(&jsonl, body).expect("write jsonl");
+
+        let rendered = render_from_jsonl(
+            &jsonl,
+            LanguageSuite::Cpython,
+            "ec709f40921b1f0d82e385dad195d121dcf53793",
+            "deadbeef",
+            "localhost:5050/cpython-test@sha256:0000",
+            Some(2),
+        )
+        .expect("render");
+
+        assert_eq!(rendered.summary.rows_with_verdict, 0);
+        assert_eq!(rendered.summary.fail_abort, 0);
+        assert_eq!(rendered.summary.not_run, 1);
+        assert!(rendered.markdown.contains("shard crash (shard 3/12)"));
+        assert!(rendered.markdown.contains("Shard crash"));
     }
 }

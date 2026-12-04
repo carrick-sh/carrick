@@ -501,6 +501,8 @@ exit 0
         .args([
             "--lane",
             "soft-a64",
+            "--local-timeout-scale",
+            "2.0",
             "--tier",
             "full",
             "--runs",
@@ -551,14 +553,63 @@ exit 0
         shard1.with_extension("header.json").exists(),
         "shard header must be written before Phase 1"
     );
+    assert!(
+        !shard1.with_extension("sentinel.json").exists(),
+        "killed shard must not write a terminal sentinel"
+    );
 
-    // Soft-a64 `--merge-shards` accepts partial shards automatically (the exact
-    // invocation used by `.github/workflows/soft-a64-suites.yml`), keeping
-    // completed rows and reporting every unreached row as `not_run`
-    // ("not run (job limit)"), including rows from missing shard 2.
-    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+    // Strict `--merge-shards` (without `--allow-partial-shards`) must reject
+    // partial soft-a64 shards (automatic soft-a64 partial merge is removed).
+    let strict = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
         .current_dir(&repo_root)
         .arg("--merge-shards")
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert!(
+        !strict.status.success(),
+        "strict --merge-shards must reject partial soft-a64 shards without --allow-partial-shards"
+    );
+
+    // Partial merge WITHOUT `--cancelled-shard` classifies unreached rows as
+    // `shard_crash` naming the shard (never `not_run`).
+    let crashed = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(1));
+    let crashed_obs: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let crashed_c = crashed_obs
+        .iter()
+        .find(|r| r["name"] == "fixture-c")
+        .expect("fixture-c");
+    assert_eq!(crashed_c["verdict"], "shard_crash", "{crashed_c}");
+    assert_eq!(
+        crashed_c["new_diffs"],
+        serde_json::json!(["shard crash (shard 1/2)"]),
+        "{crashed_c}"
+    );
+
+    // Partial merge WITH `--cancelled-shard 1,2` classifies unreached rows from
+    // sentinel-less cancelled shards as `not_run` ("not run (job limit)").
+    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--allow-partial-shards",
+            "--cancelled-shard",
+            "1,2",
+            "--merge-shards",
+        ])
         .arg(&shard1)
         .arg("--jsonl")
         .arg(&merged)
@@ -629,6 +680,8 @@ exit 0
             .args([
                 "--lane",
                 "soft-a64",
+                "--local-timeout-scale",
+                "2.0",
                 "--tier",
                 "full",
                 "--runs",
@@ -703,6 +756,7 @@ exit 0
             .args([
                 "--lane",
                 "soft-a64",
+                "--allow-unscaled-soft-timeout",
                 "--tier",
                 "full",
                 "--runs",
@@ -747,6 +801,16 @@ exit 0
         assert_eq!(hung["verdict"], "hung", "{hung}");
         assert_eq!(hung["gating"], true, "{hung}");
         assert_eq!(hung["deadline"]["origin"], "declared", "{hung}");
+
+        // Clean completion must write the terminal sentinel with rows_complete = true.
+        let sentinel_bytes = fs::read(results.with_extension("sentinel.json"))
+            .expect("clean shard completion must write sentinel.json");
+        let sentinel: Value = serde_json::from_slice(&sentinel_bytes).unwrap();
+        assert_eq!(sentinel["shard_index"], 1);
+        assert_eq!(sentinel["rows_assigned"], 2);
+        assert_eq!(sentinel["rows_completed"], 2);
+        assert_eq!(sentinel["rows_complete"], true);
+        assert_eq!(sentinel["exit_status"], 1);
     }
 }
 
@@ -898,6 +962,10 @@ exit 0
         shard1.with_extension("header.json").exists(),
         "shard header must be written before Phase 1"
     );
+    assert!(
+        !shard1.with_extension("sentinel.json").exists(),
+        "killed shard must not write a terminal sentinel"
+    );
 
     let strict = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
         .current_dir(&repo_root)
@@ -912,9 +980,53 @@ exit 0
         "strict --merge-shards must reject partial shards"
     );
 
-    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+    // Partial merge WITHOUT `--cancelled-shard` classifies missing rows as
+    // `shard_crash` naming the shard (never `not_run`).
+    let crashed = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
         .current_dir(&repo_root)
         .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(1));
+    let crashed_obs: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let row_c = crashed_obs
+        .iter()
+        .find(|r| r["name"] == "fixture-c")
+        .expect("fixture-c");
+    assert_eq!(row_c["verdict"], "shard_crash", "{row_c}");
+    assert_eq!(
+        row_c["new_diffs"],
+        serde_json::json!(["shard crash (shard 1/2)"]),
+        "{row_c}"
+    );
+    let row_b = crashed_obs
+        .iter()
+        .find(|r| r["name"] == "fixture-b")
+        .expect("fixture-b");
+    assert_eq!(row_b["verdict"], "shard_crash", "{row_b}");
+    assert_eq!(
+        row_b["new_diffs"],
+        serde_json::json!(["shard crash (shard 2/2)"]),
+        "{row_b}"
+    );
+
+    // Partial merge WITH `--cancelled-shard 1,2` classifies missing rows from
+    // sentinel-less cancelled shards as `not_run` ("not run (job limit)").
+    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--allow-partial-shards",
+            "--cancelled-shard",
+            "1,2",
+            "--merge-shards",
+        ])
         .arg(&shard1)
         .arg("--jsonl")
         .arg(&merged)
@@ -1080,5 +1192,135 @@ exit 0
         assert_eq!(hung["verdict"], "hung", "{hung}");
         assert_eq!(hung["gating"], true, "{hung}");
         assert_eq!(hung["deadline"]["origin"], "declared", "{hung}");
+
+        // Clean completion must write the terminal sentinel with rows_complete = true.
+        let sentinel_bytes = fs::read(results.with_extension("sentinel.json"))
+            .expect("clean shard completion must write sentinel.json");
+        let sentinel: Value = serde_json::from_slice(&sentinel_bytes).unwrap();
+        assert_eq!(sentinel["shard_index"], 1);
+        assert_eq!(sentinel["rows_assigned"], 2);
+        assert_eq!(sentinel["rows_completed"], 2);
+        assert_eq!(sentinel["rows_complete"], true);
+        assert_eq!(sentinel["exit_status"], 1);
     }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm: run with --ignored on a KVM host"]
+fn suiteboard_forced_panic_writes_no_sentinel_and_reports_shard_crash() {
+    assert!(
+        std::path::Path::new("/dev/kvm").exists(),
+        "suiteboard live fixture requires /dev/kvm: run it on a KVM host, never skip silently"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+printf 'TAP version 13\n1..1\nok 1 - passes\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"x86_64","complete":true,"rows":[]}}' >&2
+exit 0
+"#;
+    let (fake_bin, manifest, cache) = write_kvm_fixture_env(
+        dir.path(),
+        script,
+        &[("fixture-a", 300), ("fixture-b", 300)],
+    );
+    let shard1 = dir.path().join("shard-1.jsonl");
+    let merged = dir.path().join("merged.jsonl");
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .env("CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS", "1")
+        .args([
+            "--lane",
+            "kvm-local",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--shard",
+            "1/1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+        ])
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&shard1)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "forced panic must exit non-zero: {stderr}"
+    );
+    assert!(
+        stderr.contains("CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS=1"),
+        "expected forced panic message in stderr: {stderr}"
+    );
+    assert!(
+        !shard1.with_extension("sentinel.json").exists(),
+        "panicked shard must not write a terminal sentinel"
+    );
+
+    // Partial merge without `--cancelled-shard` reports row 1 as `match` and
+    // unreached row 2 as `shard_crash` naming shard 1/1.
+    let merged_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    assert_eq!(merged_out.status.code(), Some(1));
+    let observations: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(observations.len(), 2);
+    let a = observations
+        .iter()
+        .find(|r| r["name"] == "fixture-a")
+        .expect("fixture-a");
+    let b = observations
+        .iter()
+        .find(|r| r["name"] == "fixture-b")
+        .expect("fixture-b");
+    assert_eq!(a["verdict"], "match", "{a}");
+    assert_eq!(b["verdict"], "shard_crash", "{b}");
+    assert_eq!(b["gating"], true, "{b}");
+    assert_eq!(
+        b["new_diffs"],
+        serde_json::json!(["shard crash (shard 1/1)"]),
+        "{b}"
+    );
+}
+
+#[test]
+fn soft_a64_cli_refuses_timeout_scale_one_without_explicit_opt_in() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .env_remove("CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE")
+        .args(["--lane", "soft-a64", "--tier", "full"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "soft-a64 without --local-timeout-scale must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("refuses") && stderr.contains("soft-a64"),
+        "expected soft-a64 timeout scale refusal in stderr: {stderr}"
+    );
 }

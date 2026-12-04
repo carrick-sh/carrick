@@ -94,7 +94,7 @@ pub fn render(reports: &[SuiteReport]) -> String {
 /// Display order for the per-ecosystem verdict counts. `headline` FILTERS over
 /// this array, so a verdict missing from it vanishes from the counts without any
 /// error — `every_verdict_appears_in_the_headline_order` is the tripwire.
-const HEADLINE_ORDER: [Verdict; 12] = [
+const HEADLINE_ORDER: [Verdict; 13] = [
     Verdict::Match,
     Verdict::Incomplete,
     Verdict::Diff,
@@ -106,6 +106,7 @@ const HEADLINE_ORDER: [Verdict; 12] = [
     Verdict::BudgetKill,
     Verdict::Capped,
     Verdict::NotRun,
+    Verdict::ShardCrash,
     Verdict::OracleFail,
 ];
 
@@ -150,6 +151,7 @@ mod tests {
             Verdict::BudgetKill,
             Verdict::Capped,
             Verdict::NotRun,
+            Verdict::ShardCrash,
             Verdict::OracleFail,
         ];
         for verdict in all {
@@ -165,6 +167,7 @@ mod tests {
                 | Verdict::BudgetKill
                 | Verdict::Capped
                 | Verdict::NotRun
+                | Verdict::ShardCrash
                 | Verdict::OracleFail => {}
             }
             assert!(

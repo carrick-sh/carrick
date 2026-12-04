@@ -90,16 +90,16 @@ struct Args {
     /// 1.0, which makes the gate flaky.
     #[arg(long, default_value_t = 2.0)]
     lima_timeout_scale: f64,
-    /// Timeout multiplier for direct local x86_64 lanes (`kvm-local`,
-    /// `bhyve-local`, `nvmm-local`). Defaults to 1.0: on same-host x86_64,
-    /// Carrick should be close to Docker; a timeout is a bug signal, not
-    /// expected nested overhead.
-    #[arg(
-        long,
-        default_value_t = 1.0,
-        env = "CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE"
-    )]
-    local_timeout_scale: f64,
+    /// Timeout multiplier for direct local lanes (`kvm-local`, `bhyve-local`,
+    /// `nvmm-local`, `soft-a64`). Defaults to 1.0 on native hardware lanes;
+    /// `soft-a64` refuses to run at 1.0 unless `--allow-unscaled-soft-timeout`
+    /// is passed explicitly.
+    #[arg(long, env = "CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE")]
+    local_timeout_scale: Option<f64>,
+    /// Explicitly allow `--lane soft-a64` to run at timeout scale 1.0 (without
+    /// this flag, `soft-a64` requires `--local-timeout-scale` > 1.0).
+    #[arg(long)]
+    allow_unscaled_soft_timeout: bool,
     /// Fast wall-clock budget for each Carrick run. A cached Docker duration
     /// may raise this to 2x oracle + 2s so intentionally slow Linux cases stay
     /// measurable. Docker keys and declared suite budgets are unchanged.
@@ -214,10 +214,18 @@ struct Args {
     #[arg(long, num_args = 1..)]
     merge_shards: Vec<PathBuf>,
     /// Accept partial or missing shard files in `--merge-shards`, emitting
-    /// `not_run` ("not run (job limit)") records for every assigned row a
-    /// cancelled shard never reached instead of failing the merge.
+    /// `not_run` ("not run (job limit)") only for shards with no terminal
+    /// sentinel that are listed in `--cancelled-shard`, and `shard_crash`
+    /// (gating, naming the shard) for every other missing row.
     #[arg(long)]
     allow_partial_shards: bool,
+    /// 1-based shard index reported as `cancelled` by the CI runner (repeatable
+    /// or comma-separated; requires `--merge-shards --allow-partial-shards`).
+    /// Missing rows from a shard without a sentinel are classified as
+    /// `not_run` ("not run (job limit)") ONLY for shards listed here; all other
+    /// missing rows become `shard_crash`.
+    #[arg(long = "cancelled-shard", value_delimiter = ',')]
+    cancelled_shards: Vec<usize>,
     /// Ignore the oracle cache: re-run docker for every selected suite and
     /// overwrite their cached results (use after rebuilding an image's contents).
     #[arg(long)]
@@ -453,15 +461,24 @@ fn run() -> anyhow::Result<ExitCode> {
     if args.allow_partial_shards && args.merge_shards.is_empty() {
         anyhow::bail!("--allow-partial-shards requires --merge-shards");
     }
+    if !args.cancelled_shards.is_empty() {
+        anyhow::ensure!(
+            !args.merge_shards.is_empty() && args.allow_partial_shards,
+            "--cancelled-shard requires --merge-shards --allow-partial-shards"
+        );
+        for &idx in &args.cancelled_shards {
+            anyhow::ensure!(idx >= 1, "--cancelled-shard expects 1-based index (got 0)");
+        }
+    }
     if !args.merge_shards.is_empty() {
         anyhow::ensure!(
             args.shard.is_none(),
             "--merge-shards conflicts with --shard"
         );
-        let allow_partial =
-            args.allow_partial_shards || shard::is_soft_a64_shard_set(&args.merge_shards);
-        let mut reports: Vec<SuiteReport> = if allow_partial {
-            let partial = shard::merge_partial(&args.merge_shards)?;
+        let mut reports: Vec<SuiteReport> = if args.allow_partial_shards {
+            let cancelled: std::collections::BTreeSet<usize> =
+                args.cancelled_shards.iter().copied().collect();
+            let partial = shard::merge_partial(&args.merge_shards, &cancelled)?;
             let mut completed: Vec<SuiteReport> = partial
                 .rows
                 .into_iter()
@@ -495,6 +512,37 @@ fn run() -> anyhow::Result<ExitCode> {
                     deadline: None,
                     confirmation: None,
                     new_diffs: vec!["not run (job limit)".to_string()],
+                    known_diffs: Vec::new(),
+                    carrick_run_id: String::new(),
+                    docker_run_id: String::new(),
+                    carrick_argv: Vec::new(),
+                    docker_argv: Vec::new(),
+                    pairs: std::collections::BTreeMap::new(),
+                });
+            }
+            for missing in partial.shard_crashes {
+                completed.push(SuiteReport {
+                    name: missing.name,
+                    ecosystem: ecosystem.clone(),
+                    tier: tier.clone(),
+                    verdict: Verdict::ShardCrash,
+                    gating: true,
+                    carrick: SideSummary {
+                        result: parsers::SuiteOutcome::None,
+                        totals: parsers::Totals::default(),
+                    },
+                    docker: SideSummary {
+                        result: parsers::SuiteOutcome::None,
+                        totals: parsers::Totals::default(),
+                    },
+                    perf: None,
+                    timeout_kind: None,
+                    deadline: None,
+                    confirmation: None,
+                    new_diffs: vec![format!(
+                        "shard crash (shard {}/{})",
+                        missing.shard_index, missing.shard_count
+                    )],
                     known_diffs: Vec::new(),
                     carrick_run_id: String::new(),
                     docker_run_id: String::new(),
@@ -537,12 +585,19 @@ fn run() -> anyhow::Result<ExitCode> {
             args.lima_timeout_scale
         );
     }
-    if !args.local_timeout_scale.is_finite() || args.local_timeout_scale < 1.0 {
-        anyhow::bail!(
-            "--local-timeout-scale must be finite and >= 1.0 (got {})",
-            args.local_timeout_scale
-        );
-    }
+    let runs_carrick = !args.oracle_fill
+        && !args.dry_run
+        && !args.render_matrix
+        && !args.check_matrix
+        && !args.generate_suites
+        && args.seed_oracle.is_none()
+        && args.bless_from.is_none();
+    let local_timeout_scale = resolve_local_timeout_scale(
+        &args.lane,
+        args.local_timeout_scale,
+        args.allow_unscaled_soft_timeout,
+        runs_carrick,
+    )?;
 
     // WHERE the carrick side runs, built from the CLI args. `hvf` (the default)
     // runs the local signed binary with its own default backend and nothing
@@ -552,7 +607,7 @@ fn run() -> anyhow::Result<ExitCode> {
         &args.lima_vm,
         &args.lima_gateway,
         args.lima_timeout_scale,
-        args.local_timeout_scale,
+        local_timeout_scale,
     )
     .map_err(|error| anyhow::anyhow!(error))?;
     args.oracle
@@ -1149,6 +1204,12 @@ fn run() -> anyhow::Result<ExitCode> {
         "phase 1/4: {n} carrick runs (workers={workers}, cpython-workers={cpython_workers}, fast-timeout={}s; cached slow rows get 2x oracle + 2s; hard-cap={:?})",
         effective_fast_timeout_s, timeout_cap_s
     );
+    let panic_after_rows: Option<usize> =
+        std::env::var("CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&k| k > 0);
+    let streamed_count = AtomicUsize::new(0);
     let all_indices: Vec<usize> = (0..n).collect();
     let run_suite = |i: usize| {
         let s = &selected[i];
@@ -1212,6 +1273,19 @@ fn run() -> anyhow::Result<ExitCode> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(rep);
+            let done = streamed_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(limit) = panic_after_rows
+                && done >= limit
+            {
+                // Explicit opt-in diagnostic fault-injection hook for
+                // known-answer `shard_crash` testing (#3602 / #3607).
+                #[allow(clippy::panic)]
+                {
+                    panic!(
+                        "CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS={limit} triggered after streaming {done} row(s)"
+                    );
+                }
+            }
         }
         out
     };
@@ -1235,6 +1309,18 @@ fn run() -> anyhow::Result<ExitCode> {
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         write_reports(&args.results_path(), &reports)?;
+        if let Some(spec) = shard_spec {
+            shard::write_sentinel(
+                &args.results_path(),
+                &shard::ShardSentinel {
+                    shard_index: spec.index,
+                    rows_assigned: n,
+                    rows_completed: reports.len(),
+                    rows_complete: reports.len() == n,
+                    exit_status: 1,
+                },
+            )?;
+        }
         print_summary(&reports);
         eprintln!(
             "\nFAIL-FAST: {} cached-oracle gating verdict(s) exceeded max {} \
@@ -1621,6 +1707,22 @@ fn run() -> anyhow::Result<ExitCode> {
     write_reports(&args.results_path(), &reports)?;
     print_summary(&reports);
 
+    let write_shard_sentinel = |exit_status: i32| -> anyhow::Result<()> {
+        if let Some(spec) = shard_spec {
+            shard::write_sentinel(
+                &args.results_path(),
+                &shard::ShardSentinel {
+                    shard_index: spec.index,
+                    rows_assigned: n,
+                    rows_completed: reports.len(),
+                    rows_complete: reports.len() == n,
+                    exit_status,
+                },
+            )?;
+        }
+        Ok(())
+    };
+
     if let Some(identity) = board_identity {
         identity.verify(&args.carrick_bin)?;
         let unstable = suiteboard::write_receipt(
@@ -1631,7 +1733,9 @@ fn run() -> anyhow::Result<ExitCode> {
             identity,
             &reports,
         )?;
-        return Ok(if unstable || reports.iter().any(|report| report.gating) {
+        let failed = unstable || reports.iter().any(|report| report.gating);
+        write_shard_sentinel(if failed { 1 } else { 0 })?;
+        return Ok(if failed {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
@@ -1642,10 +1746,12 @@ fn run() -> anyhow::Result<ExitCode> {
         match validate_closure_reports(&selected, &reports) {
             Ok(()) => {
                 eprintln!("\nOK: closure has complete MATCH coverage");
+                write_shard_sentinel(0)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Err(error) => {
                 eprintln!("\nFAIL: closure is incomplete: {error:#}");
+                write_shard_sentinel(1)?;
                 return Ok(ExitCode::from(1));
             }
         }
@@ -1659,9 +1765,11 @@ fn run() -> anyhow::Result<ExitCode> {
 
     if gating > 0 {
         eprintln!("\nFAIL: {gating} gating verdict(s) (REGRESSION / unexcused CRASH or TIMEOUT)");
+        write_shard_sentinel(1)?;
         Ok(ExitCode::from(1))
     } else {
         eprintln!("\nOK: no regressions");
+        write_shard_sentinel(0)?;
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -2248,6 +2356,7 @@ fn bless_blocks(target: BlessTarget, verdict: Verdict) -> bool {
         | Verdict::BudgetKill
         | Verdict::Capped
         | Verdict::NotRun
+        | Verdict::ShardCrash
         | Verdict::CarrickCrash => true,
         Verdict::OracleFail => matches!(target, BlessTarget::SharedBaseline),
         Verdict::Match | Verdict::Diff | Verdict::Regression | Verdict::New => false,
@@ -2930,17 +3039,58 @@ fn read_reports(path: &Path) -> anyhow::Result<Vec<SuiteReport>> {
     Ok(v)
 }
 
-fn write_reports(path: &Path, reports: &[SuiteReport]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?; // nosemgrep
+/// Resolve `--local-timeout-scale` for the selected lane.
+///
+/// Native hardware lanes (`kvm-local`, `bhyve-local`, `nvmm-local`) default to
+/// `1.0`. The soft-CPU interpreter lane (`soft-a64`) refuses to run Carrick at
+/// scale `1.0` unless `--allow-unscaled-soft-timeout` is passed explicitly, so
+/// CI workflows cannot silently run soft-a64 with unscaled native budgets.
+fn resolve_local_timeout_scale(
+    lane_name: &str,
+    scale_arg: Option<f64>,
+    allow_unscaled_soft: bool,
+    runs_carrick: bool,
+) -> anyhow::Result<f64> {
+    let is_soft = lane_name == "soft-a64";
+    if is_soft && runs_carrick {
+        match scale_arg {
+            None => {
+                if allow_unscaled_soft {
+                    return Ok(1.0);
+                }
+                anyhow::bail!(
+                    "--lane soft-a64 refuses default timeout scale 1.0: pass --local-timeout-scale <N> (> 1.0) \
+                     or CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE, or pass --allow-unscaled-soft-timeout to explicitly run at 1.0"
+                );
+            }
+            Some(scale) => {
+                if !scale.is_finite() || scale < 1.0 {
+                    anyhow::bail!("--local-timeout-scale must be finite and >= 1.0 (got {scale})");
+                }
+                if scale <= 1.0 && !allow_unscaled_soft {
+                    anyhow::bail!(
+                        "--lane soft-a64 refuses timeout scale 1.0 without --allow-unscaled-soft-timeout \
+                         (pass --local-timeout-scale > 1.0)"
+                    );
+                }
+                return Ok(scale);
+            }
+        }
     }
+    let scale = scale_arg.unwrap_or(1.0);
+    if !scale.is_finite() || scale < 1.0 {
+        anyhow::bail!("--local-timeout-scale must be finite and >= 1.0 (got {scale})");
+    }
+    Ok(scale)
+}
+
+fn write_reports(path: &Path, reports: &[SuiteReport]) -> anyhow::Result<()> {
     let mut s = String::new();
     for r in reports {
         s.push_str(&serde_json::to_string(r)?);
         s.push('\n');
     }
-    std::fs::write(path, s)?; // nosemgrep
-    Ok(())
+    shard::write_bytes_atomic(path, s.as_bytes())
 }
 
 fn write_baseline_reports(path: &Path, reports: &[SuiteReport]) -> anyhow::Result<()> {
@@ -4396,5 +4546,87 @@ mod tests {
             workdir: None,
             entrypoint: None,
         }
+    }
+
+    #[test]
+    fn soft_a64_refuses_timeout_scale_one_unless_explicitly_allowed() {
+        // Default (None) on soft-a64 when running Carrick must be refused.
+        let err = resolve_local_timeout_scale("soft-a64", None, false, true)
+            .expect_err("soft-a64 without scale must fail");
+        assert!(err.to_string().contains("refuses"));
+
+        // Explicit 1.0 on soft-a64 without opt-in flag must also be refused.
+        let err = resolve_local_timeout_scale("soft-a64", Some(1.0), false, true)
+            .expect_err("soft-a64 at scale 1.0 must fail without opt-in");
+        assert!(err.to_string().contains("refuses"));
+
+        // Explicit opt-in allows 1.0 (both with None and with Some(1.0)).
+        assert_eq!(
+            resolve_local_timeout_scale("soft-a64", None, true, true).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            resolve_local_timeout_scale("soft-a64", Some(1.0), true, true).unwrap(),
+            1.0
+        );
+
+        // Scaled soft-a64 (> 1.0) succeeds without opt-in.
+        assert_eq!(
+            resolve_local_timeout_scale("soft-a64", Some(2.0), false, true).unwrap(),
+            2.0
+        );
+
+        // Non-Carrick modes (e.g. --oracle-fill, --dry-run) do not refuse soft-a64.
+        assert_eq!(
+            resolve_local_timeout_scale("soft-a64", None, false, false).unwrap(),
+            1.0
+        );
+
+        // Hardware lanes still default to 1.0.
+        assert_eq!(
+            resolve_local_timeout_scale("kvm-local", None, false, true).unwrap(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn write_reports_uses_atomic_rename_leaving_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shard-1.jsonl");
+        let report = SuiteReport {
+            name: "s1".into(),
+            ecosystem: "cpython".into(),
+            tier: "full".into(),
+            verdict: Verdict::Match,
+            gating: false,
+            carrick: SideSummary {
+                result: parsers::SuiteOutcome::Success,
+                totals: parsers::Totals::default(),
+            },
+            docker: SideSummary {
+                result: parsers::SuiteOutcome::Success,
+                totals: parsers::Totals::default(),
+            },
+            perf: None,
+            timeout_kind: None,
+            deadline: None,
+            confirmation: None,
+            new_diffs: Vec::new(),
+            known_diffs: Vec::new(),
+            carrick_run_id: String::new(),
+            docker_run_id: String::new(),
+            carrick_argv: Vec::new(),
+            docker_argv: Vec::new(),
+            pairs: std::collections::BTreeMap::new(),
+        };
+        write_reports(&path, std::slice::from_ref(&report)).unwrap();
+        let read_back = read_reports(&path).unwrap();
+        assert_eq!(read_back.len(), 1);
+        assert_eq!(read_back[0].name, "s1");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("shard-1.jsonl")]);
     }
 }

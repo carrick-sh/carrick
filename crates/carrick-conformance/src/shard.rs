@@ -164,59 +164,127 @@ pub fn header_path(results: &Path) -> PathBuf {
     results.with_extension("header.json")
 }
 
-pub fn write_header(results: &Path, header: &ShardHeader) -> anyhow::Result<()> {
-    if let Some(parent) = results.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Terminal completion record written by a shard after its final `write_reports`
+/// succeeds. Its absence distinguishes an abnormal stop (job-limit kill or
+/// crash/panic) from a clean completion.
+#[derive(
+    ::core::clone::Clone,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+    ::serde::Serialize,
+    ::serde::Deserialize,
+)]
+pub struct ShardSentinel {
+    pub shard_index: usize,
+    pub rows_assigned: usize,
+    pub rows_completed: usize,
+    pub rows_complete: bool,
+    pub exit_status: i32,
+}
+
+pub fn sentinel_path(results: &Path) -> PathBuf {
+    results.with_extension("sentinel.json")
+}
+
+/// Atomically write `bytes` to `path` via a sibling temporary file + `rename`
+/// so a kill mid-write never truncates or corrupts an existing file.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?; // nosemgrep
     }
-    std::fs::write(header_path(results), serde_json::to_vec_pretty(header)?)?;
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?; // nosemgrep
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp); // nosemgrep
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp); // nosemgrep
+        return Err(err.into());
+    }
     Ok(())
+}
+
+pub fn write_header(results: &Path, header: &ShardHeader) -> anyhow::Result<()> {
+    write_bytes_atomic(&header_path(results), &serde_json::to_vec_pretty(header)?)
+}
+
+pub fn write_sentinel(results: &Path, sentinel: &ShardSentinel) -> anyhow::Result<()> {
+    write_bytes_atomic(
+        &sentinel_path(results),
+        &serde_json::to_vec_pretty(sentinel)?,
+    )
+}
+
+#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
+pub struct MissingShardRow {
+    pub name: String,
+    pub shard_index: usize,
+    pub shard_count: usize,
 }
 
 #[derive(Debug)]
 pub struct PartialMerge {
     pub rows: Vec<serde_json::Value>,
-    /// Assigned cases from any shard (partial or missing) that produced no
-    /// completed row before the shard stopped, sorted by case name.
+    /// Assigned cases from a shard whose terminal sentinel is absent AND which
+    /// GitHub reported as `cancelled` (job limit), sorted by case name.
     pub not_run: Vec<String>,
+    /// Assigned cases missing for any other reason (crashed/panicked shard,
+    /// uncancelled missing shard, incomplete sentinel, or corrupt sentinel),
+    /// sorted by case name.
+    pub shard_crashes: Vec<MissingShardRow>,
 }
 
 pub fn merge(paths: &[PathBuf]) -> anyhow::Result<Vec<serde_json::Value>> {
-    let merged = merge_impl(paths, false)?;
+    let empty = BTreeSet::new();
+    let merged = merge_impl(paths, false, &empty)?;
     Ok(merged.rows)
 }
 
-/// Returns true when the first shard's `.header.json` identifies a `soft-a64`
-/// run. Soft AArch64 language-suite shards run under a fixed CI job limit and
-/// stream rows as they finish, so `--merge-shards` accepts partial shard files
-/// and reports unreached rows as `not_run` ("not run (job limit)") without
-/// requiring a workflow flag change.
-pub fn is_soft_a64_shard_set(paths: &[PathBuf]) -> bool {
-    let Some(first) = paths.first() else {
-        return false;
-    };
-    let Ok(bytes) = std::fs::read(header_path(first)) else {
-        return false;
-    };
-    let Ok(header) = serde_json::from_slice::<ShardHeader>(&bytes) else {
-        return false;
-    };
-    header.identity.lane == "soft-a64"
-}
-
-/// Merge shard files while tolerating shards cancelled mid-run (partial JSONL
-/// or missing shard files). Still enforces full run-identity compatibility,
+/// Merge shard files while tolerating partial or missing shards (opt-in via
+/// `--allow-partial-shards`). Still enforces full run-identity compatibility,
 /// unique shard indices, valid per-shard assignments, and no duplicate cases.
-/// Every assigned case without a completed row is returned in `not_run` so
-/// callers report it explicitly as "not run (job limit)" rather than dropping
-/// it.
-pub fn merge_partial(paths: &[PathBuf]) -> anyhow::Result<PartialMerge> {
-    merge_impl(paths, true)
+///
+/// Missing assigned rows are classified as:
+/// - `not_run` ("not run (job limit)") **only** when the shard has NO terminal
+///   sentinel AND its 1-based shard index is in `cancelled_shards`;
+/// - `shard_crashes` ("shard crash", naming the shard) for every other missing
+///   row (harness panic, OOM, runner loss, uncancelled missing shard, or a
+///   shard whose sentinel recorded `rows_complete: false` or was still missing
+///   rows).
+pub fn merge_partial(
+    paths: &[PathBuf],
+    cancelled_shards: &BTreeSet<usize>,
+) -> anyhow::Result<PartialMerge> {
+    merge_impl(paths, true, cancelled_shards)
 }
 
-fn merge_impl(paths: &[PathBuf], allow_partial: bool) -> anyhow::Result<PartialMerge> {
+fn merge_impl(
+    paths: &[PathBuf],
+    allow_partial: bool,
+    cancelled_shards: &BTreeSet<usize>,
+) -> anyhow::Result<PartialMerge> {
     anyhow::ensure!(!paths.is_empty(), "--merge-shards requires input files");
     let mut common: Option<ShardHeader> = None;
     let mut seen_indices = BTreeSet::new();
+    let mut shards_with_sentinel = BTreeSet::new();
     let mut rows = BTreeMap::new();
     for path in paths {
         let header: ShardHeader = serde_json::from_slice(&std::fs::read(header_path(path))?)?;
@@ -243,6 +311,22 @@ fn merge_impl(paths: &[PathBuf], allow_partial: bool) -> anyhow::Result<PartialM
             seen_indices.insert(header.shard_index),
             "duplicate shard index"
         );
+        let spath = sentinel_path(path);
+        if spath.exists() {
+            // Any present sentinel file (even with rows_complete == false or
+            // corrupt contents) means the shard did NOT die silently at the job
+            // limit without a sentinel, so missing rows are shard_crash.
+            if let Ok(bytes) = std::fs::read(&spath)
+                && let Ok(sentinel) = serde_json::from_slice::<ShardSentinel>(&bytes)
+            {
+                anyhow::ensure!(
+                    sentinel.shard_index == header.shard_index,
+                    "mismatched shard sentinel index in {}",
+                    spath.display()
+                );
+            }
+            shards_with_sentinel.insert(header.shard_index);
+        }
         let expected: BTreeSet<_> = header.assignments[header.shard_index - 1]
             .iter()
             .cloned()
@@ -261,7 +345,7 @@ fn merge_impl(paths: &[PathBuf], allow_partial: bool) -> anyhow::Result<PartialM
                 Err(_) if allow_partial && !ends_with_newline && idx == last_idx => {
                     // Process was killed mid-write on the final unterminated
                     // line; drop only that truncated fragment so the missing
-                    // row is recorded in `not_run`.
+                    // row is accounted for below.
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -291,18 +375,33 @@ fn merge_impl(paths: &[PathBuf], allow_partial: bool) -> anyhow::Result<PartialM
             "missing shard files"
         );
     }
-    let not_run: Vec<String> = first
-        .assignments
-        .iter()
-        .flatten()
-        .filter(|name| !rows.contains_key(name.as_str()))
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let shard_count = first.assignments.len();
+    let mut not_run = Vec::new();
+    let mut shard_crashes = Vec::new();
+    for (idx0, assigned) in first.assignments.iter().enumerate() {
+        let shard_index = idx0 + 1;
+        let sentinel_absent = !shards_with_sentinel.contains(&shard_index);
+        let is_cancelled_job_limit = sentinel_absent && cancelled_shards.contains(&shard_index);
+        for name in assigned {
+            if !rows.contains_key(name.as_str()) {
+                if is_cancelled_job_limit {
+                    not_run.push(name.clone());
+                } else {
+                    shard_crashes.push(MissingShardRow {
+                        name: name.clone(),
+                        shard_index,
+                        shard_count,
+                    });
+                }
+            }
+        }
+    }
+    not_run.sort();
+    shard_crashes.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(PartialMerge {
         rows: rows.into_values().collect(),
         not_run,
+        shard_crashes,
     })
 }
 
@@ -468,12 +567,16 @@ mod tests {
         )
         .unwrap();
 
-        // Shard 1 completed "a" and was killed mid-write on "b" (no trailing newline).
+        // Shard 1 completed "a" and was killed mid-write on "b" (no trailing newline),
+        // with NO sentinel.
         std::fs::write(&shard1, "{\"name\":\"a\"}\n{\"name\":\"b").unwrap();
-        // Shard 2 was killed before writing any row (empty file).
+        // Shard 2 was killed before writing any row (empty file), with NO sentinel.
         std::fs::write(&shard2, "").unwrap();
 
-        let partial = merge_partial(&[shard1.clone(), shard2.clone()]).unwrap();
+        // When BOTH shards are reported cancelled and neither has a sentinel,
+        // every missing row is `not_run` ("not run (job limit)"), zero shard_crashes.
+        let both_cancelled = BTreeSet::from([1usize, 2usize]);
+        let partial = merge_partial(&[shard1.clone(), shard2.clone()], &both_cancelled).unwrap();
         let got_names: Vec<_> = partial
             .rows
             .iter()
@@ -481,17 +584,97 @@ mod tests {
             .collect();
         assert_eq!(got_names, vec!["a"]);
         assert_eq!(partial.not_run, vec!["b", "c", "d"]);
+        assert!(partial.shard_crashes.is_empty());
 
-        // Missing shard-2 file altogether still accounts for all assigned rows.
-        let missing_shard = merge_partial(std::slice::from_ref(&shard1)).unwrap();
-        assert_eq!(missing_shard.rows.len(), 1);
-        assert_eq!(missing_shard.not_run, vec!["b", "c", "d"]);
+        // When ONLY shard 1 was cancelled and shard 2 crashed (not in cancelled_shards),
+        // shard 1's missing row ("b") is `not_run` and shard 2's missing rows ("c", "d")
+        // are `shard_crashes` naming shard 2/2.
+        let only_shard1_cancelled = BTreeSet::from([1usize]);
+        let mixed =
+            merge_partial(&[shard1.clone(), shard2.clone()], &only_shard1_cancelled).unwrap();
+        assert_eq!(mixed.not_run, vec!["b"]);
+        assert_eq!(
+            mixed.shard_crashes,
+            vec![
+                MissingShardRow {
+                    name: "c".into(),
+                    shard_index: 2,
+                    shard_count: 2,
+                },
+                MissingShardRow {
+                    name: "d".into(),
+                    shard_index: 2,
+                    shard_count: 2,
+                },
+            ]
+        );
+
+        // When NO shard was cancelled, EVERY missing row (even from a missing shard file)
+        // is a `shard_crash` naming its shard — never `not_run`.
+        let none_cancelled = BTreeSet::new();
+        let crashed = merge_partial(std::slice::from_ref(&shard1), &none_cancelled).unwrap();
+        assert_eq!(crashed.rows.len(), 1);
+        assert!(crashed.not_run.is_empty());
+        assert_eq!(
+            crashed.shard_crashes,
+            vec![
+                MissingShardRow {
+                    name: "b".into(),
+                    shard_index: 1,
+                    shard_count: 2,
+                },
+                MissingShardRow {
+                    name: "c".into(),
+                    shard_index: 2,
+                    shard_count: 2,
+                },
+                MissingShardRow {
+                    name: "d".into(),
+                    shard_index: 2,
+                    shard_count: 2,
+                },
+            ]
+        );
+
+        // Missing shard-2 file altogether when shard 2 WAS cancelled still accounts
+        // for its rows as `not_run`.
+        let missing_cancelled =
+            merge_partial(std::slice::from_ref(&shard1), &both_cancelled).unwrap();
+        assert_eq!(missing_cancelled.rows.len(), 1);
+        assert_eq!(missing_cancelled.not_run, vec!["b", "c", "d"]);
+        assert!(missing_cancelled.shard_crashes.is_empty());
+
+        // If a shard wrote a sentinel (even with rows_complete == false) AND is missing
+        // rows, it is `shard_crash` even if `cancelled_shards` lists it — `not_run`
+        // requires the sentinel to be ABSENT.
+        write_sentinel(
+            &shard1,
+            &ShardSentinel {
+                shard_index: 1,
+                rows_assigned: 2,
+                rows_completed: 1,
+                rows_complete: false,
+                exit_status: 1,
+            },
+        )
+        .unwrap();
+        let with_sentinel =
+            merge_partial(&[shard1.clone(), shard2.clone()], &both_cancelled).unwrap();
+        assert_eq!(with_sentinel.not_run, vec!["c", "d"]);
+        assert_eq!(
+            with_sentinel.shard_crashes,
+            vec![MissingShardRow {
+                name: "b".into(),
+                shard_index: 1,
+                shard_count: 2,
+            }]
+        );
 
         // Strict merge still rejects partial shards.
         assert!(merge(&[shard1.clone(), shard2.clone()]).is_err());
 
         // A corrupt newline-terminated line is still rejected even in partial mode.
         std::fs::write(&shard1, "{\"name\":\"a\"}\n{\"name\":\"b\n").unwrap();
-        assert!(merge_partial(&[shard1, shard2]).is_err());
+        assert!(merge_partial(&[shard1, shard2], &both_cancelled).is_err());
     }
 }
