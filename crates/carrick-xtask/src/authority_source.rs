@@ -2953,9 +2953,6 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 .iter()
                 .map(|s| s.ident.unraw().to_string())
                 .collect();
-            if let Some(name) = segments.last() {
-                self.capability_mint(name, path.span());
-            }
             if segments.ends_with(&["PortalOwnerWait".into(), "from_owner".into()]) {
                 self.census.contention_variants.push(ApiSite {
                     file: self.file.clone(),
@@ -3091,6 +3088,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
     }
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if let Some(segment) = path.path.segments.last() {
+            self.capability_mint(&segment.ident.unraw().to_string(), path.span());
+        }
         if path
             .path
             .segments

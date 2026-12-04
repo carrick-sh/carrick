@@ -414,7 +414,8 @@ mod tests {
                 assert!(unsafe {
                     carrier_zone(&access)
                         .expect("zone")
-                        .publish_carrier_capabilities(record)
+                        .carrier_capabilities_slot()
+                        .publish_carrier_capabilities_unchecked(record)
                 });
             }
             access
