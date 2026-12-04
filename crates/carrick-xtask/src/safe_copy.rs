@@ -354,9 +354,8 @@ pub fn repository(
                         // Open without following links and require a real directory;
                         // similarly named files remain unexpected repository data.
                         if (name.starts_with("incoming-") || name.starts_with("tmp_objdir-"))
-                            && crate::prune_fs::open(&file, &entry, false)?
-                                .metadata()?
-                                .is_dir()
+                            && crate::prune_fs::open(&file, &entry, false)
+                                .is_ok_and(|child| child.metadata().is_ok_and(|m| m.is_dir()))
                         {
                             return Err(ScalerError::TransientObjectDirectory(name.to_owned()));
                         }
