@@ -41,7 +41,7 @@ use carrick_vmm_hvf::hvf_aarch64_engine::{
 };
 use carrick_vmm_hvf::trap::{
     HvfTrapEngine, TrapBackend, TrapError, hvf_capabilities, new_hvf_trap_engine,
-    new_hvf_trap_engine_with_cpu_count,
+    new_hvf_trap_engine_with_cpu_count, new_hvf_trap_engine_with_topology,
 };
 use std::process::Command;
 
@@ -137,15 +137,16 @@ fn trap_engine_hvf_bare_image_parks_vcpu_at_entry() {
 #[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
 fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
     in_fresh_process("trap_engine_hvf_policy_cpu_count_is_carrier_fact", || {
-        let policy_count = carrick_hal::carrier::carrier_topology(
+        unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "1") };
+        let topology = carrick_hal::carrier::carrier_topology(
             &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
-        )
-        .cpu_count()
-        .get()
-        .get() as usize;
+        );
+        let policy_count = topology.cpu_count().get().get() as usize;
+        assert_eq!(policy_count, 1);
+        unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         let image = probe_image(GETPID_PROBE_CODE, false);
-        let engine = new_hvf_trap_engine_with_cpu_count(&image, policy_count)
-            .expect("production HVF bring-up with installed guest topology");
+        let engine = new_hvf_trap_engine_with_topology(&image, policy_count, &topology)
+            .expect("production HVF bring-up with retained guest topology");
         let ptr = engine
             .backend()
             .host_ptr(

@@ -686,6 +686,24 @@ impl Cpl0Carrier {
         Self::boot_production_image(frame_inventory, IMAGE, initial_extent_bytes, ipc)
     }
 
+    /// Boot with the topology captured by this carrier's runtime before the
+    /// scheduling policy was installed.
+    pub fn boot_production_with_topology(
+        frame_inventory: Arc<dyn PhysicalFrameInventory>,
+        initial_extent_bytes: usize,
+        ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+        topology: &carrick_hal::carrier::CarrierTopology<KvmX86Carrier>,
+    ) -> Result<Self, TrapError> {
+        const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-x86-cpl0"));
+        Self::boot_production_image_with_topology(
+            frame_inventory,
+            IMAGE,
+            initial_extent_bytes,
+            ipc,
+            Some(*topology),
+        )
+    }
+
     /// Boot a caller-selected build of the production entry. Integration
     /// tests use this to keep instrumentation in a separate image artifact.
     pub fn boot_production_image(
@@ -693,6 +711,22 @@ impl Cpl0Carrier {
         image: &[u8],
         initial_extent_bytes: usize,
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+    ) -> Result<Self, TrapError> {
+        Self::boot_production_image_with_topology(
+            frame_inventory,
+            image,
+            initial_extent_bytes,
+            ipc,
+            None,
+        )
+    }
+
+    fn boot_production_image_with_topology(
+        frame_inventory: Arc<dyn PhysicalFrameInventory>,
+        image: &[u8],
+        initial_extent_bytes: usize,
+        ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+        topology: Option<carrick_hal::carrier::CarrierTopology<KvmX86Carrier>>,
     ) -> Result<Self, TrapError> {
         if initial_extent_bytes == 0
             || initial_extent_bytes > X86_CPL0_INITIAL_EXTENT_MAX_SIZE as usize
@@ -708,6 +742,7 @@ impl Cpl0Carrier {
             Some(initial_extent_bytes),
             false,
             ipc,
+            topology,
         )
     }
 
@@ -1065,6 +1100,7 @@ impl Cpl0Carrier {
             None,
             fixture_image,
             None,
+            None,
         )
     }
 
@@ -1076,6 +1112,7 @@ impl Cpl0Carrier {
         initial_extent_bytes: Option<usize>,
         fixture_image: bool,
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+        topology: Option<carrick_hal::carrier::CarrierTopology<KvmX86Carrier>>,
     ) -> Result<Self, TrapError> {
         let prepared = prepare_boot(
             &*frame_inventory,
@@ -1107,7 +1144,8 @@ impl Cpl0Carrier {
             kernel_pod_storage,
             ..
         } = prepared;
-        let topology = carrick_hal::carrier::carrier_topology(&KvmX86Carrier);
+        let topology =
+            topology.unwrap_or_else(|| carrick_hal::carrier::carrier_topology(&KvmX86Carrier));
         let count = usize::from(topology.cpu_count().get().get());
         let machine =
             CarrierMachine::from_memory(memory, count).map_err(|e| fail(e.to_string()))?;
@@ -3235,6 +3273,7 @@ mod cpl0_layout_tests {
             false,
             Some(0x20_000),
             false,
+            None,
             None,
         );
         assert!(matches!(result, Err(TrapError::ImageAbiMismatch {
