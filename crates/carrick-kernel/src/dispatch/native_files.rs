@@ -3240,12 +3240,42 @@ mod tests {
                 .map_err(|result| result.raw())
         }
 
+        /// [`Self::child_call`] for an x86_64 fork child: the native
+        /// register ABI (`native` is the x86_64 syscall number) is decoded
+        /// by the production x86 entry decoder before staging.
+        fn child_call_x86(
+            &self,
+            authority: &CallerAccess,
+            native: u64,
+            args: [u64; 6],
+            inputs: &[(usize, &[u8])],
+        ) -> i64 {
+            match self.child_served_as(authority, ChildDecode::X86(native), args, inputs) {
+                Ok(ChildServed { record, output, .. }) => {
+                    carrick_personality_linux::native_host_file::completion(&record, output)
+                        .deliver(&mut |_, _| panic!("a mutation has no user output"))
+                        .raw()
+                }
+                Err(result) => result,
+            }
+        }
+
         /// Decode, stage and serve one call through the production venue,
         /// or the result the ring answers without crossing.
         fn child_served(
             &self,
             authority: &CallerAccess,
             ordinal: u64,
+            args: [u64; 6],
+            inputs: &[(usize, &[u8])],
+        ) -> Result<ChildServed, i64> {
+            self.child_served_as(authority, ChildDecode::Canonical(ordinal), args, inputs)
+        }
+
+        fn child_served_as(
+            &self,
+            authority: &CallerAccess,
+            decode: ChildDecode,
             mut args: [u64; 6],
             inputs: &[(usize, &[u8])],
         ) -> Result<ChildServed, i64> {
@@ -3259,6 +3289,14 @@ mod tests {
                 memory.0[start..start + bytes.len()].copy_from_slice(bytes);
                 args[*argument] = memory.0[start..].as_ptr().addr() as u64;
             }
+            let ordinal = match decode {
+                ChildDecode::Canonical(ordinal) => ordinal,
+                ChildDecode::X86(native) => {
+                    let call = carrick_personality_linux::entry::decode_x86_64(native, args, 0);
+                    args = call.args;
+                    call.canonical.0
+                }
+            };
             let Some(call) = HostFileCall::decode(carrick_abi::CanonicalNr::new(ordinal), &args)
             else {
                 return Err(-38);
@@ -3313,6 +3351,14 @@ mod tests {
                 other => panic!("unexpected mutation staging: {other:?}"),
             }
         }
+    }
+
+    /// How a fork child's call reaches staging: already canonical (the ARM
+    /// numbering), or an x86_64 native number through the x86 decoder.
+    #[derive(Clone, Copy)]
+    enum ChildDecode {
+        Canonical(u64),
+        X86(u64),
     }
 
     /// A child's served venue record, before its ring owner completes it.
@@ -3770,8 +3816,16 @@ mod tests {
             // RENAME_NOREPLACE onto a free name, and RENAME_EXCHANGE with a
             // lower directory on either side, are the same refused move.
             assert_eq!(rename(b"/usr/lib", b"/usr/lib2", 1), -18, "{upper:?}");
-            assert_eq!(rename(b"/usr/lib", b"/etc/ld.so.cache", 2), -18, "{upper:?}");
-            assert_eq!(rename(b"/etc/ld.so.cache", b"/usr/lib", 2), -18, "{upper:?}");
+            assert_eq!(
+                rename(b"/usr/lib", b"/etc/ld.so.cache", 2),
+                -18,
+                "{upper:?}"
+            );
+            assert_eq!(
+                rename(b"/etc/ld.so.cache", b"/usr/lib", 2),
+                -18,
+                "{upper:?}"
+            );
             assert_eq!(
                 fixture.venue_contents(&authority, b"/etc/ld.so.cache"),
                 b"cache"
@@ -3784,12 +3838,56 @@ mod tests {
             assert!(created >= 0, "{upper:?}: create upper child: {created}");
             assert_eq!(fixture.venue_write(created, b"upper"), 5);
             assert_eq!(rename(b"/etc", b"/etc.moved", 0), -18, "{upper:?}");
-            assert_eq!(fixture.venue_contents(&authority, b"/etc/upper-child"), b"upper");
+            assert_eq!(
+                fixture.venue_contents(&authority, b"/etc/upper-child"),
+                b"upper"
+            );
             assert_eq!(
                 fixture.venue_contents(&authority, b"/etc/ld.so.cache"),
                 b"cache"
             );
             assert_eq!(fixture.venue_open(&authority, b"/etc.moved", 0, 0), -2);
+        }
+    }
+
+    /// [`native_child_rename_of_lower_directory_answers_exdev_and_keeps_children`]
+    /// for an x86_64 fork child: `rename(2)` (82) and `renameat2(2)` (316)
+    /// decoded by the production x86 entry decoder reach the same shared
+    /// owner and answer the same EXDEV (#3577).
+    #[test]
+    fn native_x86_child_rename_of_lower_directory_answers_exdev_and_keeps_children() {
+        for upper in [Upper::Memory, Upper::Host] {
+            let fixture = mutation_child(upper);
+            let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+            let rename = |old: &[u8], new: &[u8]| {
+                fixture.child_call_x86(&authority, 82, [0; 6], &[(0, old), (1, new)])
+            };
+            let renameat2 = |old: &[u8], new: &[u8], flags: u64| {
+                fixture.child_call_x86(
+                    &authority,
+                    316,
+                    [FDCWD as u64, 0, FDCWD as u64, 0, flags, 0],
+                    &[(1, old), (3, new)],
+                )
+            };
+            assert_eq!(rename(b"/usr/lib", b"/usr/lib.moved"), -18, "{upper:?}");
+            assert_eq!(
+                renameat2(b"/usr/lib", b"/usr/lib.moved", 1),
+                -18,
+                "{upper:?}"
+            );
+            assert_eq!(
+                renameat2(b"/etc/ld.so.cache", b"/usr/lib", 2),
+                -18,
+                "{upper:?}"
+            );
+            assert_eq!(rename(b"/usr/lib", b"/etc/ld.so.cache"), -20, "{upper:?}");
+            assert_eq!(rename(b"/usr/lib", b"/usr/lib"), 0, "{upper:?}");
+            assert_eq!(
+                fixture.venue_contents(&authority, b"/usr/lib/libc.so.6"),
+                b"\x7fELF-libc-bytes"
+            );
+            assert_eq!(fixture.venue_open(&authority, b"/usr/lib.moved", 0, 0), -2);
         }
     }
 
