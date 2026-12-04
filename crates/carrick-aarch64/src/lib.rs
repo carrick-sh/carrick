@@ -59,7 +59,7 @@ pub use engine::{
 };
 pub use stage1_authority::{ShareState, Stage1Authority, Stage1Editor, Stage1ImagePool};
 pub use vmm::{
-    AARCH64_DEFAULT_IMPLEMENTED_POLICIES, Aarch64Exit, Aarch64Vcpu, Aarch64VcpuSnapshot,
-    Aarch64Vmm, ForkRamStrategy, OwedStage1Maintenance, Stage1Maintenance,
-    admit_carrier_capabilities, el1_carrier_capabilities, stamp_el1_carrier_capabilities,
+    AARCH64_DEFAULT_PROFILE, Aarch64Exit, Aarch64Vcpu, Aarch64VcpuSnapshot, Aarch64Vmm,
+    ForkRamStrategy, OwedStage1Maintenance, Stage1Maintenance, admit_carrier_capabilities,
+    el1_carrier_capabilities, stamp_el1_carrier_capabilities,
 };

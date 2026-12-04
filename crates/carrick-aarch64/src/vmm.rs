@@ -81,7 +81,7 @@ pub use carrick_hal::ForkRamStrategy;
 /// Shared by HVF, KVM ARM, and the soft AArch64 carrier so every ARM backend
 /// enforces the same once-only, conflict-refusing protocol.
 ///
-/// The stamp is admitted against `V::IMPLEMENTED_POLICIES` first: a record
+/// The stamp is admitted against `V::PROFILE` first: a record
 /// that advertises a policy the backend does not implement never boots.
 pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
     zone: &carrick_el1_abi::ZoneTables,
@@ -101,7 +101,7 @@ pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
 }
 
 /// Build backend `V`'s carrier record from its facts and
-/// `V::IMPLEMENTED_POLICIES`: the policy rows a backend stamps are the
+/// `V::PROFILE`: the policy rows a backend stamps are the
 /// constant its code branches on, never a second list.
 pub const fn el1_carrier_capabilities<V: Aarch64Vmm>(
     executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors,
@@ -114,7 +114,7 @@ pub const fn el1_carrier_capabilities<V: Aarch64Vmm>(
         cpu_count,
         vcpu_budget,
         counter_frequency,
-        V::IMPLEMENTED_POLICIES,
+        V::PROFILE.policies,
     )
 }
 
@@ -122,7 +122,7 @@ pub const fn el1_carrier_capabilities<V: Aarch64Vmm>(
 pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), TrapError> {
-    capabilities.admit(V::IMPLEMENTED_POLICIES).map_err(|row| {
+    capabilities.admit(V::PROFILE.policies).map_err(|row| {
         TrapError::Hypervisor(format!(
             "carrier capabilities advertise {row:?} beyond the backend's implementation"
         ))
@@ -134,22 +134,24 @@ pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
 /// [`Aarch64Vmm::prepare_exec_address_space`] refuses exact exec
 /// replacement, [`Aarch64Vmm::frame_cow_authority`] supplies no guest COW
 /// grant and [`Aarch64Vmm::private_file_view_granule`] no owner grant.
-pub const AARCH64_DEFAULT_IMPLEMENTED_POLICIES:
-    carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+pub const AARCH64_DEFAULT_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
         CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
-        SignalDelivery, TimerDelivery,
+        SignalDelivery, ThreadExecutors, TimerDelivery,
     };
-    ImplementedPolicies {
-        process_fork: ProcessFork::Refused,
-        exec_venue: ExecVenue::Refused,
-        signal_delivery: SignalDelivery::DefaultActionOnly,
-        timer_delivery: TimerDelivery::Refused,
-        job_control: JobControl::Refused,
-        cow_supply: CowSupply::HostOnly,
-        private_file_venue: PrivateFileVenue::HostEager,
-        // The ARM EL1 venue settles owed work only by re-entering the
-        // original call (`Forward`); it has no continuation boundary.
+    carrick_hal::carrier::CarrierProfile {
+        executors: ThreadExecutors::RootOnly,
+        policies: ImplementedPolicies {
+            process_fork: ProcessFork::Refused,
+            exec_venue: ExecVenue::Refused,
+            signal_delivery: SignalDelivery::DefaultActionOnly,
+            timer_delivery: TimerDelivery::Refused,
+            job_control: JobControl::Refused,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+            // The ARM EL1 venue settles owed work only by re-entering the
+            // original call (`Forward`); it has no continuation boundary.
+        },
     }
 };
 
@@ -734,8 +736,7 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
     /// What this backend really implements, declared beside the overrides
     /// that implement it. Its carrier record is admitted against this before
     /// any guest instruction ([`stamp_el1_carrier_capabilities`]).
-    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies =
-        AARCH64_DEFAULT_IMPLEMENTED_POLICIES;
+    const PROFILE: carrick_hal::carrier::CarrierProfile = AARCH64_DEFAULT_PROFILE;
 
     /// Physical counter rate the backend exposes to guest EL1. A carrier
     /// with an EL1 image must answer before its first guest run.
