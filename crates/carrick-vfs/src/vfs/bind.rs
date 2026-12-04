@@ -502,6 +502,10 @@ impl Vfs for BindVfs {
         ))
     }
 
+    fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
     fn readlink(&self, path: &str) -> Result<PathBuf, VfsError> {
         let host = self.to_host(path)?;
         std::fs::read_link(&host).map_err(map_io_error)

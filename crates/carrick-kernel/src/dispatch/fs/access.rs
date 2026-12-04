@@ -285,13 +285,16 @@ impl<'a> FsView<'a> {
     }
 
     /// DAC for `open(2)` on `--fs host`. `access` is the O_ACCMODE bits;
-    /// `want_create` is set for O_CREAT. Returns `Some(errno)` to deny.
+    /// `want_create` is set for O_CREAT; `want_trunc` is set when O_TRUNC
+    /// will truncate an existing file (requiring write permission even with
+    /// O_RDONLY, matching Linux). Returns `Some(errno)` to deny.
     /// Root bypasses (so we short-circuit when euid==0).
     pub(in crate::dispatch) fn dac_open_check(
         &self,
         path: &str,
         access: u64,
         want_create: bool,
+        want_trunc: bool,
     ) -> Option<LinuxErrno> {
         if self.dac_overrides_permissions() {
             return None;
@@ -303,14 +306,14 @@ impl<'a> FsView<'a> {
                 if let Some(e) = self.dac_ancestors_searchable(path, uid, gid) {
                     return Some(e);
                 }
+                let is_dir = matches!(real.kind, RootFsEntryKind::Directory);
                 let mut mask = 0u64;
                 if access != LINUX_O_WRONLY {
                     mask |= LINUX_R_OK;
                 }
-                if access == LINUX_O_WRONLY || access == LINUX_O_RDWR {
+                if access == LINUX_O_WRONLY || access == LINUX_O_RDWR || (want_trunc && !is_dir) {
                     mask |= LINUX_W_OK;
                 }
-                let is_dir = matches!(real.kind, RootFsEntryKind::Directory);
                 crate::dispatch::dac_check(uid, gid, real.uid, real.gid, real.mode, is_dir, mask)
                     .err()
             }

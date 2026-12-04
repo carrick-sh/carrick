@@ -255,6 +255,7 @@ impl<'a> FsView<'a> {
         file_gid: carrick_abi::NsGid,
         is_dir: bool,
         access: u64,
+        want_trunc: bool,
     ) -> Option<LinuxErrno> {
         if self.dac_overrides_permissions() {
             return None;
@@ -264,7 +265,7 @@ impl<'a> FsView<'a> {
         if access != LINUX_O_WRONLY {
             mask |= carrick_abi::LINUX_R_OK;
         }
-        if access == LINUX_O_WRONLY || access == LINUX_O_RDWR {
+        if access == LINUX_O_WRONLY || access == LINUX_O_RDWR || (want_trunc && !is_dir) {
             mask |= carrick_abi::LINUX_W_OK;
         }
         crate::dispatch::dac_check(uid, gid, file_uid, file_gid, file_mode, is_dir, mask).err()
@@ -279,6 +280,7 @@ impl<'a> FsView<'a> {
     ) -> ReopenAction {
         let accmode = flags & LINUX_O_ACCMODE;
         let is_writable = accmode == LINUX_O_WRONLY || accmode == LINUX_O_RDWR;
+        let want_trunc = flags & LINUX_O_TRUNC != 0;
         let shared_seals = common.shared_seals();
         let is_secretmem = common.secretmem();
 
@@ -301,18 +303,30 @@ impl<'a> FsView<'a> {
                         .unwrap_or(LINUX_EBADF);
                     return ReopenAction::Errno(errno);
                 }
-                let (file_uid, file_gid, file_mode) = (
-                    carrick_abi::NsUid(st.st_uid),
-                    carrick_abi::NsGid(st.st_gid),
-                    st.st_mode as u32,
-                );
+                let inode_rec = self
+                    .fs
+                    .rootfs_vfs
+                    .get_or_fill_host_inode(host_fd.raw(), &st);
+                let (file_uid, file_gid, file_mode) =
+                    (inode_rec.uid, inode_rec.gid, inode_rec.mode & 0o7777);
                 if let Some(errno) =
-                    self.check_reopen_dac(file_mode, file_uid, file_gid, false, accmode)
+                    self.check_reopen_dac(file_mode, file_uid, file_gid, false, accmode, want_trunc)
                 {
                     return ReopenAction::Errno(errno);
                 }
                 let is_immutable_lower = host_fd.private_file_source()
                     == carrick_guest_mem::PrivateFileSource::ImmutableLower;
+                let is_readonly_mount = self
+                    .fs
+                    .vfs_mounts
+                    .resolve(&path_str)
+                    .is_some_and(|m| m.vfs.is_readonly());
+                if (is_writable || want_trunc) && is_readonly_mount {
+                    return ReopenAction::Errno(LINUX_EROFS);
+                }
+                if want_trunc && is_immutable_lower {
+                    return ReopenAction::Errno(LINUX_EROFS);
+                }
                 let owned = match duplicate_host_fd_for_reopen(
                     host_fd.raw(),
                     is_writable,
@@ -322,15 +336,16 @@ impl<'a> FsView<'a> {
                     Err(errno) => return ReopenAction::Errno(errno),
                 };
                 let mut new_metadata = metadata.clone();
-                if flags & LINUX_O_TRUNC != 0 && is_writable {
+                if want_trunc {
                     use std::os::fd::{AsFd, AsRawFd};
                     // Through the host size door, on the reopened object:
                     // a file a shared file window maps is not truncated
-                    // (#1338 A1).
-                    if let Err(errno) = carrick_vfs::host_size::resize(owned.as_fd(), 0) {
+                    // (#1338 A1). Works for O_RDONLY|O_TRUNC as well.
+                    if let Err(errno) = carrick_vfs::host_size::truncate_fd_to_zero(owned.as_fd()) {
                         return ReopenAction::Errno(crate::host_to_linux_errno(errno));
                     }
                     new_metadata.size = 0;
+                    self.fs.truncate_host_sparse_extents(owned.as_raw_fd(), 0);
                     self.invalidate_dentry_host_fd(owned.as_raw_fd());
                 }
                 let mut new_base = OpenDescriptionBase::new(0).with_fs_identity(
@@ -399,15 +414,29 @@ impl<'a> FsView<'a> {
                     if let Some(hfd) = contents.host_backed_fd() {
                         let mut st: libc::stat = unsafe { std::mem::zeroed() };
                         if unsafe { libc::fstat(hfd, &mut st) } == 0 {
-                            file_uid = carrick_abi::NsUid(st.st_uid);
-                            file_gid = carrick_abi::NsGid(st.st_gid);
-                            file_mode = st.st_mode as u32;
+                            let inode_rec = self.fs.rootfs_vfs.get_or_fill_host_inode(hfd, &st);
+                            file_uid = inode_rec.uid;
+                            file_gid = inode_rec.gid;
+                            file_mode = inode_rec.mode & 0o7777;
                         }
                     }
-                    self.check_reopen_dac(file_mode, file_uid, file_gid, false, accmode)
+                    self.check_reopen_dac(file_mode, file_uid, file_gid, false, accmode, want_trunc)
                 } else {
                     None
                 };
+                if dac_err.is_none()
+                    && (is_writable || want_trunc)
+                    && self
+                        .fs
+                        .vfs_mounts
+                        .resolve(path)
+                        .is_some_and(|m| m.vfs.is_readonly())
+                {
+                    return ReopenAction::Errno(LINUX_EROFS);
+                }
+                if dac_err.is_none() && want_trunc && contents.is_immutable_lower() {
+                    return ReopenAction::Errno(LINUX_EROFS);
+                }
                 let mut new_contents = if dac_err.is_none() && !is_memfd && is_writable {
                     if let Some(hfd) = contents.host_backed_fd() {
                         let fl = unsafe { libc::fcntl(hfd, libc::F_GETFL) };
@@ -432,7 +461,7 @@ impl<'a> FsView<'a> {
                 let mut new_metadata = metadata.clone();
                 let err = if let Some(errno) = dac_err {
                     Some(errno)
-                } else if is_writable && flags & LINUX_O_TRUNC != 0 {
+                } else if want_trunc {
                     match new_contents.len() {
                         Err(errno) => Some(errno),
                         Ok(0) => None,
@@ -449,6 +478,20 @@ impl<'a> FsView<'a> {
                                 usize::try_from(cur_len).unwrap_or(usize::MAX),
                             ) {
                                 Some(errno)
+                            } else if let Some(raw_fd) = new_contents.host_backed_fd() {
+                                // SAFETY: `raw_fd` is owned by `new_contents` for this scope.
+                                let borrowed =
+                                    unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+                                if let Err(errno) =
+                                    carrick_vfs::host_size::truncate_fd_to_zero(borrowed)
+                                {
+                                    Some(crate::host_to_linux_errno(errno))
+                                } else {
+                                    new_metadata.size = 0;
+                                    self.fs.truncate_host_sparse_extents(raw_fd, 0);
+                                    self.invalidate_dentry_host_fd(raw_fd);
+                                    None
+                                }
                             } else if let Err(errno) = new_contents.resize(0) {
                                 Some(errno)
                             } else {
@@ -508,10 +551,11 @@ impl<'a> FsView<'a> {
                     carrick_abi::NsGid(0),
                     false,
                     accmode,
+                    want_trunc,
                 ) {
                     ReopenAction::Errno(errno)
                 } else {
-                    if flags & LINUX_O_TRUNC != 0 && is_writable {
+                    if want_trunc {
                         contents.write().clear();
                     }
                     let mut new_base = OpenDescriptionBase::new(0).with_fs_identity(
@@ -610,13 +654,14 @@ impl<'a> FsView<'a> {
     /// Verify that a newly opened by-path descriptor refers to the exact same
     /// object as the held fd `expected`, closing the TOCTOU window between the
     /// pre-open check and `open_at_path_string`.
-    fn opened_fd_matches_held_identity(&self, fd: i32, expected: HeldHostIdentity) -> bool {
-        let Some(opened_file) = self.open_file(fd) else {
-            return false;
-        };
+    ///
+    /// Returns `Some(opened_is_immutable_lower)` on a match, or `None` on a
+    /// mismatch.
+    fn opened_fd_matches_held_identity(&self, fd: i32, expected: HeldHostIdentity) -> Option<bool> {
+        let opened_file = self.open_file(fd)?;
         // Host `(dev, ino)`, pinned `guest_ino`, and `PrivateFileSource` are
         // fixed at open: inspect without recalling.
-        let Some(Some((opened_host, pinned_guest_ino, opened_is_immutable_lower))) =
+        let (opened_host, pinned_guest_ino, opened_is_immutable_lower) =
             opened_file.description.inspect_kind(|desc| match desc {
                 OpenDescription::HostFile { host_fd, base, .. } => Some((
                     base.inode()?,
@@ -633,10 +678,7 @@ impl<'a> FsView<'a> {
                     ))
                 }
                 _ => None,
-            })
-        else {
-            return false;
-        };
+            })??;
         let origin_guest_ino = self
             .fs
             .rootfs_vfs
@@ -645,22 +687,24 @@ impl<'a> FsView<'a> {
             .or(origin_guest_ino)
             .unwrap_or(opened_host.ino);
         if opened_host == expected.host {
-            return opened_guest_ino == expected.guest_ino;
+            return (opened_guest_ino == expected.guest_ino).then_some(opened_is_immutable_lower);
         }
         // A writable (or concurrent) reopen of a still-linked immutable lower
         // file copies it up into the upper layer, yielding a new mutable upper
         // `(dev, ino)` whose origin-inode mapping points back to this exact
         // lower file's `guest_ino`. Any unrelated replacement file has either
         // no origin mapping or a different lower origin inode.
-        expected.is_immutable_lower
+        (expected.is_immutable_lower
             && !opened_is_immutable_lower
             && origin_guest_ino == Some(expected.guest_ino)
-            && opened_guest_ino == expected.guest_ino
+            && opened_guest_ino == expected.guest_ino)
+            .then_some(false)
     }
 
-    /// Apply `O_TRUNC` to a verified by-path reopened fd. Truncation is
-    /// withheld from `open_at_path_string` until post-open identity validation
-    /// succeeds so a racing replacement at `target_path` can never be truncated.
+    /// Apply `O_TRUNC` to a verified mutable by-path reopened fd (including
+    /// `O_RDONLY | O_TRUNC`). Truncation is withheld from `open_at_path_string`
+    /// until post-open identity validation succeeds so a racing replacement at
+    /// `target_path` can never be truncated.
     fn apply_deferred_reopen_truncate(
         &self,
         context: &crate::kernel::KernelContext,
@@ -671,7 +715,7 @@ impl<'a> FsView<'a> {
         let Some(opened_file) = self.open_file(fd) else {
             return Err(LINUX_EBADF);
         };
-        match self.truncate_description(Some(context), &opened_file.description, 0) {
+        match self.truncate_description(Some(context), &opened_file.description, 0, true) {
             Ok(DispatchOutcome::Returned { .. }) => Ok(()),
             Ok(DispatchOutcome::Errno { errno }) => Err(errno),
             Err(DispatchError::Errno(errno)) => Err(errno),
@@ -702,6 +746,21 @@ impl<'a> FsView<'a> {
                 },
             ));
         };
+
+        // `/proc/self/fd/N` names an already-existing open file object (whether
+        // still linked, unlinked, directory, pipe, or synthetic). On Linux,
+        // `O_CREAT | O_EXCL` on an existing target fails before any side effect
+        // (no copy-up, no truncation): `EINVAL` with `O_DIRECTORY`, else
+        // `EEXIST`.
+        if flags & LINUX_O_CREAT != 0 && flags & LINUX_O_EXCL != 0 {
+            *reservation = None;
+            let errno = if flags & LINUX_O_DIRECTORY != 0 {
+                LINUX_EINVAL
+            } else {
+                LINUX_EEXIST
+            };
+            return Ok(DispatchOutcome::errno(errno));
+        }
 
         let fd_flags = if flags & LINUX_O_CLOEXEC != 0 {
             LINUX_FD_CLOEXEC
@@ -835,17 +894,100 @@ impl<'a> FsView<'a> {
                     match outcome {
                         Ok(DispatchOutcome::Returned { value }) => {
                             let new_fd = value as i32;
-                            if self.opened_fd_matches_held_identity(new_fd, expected) {
-                                if want_trunc
-                                    && is_writable
-                                    && let Err(errno) = self.apply_deferred_reopen_truncate(
+                            if let Some(opened_is_immutable_lower) =
+                                self.opened_fd_matches_held_identity(new_fd, expected)
+                            {
+                                if want_trunc {
+                                    if !is_writable && !self.dac_overrides_permissions() {
+                                        match self.fd_stat_record(new_fd) {
+                                            Ok(record) => {
+                                                if let Some(errno) = self.check_reopen_dac(
+                                                    record.mode,
+                                                    record.uid,
+                                                    record.gid,
+                                                    false,
+                                                    accmode,
+                                                    true,
+                                                ) {
+                                                    self.close_fd_for_internal_rollback(new_fd);
+                                                    return Ok(DispatchOutcome::errno(errno));
+                                                }
+                                            }
+                                            Err(errno) => {
+                                                self.close_fd_for_internal_rollback(new_fd);
+                                                return Ok(DispatchOutcome::errno(errno));
+                                            }
+                                        }
+                                    }
+                                    if opened_is_immutable_lower {
+                                        // Still-linked immutable lower file opened with
+                                        // `O_RDONLY | O_TRUNC`: copy up and truncate
+                                        // atomically under the path's namespace batch lock
+                                        // only while `target_path` still matches `expected`.
+                                        crate::el1_delegation::recall_path(self.fs, &target_path);
+                                        match self
+                                            .fs
+                                            .rootfs_vfs
+                                            .copy_up_lower_for_verified_reopen_truncate(
+                                                &target_path,
+                                                expected.host,
+                                                expected.guest_ino,
+                                            ) {
+                                            Ok(Some(existing)) => {
+                                                match self.description_for_existing(
+                                                    existing,
+                                                    target_path.clone(),
+                                                    flags,
+                                                    true,
+                                                    false,
+                                                ) {
+                                                    Ok(desc) => {
+                                                        let new_common = Arc::new(
+                                                            crate::kernel::DescriptionCommon::new(
+                                                                flags & !LINUX_O_CLOEXEC,
+                                                            ),
+                                                        );
+                                                        self.close_fd_for_internal_rollback(new_fd);
+                                                        let installed = self
+                                                            .install_fd_with_common(
+                                                                desc, new_common, fd_flags,
+                                                            );
+                                                        if let DispatchOutcome::Returned {
+                                                            value: installed_fd,
+                                                        } = &installed
+                                                        {
+                                                            self.record_fd_open_path(
+                                                                *installed_fd as i32,
+                                                                target_path,
+                                                            );
+                                                        }
+                                                        return Ok(installed);
+                                                    }
+                                                    Err(errno) => {
+                                                        self.close_fd_for_internal_rollback(new_fd);
+                                                        return Ok(DispatchOutcome::errno(errno));
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => {
+                                                self.close_fd_for_internal_rollback(new_fd);
+                                                force_copy_fallback = true;
+                                                continue;
+                                            }
+                                            Err(errno) => {
+                                                self.close_fd_for_internal_rollback(new_fd);
+                                                return Ok(DispatchOutcome::errno(errno));
+                                            }
+                                        }
+                                    }
+                                    if let Err(errno) = self.apply_deferred_reopen_truncate(
                                         context,
                                         new_fd,
                                         &target_path,
-                                    )
-                                {
-                                    self.close_fd_for_internal_rollback(new_fd);
-                                    return Ok(DispatchOutcome::errno(errno));
+                                    ) {
+                                        self.close_fd_for_internal_rollback(new_fd);
+                                        return Ok(DispatchOutcome::errno(errno));
+                                    }
                                 }
                                 return Ok(DispatchOutcome::returned_i32(new_fd));
                             }
@@ -2223,7 +2365,46 @@ mod tests {
             );
         }
 
-        // Case E: Non-root DAC on 0444 upper file: O_RDONLY | O_TRUNC returns EACCES and keeps 6 bytes.
+        // Case E: Read-only bind mount: /proc/self/fd O_RDONLY | O_TRUNC returns EROFS, host file untouched.
+        let ro_bind = tempfile::tempdir().unwrap();
+        std::fs::write(ro_bind.path().join("x"), b"ro-bind-intact").unwrap();
+        dispatcher.register_mount(
+            "/ro",
+            Box::new(carrick_vfs::BindVfs::new("/ro", ro_bind.path(), true)),
+        );
+        memory.write_bytes(0x4340, b"/ro/x\0").unwrap();
+        let fd_ro_bind = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4340, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd_ro_bind >= 0);
+        assert_eq!(
+            reopen_proc(
+                &mut dispatcher,
+                &mut memory,
+                fd_ro_bind,
+                LINUX_O_RDONLY | LINUX_O_TRUNC,
+            ),
+            LINUX_EROFS.guest_retval(),
+            "/proc/self/fd O_RDONLY|O_TRUNC on read-only bind mount must return EROFS"
+        );
+        assert_eq!(
+            std::fs::read(ro_bind.path().join("x")).unwrap(),
+            b"ro-bind-intact"
+        );
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                CLOSE,
+                [fd_ro_bind as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+
+        // Case F: Non-root DAC on 0444 upper file: O_RDONLY | O_TRUNC returns EACCES and keeps 6 bytes.
         assert_eq!(
             run(
                 &mut dispatcher,

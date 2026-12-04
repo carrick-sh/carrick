@@ -509,7 +509,12 @@ impl<'a> FsView<'a> {
         // requested access (read unless O_WRONLY, write for O_WRONLY/O_RDWR)
         // plus search on every ancestor; creating a new file needs write+search
         // on the parent dir. Root bypasses (handled in dac_check).
-        if let Some(errno) = self.dac_open_check(&path, access, want_create) {
+        if let Some(errno) = self.dac_open_check(
+            &path,
+            access,
+            want_create,
+            want_trunc && !(want_create && want_excl),
+        ) {
             return Ok(DispatchOutcome::errno(errno));
         }
 
