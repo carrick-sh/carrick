@@ -24,6 +24,9 @@ mod sealed {
 pub trait CarrierImage: sealed::Sealed {
     const CPU_CAPACITY: NonZeroU8;
     const EXACT_POLICIES: bool;
+    /// A fixed image default, if this ISA exposes virtual seats independently
+    /// of the host's physical parallelism.
+    const DEFAULT_EXPOSURE: Option<NonZeroU8>;
 }
 
 pub struct El1Image;
@@ -31,6 +34,7 @@ impl sealed::Sealed for El1Image {}
 impl CarrierImage for El1Image {
     const CPU_CAPACITY: NonZeroU8 = NonZeroU8::new(super::MAX_GUEST_CPUS as u8).unwrap();
     const EXACT_POLICIES: bool = false;
+    const DEFAULT_EXPOSURE: Option<NonZeroU8> = None;
 }
 
 pub struct Cpl0Image;
@@ -39,6 +43,7 @@ impl CarrierImage for Cpl0Image {
     const CPU_CAPACITY: NonZeroU8 =
         NonZeroU8::new(carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY as u8).unwrap();
     const EXACT_POLICIES: bool = true;
+    const DEFAULT_EXPOSURE: Option<NonZeroU8> = Some(Self::CPU_CAPACITY);
 }
 
 /// Host limits only reduce capacity. A backend cannot choose a guest count.
@@ -136,7 +141,13 @@ impl<B: CarrierBackend> CarrierTopology<B> {
 /// Derive the guest's one topology answer from host facts and image capacity.
 pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
     let limits = HostCarrierLimits::new::<B::Image>(backend.per_vm_vcpu_max());
-    let count = carrick_host::host_facts::logical_cpu_count()
+    let exposure = carrick_host::host_facts::explicit_cpu_exposure().unwrap_or_else(|| {
+        B::Image::DEFAULT_EXPOSURE
+            .map_or_else(carrick_host::host_facts::logical_cpu_count, |count| {
+                usize::from(count.get())
+            })
+    });
+    let count = exposure
         .min(super::MAX_GUEST_CPUS)
         .min(usize::from(limits.image_cpu_capacity.get()))
         .min(limits.per_vm_vcpu_max.get() as usize);

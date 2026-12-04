@@ -122,6 +122,12 @@ pub fn logical_cpu_count() -> usize {
     *LOGICAL_CPUS.get_or_init(|| query_logical_cpus().clamp(1, 1024))
 }
 
+/// Explicit guest CPU exposure, when set to a positive count. Carrier images
+/// with a fixed virtual-seat default use this input before their image cap.
+pub fn explicit_cpu_exposure() -> Option<usize> {
+    env_exposed_cpus()
+}
+
 /// Number of physical host CPU cores Carrick may treat as hardware execution
 /// capacity for host-side scheduling decisions, clamped to `[1, 1024]`.
 ///
