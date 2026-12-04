@@ -2061,7 +2061,7 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
         );
         // The record and the backend's live answer must not drift.
     }
-    assert!(!zone.publish_carrier_capabilities(capabilities));
+    assert!(!unsafe { zone.publish_carrier_capabilities(capabilities) });
     // This x86-host test executor stops at the first EL1 instruction outside
     // its small instruction set. Reaching that stop proves the shared engine
     // admitted the carrier and executed the guest SVC; a missing or mismatched

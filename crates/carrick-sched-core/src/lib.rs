@@ -2267,7 +2267,7 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
 /// Zero is the unstamped state. The writer owns state 1 until it publishes
 /// state 2; readers acquire that publication before decoding the words.
 #[repr(C)]
-struct CarrierCapabilitiesSlot {
+pub struct CarrierCapabilitiesSlot {
     state: AtomicU32,
     facts: AtomicU64,
     frequency: AtomicU64,
@@ -2290,7 +2290,21 @@ const _: () = {
 };
 
 impl CarrierCapabilitiesSlot {
-    fn publish(
+    /// An unstamped slot that can be used as retained zone storage or as a
+    /// 32-byte local staging slot for a bare image.
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            facts: AtomicU64::new(0),
+            frequency: AtomicU64::new(0),
+            policies: AtomicU64::new(0),
+        }
+    }
+
+    /// # Safety
+    /// Only the HAL carrier mint may publish a production record. The caller
+    /// must own a stopped carrier or a local staging slot before guest entry.
+    pub unsafe fn publish_carrier_capabilities_unchecked(
         &self,
         value: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
     ) -> bool {
@@ -2313,7 +2327,7 @@ impl CarrierCapabilitiesSlot {
         true
     }
 
-    fn read(&self) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
+    pub fn read(&self) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
         (self.state.load(Ordering::Acquire) == 2).then_some(())?;
         let facts = self.facts.load(Ordering::Relaxed);
         let frequency = self.frequency.load(Ordering::Relaxed);
@@ -2321,6 +2335,23 @@ impl CarrierCapabilitiesSlot {
         carrick_guest_arch::carrier_capabilities::CarrierCapabilities::decode_from_wire(
             facts, frequency, policies,
         )
+    }
+
+    /// The published wire bytes for a bare-image GPA write.
+    pub fn encoded(&self) -> Option<[u8; 32]> {
+        (self.state.load(Ordering::Acquire) == 2).then_some(())?;
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&self.facts.load(Ordering::Relaxed).to_ne_bytes());
+        bytes[16..24].copy_from_slice(&self.frequency.load(Ordering::Relaxed).to_ne_bytes());
+        bytes[24..32].copy_from_slice(&self.policies.load(Ordering::Relaxed).to_ne_bytes());
+        Some(bytes)
+    }
+}
+
+impl Default for CarrierCapabilitiesSlot {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -3348,11 +3379,16 @@ impl ZoneTables<ThreadCtx> {
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// Stamp the one carrier record before EL1/CPL0 boot instructions run.
-    pub fn publish_carrier_capabilities(
+    /// # Safety
+    /// Production callers must use the HAL topology mint. Test fixtures may
+    /// publish only a record whose facts and policies match their carrier.
+    pub unsafe fn publish_carrier_capabilities(
         &self,
         capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
     ) -> bool {
-        self.carrier_capabilities.publish(capabilities)
+        // SAFETY: compatibility for existing callers; S1 removes this raw
+        // publication route after every backend calls the HAL mint.
+        unsafe { self.carrier_capabilities.publish_carrier_capabilities_unchecked(capabilities) }
     }
 
     pub fn carrier_capabilities(
@@ -3361,30 +3397,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.carrier_capabilities.read()
     }
 
+    /// Borrow the exact slot used by the guest decoder.
+    pub fn carrier_capabilities_slot(&self) -> &CarrierCapabilitiesSlot {
+        &self.carrier_capabilities
+    }
+
     pub const fn carrier_capabilities_offset() -> usize {
         core::mem::offset_of!(Self, carrier_capabilities)
     }
 
-    /// Encode a published `CarrierCapabilitiesSlot` image through the same
-    /// atomic publication protocol used on a mapped zone, for carriers whose
-    /// boot-time memory backing is populated by GPA writes.
-    pub fn encode_carrier_capabilities_slot(
-        capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-    ) -> [u8; 32] {
-        let slot = CarrierCapabilitiesSlot {
-            state: AtomicU32::new(0),
-            facts: AtomicU64::new(0),
-            frequency: AtomicU64::new(0),
-            policies: AtomicU64::new(0),
-        };
-        let _ = slot.publish(capabilities);
-        let mut bytes = [0u8; 32];
-        bytes[0..4].copy_from_slice(&slot.state.load(Ordering::Relaxed).to_ne_bytes());
-        bytes[8..16].copy_from_slice(&slot.facts.load(Ordering::Relaxed).to_ne_bytes());
-        bytes[16..24].copy_from_slice(&slot.frequency.load(Ordering::Relaxed).to_ne_bytes());
-        bytes[24..32].copy_from_slice(&slot.policies.load(Ordering::Relaxed).to_ne_bytes());
-        bytes
-    }
     /// Borrow the carrier's birth source for no longer than this actual zone.
     /// This does not authenticate a host mapping or bind a kernel to a carrier.
     pub const fn serial_issuer(&self) -> process::identity_allocator::SerialIssuer<'_> {

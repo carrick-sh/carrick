@@ -1275,12 +1275,7 @@ impl Cpl0Carrier {
                 .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
-        let capabilities = carrick_x86_cpl0_host::cpl0_boot::x86_cpl0_carrier_capabilities(
-            carrick_el1_abi::ThreadExecutors::RingScheduled,
-            std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
-            std::num::NonZeroU32::new(2).ok_or_else(|| fail("carrier vCPU budget is zero"))?,
-            frequency,
-        );
+        let topology = carrick_hal::carrier::carrier_topology(&KvmX86Carrier);
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
@@ -1289,11 +1284,14 @@ impl Cpl0Carrier {
             .ok_or_else(|| fail("carrier capability zone backing"))?
             .cast::<X86Cpl0Zone>();
         // SAFETY: the stopped carrier owns initialized, retained zone storage.
-        carrick_x86_cpl0_host::cpl0_boot::publish_x86_cpl0_carrier_capabilities(
-            unsafe { &*zone },
-            capabilities,
+        let slot = unsafe { &*zone }.carrier_capabilities_slot();
+        carrick_hal::carrier::stamp_carrier_capabilities::<KvmX86Carrier>(
+            &topology,
+            slot,
+            frequency,
         )
         .map_err(|_| fail("carrier capabilities refused or already stamped before boot"))?;
+        let capabilities = slot.read().ok_or_else(|| fail("carrier capability stamp missing"))?;
         let lifecycle = ram
             .host_ptr(META_GPA, size_of::<ThreadLifecyclePage>())
             .ok_or_else(|| fail("carrier lifecycle page backing"))?

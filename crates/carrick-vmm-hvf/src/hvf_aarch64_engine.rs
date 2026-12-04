@@ -502,10 +502,8 @@ impl carrick_hal::carrier::CarrierBackend for HvfCarrier {
 /// created here (EL1 plan 1a D2): the root runs on a persistent executor's
 /// vCPU, which restores the staged state at the root's first load.
 pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
-    bring_up_with_cpu_count(
-        image,
-        carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS),
-    )
+    let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
+    bring_up_with_cpu_count(image, usize::from(topology.cpu_count().get().get()))
 }
 
 /// Production bring-up uses the carrier's installed scheduling policy count.
@@ -513,29 +511,25 @@ pub fn bring_up_with_cpu_count(
     image: &AddressSpace,
     guest_cpu_count: usize,
 ) -> Result<HvfAarch64Engine, TrapError> {
+    let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
+    if guest_cpu_count != usize::from(topology.cpu_count().get().get()) {
+        return Err(TrapError::Hypervisor(
+            "installed scheduling policy differs from measured carrier topology".into(),
+        ));
+    }
     let plan = GuestMappingPlan::from_address_space(image)?;
     let (state, staged) = HvfVmState::new_with_plan(&plan)?;
     let frequency =
         core::num::NonZeroU64::new(crate::trap::host_counter_frequency()).ok_or_else(|| {
             TrapError::Hypervisor("carrier counter frequency absent or zero before EL1 boot".into())
         })?;
-    let cpu_count = core::num::NonZeroU8::new(
-        u8::try_from(guest_cpu_count)
-            .map_err(|_| TrapError::Hypervisor("carrier CPU count exceeds ABI".into()))?,
-    )
-    .ok_or_else(|| TrapError::Hypervisor("carrier CPU count is zero".into()))?;
-    let vcpu_budget = core::num::NonZeroU32::new(
-        u32::try_from(crate::trap::hvf_vcpu_budget())
-            .map_err(|_| TrapError::Hypervisor("carrier vCPU budget exceeds ABI".into()))?,
-    )
-    .ok_or_else(|| TrapError::Hypervisor("carrier vCPU budget is zero".into()))?;
-    let capabilities = carrick_aarch64::el1_carrier_capabilities::<HvfAarch64Vmm>(
-        carrick_el1_abi::ThreadExecutors::Siblings,
-        carrick_core_abi::carrier_capabilities::CpuCount::new(cpu_count),
-        carrick_core_abi::carrier_capabilities::VcpuBudget::new(vcpu_budget),
+    let capabilities = publish_el1_carrier_capabilities(
+        &state,
+        image,
+        &topology,
         carrick_guest_arch::CounterFrequency::new(frequency),
-    );
-    publish_el1_carrier_capabilities(&state, image, capabilities)?;
+        None,
+    )?;
     if image
         .regions()
         .iter()
@@ -568,9 +562,12 @@ pub fn bring_up_with_cpu_count(
 fn publish_el1_carrier_capabilities(
     state: &HvfVmState,
     image: &AddressSpace,
-    capabilities: carrick_core_abi::carrier_capabilities::CarrierCapabilities,
-) -> Result<(), TrapError> {
-    if image
+    topology: &carrick_hal::carrier::CarrierTopology,
+    counter: carrick_guest_arch::CounterFrequency,
+    expected: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+) -> Result<carrick_core_abi::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let local_slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
+    let slot = if image
         .regions()
         .iter()
         .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
@@ -586,9 +583,19 @@ fn publish_el1_carrier_capabilities(
             .cast::<carrick_el1_abi::ZoneTables>();
         // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
         let zone = unsafe { &*zone };
-        carrick_aarch64::stamp_el1_carrier_capabilities::<HvfAarch64Vmm>(zone, capabilities)?;
+        zone.carrier_capabilities_slot()
+    } else {
+        &local_slot
+    };
+    carrick_hal::carrier::stamp_carrier_capabilities::<HvfCarrier>(topology, slot, counter)
+        .map_err(|error| TrapError::Hypervisor(format!("HVF capability stamp: {error:?}")))?;
+    let record = slot.read().ok_or_else(|| {
+        TrapError::Hypervisor("HVF capability stamp missing after publication".into())
+    })?;
+    if expected.is_some_and(|old| old != record) {
+        return Err(TrapError::Hypervisor("HVF capability topology changed at exec".into()));
     }
-    Ok(())
+    Ok(record)
 }
 
 fn mapped_el1_carrier_capabilities(
@@ -2245,7 +2252,14 @@ impl Aarch64Vmm for HvfAarch64Vmm {
             let capabilities = self.carrier_capabilities.ok_or_else(|| {
                 TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
             })?;
-            publish_el1_carrier_capabilities(&self.state, new_image, capabilities)?;
+            let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
+            publish_el1_carrier_capabilities(
+                &self.state,
+                new_image,
+                &topology,
+                capabilities.counter_frequency(),
+                Some(capabilities),
+            )?;
         }
         live.custody = self.state.carrier_vm_custody();
         live.vm_generation = live.custody.setup_generation();

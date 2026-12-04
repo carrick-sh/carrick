@@ -3689,14 +3689,13 @@ fn composed_native_supply_with_prepared(
         carrick_hal::physical_grants::NativePhysicalGrants::new(physical_owner);
     // Row 7 of the zone's carrier record admits this carrier's grant supply
     // (HVF stamps `GuestGrant`); the supplier cannot publish without it.
-    let _ = fixture.zone.publish_carrier_capabilities({
+    let _ = unsafe { fixture.zone.publish_carrier_capabilities({
         use carrick_core_abi::carrier_capabilities::{
             CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
             JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
             TimerDelivery, VcpuBudget,
         };
-        unsafe {
-            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+        CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
                 executors: ThreadExecutors::Siblings,
                 cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
                 vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
@@ -3708,9 +3707,8 @@ fn composed_native_supply_with_prepared(
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
-            })
-        }
-    });
+        })
+    }) };
     let admission = carrick_el1_abi::CowSupplyAdmission::of_zone(fixture.zone)
         .expect("a GuestGrant carrier admits guest COW supply");
     // Carrier allocation generations already advanced before the first child
