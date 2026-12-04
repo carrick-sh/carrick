@@ -2959,6 +2959,50 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 {
                     return true;
                 }
+                // A qualified impl may name a module re-export rather than
+                // the trait alias directly (`use crate::bridge as renamed;
+                // impl renamed::Backend for ...`). Follow that prefix through
+                // the same source alias table before traversing its globs.
+                let mut split_points = module
+                    .match_indices("::")
+                    .map(|(at, _)| at)
+                    .collect::<Vec<_>>();
+                split_points.push(module.len());
+                for at in split_points {
+                    let prefix_name = &module[..at];
+                    let suffix = &module[at..];
+                    let mut alias_keys = vec![prefix_name.to_owned()];
+                    let mut parent = scope;
+                    loop {
+                        alias_keys.push(format!("{parent}::{prefix_name}"));
+                        let Some((outer, _)) = parent.rsplit_once("::") else {
+                            break;
+                        };
+                        parent = outer;
+                    }
+                    for key in alias_keys {
+                        let Some(targets) = self.census.aliases.get(&key) else {
+                            continue;
+                        };
+                        let alias_scope = key.rsplit_once("::").map_or(scope, |(scope, _)| scope);
+                        for target in targets {
+                            if let syn::Type::Path(path) = target
+                                && path.qself.is_none()
+                            {
+                                let path = path
+                                    .path
+                                    .segments
+                                    .iter()
+                                    .map(|part| part.ident.unraw().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("::");
+                                let (resolved, _) =
+                                    resolve_module_path(&path, alias_scope, &self.krate);
+                                candidates.push(format!("{resolved}{suffix}"));
+                            }
+                        }
+                    }
+                }
                 candidates.extend(
                     self.glob_imports
                         .iter()

@@ -467,6 +467,8 @@ fn production_kvm_guest_affinity_matches_carrier_topology() {
 #include <sys/syscall.h>
 #include <unistd.h>
 int main(void) {
+    unsigned long cpu0 = 1;
+    if (syscall(SYS_sched_setaffinity, 0, sizeof cpu0, &cpu0) != 0) return 83;
     unsigned long cpu1 = 2;
     long result = syscall(SYS_sched_setaffinity, 0, sizeof cpu1, &cpu1);
     char count;
@@ -481,7 +483,11 @@ int main(void) {
     )
     .unwrap();
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    for (exposure, expected) in [(None, b"2\n".as_slice()), (Some("1"), b"1\n".as_slice())] {
+    let default_count = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(2);
+    for (exposure, expected) in [(None, default_count), (Some("1"), 1)] {
         let run_dir = tempfile::tempdir().unwrap();
         let (mut command, _) = mounted_run_command(
             &elf,
@@ -510,7 +516,8 @@ int main(void) {
             "stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, expected, "exposure {exposure:?}");
+        let expected = format!("{expected}\n");
+        assert_eq!(output.stdout, expected.as_bytes(), "exposure {exposure:?}");
     }
 }
 
