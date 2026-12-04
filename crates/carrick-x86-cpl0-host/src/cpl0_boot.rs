@@ -5940,7 +5940,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             if let Some(executable) = executable {
                 custody
                     .sources_mut(current.context)?
-                    .bind_executable(executable);
+                    .bind_executable(Arc::clone(&executable));
+                if let Some(admitted) = custody.fork_stock.pending_admitted_physical_mut(current) {
+                    admitted.bind_executable(executable);
+                }
             }
             let pointer = custody.native_service_pointer(
                 current.context,
