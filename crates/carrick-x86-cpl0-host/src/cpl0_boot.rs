@@ -310,7 +310,7 @@ pub fn initialize_bootstrap_descriptors(
     // Intel SDM vol. 3: 64-bit TSS IST1 occupies bytes 36..44; the IDT
     // gate's byte 4 selects IST1. Keep double faults off the syscall stack.
     // Reuse the existing descriptors/stubs rather than build another IDT.
-    for index in 0..2 {
+    for index in 0..CPL0_MAX_CPUS as u64 {
         let tss = carrick_x86::fault_slot_gpa(carrick_x86::fault_tss_base(LAYOUT), index)?;
         let fault_stack =
             carrick_x86::fault_slot_gpa(carrick_x86::fault_stack_base(LAYOUT), index)?;
@@ -371,7 +371,7 @@ pub fn initialize_bootstrap_descriptors(
         {
             return Err(fail("native IRQ header or entry outside image"));
         }
-        for index in 0..2 {
+        for index in 0..CPL0_MAX_CPUS as u64 {
             let idt = carrick_x86::fault_slot_gpa(carrick_x86::fault_idt_base(LAYOUT), index)?;
             for (vector, entry) in [
                 TIMER_VECTOR,
@@ -580,9 +580,16 @@ const _: () = {
     assert!(STRIDE.is_multiple_of(align_of::<CpuBinding>() as u64));
     assert!(STRIDE.is_multiple_of(align_of::<CurrentTask>() as u64));
     assert!(STRIDE.is_multiple_of(align_of::<ThreadControlSlot>() as u64));
-    assert!(BINDING_OFFSET + 2 * STRIDE <= TASK_OFFSET);
-    assert!(TASK_OFFSET + 2 * STRIDE <= CONTROL_OFFSET);
-    assert!(CONTROL_OFFSET + 2 * STRIDE <= carrick_core_abi::X86_CPL0_ROOT_THREAD_CONTROLS_OFFSET);
+    assert!(STRIDE == 512);
+    assert!(BINDING_OFFSET + CPL0_MAX_CPUS as u64 * STRIDE <= TASK_OFFSET);
+    assert!(TASK_OFFSET + CPL0_MAX_CPUS as u64 * STRIDE <= CONTROL_OFFSET);
+    assert!(
+        CONTROL_OFFSET + CPL0_MAX_CPUS as u64 * STRIDE
+            <= carrick_core_abi::X86_CPL0_ROOT_THREAD_CONTROLS_OFFSET
+    );
+    assert!(CPL0_MAX_CPUS as u64 <= carrick_el1_abi::X86_CPL0_KERNEL_STACK_SLOTS);
+    assert!(CPL0_MAX_CPUS as u64 * 4096 <= 0x10_0000);
+    assert!(CPL0_MAX_CPUS as u64 <= carrick_x86::X86_FAULT_SLOTS);
     assert!(
         (carrick_el1_abi::THREAD_POOL_ENTRIES + 1) * size_of::<ThreadControlSlot>()
             <= carrick_core_abi::X86_CPL0_ROOT_THREAD_CONTROLS_SIZE as usize
@@ -1596,7 +1603,21 @@ fn admit_forward_execution(
         || live_root != context.root
         || owner_generation != context.generation
     {
-        return Err(fail("stopped forward execution mismatch"));
+        return Err(fail(format!(
+            "stopped forward execution mismatch: cpu {} binding cpu {} issued {} \
+             thread generation {} binding mm {:#x} context mm {:#x} live root {:#x} \
+             context root {:#x} owner generation {} context generation {}",
+            cpu.raw(),
+            binding_cpu.raw(),
+            binding.issued(),
+            binding.thread_generation.raw(),
+            binding.mm.raw(),
+            context.mm.raw().get(),
+            live_root.address().raw(),
+            context.root.address().raw(),
+            owner_generation.raw().get(),
+            context.generation.raw().get(),
+        )));
     }
     Ok(ForwardExecution {
         cpu,
@@ -1708,7 +1729,7 @@ mod forward_execution_tests {
                 for index in 0..=carrick_el1_abi::THREAD_POOL_ENTRIES {
                     controls.add(index).write(ThreadControlSlot::new());
                 }
-                for index in 0..2 {
+                for index in 0..CPL0_MAX_CPUS {
                     let offset = index as u64 * STRIDE;
                     ram.host_ptr(
                         META_GPA + CONTROL_OFFSET + offset,
@@ -4524,7 +4545,7 @@ mod forward_execution_tests {
         let zone =
             anonymous_owner::retained_cow_zone(&fixture.custody.0.ram).expect("retained zone");
         assert!(
-            (0..carrick_x86::cpl0_entry::CPL0_CPU_COUNT)
+            (0..carrick_x86::cpl0_entry::CPL0_MAX_CPUS)
                 .filter_map(|slot| u8::try_from(slot).ok())
                 .all(
                     |slot| zone.installed_space(carrick_sched_core::SlotId::new(slot))
@@ -4882,7 +4903,7 @@ enum InitialPeerAdmission {
 /// Stopped production CPUs after the bootstrap I/O receipts are complete.
 /// Field order keeps both CPU handles ahead of retained physical backing.
 pub struct ProductionWorkerParts<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
-    cpus: [CarrierCpu<M>; 2],
+    cpus: Vec<CarrierCpu<M>>,
     custody: Cpl0HostCustody<Mem>,
     root_state: carrick_x86::arch_context::X86ArchContext,
 }
@@ -4895,9 +4916,9 @@ pub type NativeEntropyService =
 
 pub struct ProductionCpuFactory<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     native_entropy: NativeEntropyService,
-    cpus: std::sync::Mutex<[Option<CarrierCpu<M>>; 2]>,
+    cpus: std::sync::Mutex<Vec<Option<CarrierCpu<M>>>>,
     custody: Arc<std::sync::Mutex<Cpl0HostCustody<Mem>>>,
-    debug_cpus: [Arc<CarrierCpuDebug>; 2],
+    debug_cpus: Vec<Arc<CarrierCpuDebug>>,
 }
 
 /// Bounded physical observations owned by the carrier.
@@ -5266,13 +5287,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// Resolve and authenticate the exact guest task stopped on the idle peer.
     /// The physical peer slot itself is never a task identity.
     pub fn idle_peer_task(&mut self) -> Result<carrick_guest_arch::TaskIdentity, TrapError> {
+        let peer_cpu = self.idle_peer_cpu()?;
         let children = self.cpu.child_binding_authority();
         let mut custody = self
             ._custody
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let execution = self.cpu.with_idle_peer_io(|io| {
-            let slot = carrick_guest_arch::CpuId::new(1);
+            let slot = peer_cpu;
             Ok(
                 ForwardVenue::new(&mut custody, StoppedCpuLease { cpu: slot, io }, &children)?
                     .execution,
@@ -5421,6 +5443,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         &mut self,
         first: u32,
     ) -> Result<carrick_x86::FaultDoorbellRecord, TrapError> {
+        let peer_cpu = self.idle_peer_cpu()?;
         self.cpu.audit_unloaded_peer()?;
         let mut words = vec![first];
         while words.len() < carrick_x86::X86_FAULT_RECORD_U32_WORDS {
@@ -5431,7 +5454,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             };
             words.push(word);
         }
-        self.finish_captured_fault_record(carrick_guest_arch::CpuId::new(1), &words)
+        self.finish_captured_fault_record(peer_cpu, &words)
     }
 
     fn finish_captured_fault_record(
@@ -5484,6 +5507,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         host_file: &mut NativeHostFileService<'_>,
         exec: &mut NativeExecLoadService<'_>,
     ) -> Result<Option<PhysicalProcessExit>, TrapError> {
+        let peer_cpu = self.idle_peer_cpu()?;
         let CarrierRunExit::PhysicalDoorbell { port, .. } = exit else {
             return Err(fail("idle peer service requires physical doorbell"));
         };
@@ -5511,7 +5535,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut take_work = false;
         let (exit, register_child, unregister_child) = self.cpu.with_idle_peer_io(|io| {
             let lease = StoppedCpuLease {
-                cpu: carrick_guest_arch::CpuId::new(1),
+                cpu: peer_cpu,
                 io,
             };
             let served = match *port {
@@ -5665,10 +5689,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
             self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease {
-                    cpu: carrick_guest_arch::CpuId::new(1),
-                    io,
-                };
+                let lease = StoppedCpuLease { cpu: peer_cpu, io };
                 custody.finish_native_exec(&lease, pending, loaded)?;
                 custody.probe_parked_execs(lease.cpu)
             })?;
@@ -5687,10 +5708,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .map_err(|_| fail("physical custody poisoned"))?;
             let accepted = served.is_ok();
             self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease {
-                    cpu: carrick_guest_arch::CpuId::new(1),
-                    io,
-                };
+                let lease = StoppedCpuLease { cpu: peer_cpu, io };
                 custody.finish_native_host_file(&lease, *pending, served)?;
                 custody.probe_parked_execs(lease.cpu)
             })?;
@@ -5709,10 +5727,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
             self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease {
-                    cpu: carrick_guest_arch::CpuId::new(1),
-                    io,
-                };
+                let lease = StoppedCpuLease { cpu: peer_cpu, io };
                 custody.finish_native_backing_file(&lease, *pending, file)?;
                 custody.probe_parked_execs(lease.cpu)
             })?;
@@ -5723,8 +5738,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(exit)
     }
 
+    /// This lease's physical peer CPU (any CPU but the boot CPU, #3585).
+    fn idle_peer_cpu(&self) -> Result<carrick_guest_arch::CpuId, TrapError> {
+        self.physical_slot()
+            .filter(|_| self.cpu.is_physical_peer())
+            .ok_or_else(|| fail("idle peer service requires a physical peer slot"))
+    }
+
     pub fn is_idle_peer_slot(&self) -> bool {
-        self.physical_slot() == Some(carrick_guest_arch::CpuId::new(1))
+        self.cpu.is_physical_peer()
     }
 
     pub fn capture_forward<R>(
@@ -5763,7 +5785,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .host_forwards
                 .checked_add(1)
                 .ok_or_else(|| fail("host forward counter exhausted"))?;
-            if slot == carrick_guest_arch::CpuId::new(1) {
+            if slot.raw() != 0 {
                 custody.idle_peer_forwards = custody
                     .idle_peer_forwards
                     .checked_add(1)
@@ -6381,7 +6403,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
     pub fn capture_physical_state(&self) -> ProductionPhysicalCapture {
         let mut capture = ProductionPhysicalCapture {
             zone_census: String::new(),
-            vcpus: (0..2)
+            vcpus: (0..self.debug_cpus.len())
                 .map(|index| self.debug_cpus[index].render(index))
                 .collect(),
             unavailable: Vec::new(),
@@ -6403,7 +6425,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
                 } else {
                     capture.unavailable.push("zone backing absent".to_owned());
                 }
-                for index in 0..2 {
+                for index in 0..self.debug_cpus.len() as u32 {
                     let task = custody.task(carrick_guest_arch::CpuId::new(index));
                     if task
                         .write_census(index as usize, &mut capture.zone_census)
@@ -7203,7 +7225,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
     /// Both CPUs share one root binding issued from `root_state` itself;
     /// callers cannot supply a second, possibly different, root binding.
     pub fn new(
-        mut cpus: [CarrierCpu<M>; 2],
+        mut cpus: Vec<CarrierCpu<M>>,
         custody: BootstrapCustody<Mem>,
         root_state: carrick_x86::arch_context::X86ArchContext,
     ) -> Self {
@@ -7230,13 +7252,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
             custody,
             root_state,
         } = self;
-        let debug_cpus: [Arc<CarrierCpuDebug>; 2] =
-            std::array::from_fn(|_| Arc::new(CarrierCpuDebug::default()));
+        let debug_cpus: Vec<Arc<CarrierCpuDebug>> = cpus
+            .iter()
+            .map(|_| Arc::new(CarrierCpuDebug::default()))
+            .collect();
         (
             root_state,
             ProductionCpuFactory {
                 native_entropy,
-                cpus: std::sync::Mutex::new(cpus.map(Some)),
+                cpus: std::sync::Mutex::new(cpus.into_iter().map(Some).collect()),
                 custody: Arc::new(std::sync::Mutex::new(custody)),
                 debug_cpus,
             },
@@ -7387,7 +7411,7 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     files: RetainedFileRegion,
     frame_inventory: Arc<dyn PhysicalFrameInventory>,
     pub(crate) private_anonymous_witness: crate::cpl0_private_witness::PrivateAnonymousWitness,
-    actual_run: Arc<[AtomicU32; 2]>,
+    actual_run: Arc<[AtomicU32; CPL0_MAX_CPUS]>,
     kernel_pod_storage: Vec<anonymous_owner::KernelPodStorage>,
     initial_inventory: Option<InitialInventory>,
     initial_rollback_fault: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
@@ -7425,7 +7449,7 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     )>,
     /// Per CPU: the owner-selected window this CPU's member is serving. The
     /// ring settles or withdraws it before the member can park.
-    anonymous_pending: [Option<anonymous_owner::PendingPrepare>; 2],
+    anonymous_pending: [Option<anonymous_owner::PendingPrepare>; CPL0_MAX_CPUS],
     /// The carrier's memory-ownership core (#3061): its MMs, their editor
     /// record, and the copy-on-write grants each MM owns (#2749).
     mm_core: anonymous_owner::X86MmCore,
@@ -8926,7 +8950,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             exec_owner: exec_service::X86ExecOwner::default(),
             exec_predecessors: exec_service::ExecPredecessorCustody::default(),
             root_exec_load: None,
-            anonymous_pending: [None, None],
+            anonymous_pending: [const { None }; CPL0_MAX_CPUS],
             mm_core,
             native_backing_pending: std::collections::BTreeMap::new(),
             cancelled_backing_pending: Vec::new(),
@@ -9037,7 +9061,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     pub fn admit_peer(&mut self) {
         self.0.peer_admission = InitialPeerAdmission::Ready;
     }
-    pub fn actual_run(&self) -> &Arc<[AtomicU32; 2]> {
+    pub fn actual_run(&self) -> &Arc<[AtomicU32; CPL0_MAX_CPUS]> {
         &self.0.actual_run
     }
     pub fn file_execution(&self) -> &Arc<RwLock<()>> {
@@ -9979,7 +10003,7 @@ pub fn prepare_boot(
             .ok_or_else(|| fail("shootdown table backing"))?
             .cast::<ShootdownTable>();
         shootdown.write(ShootdownTable::new());
-        for index in 0..2 {
+        for index in 0..CPL0_MAX_CPUS {
             let offset = index as u64 * STRIDE;
             let slot = ram
                 .host_ptr(
@@ -10179,7 +10203,7 @@ pub fn install_boot_memory<M: CarrierMemoryIo>(
     memory
         .initialize_fault_records(FrameGpa::new(KERNEL_REGION_GPA))
         .map_err(|error| fail(error.to_string()))?;
-    for index in 0..2 {
+    for index in 0..CPL0_MAX_CPUS {
         let binding = ram
             .host_ptr(
                 META_GPA + BINDING_OFFSET + index as u64 * STRIDE,

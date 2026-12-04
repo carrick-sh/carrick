@@ -20,6 +20,16 @@ use std::time::Duration;
 /// exposed count is far below this bound and the two are identical.
 pub const MAX_GUEST_CPUS: usize = 64;
 
+/// THE guest CPU count every carrier derives its topology from, on both ISAs
+/// (#3585): the host's online logical CPUs (`CARRICK_EXPOSED_CPUS` overrides
+/// it), clamped to the run queue's [`MAX_GUEST_CPUS`] lanes. Matching
+/// Docker, the guest sees the host's CPUs. A carrier whose mechanism holds
+/// fewer CPUs clamps this to its own capacity; it never invents another
+/// policy. An installed [`SchedulingPolicy`] replaces it per carrier.
+pub fn host_guest_cpu_count() -> usize {
+    carrick_host::host_facts::logical_cpu_count().clamp(1, MAX_GUEST_CPUS)
+}
+
 /// Strongly-typed guest CPU identifier (0-indexed). This is the identity the
 /// guest observes through `sched_getcpu`, `getcpu(2)` and `/proc/<pid>/stat`
 /// field 39, not a host core number.

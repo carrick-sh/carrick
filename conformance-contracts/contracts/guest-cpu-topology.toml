@@ -1,0 +1,39 @@
+# #3585: the guest's CPU count follows one neutral, host-derived source on
+# both ISAs (carrick_hal::host_guest_cpu_count). x86 CPL0 sizes its carrier
+# from it, bounded by the image's per-CPU capacity (CPL0_MAX_CPUS = 8).
+schema_version = 1
+id = "kernel.cpu-topology"
+title = "Guest CPU count follows the host topology through one neutral source"
+guest_surfaces = ["syscall:sched_getaffinity", "syscall:sched_setaffinity", "procfs:/proc/cpuinfo", "sysfs:/sys/devices/system/cpu/online", "vmm:kvm"]
+semantic_authority = ["man 2 sched_getaffinity", "man 3 sysconf (_SC_NPROCESSORS_ONLN)", "Linux Documentation/ABI/testing/sysfs-devices-system-cpu (online, cpu lists)", "native amd64 run of the same static binary (Docker exposes the host's online CPUs)"]
+fixture = "carrick-cli/tests/fixtures/x86_cpu_topology.c (static, native oracle)"
+scale_points = [3]
+structural_budgets = []
+rationale = """
+A guest sees the host's online CPUs (or CARRICK_EXPOSED_CPUS), as a Docker
+container does, up to the carrier's capacity: an x86 CPL0 guest on a host
+with more than CPL0_MAX_CPUS = 8 online CPUs sees 8, and the witness
+compares the native rows at that cap. carrick_hal::host_guest_cpu_count is the only derivation;
+the kernel default, HVF, KVM ARM and the KVM x86 carrier read it. The x86
+CPL0 carrier creates that many vCPUs (bounded by CPL0_MAX_CPUS = 8),
+stamps the count in the carrier capabilities, brings every non-boot CPU up
+as an idle peer, and sizes the scheduler policy and bound workers from it;
+the published count also answers the host-served /proc and /sys files.
+The x86 witness compares sched_getaffinity and _SC_NPROCESSORS_ONLN with
+the native run, and proves three threads run at once without reading a CPU
+number: each samples whether both others advance inside short windows
+(native on two CPUs prints 0). Red on main (2 CPUs, concurrency n/a).
+"""
+
+[bindings]
+vm_free = [
+  "carrick-runtime::carrier::tests::carrier_guest_cpu_count_is_the_neutral_host_topology",
+]
+embed = [
+  "carrick-cli::x86_kvm_run::serial_host::mounted_static_x86_cpu_topology_matches_native (production mounted x86 KVM run; native oracle; three concurrent threads)",
+]
+
+[bindings.unresolved]
+procfs = "x86 does not yet serve an open of /proc or /sys files (#2808); the witness compares those rows once it does."
+signed = "ARM keeps its existing host-derived topology; the HVF placement trap_engine_hvf_policy_cpu_count_is_carrier_fact runs on the director's signed lane. Soft AArch64 is a one-CPU RootOnly carrier."
+docker = "The witness uses the native amd64 run of the same static binary as the oracle; an arm64 Docker row is a follow-up."

@@ -489,10 +489,7 @@ pub type HvfAarch64Engine = Aarch64EngineCore<HvfAarch64Vmm>;
 /// created here (EL1 plan 1a D2): the root runs on a persistent executor's
 /// vCPU, which restores the staged state at the root's first load.
 pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
-    bring_up_with_cpu_count(
-        image,
-        carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS),
-    )
+    bring_up_with_cpu_count(image, carrick_hal::host_guest_cpu_count())
 }
 
 /// Production bring-up uses the carrier's installed scheduling policy count.
