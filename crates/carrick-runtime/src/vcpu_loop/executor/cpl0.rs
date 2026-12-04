@@ -70,14 +70,80 @@ use carrick_kernel::kernel::continuation::{
     ContinuationResumeEffects, RestartDecision, fold_continuation_completion, resume_continuation,
 };
 use carrick_kernel::kernel::objects::ThreadExecutionLease;
-use carrick_vmm_kvm::cpl0_boot::InitialProcessExit;
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit};
 use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
 use carrick_x86_cpl0_host::cpl0_boot::{
     ForwardSubject, GuestExitStatus, InitialSyscallDisposition, KernelStackSnapshot,
-    ProductionCpuFactory, ProductionCpuLease, ProductionForwardFrame,
+    PhysicalProcessExit, ProductionCpuFactory, ProductionCpuLease, ProductionForwardFrame,
 };
+
+/// A guest exception is an owned process outcome, separate from carrier failure.
+#[derive(Debug)]
+pub(crate) enum InitialProcessExit {
+    OwnedExit {
+        status: carrick_personality_linux::lifecycle::LinuxWaitStatus,
+        exits: usize,
+    },
+    RunFailed {
+        cause: carrick_core_abi::NativeRunFailureReport,
+        exits: usize,
+    },
+    Exited {
+        code: i32,
+        exits: usize,
+    },
+    Fault {
+        record: carrick_x86::FaultDoorbellRecord,
+        exits: usize,
+    },
+}
+
+pub(crate) fn initial_process_exit(exit: PhysicalProcessExit, exits: usize) -> InitialProcessExit {
+    match exit {
+        PhysicalProcessExit::Exited(status) => {
+            match carrick_personality_linux::lifecycle::LinuxWaitStatus::from_termination_status(
+                status,
+            ) {
+                Ok(status) => InitialProcessExit::OwnedExit { status, exits },
+                Err(_) => InitialProcessExit::RunFailed {
+                    cause: carrick_core_abi::NativeRunFailureReason::NativeInvalid
+                        .at_caller()
+                        .report(),
+                    exits,
+                },
+            }
+        }
+        PhysicalProcessExit::RunFailed(cause) => InitialProcessExit::RunFailed { cause, exits },
+    }
+}
+
+#[cfg(test)]
+mod root_exit_validation_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_signal_root_exits_are_typed_run_failures() {
+        for code in [0, 128, 256] {
+            for core_dump in [false, true] {
+                let outcome = PhysicalProcessExit::Exited(
+                    carrick_sched_core::process::TerminationStatus::signaled(code, core_dump),
+                );
+                let outcome = initial_process_exit(outcome, 1);
+                assert!(matches!(
+                    outcome,
+                    InitialProcessExit::RunFailed {
+                        cause: carrick_core_abi::NativeRunFailureReport {
+                            reason: carrick_core_abi::NativeRunFailureReason::NativeInvalid,
+                            ..
+                        },
+                        exits: 1
+                    }
+                ));
+            }
+        }
+    }
+}
 use carrick_x86_cpl0_host::host_readiness::{
     BoundHostFds, HostReadinessRequest, HostReadinessStep, ReadinessCrossing, ReadinessWait,
     StdioBinding, sample_host_readiness,
@@ -1434,6 +1500,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .ok_or_else(|| TrapError::Hypervisor("KVM total exit count overflow".into()))?;
+        self.physical.publish_retained_slots()?;
         self.physical.arm_loaded_kick(task, &self.idle_kick)?;
         #[cfg(feature = "kvm-pool-test-control")]
         if let Some(hook) = self.loaded_pre_entry_hook.clone() {
@@ -1526,9 +1593,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                 };
                 self.scheduler.poke_executor_control();
                 if let Some(status) = status {
-                    self.publish_exit(carrick_vmm_kvm::cpl0_boot::initial_process_exit(
-                        status, exited,
-                    ))?;
+                    self.publish_exit(initial_process_exit(status, exited))?;
                     Ok(ExecutorExit::Exited)
                 } else if let Some(settled) = self.physical.take_root_exec_settlement() {
                     // The run root's exec settled on this lane (#2142): its
@@ -1605,6 +1670,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         if !self.physical.is_idle_peer_slot() || self.completion_sent {
             return Ok(GuestIdleExit::Unsupported);
         }
+        self.physical.publish_retained_slots()?;
         match self.physical.run_idle_peer()? {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
                 let kernel = self.scheduler.kernel();
@@ -1638,9 +1704,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                 };
                 if let Some(status) = status {
                     let exits = self.total_exits.load(Ordering::Acquire);
-                    self.publish_exit(carrick_vmm_kvm::cpl0_boot::initial_process_exit(
-                        status, exits,
-                    ))?;
+                    self.publish_exit(initial_process_exit(status, exits))?;
                 } else {
                     #[cfg(feature = "kvm-pool-test-control")]
                     self.maybe_inject_death_after_exec_seal()?;

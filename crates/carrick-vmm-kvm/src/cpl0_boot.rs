@@ -14,7 +14,6 @@ use kvm_bindings::{
 };
 use kvm_ioctls::VmFd;
 
-use carrick_core_abi::X86_CPL0_INITIAL_EXTENT_MAX_SIZE;
 #[cfg(test)]
 use carrick_core_abi::{X86_INITIAL_BOOT_HEADER_GPA, X86InitialBootHeader};
 use carrick_el1::memory::reservations::{NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue};
@@ -299,8 +298,6 @@ pub struct Cpl0Carrier {
     pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
     topology: carrick_hal::carrier::CarrierTopology<KvmX86Carrier>,
-    /// The delta-free realtime calibration published at load, if any.
-    realtime_host_off: Option<u64>,
 }
 
 struct BootInputs {
@@ -735,12 +732,7 @@ impl Cpl0Carrier {
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
         topology: Option<carrick_hal::carrier::CarrierTopology<KvmX86Carrier>>,
     ) -> Result<Self, TrapError> {
-        if initial_extent_bytes == 0
-            || initial_extent_bytes > X86_CPL0_INITIAL_EXTENT_MAX_SIZE as usize
-            || !initial_extent_bytes.is_multiple_of(4096)
-        {
-            return Err(fail("invalid initial guest MM extent size"));
-        }
+        validate_initial_extent_bytes(initial_extent_bytes)?;
         Self::boot_bytes_inner(
             frame_inventory,
             image,
@@ -817,7 +809,6 @@ impl Cpl0Carrier {
             cpus,
             custody,
             topology: _,
-            realtime_host_off: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
         let mut workers = [None, None];
@@ -856,59 +847,21 @@ impl Cpl0Carrier {
         limits: InitialReservationLimits,
         native_realtime_delta: Option<i64>,
     ) -> Result<(), TrapError> {
-        let vvar = native_realtime_delta.and_then(|delta| self.calibrate_vvar(delta));
-        let vdso = carrick_mem::vdso::x8664_vdso_image_bytes();
-        let vvar_bytes = vvar.map(carrick_mem::vdso::X86NativeVvar::bytes);
-        let with_vdso = vvar_bytes
-            .as_ref()
-            .and_then(|vvar| image.clone().with_vdso(vvar, &vdso).ok())
-            .filter(|image| image.regions.len() <= carrick_core_abi::X86_INITIAL_MAX_REGIONS);
-        carrick_x86_cpl0_host::cpl0_boot::load_guest_mm(
+        carrick_x86_cpl0_host::cpl0_boot::load_guest_mm_for_clock(
             self,
-            with_vdso.as_ref().unwrap_or(image),
+            image,
             argv,
             env,
             limits,
-        )?;
-        // The syscall clock reads this ring-owned copy, never the user page.
-        if let Some(vvar) = vvar {
-            self.publish_realtime_offset(vvar.realtime_offset())?;
-            self.realtime_host_off = native_realtime_delta
-                .map(|delta| vvar.realtime_offset().wrapping_sub(delta as u64));
-        }
-        self.custody
-            .set_clock_vvar(vvar.filter(|_| with_vdso.is_some()));
-        Ok(())
-    }
-
-    fn publish_realtime_offset(&self, offset_ns: u64) -> Result<(), TrapError> {
-        publish_zone_realtime_offset(self.custody.ram(), offset_ns)
-            .ok_or_else(|| fail("realtime calibration zone"))
+            native_realtime_delta,
+        )
     }
 
     /// The ring realtime word's owner after load: the delta-free calibration
     /// and a publisher into this carrier's zone, for the container's clock
     /// (`ClockDomain::bind_ring_realtime`). `None` without a calibrated clock.
     pub fn ring_realtime_word(&self) -> Option<(u64, impl Fn(u64) + Send + Sync + 'static)> {
-        let host_off = self.realtime_host_off?;
-        let ram = Arc::clone(self.custody.ram());
-        Some((host_off, move |offset_ns| {
-            let _ = publish_zone_realtime_offset(&ram, offset_ns);
-        }))
-    }
-
-    fn calibrate_vvar(&self, delta: i64) -> Option<carrick_mem::vdso::X86NativeVvar> {
-        let freq = NonZeroU64::new(self.binding(0).tsc_hz.load(Ordering::Acquire))?;
-        let tsc = self.cpus[0]
-            .read_msr(carrick_x86::vdso::MSR_IA32_TSC)
-            .ok()?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        let wall_ns = u64::try_from(now.as_nanos()).ok()?;
-        Some(carrick_mem::vdso::X86NativeVvar::new(
-            freq, tsc, wall_ns, delta,
-        ))
+        self.custody.ring_realtime_word()
     }
 
     /// Resume the published initial MM through the existing shared Linux
@@ -1363,7 +1316,6 @@ impl Cpl0Carrier {
                 frame_inventory,
                 kernel_pod_storage,
             )?,
-            realtime_host_off: None,
         })
     }
 
@@ -2685,6 +2637,23 @@ impl carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier for Cpl0Carrier {
     }
 }
 
+impl carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier for Cpl0Carrier {
+    const BACKEND_LABEL: &'static str = "kvm-x86-cpl0";
+    type CpuIo = KvmCpuIo;
+
+    fn cpu0_tsc(&self) -> Option<u64> {
+        self.cpus[0].read_msr(carrick_x86::vdso::MSR_IA32_TSC).ok()
+    }
+
+    fn vcpu_budget(&self) -> usize {
+        Cpl0Carrier::vcpu_budget(self)
+    }
+
+    fn into_worker_parts(self, max_exits: usize) -> Result<ProductionWorkerParts, TrapError> {
+        Cpl0Carrier::into_worker_parts(self, max_exits)
+    }
+}
+
 pub(crate) trait Cpl0HostCustodyKvmExt {
     fn production_run_context(&self, slot: usize) -> Result<ProductionRunContext, TrapError>;
 }
@@ -3599,83 +3568,5 @@ mod watchdog_tests {
         watchdog.during_guest(|| ());
         std::thread::sleep(Duration::from_millis(300));
         assert!(!watchdog.expired());
-    }
-}
-
-/// A guest exception is an owned process outcome, separate from carrier failure.
-#[derive(::core::fmt::Debug)]
-pub enum InitialProcessExit {
-    OwnedExit {
-        status: carrick_personality_linux::lifecycle::LinuxWaitStatus,
-        exits: usize,
-    },
-    RunFailed {
-        cause: carrick_core_abi::NativeRunFailureReport,
-        exits: usize,
-    },
-    Exited {
-        code: i32,
-        exits: usize,
-    },
-    Fault {
-        record: carrick_x86::FaultDoorbellRecord,
-        exits: usize,
-    },
-}
-
-pub fn initial_process_exit(exit: PhysicalProcessExit, exits: usize) -> InitialProcessExit {
-    match exit {
-        PhysicalProcessExit::Exited(status) => {
-            match carrick_personality_linux::lifecycle::LinuxWaitStatus::from_termination_status(
-                status,
-            ) {
-                Ok(status) => InitialProcessExit::OwnedExit { status, exits },
-                Err(_) => InitialProcessExit::RunFailed {
-                    cause: carrick_core_abi::NativeRunFailureReason::NativeInvalid
-                        .at_caller()
-                        .report(),
-                    exits,
-                },
-            }
-        }
-        PhysicalProcessExit::RunFailed(cause) => InitialProcessExit::RunFailed { cause, exits },
-    }
-}
-
-/// Store the ring realtime word in the carrier zone held by `ram`.
-fn publish_zone_realtime_offset(ram: &GuestRam, offset_ns: u64) -> Option<()> {
-    let zone = ram.host_ptr(
-        META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
-        size_of::<X86Cpl0Zone>(),
-    )?;
-    // SAFETY: `ram` keeps the carrier's metadata window, and the aligned
-    // production zone in it, mapped; the published word is a single atomic.
-    unsafe { &*zone.cast::<X86Cpl0Zone>() }.publish_realtime_offset(offset_ns);
-    Some(())
-}
-
-#[cfg(test)]
-mod root_exit_validation_tests {
-    use super::*;
-    #[test]
-    fn invalid_signal_root_exits_are_typed_run_failures() {
-        for code in [0, 128, 256] {
-            for core_dump in [false, true] {
-                let outcome = PhysicalProcessExit::Exited(
-                    carrick_sched_core::process::TerminationStatus::signaled(code, core_dump),
-                );
-                let outcome = initial_process_exit(outcome, 1);
-                assert!(matches!(
-                    outcome,
-                    InitialProcessExit::RunFailed {
-                        cause: carrick_core_abi::NativeRunFailureReport {
-                            reason: carrick_core_abi::NativeRunFailureReason::NativeInvalid,
-                            ..
-                        },
-                        exits: 1
-                    }
-                ));
-            }
-        }
     }
 }
