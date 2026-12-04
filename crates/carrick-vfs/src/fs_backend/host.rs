@@ -411,6 +411,7 @@ pub struct HostFsBackend {
     /// [`CARRICK_HAS_META_XATTRS_XATTR`], stamped by `set_mode`/`set_owner`
     /// BEFORE the first xattr write.
     meta_xattr_seen: std::sync::atomic::AtomicBool,
+    next_copy_up_id: std::sync::atomic::AtomicU64,
     meta_xattr_absent_gen: std::sync::atomic::AtomicU64,
     /// Test-only scheduler seam, compiled out of the product closure.
     #[cfg(any(test, feature = "test-support"))]
@@ -1537,6 +1538,7 @@ impl HostFsBackend {
             marker_dirs: parking_lot::RwLock::new(std::collections::HashSet::new()),
             marker_absent_dirs: parking_lot::RwLock::new(std::collections::HashMap::new()),
             meta_xattr_seen: std::sync::atomic::AtomicBool::new(false),
+            next_copy_up_id: std::sync::atomic::AtomicU64::new(1),
             meta_xattr_absent_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             lower_entry_publish_hook: None,
@@ -1614,6 +1616,7 @@ impl HostFsBackend {
             marker_dirs: parking_lot::RwLock::new(std::collections::HashSet::new()),
             marker_absent_dirs: parking_lot::RwLock::new(std::collections::HashMap::new()),
             meta_xattr_seen: std::sync::atomic::AtomicBool::new(false),
+            next_copy_up_id: std::sync::atomic::AtomicU64::new(1),
             meta_xattr_absent_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             lower_entry_publish_hook: None,
@@ -5748,7 +5751,6 @@ impl FsBackend for HostFsBackend {
         times: Option<((i64, i64), (i64, i64))>,
         on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
     ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
-        static NEXT_COPY_UP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let _mutation = self.archive_mutation_gate.mutation();
         let normalized = normalize(to).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
@@ -5764,7 +5766,9 @@ impl FsBackend for HostFsBackend {
             }
         };
         let pid = std::process::id();
-        let seq = NEXT_COPY_UP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = self
+            .next_copy_up_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!("{COPY_UP_TEMP_PREFIX}{pid}.{seq}");
         let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
         let flags =
@@ -5874,8 +5878,6 @@ impl FsBackend for HostFsBackend {
         target: &str,
         on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
     ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
-        static NEXT_COPY_UP_SYMLINK_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
         let _mutation = self.archive_mutation_gate.mutation();
         let normalized = normalize(to).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
@@ -5886,7 +5888,9 @@ impl FsBackend for HostFsBackend {
             .ok_or(BackendError::Invalid)?;
         let target_c = std::ffi::CString::new(target).map_err(|_| BackendError::Invalid)?;
         let pid = std::process::id();
-        let seq = NEXT_COPY_UP_SYMLINK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = self
+            .next_copy_up_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!("{COPY_UP_TEMP_PREFIX}lnk.{pid}.{seq}");
         let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
 
