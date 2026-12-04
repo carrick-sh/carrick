@@ -54,6 +54,10 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
     )
     .expect("soft CPL0 boot");
     let facts = carrier.carrier_capabilities().expect("one boot stamp");
+    let topology =
+        carrick_hal::carrier::carrier_topology(&carrick_vmm_soft::carrier::SoftX86Carrier);
+    assert_eq!(facts.cpu_count(), topology.cpu_count());
+    assert_eq!(facts.vcpu_budget(), topology.vcpu_budget());
     {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
