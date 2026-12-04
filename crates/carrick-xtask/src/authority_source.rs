@@ -898,6 +898,14 @@ fn macro_tokens_name_backend_alias(
         _ => false,
     })
 }
+
+fn macro_tokens_contain_impl(tokens: TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Ident(name) => name == "impl",
+        TokenTree::Group(group) => macro_tokens_contain_impl(group.stream()),
+        _ => false,
+    })
+}
 // Recover import aliases and logical declarations from literal Rust macro
 // inputs with the same parser. File classification uses the independent token
 // literal census above, whether or not these inputs parse as Rust syntax.
@@ -3292,13 +3300,14 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         let scope = self.prefix();
         if item.ident.is_some()
             && (contains_authority_tokens(item.mac.tokens.clone(), &self.census.vocabulary)
-                || macro_tokens_name_backend_alias(
-                    item.mac.tokens.clone(),
-                    &self.census.aliases,
-                    &self.census.projections,
-                    &scope,
-                    &mut self.census.alias_resolution,
-                ))
+                || (macro_tokens_contain_impl(item.mac.tokens.clone())
+                    && macro_tokens_name_backend_alias(
+                        item.mac.tokens.clone(),
+                        &self.census.aliases,
+                        &self.census.projections,
+                        &scope,
+                        &mut self.census.alias_resolution,
+                    )))
         {
             self.census.unknown_apis.push(format!(
                 "authority macro {owner} has no compiler-resolved call owner"
