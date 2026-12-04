@@ -76,48 +76,6 @@ pub enum ExecStage1Replacement {
 /// existing `crate::vmm::ForkRamStrategy` references keep resolving.
 pub use carrick_hal::ForkRamStrategy;
 
-/// Stamp the one immutable carrier-wide `CarrierCapabilities` record into a
-/// stopped carrier's retained EL1 zone before any guest boot instruction runs.
-/// Shared by HVF, KVM ARM, and the soft AArch64 carrier so every ARM backend
-/// enforces the same once-only, conflict-refusing protocol.
-///
-/// The stamp is admitted against `V::PROFILE` first: a record
-/// that advertises a policy the backend does not implement never boots.
-pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
-    zone: &carrick_el1_abi::ZoneTables,
-    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-) -> Result<(), TrapError> {
-    admit_carrier_capabilities::<V>(capabilities)?;
-    match zone.carrier_capabilities() {
-        None if zone.publish_carrier_capabilities(capabilities) => Ok(()),
-        Some(existing) if existing == capabilities => Ok(()),
-        Some(_) => Err(TrapError::Hypervisor(
-            "carrier capabilities conflict at EL1 boot".into(),
-        )),
-        None => Err(TrapError::Hypervisor(
-            "carrier capabilities publication raced at EL1 boot".into(),
-        )),
-    }
-}
-
-/// Build backend `V`'s carrier record from its facts and
-/// `V::PROFILE`: the policy rows a backend stamps are the
-/// constant its code branches on, never a second list.
-pub const fn el1_carrier_capabilities<V: Aarch64Vmm>(
-    executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors,
-    cpu_count: carrick_guest_arch::carrier_capabilities::CpuCount,
-    vcpu_budget: carrick_guest_arch::carrier_capabilities::VcpuBudget,
-    counter_frequency: carrick_guest_arch::CounterFrequency,
-) -> carrick_guest_arch::carrier_capabilities::CarrierCapabilities {
-    carrick_guest_arch::carrier_capabilities::CarrierCapabilities::from_implemented(
-        executors,
-        cpu_count,
-        vcpu_budget,
-        counter_frequency,
-        V::PROFILE.policies,
-    )
-}
-
 /// Admit a carrier record against what backend `V` really implements.
 pub fn admit_carrier_capabilities<V: Aarch64Vmm>(
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
@@ -735,7 +693,7 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
 
     /// What this backend really implements, declared beside the overrides
     /// that implement it. Its carrier record is admitted against this before
-    /// any guest instruction ([`stamp_el1_carrier_capabilities`]).
+    /// any guest instruction (through `carrick_hal::carrier::stamp_carrier_capabilities`).
     const PROFILE: carrick_hal::carrier::CarrierProfile = AARCH64_DEFAULT_PROFILE;
 
     /// Physical counter rate the backend exposes to guest EL1. A carrier

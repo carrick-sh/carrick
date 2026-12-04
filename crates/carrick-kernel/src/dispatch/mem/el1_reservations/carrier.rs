@@ -411,11 +411,11 @@ mod tests {
                 _backing: backing,
             };
             if let Some(record) = record {
-                assert!(
+                assert!(unsafe {
                     carrier_zone(&access)
                         .expect("zone")
                         .publish_carrier_capabilities(record)
-                );
+                });
             }
             access
         }

@@ -6,8 +6,7 @@ use carrick_guest_arch::carrier_capabilities::{
     CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ImplementedPolicies, PolicyConflict,
     ThreadExecutors, VcpuBudget,
 };
-use carrick_sched_core::ZoneTables;
-use zerocopy::FromZeros;
+pub use carrick_sched_core::CarrierCapabilitiesSlot;
 
 /// Rows a carrier's production paths implement. The policy fields are the
 /// existing K2 implementation declaration, kept beside the backend code.
@@ -135,22 +134,26 @@ pub enum CapabilityConflict {
 }
 
 /// Mint, admit, and stamp on the actual retained zone before guest entry.
-pub fn stamp_carrier_capabilities<B, C>(
-    _backend: &B,
+/// A backend cannot submit a hand-built record to this entry:
+/// ```compile_fail,E0308
+/// use carrick_hal::carrier::{stamp_carrier_capabilities, CarrierBackend, CarrierTopology};
+/// use carrick_guest_arch::{CounterFrequency, carrier_capabilities::CarrierCapabilities};
+/// fn forge<B: CarrierBackend>(topology: &CarrierTopology, record: &CarrierCapabilities, counter: CounterFrequency) {
+///     let _ = stamp_carrier_capabilities::<B>(topology, record, counter);
+/// }
+/// ```
+pub fn stamp_carrier_capabilities<B: CarrierBackend>(
     topology: &CarrierTopology,
-    slot: &ZoneTables<C>,
+    slot: &CarrierCapabilitiesSlot,
     counter: CounterFrequency,
-) -> Result<(), CapabilityConflict>
-where
-    B: CarrierBackend,
-    C: Copy + Send + Sync + FromZeros,
-{
+) -> Result<(), CapabilityConflict> {
     let record = topology.capabilities::<B>(counter);
     record
         .admit(B::PROFILE.policies)
         .map_err(CapabilityConflict::Policy)?;
-    match slot.carrier_capabilities() {
-        None if slot.publish_carrier_capabilities(record) => Ok(()),
+    match slot.read() {
+        // SAFETY: the HAL mint owns the stopped or local staging slot.
+        None if unsafe { slot.publish_carrier_capabilities_unchecked(record) } => Ok(()),
         Some(existing) if !<B::Image as CarrierImage>::EXACT_POLICIES && existing == record => {
             Ok(())
         }

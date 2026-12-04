@@ -72,21 +72,12 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         std::num::NonZeroU64::new(crate::guest_setup::host_cntfrq_el0()).ok_or_else(|| {
             TrapError::Hypervisor("KVM ARM counter frequency absent or zero before boot".into())
         })?;
-    let cpu_count = u8::try_from(
-        carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS),
-    )
-    .map_err(|_| TrapError::Hypervisor("KVM ARM CPU count exceeds ABI".into()))?;
-    let cpu_count = std::num::NonZeroU8::new(cpu_count)
-        .ok_or_else(|| TrapError::Hypervisor("KVM ARM CPU count is zero".into()))?;
-    let budget = std::num::NonZeroU32::new(u32::from(cpu_count.get()))
-        .ok_or_else(|| TrapError::Hypervisor("KVM ARM vCPU budget is zero".into()))?;
-    let capabilities = carrick_aarch64::el1_carrier_capabilities::<KvmAarch64Vmm>(
-        carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-        carrick_guest_arch::carrier_capabilities::CpuCount::new(cpu_count),
-        carrick_guest_arch::carrier_capabilities::VcpuBudget::new(budget),
+    let capabilities = publish_carrier_facts(
+        image,
+        &ram,
         carrick_guest_arch::CounterFrequency::new(frequency),
-    );
-    publish_carrier_facts(image, &ram, capabilities)?;
+        None,
+    )?;
     let vmm = KvmAarch64Vmm {
         vm,
         ram,
@@ -98,9 +89,11 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
 fn publish_carrier_facts(
     image: &AddressSpace,
     ram: &GuestRam,
-    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-) -> Result<(), TrapError> {
-    if has_el1_zone(image) {
+    counter: carrick_guest_arch::CounterFrequency,
+    expected: Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities>,
+) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let local_slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
+    let slot = if has_el1_zone(image) {
         let ptr = ram
             .host_ptr(
                 carrick_el1_abi::EL1_ZONE_BASE,
@@ -111,9 +104,20 @@ fn publish_carrier_facts(
             })?;
         // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
         let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
-        carrick_aarch64::stamp_el1_carrier_capabilities::<KvmAarch64Vmm>(zone, capabilities)?;
+        zone.carrier_capabilities_slot()
+    } else {
+        &local_slot
+    };
+    let topology = carrick_hal::carrier::carrier_topology(&KvmArmCarrier);
+    carrick_hal::carrier::stamp_carrier_capabilities::<KvmArmCarrier>(&topology, slot, counter)
+        .map_err(|error| TrapError::Hypervisor(format!("KVM ARM capability stamp: {error:?}")))?;
+    let record = slot.read().ok_or_else(|| {
+        TrapError::Hypervisor("KVM ARM capability stamp missing after publication".into())
+    })?;
+    if expected.is_some_and(|old| old != record) {
+        return Err(TrapError::Hypervisor("KVM ARM capability topology changed at exec".into()));
     }
-    Ok(())
+    Ok(record)
 }
 
 fn has_el1_zone(image: &AddressSpace) -> bool {
@@ -579,7 +583,12 @@ impl Aarch64Vmm for KvmAarch64Vmm {
         //    old image). `build_for_image` refuses any window that would back the
         //    unmapped SENTINEL_GPA, so the sentinel hole stays a stage-2 MMIO fault.
         let new_ram = GuestRam::build_for_image(new_image).map_err(os_to_trap)?;
-        publish_carrier_facts(new_image, &new_ram, self.capabilities)?;
+        publish_carrier_facts(
+            new_image,
+            &new_ram,
+            self.capabilities.counter_frequency(),
+            Some(self.capabilities),
+        )?;
 
         // 2. Unregister EVERY currently-registered KVM memory slot on the LIVE VM
         //    (`KVM_SET_USER_MEMORY_REGION` with memory_size = 0). Slot ids are dense
