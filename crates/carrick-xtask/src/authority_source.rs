@@ -2343,22 +2343,31 @@ fn collect_glob_imports(
             walk(&item.tree, Vec::new(), &mut modules);
             let scope = self.scope.join("::");
             self.imports.extend(modules.into_iter().flat_map(|module| {
-                let relative = !module.starts_with("crate::")
-                    && !module.starts_with("self::")
-                    && !module.starts_with("super::");
-                let module = if let Some(rest) = module.strip_prefix("crate::") {
-                    format!("{}::{rest}", self.scope[0])
-                } else if let Some(rest) = module.strip_prefix("self::") {
-                    format!("{scope}::{rest}")
-                } else if let Some(rest) = module.strip_prefix("super::") {
-                    format!(
-                        "{}::{rest}",
-                        scope
-                            .rsplit_once("::")
-                            .map_or(scope.as_str(), |(parent, _)| parent)
-                    )
-                } else {
+                let mut segments = module.split("::").peekable();
+                let first = segments.peek().copied().unwrap_or_default();
+                let relative = !matches!(first, "crate" | "self" | "super");
+                let module = if relative {
                     module
+                } else {
+                    let mut target = if first == "crate" {
+                        self.scope[0].clone()
+                    } else {
+                        scope.clone()
+                    };
+                    if first != "super" {
+                        segments.next();
+                    }
+                    while segments.peek() == Some(&"super") {
+                        segments.next();
+                        if let Some((parent, _)) = target.rsplit_once("::") {
+                            target = parent.to_owned();
+                        }
+                    }
+                    for segment in segments {
+                        target.push_str("::");
+                        target.push_str(segment);
+                    }
+                    target
                 };
                 let mut candidates = vec![(scope.clone(), module.clone())];
                 if relative {
