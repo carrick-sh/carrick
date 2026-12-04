@@ -2182,11 +2182,12 @@ fn mounted_static_x86_threads_first_touch_publishes_no_shootdown_per_fault() {
         "first-touch shootdown rendezvous (pages per thread, count): {observed:?} \
          peer-active grants {peer_grants} cpu mask {cpu_mask:#x}"
     );
-    // The threads overlapped: grants were settled on both CPUs, and at
-    // least one while the other CPU was inside the guest.
+    // The threads overlapped: grants were settled on at least two CPUs of
+    // the carrier's topology (#3585), and at least one while another CPU
+    // was inside the guest.
     assert!(
-        cpu_mask == 0b11 && peer_grants > 0,
-        "the four threads never ran on both CPUs at once: cpu mask {cpu_mask:#x}, \
+        cpu_mask.count_ones() >= 2 && peer_grants > 0,
+        "the four threads never ran on two CPUs at once: cpu mask {cpu_mask:#x}, \
          peer-active grants {peer_grants}"
     );
     assert!(
@@ -3220,65 +3221,6 @@ fn mounted_static_x86_affinity_matches_native() {
     assert_eq!(
         String::from_utf8_lossy(&guest.stdout),
         String::from_utf8_lossy(&native.stdout),
-        "guest stdout vs the native oracle; status: {:?}; stderr: {}",
-        guest.status,
-        String::from_utf8_lossy(&guest.stderr)
-    );
-    assert_eq!(guest.status.code(), Some(0));
-}
-
-/// #3585: the x86 guest's CPU count follows the host topology through the
-/// one neutral source, as Docker shows it: `sched_getaffinity`,
-/// `_SC_NPROCESSORS_ONLN` (and `/sys/devices/system/cpu/online` and
-/// `/proc/cpuinfo` once x86 serves their open, #2808) print the native
-/// run's values, and three live threads
-/// spin on three distinct CPUs at once. A fixed two-vCPU carrier prints 2
-/// and fewer than three concurrent CPUs.
-#[test]
-fn mounted_static_x86_cpu_topology_matches_native() {
-    if skip_without_kvm() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let elf = dir.path().join("cpu-topology");
-    let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/x86_cpu_topology.c");
-    x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
-    let native = Command::new(&elf)
-        .env_remove("CARRICK_EXPOSED_CPUS")
-        .timeout(Duration::from_secs(5))
-        .output()
-        .expect("run native x86 CPU topology oracle");
-    assert_eq!(native.status.code(), Some(0));
-    let native_stdout = String::from_utf8_lossy(&native.stdout).into_owned();
-    assert!(
-        native_stdout.contains("concurrent 3\n"),
-        "this witness needs a host with three or more online CPUs: {native_stdout}"
-    );
-    let guest = run_mounted_binary(&elf, "cpu-topology", false);
-    // x86 does not yet serve an open of `/proc` or `/sys` files (#2808): a
-    // file row the guest could not open (`-1`) is left out of both sides
-    // until that gap closes. Every other row must match the native run.
-    let guest_stdout = String::from_utf8_lossy(&guest.stdout).into_owned();
-    let refused: Vec<&str> = guest_stdout
-        .lines()
-        .filter(|line| line.ends_with(" -1"))
-        .filter_map(|line| line.split(' ').next())
-        .filter(|name| matches!(*name, "sys_online" | "cpuinfo_processors"))
-        .collect();
-    let comparable = |text: &str| {
-        text.lines()
-            .filter(|line| {
-                !refused
-                    .iter()
-                    .any(|name| line.starts_with(&format!("{name} ")))
-            })
-            .map(|line| format!("{line}\n"))
-            .collect::<String>()
-    };
-    assert_eq!(
-        comparable(&guest_stdout),
-        comparable(&native_stdout),
         "guest stdout vs the native oracle; status: {:?}; stderr: {}",
         guest.status,
         String::from_utf8_lossy(&guest.stderr)
@@ -4889,6 +4831,66 @@ fn run_mounted_binary_within(
 mod serial_host {
     use super::*;
 
+    // Concurrency is measured, so it runs outside the parallel KVM population.
+    /// #3585: the x86 guest's CPU count follows the host topology through the
+    /// one neutral source, as Docker shows it: `sched_getaffinity`,
+    /// `_SC_NPROCESSORS_ONLN` (and `/sys/devices/system/cpu/online` and
+    /// `/proc/cpuinfo` once x86 serves their open, #2808) print the native
+    /// run's values, and three live threads
+    /// spin on three distinct CPUs at once. A fixed two-vCPU carrier prints 2
+    /// and fewer than three concurrent CPUs.
+    #[test]
+    fn mounted_static_x86_cpu_topology_matches_native() {
+        if skip_without_kvm() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("cpu-topology");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/x86_cpu_topology.c");
+        x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+        let native = Command::new(&elf)
+            .env_remove("CARRICK_EXPOSED_CPUS")
+            .timeout(Duration::from_secs(5))
+            .output()
+            .expect("run native x86 CPU topology oracle");
+        assert_eq!(native.status.code(), Some(0));
+        let native_stdout = String::from_utf8_lossy(&native.stdout).into_owned();
+        assert!(
+            native_stdout.contains("concurrent 3\n"),
+            "this witness needs a host with three or more online CPUs: {native_stdout}"
+        );
+        let guest = run_mounted_binary(&elf, "cpu-topology", false);
+        // x86 does not yet serve an open of `/proc` or `/sys` files (#2808): a
+        // file row the guest could not open (`-1`) is left out of both sides
+        // until that gap closes. Every other row must match the native run.
+        let guest_stdout = String::from_utf8_lossy(&guest.stdout).into_owned();
+        let refused: Vec<&str> = guest_stdout
+            .lines()
+            .filter(|line| line.ends_with(" -1"))
+            .filter_map(|line| line.split(' ').next())
+            .filter(|name| matches!(*name, "sys_online" | "cpuinfo_processors"))
+            .collect();
+        let comparable = |text: &str| {
+            text.lines()
+                .filter(|line| {
+                    !refused
+                        .iter()
+                        .any(|name| line.starts_with(&format!("{name} ")))
+                })
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            comparable(&guest_stdout),
+            comparable(&native_stdout),
+            "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+            guest.status,
+            String::from_utf8_lossy(&guest.stderr)
+        );
+        assert_eq!(guest.status.code(), Some(0));
+    }
+
     #[test]
     fn mounted_static_x86_deadline_captures_parked_wait() {
         if skip_without_kvm() {
@@ -4946,7 +4948,8 @@ mod serial_host {
         assert!(
             capture["physical"]["vcpus"]
                 .as_array()
-                .is_some_and(|rows| rows.len() == 2
+                .is_some_and(|rows| rows.len()
+                    == carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::production_cpu_count()
                     && rows.iter().all(|row| row
                         .as_str()
                         .is_some_and(|text| text.contains("last_stopped_gprs="))))

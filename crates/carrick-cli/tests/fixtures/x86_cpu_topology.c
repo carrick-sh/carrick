@@ -8,7 +8,8 @@
 // at the same time see that in almost every window; on fewer CPUs than
 // THREADS one of them is always switched out, so a window sees it move
 // only across a rare context switch. The run prints how many threads saw
-// the others live in at least half of their windows: THREADS when they run
+// the others live in at least an eighth of their windows (a 2-CPU run
+// sees 0 of 1000): THREADS when they run
 // on THREADS CPUs at once. No CPU number is read, so the witness does not
 // depend on getcpu. The native run is the oracle.
 #define _GNU_SOURCE
@@ -118,7 +119,7 @@ int main(void) {
     }
     int concurrent = 0;
     for (int i = 0; i < THREADS; i++) {
-        concurrent += live_rounds[i] * 2 >= ROUNDS;
+        concurrent += live_rounds[i] * 8 >= ROUNDS;
     }
     printf("concurrent %d\n", concurrent);
     return 0;

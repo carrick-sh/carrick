@@ -28,7 +28,7 @@ vm_free = [
   "carrick-runtime::carrier::tests::carrier_guest_cpu_count_is_the_neutral_host_topology",
 ]
 embed = [
-  "carrick-cli::x86_kvm_run::mounted_static_x86_cpu_topology_matches_native (production mounted x86 KVM run; native oracle; three concurrent threads)",
+  "carrick-cli::x86_kvm_run::serial_host::mounted_static_x86_cpu_topology_matches_native (production mounted x86 KVM run; native oracle; three concurrent threads)",
 ]
 
 [bindings.unresolved]
