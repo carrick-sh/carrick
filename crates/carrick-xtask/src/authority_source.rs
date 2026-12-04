@@ -2895,132 +2895,165 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             .as_ref()
             .map(|parent| format!("{parent}::{name}"));
         let carrier_backend = item.trait_.as_ref().is_some_and(|(_, path, _)| {
-            let ty = syn::Type::Path(syn::TypePath {
-                qself: None,
-                path: path.clone(),
-            });
-            let direct = authority_type(
-                &ty,
-                &self.census.aliases,
-                &self.census.projections,
-                &lookup_scope,
-                &mut self.census.alias_resolution,
-                &["CarrierBackend"],
-                false,
-            );
-            if direct {
-                return true;
-            }
-            let name = path
-                .segments
-                .last()
-                .map(|segment| segment.ident.unraw().to_string());
-            let scope = lookup_scope;
-            let Some(name) = name else {
-                return false;
-            };
-            let mut candidates: Vec<String> = self
-                .glob_imports
-                .iter()
-                .filter(|(import_scope, _)| {
-                    scope == *import_scope || scope.starts_with(&format!("{import_scope}::"))
-                })
-                .map(|(_, module)| module.clone())
-                .collect();
-            if path.segments.len() > 1 {
-                let module = path
-                    .segments
-                    .iter()
-                    .take(path.segments.len() - 1)
-                    .map(|segment| segment.ident.unraw().to_string())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                let (module, _) = resolve_module_path(&module, &scope, &self.krate);
-                candidates.push(module);
-            }
-            let mut seen = BTreeSet::new();
-            let mut index = 0;
-            while index < candidates.len() {
-                let module = candidates[index].clone();
-                index += 1;
-                if !seen.insert(module.clone()) {
+            // Expand trait-name aliases before resolving module aliases and
+            // globs. `impl Local` may import `renamed::Backend`, where both
+            // `Local` and `renamed` are independent source aliases.
+            let mut trait_paths = vec![(path.clone(), lookup_scope.clone())];
+            let mut expanded = BTreeSet::new();
+            let mut path_index = 0;
+            while path_index < trait_paths.len() {
+                let (candidate, alias_scope) = trait_paths[path_index].clone();
+                path_index += 1;
+                if !expanded.insert(format!("{alias_scope}::{}", semantic_tokens(&candidate))) {
                     continue;
                 }
-                if let Ok(aliased) = syn::parse_str::<syn::Type>(&format!("{module}::{name}"))
-                    && authority_type(
-                        &aliased,
-                        &self.census.aliases,
-                        &self.census.projections,
-                        &scope,
-                        &mut self.census.alias_resolution,
-                        &["CarrierBackend"],
-                        false,
-                    )
-                {
+                let (_, keys) = type_alias_keys(
+                    &syn::TypePath {
+                        qself: None,
+                        path: candidate,
+                    },
+                    &alias_scope,
+                );
+                for key in keys {
+                    for alias in self.census.aliases.get(&key).into_iter().flatten() {
+                        if let syn::Type::Path(alias) = alias
+                            && alias.qself.is_none()
+                        {
+                            let next_scope = key
+                                .rsplit_once("::")
+                                .map_or(alias_scope.as_str(), |(scope, _)| scope);
+                            trait_paths.push((alias.path.clone(), next_scope.to_owned()));
+                        }
+                    }
+                }
+            }
+            for (path, scope) in trait_paths {
+                let ty = syn::Type::Path(syn::TypePath {
+                    qself: None,
+                    path: path.clone(),
+                });
+                if authority_type(
+                    &ty,
+                    &self.census.aliases,
+                    &self.census.projections,
+                    &scope,
+                    &mut self.census.alias_resolution,
+                    &["CarrierBackend"],
+                    false,
+                ) {
                     return true;
                 }
-                // A qualified impl may name a module re-export rather than
-                // the trait alias directly (`use crate::bridge as renamed;
-                // impl renamed::Backend for ...`). Follow that prefix through
-                // the same source alias table before traversing its globs.
-                let mut split_points = module
-                    .match_indices("::")
-                    .map(|(at, _)| at)
-                    .collect::<Vec<_>>();
-                split_points.push(module.len());
-                for at in split_points {
-                    let prefix_name = &module[..at];
-                    let suffix = &module[at..];
-                    let mut alias_keys = vec![prefix_name.to_owned()];
-                    let mut parent = scope.as_str();
-                    loop {
-                        alias_keys.push(format!("{parent}::{prefix_name}"));
-                        let Some((outer, _)) = parent.rsplit_once("::") else {
-                            break;
-                        };
-                        parent = outer;
+                let Some(name) = path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.unraw().to_string())
+                else {
+                    continue;
+                };
+                let mut candidates: Vec<String> = self
+                    .glob_imports
+                    .iter()
+                    .filter(|(import_scope, _)| {
+                        scope == *import_scope || scope.starts_with(&format!("{import_scope}::"))
+                    })
+                    .map(|(_, module)| module.clone())
+                    .collect();
+                if path.segments.len() > 1 {
+                    let module = path
+                        .segments
+                        .iter()
+                        .take(path.segments.len() - 1)
+                        .map(|segment| segment.ident.unraw().to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let (module, _) = resolve_module_path(&module, &scope, &self.krate);
+                    candidates.push(module);
+                }
+                let mut seen = BTreeSet::new();
+                let mut index = 0;
+                while index < candidates.len() {
+                    let module = candidates[index].clone();
+                    index += 1;
+                    if !seen.insert(module.clone()) {
+                        continue;
                     }
-                    for key in alias_keys {
-                        let Some(targets) = self.census.aliases.get(&key) else {
-                            continue;
-                        };
-                        let alias_scope = key
-                            .rsplit_once("::")
-                            .map_or(scope.as_str(), |(scope, _)| scope);
-                        for target in targets {
-                            if let syn::Type::Path(path) = target
-                                && path.qself.is_none()
-                            {
-                                let path = path
-                                    .path
-                                    .segments
-                                    .iter()
-                                    .map(|part| part.ident.unraw().to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("::");
-                                let (resolved, relative) =
-                                    resolve_module_path(&path, alias_scope, &self.krate);
-                                candidates.push(format!("{resolved}{suffix}"));
-                                if relative {
-                                    let mut parent = alias_scope;
-                                    loop {
-                                        candidates.push(format!("{parent}::{resolved}{suffix}"));
-                                        let Some((outer, _)) = parent.rsplit_once("::") else {
-                                            break;
-                                        };
-                                        parent = outer;
+                    if let Ok(aliased) = syn::parse_str::<syn::Type>(&format!("{module}::{name}"))
+                        && authority_type(
+                            &aliased,
+                            &self.census.aliases,
+                            &self.census.projections,
+                            &scope,
+                            &mut self.census.alias_resolution,
+                            &["CarrierBackend"],
+                            false,
+                        )
+                    {
+                        return true;
+                    }
+                    // A qualified impl may name a module re-export rather than
+                    // the trait alias directly (`use crate::bridge as renamed;
+                    // impl renamed::Backend for ...`). Follow that prefix through
+                    // the same source alias table before traversing its globs.
+                    let mut split_points = module
+                        .match_indices("::")
+                        .map(|(at, _)| at)
+                        .collect::<Vec<_>>();
+                    split_points.push(module.len());
+                    for at in split_points {
+                        let prefix_name = &module[..at];
+                        let suffix = &module[at..];
+                        let mut alias_keys = vec![prefix_name.to_owned()];
+                        let mut parent = scope.as_str();
+                        loop {
+                            alias_keys.push(format!("{parent}::{prefix_name}"));
+                            let Some((outer, _)) = parent.rsplit_once("::") else {
+                                break;
+                            };
+                            parent = outer;
+                        }
+                        for key in alias_keys {
+                            let Some(targets) = self.census.aliases.get(&key) else {
+                                continue;
+                            };
+                            let alias_scope = key
+                                .rsplit_once("::")
+                                .map_or(scope.as_str(), |(scope, _)| scope);
+                            for target in targets {
+                                if let syn::Type::Path(path) = target
+                                    && path.qself.is_none()
+                                {
+                                    let path = path
+                                        .path
+                                        .segments
+                                        .iter()
+                                        .map(|part| part.ident.unraw().to_string())
+                                        .collect::<Vec<_>>()
+                                        .join("::");
+                                    let (resolved, relative) =
+                                        resolve_module_path(&path, alias_scope, &self.krate);
+                                    candidates.push(format!("{resolved}{suffix}"));
+                                    if relative {
+                                        let mut parent = alias_scope;
+                                        loop {
+                                            candidates
+                                                .push(format!("{parent}::{resolved}{suffix}"));
+                                            let Some((outer, _)) = parent.rsplit_once("::") else {
+                                                break;
+                                            };
+                                            parent = outer;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    candidates.extend(
+                        self.glob_imports
+                            .iter()
+                            .filter(|(import_scope, _)| *import_scope == module)
+                            .map(|(_, next)| next.clone()),
+                    );
                 }
-                candidates.extend(
-                    self.glob_imports
-                        .iter()
-                        .filter(|(import_scope, _)| *import_scope == module)
-                        .map(|(_, next)| next.clone()),
-                );
             }
             false
         });
