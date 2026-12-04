@@ -45,6 +45,18 @@ use crate::carrier_cpu::{KvmCarrierCpu, KvmCpuIo};
 use crate::carrier_memory::CarrierMachine;
 use crate::{KvmKickHandle, KvmVcpu, KvmVm};
 
+/// KVM x86's measured carrier inputs before CPL0 publication.
+pub struct KvmX86Carrier;
+impl carrick_hal::carrier::CarrierBackend for KvmX86Carrier {
+    type Image = carrick_hal::carrier::Cpl0Image;
+    const PROFILE: carrick_hal::carrier::CarrierProfile =
+        carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_PROFILE;
+    fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new(u32::try_from(crate::kvm::max_vcpus()).unwrap_or(u32::MAX))
+            .unwrap_or(core::num::NonZeroU32::MIN)
+    }
+}
+
 const _: [(); carrick_x86_cpl0_host::cpl0_boot::MAX_CPUID_ENTRIES] =
     [(); kvm_bindings::KVM_MAX_CPUID_ENTRIES];
 
