@@ -1903,7 +1903,10 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     /// so every page reads zero again, as a fresh anonymous map does
     /// (mmap(2)), and its admission and drain debts go, so the slot is held
     /// by nothing, exactly as a newly prepared one, until the grant's
-    /// publication admits and aliases it. Its frames keep their identity:
+    /// publication admits and aliases it. The caller must also refuse reuse
+    /// while the carrier's shootdown table retains an unserved request for
+    /// this exact address owner, including a member stopped in the host.
+    /// Its frames keep their identity:
     /// they stayed `mm`'s, and return with its retirement.
     ///
     /// # Safety
@@ -1912,9 +1915,10 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     /// retired in ring (munmap's retirement invalidates the range on every
     /// CPU running `mm`, or locally, before the owed return is journaled:
     /// `InitialWords::invalidate_range`) or unlinked by a host edit whose
-    /// drain its caller ran under the same exclusion: no translation of the
-    /// slot's frames survives in any context of `mm`. The drain debts are
-    /// those drains, already acknowledged.
+    /// drain its caller ran under the same exclusion. The caller has also
+    /// checked the retained shootdown table for every member of this exact
+    /// address owner. No member may still owe a drain before its old frames
+    /// are discarded and the slot's ledger debts are cleared.
     pub unsafe fn reclaim_vacated(
         &mut self,
         mm: NonZeroU64,
