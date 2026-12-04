@@ -111,7 +111,8 @@ const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
 pub fn soft_carrier_capabilities()
 -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
     let slot = soft_stamped_slot()?;
-    slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))
+    slot.read()
+        .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))
 }
 
 fn soft_stamped_slot() -> Result<carrick_hal::carrier::CarrierCapabilitiesSlot, TrapError> {
@@ -138,11 +139,15 @@ pub fn stamp_soft_boot_carrier_capabilities(
     write_gpa: impl FnOnce(u64, &[u8]) -> Result<(), TrapError>,
 ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
     let slot = soft_stamped_slot()?;
-    let capabilities = slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
+    let capabilities = slot
+        .read()
+        .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
     cpu.named.cntfrq = SystemValue(capabilities.counter_frequency().raw().get());
     let slot_gpa = carrick_el1_abi::EL1_ZONE_BASE
         + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
-    let slot_bytes = slot.encoded().ok_or_else(|| TrapError::Hypervisor("soft carrier encoded stamp missing".into()))?;
+    let slot_bytes = slot
+        .encoded()
+        .ok_or_else(|| TrapError::Hypervisor("soft carrier encoded stamp missing".into()))?;
     write_gpa(slot_gpa, &slot_bytes)?;
     Ok(capabilities)
 }
@@ -3508,10 +3513,13 @@ where
         carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
             &topology,
             slot,
-            carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).unwrap_or(core::num::NonZeroU64::MIN)),
+            carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).unwrap_or(core::num::NonZeroU64::MIN),
+            ),
         )
         .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
-        let capabilities = slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
+        slot.read()
+            .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
         let mailbox_ptr = stage2
             .host_ptr(
                 LINUX_SYSCALL_MAILBOX_BASE,

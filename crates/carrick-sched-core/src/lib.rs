@@ -3388,7 +3388,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     ) -> bool {
         // SAFETY: compatibility for existing callers; S1 removes this raw
         // publication route after every backend calls the HAL mint.
-        unsafe { self.carrier_capabilities.publish_carrier_capabilities_unchecked(capabilities) }
+        unsafe {
+            self.carrier_capabilities
+                .publish_carrier_capabilities_unchecked(capabilities)
+        }
     }
 
     pub fn carrier_capabilities(
