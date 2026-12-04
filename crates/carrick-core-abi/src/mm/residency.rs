@@ -4,7 +4,7 @@ use crate::{
     PinnedMetadataExtent, ReservationMetadataAllocator,
 };
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 #[cfg(test)]
 mod interleaving_tests;
@@ -1089,14 +1089,41 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         if !identity.valid() {
             return Err(FrameGrantResidencyRefusal::InvalidIdentity);
         }
-        // All size classes share one table. Check every covered page before
-        // admission so unlike classes cannot publish overlapping grants.
-        // Exact-MM editors serialize publications for this MM.
-        for page in (identity.semantic_base..identity.semantic_base + identity.len)
-            .step_by(GRANT_PAGE_SIZE as usize)
-        {
-            if self.lookup_held(identity.mm_key, page).is_some() {
-                return Err(FrameGrantResidencyRefusal::Overlap);
+        // All size classes share one table. Visit only the hash buckets
+        // whose rows can overlap the proposed interval, once per class.
+        // Looking up every covered page rescanned the same larger classes
+        // up to 512 times. A one-page grant still inspects only its nearby
+        // buckets rather than walking every row in the table.
+        let end = identity.semantic_base + identity.len;
+        for (segment_index, segment) in self.segments().enumerate() {
+            for class in 0..=EL1_FRAME_GRANT_TARGET_SIZE
+                .div_ceil(GRANT_PAGE_SIZE)
+                .trailing_zeros()
+            {
+                let grain = GRANT_PAGE_SIZE << class;
+                let first = identity.semantic_base / grain;
+                let last = (end - 1) / grain;
+                // A row's length is at most this class's grain. It can start
+                // in the bucket before `first`, then extend into the grant.
+                for bucket in first.saturating_sub(1)..=last {
+                    if self
+                        .scan_bucket(
+                            segment,
+                            segment_index,
+                            identity.mm_key,
+                            bucket,
+                            class,
+                            &|_, _, other, _| {
+                                (identity.semantic_base < other.semantic_base + other.len
+                                    && other.semantic_base < end)
+                                    .then_some(())
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(FrameGrantResidencyRefusal::Overlap);
+                    }
+                }
             }
         }
         let reservation = self
@@ -1613,6 +1640,63 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         }
     }
 
+    /// One hash chain shared by page lookup and interval overlap admission.
+    /// The state epoch authenticates the row after the predicate reads its
+    /// identity; a peer MM may retire and reuse this slot concurrently.
+    fn scan_bucket<T>(
+        &self,
+        segment: &ResidencySegment,
+        segment_index: usize,
+        mm_key: u64,
+        bucket: u64,
+        class: u32,
+        accept: &impl Fn(
+            usize,
+            &FrameGrantResidencyRecord,
+            FrameGrantResidencyIdentity,
+            u64,
+        ) -> Option<T>,
+    ) -> Option<(usize, FrameGrantResidencyIdentity, u64, T)> {
+        for probe in 0..GRANT_PROBES {
+            let slot = Self::probe(mm_key, bucket, class, probe);
+            let record = &segment.slots[slot];
+            pause::at(Point::Probe { class });
+            let epoch = record.state.load(Ordering::Acquire);
+            match epoch & GRANT_STATE_MASK {
+                GRANT_EMPTY => break,
+                GRANT_LIVE => {
+                    let identity = record.identity();
+                    // This is a read sequence across separate relaxed
+                    // fields. Keep them before the epoch recheck on ARM so
+                    // a reused slot cannot authenticate a torn identity.
+                    fence(Ordering::Acquire);
+                    // The identity fields are separate relaxed atomics. A
+                    // peer MM may reuse the slot between those loads; do not
+                    // let a predicate perform arithmetic on a torn snapshot.
+                    if identity.mm_key == mm_key
+                        && record.state.load(Ordering::Acquire) == epoch
+                        && let Some(found) = accept(
+                            segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                            record,
+                            identity,
+                            epoch,
+                        )
+                        && record.state.load(Ordering::Acquire) == epoch
+                    {
+                        return Some((
+                            segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
+                            identity,
+                            epoch,
+                            found,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// One pass of [`Self::find_row`].
     fn scan_row(
         &self,
@@ -1631,34 +1715,30 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
                     .into_iter()
                     .flatten()
                 {
-                    for probe in 0..GRANT_PROBES {
-                        let slot = Self::probe(mm_key, candidate, class, probe);
-                        let record = &segment.slots[slot];
-                        let epoch = record.state.load(Ordering::Acquire);
-                        match epoch & GRANT_STATE_MASK {
-                            GRANT_EMPTY => break,
-                            GRANT_LIVE => {
-                                let identity = record.identity();
-                                if identity.mm_key == mm_key
-                                    && page >= identity.semantic_base
-                                    && page - identity.semantic_base < identity.len
-                                    && accept(record)
-                                    && record.state.load(Ordering::Acquire) == epoch
-                                {
-                                    let bit = ((page - identity.semantic_base) / GRANT_PAGE_SIZE)
-                                        as usize;
-                                    return Some(FrameGrantResidencyPage {
-                                        slot: segment_index * FRAME_GRANT_RESIDENCY_SLOTS + slot,
-                                        identity,
-                                        expected_ipa: identity.physical_ipa
-                                            + bit as u64 * GRANT_PAGE_SIZE,
-                                        epoch,
-                                        bit,
-                                    });
-                                }
+                    if let Some((slot, identity, epoch, bit)) = self.scan_bucket(
+                        segment,
+                        segment_index,
+                        mm_key,
+                        candidate,
+                        class,
+                        &|_, record, identity, _| {
+                            if page >= identity.semantic_base
+                                && page - identity.semantic_base < identity.len
+                                && accept(record)
+                            {
+                                Some(((page - identity.semantic_base) / GRANT_PAGE_SIZE) as usize)
+                            } else {
+                                None
                             }
-                            _ => {}
-                        }
+                        },
+                    ) {
+                        return Some(FrameGrantResidencyPage {
+                            slot,
+                            identity,
+                            expected_ipa: identity.physical_ipa + bit as u64 * GRANT_PAGE_SIZE,
+                            epoch,
+                            bit,
+                        });
                     }
                 }
                 pause::at(Point::Scanned { class });
@@ -2235,6 +2315,93 @@ mod tests {
             frame_id: 12,
             owner_generation: 13,
             inventory_revision: 14,
+        }
+    }
+
+    /// A full grant is one admission, so overlap validation must not rescan
+    /// every size class for each of its 512 pages. Count actual hash-chain
+    /// candidates through production `try_publish`; the hook only observes.
+    #[test]
+    fn full_grant_publication_has_bounded_overlap_work() {
+        use std::{cell::Cell, rc::Rc};
+
+        for pages in [1, 16, 512] {
+            let table = table();
+            let grant = FrameGrantResidencyIdentity {
+                semantic_base: 0x40_0000,
+                physical_ipa: 0x80_0000,
+                len: pages * GRANT_PAGE_SIZE,
+                ..identity()
+            };
+            let probes = Rc::new(Cell::new(0_usize));
+            let observed = Rc::clone(&probes);
+            let slot = pause::with(
+                move |point| {
+                    if matches!(point, Point::Probe { .. }) {
+                        observed.set(observed.get() + 1);
+                    }
+                },
+                || table.try_publish(grant),
+            );
+            assert!(slot.is_ok());
+            assert!(probes.get() > 0, "overlap work bypassed the measured scan");
+            assert!(
+                probes.get() <= 2 * pages as usize + 32,
+                "{pages} page grant's overlap validation visited {} candidates",
+                probes.get()
+            );
+            for address in [
+                grant.semantic_base,
+                grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+            ] {
+                assert_eq!(table.lookup(grant.mm_key, address).unwrap().identity, grant);
+            }
+            let overlap = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len - GRANT_PAGE_SIZE,
+                physical_ipa: 0x100_0000,
+                len: GRANT_PAGE_SIZE,
+                ..grant
+            };
+            assert_eq!(
+                table.try_publish(overlap),
+                Err(FrameGrantResidencyRefusal::Overlap)
+            );
+            let adjacent = FrameGrantResidencyIdentity {
+                semantic_base: grant.semantic_base + grant.len,
+                ..overlap
+            };
+            assert!(table.try_publish(adjacent).is_ok());
+
+            let blocked = self::table();
+            assert!(blocked.try_publish(overlap).is_ok());
+            assert_eq!(
+                blocked.try_publish(grant),
+                Err(FrameGrantResidencyRefusal::Overlap),
+                "the grant must see a one-page row at its final page"
+            );
+            if pages == 16 {
+                let preceding = self::table();
+                let span = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + 3 * GRANT_PAGE_SIZE,
+                    len: 2 * GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert!(preceding.try_publish(span).is_ok());
+                let shifted = FrameGrantResidencyIdentity {
+                    semantic_base: grant.semantic_base + 4 * GRANT_PAGE_SIZE,
+                    ..grant
+                };
+                assert_ne!(
+                    span.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    shifted.semantic_base / (2 * GRANT_PAGE_SIZE),
+                    "the overlap must cross a class-one bucket boundary"
+                );
+                assert_eq!(
+                    preceding.try_publish(shifted),
+                    Err(FrameGrantResidencyRefusal::Overlap),
+                    "a row from the preceding class bucket spans into the grant"
+                );
+            }
         }
     }
 

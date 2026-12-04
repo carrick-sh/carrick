@@ -23,6 +23,8 @@ pub(super) enum Point {
     SourceRead { slot: usize },
     /// A lookup has scanned one size class and not yet the next.
     Scanned { class: u32 },
+    /// One hashed residency-row candidate was inspected.
+    Probe { class: u32 },
     /// `is_guest_committed` has found the page's row and not yet read its
     /// bit.
     Found { slot: usize },
