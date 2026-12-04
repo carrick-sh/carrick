@@ -1,0 +1,88 @@
+just --justfile /var/tmp/3623-evidence/justfile check-disk
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running `target/debug/carrick-xtask host-lease --mode gate -- cargo --locked --config 'build.rustc-wrapper=""' run --locked -p carrick-xtask -- worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' run --locked -p carrick-xtask -- check-disk --floor-gib 20 --warn-gib 75`
+host-lease: acquired gate at /tmp/carrick-host-lease.lock
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running `target/debug/carrick-xtask worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' run --locked -p carrick-xtask -- check-disk --floor-gib 20 --warn-gib 75`
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running `target/debug/carrick-xtask check-disk --floor-gib 20 --warn-gib 75`
+disk: 88 GiB free (floor 20 GiB, warning mark 75 GiB)
+cargo --locked --config 'build.rustc-wrapper=""' run --locked -p carrick-xtask -- host-lease --mode carrick -- just --justfile /var/tmp/3623-evidence/justfile _build-debug 
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running `target/debug/carrick-xtask host-lease --mode carrick -- just --justfile /var/tmp/3623-evidence/justfile _build-debug`
+host-lease: acquired carrick at /tmp/carrick-host-lease.lock
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running `target/debug/carrick-xtask worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' build -p carrick-cli --no-default-features --features syscall-shim,platform-linux`
+   Compiling carrick-core v0.1.0 (/var/tmp/3623-evidence/crates/carrick-core)
+   Compiling hashbrown v0.17.1
+   Compiling tokio-util v0.7.18
+   Compiling indexmap v2.14.0
+   Compiling reqwest v0.12.28
+   Compiling toml_edit v0.22.27
+   Compiling carrick-personality-api v0.1.0 (/var/tmp/3623-evidence/crates/carrick-personality-api)
+   Compiling carrick-personality-linux v0.1.0 (/var/tmp/3623-evidence/crates/carrick-personality-linux)
+   Compiling oci-client v0.15.0
+   Compiling toml v0.8.23
+   Compiling carrick-vmm-kvm v0.1.0 (/var/tmp/3623-evidence/crates/carrick-vmm-kvm)
+   Compiling carrick-el1-abi v0.1.0 (/var/tmp/3623-evidence/crates/carrick-el1-abi)
+   Compiling carrick-guest-mem v0.1.0 (/var/tmp/3623-evidence/crates/carrick-guest-mem)
+   Compiling carrick-el1-image v0.1.0 (/var/tmp/3623-evidence/crates/carrick-el1-image)
+   Compiling carrick-observability v0.1.0 (/var/tmp/3623-evidence/crates/carrick-observability)
+   Compiling carrick-host v0.1.0 (/var/tmp/3623-evidence/crates/carrick-host)
+   Compiling carrick-el1 v0.1.0 (/var/tmp/3623-evidence/crates/carrick-el1)
+   Compiling carrick-el1-linux v0.1.0 (/var/tmp/3623-evidence/crates/carrick-el1-linux)
+   Compiling carrick-spec v0.1.0 (/var/tmp/3623-evidence/crates/carrick-spec)
+   Compiling carrick-image v0.1.0 (/var/tmp/3623-evidence/crates/carrick-image)
+   Compiling carrick-softmmu v0.1.0 (/var/tmp/3623-evidence/crates/carrick-softmmu)
+   Compiling carrick-softcpu-aarch64 v0.1.0 (/var/tmp/3623-evidence/crates/carrick-softcpu-aarch64)
+   Compiling carrick-conformance-contract v0.1.0 (/var/tmp/3623-evidence/crates/carrick-conformance-contract)
+warning: carrick-el1-image@0.1.0: EL1 stack unregistered native retirement: 4391 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring vector input: 6135 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native admission: 8967 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork publication: 10134 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork descriptors: 10246 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd inheritance: 5095 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd retirement: 9159 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork context: 3687 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork settlement: 4006 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service admission: 5830 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack host-owned return work: 8294 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service continuation: 6166 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service refusal: 6231 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native backing reply: 9190 / 11311 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring completed copyout: 10583 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring poll readiness: 8071 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe copyout: 9975 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe backing preparation: 6774 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native wait copy: 12263 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack declined fault signal: 11159 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal delivery copy: 11575 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service signal delivery: 10999 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack resumed signal delivery copy: 11575 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal supply admission: 11477 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal terminal exit: 8039 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal return: 6951 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack anonymous munmap: 4840 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack metadata grant: 5416 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack backing retirement: 8136 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack descriptor drain: 5736 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 image budget: 1572512 bytes loaded / 2097152 bytes; 524640 bytes headroom (margin 16384)
+warning: carrick-el1-image@0.1.0: EL1 image census: 1492773 B (2888 syms); btree 83864 B (126), drop_in_place 40632 B (96), fmt/Debug 21836 B (105)
+   Compiling carrick-mem v0.1.0 (/var/tmp/3623-evidence/crates/carrick-mem)
+   Compiling carrick-hal v0.1.0 (/var/tmp/3623-evidence/crates/carrick-hal)
+   Compiling carrick-thread v0.1.0 (/var/tmp/3623-evidence/crates/carrick-thread)
+   Compiling carrick-host-linux v0.1.0 (/var/tmp/3623-evidence/crates/carrick-host-linux)
+   Compiling carrick-vfs v0.1.0 (/var/tmp/3623-evidence/crates/carrick-vfs)
+   Compiling carrick-aarch64 v0.1.0 (/var/tmp/3623-evidence/crates/carrick-aarch64)
+   Compiling carrick-x86 v0.1.0 (/var/tmp/3623-evidence/crates/carrick-x86)
+   Compiling carrick-x86-cpl0-host v0.1.0 (/var/tmp/3623-evidence/crates/carrick-x86-cpl0-host)
+   Compiling carrick-kernel v0.1.0 (/var/tmp/3623-evidence/crates/carrick-kernel)
+   Compiling carrick-softcpu-aarch64-host v0.1.0 (/var/tmp/3623-evidence/crates/carrick-softcpu-aarch64-host)
+warning: carrick-vmm-kvm@0.1.0: CPL0 image budget (carrick-x86-cpl0): 2002320 bytes loaded / 4194304 bytes; 2191984 bytes headroom (margin 16384)
+warning: carrick-vmm-kvm@0.1.0: CPL0 image budget (carrick-x86-cpl0-test): 2023529 bytes loaded / 4194304 bytes; 2170775 bytes headroom (margin 16384)
+warning: carrick-vmm-kvm@0.1.0: CPL0 image budget (carrick-x86-cpl0-fixture): 2056585 bytes loaded / 4194304 bytes; 2137719 bytes headroom (margin 16384)
+   Compiling carrick-runtime v0.1.0 (/var/tmp/3623-evidence/crates/carrick-runtime)
+   Compiling carrick-engine v0.1.0 (/var/tmp/3623-evidence/crates/carrick-engine)
+   Compiling carrick-embed v0.1.0 (/var/tmp/3623-evidence/crates/carrick-embed)
+   Compiling carrick-cli v0.1.0 (/var/tmp/3623-evidence/crates/carrick-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 44s

@@ -1,0 +1,4 @@
+host-lease: acquired gate at /tmp/carrick-host-lease.lock
+2026-12-04T21:16:53.926008Z ERROR carrick_runtime::vcpu_loop::executor: executor worker died index=4 error=hypervisor operation failed: CPL0 fatal exit at l0/src/native_process.rs:1746:5: fatal_boot; ring return addresses: 0xffffffff8016bd9e 0xffffffff80062cf0 0xffffffff80093dd0 0xffffffff8008f801 0xffffffff80091d1c 0xffffffff8004cdd5 0xffffffff800e48d9 0xffffffff8019e411 0xffffffff800d615a 0xffffffff80008bda 0xffffffff800042f4 0xffffffff80152f87
+carrick: configuration refused: hypervisor operation failed: CPL0 fatal exit at l0/src/native_process.rs:1746:5: fatal_boot; ring return addresses: 0xffffffff8016bd9e 0xffffffff80062cf0 0xffffffff80093dd0 0xffffffff8008f801 0xffffffff80091d1c 0xffffffff8004cdd5 0xffffffff800e48d9 0xffffffff8019e411 0xffffffff800d615a 0xffffffff80008bda 0xffffffff800042f4 0xffffffff80152f87
+error: Recipe `lease` failed with exit code 125

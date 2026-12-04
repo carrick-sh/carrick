@@ -1,0 +1,6 @@
+run=ev3623-8-03 exit=98 reap=0
+run=ev3623-8-04 exit=125 reap=0
+run=ev3623-8-05 exit=125 reap=0
+run=ev3623-8-06 exit=98 reap=0
+run=ev3623-8-07 exit=125 reap=0
+run=ev3623-8-08 exit=125 reap=0

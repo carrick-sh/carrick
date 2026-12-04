@@ -1,0 +1,14 @@
+{
+  "image": "docker.io/library/x86-kvm-hello:latest",
+  "digest": "sha256:055e9e860567db8fa25bb00fdcd67af60eeee450beb093216d796937bb87b8af",
+  "image_dir": "/var/tmp/3623-evidence/gates/home/images/docker.io/library/x86-kvm-hello/latest",
+  "config_size": 65,
+  "layers": [
+    {
+      "digest": "sha256:d33858dca85a62a33788b0a165cc6d92bd6fdc4557f0280b7e927ebde8ea312c",
+      "media_type": "application/vnd.oci.image.layer.v1.tar",
+      "size": 10240,
+      "path": "/var/tmp/3623-evidence/gates/home/blobs/sha256/d33858dca85a62a33788b0a165cc6d92bd6fdc4557f0280b7e927ebde8ea312c"
+    }
+  ]
+}

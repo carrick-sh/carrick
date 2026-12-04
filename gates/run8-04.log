@@ -1,0 +1,1470 @@
+host-lease: acquired gate at /tmp/carrick-host-lease.lock
+timeout rounds 02 workers 00
+2026-12-04T20:22:14.190026Z ERROR carrick_runtime::vcpu_loop::executor::settlement: executor failed a claimed task thread=ThreadKey { tid: LinuxTid(138907), serial: ThreadSerial(6) } generation=ExecutionGeneration(1) reason=SnapshotSaveFailed resolved=true site=crates/carrick-runtime/src/vcpu_loop/executor.rs:954:42
+2026-12-04T20:22:14.190465Z ERROR carrick_runtime::vcpu_loop::executor: executor worker died index=0 error=hypervisor operation failed: KVM save and detach: hypervisor operation failed: unregistered detach CR3: root 0x4ea4000, rip 0xffffffff8016bedd
+2026-12-04T20:22:14.192817Z ERROR carrick_runtime::prepare: executor died after the guest exit was the run's result death=executor worker died index=0 executor=1 error=hypervisor operation failed: KVM save and detach: hypervisor operation failed: unregistered detach CR3: root 0x4ea4000, rip 0xffffffff8016bedd error=persistent executor pool shutdown failed: hypervisor operation failed: KVM save and detach: hypervisor operation failed: unregistered detach CR3: root 0x4ea4000, rip 0xffffffff8016bedd; executor destroy failed: hypervisor operation failed: carrier CPU still owns a task or failed detach
+{
+  "command": [],
+  "exit_code": 125,
+  "image": "x86-kvm-hello:latest",
+  "report": {
+    "deferred_syscalls": [],
+    "execution_witness": {
+      "anonymous_private_mms": [
+        {
+          "cpu_mask": 3,
+          "generation": 9,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 1024,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 10,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 11,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 12,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 13,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 14,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 15,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 16,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 17,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 18,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 19,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 20,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 21,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 22,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 23,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 24,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 25,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 26,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 27,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 28,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 29,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 30,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 31,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 32,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 33,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 34,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 35,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 36,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 37,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 38,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 39,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 40,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 41,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 42,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 43,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 44,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 45,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 46,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 47,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 48,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 49,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 50,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 51,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 52,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 53,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 54,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 55,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 56,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 57,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 58,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 59,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 60,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 61,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 62,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 63,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 64,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 65,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 66,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 67,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 68,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 69,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 70,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 71,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 72,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 73,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 74,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 75,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 76,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 77,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 78,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 79,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 80,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 81,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 82,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 83,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 84,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 85,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 86,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 87,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 88,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 89,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 90,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 91,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 92,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 93,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 94,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 95,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 96,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 97,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 98,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 99,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 100,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 101,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 102,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 103,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 104,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 105,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 106,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 107,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 108,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 109,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 110,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 111,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 112,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 113,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 114,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 115,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 116,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 117,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 118,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 119,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 120,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 121,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 432,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 122,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 123,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 124,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 125,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 126,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 127,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 128,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 129,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 130,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 131,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 132,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 133,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 134,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 135,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 136,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 137,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 138,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 139,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 140,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 141,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 142,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 143,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 144,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 145,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 146,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 147,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 148,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 149,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 150,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 151,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 152,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 153,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 154,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 155,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 156,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 157,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 158,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 159,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 160,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 161,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 8,
+          "generation": 162,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 163,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 164,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 165,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 166,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 32,
+          "generation": 167,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 168,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 169,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 170,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 16,
+          "generation": 171,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 208,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 172,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 128,
+          "generation": 173,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 4,
+          "generation": 174,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 175,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 176,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 1,
+          "generation": 177,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 2,
+          "generation": 178,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 176,
+          "root": 82411520
+        },
+        {
+          "cpu_mask": 64,
+          "generation": 179,
+          "incarnation": 1,
+          "mm": 1,
+          "private_pages": 256,
+          "root": 82411520
+        }
+      ],
+      "anonymous_private_pages": 39808,
+      "backend": "kvm-x86-cpl0",
+      "cross_mm_private_aliases": 0,
+      "fork_stock_families": [
+        {
+          "count": 912,
+          "family": "loan"
+        },
+        {
+          "count": 2,
+          "family": "quarantined_child"
+        },
+        {
+          "count": 2,
+          "family": "returned_child"
+        }
+      ],
+      "guest_entries": 7362,
+      "host_forward_families": [
+        {
+          "count": 1,
+          "family": "host_crossing"
+        }
+      ],
+      "host_forwards": 1,
+      "host_stage2_faults": 27561,
+      "large_page_windows": 0,
+      "live_memslots": 28,
+      "peak_memslots": 29,
+      "peer_active_private_grants": 177,
+      "physical_crossing_families": [
+        {
+          "count": 4969,
+          "family": "owner_grant"
+        },
+        {
+          "count": 2,
+          "family": "child_retire"
+        },
+        {
+          "count": 8,
+          "family": "run_failure"
+        },
+        {
+          "count": 4,
+          "family": "space_retired"
+        }
+      ],
+      "portal_exits": 4984,
+      "reservation_node_banks": 0,
+      "shootdown_rendezvous": 1800
+    },
+    "partial_syscalls": [],
+    "proc_read_unimplemented": [],
+    "summary": {
+      "deferred_syscall_invocations": 0,
+      "distinct_deferred_syscalls": 0,
+      "distinct_partial_syscalls": 0,
+      "distinct_proc_read_unimplemented": 0,
+      "distinct_ring_refused_syscalls": 0,
+      "distinct_sys_read_unimplemented": 0,
+      "distinct_unhandled_ioctls": 0,
+      "distinct_unhandled_syscalls": 0,
+      "distinct_unknown_syscall_flags": 0,
+      "distinct_unsupported_signals": 0,
+      "fast_path_blind_spots": 0,
+      "partial_syscall_invocations": 0,
+      "ring_refused_invocations": 0,
+      "syscall_invocations": 1,
+      "syscall_returns_errno": 0,
+      "syscall_returns_ok": 0,
+      "unhandled_ioctl_invocations": 0,
+      "unhandled_syscall_invocations": 0,
+      "unknown_syscall_flag_invocations": 0
+    },
+    "sys_read_unimplemented": [],
+    "unhandled_ioctls": [],
+    "unhandled_syscalls": [],
+    "unknown_syscall_flags": [],
+    "unsupported_signals": []
+  },
+  "stderr": "carrick: run failed: native process quarantined at ative_process_runtime.rs:8179:36\n",
+  "stdout": "",
+  "store": "/var/tmp/3623-evidence/gates/home",
+  "trap_limit_hit": false,
+  "traps": 892
+}
+error: Recipe `lease` failed with exit code 125
