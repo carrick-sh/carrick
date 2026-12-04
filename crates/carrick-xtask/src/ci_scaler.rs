@@ -79,6 +79,8 @@ pub enum ScalerError {
     Guard(&'static str),
     #[error("unexpected object directory: {0:?}")]
     UnexpectedObjectDirectory(String),
+    #[error("Git transient object directory prevents a consistent copy: {0:?}")]
+    TransientObjectDirectory(String),
     #[error("{0}")]
     Usage(String),
     #[error("I/O: {0}")]
