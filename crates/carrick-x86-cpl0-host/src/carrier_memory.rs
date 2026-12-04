@@ -1033,7 +1033,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     bootstrap: false,
                 },
             );
-            if let Err(reason) = self.holds.register(slot) {
+            if let Err(reason) = self.holds.register_class(slot, b.extent.len) {
                 self.quarantined = true;
                 return Err(hold_error(reason));
             }
@@ -1878,7 +1878,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             return None;
         }
         self.holds
-            .vacated_slots(key(mm))
+            .vacated_slots(key(mm), len)
             .filter_map(|index| self.slots.get(&index))
             .find(|slot| {
                 let extent = &slot.backing.extent;
