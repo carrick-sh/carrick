@@ -346,6 +346,25 @@ fn named_macro_cannot_hide_a_backend_impl() {
     );
 }
 
+#[test]
+fn named_macro_cannot_hide_an_imported_backend_trait() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "use carrick_hal::carrier::CarrierBackend as Backend; macro_rules! hide_backend { () => { struct Planted; impl Backend for Planted {} } }\n",
+    )
+    .unwrap();
+    let error = load_census(root).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("authority macro carrick_outside::hide_backend")
+    );
+}
+
 fn ceilings(count: u64) -> AuthorityDebtCeilings {
     AuthorityDebtCeilings {
         schema: 1,

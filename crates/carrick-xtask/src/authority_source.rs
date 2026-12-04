@@ -852,6 +852,34 @@ fn contains_authority_tokens(
         _ => false,
     })
 }
+
+fn macro_tokens_name_backend_alias(
+    tokens: TokenStream,
+    aliases: &BTreeMap<String, Vec<syn::Type>>,
+    projections: &Projections,
+    scope: &str,
+    resolution: &mut AliasResolution,
+) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Group(group) => {
+            macro_tokens_name_backend_alias(group.stream(), aliases, projections, scope, resolution)
+        }
+        TokenTree::Ident(name) => {
+            syn::parse_str::<syn::Type>(&name.unraw().to_string()).is_ok_and(|ty| {
+                authority_type(
+                    &ty,
+                    aliases,
+                    projections,
+                    scope,
+                    resolution,
+                    &["CarrierBackend"],
+                    false,
+                )
+            })
+        }
+        _ => false,
+    })
+}
 // Recover import aliases and logical declarations from literal Rust macro
 // inputs with the same parser. File classification uses the independent token
 // literal census above, whether or not these inputs parse as Rust syntax.
@@ -3243,8 +3271,16 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         } else {
             self.owner(&name, item.span())
         };
+        let scope = self.prefix();
         if item.ident.is_some()
-            && contains_authority_tokens(item.mac.tokens.clone(), &self.census.vocabulary)
+            && (contains_authority_tokens(item.mac.tokens.clone(), &self.census.vocabulary)
+                || macro_tokens_name_backend_alias(
+                    item.mac.tokens.clone(),
+                    &self.census.aliases,
+                    &self.census.projections,
+                    &scope,
+                    &mut self.census.alias_resolution,
+                ))
         {
             self.census.unknown_apis.push(format!(
                 "authority macro {owner} has no compiler-resolved call owner"
