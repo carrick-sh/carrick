@@ -60,6 +60,24 @@ fn planted_capability_mint_is_attributed_to_its_production_owner() {
 }
 
 #[test]
+fn planted_safe_wire_decode_is_still_counted_as_a_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub fn planted() { let _ = CarrierCapabilities::decode_from_wire(1, 1, 0); }\n",
+    )
+    .unwrap();
+    let census = load_census(root).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_outside::planted"
+            && site.operation == "carrier_capability_mint:decode_from_wire"
+    }));
+}
+
+#[test]
 fn indirect_capability_mint_reference_is_attributed_to_its_production_owner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -75,6 +93,43 @@ fn indirect_capability_mint_reference_is_attributed_to_its_production_owner() {
         site.owner == "carrick_outside::planted"
             && site.operation == "carrier_capability_mint:from_parts_unchecked"
     }));
+}
+
+#[test]
+fn imported_capability_mint_alias_is_attributed_to_its_production_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub fn planted() { use CarrierCapabilities::from_parts_unchecked as mint; let _ = mint(42); }\n",
+    )
+    .unwrap();
+    let census = load_census(root).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_outside::planted"
+            && site.operation == "carrier_capability_mint:from_parts_unchecked"
+    }));
+}
+
+#[test]
+fn named_macro_cannot_hide_a_capability_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "macro_rules! hide_mint { () => { CarrierCapabilities::from_parts_unchecked(42) } }\n",
+    )
+    .unwrap();
+    let error = load_census(root).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("authority macro carrick_outside::hide_mint")
+    );
 }
 
 fn ceilings(count: u64) -> AuthorityDebtCeilings {
