@@ -933,19 +933,18 @@ fn macro_tokens_name_crate_backend_alias(
                 .strip_prefix(alias_scope)
                 .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("::"))
                 && names.contains(name)
+        }) && targets.iter().any(|target| {
+            let alias_scope = key.rsplit_once("::").map_or(scope, |(parent, _)| parent);
+            authority_type(
+                target,
+                aliases,
+                projections,
+                alias_scope,
+                resolution,
+                &["CarrierBackend"],
+                false,
+            )
         })
-            && targets.iter().any(|target| {
-                let alias_scope = key.rsplit_once("::").map_or(scope, |(parent, _)| parent);
-                authority_type(
-                    target,
-                    aliases,
-                    projections,
-                    alias_scope,
-                    resolution,
-                    &["CarrierBackend"],
-                    false,
-                )
-            })
     })
 }
 // Recover import aliases and logical declarations from literal Rust macro
