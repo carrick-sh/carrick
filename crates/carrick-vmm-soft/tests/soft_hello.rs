@@ -17,7 +17,8 @@ use carrick_kernel::kernel::KernelContext;
 use carrick_vmm_soft::{SoftBootImage, SoftCarrier, publish_worker_backings};
 use carrick_x86_cpl0_host::carrier_cpu::CarrierRunExit;
 use carrick_x86_cpl0_host::cpl0_boot::{
-    InitialReservationLimits, PhysicalProcessExit, initial_extent_bytes_for, load_guest_mm,
+    Cpl0BootCarrier as _, InitialReservationLimits, PhysicalProcessExit, initial_extent_bytes_for,
+    load_guest_mm,
 };
 
 use carrick_x86_cpl0_host::host_readiness::{
@@ -163,6 +164,30 @@ fn boot_initial_mm(
         MAX_BLOCKS,
     )
     .map_err(|error| format!("setup: {error}"))?;
+    {
+        let owner = root
+            .kernel()
+            .ipc()
+            .map_err(|error| format!("setup: x86 IPC authority {error:?}"))?;
+        let table_map = carrier
+            .custody()
+            .ipc_table_map()
+            .map_err(|error| format!("setup: x86 IPC table map {error}"))?;
+        let zone_wake = carrier
+            .custody()
+            .carrier_zone_wake()
+            .map_err(|error| format!("setup: x86 carrier zone wake {error}"))?;
+        owner
+            .bind_carrier_zone(zone_wake)
+            .map_err(|_| "setup: x86 IPC authority already bound a carrier zone".to_owned())?;
+        root.resources()
+            .files()
+            .publish_ipc(
+                owner,
+                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(table_map),
+            )
+            .map_err(|error| format!("setup: x86 IPC publication {error:?}"))?;
+    }
     bind_issued_root(&mut carrier, root).map_err(|error| format!("setup: {error}"))?;
     load_guest_mm(
         &mut carrier,
@@ -187,6 +212,11 @@ fn drive(
     let root = dispatcher
         .capture_one_task_context()
         .map_err(|error| format!("setup: issued root {error:?}"))?;
+    let wait_service =
+        carrick_kernel::kernel::continuation::CarrierWaitService::new(std::sync::Arc::new(
+            carrick_kernel::kernel::Scheduler::new(std::sync::Arc::clone(root.kernel())),
+        ));
+    wait_service.serve_host_readiness();
     let mut carrier = boot_initial_mm(elf, &dispatcher, &root)?;
     run.exits.push("initial-MM admission".to_owned());
     if let Some((ticks_per_block, worker_blocks)) = execution_clock {

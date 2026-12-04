@@ -278,6 +278,10 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
         );
     }
 
+    fn has_staged_ring_record(&self) -> bool {
+        self.staged.is_some()
+    }
+
     fn release_host_object(
         &mut self,
         binding: HostObjectBinding,
