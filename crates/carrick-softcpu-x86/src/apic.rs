@@ -1189,6 +1189,21 @@ impl LocalApic {
     ///
     /// Returns `true` if a timer expired on this poll (disarming `tsc_deadline_msr` in
     /// `TscDeadline` mode and latching `LVT_TIMER[7:0]` into `IRR` when unmasked).
+    /// Returns `true` when the local APIC is hardware-enabled and a timer
+    /// (TSC-deadline, one-shot, or periodic) is currently armed.
+    #[inline]
+    #[must_use]
+    pub fn has_armed_timer(&self, apic_hw_enabled: bool, tsc_deadline_msr: u64) -> bool {
+        if !apic_hw_enabled {
+            return false;
+        }
+        match self.timer_mode() {
+            LapicTimerMode::TscDeadline => tsc_deadline_msr != 0,
+            LapicTimerMode::OneShot | LapicTimerMode::Periodic => self.timer_armed,
+            LapicTimerMode::Reserved => false,
+        }
+    }
+
     pub fn poll_timer(
         &mut self,
         apic_hw_enabled: bool,

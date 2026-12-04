@@ -20,12 +20,29 @@ use crate::mmu::{
 };
 
 #[derive(Clone, Copy)]
-struct ActiveInsn {
+pub(crate) struct ActiveInsn {
     va: u64,
     insn: Instruction,
     fp_leaf: Option<FpLeafFn>,
     avx_leaf: Option<crate::avx::LeafFn>,
     x87_opcode: u16,
+    is_avx: bool,
+}
+
+/// Pre-classified instruction metadata cached per translated block so block
+/// cache hits skip per-instruction classification and `Vec` rebuilding.
+pub(crate) struct PreparedBlock {
+    pub(crate) insns: Box<[ActiveInsn]>,
+    /// True when at least one AVX instruction needed a leaf whose control-register
+    /// check failed at cache-insertion time (e.g. `CR4.OSXSAVE == 0`); those rare
+    /// blocks re-run preparation on entry in case CR0/CR4/XCR0 changed.
+    pub(crate) has_deferred_avx: bool,
+    /// Precomputed check for `CR0.EM`/`CR0.TS` legacy XMM trapping on the first
+    /// instruction of the block.
+    pub(crate) first_is_legacy_xmm: bool,
+    /// True when any instruction in the block may read or write host XMM/x87/MXCSR
+    /// state. Integer-only blocks skip gateway `FXSAVE`/`FXRSTOR`/`MOVDQU` transitions.
+    pub(crate) uses_native_simd: bool,
 }
 
 /// Monomorphized translation callback for active [`SoftMmuMemory`] during block execution.
@@ -64,6 +81,15 @@ unsafe fn translate_for_mem<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
 ) -> Result<TranslatedTarget, SoftPageFault> {
+    if ctx.seat.is_running() {
+        let mode = ctx.access_mode();
+        if let Some(host_addr) = ctx
+            .tlb
+            .probe(carrick_softmmu::GuestVa::new(va), 1, kind, mode)
+        {
+            return Ok(TranslatedTarget::Ram(host_addr as *mut u8));
+        }
+    }
     let mem_ptr = ctx.active_mem_ptr.ok_or(SoftPageFault::new(va, 0))?;
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
     let (target, code_frame) = crate::mmu::translate_target_va_with_code_frame(ctx, mem, va, kind)?;
@@ -466,12 +492,18 @@ pub struct SoftCpuContext {
     active_mem_op_fn: Option<ActiveMemOpFn>,
     pending_code_write_frames: [Option<carrick_softmmu::AuthenticatedGpa>; 2],
     split_lock_held: bool,
-    active_block_insns: Vec<ActiveInsn>,
+    active_block_insns_ptr: *const ActiveInsn,
+    active_block_insns_len: usize,
     fp_leaves: HashMap<Vec<u8>, FpLeaf>,
     avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
     host_fxsave: FxsaveArea,
     helper_resume: u64,
     virt_rsp_spill: u64,
+    /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
+    /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
+    /// integer-only blocks. Defaults to `1` so direct gateway callers always
+    /// preserve full FP state.
+    block_uses_simd: u8,
     pub x87_code_selector: u16,
     pub x87_data_selector: u16,
     /// Membership in the physical inventory's invalidation domain.
@@ -657,12 +689,14 @@ impl SoftCpuContext {
             active_mem_op_fn: None,
             pending_code_write_frames: [None, None],
             split_lock_held: false,
-            active_block_insns: Vec::new(),
+            active_block_insns_ptr: core::ptr::null(),
+            active_block_insns_len: 0,
             fp_leaves: HashMap::new(),
             avx_leaves: HashMap::new(),
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
             virt_rsp_spill: 0,
+            block_uses_simd: 1,
             x87_code_selector: 0,
             x87_data_selector: 0,
             seat,
@@ -788,6 +822,13 @@ impl SoftCpuContext {
     /// Polls the local APIC timer (`IA32_TSC_DEADLINE` or initial-count mode) against `now_tsc()`.
     pub fn poll_apic_timer(&mut self) -> bool {
         let hw_enabled = self.apic_hw_enabled();
+        if !self
+            .lapic
+            .has_armed_timer(hw_enabled, self.msrs.tsc_deadline())
+        {
+            self.cr8 = u64::from(self.lapic.cr8());
+            return false;
+        }
         let now = self.now_tsc();
         let fired = self
             .lapic
@@ -963,9 +1004,27 @@ impl SoftCpuContext {
     pub(crate) fn prepare_block(
         &mut self,
         planned: &crate::block::PlannedBlock,
-    ) -> Result<(), crate::emit::EmitError> {
+    ) -> Result<PreparedBlock, crate::emit::EmitError> {
         use crate::emit::{EmitError, JitStage};
-        self.active_block_insns.clear();
+        let mut insns = Vec::with_capacity(planned.insns.len());
+        let mut has_deferred_avx = false;
+        let first_is_legacy_xmm = planned.insns.first().is_some_and(|first| {
+            !crate::avx::supported(&first.raw)
+                && first.raw.encoding() != iced_x86::EncodingKind::VEX
+                && (0..first.raw.op_count()).any(|i| {
+                    first.raw.op_kind(i) == iced_x86::OpKind::Register
+                        && first.raw.op_register(i).is_xmm()
+                })
+        });
+        let uses_native_simd = planned.insns.iter().any(|d| {
+            d.raw.encoding() != iced_x86::EncodingKind::Legacy
+                || crate::decode::is_fp_arithmetic(&d.raw)
+                || crate::decode::is_x87(&d.raw)
+                || crate::decode::is_mmx(&d.raw)
+                || (0..d.raw.op_count()).any(|i| {
+                    d.raw.op_kind(i) == iced_x86::OpKind::Register && !d.raw.op_register(i).is_gpr()
+                })
+        });
         for (index, d) in planned.insns.iter().enumerate() {
             // CLFLUSH is separately enumerated by host CPUID even on x86_64.
             // Refuse preparation rather than allowing a host #UD in the helper.
@@ -991,6 +1050,7 @@ impl SoftCpuContext {
                     detail: "FISTTP requires an SSE3-capable same-ISA host".into(),
                 });
             }
+            let is_avx = crate::avx::supported(&d.raw);
             let leaf = if crate::decode::supported_body(&d.raw)
                 && (crate::decode::is_fp_arithmetic(&d.raw)
                     || crate::decode::is_x87(&d.raw)
@@ -1026,37 +1086,40 @@ impl SoftCpuContext {
             } else {
                 None
             };
-            let avx = if crate::avx::needs_leaf(&d.raw)
-                && crate::avx::check_controls(self, &d.raw, d.va).is_ok()
-            {
-                let key = crate::avx::key(&d.raw)
-                    .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                let leaf = match self.avx_leaves.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let image = crate::avx::image(&d.raw)
-                            .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                        let mut buffer = crate::cpu::JitCodeBuffer::new(image.len()).ok_or(
-                            EmitError::HostJit {
+            let avx = if crate::avx::needs_leaf(&d.raw) {
+                if crate::avx::check_controls(self, &d.raw, d.va).is_ok() {
+                    let key = crate::avx::key(&d.raw)
+                        .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
+                    let leaf = match self.avx_leaves.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let image = crate::avx::image(&d.raw)
+                                .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
+                            let mut buffer = crate::cpu::JitCodeBuffer::new(image.len()).ok_or(
+                                EmitError::HostJit {
+                                    va: d.va,
+                                    stage: JitStage::Allocate,
+                                },
+                            )?;
+                            let addr = buffer.publish(&image).ok_or(EmitError::HostJit {
                                 va: d.va,
-                                stage: JitStage::Allocate,
-                            },
-                        )?;
-                        let addr = buffer.publish(&image).ok_or(EmitError::HostJit {
-                            va: d.va,
-                            stage: JitStage::Publish,
-                        })?;
-                        // SAFETY: avx::image emits the Run ABI; the cache owns the RX allocation.
-                        let execute = unsafe {
-                            std::mem::transmute::<usize, crate::avx::LeafFn>(addr as usize)
-                        };
-                        entry.insert(crate::avx::Leaf {
-                            _buffer: buffer,
-                            execute,
-                        })
-                    }
-                };
-                Some(leaf.execute)
+                                stage: JitStage::Publish,
+                            })?;
+                            // SAFETY: avx::image emits the Run ABI; the cache owns the RX allocation.
+                            let execute = unsafe {
+                                std::mem::transmute::<usize, crate::avx::LeafFn>(addr as usize)
+                            };
+                            entry.insert(crate::avx::Leaf {
+                                _buffer: buffer,
+                                execute,
+                            })
+                        }
+                    };
+                    Some(leaf.execute)
+                } else {
+                    has_deferred_avx = true;
+                    None
+                }
             } else {
                 None
             };
@@ -1068,15 +1131,21 @@ impl SoftCpuContext {
             } else {
                 0
             };
-            self.active_block_insns.push(ActiveInsn {
+            insns.push(ActiveInsn {
                 va: d.va,
                 insn: d.raw,
                 fp_leaf: leaf,
                 avx_leaf: avx,
                 x87_opcode,
+                is_avx,
             });
         }
-        Ok(())
+        Ok(PreparedBlock {
+            insns: insns.into_boxed_slice(),
+            has_deferred_avx,
+            first_is_legacy_xmm,
+            uses_native_simd,
+        })
     }
 
     pub(crate) fn reset_bounce(&mut self) {
@@ -1089,6 +1158,7 @@ impl SoftCpuContext {
         mem: &mut M,
         entry: u64,
         planned: &crate::block::PlannedBlock,
+        prepared: &PreparedBlock,
     ) -> Result<u64, EmitError> {
         struct Guard<'a>(&'a mut SoftCpuContext);
         impl Drop for Guard<'_> {
@@ -1098,6 +1168,9 @@ impl SoftCpuContext {
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
                 self.0.active_mem_op_fn = None;
+                self.0.active_block_insns_ptr = core::ptr::null();
+                self.0.active_block_insns_len = 0;
+                self.0.block_uses_simd = 1;
                 self.0.bounce_active = 0;
             }
         }
@@ -1110,8 +1183,12 @@ impl SoftCpuContext {
         self.active_mem_ptr = Some(NonNull::from(mem).cast());
         self.active_translate_fn = Some(translate_for_mem::<M>);
         self.active_mem_op_fn = Some(mem_op_for_mem::<M>);
+        self.active_block_insns_ptr = prepared.insns.as_ptr();
+        self.active_block_insns_len = prepared.insns.len();
+        self.block_uses_simd = u8::from(prepared.uses_native_simd);
         let guard = Guard(self);
-        // SAFETY: the CPU owns entry and mem stays exclusively borrowed through return.
+        // SAFETY: the CPU owns entry, mem stays exclusively borrowed, and
+        // `prepared.insns` outlives this call while Guard clears the pointer on exit.
         unsafe { softcpu_enter_translated((guard.0 as *mut SoftCpuContext).cast()) }.map_err(
             |stage| EmitError::HostJit {
                 va: planned.start,
@@ -1541,20 +1618,30 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
+    let active = if ctx.active_block_insns_ptr.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: bound to a live `&[ActiveInsn]` for the duration of `execute`,
+        // cleared in `Guard::drop`.
+        unsafe {
+            core::slice::from_raw_parts(ctx.active_block_insns_ptr, ctx.active_block_insns_len)
+        }
+    };
     let Some(&ActiveInsn {
         va: insn_va,
         insn,
         fp_leaf,
         avx_leaf,
         x87_opcode,
-    }) = ctx.active_block_insns.get(insn_idx as usize)
+        is_avx,
+    }) = active.get(insn_idx as usize)
     else {
         record_exception(ctx, X86Exception::invalid_opcode(ctx.rip));
         return 0;
     };
     ctx.fxsave.0[28..32].copy_from_slice(&GUEST_MXCSR_MASK.to_le_bytes());
     let entry_flags = ctx.rflags;
-    match if crate::avx::supported(&insn) {
+    match if is_avx {
         crate::avx::step(ctx, &insn, insn_va, avx_leaf)
     } else {
         step_complex_inner(ctx, &insn, insn_va, fp_leaf, x87_opcode)
@@ -2689,7 +2776,9 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
     ]);
     code.extend_from_slice(&[0x49, 0x89, 0xff]); // r15 = ctx
     gw_store(&mut code, 4, offset_of!(SoftCpuContext, host_rsp));
-    gw_fx(&mut code, false, offset_of!(SoftCpuContext, host_fxsave));
+    gw_if_simd(&mut code, |code| {
+        gw_fx(code, false, offset_of!(SoftCpuContext, host_fxsave));
+    });
     gw_restore_guest(&mut code);
     gw_jump_ctx(&mut code, offset_of!(SoftCpuContext, entry_exec_addr));
 
@@ -2771,6 +2860,20 @@ fn gw_load(code: &mut Vec<u8>, gpr: usize, offset: usize) {
     code.extend_from_slice(&(offset as i32).to_le_bytes());
 }
 
+fn gw_if_simd(code: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
+    // cmp byte ptr [r15 + block_uses_simd], 0
+    code.extend_from_slice(&[0x41, 0x80, 0xbf]);
+    code.extend_from_slice(&(offset_of!(SoftCpuContext, block_uses_simd) as i32).to_le_bytes());
+    code.push(0);
+    // jz rel32
+    code.extend_from_slice(&[0x0f, 0x84]);
+    let patch = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    body(code);
+    let rel = (code.len() - (patch + 4)) as i32;
+    code[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
+}
+
 fn gw_fx(code: &mut Vec<u8>, restore: bool, offset: usize) {
     code.extend_from_slice(&[0x49, 0x0f, 0xae, if restore { 0x8f } else { 0x87 }]);
     code.extend_from_slice(&(offset as i32).to_le_bytes());
@@ -2823,7 +2926,7 @@ fn gw_save_guest(code: &mut Vec<u8>, from_probe: bool, from_lahf: bool) {
     code.extend_from_slice(&(GUEST_HOST_FLAGS as u32).to_le_bytes());
     code.extend_from_slice(&[0x48, 0x09, 0xc8]);
     gw_store(code, 0, offset_of!(SoftCpuContext, rflags));
-    gw_save_guest_simd(code);
+    gw_if_simd(code, gw_save_guest_simd);
 }
 
 fn gw_save_guest_simd(code: &mut Vec<u8>) {
@@ -2849,11 +2952,15 @@ fn gw_save_guest_simd(code: &mut Vec<u8>) {
 
 fn gw_restore_host(code: &mut Vec<u8>) {
     code.push(0xfc); // CLD before every Rust call and host return
-    gw_fx(code, true, offset_of!(SoftCpuContext, host_fxsave));
+    gw_if_simd(code, |code| {
+        gw_fx(code, true, offset_of!(SoftCpuContext, host_fxsave));
+    });
 }
 
 fn gw_restore_guest(code: &mut Vec<u8>) {
-    gw_fx(code, true, CTX_FXSAVE_OFF);
+    gw_if_simd(code, |code| {
+        gw_fx(code, true, CTX_FXSAVE_OFF);
+    });
     gw_load(code, 0, offset_of!(SoftCpuContext, rflags));
     // Load only the native-body flags into the host: and rax, GUEST_HOST_FLAGS;
     // or rax, 0x202 (reserved bit 1, host IF); push rax; popfq.

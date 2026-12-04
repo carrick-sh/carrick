@@ -891,7 +891,8 @@ fn run_inner<X: ExecuteBlock>(
             None
         };
         let uncached;
-        let cached = cache.get(&key);
+        let key_hash = ((cpu.pc.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+        let cached = cache.get_hashed(&key, key_hash);
         let (resident, (block, executable)) =
             if let Some(resident) = cached.filter(|r| Some(r.identity) == code) {
                 (Some(resident), resident.prepared())

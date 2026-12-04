@@ -210,27 +210,29 @@ impl SoftRunner {
             });
             return None;
         }
+        let mut session = self.machine.running();
         loop {
-            if kicked.is_some_and(|kick| kick.swap(false, Ordering::AcqRel)) {
+            if kicked.is_some_and(|kick| {
+                kick.load(Ordering::Acquire) && kick.swap(false, Ordering::AcqRel)
+            }) {
                 self.trace.stop = Some(SoftStop::Kicked);
                 return None;
             }
             if self.trace.blocks >= self.max_blocks {
                 self.trace.stop = Some(SoftStop::StepBudget {
-                    rip: self.machine.context().rip,
+                    rip: session.context().rip,
                 });
                 return None;
             }
-            let before = self.machine.context().rip;
-            let before_cpl = self.machine.context().cpl;
-            let cr3 = self.machine.context().cr3;
+            let before = session.context().rip;
+            let before_cpl = session.context().cpl;
+            let cr3 = session.context().cr3;
             if self.trace.recent.len() == RECENT_BLOCKS {
                 self.trace.recent.pop_front();
             }
             self.trace.recent.push_back(before);
-            let step = self
-                .machine
-                .step_with_kick(&|| kicked.is_some_and(|kick| kick.load(Ordering::Acquire)));
+            let step =
+                session.step_with_kick(&|| kicked.is_some_and(|kick| kick.load(Ordering::Acquire)));
             self.trace.blocks += 1;
             let exit = match step {
                 Err(error) => {
@@ -241,42 +243,49 @@ impl SoftRunner {
                     return None;
                 }
                 Ok(None) => {
-                    let rip = self.machine.context().rip;
+                    let rip = session.context().rip;
+                    let new_cr3 = session.context().cr3;
                     // The trusted ring can switch to a new address space without
                     // a doorbell. MOV CR3 has already performed privilege checks
                     // and flushed the TLB. Admit the selected retained frame
                     // before the next instruction fetch or interrupt delivery.
-                    if (cr3 ^ self.machine.context().cr3) >= PAGE_SIZE_4K
-                        && let Err(error) = self.admit_current_root()
-                    {
-                        self.trace.stop = Some(SoftStop::Emit {
-                            va: rip,
-                            detail: error.to_string(),
-                        });
-                        return None;
+                    if (cr3 ^ new_cr3) >= PAGE_SIZE_4K {
+                        drop(session);
+                        if let Err(error) = self.admit_current_root() {
+                            self.trace.stop = Some(SoftStop::Emit {
+                                va: rip,
+                                detail: error.to_string(),
+                            });
+                            return None;
+                        }
+                        session = self.machine.running();
                     }
                     if stubs.contains(&rip) && !stubs.contains(&before) {
                         self.trace.deliveries.push((before, rip));
                     }
                     if let Some(observer) = self.step_observer.as_mut() {
-                        let ctx = self.machine.context();
+                        let ctx = session.context();
                         observer(before_cpl, ctx.cpl, ctx.lapic().highest_isr_vector());
                     }
                     if let Some(injector) = self.step_irq_injector.as_mut() {
-                        let ctx = self.machine.context();
+                        let ctx = session.context();
                         if let Some(vector) =
                             injector(before_cpl, ctx.cpl, ctx.lapic().highest_isr_vector())
                         {
-                            self.machine.inject_interrupt(vector);
+                            session.inject_interrupt(vector);
                         }
                     }
                     continue;
                 }
                 Ok(Some(exit)) => exit,
             };
+            let rax = session.context().gpr[carrick_softcpu_x86::reg::RAX];
+            drop(session);
             match exit {
                 SoftMachineExit::Hlt { .. }
-                    if kicked.is_some_and(|kick| kick.swap(false, Ordering::AcqRel)) =>
+                    if kicked.is_some_and(|kick| {
+                        kick.load(Ordering::Acquire) && kick.swap(false, Ordering::AcqRel)
+                    }) =>
                 {
                     self.trace.stop = Some(SoftStop::Kicked);
                     return None;
@@ -284,7 +293,6 @@ impl SoftRunner {
                 SoftMachineExit::IoOut { .. }
                 | SoftMachineExit::IoIn { .. }
                 | SoftMachineExit::Hlt { .. } => {
-                    let rax = self.machine.context().gpr[carrick_softcpu_x86::reg::RAX];
                     self.trace.last_exit = Some((exit, rax));
                     return Some(exit);
                 }
