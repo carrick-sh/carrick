@@ -2029,6 +2029,11 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     // SAFETY: this test owns the live engine and its retained zone mapping.
     let zone = unsafe { &*pointer.cast::<carrick_el1_abi::ZoneTables>() };
     let capabilities = zone.carrier_capabilities().expect("boot stamp");
+    let topology = carrick_hal::carrier::carrier_topology(
+        &carrick_softcpu_aarch64_host::facade::SoftArmCarrier,
+    );
+    assert_eq!(capabilities.cpu_count(), topology.cpu_count());
+    assert_eq!(capabilities.vcpu_budget(), topology.vcpu_budget());
     {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,

@@ -188,6 +188,10 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
     let capabilities = carrier
         .carrier_capabilities()
         .expect("one carrier-wide record stamped before boot");
+    let topology =
+        carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
+    assert_eq!(capabilities.cpu_count(), topology.cpu_count());
+    assert_eq!(capabilities.vcpu_budget(), topology.vcpu_budget());
     {
         use carrick_core_abi::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
