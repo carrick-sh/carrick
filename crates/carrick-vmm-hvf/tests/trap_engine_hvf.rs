@@ -199,6 +199,10 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
     in_fresh_process(
         "trap_engine_hvf_exec_restamps_carrier_before_successor_entry",
         || {
+            // This process owns its environment. A successor must reuse the
+            // topology measured for this carrier, even if an embedder changes
+            // exposure between boot and exec.
+            unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "1") };
             let image = probe_image(GETPID_PROBE_CODE, false);
             let mut loaded = load_on_executor(&image);
             loaded.engine.set_persistent_vm_lifecycle(false);
@@ -223,6 +227,13 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
                 record
             };
             let before = facts(&loaded.engine);
+            assert_eq!(before.cpu_count().get().get(), 1);
+            assert_eq!(before.vcpu_budget().get().get(), 1);
+            assert!(
+                <HvfTrapEngine as ThreadedEngine>::vcpu_budget() > 1,
+                "the host admission ceiling still leaves a spare M on this Mac"
+            );
+            unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
             loaded
                 .engine
                 .execve_into(&image)
