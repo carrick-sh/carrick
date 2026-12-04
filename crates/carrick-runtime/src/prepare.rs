@@ -743,6 +743,10 @@ fn assemble_kvm_root_pool(
     use carrick_hal::threaded::GuestCpuState;
     use carrick_kernel::kernel::objects::MigratableTaskState;
     use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
+    // The carrier's CPUs are the guest topology, chosen from THE neutral
+    // source at boot (#3585). Host-served CPU surfaces (`/proc/cpuinfo`,
+    // `/sys/devices/system/cpu/*`) read the same published count.
+    let cpus = machine.guest_cpu_count();
     let parts = machine.into_worker_parts(max_traps)?;
     let (root_cpu, physical) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let physical = Arc::new(physical);
@@ -752,9 +756,10 @@ fn assemble_kvm_root_pool(
     root_context
         .thread()
         .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+    carrick_kernel::kernel::scheduler::publish_guest_cpu_count(cpus);
     let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new_with_policy(
         Arc::clone(root_context.kernel()),
-        Arc::new(GuestCpuPolicy::new(2)),
+        Arc::new(GuestCpuPolicy::new(cpus)),
     ));
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),
@@ -970,9 +975,10 @@ fn run_prepared_kvm_pool_with_debug(
     let _debug_server = debug_server;
     let pool = executor::ExecutorPool::start(
         executor::ExecutorPoolConfig {
-            bound_workers: 2,
+            // One bound worker per carrier CPU (#3585).
+            bound_workers: scheduler.policy().cpu_count(),
             spare_executors: 0,
-            vcpu_ceiling: 2,
+            vcpu_ceiling: scheduler.policy().cpu_count(),
             reserve: 0,
         },
         Arc::clone(&scheduler),

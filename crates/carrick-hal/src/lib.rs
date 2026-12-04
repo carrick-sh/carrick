@@ -146,6 +146,7 @@ pub use scheduler::{
     DispatchContext, GuestCpuId, GuestCpuPolicy, MAX_GUEST_CPUS, MAX_RUN_BUDGET, MIN_RUN_BUDGET,
     PreemptionAction, RunBudget, SchedProcessId, SchedThreadId, SchedulingEvent,
     SchedulingEventKind, SchedulingPolicy, SchedulingStopReason, TaskPlacement,
+    host_guest_cpu_count,
 };
 pub mod vcpu_census;
 pub use vcpu_census::{VcpuCensus, VcpuLiveGuard};

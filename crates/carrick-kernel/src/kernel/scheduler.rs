@@ -2686,7 +2686,7 @@ pub fn guest_cpu_count() -> usize {
 
 /// The default policy's CPU count, used until a run queue publishes one.
 pub fn default_guest_cpu_count() -> usize {
-    crate::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS)
+    carrick_hal::host_guest_cpu_count()
 }
 
 /// Publish the count the guest will see.

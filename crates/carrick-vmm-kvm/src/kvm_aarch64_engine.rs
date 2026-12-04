@@ -61,10 +61,8 @@ pub fn bring_up(image: &AddressSpace) -> Result<KvmAarch64Engine, TrapError> {
         std::num::NonZeroU64::new(crate::guest_setup::host_cntfrq_el0()).ok_or_else(|| {
             TrapError::Hypervisor("KVM ARM counter frequency absent or zero before boot".into())
         })?;
-    let cpu_count = u8::try_from(
-        carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS),
-    )
-    .map_err(|_| TrapError::Hypervisor("KVM ARM CPU count exceeds ABI".into()))?;
+    let cpu_count = u8::try_from(carrick_hal::host_guest_cpu_count())
+        .map_err(|_| TrapError::Hypervisor("KVM ARM CPU count exceeds ABI".into()))?;
     let cpu_count = std::num::NonZeroU8::new(cpu_count)
         .ok_or_else(|| TrapError::Hypervisor("KVM ARM CPU count is zero".into()))?;
     let budget = std::num::NonZeroU32::new(u32::from(cpu_count.get()))

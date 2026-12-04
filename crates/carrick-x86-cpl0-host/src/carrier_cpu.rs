@@ -499,7 +499,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
     /// served until the in-guest scheduler hands a task back to the host.
     pub(crate) fn run_idle_peer(&mut self) -> Result<CarrierRunExit, TrapError> {
         self.audit_unloaded_peer()?;
-        if self.physical_slot() != Some(carrick_guest_arch::CpuId::new(1)) {
+        if !self.is_physical_peer() {
             return Err(boundary_error(
                 "only the physical peer has idle guest entry",
             ));
@@ -526,16 +526,20 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         service: impl FnOnce(&mut I) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
         self.audit_unloaded_peer()?;
-        if self.physical_slot() != Some(carrick_guest_arch::CpuId::new(1)) {
+        if !self.is_physical_peer() {
             return Err(boundary_error("physical idle service requires peer slot"));
         }
         service(&mut self.io)
     }
 
+    /// Every CPU but the boot CPU is a physical peer (#3585): it enters the
+    /// resident scheduler idle, with no host task, after boot settlement.
+    pub(crate) fn is_physical_peer(&self) -> bool {
+        self.physical_slot().is_some_and(|cpu| cpu.raw() != 0)
+    }
+
     pub(crate) fn audit_unloaded_peer(&self) -> Result<(), TrapError> {
-        if self.physical_slot() != Some(carrick_guest_arch::CpuId::new(1))
-            || !matches!(self.custody, Custody::Idle)
-        {
+        if !self.is_physical_peer() || !matches!(self.custody, Custody::Idle) {
             return Err(boundary_error("physical peer owns a host task"));
         }
         Ok(())
@@ -585,9 +589,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         task: TaskIdentity,
         service: impl FnOnce(&mut I, GuestArchBinding) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
-        if self.physical_slot() == Some(carrick_guest_arch::CpuId::new(1))
-            && matches!(self.custody, Custody::Idle)
-        {
+        if self.is_physical_peer() && matches!(self.custody, Custody::Idle) {
             self.audit_unloaded_peer()?;
         } else if !matches!(self.custody, Custody::Loaded { .. }) {
             return Err(boundary_error(

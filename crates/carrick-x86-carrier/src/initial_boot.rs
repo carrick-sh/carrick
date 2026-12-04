@@ -537,8 +537,14 @@ pub fn carrier_initial_boot<P: Personality>(request_va: u64) -> ! {
         }
         zone.publish_counter_frequency(freq);
         // The carrier's CPU topology, before any guest instruction: the
-        // affinity venue and the root's initial mask read it.
-        zone.publish_carrier_cpu_count(carrick_el1::isa::x86::context::native::CPL0_CPU_COUNT);
+        // affinity venue and the root's initial mask read it. The host chose
+        // it from the one neutral source (#3585) and stamped it in the
+        // capabilities; the image's per-CPU capacity only bounds it.
+        let cpus = usize::from(capabilities.cpu_count().get().get());
+        if cpus > carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS {
+            fatal_boot!("carrier CPU count exceeds the CPL0 per-CPU capacity");
+        }
+        zone.publish_carrier_cpu_count(cpus);
         if let Ok(now) = backend.counter() {
             let slot = carrick_sched_core::SlotId::new(0);
             zone.cpu_enter_user(slot, zone.current_record_ref(slot), now);
@@ -558,9 +564,28 @@ pub fn carrier_peer_boot<P: Personality>() -> ! {
     let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding() else {
         fatal_boot!()
     };
-    if binding.cpu_slot != 1 {
+    // Every non-boot CPU of the carrier's topology enters here (#3585). The
+    // host stamped that topology in the capabilities before any guest boot
+    // instruction; the boot CPU may not have published its zone copy yet.
+    let layout = carrick_el1::isa::x86_kernel_layout();
+    // SAFETY: physical bootstrap initialized and retains the compact zone.
+    let zone =
+        unsafe { &*(layout.zone.raw() as *const carrick_el1::memory::reservations::X86Cpl0Zone) };
+    let Some(capabilities) = zone.carrier_capabilities() else {
+        fatal_boot!()
+    };
+    let cpus = usize::from(capabilities.cpu_count().get().get());
+    if binding.cpu_slot == 0
+        || binding.cpu_slot as usize >= cpus
+        || cpus > carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS
+    {
         fatal_boot!();
     }
+    // Contiguous scheduler CPU IDs `0..cpus`, as the zone publishes them.
+    let online = u64::MAX >> (64 - cpus);
+    let Ok(slot_index) = u8::try_from(binding.cpu_slot) else {
+        fatal_boot!()
+    };
     // SAFETY: initial boot has published and physically settled this retained
     // request before the host admits the peer entry. It stays immutable here.
     let request = unsafe { &*(X86_CPL0_INITIAL_EXTENT_VA as *const X86InitialBootRequest) };
@@ -587,16 +612,12 @@ pub fn carrier_peer_boot<P: Personality>() -> ! {
     {
         fatal_boot!();
     }
-    let layout = carrick_el1::isa::x86_kernel_layout();
-    // SAFETY: physical bootstrap initialized and retains the compact zone.
-    let zone =
-        unsafe { &*(layout.zone.raw() as *const carrick_el1::memory::reservations::X86Cpl0Zone) };
-    let slot = carrick_sched_core::SlotId::new(1);
+    let slot = carrick_sched_core::SlotId::new(slot_index);
     // Peer CPUs may already scan idle work, so this boot's lock-taking
     // operations can owe them a pass (#3083): send it by IPI before idling.
     let passes = carrick_sched_core::OwedPasses::new();
-    zone.drive(slot, 2, &passes);
-    zone.publish_slot(slot, mm.get(), Some(binding.cpu_slot), 3, &passes);
+    zone.drive(slot, u64::from(binding.cpu_slot) + 1, &passes);
+    zone.publish_slot(slot, mm.get(), Some(binding.cpu_slot), online, &passes);
     zone.enter_guest(slot);
     crate::entry::user_fault_gate::install_persistent();
     let idle = zone.enter_idle(slot, true, &passes);
