@@ -1581,5 +1581,38 @@ mod tests {
         let e2 = seat.code_epoch();
         assert!(e2 > e1, "clear_code_page must bump code_epoch");
         assert!(!table.code_page_matches(frame, 2));
+
+        // Extent removal and replacement clear the code pages in the span.
+        for replace in [false, true] {
+            let base = FrameGpa::new(if replace { 0x40_0000 } else { 0x20_0000 });
+            let record = ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST);
+            assert!(table.install(record));
+            let inside = AuthenticatedGpa::from_authenticated_raw(base.raw() + 0x1000);
+            let generation = table.mark_code_page(inside, &mut []);
+            assert!(table.code_page_matches(inside, generation));
+            let before = seat.code_epoch();
+            let retirement = if replace {
+                let next = ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST.checked_next().unwrap());
+                table.replace(next, None).unwrap().unwrap()
+            } else {
+                table.remove(base, None).unwrap().unwrap()
+            };
+            assert!(
+                seat.code_epoch() > before,
+                "retiring an extent (replace={replace}) must bump code_epoch"
+            );
+            assert!(!table.code_page_matches(inside, generation));
+            let completion = retirement.pending.try_complete().expect("parked seat");
+            table.reclaim(&completion);
+            // A span with no active code page leaves the epoch alone.
+            if !replace {
+                assert!(table.install(record));
+                let quiet = seat.code_epoch();
+                let again = table.remove(base, None).unwrap().unwrap();
+                assert_eq!(seat.code_epoch(), quiet);
+                let completion = again.pending.try_complete().expect("parked seat");
+                table.reclaim(&completion);
+            }
+        }
     }
 }
