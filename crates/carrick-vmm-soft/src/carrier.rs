@@ -641,7 +641,11 @@ impl SoftCarrier {
             children,
             Some(maintenance_root),
         )?;
-        Ok(SoftWorkerParts::new([first, second], custody, root_state))
+        Ok(SoftWorkerParts::new(
+            vec![first, second],
+            custody,
+            root_state,
+        ))
     }
 
     /// Run slot 0 to its next carrier exit (port I/O or `HLT`), or until it

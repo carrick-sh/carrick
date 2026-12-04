@@ -1971,6 +1971,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// #3585: with no installed policy, the carrier's guest topology (what
+    /// HVF stamps in its capabilities) is THE neutral host source both ISAs
+    /// use: the host's online CPUs, or `CARRICK_EXPOSED_CPUS`.
+    #[test]
+    fn carrier_guest_cpu_count_is_the_neutral_host_topology() {
+        if isolated_fixture_process(&[]) {
+            return;
+        }
+        let carrier =
+            CarrierRuntime::allocate(CarrierOwnerKind::Explicit, false).expect("allocate carrier");
+        let host = carrick_hal::host_guest_cpu_count();
+        assert_eq!(
+            host,
+            carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS)
+        );
+        assert_eq!(carrier.guest_cpu_count(), host);
+        assert_eq!(
+            carrick_kernel::kernel::scheduler::default_guest_cpu_count(),
+            host
+        );
+    }
+
     #[test]
     fn kernel_roots_take_installed_affinity_before_initialization() {
         if isolated_fixture_process(&[]) {

@@ -317,7 +317,7 @@ pub fn rendezvous_context(context: AddressContext<RootGpa>) -> Result<ShootdownR
         .fetch_max(generation, Ordering::Release);
     service_shootdowns()?;
     fence(Ordering::SeqCst);
-    let mut awaited = [false; super::context::native::CPL0_CPU_COUNT];
+    let mut awaited = [false; super::context::native::CPL0_MAX_CPUS];
     for (peer, awaited_peer) in awaited.iter_mut().enumerate().take(table.requests.len()) {
         if peer == slot {
             continue;

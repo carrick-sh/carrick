@@ -2264,11 +2264,12 @@ fn mounted_static_x86_threads_first_touch_publishes_no_shootdown_per_fault() {
         "first-touch shootdown rendezvous (pages per thread, count): {observed:?} \
          peer-active grants {peer_grants} cpu mask {cpu_mask:#x}"
     );
-    // The threads overlapped: grants were settled on both CPUs, and at
-    // least one while the other CPU was inside the guest.
+    // The threads overlapped: grants were settled on at least two CPUs of
+    // the carrier's topology (#3585), and at least one while another CPU
+    // was inside the guest.
     assert!(
-        cpu_mask == 0b11 && peer_grants > 0,
-        "the four threads never ran on both CPUs at once: cpu mask {cpu_mask:#x}, \
+        cpu_mask.count_ones() >= 2 && peer_grants > 0,
+        "the four threads never ran on two CPUs at once: cpu mask {cpu_mask:#x}, \
          peer-active grants {peer_grants}"
     );
     assert!(
@@ -2407,6 +2408,10 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
 /// `GOMAXPROCS=2`. `flags` pick the shape: `-DWORKERS=0` drops the four
 /// memory-editing siblings, `-DFROM_MAIN` forks from the root's own thread.
 fn threads_vfork_exec_matches_native(flags: &[&str], run_id: &str) {
+    threads_vfork_exec_matches_native_on(flags, run_id, None);
+}
+
+fn threads_vfork_exec_matches_native_on(flags: &[&str], run_id: &str, exposed_cpus: Option<usize>) {
     if skip_without_kvm() {
         return;
     }
@@ -2426,7 +2431,16 @@ fn threads_vfork_exec_matches_native(flags: &[&str], run_id: &str) {
     assert_eq!(native.status.code(), Some(7), "native oracle");
     assert_eq!(native.stdout, b"ok=16\n", "native oracle");
 
-    let guest = run_mounted_binary(&elf, run_id, false);
+    let (guest, _) = run_mounted_binary_on(
+        &elf,
+        run_id,
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(5),
+        &[],
+        exposed_cpus,
+    );
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (native.status.code(), native.stdout.as_slice()),
@@ -2453,6 +2467,23 @@ fn mounted_static_x86_root_vfork_exec_matches_native() {
 #[test]
 fn mounted_static_x86_thread_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0"], "thread-vfork-exec");
+}
+
+/// #3585: the same thread vfork and exec on carriers of three, four and
+/// eight CPUs. Every non-boot CPU is an idle peer; a file-backed fault an
+/// idle peer above CPU 1 stops on must be served with that CPU's own task
+/// and CR3. Serving it as CPU 1's paired CPU 1's `CurrentTask` with the
+/// stopped CPU's live root, and the carrier died with `stopped forward
+/// execution mismatch: cpu 1`.
+#[test]
+fn mounted_static_x86_thread_vfork_exec_matches_native_on_three_or_more_cpus() {
+    for cpus in [3, 4, 8] {
+        threads_vfork_exec_matches_native_on(
+            &["-DWORKERS=0"],
+            &format!("thread-vfork-exec-{cpus}cpu"),
+            Some(cpus),
+        );
+    }
 }
 
 /// A fifth thread vforks while four siblings map, touch and unmap memory.
@@ -4806,6 +4837,33 @@ fn run_mounted_binary_within(
     deadline: Duration,
     volumes: &[String],
 ) -> (std::process::Output, Option<std::path::PathBuf>) {
+    run_mounted_binary_on(
+        elf,
+        run_id,
+        json,
+        image_archive,
+        census_dir,
+        deadline,
+        volumes,
+        None,
+    )
+}
+
+/// [`run_mounted_binary_within`] on a carrier of exactly `exposed_cpus`
+/// CPUs when given: the one neutral topology source reads
+/// `CARRICK_EXPOSED_CPUS` (#3585), so a witness of a multi-CPU defect does
+/// not depend on the host's CPU count.
+#[allow(clippy::too_many_arguments)]
+fn run_mounted_binary_on(
+    elf: &std::path::Path,
+    run_id: &str,
+    json: bool,
+    image_archive: &[u8],
+    census_dir: Option<&std::path::Path>,
+    deadline: Duration,
+    volumes: &[String],
+    exposed_cpus: Option<usize>,
+) -> (std::process::Output, Option<std::path::PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
     let (mut command, scoped_run_id) = mounted_run_command(
         elf,
@@ -4816,6 +4874,9 @@ fn run_mounted_binary_within(
         volumes,
         dir.path(),
     );
+    if let Some(cpus) = exposed_cpus {
+        command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+    }
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let mut child = command
         .spawn()
@@ -4912,6 +4973,116 @@ fn run_mounted_binary_within(
 mod serial_host {
     use super::*;
 
+    // Concurrency is measured, so it runs outside the parallel KVM population.
+    /// #3585: the x86 guest's CPU count follows the host topology through the
+    /// one neutral source, as Docker shows it: `sched_getaffinity`,
+    /// `_SC_NPROCESSORS_ONLN` (and `/sys/devices/system/cpu/online` and
+    /// `/proc/cpuinfo` once x86 serves their open, #2808) print the native
+    /// run's values, and three live threads
+    /// spin on three distinct CPUs at once. A fixed two-vCPU carrier prints 2
+    /// and fewer than three concurrent CPUs.
+    #[test]
+    fn mounted_static_x86_cpu_topology_matches_native() {
+        if skip_without_kvm() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("cpu-topology");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/x86_cpu_topology.c");
+        x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+        let native = Command::new(&elf)
+            .env_remove("CARRICK_EXPOSED_CPUS")
+            .timeout(Duration::from_secs(5))
+            .output()
+            .expect("run native x86 CPU topology oracle");
+        assert_eq!(native.status.code(), Some(0));
+        let native_stdout = String::from_utf8_lossy(&native.stdout).into_owned();
+        // The x86 carrier shows at most the CPL0 image's per-CPU capacity: a
+        // host above it is compared at the cap, a narrowed claim the
+        // `kernel.cpu-topology` contract states.
+        let cap = carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::MAX_CPUS;
+        let native_stdout = native_stdout
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((row @ ("sched_getaffinity" | "nprocessors_onln"), count)) => {
+                    let count: usize = count.parse().expect("native CPU count row");
+                    format!("{row} {}\n", count.min(cap))
+                }
+                _ => format!("{line}\n"),
+            })
+            .collect::<String>();
+        assert!(
+            native_stdout.contains("concurrent 3\n"),
+            "this witness needs a host with three or more online CPUs: {native_stdout}"
+        );
+        let guest = run_mounted_binary(&elf, "cpu-topology", false);
+        // x86 does not yet serve an open of `/proc` or `/sys` files (#2808): a
+        // file row the guest could not open (`-1`) is left out of both sides
+        // until that gap closes. Every other row must match the native run.
+        let guest_stdout = String::from_utf8_lossy(&guest.stdout).into_owned();
+        let refused: Vec<&str> = guest_stdout
+            .lines()
+            .filter(|line| line.ends_with(" -1"))
+            .filter_map(|line| line.split(' ').next())
+            .filter(|name| matches!(*name, "sys_online" | "cpuinfo_processors"))
+            .collect();
+        let comparable = |text: &str| {
+            text.lines()
+                .filter(|line| {
+                    !refused
+                        .iter()
+                        .any(|name| line.starts_with(&format!("{name} ")))
+                })
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            comparable(&guest_stdout),
+            comparable(&native_stdout),
+            "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+            guest.status,
+            String::from_utf8_lossy(&guest.stderr)
+        );
+        assert_eq!(guest.status.code(), Some(0));
+    }
+
+    /// #3585: a topology above the CPL0 image's per-CPU capacity is shown at
+    /// the cap. `CARRICK_EXPOSED_CPUS=12` stands for a 12-CPU host: the
+    /// guest's affinity and online count both answer 8, the carrier's
+    /// capacity, and the run completes.
+    #[test]
+    fn mounted_static_x86_cpu_topology_above_capacity_is_capped() {
+        if skip_without_kvm() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("cpu-topology-capped");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/x86_cpu_topology.c");
+        x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+        let cap = carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::MAX_CPUS;
+        let (guest, _) = run_mounted_binary_on(
+            &elf,
+            "cpu-topology-capped",
+            false,
+            &empty_image_archive(),
+            None,
+            Duration::from_secs(5),
+            &[],
+            Some(cap + 4),
+        );
+        let stdout = String::from_utf8_lossy(&guest.stdout).into_owned();
+        for row in ["sched_getaffinity", "nprocessors_onln"] {
+            assert!(
+                stdout.contains(&format!("{row} {cap}\n")),
+                "{row} must answer the cap {cap}; stdout: {stdout}; stderr: {}",
+                String::from_utf8_lossy(&guest.stderr)
+            );
+        }
+        assert_eq!(guest.status.code(), Some(0), "stdout: {stdout}");
+    }
+
     #[test]
     fn mounted_static_x86_deadline_captures_parked_wait() {
         if skip_without_kvm() {
@@ -4969,7 +5140,8 @@ mod serial_host {
         assert!(
             capture["physical"]["vcpus"]
                 .as_array()
-                .is_some_and(|rows| rows.len() == 2
+                .is_some_and(|rows| rows.len()
+                    == carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::production_cpu_count()
                     && rows.iter().all(|row| row
                         .as_str()
                         .is_some_and(|text| text.contains("last_stopped_gprs="))))
