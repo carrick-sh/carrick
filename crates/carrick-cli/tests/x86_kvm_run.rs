@@ -833,6 +833,88 @@ fn mounted_static_x86_fork_cow_arena_chunks_retire_after_their_last_inheritor_un
     );
 }
 
+/// Run `x86_private_map_cycles.c` for `rounds` map, touch and unmap rounds
+/// of a fresh 1 MiB private anonymous map, and return the run's memslot
+/// counts. Every fresh map must read zero (exit 98 otherwise).
+fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
+    if skip_without_kvm() {
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("private-map-cycles");
+    let rounds_flag = format!("-DROUNDS={rounds}");
+    compile_assembly_with_flags(
+        "x86_private_map_cycles.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            rounds_flag.as_str(),
+        ],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("native private map cycles oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(7), &b"A\n"[..])
+    );
+    let (observed, _) = run_mounted_binary_within(
+        &elf,
+        run_id,
+        true,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(60),
+        &[],
+    );
+    assert_eq!(
+        observed.status.code(),
+        Some(7),
+        "{rounds} map cycles: 98 = a fresh map read nonzero; 99 = mmap or munmap failed; \
+         stderr: {}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(
+        observed
+            .stdout
+            .strip_prefix(b"A\n")
+            .expect("private map cycles stdout"),
+    )
+    .unwrap();
+    let witness = &report["report"]["execution_witness"];
+    Some(Memslots {
+        peak: witness["peak_memslots"]
+            .as_u64()
+            .expect("execution witness reports peak_memslots"),
+        live: witness["live_memslots"]
+            .as_u64()
+            .expect("execution witness reports live_memslots"),
+    })
+}
+
+/// #3623: a private anonymous map the MM unmapped returns its backing slot
+/// to the MM, and the MM's next fresh map of the same size reuses it, at
+/// any CPU count. 64 map, touch and unmap rounds of a 1 MiB map hold no
+/// more memslots, at peak or at the end, than one round plus one slot (the
+/// round in flight while the previous one's return is still owed), never
+/// one memslot per map. Every fresh map still reads zero.
+#[test]
+fn mounted_static_x86_unmapped_private_maps_reuse_their_memslots() {
+    let Some(one) = private_map_cycles(1, "x86-private-map-cycles-1") else {
+        return;
+    };
+    let many = private_map_cycles(64, "x86-private-map-cycles-64").expect("kvm");
+    eprintln!("#3623 memslots: 1 round {one:?}, 64 rounds {many:?}");
+    assert!(
+        many.peak <= one.peak + 1 && many.live <= one.live + 1,
+        "64 map cycles held {many:?} memslots against {one:?} for one: \
+         an unmapped private map's slot was not reused by the next map"
+    );
+}
+
 /// #3099: past KVM's memslot limit (32764 here). One memslot per COW page
 /// ended the carrier ("carrier memslot capacity") partway through the
 /// child's stores; from the arena the run matches native.
