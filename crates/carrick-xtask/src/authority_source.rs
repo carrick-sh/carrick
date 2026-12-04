@@ -847,24 +847,29 @@ fn contains_authority_tokens(
                         | "publish_carrier_capabilities_unchecked"
                         | "encode_carrier_capabilities_slot"
                         | "decode_from_wire"
-                        | "from_raw"
                 )
         }
         _ => false,
     })
 }
 
-fn macro_tokens_name_backend_alias(
+fn macro_tokens_name_authority_alias(
     tokens: TokenStream,
     aliases: &BTreeMap<String, Vec<syn::Type>>,
     projections: &Projections,
     scope: &str,
     resolution: &mut AliasResolution,
+    authority: &'static [&'static str],
 ) -> bool {
     tokens.into_iter().any(|token| match token {
-        TokenTree::Group(group) => {
-            macro_tokens_name_backend_alias(group.stream(), aliases, projections, scope, resolution)
-        }
+        TokenTree::Group(group) => macro_tokens_name_authority_alias(
+            group.stream(),
+            aliases,
+            projections,
+            scope,
+            resolution,
+            authority,
+        ),
         TokenTree::Ident(name) => {
             let name = name.unraw().to_string();
             let direct = syn::parse_str::<syn::Type>(&name).is_ok_and(|ty| {
@@ -874,7 +879,7 @@ fn macro_tokens_name_backend_alias(
                     projections,
                     scope,
                     resolution,
-                    &["CarrierBackend"],
+                    authority,
                     false,
                 )
             });
@@ -890,12 +895,20 @@ fn macro_tokens_name_backend_alias(
                                 projections,
                                 alias_scope,
                                 resolution,
-                                &["CarrierBackend"],
+                                authority,
                                 false,
                             )
                         })
                 })
         }
+        _ => false,
+    })
+}
+
+fn macro_tokens_contain_ident(tokens: TokenStream, sought: &str) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Group(group) => macro_tokens_contain_ident(group.stream(), sought),
+        TokenTree::Ident(name) => name.unraw() == sought,
         _ => false,
     })
 }
@@ -2753,6 +2766,23 @@ impl Scanner<'_> {
             return;
         }
         let tokens: Vec<_> = tokens.into_iter().collect();
+        let opaque: TokenStream = tokens.iter().cloned().collect();
+        if macro_tokens_contain_ident(opaque.clone(), "from_raw")
+            && macro_tokens_name_authority_alias(
+                opaque,
+                &self.census.aliases,
+                &self.census.projections,
+                &self.scope(),
+                &mut self.census.alias_resolution,
+                &["CarrierCapabilitiesSlot"],
+            )
+        {
+            self.census.unknown_apis.push(format!(
+                "{}: unresolved slot from_raw receiver in opaque macro",
+                self.file
+            ));
+            return;
+        }
         let mut index = 0;
         while index < tokens.len() {
             if matches!(&tokens[index], TokenTree::Ident(name) if name.unraw() == "mod" || name.unraw() == "impl" || name.unraw() == "trait")
@@ -2797,16 +2827,6 @@ impl Scanner<'_> {
             }
             if let TokenTree::Ident(method) = &tokens[index] {
                 let method_name = method.unraw().to_string();
-                if method_name == "from_raw" {
-                    // Opaque token trees have no resolved receiver. Refuse an
-                    // unclassified call rather than letting a slot mint hide
-                    // behind a macro expansion.
-                    self.census.unknown_apis.push(format!(
-                        "{}:{}: unresolved from_raw receiver in opaque macro",
-                        self.file,
-                        method.span().start().line
-                    ));
-                }
                 // Opaque macros can forward a mint function as a value, so a
                 // following comma or closing delimiter is not proof that the
                 // authority operation was unused.
@@ -3354,12 +3374,22 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if item.ident.is_some()
             && (contains_authority_tokens(item.mac.tokens.clone(), &self.census.vocabulary)
                 || (macro_tokens_contain_impl(item.mac.tokens.clone())
-                    && macro_tokens_name_backend_alias(
+                    && macro_tokens_name_authority_alias(
                         item.mac.tokens.clone(),
                         &self.census.aliases,
                         &self.census.projections,
                         &scope,
                         &mut self.census.alias_resolution,
+                        &["CarrierBackend"],
+                    ))
+                || (macro_tokens_contain_ident(item.mac.tokens.clone(), "from_raw")
+                    && macro_tokens_name_authority_alias(
+                        item.mac.tokens.clone(),
+                        &self.census.aliases,
+                        &self.census.projections,
+                        &scope,
+                        &mut self.census.alias_resolution,
+                        &["CarrierCapabilitiesSlot"],
                     )))
         {
             self.census.unknown_apis.push(format!(
