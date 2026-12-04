@@ -135,6 +135,7 @@ pub struct BlockCache<K, V> {
     vacant: Vec<usize>,
     hand: usize,
     census: ResidencyCensus,
+    l1: [Cell<usize>; 256],
 }
 
 impl<K, V> BlockCache<K, V> {
@@ -146,6 +147,7 @@ impl<K, V> BlockCache<K, V> {
             vacant: Vec::new(),
             hand: 0,
             census: ResidencyCensus::default(),
+            l1: [const { Cell::new(usize::MAX) }; 256],
         }
     }
 
@@ -162,6 +164,31 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     /// A hit marks the entry used.
     pub fn get(&self, key: &K) -> Option<&V> {
         let slot = self.slots[*self.index.get(key)?].as_ref()?;
+        if self.budget.replacement == Replacement::UseAware {
+            slot.referenced.set(true);
+        }
+        Some(&slot.value)
+    }
+
+    /// Like [`Self::get`], probing a 256-entry direct-mapped L1 slot index
+    /// keyed by `hash` before falling back to the `BTreeMap`. Exact key
+    /// equality is always checked against the slot, so evicted or replaced
+    /// entries can never alias.
+    #[inline]
+    pub fn get_hashed(&self, key: &K, hash: usize) -> Option<&V> {
+        let bucket = hash & 255;
+        let hint = self.l1[bucket].get();
+        if let Some(Some(slot)) = self.slots.get(hint)
+            && slot.key == *key
+        {
+            if self.budget.replacement == Replacement::UseAware {
+                slot.referenced.set(true);
+            }
+            return Some(&slot.value);
+        }
+        let &at = self.index.get(key)?;
+        let slot = self.slots[at].as_ref()?;
+        self.l1[bucket].set(at);
         if self.budget.replacement == Replacement::UseAware {
             slot.referenced.set(true);
         }
@@ -339,5 +366,25 @@ mod tests {
         cache.insert(8, 8, CodeBytes::ZERO);
         assert_eq!(cache.census().blocks, 8);
         assert_eq!(cache.census().evictions, 1);
+    }
+
+    #[test]
+    fn get_hashed_tracks_eviction_and_replacement_without_aliasing() {
+        let mut cache = BlockCache::new(budget(2, usize::MAX));
+        cache.insert(10u64, 100u64, CodeBytes::ZERO);
+        cache.insert(20u64, 200u64, CodeBytes::ZERO);
+        // Populate the same L1 bucket (0) with key 10, then probe colliding key 20.
+        assert_eq!(cache.get_hashed(&10, 0), Some(&100));
+        assert_eq!(cache.get_hashed(&20, 0), Some(&200));
+        // Replace value in-place: L1 hit must observe the new value.
+        cache.insert(20u64, 202u64, CodeBytes::ZERO);
+        assert_eq!(cache.get_hashed(&20, 0), Some(&202));
+        // Evict one entry and reuse the slot with a new key: old key must miss.
+        cache.insert(30u64, 300u64, CodeBytes::ZERO);
+        cache.insert(40u64, 400u64, CodeBytes::ZERO);
+        assert_eq!(cache.get_hashed(&10, 0), None);
+        assert_eq!(cache.get_hashed(&40, 0), Some(&400));
+        cache.clear();
+        assert_eq!(cache.get_hashed(&40, 0), None);
     }
 }

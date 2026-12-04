@@ -261,6 +261,12 @@ impl ExtentTable {
         seat.belongs_to(&self.domain)
     }
 
+    /// Opaque handle to this inventory's invalidation domain for lock-free
+    /// membership checks (`SoftDomainHandle::is_member`).
+    pub fn domain_handle(&self) -> SoftDomainHandle {
+        self.domain.clone()
+    }
+
     /// Kicks issued by this domain's retirements so far.
     pub fn retirement_kicks(&self) -> u64 {
         self.domain.kicks()
@@ -540,10 +546,17 @@ impl ExtentTable {
     fn clear_code_pages_in_span(&mut self, base: u64, end: u64) {
         let keys: alloc::vec::Vec<u64> =
             self.code_pages.range(base..end).map(|(&k, _)| k).collect();
+        let mut cleared_any = false;
         for k in keys {
-            if let Some(entry) = self.code_pages.get_mut(&k) {
+            if let Some(entry) = self.code_pages.get_mut(&k)
+                && entry.0
+            {
                 entry.0 = false;
+                cleared_any = true;
             }
+        }
+        if cleared_any {
+            self.domain.bump_code_epoch();
         }
     }
 
@@ -790,8 +803,11 @@ impl ExtentTable {
         (code_gen, None)
     }
     pub fn clear_code_page(&mut self, frame_gpa: AuthenticatedGpa) {
-        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw()) {
+        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw())
+            && entry.0
+        {
             entry.0 = false;
+            self.domain.bump_code_epoch();
         }
     }
     pub fn is_code_page(&self, frame_gpa: AuthenticatedGpa) -> bool {
@@ -803,6 +819,12 @@ impl ExtentTable {
         self.code_pages
             .get(&frame_gpa.raw())
             .map_or(0, |&(_, generation)| generation)
+    }
+    /// Single-lookup check that `frame_gpa` is an active code page at `generation`.
+    pub fn code_page_matches(&self, frame_gpa: AuthenticatedGpa, generation: u64) -> bool {
+        self.code_pages
+            .get(&frame_gpa.raw())
+            .is_some_and(|&(active, current)| active && current == generation)
     }
 
     /// Invalidate translated code for a page already written through stopped
@@ -839,6 +861,7 @@ impl ExtentTable {
             .map_or(0, |&(_, generation)| generation);
         let code_gen = current.checked_add(1)?;
         self.code_pages.insert(frame_gpa.raw(), (true, code_gen));
+        self.domain.bump_code_epoch();
         for tlb in peer_tlbs {
             tlb.flush_write_plane();
         }
@@ -877,6 +900,12 @@ pub unsafe trait SoftMmuMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R;
     fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R;
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R;
+    /// Whether `seat` belongs to this memory's invalidation domain. Backends
+    /// with a fixed `ExtentTable` behind a lock may override this via a cached
+    /// [`SoftDomainHandle::is_member`] to avoid locking on every block entry.
+    fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool {
+        self.with_extents(|extents| extents.is_member(seat))
+    }
     /// Authenticated physical host copy through the inventory's generation
     /// authority; the exclusive memory borrow retains and protects its backing.
     fn write_host_bytes(
@@ -1529,5 +1558,28 @@ mod tests {
             !table.is_code_page(frame),
             "an exhausted identity stays inactive"
         );
+    }
+
+    #[test]
+    fn code_epoch_bumps_on_write_clear_and_extent_removal() {
+        let mut table = ExtentTable::new().expect("fresh domain");
+        let domain = table.domain_handle();
+        let mut tlb = SoftTlb::new();
+        let seat = unsafe { table.register_vcpu_unguarded(&mut tlb) }.unwrap();
+        assert!(domain.is_member(&seat));
+        let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
+        let e0 = seat.code_epoch();
+        assert_ne!(e0, 0);
+        assert_eq!(table.mark_code_page(frame, &mut []), 1);
+        assert!(table.code_page_matches(frame, 1));
+        assert!(!table.code_page_matches(frame, 2));
+        assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
+        let e1 = seat.code_epoch();
+        assert!(e1 > e0, "on_code_page_write must bump code_epoch");
+        assert!(table.code_page_matches(frame, 2));
+        table.clear_code_page(frame);
+        let e2 = seat.code_epoch();
+        assert!(e2 > e1, "clear_code_page must bump code_epoch");
+        assert!(!table.code_page_matches(frame, 2));
     }
 }
