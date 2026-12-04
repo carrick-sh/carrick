@@ -3523,8 +3523,15 @@ where
             ),
         )
         .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
-        slot.read()
+        let capabilities = slot
+            .read()
             .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
+        let count = usize::from(capabilities.cpu_count().get().get());
+        carrick_kernel::kernel::scheduler::publish_guest_cpu_count(count);
+        if let Some(zone) = zone {
+            // SAFETY: this stopped engine retains the zone and has not entered EL1.
+            unsafe { &*zone }.publish_carrier_cpu_count(count);
+        }
         let mailbox_ptr = stage2
             .host_ptr(
                 LINUX_SYSCALL_MAILBOX_BASE,
