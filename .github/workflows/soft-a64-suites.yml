@@ -43,12 +43,12 @@ on:
         default: ""
         type: string
       timeout_scale:
-        description: Carrick timeout multiplier for soft-a64 (--local-timeout-scale; must be > 1.0)
+        description: "Carrick timeout multiplier for soft-a64 (--local-timeout-scale; must be > 1.0)"
         required: false
         default: "2.0"
         type: string
       debug_panic_after_rows:
-        description: Diagnostic known-answer hook: panic a shard after N streamed rows (empty disables)
+        description: "Diagnostic known-answer hook: panic a shard after N streamed rows (empty disables)"
         required: false
         default: ""
         type: string
