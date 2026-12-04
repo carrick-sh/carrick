@@ -1117,6 +1117,43 @@ fn concurrent_destroy_and_commit_keep_one_release_owner() {
 }
 
 #[test]
+fn release_before_enrolment_probes_edge_and_keeps_generation() {
+    let (ledger, generation) = live_ledger();
+    let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
+    let proof_hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let enrol_hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *vm.settle_hold.lock() = Some(std::sync::Arc::clone(&proof_hold));
+    *ledger.before_enrol_hold.lock() = Some(std::sync::Arc::clone(&enrol_hold));
+    let first_vm = std::sync::Arc::clone(&vm);
+    let first = std::thread::spawn(move || destroy_live(&first_vm));
+    proof_hold.wait();
+    let second_vm = std::sync::Arc::clone(&vm);
+    let second = std::thread::spawn(move || destroy_live(&second_vm));
+    enrol_hold.wait(); // The second caller observed G1's release before enrolment.
+    proof_hold.wait();
+    assert_eq!(first.join().expect("first destroy thread"), Ok(()));
+    let successor = ledger.begin_create(&SEAL).expect("admit successor");
+    ledger
+        .commit_create(&SEAL, successor, || {})
+        .expect("publish successor");
+    assert_ne!(generation, successor);
+    enrol_hold.wait();
+    assert_eq!(second.join().expect("second destroy thread"), Ok(()));
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Live(successor)
+    );
+    assert_eq!(
+        vm.events
+            .lock()
+            .iter()
+            .filter(|event| *event == "destroy_vm")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn raw_destroy_in_flight_refuses_a_second_commit() {
     let (ledger, generation) = live_ledger();
     let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));

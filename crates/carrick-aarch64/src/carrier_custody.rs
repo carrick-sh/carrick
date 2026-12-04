@@ -372,6 +372,8 @@ pub struct CarrierVmLedger<B: CarrierCustodyBrand> {
     waiter_registered: parking_lot::Condvar,
     #[cfg(test)]
     waiter_resume_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    before_enrol_hold: parking_lot::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     brand: core::marker::PhantomData<fn() -> B>,
 }
 
@@ -616,6 +618,8 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
             waiter_registered: parking_lot::Condvar::new(),
             #[cfg(test)]
             waiter_resume_hold: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_enrol_hold: parking_lot::Mutex::new(None),
             brand: core::marker::PhantomData,
         }
     }
@@ -906,19 +910,19 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
     }
 
     #[cfg(test)]
+    fn pause_before_enrolment(&self) {
+        let hold = self.before_enrol_hold.lock().take();
+        if let Some(hold) = hold {
+            hold.wait();
+            hold.wait();
+        }
+    }
+
+    #[cfg(test)]
     fn wait_for_registered_waiter(&self) {
         let mut slot = self.release.lock();
         self.waiter_registered
             .wait_while(&mut slot, |slot| slot.waiters == 0);
-    }
-
-    fn await_inflight_release(&self) {
-        let mut slot = self.release.lock();
-        if matches!(slot.phase, ReleasePhase::Releasing(_)) {
-            self.release_changed.wait_while(&mut slot, |slot| {
-                matches!(slot.phase, ReleasePhase::Releasing(_))
-            });
-        }
     }
 
     /// Whether the released custody of a refused destroy commit is parked.
@@ -1607,7 +1611,9 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
                         expected = Some(generation);
                         let owner = match ledger.claim_release(generation) {
                             Err(CarrierVmCustodyError::DestroyInFlight) => {
-                                ledger.await_inflight_release();
+                                // Re-probe the exact generation under the state
+                                // lock. Waiting on the phase alone could enrol
+                                // on a successor's release after this one ends.
                                 continue;
                             }
                             Err(
@@ -1622,6 +1628,8 @@ pub fn destroy_vm_with_custody<V: CarrierVmHandle>(
                     LiveDestroyEntry::Vacant => return Ok(()),
                     LiveDestroyEntry::ReleasePending(generation, epoch) => {
                         expected = Some(generation);
+                        #[cfg(test)]
+                        ledger.pause_before_enrolment();
                         ledger.await_release_edge(epoch);
                     }
                 }
