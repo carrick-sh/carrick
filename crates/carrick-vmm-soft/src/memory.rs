@@ -303,6 +303,11 @@ impl CarrierMemoryIo for SoftVm {
             slots.host_writes.insert(FrameGpa::new(page), seq);
         }
     }
+
+    fn host_write_action(&self, start: FrameGpa, len: usize) -> Box<dyn FnOnce() + Send> {
+        let vm = self.clone();
+        Box::new(move || vm.host_wrote_ram(start, len))
+    }
 }
 
 /// The soft CPU's view of the registered slots. Each view retains its
@@ -738,7 +743,7 @@ mod tests {
         // Per-view host-write cursors are independent.
         let mut view1_mut = view1;
         let gen_before_host = view0.with_extents(|e| e.code_generation(auth));
-        vm.host_wrote_ram(FrameGpa::new(CHILD_GPA), 4);
+        vm.host_write_action(FrameGpa::new(CHILD_GPA), 4)();
         view0
             .invalidate_host_writes()
             .expect("view0 drains host write");

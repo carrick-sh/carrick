@@ -65,6 +65,7 @@ pub(super) struct PendingForkReply {
     ram: Arc<GuestRam>,
     physical: FrameGpa,
     bytes: [u8; size_of::<carrick_el1_abi::ForkStockSettlement>()],
+    post_write: Box<dyn FnOnce() + Send>,
 }
 
 impl PendingForkReply {
@@ -76,6 +77,7 @@ impl PendingForkReply {
         // SAFETY: the stopped CPU owns this exact validated stack record until
         // the physical doorbell service returns. The Arc retains its mapping.
         unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len()) };
+        (self.post_write)();
         Ok(())
     }
 }
@@ -2292,6 +2294,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             ram: Arc::clone(&self.ram),
             physical,
             bytes: reply,
+            post_write: self._vm.vm().host_write_action(physical, bytes.len()),
         })
     }
 
