@@ -1029,6 +1029,7 @@ dependencies = [
  "carrick-vmm-hvf",
  "carrick-vmm-kvm",
  "carrick-vmm-nvmm",
+ "carrick-vmm-soft",
  "carrick-x86",
  "carrick-x86-cpl0-host",
  "clap",
