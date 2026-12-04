@@ -1603,7 +1603,21 @@ fn admit_forward_execution(
         || live_root != context.root
         || owner_generation != context.generation
     {
-        return Err(fail("stopped forward execution mismatch"));
+        return Err(fail(format!(
+            "stopped forward execution mismatch: cpu {} binding cpu {} issued {} \
+             thread generation {} binding mm {:#x} context mm {:#x} live root {:#x} \
+             context root {:#x} owner generation {} context generation {}",
+            cpu.raw(),
+            binding_cpu.raw(),
+            binding.issued(),
+            binding.thread_generation.raw(),
+            binding.mm.raw(),
+            context.mm.raw().get(),
+            live_root.address().raw(),
+            context.root.address().raw(),
+            owner_generation.raw().get(),
+            context.generation.raw().get(),
+        )));
     }
     Ok(ForwardExecution {
         cpu,
