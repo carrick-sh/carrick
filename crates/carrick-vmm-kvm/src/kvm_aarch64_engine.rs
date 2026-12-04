@@ -328,19 +328,22 @@ impl Aarch64Vmm for KvmAarch64Vmm {
     // (exact exec replacement refused), `frame_cow_authority` and
     // `private_file_view_granule`: exec, guest COW grants and owner file
     // grants are not implemented here.
-    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+    const PROFILE: carrick_hal::carrier::CarrierProfile = {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
             SignalDelivery, TimerDelivery,
         };
-        ImplementedPolicies {
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::Refused,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::HostOnly,
-            private_file_venue: PrivateFileVenue::HostEager,
+        carrick_hal::carrier::CarrierProfile {
+            executors: carrick_el1_abi::ThreadExecutors::Siblings,
+            policies: ImplementedPolicies {
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::Refused,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::HostOnly,
+                private_file_venue: PrivateFileVenue::HostEager,
+            },
         }
     };
 

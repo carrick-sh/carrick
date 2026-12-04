@@ -43,6 +43,10 @@ impl CarrierImage for Cpl0Image {
 }
 
 /// Host limits only reduce capacity. A backend cannot choose a guest count.
+/// ```compile_fail,E0451
+/// use carrick_hal::carrier::HostCarrierLimits;
+/// let _ = HostCarrierLimits { ..panic!() };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostCarrierLimits {
     image_cpu_capacity: NonZeroU8,
@@ -65,6 +69,10 @@ pub trait CarrierBackend {
 }
 
 /// Immutable guest CPU count and executor budget for one carrier.
+/// ```compile_fail,E0451
+/// use carrick_hal::carrier::CarrierTopology;
+/// let _ = CarrierTopology { ..panic!() };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CarrierTopology {
     cpu_count: CpuCount,
