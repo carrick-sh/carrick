@@ -1778,19 +1778,47 @@ impl RootFsVfs {
         Ok(RenameAdmission::Moves)
     }
 
-    /// A directory the immutable lower contributes to: lower-only, or merged
-    /// with an upper directory of the same name. The layered root has no
-    /// directory redirect, so moving one would either drop its lower children
-    /// (#3577) or cost a recursive copy-up. Like overlay2 without
-    /// `redirect_dir`, rename refuses it with `EXDEV`; `mv`, Go, Python and
-    /// npm then fall back to copy and delete.
+    /// A directory the immutable lower contributes to: a lower-only
+    /// directory, or an upper directory merged over a lower directory whose
+    /// children still show through. The layered root has no directory
+    /// redirect, so moving one would either drop its lower children (#3577)
+    /// or cost a recursive copy-up. Like overlay2 without `redirect_dir`,
+    /// rename refuses it with `EXDEV`; `mv`, Go, Python and npm then fall
+    /// back to copy and delete.
+    ///
+    /// An upper directory over a lower FILE of the same name, or over a
+    /// non-empty lower directory every child of which is whited out, hides
+    /// the lower (as an overlay2 opaque directory does) and still renames. A
+    /// merged directory over an EMPTY lower directory is still lower-backed,
+    /// as on overlay2.
     fn is_lower_backed_directory(&self, path: &str, info: &AdmittedEntryInfo) -> bool {
-        info.kind == RootFsEntryKind::Directory
-            && self.rootfs.is_some()
-            && (info.in_rootfs
-                || self
-                    .dentry_cache
-                    .lower_has_entry(path, self.rootfs.as_ref()))
+        if info.kind != RootFsEntryKind::Directory {
+            return false;
+        }
+        let Some(rootfs) = self.rootfs.as_ref() else {
+            return false;
+        };
+        if !rootfs
+            .symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.kind == RootFsEntryKind::Directory)
+        {
+            return false;
+        }
+        if !info.in_overlay {
+            return true;
+        }
+        let Ok(children) = rootfs.list_dir(path) else {
+            // Unreadable lower: never risk dropping it.
+            return true;
+        };
+        let base = path.trim_end_matches('/');
+        children.is_empty()
+            || children.iter().any(|name| {
+                !matches!(
+                    self.overlay.lookup_kind(&format!("{base}/{name}")),
+                    Some(OverlayEntryKind::Deleted)
+                )
+            })
     }
 
     /// The effect-free part of a rename, for a caller that cannot publish a

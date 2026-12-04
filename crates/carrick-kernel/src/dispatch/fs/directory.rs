@@ -706,6 +706,11 @@ impl<'a> FsView<'a> {
             && self.layered_lstat(&resolved_old).is_ok()
             && !self.native_rename_source_supported(&resolved_old)
         {
+            // A mounted or injected target has its own verdict on the full
+            // path (EXDEV, or detaching an injection): keep it refused.
+            if self.fs.vfs_mounts.resolve(&resolved_new).is_some() {
+                return Ok(DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS));
+            }
             // A native caller cannot publish a directory move into the task's
             // cwd and open-name index, but every effect-free verdict (EXDEV
             // for a lower-backed directory, ENOTDIR, EEXIST, ...) is the same
