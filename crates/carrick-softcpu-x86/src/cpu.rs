@@ -608,7 +608,6 @@ impl SoftCpu {
                             })?;
                     let entry = crate::mmu::HostVa::new(entry as usize);
                     let bytes = CodeBytes::new(code.mapped_bytes());
-                    let post_plan_epoch = self.ctx.seat.code_epoch();
                     self.blocks.insert(
                         key,
                         CachedBlock {
@@ -616,7 +615,10 @@ impl SoftCpu {
                             prepared: prepared.clone(),
                             _code: code,
                             entry,
-                            validated_epoch: core::cell::Cell::new(post_plan_epoch),
+                            // The epoch read before planning: a peer write that
+                            // landed while this block was planned moved the epoch
+                            // past it, so the next entry re-checks the generation.
+                            validated_epoch: core::cell::Cell::new(domain_code_epoch),
                         },
                         bytes,
                     );
