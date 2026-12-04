@@ -345,14 +345,43 @@ fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
     assert_eq!(exit_code, Some(7));
 }
 
+/// A COW break moves the writer's VA to a new frame without any code write
+/// on the old one: the cached translation is refused only by the TLB
+/// re-authentication at block entry, on both live CPUs, while the forked
+/// child keeps running the old frame's bytes.
+#[test]
+fn cow_break_of_an_executed_page_retranslates_on_two_live_cpus() {
+    let (exit_code, stdout) = run_production_c_fixture("tests/fixtures/soft_cow_break_two_cpus.c");
+    assert_eq!(exit_code, Some(7));
+    assert_eq!(stdout, b"ok");
+}
+
+/// Guest XMM and MXCSR state set in SIMD blocks survives integer-only blocks
+/// and is what the FXSAVE and XSAVE instructions, a signal frame and its
+/// sigreturn, a forked child, and three threads switching on two CPUs see.
+/// The fixture's exit code names the boundary that lost it.
+#[test]
+fn guest_simd_state_crosses_xsave_signal_fork_and_switch_boundaries() {
+    let (exit_code, stdout) = run_production_c_fixture_with(
+        "tests/fixtures/soft_simd_boundaries.c",
+        &["-nostdlib", "-mno-sse", "-mno-mmx", "-mno-80387"],
+    );
+    assert_eq!(exit_code, Some(7));
+    assert_eq!(stdout, b"ok");
+}
+
 fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
+    run_production_c_fixture_with(rel_source, &["-nostdlib"])
+}
+
+fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i32>, Vec<u8>) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_source);
     let output = std::path::Path::new(env!("OUT_DIR")).join(format!(
         "soft-fixture-{}-{}",
         std::process::id(),
         rel_source.replace("/", "_")
     ));
-    x86_process_entry::compile_static_fixture(&source, &output, &["-nostdlib"]);
+    x86_process_entry::compile_static_fixture(&source, &output, flags);
     let elf = std::fs::read(&output).expect("read compiled threads fixture");
     std::fs::remove_file(&output).expect("remove compiled threads fixture");
 
