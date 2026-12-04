@@ -479,6 +479,83 @@ poller:
     movzwl pfd+14(%rip), %eax
     cmp $4, %eax                   /* POLLOUT */
     jne fail_revents
+    /* Fourth check: [{fds[0], POLLIN}, {dup(fds[0]), POLLIN}, {900, POLLIN}]
+     * -> 3, (POLLIN, POLLIN, POLLNVAL). */
+    mov fds(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $1, pfd+4(%rip)           /* POLLIN */
+    movw $0x5a5a, pfd+6(%rip)
+    mov %r13d, pfd+8(%rip)
+    movw $1, pfd+12(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+14(%rip)
+    movl $900, pfd+16(%rip)
+    movw $1, pfd+20(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+22(%rip)
+    lea pfd(%rip), %rdi
+    mov $3, %esi
+#ifdef USE_POLL
+    xor %edx, %edx
+    mov $7, %eax
+#else
+    lea zero_ts(%rip), %rdx
+    xor %r10d, %r10d
+    mov $8, %r8d
+    mov $271, %eax
+#endif
+    syscall
+    cmp $3, %rax
+    jne fail_result
+    movzwl pfd+6(%rip), %eax
+    cmp $1, %eax
+    jne fail_revents
+    movzwl pfd+14(%rip), %eax
+    cmp $1, %eax
+    jne fail_revents
+    movzwl pfd+22(%rip), %eax
+    cmp $0x20, %eax                /* POLLNVAL */
+    jne fail_revents
+    /* Fifth check: negative fd mixed with aliases and closed fd
+     * [{fds[0], POLLIN}, {-1, POLLIN}, {dup(fds[0]), POLLIN}, {900, POLLIN}]
+     * -> 3, (POLLIN, 0, POLLIN, POLLNVAL). */
+    mov fds(%rip), %eax
+    mov %eax, pfd(%rip)
+    movw $1, pfd+4(%rip)           /* POLLIN */
+    movw $0x5a5a, pfd+6(%rip)
+    movl $-1, pfd+8(%rip)
+    movw $1, pfd+12(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+14(%rip)
+    mov %r13d, pfd+16(%rip)
+    movw $1, pfd+20(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+22(%rip)
+    movl $900, pfd+24(%rip)
+    movw $1, pfd+28(%rip)          /* POLLIN */
+    movw $0x5a5a, pfd+30(%rip)
+    lea pfd(%rip), %rdi
+    mov $4, %esi
+#ifdef USE_POLL
+    xor %edx, %edx
+    mov $7, %eax
+#else
+    lea zero_ts(%rip), %rdx
+    xor %r10d, %r10d
+    mov $8, %r8d
+    mov $271, %eax
+#endif
+    syscall
+    cmp $3, %rax
+    jne fail_result
+    movzwl pfd+6(%rip), %eax
+    cmp $1, %eax
+    jne fail_revents
+    movzwl pfd+14(%rip), %eax
+    test %eax, %eax                /* negative fd -> revents == 0 */
+    jnz fail_revents
+    movzwl pfd+22(%rip), %eax
+    cmp $1, %eax
+    jne fail_revents
+    movzwl pfd+30(%rip), %eax
+    cmp $0x20, %eax                /* POLLNVAL */
+    jne fail_revents
 #else
     mov fds(%rip), %eax
     cmp pfd(%rip), %eax
@@ -852,7 +929,7 @@ successor_argv: .quad successor, 0
 .balign 4096
 fds: .space 8
 fds2: .space 8
-pfd: .space 16
+pfd: .space 32
 read_set: .space 8
 select_time: .space 16
 reader_pid: .space 4

@@ -9554,6 +9554,144 @@ mod tests {
     }
 
     #[test]
+    fn production_zone_ppoll_alias_preserves_pollnval_and_clears_negative_fd() {
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(table, BLOCK);
+        let r1_dup = w.host().dup(table, Fd(r1)).expect("dup r1").0;
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        w.mem.map(MM, 0x40000, PAGE);
+        w.mem.write(MM, 0x40000, b"x");
+
+        // Make r1 readable via production write.
+        let mut write_frame = syscall(SYS_WRITE, w1, 0x40000, 1, A_SVC);
+        assert_eq!(w.call(&mut write_frame), RETURNED);
+        assert_eq!(write_frame.x[0], 1);
+
+        // Case 1: exact repro [{r1, POLLIN}, {dup(r1), POLLIN}, {900, POLLIN}]
+        // -> (3, POLLIN, POLLIN, POLLNVAL).
+        let fds_nval = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: 900,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+        ]);
+        let mut frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_nval.arg();
+        frame.x[1] = 3;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (
+                frame.x[0],
+                revents(&fds_nval, 0),
+                revents(&fds_nval, 1),
+                revents(&fds_nval, 2),
+            ),
+            (3, LINUX_POLLIN, LINUX_POLLIN, LINUX_POLLNVAL),
+            "closed fd 900 mixed with aliased pipe fds must report POLLNVAL"
+        );
+
+        // Case 2: negative fd mixed with aliases and a closed fd
+        // [{r1, POLLIN}, {-1, POLLIN}, {dup(r1), POLLIN}, {900, POLLIN}]
+        // -> (3, POLLIN, 0, POLLIN, POLLNVAL).
+        let fds_neg_and_nval = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: -1,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: 900,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_neg_and_nval.arg();
+        frame.x[1] = 4;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (
+                frame.x[0],
+                revents(&fds_neg_and_nval, 0),
+                revents(&fds_neg_and_nval, 1),
+                revents(&fds_neg_and_nval, 2),
+                revents(&fds_neg_and_nval, 3),
+            ),
+            (3, LINUX_POLLIN, 0, LINUX_POLLIN, LINUX_POLLNVAL),
+            "negative fd mixed with aliases must yield revents 0 while closed fd keeps POLLNVAL"
+        );
+
+        // Case 3: negative fd mixed with mixed-events aliases (no closed fd)
+        // [{r1, 0}, {-7, POLLIN}, {dup(r1), POLLIN}] -> (1, 0, 0, POLLIN).
+        let fds_neg_alias = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: 0,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: -7,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_neg_alias.arg();
+        frame.x[1] = 3;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (
+                frame.x[0],
+                revents(&fds_neg_alias, 0),
+                revents(&fds_neg_alias, 1),
+                revents(&fds_neg_alias, 2),
+            ),
+            (1, 0, 0, LINUX_POLLIN),
+            "negative fd mixed with aliases must yield revents 0 without widening slot 0"
+        );
+    }
+
+    #[test]
     fn x86_cpl0_zone_poll_parks_until_last_writer_closes() {
         for (native, timeout) in [
             (carrick_syscall_abi::syscall_x86_64::X86_PPOLL.raw(), 0u64),

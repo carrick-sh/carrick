@@ -960,11 +960,9 @@ pub fn settle_poll_set<W: LockWait>(
             }
             match authority.get(table, Fd(fd)) {
                 Err(FdError::BadFd) => {
-                    if need_nval_rescan && *slot_revents == 0 {
-                        *slot_revents = crate::file_table::LINUX_POLLNVAL;
-                    } else if need_alias_rescan && !need_nval_rescan {
-                        *slot_revents = 0;
-                    }
+                    // A closed fd (>= 0) always yields POLLNVAL, regardless of
+                    // whether the set also has aliased zone slots.
+                    *slot_revents = crate::file_table::LINUX_POLLNVAL;
                 }
                 Ok(description) if need_alias_rescan => {
                     if let Some((member, kind)) =
