@@ -2177,3 +2177,61 @@ fn renameat_of_lower_directory_answers_exdev_and_keeps_children_in_layered_root(
     assert_eq!(exists(&mut run, 0x4240), 0);
     assert_eq!(exists(&mut run, 0x4200), -2);
 }
+
+#[test]
+fn review_probe_proc_reopen_after_copy_up_by_other_fd() {
+    use carrick_abi::{LINUX_O_RDONLY, LINUX_O_RDWR};
+    const OPENAT: u64 = 56;
+    const READ: u64 = 63;
+    const WRITE: u64 = 64;
+    let fdcwd = LINUX_AT_FDCWD as u64;
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+    std::fs::write(lower.path().join("etc/cu"), b"00-lower-body").unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+    let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+    ));
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x3000]);
+    memory.write_bytes(0x4000, b"/etc/cu\0").unwrap();
+    memory.write_bytes(0x4040, b"YY").unwrap();
+    let proc_path_buf = 0x4100u64;
+    let read_buf = 0x5200u64;
+    let reporter = CompatReporter::default();
+    let run = |d: &mut SyscallDispatcher, m: &mut LinearMemory, nr: u64, args: [u64; 6]| match d
+        .dispatch(
+            &d.capture_one_task_context().unwrap(),
+            SyscallRequest::new(nr, SyscallArgs::from(args)),
+            m,
+            &reporter,
+        )
+        .unwrap()
+    {
+        DispatchOutcome::Returned { value } => value as i64,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let ro_fd = run(&mut dispatcher, &mut memory, OPENAT, [fdcwd, 0x4000, LINUX_O_RDONLY, 0, 0, 0]);
+    assert!(ro_fd >= 0);
+    // A second, writable open of the same still-linked path copies it up.
+    let w_fd = run(&mut dispatcher, &mut memory, OPENAT, [fdcwd, 0x4000, LINUX_O_RDWR, 0, 0, 0]);
+    assert!(w_fd >= 0, "writable open: {w_fd}");
+    assert_eq!(run(&mut dispatcher, &mut memory, WRITE, [w_fd as u64, 0x4040, 2, 0, 0, 0]), 2);
+    let proc_path = format!("/proc/self/fd/{ro_fd}\0");
+    memory.write_bytes(proc_path_buf, proc_path.as_bytes()).unwrap();
+    // Read-only reopen: the file is still linked at its path; Linux reopens the
+    // same overlay inode and reads the current (copied-up) data.
+    let r2 = run(&mut dispatcher, &mut memory, OPENAT, [fdcwd, proc_path_buf, LINUX_O_RDONLY, 0, 0, 0]);
+    assert!(r2 >= 0, "ro reopen: {r2}");
+    let n = run(&mut dispatcher, &mut memory, READ, [r2 as u64, read_buf, 64, 0, 0, 0]);
+    let ro_bytes = memory.read_bytes(read_buf, n.max(0) as usize).unwrap();
+    // Writable reopen of the same still-linked path.
+    let rw = run(&mut dispatcher, &mut memory, OPENAT, [fdcwd, proc_path_buf, LINUX_O_RDWR, 0, 0, 0]);
+    assert!(
+        rw >= 0 && ro_bytes == b"YY-lower-body",
+        "after copy-up by another fd: rdwr reopen = {rw}, ro reopen read {:?}",
+        String::from_utf8_lossy(&ro_bytes)
+    );
+}
