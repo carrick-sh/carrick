@@ -449,7 +449,12 @@ impl<'a, C: ThreadCpu, U: UserWord> Sched<'a, C, U> {
     /// The exact identity and MM were installed by `load`, then authenticated
     /// here before ownership is transferred out of the record.
     pub fn take_object_operation(&self) -> Result<Option<OperationToken>, ObjectWaitError> {
-        let Some(record): Option<RecordId> = self.zone.slot(self.slot).current() else {
+        let Some(record): Option<RecordId> = self
+            .zone
+            .slot(self.slot)
+            .current()
+            .or_else(|| self.zone.slot(self.slot).host_record())
+        else {
             return Ok(None);
         };
         let affinity = self.zone.record(record).identity().affinity;

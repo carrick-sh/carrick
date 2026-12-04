@@ -213,6 +213,7 @@ pub(crate) fn serve_file_lock<E: IpcExecution, M: UserCopy>(
                 .zone()
                 .slot(sched.slot())
                 .current()
+                .or_else(|| sched.zone().slot(sched.slot()).host_record())
                 .and_then(|id| sched.zone().record(id).handback());
             if reason == Some(carrick_sched_core::Handback::Signal) && user.interrupt_pending_wait()
             {
