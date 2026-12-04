@@ -189,6 +189,16 @@ pub trait CarrierCustodyBrand {
     /// the carrier's physical proof; a refused destroy commit parks it in
     /// the ledger being destroyed until a retried [`commit_destroy`].
     type Released;
+
+    /// A ledger was dropped with `released` still parked for `generation`:
+    /// the ledger leaks it rather than free it before the physical proof.
+    /// The default fires the `carrier-custody-leak` USDT probe; a carrier
+    /// overriding this must still report the leak, and cannot free the
+    /// custody through a shared borrow.
+    fn parked_release_leaked(generation: CarrierVmGeneration, released: &Self::Released) {
+        let _ = released;
+        carrick_observability::probes::carrier_custody_leak(generation.0);
+    }
 }
 
 /// A refused VM lifecycle transition.
@@ -363,32 +373,21 @@ struct ParkedRelease<R> {
     released: R,
 }
 
-/// How many parked released custodies a dropped ledger leaked.
-static LEAKED_PARKED_RELEASES: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-/// How many ledgers were dropped with a refused destroy's released custody
-/// still parked. Each leaked that custody rather than free it (see the
-/// ledger's `Drop`). Process-wide and monotonic, for diagnostics.
-pub fn leaked_parked_releases() -> u64 {
-    LEAKED_PARKED_RELEASES.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// A ledger dropped while a refused destroy's released custody is parked
 /// never frees that custody: the carrier's physical proof
 /// ([`CarrierVmHandle::settle_physical_grants`]) has not succeeded, so the
 /// backing it owns (HVF's fork-stock arenas) may still be reachable by the
 /// destroyed VM's grants. Leaking it is safe; freeing it early is not. The
-/// leak is counted in [`leaked_parked_releases`].
+/// leak is reported through [`CarrierCustodyBrand::parked_release_leaked`].
 impl<B: CarrierCustodyBrand> Drop for CarrierVmLedger<B> {
     fn drop(&mut self) {
         if let Some(ParkedRelease {
-            generation: _,
+            generation,
             released,
         }) = self.parked.get_mut().take()
         {
+            B::parked_release_leaked(generation, &released);
             core::mem::forget(released);
-            LEAKED_PARKED_RELEASES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }

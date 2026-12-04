@@ -5668,6 +5668,11 @@ mod real {
         /// from `lifecycle`: exec/fork may transition VM ownership more than once
         /// during one Carrick run.
         fn vm__lifecycle(_: u32, _: i32) {}
+        /// A carrier VM custody ledger was dropped while a refused destroy
+        /// commit's released custody was parked in it: that custody is
+        /// leaked, never freed before its physical proof. Arg: the exact
+        /// Destroying generation. Fires only on that teardown fault.
+        fn carrier__custody__leak(_: u64) {}
         /// Linux guest lifecycle inside a shared hvpatch VM. Unlike `proc:::`
         /// and `fork__post`, these identities are guest namespace values, not
         /// Darwin host PIDs. Args: phase, pid, ppid, tid, ASID. The process-exit
@@ -8209,6 +8214,10 @@ mod real {
         carrick_usdt::vm__lifecycle!(|| (operation, admission));
     }
 
+    pub fn carrier_custody_leak(generation: u64) {
+        carrick_usdt::carrier__custody__leak!(|| (generation));
+    }
+
     pub fn execve_argv(path: &str, argv: &[Vec<u8>]) {
         // argv items are opaque bytes (Linux ABI); lossily decode + join for the
         // trace (display only). `argv.join` allocates, so it can't move inside the
@@ -10036,6 +10045,8 @@ mod stub {
     pub fn vm_lifecycle(operation: u32, admission: i32) {
         crate::vm_lifecycle::record_raw(operation, admission);
     }
+
+    stub!(carrier_custody_leak(generation: u64));
 
     stub!(execve_argv(path: &str, argv: &[Vec<u8>]));
     stub!(host_image_base());

@@ -268,10 +268,10 @@ mutant DropFreesParked \
     '            core::mem::forget(released);' \
     '            drop(released);' \
     dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing
-# M30: the leak goes uncounted.
-mutant DropLeakUncounted \
-    '            LEAKED_PARKED_RELEASES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);' \
-    '' \
+# M30: the leak goes unreported.
+mutant DropLeakUnreported \
+    '            B::parked_release_leaked(generation, &released);' \
+    '            let _ = generation;' \
     dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing
 
 if [[ $survived != 0 ]]; then
