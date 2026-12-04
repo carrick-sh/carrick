@@ -18,8 +18,9 @@
 //! - **`ForkAdmit` / `ForkYield`** (the checks under the hold, in
 //!   production order): the gate re-read after the exchange (`Gate`: the
 //!   hold is given back and the fork cites the gate's release); the parent
-//!   changed across a gap (`Changed`: a bare Busy that marks too); the
-//!   root's pending edit (`Pending`: the fork gives its intent up, then
+//!   changed across a gap (`Changed`: a bare Busy that marks too, after
+//!   which the fork parks until the carrier settles, `HostSettle`, with its
+//!   intent kept); the root's pending edit (`Pending`: the fork gives its intent up, then
 //!   cites `PendingEdit`); or admission. `Yield::Gap` is the release before
 //!   a crossing: the holder part clears and the intent part stays, so the
 //!   word is reserved. Every yield publishes `Editor`: a passing editor may
@@ -29,11 +30,14 @@
 //!   the cited holder once. A revision that moved reruns; a holder that
 //!   left with no publication is caught here (I1); otherwise "not now".
 //! - **`ForkCross`** (a gap): no editor is held.
-//! - **`ForkPublish`** (`publish_fork`, then the guard's drop): the holder
-//!   and the intent clear together, and `Editor` is published once.
-//! - **`ForkDie*`** (the forking task's terminal: a fatal signal, a
-//!   sibling's `exit_group` or exec, an `ENOMEM` abort): the task's
-//!   retirement clears an intent it still owns and publishes `Editor`.
+//! - **`ForkPublish`, `ForkAbort`** (`publish_fork`, or an errno under the
+//!   hold, then the guard's drop): the holder and the intent clear
+//!   together, and `Editor` is published once.
+//! - **`ForkDie*`** (the forking task ends holding nothing: a fatal signal,
+//!   a sibling's `exit_group` or exec, a cancel): the terminal clears an
+//!   intent it still owns and publishes `Editor` itself.
+//! - **`WalkerTouch`** (the x86 walker setting Accessed or Dirty on a
+//!   parent word): the parent changes with no editor at all.
 //! - **`EdTake` / `EdAdmit` / `EdBounce` / `EdRelease`** (an ordinary guest
 //!   editor: a fault supply, a user copy, a delegated anonymous edit): one
 //!   compare-exchange from a word that is wholly clear, so it defers to an
@@ -47,16 +51,23 @@
 //! - **`PassTake` / `PassRelease`** (a passing editor: the borrow of
 //!   `try_begin_maintenance_edit`, which the host waits for under its pause,
 //!   and the descriptor drain, which spins and never enrols): it takes the
-//!   holder part and leaves the intent part.
+//!   holder part and leaves the intent part. A refused one enrols on
+//!   `Editor` here (`PassPark`). Production's maintenance answers Busy and
+//!   its drain spins; the enrolment stands for any waiter on the holder
+//!   part alone, as `coordinate_holder_release_wait` is.
+//!
+//! The design has no production code yet, so these steps paraphrase the
+//! calls they name. The implementation's witnesses drive the real ones.
 //!
 //! What the correct protocol must show:
 //!
-//! - the fork reruns for a guest reason (an ordinary editor's hold, or a
-//!   changed parent) at most once per intent it takes, whatever the editors
-//!   do (`fork-bounded`); it gives an intent up only to wait for a release
-//!   that needs an ordinary editor. The intent does not stop the host or a
-//!   passing editor, so each pause and each drain may cost one more rerun
-//!   of each kind (`gate-bounded`, `passer-bounded`);
+//! - the fork reruns because of ordinary editors (one's hold, or a parent
+//!   that only they changed) at most once per intent it takes, whatever
+//!   they do (`fork-bounded`); it gives an intent up only to wait for a
+//!   release that needs an ordinary editor. The intent does not stop the
+//!   host, a passing editor or the walker: a parent they changed reruns the
+//!   fork outside this bound, and a raised gate refuses it once per pause
+//!   (`gate-bounded`);
 //! - no waiter is stranded (I4) and no wake is lost (I1): deferral ends at
 //!   the fork's release, on success and on death alike;
 //! - the host is never held up by the marker, and no editor is admitted
@@ -76,8 +87,9 @@
 //!   waits for the gate: I4.
 //! - `ExitLeaksMarker`: a dying fork leaves its intent. Every later editor
 //!   defers to nobody: I4.
-//! - `ClearWithoutPublish`: the intent clears with no `Editor` publication.
-//!   A deferred editor's park finds the word clear with no wake: I1.
+//! - `ClearWithoutPublish`: a fork that ends holding nothing clears its
+//!   intent with no `Editor` publication. A deferred editor's park finds
+//!   the word clear with no wake: I1.
 //! - `ReservedReleaseSkipsPublish`: a release that leaves the word reserved
 //!   publishes nothing, on the theory that nobody could take the word. A
 //!   passing editor enrolled on it is never woken: I1.
@@ -86,6 +98,9 @@
 //! - `IntentSkipsGate`: a fork that owns the intent takes the reserved word
 //!   as admission and does not re-read the gate. It edits beside the host:
 //!   `host-excludes-editor`.
+//! - `GateRefusalCitesEditor`: a fork the gate refused enrols on `Editor`.
+//!   Its own release satisfies that, so it probes the raised gate again
+//!   and again, a poll: `gate-bounded`.
 
 use std::vec::Vec;
 
@@ -105,6 +120,7 @@ pub(super) enum Mutant {
     ReservedReleaseSkipsPublish,
     KeepsIntentAcrossOtherWait,
     IntentSkipsGate,
+    GateRefusalCitesEditor,
 }
 crate::mutants!(Mutant {
     NoMarker,
@@ -116,6 +132,7 @@ crate::mutants!(Mutant {
     ReservedReleaseSkipsPublish,
     KeepsIntentAcrossOtherWait,
     IntentSkipsGate,
+    GateRefusalCitesEditor,
 });
 use crate::Mutant as _;
 
@@ -127,11 +144,22 @@ const GATE: WaitId = WaitId::software(2);
 /// one cause here whose release needs an ordinary editor.
 const PENDING: WaitId = WaitId::software(3);
 
+/// The carrier's settlement of a bare Busy (`retain_syscall`: "Busy
+/// publishes carrier work and parks until it settles").
+const CARRIER: WaitId = WaitId::software(4);
+
+/// The parent changed under an ordinary guest editor.
+const BY_EDITOR: u8 = 1;
+/// The parent changed with no ordinary editor: a host edit under a pause,
+/// a passing editor, or the x86 walker setting Accessed or Dirty.
+const BY_OTHER: u8 = 2;
+
 const FORK: usize = 0;
 const HOST: usize = 1;
 const PASSER: usize = 2;
 const FIRST_EDITOR: usize = 3;
 const EDITORS: usize = 2;
+const WALKER: usize = FIRST_EDITOR + EDITORS;
 
 /// The release a refused probe observed, kept for its park.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -219,24 +247,30 @@ pub(super) struct World {
     fork: Fork,
     fork_cite: Option<Cite>,
     passer_cite: Option<Cite>,
-    /// A guest edit landed since the fork's census snapshot.
-    changed: bool,
+    /// Who changed the parent since the fork's census snapshot.
+    changed: u8,
+    /// The fork's bare Busy is published and the carrier has not settled.
+    carrier_owed: bool,
     /// Refusals of the fork by an ordinary guest editor's hold.
     editor_refusals: u8,
-    /// Reruns of the fork for a parent changed across a gap.
-    parent_changed: u8,
+    /// Reruns of the fork for a parent that only ordinary editors changed.
+    editor_changes: u8,
+    /// Reruns of the fork for a parent changed with no ordinary editor.
+    other_changes: u8,
     /// Refusals of the fork by a passing editor's hold.
     passer_refusals: u8,
-    /// Refusals of the fork by the pending edit.
-    pending_refusals: u8,
+    /// Intents the fork gave up to wait for a pending edit.
+    gave_ups: u8,
     editors: [Editor; EDITORS],
     host: Host,
     pauses_left: u8,
     drains_left: u8,
+    touches_left: u8,
     passer: Passer,
     editor_revision: u64,
     gate_revision: u64,
     pending_revision: u64,
+    carrier_revision: u64,
     /// Refusals of the fork by a raised gate.
     gate_refusals: u8,
     /// Coverage only, from here down.
@@ -246,8 +280,11 @@ pub(super) struct World {
     excluded_under_intent: bool,
     /// The fork died owning an intent.
     died_marked: bool,
-    /// The fork gave its intent up to wait for the pending edit.
-    gave_up_intent: bool,
+    /// The fork died owning an intent while the gate was raised.
+    died_under_gate: bool,
+    /// The fork was admitted past a gap with its intent set, after the
+    /// walker had changed a parent word.
+    walked_under_intent: bool,
 }
 
 /// Why the fork gives the holder part back without an edit.
@@ -272,9 +309,12 @@ pub(super) enum Op {
     /// (the `ReservedReleaseSkipsPublish` mutant).
     ForkYield(Yield, bool),
     ForkCross,
-    /// `false` publishes nothing (the `ClearWithoutPublish` mutant).
-    ForkPublish(bool),
+    ForkPublish,
+    /// The attempt ends under its hold with an errno.
+    ForkAbort,
     ForkDie,
+    /// The terminal of a fork that owns an intent and holds nothing;
+    /// `false` publishes nothing (the `ClearWithoutPublish` mutant).
     ForkDieMarked(bool),
     EdTake(u8),
     EdPark(u8),
@@ -286,6 +326,10 @@ pub(super) enum Op {
     HostRaise,
     HostExclude,
     HostLower,
+    /// The carrier settles the fork's bare Busy.
+    HostSettle,
+    /// A parent word changes with no editor (the x86 walker).
+    WalkerTouch,
     PassTake,
     PassPark,
     PassRelease,
@@ -295,8 +339,6 @@ pub(super) enum Op {
 pub(super) enum Violation {
     /// The fork reran for guest reasons more often than the bound allows.
     Unbounded(#[allow(dead_code)] u8),
-    /// A passing editor refused the fork more often than it was asked for.
-    PasserUnbounded(#[allow(dead_code)] u8),
     /// The gate refused the fork more often than the host paused.
     GateUnbounded(#[allow(dead_code)] u8),
     /// An editor was admitted while the host had excluded the editor.
@@ -318,6 +360,8 @@ pub(super) struct Handoff {
     maintenance: bool,
     /// Passing holds nobody waits for (a descriptor drain).
     drains: u8,
+    /// Parent words the walker changes with no editor.
+    touches: u8,
     /// Whether the forking task may die at a boundary.
     mortal: bool,
     /// Gaps in one attempt with the editor released: 2 on main (the stock
@@ -336,6 +380,7 @@ impl Handoff {
             pauses,
             maintenance: false,
             drains: 0,
+            touches: 0,
             mortal: false,
             gaps: 1,
             guest_bound: 1,
@@ -372,6 +417,7 @@ impl Handoff {
         match cite.map(|cite| cite.wait) {
             Some(GATE) => s.gate != 0,
             Some(PENDING) => s.pending,
+            Some(CARRIER) => s.carrier_owed,
             Some(_) => word,
             None => false,
         }
@@ -403,7 +449,7 @@ impl Handoff {
         let skips_gate = s.intent && mutant::is(Mutant::IntentSkipsGate);
         if s.gate != 0 && !skips_gate {
             Op::ForkYield(Yield::Gate, !quiet)
-        } else if at != 0 && s.changed {
+        } else if at != 0 && s.changed != 0 {
             Op::ForkYield(Yield::Changed, !quiet)
         } else if s.pending {
             Op::ForkYield(Yield::Pending, true)
@@ -426,21 +472,29 @@ impl Handoff {
         match why {
             Yield::Gate => {
                 s.gate_refusals = s.gate_refusals.saturating_add(1);
-                s.fork_cite = Cite::observe(GATE, ledger);
+                if !mutant::is(Mutant::GateRefusalCitesEditor) {
+                    s.fork_cite = Cite::observe(GATE, ledger);
+                }
             }
             Yield::Changed => {
-                // A bare Busy: no release to cite, and the rerun is at once.
-                s.parent_changed = s.parent_changed.saturating_add(1);
+                // A bare Busy: the carrier is asked to settle, and the fork
+                // parks on that with its intent kept.
+                if s.changed & BY_OTHER == 0 {
+                    s.editor_changes = s.editor_changes.saturating_add(1);
+                } else {
+                    s.other_changes = s.other_changes.saturating_add(1);
+                }
                 s.intent |=
                     !mutant::is(Mutant::NoMarker) && !mutant::is(Mutant::ChangedParentDoesNotMark);
+                s.carrier_owed = true;
+                s.fork_cite = Cite::observe(CARRIER, ledger);
             }
             Yield::Pending => {
                 // The pending edit's completion is an ordinary edit: the
                 // fork must not make it defer, so the intent goes first.
-                s.pending_refusals = s.pending_refusals.saturating_add(1);
                 if s.intent && !mutant::is(Mutant::KeepsIntentAcrossOtherWait) {
                     s.intent = false;
-                    s.gave_up_intent = true;
+                    s.gave_ups = s.gave_ups.saturating_add(1);
                 }
                 s.fork_cite = Cite::observe(PENDING, ledger);
             }
@@ -448,6 +502,10 @@ impl Handoff {
         }
         if loud {
             Self::publish(&mut s.editor_revision, EDITOR, ledger)?;
+        }
+        if why == Yield::Gate && mutant::is(Mutant::GateRefusalCitesEditor) {
+            // The wrong release, observed after the fork's own publication.
+            s.fork_cite = Cite::observe(EDITOR, ledger);
         }
         Ok(())
     }
@@ -488,11 +546,13 @@ impl Protocol for Handoff {
             fork: Fork::Probe(0),
             fork_cite: None,
             passer_cite: None,
-            changed: false,
+            changed: 0,
+            carrier_owed: false,
             editor_refusals: 0,
-            parent_changed: 0,
+            editor_changes: 0,
+            other_changes: 0,
             passer_refusals: 0,
-            pending_refusals: 0,
+            gave_ups: 0,
             editors: self.edits.map(|left| Editor {
                 left,
                 stage: Stage::Idle,
@@ -501,15 +561,18 @@ impl Protocol for Handoff {
             host: Host::Idle,
             pauses_left: self.pauses,
             drains_left: self.drains,
+            touches_left: self.touches,
             passer: Passer::Idle,
             editor_revision: 0,
             gate_revision: 0,
             pending_revision: 0,
+            carrier_revision: 0,
             gate_refusals: 0,
             deferred: false,
             excluded_under_intent: false,
             died_marked: false,
-            gave_up_intent: false,
+            died_under_gate: false,
+            walked_under_intent: false,
         }
     }
 
@@ -534,10 +597,16 @@ impl Protocol for Handoff {
             Fork::Held(at) if at < self.gaps => {
                 let quiet = s.intent && mutant::is(Mutant::ReservedReleaseSkipsPublish);
                 out.push(Op::ForkYield(Yield::Gap, !quiet));
+                if self.mortal {
+                    out.push(Op::ForkAbort);
+                }
             }
-            Fork::Held(_) => out.push(Op::ForkPublish(
-                !(s.intent && mutant::is(Mutant::ClearWithoutPublish)),
-            )),
+            Fork::Held(_) => {
+                out.push(Op::ForkPublish);
+                if self.mortal {
+                    out.push(Op::ForkAbort);
+                }
+            }
             Fork::Gap(_) => {
                 out.push(Op::ForkCross);
                 if self.mortal {
@@ -561,8 +630,16 @@ impl Protocol for Handoff {
             }
         }
         match s.host {
-            Host::Idle if s.pauses_left != 0 => out.push(Op::HostRaise),
-            Host::Idle => {}
+            Host::Idle => {
+                if s.pauses_left != 0 {
+                    out.push(Op::HostRaise);
+                }
+                // The one host thread settles carrier work only when it is
+                // not inside a pause.
+                if s.carrier_owed {
+                    out.push(Op::HostSettle);
+                }
+            }
             // The host's spin: it proceeds once the holder part is clear,
             // and never reads the intent.
             Host::Raised => {
@@ -586,6 +663,15 @@ impl Protocol for Handoff {
             Passer::Idle if s.drains_left != 0 && s.gate == 0 => out.push(Op::PassTake),
             Passer::Idle | Passer::Returned => {}
         }
+        // The walker matters only to a snapshot the fork still relies on.
+        let relies = match s.fork {
+            Fork::Gap(_) => true,
+            Fork::Probe(at) | Fork::Taken(at) => at != 0,
+            _ => false,
+        };
+        if s.touches_left != 0 && relies {
+            out.push(Op::WalkerTouch);
+        }
     }
 
     fn actor(&self, op: Op) -> usize {
@@ -595,7 +681,8 @@ impl Protocol for Handoff {
             | Op::ForkAdmit
             | Op::ForkYield(..)
             | Op::ForkCross
-            | Op::ForkPublish(_)
+            | Op::ForkPublish
+            | Op::ForkAbort
             | Op::ForkDie
             | Op::ForkDieMarked(_) => FORK,
             Op::EdTake(which)
@@ -604,7 +691,8 @@ impl Protocol for Handoff {
             | Op::EdBounce(which)
             | Op::EdRelease(which)
             | Op::EdComplete(which) => FIRST_EDITOR + usize::from(which),
-            Op::HostRaise | Op::HostExclude | Op::HostLower => HOST,
+            Op::HostRaise | Op::HostExclude | Op::HostLower | Op::HostSettle => HOST,
+            Op::WalkerTouch => WALKER,
             Op::PassTake | Op::PassPark | Op::PassRelease => PASSER,
         }
     }
@@ -621,13 +709,13 @@ impl Protocol for Handoff {
             | Op::EdAdmit(_)
             | Op::HostRaise
             | Op::HostExclude
+            | Op::WalkerTouch
             | Op::PassTake
             | Op::PassPark => OpKind::Begin,
-            Op::ForkYield(_, false) | Op::ForkPublish(false) | Op::ForkDieMarked(false) => {
-                OpKind::Finish(Effects::NONE)
-            }
+            Op::ForkYield(_, false) | Op::ForkDieMarked(false) => OpKind::Finish(Effects::NONE),
             Op::ForkYield(_, true)
-            | Op::ForkPublish(true)
+            | Op::ForkPublish
+            | Op::ForkAbort
             | Op::ForkDieMarked(true)
             | Op::EdBounce(_)
             | Op::EdRelease(_)
@@ -638,6 +726,7 @@ impl Protocol for Handoff {
                     .expect("two effects fit"),
             ),
             Op::HostLower => OpKind::Finish(Effects::publish(GATE)),
+            Op::HostSettle => OpKind::Finish(Effects::publish(CARRIER)),
         }
     }
 
@@ -660,7 +749,9 @@ impl Protocol for Handoff {
                     unreachable!("only a taken word admits");
                 };
                 if at == 0 {
-                    s.changed = false;
+                    s.changed = 0;
+                } else {
+                    s.walked_under_intent |= s.intent && s.touches_left != self.touches;
                 }
                 s.fork = Fork::Held(at);
                 Class::Done
@@ -676,13 +767,17 @@ impl Protocol for Handoff {
                 s.fork = Fork::Probe(at + 1);
                 Class::Done
             }
-            Op::ForkPublish(loud) => {
+            Op::ForkPublish | Op::ForkAbort => {
+                // The intent clears under the hold, and the hold's release
+                // publishes once for both.
                 s.holder = Holder::None;
                 s.intent = false;
-                s.fork = Fork::Published;
-                if loud {
-                    Self::publish(&mut s.editor_revision, EDITOR, ledger)?;
-                }
+                s.fork = if op == Op::ForkPublish {
+                    Fork::Published
+                } else {
+                    Fork::Dead
+                };
+                Self::publish(&mut s.editor_revision, EDITOR, ledger)?;
                 Class::Done
             }
             Op::ForkDie => {
@@ -694,6 +789,7 @@ impl Protocol for Handoff {
                 s.fork = Fork::Dead;
                 s.fork_cite = None;
                 s.died_marked = true;
+                s.died_under_gate |= s.gate != 0;
                 if !mutant::is(Mutant::ExitLeaksMarker) {
                     s.intent = false;
                 }
@@ -728,7 +824,7 @@ impl Protocol for Handoff {
                 let editor = &mut s.editors[usize::from(which)];
                 editor.stage = Stage::Idle;
                 s.holder = Holder::None;
-                s.changed = true;
+                s.changed |= BY_EDITOR;
                 if begins {
                     s.pending = true;
                 } else {
@@ -761,11 +857,21 @@ impl Protocol for Handoff {
                 s.gate -= 1;
                 s.host = Host::Idle;
                 // The pause was for a host edit of the same tables.
-                s.changed = true;
+                s.changed |= BY_OTHER;
                 if s.passer == Passer::Returned {
                     s.passer = Passer::Idle;
                 }
                 Self::publish(&mut s.gate_revision, GATE, ledger)?;
+                Class::Done
+            }
+            Op::HostSettle => {
+                s.carrier_owed = false;
+                Self::publish(&mut s.carrier_revision, CARRIER, ledger)?;
+                Class::Done
+            }
+            Op::WalkerTouch => {
+                s.touches_left -= 1;
+                s.changed |= BY_OTHER;
                 Class::Done
             }
             Op::PassTake => {
@@ -792,7 +898,7 @@ impl Protocol for Handoff {
             }
             Op::PassRelease => {
                 s.holder = Holder::None;
-                s.changed = true;
+                s.changed |= BY_OTHER;
                 s.passer = if s.passer == Passer::Holding(true) {
                     Passer::Returned
                 } else {
@@ -805,22 +911,16 @@ impl Protocol for Handoff {
     }
 
     fn check(&self, s: &World) -> Result<(), Violation> {
-        // Each intent the fork takes buys it the word. It gives one up only
-        // to wait for a pending edit, and may then be refused once more.
-        // The intent does not stop the host or a passing editor: each
-        // pause and each drain may change the parent across a gap once.
-        let passes = self.pauses.saturating_add(self.drains);
-        let guest = s.editor_refusals.saturating_add(s.parent_changed);
-        let allowed = self
-            .guest_bound
-            .saturating_add(s.pending_refusals)
-            .saturating_add(passes);
-        if guest > allowed {
+        // Each intent the fork takes buys it the word against ordinary
+        // editors: one refusal by a hold, or one parent that only they
+        // changed. It gives an intent up only to wait for a pending edit,
+        // and may then be refused once more. A parent changed with no
+        // ordinary editor is outside this bound: no intent stops it.
+        let guest = s.editor_refusals.saturating_add(s.editor_changes);
+        if guest > self.guest_bound.saturating_add(s.gave_ups) {
             return Err(Violation::Unbounded(guest));
         }
-        if s.passer_refusals > passes {
-            return Err(Violation::PasserUnbounded(s.passer_refusals));
-        }
+        // A refusal by the gate waits for the gate: once per pause.
         if s.gate_refusals > self.pauses {
             return Err(Violation::GateUnbounded(s.gate_refusals));
         }
@@ -839,7 +939,6 @@ impl Protocol for Handoff {
     fn invariant(&self, violation: &Violation) -> &'static str {
         match violation {
             Violation::Unbounded(_) => "fork-bounded",
-            Violation::PasserUnbounded(_) => "passer-bounded",
             Violation::GateUnbounded(_) => "gate-bounded",
             Violation::EditorBesideHost => "host-excludes-editor",
             Violation::RevisionOverflow => "revision-overflow",
@@ -853,7 +952,7 @@ impl Protocol for Handoff {
     fn reached(&self, s: &World, _: &WaitLedger, coverage: &mut Coverage) {
         let editors_done = s.editors.iter().all(|e| e.left == 0);
         if s.fork == Fork::Published {
-            match (s.editor_refusals, s.parent_changed, s.pending_refusals) {
+            match (s.editor_refusals, s.editor_changes, s.gave_ups) {
                 (0, 0, 0) => coverage.note("fork: never refused by a guest"),
                 (1, 0, 0) => coverage.note("fork: busy once, then success"),
                 (0, 1, 0) => coverage.note("fork: parent changed once, then success"),
@@ -865,9 +964,15 @@ impl Protocol for Handoff {
             if s.passer_refusals != 0 {
                 coverage.note("fork: refused by a passing editor, then success");
             }
-            if s.gave_up_intent {
+            if s.gave_ups != 0 {
                 coverage.note("fork: gave its intent up for a pending edit, then success");
             }
+            if s.other_changes != 0 && s.walked_under_intent {
+                coverage.note("fork: the walker changed the parent under its intent, then success");
+            }
+        }
+        if s.died_under_gate && editors_done {
+            coverage.note("the fork died owning the intent under a raised gate");
         }
         if editors_done && s.deferred {
             coverage.note("an editor deferred to the intent, then finished");
@@ -928,44 +1033,61 @@ fn the_handoff_bounds_the_fork_against_guest_editors() {
     }
 }
 
-/// A host pause beside the handoff: plain, and asking for a maintenance
-/// borrow. A drain passes the intent with no pause at all.
+/// A host pause beside the handoff: plain, with main's two gaps, and
+/// asking for a maintenance borrow. A drain passes the intent with no
+/// pause, and beside one.
 #[test]
 fn the_host_and_passing_editors_never_wait_on_the_marker() {
+    let paused = [
+        "fork: refused by an editor and by the gate, then success",
+        "an editor deferred to the intent, then finished",
+        "the host excluded the editor under a set intent",
+    ];
+    covers(&report(&Handoff::new([2, 0], 1)), &paused);
+    let two_gaps = Handoff {
+        gaps: 2,
+        ..Handoff::new([1, 0], 1)
+    };
     covers(
-        &report(&Handoff::new([2, 0], 1)),
-        &[
-            "fork: refused by an editor and by the gate, then success",
-            "an editor deferred to the intent, then finished",
-            "the host excluded the editor under a set intent",
-        ],
+        &report(&two_gaps),
+        &["the host excluded the editor under a set intent"],
     );
+    let passed = [
+        "fork: refused by a passing editor, then success",
+        "a passing editor held the word through the intent",
+    ];
     let maintained = Handoff {
         maintenance: true,
         ..Handoff::new([1, 0], 1)
     };
+    let report_maintained = report(&maintained);
+    covers(&report_maintained, &passed);
     covers(
-        &report(&maintained),
-        &[
-            "fork: refused by a passing editor, then success",
-            "a passing editor held the word through the intent",
-            "the host excluded the editor under a set intent",
-        ],
+        &report_maintained,
+        &["the host excluded the editor under a set intent"],
     );
     let drained = Handoff {
         drains: 1,
         ..Handoff::new([1, 0], 0)
     };
+    covers(&report(&drained), &passed);
+    // No ordinary editor here: the drain's hold is what refuses the fork
+    // and makes it mark, and the pause's borrow then passes that intent.
+    let drained_beside_a_pause = Handoff {
+        drains: 1,
+        maintenance: true,
+        ..Handoff::new([0, 0], 1)
+    };
+    let report_both = report(&drained_beside_a_pause);
+    covers(&report_both, &passed);
     covers(
-        &report(&drained),
-        &[
-            "fork: refused by a passing editor, then success",
-            "a passing editor held the word through the intent",
-        ],
+        &report_both,
+        &["the host excluded the editor under a set intent"],
     );
 }
 
-/// The forking task dies at any boundary, and nobody is left deferring.
+/// The forking task ends at any boundary (a death, a cancel, an errno
+/// under its hold), and nobody is left deferring.
 #[test]
 fn a_dying_fork_strands_no_editor() {
     let mortal = Handoff {
@@ -980,7 +1102,10 @@ fn a_dying_fork_strands_no_editor() {
         mortal: true,
         ..Handoff::new([1, 0], 1)
     };
-    report(&paused);
+    covers(
+        &report(&paused),
+        &["the fork died owning the intent under a raised gate"],
+    );
 }
 
 /// The fork gives its intent up before it waits for a release that needs
@@ -994,6 +1119,21 @@ fn the_fork_gives_its_intent_up_for_a_pending_edit() {
     covers(
         &report(&pending),
         &["fork: gave its intent up for a pending edit, then success"],
+    );
+}
+
+/// A parent word that changes with no editor (the x86 walker setting
+/// Accessed or Dirty) reruns the fork whatever the intent says: the bound
+/// is against ordinary editors only.
+#[test]
+fn the_intent_does_not_stop_a_change_with_no_editor() {
+    let walked = Handoff {
+        touches: 2,
+        ..Handoff::new([1, 0], 0)
+    };
+    covers(
+        &report(&walked),
+        &["fork: the walker changed the parent under its intent, then success"],
     );
 }
 
@@ -1028,16 +1168,17 @@ fn without_the_marker_the_reruns_grow_with_the_editors_work() {
 fn mutant_configuration(which: Mutant) -> Handoff {
     match which {
         Mutant::NoMarker | Mutant::ChangedParentDoesNotMark => Handoff::new([2, 1], 0),
-        Mutant::HostSpinsOnMarker | Mutant::IntentSkipsGate => Handoff::new([1, 0], 1),
+        Mutant::HostSpinsOnMarker | Mutant::IntentSkipsGate | Mutant::GateRefusalCitesEditor => {
+            Handoff::new([1, 0], 1)
+        }
         Mutant::PassingEditorDefers | Mutant::ReservedReleaseSkipsPublish => Handoff {
             maintenance: true,
             ..Handoff::new([1, 0], 1)
         },
-        Mutant::ExitLeaksMarker => Handoff {
+        Mutant::ExitLeaksMarker | Mutant::ClearWithoutPublish => Handoff {
             mortal: true,
             ..Handoff::new([1, 1], 0)
         },
-        Mutant::ClearWithoutPublish => Handoff::new([1, 1], 0),
         Mutant::KeepsIntentAcrossOtherWait => Handoff {
             pending: true,
             ..Handoff::new([1, 0], 0)
@@ -1060,6 +1201,10 @@ fn each_handoff_mutant_dies_on_its_invariant() {
         (
             Mutant::IntentSkipsGate,
             InvariantId::Protocol("host-excludes-editor"),
+        ),
+        (
+            Mutant::GateRefusalCitesEditor,
+            InvariantId::Protocol("gate-bounded"),
         ),
     ]
     .map(|(which, invariant)| (which, which.name(), invariant));
