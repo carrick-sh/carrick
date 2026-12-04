@@ -210,9 +210,14 @@ struct Args {
     /// Deterministic longest-first partition, 1-based i/N.
     #[arg(long)]
     shard: Option<String>,
-    /// Merge complete shard reports with identical execution headers, then exit.
+    /// Merge shard reports with identical execution headers, then exit.
     #[arg(long, num_args = 1..)]
     merge_shards: Vec<PathBuf>,
+    /// Accept partial or missing shard files in `--merge-shards`, emitting
+    /// `not_run` ("not run (job limit)") records for every assigned row a
+    /// cancelled shard never reached instead of failing the merge.
+    #[arg(long)]
+    allow_partial_shards: bool,
     /// Ignore the oracle cache: re-run docker for every selected suite and
     /// overwrite their cached results (use after rebuilding an image's contents).
     #[arg(long)]
@@ -445,16 +450,69 @@ fn run() -> anyhow::Result<ExitCode> {
             "native oracle cannot generate Docker suites, seed Docker reports, bless the shared baseline, or claim HVF closure"
         );
     }
+    if args.allow_partial_shards && args.merge_shards.is_empty() {
+        anyhow::bail!("--allow-partial-shards requires --merge-shards");
+    }
     if !args.merge_shards.is_empty() {
         anyhow::ensure!(
             args.shard.is_none(),
             "--merge-shards conflicts with --shard"
         );
-        let merged = shard::merge(&args.merge_shards)?;
-        let reports: Vec<SuiteReport> = merged
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<_, _>>()?;
+        let allow_partial =
+            args.allow_partial_shards || shard::is_soft_a64_shard_set(&args.merge_shards);
+        let mut reports: Vec<SuiteReport> = if allow_partial {
+            let partial = shard::merge_partial(&args.merge_shards)?;
+            let mut completed: Vec<SuiteReport> = partial
+                .rows
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()?;
+            let ecosystem = completed
+                .first()
+                .map(|r| r.ecosystem.clone())
+                .unwrap_or_default();
+            let tier = completed
+                .first()
+                .map(|r| r.tier.clone())
+                .unwrap_or_default();
+            for name in partial.not_run {
+                completed.push(SuiteReport {
+                    name,
+                    ecosystem: ecosystem.clone(),
+                    tier: tier.clone(),
+                    verdict: Verdict::NotRun,
+                    gating: true,
+                    carrick: SideSummary {
+                        result: parsers::SuiteOutcome::None,
+                        totals: parsers::Totals::default(),
+                    },
+                    docker: SideSummary {
+                        result: parsers::SuiteOutcome::None,
+                        totals: parsers::Totals::default(),
+                    },
+                    perf: None,
+                    timeout_kind: None,
+                    deadline: None,
+                    confirmation: None,
+                    new_diffs: vec!["not run (job limit)".to_string()],
+                    known_diffs: Vec::new(),
+                    carrick_run_id: String::new(),
+                    docker_run_id: String::new(),
+                    carrick_argv: Vec::new(),
+                    docker_argv: Vec::new(),
+                    pairs: std::collections::BTreeMap::new(),
+                });
+            }
+            completed.sort_by(|a, b| a.name.cmp(&b.name));
+            completed
+        } else {
+            let merged = shard::merge(&args.merge_shards)?;
+            merged
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()?
+        };
+        reports.sort_by(|a, b| a.name.cmp(&b.name));
         write_reports(&args.results_path(), &reports)?;
         print_summary(&reports);
         return Ok(if reports.iter().any(|report| report.gating) {
@@ -744,7 +802,6 @@ fn run() -> anyhow::Result<ExitCode> {
     if args.dry_run {
         let (dry_fast_timeout_s, dry_timeout_cap_s) = effective_timeout_args(
             suiteboard,
-            &lane,
             args.carrick_fast_timeout_s,
             args.carrick_timeout_cap_s,
         );
@@ -882,7 +939,6 @@ fn run() -> anyhow::Result<ExitCode> {
     let n = selected.len();
     let (effective_fast_timeout_s, timeout_cap_s) = effective_timeout_args(
         suiteboard,
-        &lane,
         args.carrick_fast_timeout_s,
         args.carrick_timeout_cap_s,
     );
@@ -1143,12 +1199,13 @@ fn run() -> anyhow::Result<ExitCode> {
                     );
                 }
             }
-            if let Ok(line) = serde_json::to_string(&rep)
+            if let Ok(mut line) = serde_json::to_string(&rep)
                 && let Ok(mut guard) = stream.lock()
                 && let Some(f) = guard.as_mut()
             {
                 use std::io::Write as _;
-                let _ = writeln!(f, "{line}");
+                line.push('\n');
+                let _ = f.write_all(line.as_bytes());
                 let _ = f.flush();
             }
             streamed_reports
@@ -1763,7 +1820,7 @@ fn build_report(
         result: &c_res,
     };
     let mut cl = match policy {
-        ClassificationPolicy::Suiteboard => classify_suiteboard(&c_res, d_res),
+        ClassificationPolicy::Suiteboard => classify_suiteboard(facts(), d_res),
         ClassificationPolicy::Closure => classify_closure(s, facts(), d_res, docker.timed_out),
         ClassificationPolicy::Baseline(baseline) => classify(s, facts(), d_res, baseline),
     };
@@ -1783,7 +1840,7 @@ fn build_report(
         )
     {
         cl.gating = true;
-        if cl.verdict != Verdict::Hung {
+        if !matches!(cl.verdict, Verdict::Hung | Verdict::Capped) {
             cl.verdict = Verdict::Incomplete;
         }
         cl.new_diffs.push(format!("syscall census: {error}"));
@@ -2189,6 +2246,8 @@ fn bless_blocks(target: BlessTarget, verdict: Verdict) -> bool {
         | Verdict::Hung
         | Verdict::Timeout
         | Verdict::BudgetKill
+        | Verdict::Capped
+        | Verdict::NotRun
         | Verdict::CarrickCrash => true,
         Verdict::OracleFail => matches!(target, BlessTarget::SharedBaseline),
         Verdict::Match | Verdict::Diff | Verdict::Regression | Verdict::New => false,
@@ -3226,22 +3285,20 @@ fn walk_newest(dir: &Path, newest: &mut Option<std::time::SystemTime>) {
 
 /// Resolve `(fast_timeout_s, timeout_cap_s)` for Phase 1 and `--dry-run`.
 ///
-/// Suiteboard runs default to each suite's declared budget (`Some(0)`), except
-/// `Lane::SoftA64` which defaults to [`lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S`]
-/// so a shard full of hanging rows finishes and writes its results well before
-/// the CI job limit (#3602). An explicit `--carrick-timeout-cap-s` always wins:
-/// `Some(cap)` (`cap > 0`) caps long rows without loosening shorter ones, and
-/// `Some(0)` restores the full declared deadline.
+/// Suiteboard runs default to each suite's declared budget (`Some(0)`), scaled
+/// by the lane's `timeout_scale`, on every lane including `soft-a64` (#3602).
+/// An explicit `--carrick-timeout-cap-s <N>` (`N > 0`) is opt-in only and caps
+/// long rows without loosening shorter ones; rows cut off at that cap are
+/// classified as [`Verdict::Capped`] rather than hangs or failures.
 fn effective_timeout_args(
     suiteboard: bool,
-    lane: &lane::Lane,
     fast_timeout_s: u64,
     timeout_cap_s: Option<u64>,
 ) -> (u64, Option<u64>) {
     if !suiteboard {
         return (fast_timeout_s, timeout_cap_s);
     }
-    match timeout_cap_s.or_else(|| lane.default_suiteboard_timeout_cap_s()) {
+    match timeout_cap_s {
         Some(cap) if cap > 0 => (cap, Some(cap)),
         _ => (fast_timeout_s, Some(0)),
     }
@@ -4108,37 +4165,14 @@ mod tests {
 
     #[test]
     fn suiteboard_honors_explicit_timeout_cap_and_defaults_to_declared() {
-        let hvf = lane::Lane::Hvf;
-        let soft = lane::Lane::SoftA64(lane::LocalSoftA64Config { timeout_scale: 1.0 });
-
-        assert_eq!(effective_timeout_args(false, &hvf, 5, None), (5, None));
-        assert_eq!(
-            effective_timeout_args(false, &hvf, 5, Some(15)),
-            (5, Some(15))
-        );
-        assert_eq!(effective_timeout_args(true, &hvf, 5, None), (5, Some(0)));
-        assert_eq!(effective_timeout_args(true, &hvf, 5, Some(0)), (5, Some(0)));
-        assert_eq!(
-            effective_timeout_args(true, &hvf, 5, Some(60)),
-            (60, Some(60))
-        );
-        // SoftA64 suiteboard runs default to the per-row cap, while explicit
-        // `--carrick-timeout-cap-s 0` still opts into the full declared budget.
-        assert_eq!(
-            effective_timeout_args(true, &soft, 5, None),
-            (
-                lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S,
-                Some(lane::SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S)
-            )
-        );
-        assert_eq!(
-            effective_timeout_args(true, &soft, 5, Some(0)),
-            (5, Some(0))
-        );
-        assert_eq!(
-            effective_timeout_args(true, &soft, 5, Some(30)),
-            (30, Some(30))
-        );
+        assert_eq!(effective_timeout_args(false, 5, None), (5, None));
+        assert_eq!(effective_timeout_args(false, 5, Some(15)), (5, Some(15)));
+        // Suiteboard defaults to full declared budget (Some(0)) with no default cap.
+        assert_eq!(effective_timeout_args(true, 5, None), (5, Some(0)));
+        assert_eq!(effective_timeout_args(true, 5, Some(0)), (5, Some(0)));
+        // Explicit `--carrick-timeout-cap-s <N>` is opt-in only.
+        assert_eq!(effective_timeout_args(true, 5, Some(60)), (60, Some(60)));
+        assert_eq!(effective_timeout_args(true, 5, Some(30)), (30, Some(30)));
     }
 
     #[test]

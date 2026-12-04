@@ -172,7 +172,48 @@ pub fn write_header(results: &Path, header: &ShardHeader) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct PartialMerge {
+    pub rows: Vec<serde_json::Value>,
+    /// Assigned cases from any shard (partial or missing) that produced no
+    /// completed row before the shard stopped, sorted by case name.
+    pub not_run: Vec<String>,
+}
+
 pub fn merge(paths: &[PathBuf]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let merged = merge_impl(paths, false)?;
+    Ok(merged.rows)
+}
+
+/// Returns true when the first shard's `.header.json` identifies a `soft-a64`
+/// run. Soft AArch64 language-suite shards run under a fixed CI job limit and
+/// stream rows as they finish, so `--merge-shards` accepts partial shard files
+/// and reports unreached rows as `not_run` ("not run (job limit)") without
+/// requiring a workflow flag change.
+pub fn is_soft_a64_shard_set(paths: &[PathBuf]) -> bool {
+    let Some(first) = paths.first() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(header_path(first)) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_slice::<ShardHeader>(&bytes) else {
+        return false;
+    };
+    header.identity.lane == "soft-a64"
+}
+
+/// Merge shard files while tolerating shards cancelled mid-run (partial JSONL
+/// or missing shard files). Still enforces full run-identity compatibility,
+/// unique shard indices, valid per-shard assignments, and no duplicate cases.
+/// Every assigned case without a completed row is returned in `not_run` so
+/// callers report it explicitly as "not run (job limit)" rather than dropping
+/// it.
+pub fn merge_partial(paths: &[PathBuf]) -> anyhow::Result<PartialMerge> {
+    merge_impl(paths, true)
+}
+
+fn merge_impl(paths: &[PathBuf], allow_partial: bool) -> anyhow::Result<PartialMerge> {
     anyhow::ensure!(!paths.is_empty(), "--merge-shards requires input files");
     let mut common: Option<ShardHeader> = None;
     let mut seen_indices = BTreeSet::new();
@@ -207,11 +248,24 @@ pub fn merge(paths: &[PathBuf]) -> anyhow::Result<Vec<serde_json::Value>> {
             .cloned()
             .collect();
         let mut have = BTreeSet::new();
-        for line in std::fs::read_to_string(path)?
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-        {
-            let row: serde_json::Value = serde_json::from_str(line)?;
+        let text = std::fs::read_to_string(path)?;
+        let ends_with_newline = text.ends_with('\n');
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let last_idx = raw_lines.len().saturating_sub(1);
+        for (idx, line) in raw_lines.into_iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(_) if allow_partial && !ends_with_newline && idx == last_idx => {
+                    // Process was killed mid-write on the final unterminated
+                    // line; drop only that truncated fragment so the missing
+                    // row is recorded in `not_run`.
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let name = row["name"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("report missing name"))?
@@ -226,14 +280,30 @@ pub fn merge(paths: &[PathBuf]) -> anyhow::Result<Vec<serde_json::Value>> {
                 "duplicate case {name}"
             );
         }
-        anyhow::ensure!(have == expected, "missing cases in {}", path.display());
+        if !allow_partial {
+            anyhow::ensure!(have == expected, "missing cases in {}", path.display());
+        }
     }
     let first = common.ok_or_else(|| anyhow::anyhow!("missing header"))?;
-    anyhow::ensure!(
-        seen_indices.len() == first.assignments.len(),
-        "missing shard files"
-    );
-    Ok(rows.into_values().collect())
+    if !allow_partial {
+        anyhow::ensure!(
+            seen_indices.len() == first.assignments.len(),
+            "missing shard files"
+        );
+    }
+    let not_run: Vec<String> = first
+        .assignments
+        .iter()
+        .flatten()
+        .filter(|name| !rows.contains_key(name.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(PartialMerge {
+        rows: rows.into_values().collect(),
+        not_run,
+    })
 }
 
 #[cfg(test)]
@@ -360,5 +430,68 @@ mod tests {
             serde_json::from_slice(&std::fs::read(header_path(&paths[1])).unwrap()).unwrap();
         assert_eq!(receipt_0.identity.kernel, "6.8.0-1021-azure");
         assert_eq!(receipt_1.identity.kernel, "6.11.0-1015-azure");
+    }
+
+    #[test]
+    fn merge_partial_keeps_completed_rows_and_lists_unreached_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard1 = dir.path().join("shard-1.jsonl");
+        let shard2 = dir.path().join("shard-2.jsonl");
+        let identity = RunIdentity {
+            head: "head".into(),
+            carrick_sha256: "binary".into(),
+            kernel: "kernel".into(),
+            manifest_hash: "manifest".into(),
+            selection_hash: "selection".into(),
+            oracle_backend: "Docker".into(),
+            lane: "soft-a64".into(),
+            timings_hash: "timings".into(),
+            native_images_hash: None,
+        };
+        let assignments = vec![vec!["a".into(), "b".into()], vec!["c".into(), "d".into()]];
+        write_header(
+            &shard1,
+            &ShardHeader {
+                identity: identity.clone(),
+                shard_index: 1,
+                assignments: assignments.clone(),
+            },
+        )
+        .unwrap();
+        write_header(
+            &shard2,
+            &ShardHeader {
+                identity: identity.clone(),
+                shard_index: 2,
+                assignments: assignments.clone(),
+            },
+        )
+        .unwrap();
+
+        // Shard 1 completed "a" and was killed mid-write on "b" (no trailing newline).
+        std::fs::write(&shard1, "{\"name\":\"a\"}\n{\"name\":\"b").unwrap();
+        // Shard 2 was killed before writing any row (empty file).
+        std::fs::write(&shard2, "").unwrap();
+
+        let partial = merge_partial(&[shard1.clone(), shard2.clone()]).unwrap();
+        let got_names: Vec<_> = partial
+            .rows
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(got_names, vec!["a"]);
+        assert_eq!(partial.not_run, vec!["b", "c", "d"]);
+
+        // Missing shard-2 file altogether still accounts for all assigned rows.
+        let missing_shard = merge_partial(std::slice::from_ref(&shard1)).unwrap();
+        assert_eq!(missing_shard.rows.len(), 1);
+        assert_eq!(missing_shard.not_run, vec!["b", "c", "d"]);
+
+        // Strict merge still rejects partial shards.
+        assert!(merge(&[shard1.clone(), shard2.clone()]).is_err());
+
+        // A corrupt newline-terminated line is still rejected even in partial mode.
+        std::fs::write(&shard1, "{\"name\":\"a\"}\n{\"name\":\"b\n").unwrap();
+        assert!(merge_partial(&[shard1, shard2]).is_err());
     }
 }
