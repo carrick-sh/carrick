@@ -87,18 +87,10 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
 
 #[test]
 fn soft_x86_production_boot_uses_topology_count() {
-    let mut carrier = SoftCarrier::boot(
-        inventory(),
-        SoftBootImage {
-            elf: PRODUCTION,
-            programs: [&[], &[]],
-            initial_extent_bytes: Some(0x20_000),
-            fixture_image: false,
-            ipc: None,
-        },
-        MAX_BLOCKS,
-    )
-    .expect("production soft CPL0 boot");
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let mut carrier = boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root)
+        .expect("production soft CPL0 boot and initial MM");
     let expected = std::env::var("CARRICK_EXPOSED_CPUS")
         .ok()
         .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"));
@@ -138,7 +130,8 @@ fn soft_x86_one_cpu_worker_handoff() {
         .expect("one CPU production boot subprocess");
     assert!(
         output.status.success(),
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
