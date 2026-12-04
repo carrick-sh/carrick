@@ -75,6 +75,21 @@ mod execve_tests {
             eprintln!("SKIP kvm_el1_boot_and_exec_keep_the_carrier_record: no /dev/kvm");
             return;
         }
+        const CHILD: &str = "CARRICK_KVM_ARM_TOPOLOGY_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let current = std::thread::current();
+            let name = current.name().expect("named test thread");
+            let status = std::process::Command::new("timeout")
+                .arg("30")
+                .arg(std::env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("CARRICK_EXPOSED_CPUS", "1")
+                .status()
+                .expect("isolated KVM ARM exec witness");
+            assert!(status.success(), "KVM ARM exec witness: {status}");
+            return;
+        }
         let image = AddressSpace::load_elf_bytes(INITIAL_ELF)
             .expect("load initial ELF")
             .with_el1_region()
@@ -101,6 +116,7 @@ mod execve_tests {
             record
         };
         let before = facts(&engine);
+        assert_eq!(before.cpu_count().get().get(), 1);
         assert_eq!(
             before.executors(),
             carrick_el1_abi::ThreadExecutors::Siblings
@@ -109,6 +125,7 @@ mod execve_tests {
             .expect("load successor ELF")
             .with_el1_region()
             .expect("install successor EL1 image");
+        unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         engine.execve_into(&successor).expect("production KVM exec");
         assert_eq!(
             facts(&engine),
