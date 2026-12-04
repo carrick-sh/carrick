@@ -398,20 +398,22 @@ pub fn initialize_bootstrap_descriptors(
 /// signals, timers and job control itself, and it has no guest COW grant and
 /// no owner file grant. KVM x86 and the soft x86 carrier both stamp through
 /// [`x86_cpl0_carrier_capabilities`], so this constant is the only list.
-pub const X86_CPL0_IMPLEMENTED_POLICIES:
-    carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+pub const X86_CPL0_PROFILE: carrick_hal::carrier::CarrierProfile = {
     use carrick_guest_arch::carrier_capabilities::{
         CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
         SignalDelivery, TimerDelivery,
     };
-    ImplementedPolicies {
-        process_fork: ProcessFork::Native,
-        exec_venue: ExecVenue::NativeSuccessor,
-        signal_delivery: SignalDelivery::Full,
-        timer_delivery: TimerDelivery::Full,
-        job_control: JobControl::Served,
-        cow_supply: CowSupply::HostOnly,
-        private_file_venue: PrivateFileVenue::HostEager,
+    carrick_hal::carrier::CarrierProfile {
+        executors: carrick_el1_abi::ThreadExecutors::RingScheduled,
+        policies: ImplementedPolicies {
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+        },
     }
 };
 
@@ -423,7 +425,7 @@ const _: () = {
     use carrick_guest_arch::carrier_capabilities::{
         ExecVenue, JobControl, ProcessFork, SignalDelivery, TimerDelivery,
     };
-    let p = X86_CPL0_IMPLEMENTED_POLICIES;
+    let p = X86_CPL0_PROFILE.policies;
     assert!(matches!(p.process_fork, ProcessFork::Native));
     assert!(matches!(p.exec_venue, ExecVenue::NativeSuccessor));
     assert!(matches!(p.signal_delivery, SignalDelivery::Full));
@@ -432,7 +434,7 @@ const _: () = {
 };
 
 /// The one x86 CPL0 carrier record: its policy rows are exactly
-/// [`X86_CPL0_IMPLEMENTED_POLICIES`].
+/// [`X86_CPL0_PROFILE`].
 pub fn x86_cpl0_carrier_capabilities(
     executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors,
     cpu_count: core::num::NonZeroU8,
@@ -445,7 +447,7 @@ pub fn x86_cpl0_carrier_capabilities(
         CpuCount::new(cpu_count),
         VcpuBudget::new(vcpu_budget),
         counter_frequency,
-        X86_CPL0_IMPLEMENTED_POLICIES,
+        X86_CPL0_PROFILE.policies,
     )
 }
 
@@ -464,7 +466,7 @@ pub enum X86CapabilityStampError {
     AlreadyStamped,
 }
 
-/// Require every policy row to match [`X86_CPL0_IMPLEMENTED_POLICIES`], then
+/// Require every policy row to match [`X86_CPL0_PROFILE`], then
 /// stamp it once into a stopped carrier's zone before any CPL0 instruction.
 /// CPL0 has no refusal boundary for rows 2-6, so a narrower stamp there
 /// would promise an ENOSYS that the ring cannot deliver.
@@ -472,7 +474,7 @@ pub fn publish_x86_cpl0_carrier_capabilities(
     zone: &X86Cpl0Zone,
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), X86CapabilityStampError> {
-    let implemented = X86_CPL0_IMPLEMENTED_POLICIES;
+    let implemented = X86_CPL0_PROFILE.policies;
     use carrick_guest_arch::carrier_capabilities::PolicyConflict;
     for (matches, row) in [
         (
@@ -11396,7 +11398,7 @@ mod carrier_record_admission_tests {
     fn x86_stamp_is_admitted_once_with_its_implementation() {
         let zone = zone();
         let record = x86_record();
-        assert_eq!(record.admit(X86_CPL0_IMPLEMENTED_POLICIES), Ok(()));
+        assert_eq!(record.admit(X86_CPL0_PROFILE.policies), Ok(()));
         assert_eq!(publish_x86_cpl0_carrier_capabilities(&zone, record), Ok(()));
         assert_eq!(zone.carrier_capabilities(), Some(record));
         assert_eq!(

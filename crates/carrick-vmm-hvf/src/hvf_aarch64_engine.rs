@@ -1434,19 +1434,22 @@ impl Aarch64Vmm for HvfAarch64Vmm {
     // HVF overrides `prepare_exec_address_space` (exact exec replacement),
     // `frame_cow_authority` (guest COW grant) and `private_file_view_granule`
     // (owner frame grant) below.
-    const IMPLEMENTED_POLICIES: carrick_guest_arch::carrier_capabilities::ImplementedPolicies = {
+    const PROFILE: carrick_hal::carrier::CarrierProfile = {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, ImplementedPolicies, JobControl, PrivateFileVenue, ProcessFork,
             SignalDelivery, TimerDelivery,
         };
-        ImplementedPolicies {
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::GuestGrant,
-            private_file_venue: PrivateFileVenue::OwnerGrant,
+        carrick_hal::carrier::CarrierProfile {
+            executors: carrick_el1_abi::ThreadExecutors::Siblings,
+            policies: ImplementedPolicies {
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::GuestGrant,
+                private_file_venue: PrivateFileVenue::OwnerGrant,
+            },
         }
     };
 
