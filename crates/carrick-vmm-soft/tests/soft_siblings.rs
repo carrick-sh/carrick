@@ -357,17 +357,48 @@ fn cow_break_of_an_executed_page_retranslates_on_two_live_cpus() {
 }
 
 /// Guest XMM and MXCSR state set in SIMD blocks survives integer-only blocks
-/// and is what the FXSAVE and XSAVE instructions, a signal frame and its
-/// sigreturn, a forked child, and three threads switching on two CPUs see.
-/// The fixture's exit code names the boundary that lost it.
-#[test]
-fn guest_simd_state_crosses_xsave_signal_fork_and_switch_boundaries() {
+/// and is what each boundary that reads the soft CPU's context image sees.
+/// `only` runs one boundary alone, so each is its own witness; the
+/// fixture's exit code names the check that lost the state.
+fn run_simd_boundary(only: u8) {
+    let only = format!("-DONLY={only}");
     let (exit_code, stdout) = run_production_c_fixture_with(
         "tests/fixtures/soft_simd_boundaries.c",
-        &["-nostdlib", "-mno-sse", "-mno-mmx", "-mno-80387"],
+        &["-nostdlib", "-mno-sse", "-mno-mmx", "-mno-80387", &only],
     );
     assert_eq!(exit_code, Some(7));
     assert_eq!(stdout, b"ok");
+}
+
+/// The FXSAVE and XSAVE instructions store the state the last SIMD block left.
+#[test]
+fn guest_simd_state_reaches_the_fxsave_and_xsave_images() {
+    run_simd_boundary(1);
+}
+
+/// A signal frame carries it, and sigreturn loads the frame's image back.
+#[test]
+fn guest_simd_state_crosses_signal_delivery_and_sigreturn() {
+    run_simd_boundary(2);
+}
+
+/// A forked child inherits it; parent and child then diverge.
+#[test]
+fn guest_simd_state_crosses_fork() {
+    run_simd_boundary(3);
+}
+
+/// Three threads with distinct state keep it while switching on two CPUs.
+#[test]
+fn guest_simd_state_crosses_thread_switches() {
+    run_simd_boundary(4);
+}
+
+/// All four boundaries in one process, each inheriting the state the
+/// previous one left.
+#[test]
+fn guest_simd_state_crosses_every_boundary_in_one_process() {
+    run_simd_boundary(0);
 }
 
 fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
@@ -376,10 +407,12 @@ fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
 
 fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i32>, Vec<u8>) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_source);
+    // The flags are part of the name: tests of one source run in parallel.
     let output = std::path::Path::new(env!("OUT_DIR")).join(format!(
-        "soft-fixture-{}-{}",
+        "soft-fixture-{}-{}{}",
         std::process::id(),
-        rel_source.replace("/", "_")
+        rel_source.replace("/", "_"),
+        flags.concat().replace('=', "_")
     ));
     x86_process_entry::compile_static_fixture(&source, &output, flags);
     let elf = std::fs::read(&output).expect("read compiled threads fixture");
