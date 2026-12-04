@@ -178,6 +178,159 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
     }
 }
 
+/// Whether a loaned fork may rebase its request when the parent moved
+/// during the stock crossing (#3079).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkSnapshotRule {
+    /// The request's snapshot must still hold: a change is `ParentChanged`.
+    /// The portal fork service, whose host checks the exact request, uses it.
+    Exact,
+    /// The fork-stock loan path: rebase under the held editor and root.
+    RebaseUnderEditor,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_owner_fork<
+    P: PinnedMetadataExtent,
+    B: OwnerForkMmu,
+    Policy: ReservationPolicy,
+    Geometry: ReservationGeometry,
+    Venue: OwnerVenue<Context>,
+    Context: EntryContext,
+    W: LiveDescriptorWords + ?Sized,
+>(
+    portal: &CoreMmPortal<'_, P, Policy, Geometry, Venue, B, Context>,
+    mut request: PortalForkRequest,
+    mut scratch: ForkScratch,
+    words: &W,
+    cow: &carrick_el1_abi::CowGrantPool,
+    worker: u32,
+    rule: ForkSnapshotRule,
+) -> Result<PreparedOwnerFork<B>, MmError> {
+    if !request.valid() || request.operation.carrier != portal.carrier {
+        return Err(MmError::Invalid);
+    }
+    let handle = portal.admitted_handle(request.operation.mm, worker)?;
+    if handle.incarnation() != request.operation.incarnation {
+        return Err(MmError::Stale);
+    }
+    let pending = portal.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
+    let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
+    let editor = portal.editor_for(handle, worker)?;
+    let grant = editor.grant();
+    let child_index = portal
+        .spaces
+        .find(request.child_mm.raw())
+        .ok_or(MmError::Stale)?;
+    let child_editor = portal
+        .space_access(worker)?
+        .try_begin_closed_child_edit(child_index, request.child_mm.raw(), owner)
+        .ok_or(MmError::Busy)?;
+    if child_editor.grant().ttbr0 & B::ADDRESS_MASK != request.child_tables.base {
+        return Err(MmError::Stale);
+    }
+    let mut root = portal.root_for(handle, worker)?;
+    if root.incarnation().raw() != request.operation.incarnation.get() {
+        return Err(MmError::Stale);
+    }
+    // The request's snapshot precedes the stock crossing, which ran
+    // with this editor released, so a sibling may have edited the parent
+    // since (#2890).
+    let moved = root.generation() != request.parent_generation
+        || root.operation_sequence() != request.operation.sequence.get();
+    if moved && rule == ForkSnapshotRule::Exact {
+        return Err(MmError::ParentChanged);
+    }
+    if !root.fork_ready() {
+        return Err(pending.map_or(MmError::Busy, MmError::Wait));
+    }
+    // A loaned fork keeps its loan: with the parent's editor and root
+    // held, nothing else can move the parent, so the fork adopts its
+    // current generation and claims a fresh operation sequence, as the
+    // census did. The census-sized scratch and the loaned arenas may now
+    // be too small; that, alone, falls back (#3079).
+    if moved {
+        let sequence = root.next_transfer_sequence()?;
+        request = request.rebased(carrick_core_abi::PortalForkSnapshot {
+            generation: root.generation(),
+            sequence,
+        });
+    }
+    let outgrown = |error: MmError| {
+        if moved && error == MmError::NoMemory {
+            MmError::RebaseOutgrewLoan
+        } else {
+            error
+        }
+    };
+    // A completed guest COW of the parent that the carrier has not yet
+    // settled leaves a replacement leaf the carrier still has to
+    // publish as present, writable and not COW. Arming it for this fork
+    // would break that publication. Completions are claimed and
+    // completed only under this editor, so with it held and none
+    // outstanding none can appear; one outstanding is the settlement's
+    // "not now": the venue asks its carrier for it and the fork reruns
+    // after it (#2890, #2947).
+    if cow.has_completions_for(request.operation.mm.raw()) {
+        return Err(MmError::CowUnsettled);
+    }
+    let child = portal.child_root(request.child_mm, worker)?;
+    if child.is_admitted() {
+        return Err(MmError::Stale);
+    }
+    drop(child);
+    let mut capacity_refused = false;
+    root.observe_mappings(&mut |mapping| {
+        if scratch.mappings.len() == scratch.mappings.capacity() {
+            capacity_refused = true;
+            return;
+        }
+        scratch.mappings.push(mapping);
+        if !mapping
+            .flags
+            .intersects(ReservationNodeFlags::DONTFORK.union(ReservationNodeFlags::WIPEONFORK))
+            && let Some(source) = mapping.host_backing
+        {
+            if scratch.custody.len() == scratch.custody.capacity() {
+                capacity_refused = true;
+                return;
+            }
+            scratch.custody.push(PortalForkCustody::HostBacking {
+                handle: source.handle(),
+                generation: source.generation(),
+            });
+        }
+    })?;
+    if capacity_refused {
+        return Err(outgrown(MmError::NoMemory));
+    }
+    let parent_root = grant.ttbr0 & B::ADDRESS_MASK;
+    copy_table::<B, _, _>(
+        &LinuxForkPolicy,
+        words,
+        request,
+        &mut scratch,
+        carrick_core::mm::fork::ForkTableCursor {
+            table: parent_root,
+            level: 0,
+            base: 0,
+            child_offset: 0,
+        },
+    )
+    .map_err(|error| outgrown(error.into()))?;
+    if scratch
+        .reads
+        .iter()
+        .any(|(pa, _)| request.child_tables.contains(*pa) || request.parent_tables.contains(*pa))
+    {
+        return Err(MmError::Stale);
+    }
+    drop(root);
+    drop(child_editor);
+    drop(editor);
+    Ok(PreparedOwnerFork::new(request, parent_root, scratch))
+}
+
 pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeForkMmu> {
     fn observe_fork_wait(
         &self,
@@ -194,6 +347,21 @@ pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeFork
     /// `cow` is the carrier's COW grant pool: the parent's unsettled
     /// completions are contention for the fork (see the implementation).
     fn prepare_fork<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        request: PortalForkRequest,
+        scratch: ForkScratch,
+        words: &W,
+        cow: &carrick_el1_abi::CowGrantPool,
+        worker: u32,
+    ) -> Result<PreparedOwnerFork<B>, MmError>;
+    /// [`Self::prepare_fork`] for a request the fork stock loaned. A parent
+    /// edited during the stock crossing is no reason to return the loan:
+    /// holding the parent's editor and root, the owner rebases the request
+    /// to the parent's current generation and a fresh operation sequence,
+    /// and the settlement binds the request by identity (#3079). Only a
+    /// parent that outgrew the loan's arenas or scratch falls back, as
+    /// [`MmError::RebaseOutgrewLoan`].
+    fn prepare_loaned_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
         scratch: ForkScratch,
@@ -311,111 +479,38 @@ impl<
     fn prepare_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         request: PortalForkRequest,
-        mut scratch: ForkScratch,
+        scratch: ForkScratch,
         words: &W,
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<PreparedOwnerFork<B>, MmError> {
-        if !request.valid() || request.operation.carrier != self.carrier {
-            return Err(MmError::Invalid);
-        }
-        let handle = self.admitted_handle(request.operation.mm, worker)?;
-        if handle.incarnation() != request.operation.incarnation {
-            return Err(MmError::Stale);
-        }
-        let pending = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)?;
-        let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
-        let editor = self.editor_for(handle, worker)?;
-        let grant = editor.grant();
-        let child_index = self
-            .spaces
-            .find(request.child_mm.raw())
-            .ok_or(MmError::Stale)?;
-        let child_editor = self
-            .space_access(worker)?
-            .try_begin_closed_child_edit(child_index, request.child_mm.raw(), owner)
-            .ok_or(MmError::Busy)?;
-        if child_editor.grant().ttbr0 & B::ADDRESS_MASK != request.child_tables.base {
-            return Err(MmError::Stale);
-        }
-        let mut root = self.root_for(handle, worker)?;
-        if root.incarnation().raw() != request.operation.incarnation.get() {
-            return Err(MmError::Stale);
-        }
-        // The request's snapshot precedes the stock crossing, which ran
-        // with this editor released: a sibling's edit since then is
-        // contention, and the fork reruns from a fresh snapshot (#2890).
-        if root.generation() != request.parent_generation
-            || root.operation_sequence() != request.operation.sequence.get()
-        {
-            return Err(MmError::ParentChanged);
-        }
-        if !root.fork_ready() {
-            return Err(pending.map_or(MmError::Busy, MmError::Wait));
-        }
-        // A completed guest COW of the parent that the carrier has not yet
-        // settled leaves a replacement leaf the carrier still has to
-        // publish as present, writable and not COW. Arming it for this fork
-        // would break that publication. Completions are claimed and
-        // completed only under this editor, so with it held and none
-        // outstanding none can appear; one outstanding is the settlement's
-        // "not now": the venue asks its carrier for it and the fork reruns
-        // after it (#2890, #2947).
-        if cow.has_completions_for(request.operation.mm.raw()) {
-            return Err(MmError::CowUnsettled);
-        }
-        let child = self.child_root(request.child_mm, worker)?;
-        if child.is_admitted() {
-            return Err(MmError::Stale);
-        }
-        drop(child);
-        let mut capacity_refused = false;
-        root.observe_mappings(&mut |mapping| {
-            if scratch.mappings.len() == scratch.mappings.capacity() {
-                capacity_refused = true;
-                return;
-            }
-            scratch.mappings.push(mapping);
-            if !mapping
-                .flags
-                .intersects(ReservationNodeFlags::DONTFORK.union(ReservationNodeFlags::WIPEONFORK))
-                && let Some(source) = mapping.host_backing
-            {
-                if scratch.custody.len() == scratch.custody.capacity() {
-                    capacity_refused = true;
-                    return;
-                }
-                scratch.custody.push(PortalForkCustody::HostBacking {
-                    handle: source.handle(),
-                    generation: source.generation(),
-                });
-            }
-        })?;
-        if capacity_refused {
-            return Err(MmError::NoMemory);
-        }
-        let parent_root = grant.ttbr0 & B::ADDRESS_MASK;
-        copy_table::<B, _, _>(
-            &LinuxForkPolicy,
-            words,
+        prepare_owner_fork(
+            self,
             request,
-            &mut scratch,
-            carrick_core::mm::fork::ForkTableCursor {
-                table: parent_root,
-                level: 0,
-                base: 0,
-                child_offset: 0,
-            },
-        )?;
-        if scratch.reads.iter().any(|(pa, _)| {
-            request.child_tables.contains(*pa) || request.parent_tables.contains(*pa)
-        }) {
-            return Err(MmError::Stale);
-        }
-        drop(root);
-        drop(child_editor);
-        drop(editor);
-        Ok(PreparedOwnerFork::new(request, parent_root, scratch))
+            scratch,
+            words,
+            cow,
+            worker,
+            ForkSnapshotRule::Exact,
+        )
+    }
+    fn prepare_loaned_fork<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        request: PortalForkRequest,
+        scratch: ForkScratch,
+        words: &W,
+        cow: &carrick_el1_abi::CowGrantPool,
+        worker: u32,
+    ) -> Result<PreparedOwnerFork<B>, MmError> {
+        prepare_owner_fork(
+            self,
+            request,
+            scratch,
+            words,
+            cow,
+            worker,
+            ForkSnapshotRule::RebaseUnderEditor,
+        )
     }
     /// Physical custody is acquired from `plan.custody()` with no owner lock.
     /// After that effect, this phase revalidates every live parent word before

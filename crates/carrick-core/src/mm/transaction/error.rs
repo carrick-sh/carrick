@@ -43,6 +43,11 @@ pub enum MmError {
     /// ([`crate::mm::fork::ForkError::ParentChanged`]): contention, the
     /// fork reruns from a fresh snapshot.
     ParentChanged,
+    /// A fork rebased its loaned request to the parent's current snapshot
+    /// under the held editor, and the parent had outgrown the loan's table
+    /// arenas or the census-sized scratch (#3079). Contention, never an
+    /// errno: the fork returns the loan and reruns from a fresh census.
+    RebaseOutgrewLoan,
     /// A fork's parent has a guest copy-on-write completion its carrier
     /// has not settled: contention. The fork's venue asks its carrier to
     /// settle the MM's completions and reruns after that settlement (or

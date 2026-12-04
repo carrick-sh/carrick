@@ -2691,72 +2691,73 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 ));
             }
         };
-        let plan = match owner.prepare_fork(loan.request, scratch, &*live, cow, self.worker()) {
-            Ok(plan) => plan,
-            Err(carrick_core::mm::transaction::MmError::CowUnsettled) => {
-                child_space.release();
-                // The fork released the parent's editor. A sibling holding it
-                // now may complete more: wait for its release, observed
-                // first. Otherwise this is carrier work, whose answer settles
-                // the MM under the carrier's own exclusion, or answers at
-                // once when an editor was admitted since; the rerun decides
-                // again (Busy once, then success).
-                let error = match owner.fork_parent_editor(
-                    loan.request.operation.mm,
-                    loan.request.operation.incarnation,
-                    self.worker(),
-                ) {
-                    Some((editor, true)) => NativeProcessError::OwnerWait(editor),
-                    _ => NativeProcessError::Busy,
-                };
-                return Err(abandon_loan(
-                    &self.crossing,
-                    self.worker(),
-                    &loan,
-                    None,
-                    error,
-                ));
-            }
-            Err(e) => {
-                #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-                let alias = {
-                    use carrick_mmu_core::aarch64::owner_fork::{
-                        STAGE1_TABLES_ALIAS_BASE, STAGE1_TABLES_PRIMARY_SIZE,
+        let plan =
+            match owner.prepare_loaned_fork(loan.request, scratch, &*live, cow, self.worker()) {
+                Ok(plan) => plan,
+                Err(carrick_core::mm::transaction::MmError::CowUnsettled) => {
+                    child_space.release();
+                    // The fork released the parent's editor. A sibling holding it
+                    // now may complete more: wait for its release, observed
+                    // first. Otherwise this is carrier work, whose answer settles
+                    // the MM under the carrier's own exclusion, or answers at
+                    // once when an editor was admitted since; the rerun decides
+                    // again (Busy once, then success).
+                    let error = match owner.fork_parent_editor(
+                        loan.request.operation.mm,
+                        loan.request.operation.incarnation,
+                        self.worker(),
+                    ) {
+                        Some((editor, true)) => NativeProcessError::OwnerWait(editor),
+                        _ => NativeProcessError::Busy,
                     };
-                    use carrick_mmu_core::owner_mmu::OwnerMmu;
-                    (e == carrick_core::mm::transaction::MmError::NoMemory
-                        && loan.request.child_tables.len < STAGE1_TABLES_PRIMARY_SIZE)
-                        .then(|| {
-                            let va = UserVa::new(
-                                STAGE1_TABLES_ALIAS_BASE + loan.request.child_tables.len,
-                            );
-                            (
-                                va,
-                                Aarch64Mmu::translate(
-                                    &*live,
-                                    parent.root,
+                    return Err(abandon_loan(
+                        &self.crossing,
+                        self.worker(),
+                        &loan,
+                        None,
+                        error,
+                    ));
+                }
+                Err(e) => {
+                    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+                    let alias = {
+                        use carrick_mmu_core::aarch64::owner_fork::{
+                            STAGE1_TABLES_ALIAS_BASE, STAGE1_TABLES_PRIMARY_SIZE,
+                        };
+                        use carrick_mmu_core::owner_mmu::OwnerMmu;
+                        (e == carrick_core::mm::transaction::MmError::NoMemory
+                            && loan.request.child_tables.len < STAGE1_TABLES_PRIMARY_SIZE)
+                            .then(|| {
+                                let va = UserVa::new(
+                                    STAGE1_TABLES_ALIAS_BASE + loan.request.child_tables.len,
+                                );
+                                (
                                     va,
-                                    carrick_mmu_core::aarch64::LeafAccess::Read,
-                                    false,
+                                    Aarch64Mmu::translate(
+                                        &*live,
+                                        parent.root,
+                                        va,
+                                        carrick_mmu_core::aarch64::LeafAccess::Read,
+                                        false,
+                                    )
+                                    .map(|translation| {
+                                        translation.map(|translation| translation.output)
+                                    }),
                                 )
-                                .map(|translation| {
-                                    translation.map(|translation| translation.output)
-                                }),
-                            )
-                        })
-                };
-                #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
-                let alias = None;
-                child_space.release();
-                return Err(abandon_loan(
-                    &self.crossing,
-                    self.worker(),
-                    &loan,
-                    None,
-                    super::native_fork_refusal::refused_prepare(e, &loan.request, alias),
-                ));
-            }
-        };
+                            })
+                    };
+                    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+                    let alias = None;
+                    child_space.release();
+                    return Err(abandon_loan(
+                        &self.crossing,
+                        self.worker(),
+                        &loan,
+                        None,
+                        super::native_fork_refusal::refused_prepare(e, &loan.request, alias),
+                    ));
+                }
+            };
         let mut custody = Vec::new();
         // Kernel memory, not an admission limit: ENOMEM (#3085).
         if custody.try_reserve_exact(plan.custody().len()).is_err() {

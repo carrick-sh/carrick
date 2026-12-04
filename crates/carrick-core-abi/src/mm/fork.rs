@@ -44,6 +44,83 @@ impl PortalForkRequest {
             && (self.child_tables.base + self.child_tables.len <= self.parent_tables.base
                 || self.parent_tables.base + self.parent_tables.len <= self.child_tables.base)
     }
+
+    /// What names this request across the fork-stock crossing: the parent
+    /// and its incarnation, the child and the loaned arenas, without the
+    /// parent snapshot the owner prepares the child against (#3079).
+    #[must_use]
+    pub fn identity(self) -> PortalForkRequestIdentity {
+        PortalForkRequestIdentity {
+            carrier: self.operation.carrier,
+            mm: self.operation.mm,
+            incarnation: self.operation.incarnation,
+            child_mm: self.child_mm,
+            child_tables: self.child_tables,
+            parent_tables: self.parent_tables,
+            kernel_control_ipa: self.kernel_control_ipa,
+        }
+    }
+
+    /// The parent snapshot this request was prepared against.
+    #[must_use]
+    pub fn snapshot(self) -> PortalForkSnapshot {
+        PortalForkSnapshot {
+            generation: self.parent_generation,
+            sequence: self.operation.sequence,
+        }
+    }
+
+    /// The same request, prepared against `snapshot`: its identity is
+    /// unchanged. The owner rebases a loaned request under the parent's
+    /// held editor and root when a sibling edited the parent during the
+    /// stock crossing, so the loan is kept rather than returned (#3079).
+    #[must_use]
+    pub fn rebased(mut self, snapshot: PortalForkSnapshot) -> Self {
+        self.parent_generation = snapshot.generation;
+        self.operation.sequence = snapshot.sequence;
+        self
+    }
+}
+
+/// The identity of a [`PortalForkRequest`]: every field except the parent
+/// snapshot. Only [`PortalForkRequest::identity`] builds one, so two
+/// identities compare equal exactly when they name the same parent
+/// incarnation, child and loaned arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortalForkRequestIdentity {
+    carrier: core::num::NonZeroU64,
+    mm: ReservationMm,
+    incarnation: core::num::NonZeroU64,
+    child_mm: ReservationMm,
+    child_tables: PortalForkTableArena,
+    parent_tables: PortalForkTableArena,
+    kernel_control_ipa: u64,
+}
+
+/// The parent generation and operation sequence a fork was prepared
+/// against. It varies across a loan's life (a rebase under the held
+/// editor); the [`PortalForkRequestIdentity`] does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortalForkSnapshot {
+    pub generation: ReservationGeneration,
+    pub sequence: core::num::NonZeroU64,
+}
+
+impl PortalForkSnapshot {
+    /// The two exchange words, generation then sequence.
+    #[must_use]
+    pub fn words(self) -> [u64; 2] {
+        [self.generation.raw(), self.sequence.get()]
+    }
+
+    /// The inverse of [`Self::words`]; `None` when either word is zero.
+    #[must_use]
+    pub fn from_words(words: [u64; 2]) -> Option<Self> {
+        Some(Self {
+            generation: ReservationGeneration::new(words[0])?,
+            sequence: core::num::NonZeroU64::new(words[1])?,
+        })
+    }
 }
 
 /// Owner-selected backing. The host authenticates physical custody, never

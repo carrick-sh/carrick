@@ -190,6 +190,10 @@ fn mm_error(error: MmError) -> super::native_process_runtime::NativeProcessError
         // crossing (#2890): the fork backs out and reruns from a fresh
         // snapshot, never EFAULT.
         MmError::ParentChanged => E::Busy,
+        // A loaned fork rebased under the held editor, but the parent had
+        // outgrown the loan's arenas or scratch (#3079): the loan returns
+        // and the fork reruns from a fresh census, never ENOMEM.
+        MmError::RebaseOutgrewLoan => E::Busy,
         // The parent's guest COW completions wait for their carrier's
         // settlement. Retained as carrier work, whose acknowledgement
         // settles the requester's MM first (ARM); the x86 venue rings the
