@@ -91,6 +91,18 @@ of patching their windows:
 | 3. The foreign verdict compares snapshots | `HOST_CAPACITY_FOREIGN` only if no row is held at the verdict snapshot and no generation moved since the pre-probe baseline. A proof is given. One refinement: a row held at the baseline and since abandoned does not block the verdict, because the literal rule can livelock two foreign-blocked runs (W4 mutant (b)). Flagged for the director. | 2.8.2 |
 | 4. W-crash and W-race | Each is shown as round 3's failing interleaving beside round 4's, where the failing observation has no encoding. Both are hosted witnesses, with W1 to W9 kept. | 2.8.5 |
 
+An independent pre-review of this draft found one more protocol P0 and two
+witness defects, all closed:
+- Production creates the VM and its GIC as one attempt, and drops the VM
+  when the GIC fails (`carrick-vmm-hvf/src/trap.rs:1173–1186`). Read as an
+  abandon, that drop let a waiter return a wrong `HOST_CAPACITY_FOREIGN`.
+  It is now a free, enforced by a linear `ClaimedRow` → `CreatedRow`, and
+  the run that frees adjusts its own baseline so it cannot spin (W10).
+- W-crash now states its count model and a parked case, so a correct
+  implementation passes and the uncounted-reclaim mutant fails.
+- W4 now orders B's claim before A's baseline, so its literal-rule mutant
+  fails on every schedule.
+
 **What one word cannot carry:** the wake. `shared_word` waits on a 32-bit
 word, a row is 64 bits, and a waiter needs one word for 128 rows. So a
 separate 32-bit `doorbell` stays. It carries no authority: every decision
@@ -787,7 +799,7 @@ no `Clone`, and only the ledger mints it.
 | Custody brand | `CarrierCustodyBrand::Seal` (carrier-private) | exists in #3536, moved |
 | CPU slot | `CpuSlot` (below `CpuCount`) | new |
 | Guest-zone contention | `Attempt`/`Rerun`/`ReleaseTicket` | exists, `carrick-sched-core/src/refusal.rs` |
-| Host carrier contention | `HostAttempt`/`HostReleaseTicket`/`ProbeBaseline`/`HostWake` over `HostReleaseSource`; `HostVmRowWord::{Free, Held}`; `WatchArm`/`WatcherEnd`; reuses `InvariantKind` | new, 2.8 (guest `ReleaseTicket` is bound to a zone object queue) |
+| Host carrier contention | `HostAttempt`/`HostReleaseTicket`/`ProbeBaseline`/`HostWake` over `HostReleaseSource`; `HostVmRowWord::{Free, Held}`; linear `ClaimedRow`/`CreatedRow`; `WatchArm`/`WatcherEnd`; reuses `InvariantKind` | new, 2.8 (guest `ReleaseTicket` is bound to a zone object queue) |
 | Destroy ownership | `DestroyPhase::{Unreleased{owner}, Releasing{owner}, Parked}`, linear `DestroyOwner` | #3536 round 5, moved in S5 |
 | Guest entry | linear `ArmedKick` | new, 2.3.1 |
 | Executor admission | `Admission{Granted, Pending}` | exists, `vcpu_sched.rs:42` |
@@ -1023,7 +1035,7 @@ a user maps.
   | Transition | From → to | Who | Moves `gen` | Then |
   |---|---|---|---|---|
   | **claim** | `Free{g}` → `Held{me, ident, g}` | a prober, before `hv_vm_create` | no | ring the doorbell |
-  | **abandon** | `Held{me, ident, g}` → `Free{g}` | the same prober, after `hv_vm_create` fails | no: no VM ever existed | ring the doorbell |
+  | **abandon** | `Held{me, ident, g}` → `Free{g}` | the same prober, only when `hv_vm_create` itself returned an error | no: no VM ever existed | ring the doorbell |
   | **free** | `Held{me, ident, g}` → `Free{g+1}` | the holder, after `hv_vm_destroy` returns | **yes** | ring the doorbell |
   | **reclaim** | `Held{p, i, g}` → `Free{g+1}` | anyone who proved the owner dead (register, then verify) | **yes** | ring the doorbell |
 
@@ -1035,6 +1047,14 @@ a user maps.
   - **Abandon does not move `gen`.** It runs only after `hv_vm_create`
     returned an error, so the row never held a VM. 2.8.2's verdict relies
     on that: an abandoned row is evidence that its claim held nothing.
+  - **A created VM leaves only by a free.** Production creates the VM and
+    its in-kernel GIC as one attempt, and drops the VM when the GIC fails
+    (`carrick-vmm-hvf/src/trap.rs:1173–1186`). That drop follows a
+    *successful* `hv_vm_create`, so it is a **free** (`gen` + 1), never an
+    abandon. Types enforce it: a claim returns a linear `ClaimedRow`, whose
+    only exits are `abandon()` and `created() -> CreatedRow`; a
+    `CreatedRow`'s only exit is `free()`. The HVF backend calls `created()`
+    the moment `hv_vm_create` returns `Ok`, before the GIC call.
   - **No `Exiting` state.** Cooperative release at exit frees only permits.
     The `ManuallyDrop` VM (`hvf_aarch64_engine.rs:1402`) lives until the
     process exits, and its row stays `Held` until that exit is observed and
@@ -1120,6 +1140,10 @@ wake, or a wrong `HOST_CAPACITY_FOREIGN` verdict.
   - `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)` returns another same-uid
     process's `p_uniqueid`, and two processes started back to back on a
     reused pid get different values;
+  - registering `NOTE_EXIT` on an exited but unreaped owner (a zombie)
+    either fails with `ESRCH` or fires at once, and `proc_pidinfo` on it
+    does not report a live matching serial. Otherwise a zombie owner reads
+    as `Watching` and never fires, and the waiter parks until it is reaped;
   - **`hv_vcpu_create` never returns `HV_NO_RESOURCES` in a process whose
     `hv_vm_create` succeeded**, below the per-VM maximum. The 127 ceiling
     counts VMs: 508 vCPUs ran at 127 VMs (`vcpu_admission.rs:40–50`). 2.8.2
@@ -1157,17 +1181,23 @@ from `hv_vm_create`. The permit-full case is the same, over the per-run
    taken after step 2 and before step 4.
 4. **Probe once.** Acquire the permit **first**. A full permit table is the
    per-run case and parks holding no row. Then **claim** a free row (one
-   CAS, ring), and run one `hv_vm_create`.
-   - `Ok`: the row stays `Held`; no further write. The result is `Ready`,
-     and the ticket is discharged as `OperationCompleted`.
-   - Another error: **abandon** the row (ring), and the result is
-     `Refused`, as today.
+   CAS, ring), and run one creation attempt: `hv_vm_create`, then the GIC.
+   - Both `Ok`: the row stays `Held`; no further write. The result is
+     `Ready`, and the ticket is discharged as `OperationCompleted`.
+   - `hv_vm_create` fails with another error: **abandon** the row (ring),
+     and the result is `Refused`, as today.
+   - `hv_vm_create` succeeds and the GIC fails: drop the VM, then **free**
+     the row (`gen` + 1, ring). A fatal GIC error is `Refused`, as today. A
+     GIC `HV_NO_RESOURCES` goes to step 5 with the baseline **adjusted for
+     this run's own free**: `B[R] := g + 1`. Other waiters see that free
+     as a release, which it is. This run does not, so its own free cannot
+     make it rerun without a wait.
    - No free row: all 128 rows are held, so step 5 finds a holder or a
-     reclaim. Go to step 5 without calling the hypervisor.
-5. **`HV_NO_RESOURCES`:** free the permit (permit word only), and
-   **abandon** the row (ring; `gen` unchanged). Then classify against a
-   fresh snapshot `V`, read as a ticket: `ticket = vm_source.observe(&B)`
-   reads the doorbell, then the rows.
+     reclaim. Go to step 5 without calling the hypervisor or abandoning.
+5. **`HV_NO_RESOURCES`:** free the permit (permit word only), and, if the
+   row is still claimed, **abandon** it (ring; `gen` unchanged). Then
+   classify against a fresh snapshot `V`, read as a ticket:
+   `ticket = vm_source.observe(&B)` reads the doorbell, then the rows.
    1. **Release check.** If any row's generation in `V` differs from `B`,
       a Carrick VM was released since the baseline. Rerun from step 3.
    2. **Verify every `Held` row in `V`** by register, then verify. Reclaim
@@ -1203,7 +1233,10 @@ run's probe.
   *t*.
 - R leaves `Held{X}` only by a free or a reclaim, which both make the
   generation `g' + 1`. It never leaves by an abandon, because an abandon
-  follows only a failed create, and X's create succeeded.
+  follows only a failed `hv_vm_create`, and X's succeeded. A later GIC
+  failure is a free (2.8.1's `CreatedRow`).
+- The one adjusted baseline entry is this run's own row, after its own
+  GIC free (step 4). That free is this run's VM, not another run's.
 - If R is still held in `V`, step 5.3 applies, not 5.4.
 - Otherwise R was freed after *t*, so its generation in `V` is past `g'`.
   `B` was read before the probe, so before *t*, and a claim does not move
@@ -1302,7 +1335,9 @@ after it has rung.
    then verify, each owner. On any `AlreadyGone`, reclaim that owner's
    rows (each a CAS to `Free{g+1}`; a lost CAS is fine), ring, skip steps 2
    to 5, and go to step 6. The wake is then classified from the
-   generations, so it is `Released`.
+   generations at step 7: `Released` when a reclaim or free moved one,
+   `HoldersChanged` when the dead owner had abandoned first, which only
+   reclassifies.
 2. **Spawn the watcher** in a `std::thread::scope`. It borrows the set; it
    owns nothing. It loops on one host wait over {the exit watches, the
    cancel}:
@@ -1338,7 +1373,9 @@ CAS: `gen` + 1), rings, and keeps running.
 
 **A waiter that dies while parked** holds no permit and no row (step 2 of
 2.8.2). Its watcher dies with it, and the kernel closes its kqueue or its
-pidfds. Nothing shared is left behind.
+pidfds. The only thing left behind is the diagnostic `parked` count, which
+stays one too high. No decision reads it. The witnesses kill no waiter, so
+their reads of it are exact.
 
 #### 2.8.4 Other backends
 
@@ -1405,17 +1442,18 @@ either. The count is the row's own generation, moved by the free's CAS.
 
 | Witness | Setup | Pass | Mutant that must turn it red |
 |---|---|---|---|
-| **W-crash: a claimer dies, and its pid is reused** | Inside an unprivileged user and pid namespace (`unshare -Urp`), so that `clone3`'s `set_tid` can choose a pid. Claimer C is stopped by a batch `gdb` breakpoint at the claim CAS's return, then SIGKILLed. Cases: (a) stopped before the CAS; (b) after the CAS, before the ring; (c) after the ring, inside the probe closure. In (b) and (c), the harness then starts an unrelated long-lived process S on C's pid with `set_tid`. W probes against a full count. | (a) The ledger is unchanged. (b), (c) W's classifier reclaims R (`Free{g+1}`), and W reruns its probe once, while S is still alive. W never returns `HOST_CAPACITY_FOREIGN` and never parks behind S. | (i) Split the claim into two stores, pid first, then `ident` (round 3's shape), with the breakpoint between them: W parks behind S. (ii) Identity from `/proc` `starttime` instead of the pidfs inode: S started in the same tick matches, and W parks behind S. (iii) Reclaim to `Free{g}` (a reclaim that does not count): W returns `HOST_CAPACITY_FOREIGN`. |
+| **W-crash: a claimer dies, and its pid is reused** | Inside an unprivileged user and pid namespace (`unshare -Urp`), so that `clone3`'s `set_tid` can choose a pid. **Count model:** foreign users fill capacity to one below full; a probe closure that returns `Ok` takes one unit, and the harness returns that unit when the taker dies (the host fact S3c qualifies). Claimer C is stopped by a batch `gdb` breakpoint, then SIGKILLed. Cases: (a) stopped before the claim CAS; (b) after the CAS, before the ring, so C holds no unit; (c) inside the probe closure after it returned `Ok`, so C holds the last unit; (d) as (c), but W has already probed, classified C as a live holder, and parked. In (b) to (d), the harness then starts an unrelated long-lived process S on C's pid with `set_tid`, and only then lets W proceed. | (a) The ledger is unchanged. (b) W reclaims R to `Free{g+1}`, reruns, and ends `HOST_CAPACITY_FOREIGN` after exactly two probe calls: correct, since C never held a unit. (c) W reclaims, reruns, and boots on its second probe. (d) W's watcher fires on C's exit, reclaims, rings; W wakes `Released`, reruns and boots. In every case W never parks behind S, and S is still alive at the end. | (i) Split the claim into two stores, pid first, then `ident` (round 3's shape), with the breakpoint between them in (b): W parks behind S. (ii) Identity from `/proc` `starttime` instead of the pidfs inode: S, started in the same tick, matches, and W parks behind S in (b) to (d). (iii) Reclaim to `Free{g}` (a reclaim that does not count): in (d), W wakes `HoldersChanged`, reclassifies without probing, and returns `HOST_CAPACITY_FOREIGN` with C's unit free. |
 | **W-race: a pause between free and count** | Holder H holds the only row. W's probe closure returns `HV_NO_RESOURCES` and then blocks on a harness pipe. The harness stops H with a batch `gdb` breakpoint at the free CAS's return, before the ring, then releases W. Second case: SIGKILL H at that breakpoint instead. | W reruns from step 3 and boots. It never returns `HOST_CAPACITY_FOREIGN`. In the second case W also never parks: it reads `gen` moved at step 5.1. | (i) The free clears the row to `Free{g}`, and a separate ledger counter is incremented after the breakpoint (round 3's shape): W returns `HOST_CAPACITY_FOREIGN`. (ii) The watcher rings only when its own CAS wins: in a third case where W is already parked behind H before H's free, W stays parked after H dies. |
 | **W1: live holder destroys while the waiter is parked** | Holder H, a separate process, holds a row. W probes, gets `HV_NO_RESOURCES`, and parks. H then frees its row as a destroy would, and stays alive, blocked on a pipe the harness holds. | W returns from `park` with `Released`, its watcher ends `Cancelled`, W's join completes, and W reruns its probe exactly once, **all while H is still alive** (H's pidfd is not readable when W finishes). | (a) Join without firing the cancel: W does not finish while H lives. (b) The free does not ring: W stays parked. |
 | **W2: holder SIGKILLed** | As W1, but the harness SIGKILLs H. | The watcher reclaims H's row to `Free{g+1}`, rings, and ends `ReclaimedExit`. W reruns once. | The watcher reclaims without ringing: W stays parked. |
 | **W3: cross-run holder** | H and W each create their **own per-run arena** (distinct run tokens) and share only the host ledger. | W classifies `Contended`, never `HOST_CAPACITY_FOREIGN`, and boots after H's free. | Back the ledger with the per-run arena, as round 2 did: W returns `HOST_CAPACITY_FOREIGN`. |
-| **W4: two mid-probe waiters** | A and B, with no other held row. Both probe closures block on a harness barrier until both rows are `Held`. Then A's returns `HV_NO_RESOURCES`, then B's. | Both end `HOST_CAPACITY_FOREIGN`. Each makes exactly one probe call. | (a) Abandon moves `gen`: B's abandon makes A re-probe, so A's probe count exceeds 1. (b) The literal rule 3 (refuse the verdict on any row held in `B`): A re-probes. |
+| **W4: two mid-probe waiters** | A and B, with no other held row, and capacity foreign-full. B starts first; its probe closure signals the harness, so B's row is `Held`, and blocks. Only then does the harness start A, so B's claim is in A's baseline. A's closure returns `HV_NO_RESOURCES`; then B's does. | Both end `HOST_CAPACITY_FOREIGN`. Each makes exactly one probe call. | (a) Abandon moves `gen`: B's abandon makes A re-probe, so A's probe count exceeds 1. (b) The literal rule 3 (refuse the verdict on any row held in `B`): A re-probes. |
 | **W5: holder appears after the snapshot** | W parks behind H1. H2 claims a row and holds it, then is SIGKILLed. | H2's claim wakes W as `HoldersChanged` with no probe call. W re-arms with H2 in the set; H2's death wakes it as `Released`, and it reruns once. | The claim does not ring: H2's death is never watched, and W stays parked. |
 | **W6: stale ledger and reused pid** | A file with another boot session holding a row for a live pid; separately, a row whose pid is live but whose `ident` differs from that process's pidfs inode. | The ledger is reset on open, and the reused-pid row is reclaimed at classification. W boots. | (a) Skip the boot-session check: the old row keeps W parked. (b) Liveness by `kill(pid, 0)` only: the reused-pid row keeps W parked. |
 | **W7: the holder leaves between probe and verdict** | H is the sole holder. W's probe closure returns `HV_NO_RESOURCES`, then blocks on a harness pipe. The harness has H free its row (and, in a second case, SIGKILLs H), then releases W. | W reruns from step 3 and boots. It never returns `HOST_CAPACITY_FOREIGN`. | Drop step 5.1's generation check: W returns `HOST_CAPACITY_FOREIGN` with capacity free. |
 | **W8: a release between a `HoldersChanged` wake and the new ticket** | W parks behind H1. H2 claims a row. The harness stops W with a batch `gdb` breakpoint on W's second `observe` call. While W is stopped there, H1 frees its row. Then the harness continues W. There is no hook in the product. | W sees a generation past `B` and reruns its probe once. | Pass a fresh baseline to each `observe` instead of `B`: W parks behind H2. |
 | **W9: racing claimers** | Two processes claim the same free row from a barrier, for 10,000 rounds; each frees what it won. | Every `Held` word ever read carries its winner's pid and `ident` together, and no live holder is ever reclaimed. | Claim as two stores (pid, then `ident`): a reader sees a pid with the other process's identity, or none, and reclaims a live holder. |
+| **W10: the VM is created, then its GIC fails** | The probe closure is split like production: a VM step, then a GIC step. Capacity is one below full. X's VM step returns `Ok` (taking the last unit), and its GIC step blocks on a harness pipe. W takes its baseline, claims, and its VM step returns `HV_NO_RESOURCES`. The harness then makes X's GIC step return `HV_NO_RESOURCES`, and releases W. | X drops its VM (returning the unit) and frees its row to `Free{g+1}`. W sees R's generation moved and reruns: it boots, and never returns `HOST_CAPACITY_FOREIGN`. X classifies against its adjusted baseline. It makes exactly one probe call, then parks behind W's live row (`Contended`); it probes again only after W's harness-driven exit wakes it. | (a) The GIC failure abandons (`Free{g}`), as `trap.rs:1173–1186`'s drop would map today: W returns `HOST_CAPACITY_FOREIGN` with a unit free. (b) X does not adjust its baseline for its own free: X re-probes. |
 
 The harness's own bound on each witness is a test failure bound. It is not
 part of the product.
