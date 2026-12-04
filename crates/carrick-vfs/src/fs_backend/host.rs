@@ -5765,11 +5765,10 @@ impl FsBackend for HostFsBackend {
                 (p, l)
             }
         };
-        let pid = std::process::id();
         let seq = self
             .next_copy_up_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}{pid}.{seq}");
+        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}{seq}");
         let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
         let flags =
             libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
@@ -5887,11 +5886,10 @@ impl FsBackend for HostFsBackend {
             .and_then(cstring_from_osstr)
             .ok_or(BackendError::Invalid)?;
         let target_c = std::ffi::CString::new(target).map_err(|_| BackendError::Invalid)?;
-        let pid = std::process::id();
         let seq = self
             .next_copy_up_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}lnk.{pid}.{seq}");
+        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}lnk.{seq}");
         let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
 
         self.stamp_root_marker(CARRICK_HAS_SYMLINKS_XATTR, &self.symlink_seen);
