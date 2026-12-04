@@ -2330,7 +2330,10 @@ fn collect_glob_imports(
             let mut modules = Vec::new();
             walk(&item.tree, Vec::new(), &mut modules);
             let scope = self.scope.join("::");
-            self.imports.extend(modules.into_iter().map(|module| {
+            self.imports.extend(modules.into_iter().flat_map(|module| {
+                let relative = !module.starts_with("crate::")
+                    && !module.starts_with("self::")
+                    && !module.starts_with("super::");
                 let module = if let Some(rest) = module.strip_prefix("crate::") {
                     format!("{}::{rest}", self.scope[0])
                 } else if let Some(rest) = module.strip_prefix("self::") {
@@ -2345,7 +2348,11 @@ fn collect_glob_imports(
                 } else {
                     module
                 };
-                (scope.clone(), module)
+                let mut candidates = vec![(scope.clone(), module.clone())];
+                if relative {
+                    candidates.push((scope.clone(), format!("{scope}::{module}")));
+                }
+                candidates
             }));
         }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
