@@ -95,7 +95,7 @@ mod execve_tests {
                 .expect("carrier facts before guest entry");
             assert_eq!(
                 zone.carrier_affinity_mask(),
-                Some((1_u64 << record.cpu_count().get().get()) - 1),
+                Some(u64::MAX >> (64 - record.cpu_count().get().get())),
                 "the production boot or exec must publish the stamped online mask"
             );
             record

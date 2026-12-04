@@ -569,7 +569,11 @@ impl CarrierRuntime {
 
     /// Host exposure constrained by this platform's compiled carrier image
     /// and measured VM limit. Custom scheduling policies must use this count.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "platform-macos"
+    ))]
     pub fn topology_cpu_count() -> usize {
         usize::from(
             carrick_hal::carrier::carrier_topology(
@@ -582,7 +586,11 @@ impl CarrierRuntime {
     }
 
     /// Host exposure constrained by the CPL0 carrier image and VM limit.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "platform-linux"
+    ))]
     pub fn topology_cpu_count() -> usize {
         usize::from(
             carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
@@ -611,8 +619,16 @@ impl CarrierRuntime {
 
     /// Fallback for hosts without an admitted carrier backend.
     #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "platform-macos"
+        ),
+        all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "platform-linux"
+        ),
         all(
             target_os = "linux",
             target_arch = "aarch64",
@@ -2065,8 +2081,9 @@ pub(crate) mod tests {
             .get()
             .get() as usize
         );
+        let wrong_count = if count == 1 { 2 } else { 1 };
         assert!(matches!(
-            carrier.install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(99))),
+            carrier.install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(wrong_count))),
             Err(RuntimeError::Configuration(ref message)) if message.contains("carrier topology")
         ));
         carrier
