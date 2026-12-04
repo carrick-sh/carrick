@@ -757,6 +757,7 @@ fn assemble_kvm_root_pool(
         Arc::clone(root_context.kernel()),
         Arc::new(GuestCpuPolicy::new(cpu_count)),
     ));
+    carrick_kernel::kernel::scheduler::publish_guest_cpu_count(cpu_count);
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),
         mm: root_context.shared().mm().id(),
