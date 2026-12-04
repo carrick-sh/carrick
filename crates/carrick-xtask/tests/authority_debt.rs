@@ -96,6 +96,24 @@ fn indirect_capability_mint_reference_is_attributed_to_its_production_owner() {
 }
 
 #[test]
+fn opaque_macro_mint_argument_is_attributed_to_its_production_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "macro_rules! take_first { ($first:expr, $second:expr) => { $first }; }\npub fn planted() { let _ = take_first!(CarrierCapabilities::from_parts_unchecked, 42); }\n",
+    )
+    .unwrap();
+    let census = load_census(root).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_outside::planted"
+            && site.operation == "carrier_capability_mint:from_parts_unchecked"
+    }));
+}
+
+#[test]
 fn imported_capability_mint_alias_is_attributed_to_its_production_owner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
