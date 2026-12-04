@@ -38,6 +38,15 @@ pub enum ForkError {
     /// between. Contention, never an errno: the fork backs out and reruns
     /// from a fresh snapshot (#2890).
     ParentChanged,
+    /// The copy found more table work than its [`ForkScratch`] (sized by a
+    /// census of the parent) or the loaned table arenas hold (#3623). Under
+    /// an editor held from census to copy this cannot happen; across a
+    /// released editor it means the parent's tables grew since the census
+    /// (a sibling's fault links a table without moving the parent's
+    /// generation or operation sequence), which the caller that released
+    /// the editor answers as [`Self::ParentChanged`]. It is never the
+    /// host's memory running out: the scratch was allocated up front.
+    Outgrown,
     /// Owner metadata backing must be supplied before publication can finish.
     MetadataRequired,
     OwnerRefusal(ForkOwnerRefusal),
@@ -145,7 +154,7 @@ impl ForkScratch {
             .child_used
             .checked_add(512)
             .filter(|end| *end <= self.child.capacity())
-            .ok_or(ForkError::NoMemory)?;
+            .ok_or(ForkError::Outgrown)?;
         self.child.resize(self.child_used, 0);
         Ok(offset)
     }
@@ -156,14 +165,14 @@ impl ForkScratch {
             .parent_used
             .checked_add(512)
             .filter(|end| *end <= self.parent.capacity())
-            .ok_or(ForkError::NoMemory)?;
+            .ok_or(ForkError::Outgrown)?;
         self.parent.resize(self.parent_used, 0);
         Ok(offset)
     }
 
     pub fn custody(&mut self, value: PortalForkCustody) -> Result<(), ForkError> {
         if self.custody.len() == self.custody.capacity() {
-            return Err(ForkError::NoMemory);
+            return Err(ForkError::Outgrown);
         }
         self.custody.push(value);
         Ok(())
@@ -882,7 +891,7 @@ pub fn copy_table<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
         let address = cursor.table + index as u64 * 8;
         let descriptor = words.load(address).map_err(|_| ForkError::Core)?;
         if scratch.reads.len() == scratch.reads.capacity() {
-            return Err(ForkError::NoMemory);
+            return Err(ForkError::Outgrown);
         }
         scratch.reads.push((address, descriptor));
         if cursor.level == 0 && B::is_shared_root_entry(index) {
@@ -902,7 +911,7 @@ pub fn copy_table<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
         scratch.child[cursor.child_offset + index] = child;
         if parent != descriptor {
             if scratch.edits.len() == scratch.edits.capacity() {
-                return Err(ForkError::NoMemory);
+                return Err(ForkError::Outgrown);
             }
             scratch.edits.push(JournalEntry {
                 pa: address,
