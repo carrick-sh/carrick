@@ -2592,11 +2592,14 @@ impl Scanner<'_> {
             }
             if let TokenTree::Ident(method) = &tokens[index] {
                 let method_name = method.unraw().to_string();
+                // Opaque macros can forward a mint function as a value, so a
+                // following comma or closing delimiter is not proof that the
+                // authority operation was unused.
+                self.capability_mint(&method_name, method.span());
                 if matches!(tokens.get(index + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
                     || matches!(tokens.get(index + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                 {
                     self.task_call(&method_name);
-                    self.capability_mint(&method_name, method.span());
                 }
                 match self.census.vocabulary.get(&method_name) {
                     Some(AuthorityOperation::K1) => self.call(&method_name, method.span()),
