@@ -1490,3 +1490,81 @@ fn hotpath_integer_block_skips_simd_while_sse_block_preserves_xmm() {
     assert_eq!(got_lo, xmm0_lo + xmm1_lo);
     assert_eq!(got_hi, xmm0_hi + xmm1_hi);
 }
+
+// ---- reviewer witness: peer code write landing between the planner's final
+// generation check and the cache insert ----
+struct RacingMemory {
+    inner: std::cell::RefCell<ApicTestMemory>,
+    target_gpa: u64,
+    fire_at: u64,
+    calls: std::cell::Cell<u64>,
+}
+
+unsafe impl SoftMmuMemory for RacingMemory {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.inner.borrow().placement)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.inner.borrow().extents)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.inner.get_mut().extents)
+    }
+    fn code_generation(&self, frame: carrick_softcpu_x86::AuthenticatedGpa) -> u64 {
+        let generation = self.inner.borrow().extents.code_generation(frame);
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        if n == self.fire_at {
+            // A peer vCPU's guest write to the code page: bytes, then the
+            // production generation/epoch bump.
+            let mut inner = self.inner.borrow_mut();
+            let host = inner.placement.base_host_addr() + frame.raw() as usize + 1;
+            unsafe { *(host as *mut u8) = 2 };
+            inner.extents.on_code_page_write(frame, &mut []).unwrap();
+        }
+        generation
+    }
+}
+
+fn racing_write_run(fire_at: u64) -> (u64, u64, u64) {
+    // b8 01 00 00 00   mov eax, 1
+    // f4               hlt
+    let code: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xf4];
+    let (machine, _, _) = setup_apic_machine(0, code);
+    let (cpu, inner) = machine.into_parts();
+    let target_gpa = 0;
+    let mem = RacingMemory {
+        inner: std::cell::RefCell::new(inner),
+        target_gpa,
+        fire_at,
+        calls: std::cell::Cell::new(0),
+    };
+    let mut machine = SoftMachine::from_parts(cpu, mem);
+    let exit = machine.run(10).unwrap();
+    assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+    let first = machine.context().gpr[reg::RAX];
+    let mut last = 0;
+    for _ in 0..3 {
+        machine.context_mut().rip = CODE_VA;
+        machine.context_mut().halted = false;
+        machine.context_mut().gpr[reg::RAX] = 0;
+        let exit = machine.run(10).unwrap();
+        assert!(matches!(exit, SoftMachineExit::Hlt { .. }));
+        last = machine.context().gpr[reg::RAX];
+    }
+    (first, last, machine.mem().calls.get())
+}
+
+#[test]
+fn review_peer_code_write_after_final_plan_check_is_seen_by_next_entry() {
+    let (first, last, calls) = racing_write_run(2);
+    eprintln!("fire_at=2 first={first} last={last} calls={calls}");
+    assert_eq!(last, 2, "stale translated block survived a code write (first={first}, calls={calls})");
+}
+
+#[test]
+fn review_peer_code_write_after_first_insn_check_is_seen_by_next_entry() {
+    let (first, last, calls) = racing_write_run(1);
+    eprintln!("fire_at=1 first={first} last={last} calls={calls}");
+    assert_eq!(last, 2, "stale translated block survived a code write (first={first}, calls={calls})");
+}
