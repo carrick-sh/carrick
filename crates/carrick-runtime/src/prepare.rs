@@ -711,6 +711,7 @@ type KvmExecutorFactory = crate::vcpu_loop::executor::cpl0::Cpl0PersistentExecut
 /// binding directory, with the executor factory that will run it.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 struct KvmRootPool {
+    vcpu_budget: usize,
     physical: Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>,
     reporter: Arc<carrick_kernel::compat::CompatReporter>,
     stats: Arc<crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats>,
@@ -743,6 +744,7 @@ fn assemble_kvm_root_pool(
     use carrick_hal::threaded::GuestCpuState;
     use carrick_kernel::kernel::objects::MigratableTaskState;
     use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
+    let vcpu_budget = machine.vcpu_budget();
     let parts = machine.into_worker_parts(max_traps)?;
     let cpu_count = parts.cpu_count();
     let (root_cpu, physical) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
@@ -808,6 +810,7 @@ fn assemble_kvm_root_pool(
         },
     )?);
     Ok(KvmRootPool {
+        vcpu_budget,
         physical,
         reporter,
         stats,
@@ -945,6 +948,7 @@ fn run_prepared_kvm_pool_with_debug(
     // Opened before the carrier is consumed; read after the run settles.
     let kernel_stats = machine.kernel_stats().ok();
     let KvmRootPool {
+        vcpu_budget,
         physical,
         reporter,
         stats,
@@ -975,7 +979,7 @@ fn run_prepared_kvm_pool_with_debug(
         executor::ExecutorPoolConfig {
             bound_workers: cpu_count,
             spare_executors: 0,
-            vcpu_ceiling: cpu_count,
+            vcpu_ceiling: vcpu_budget,
             reserve: 0,
         },
         Arc::clone(&scheduler),

@@ -503,7 +503,11 @@ impl carrick_hal::carrier::CarrierBackend for HvfCarrier {
 /// vCPU, which restores the staged state at the root's first load.
 pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
     let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
-    bring_up_with_cpu_count(image, usize::from(topology.cpu_count().get().get()))
+    bring_up_with_topology(
+        image,
+        usize::from(topology.cpu_count().get().get()),
+        topology,
+    )
 }
 
 /// Production bring-up uses the carrier's installed scheduling policy count.
@@ -512,6 +516,14 @@ pub fn bring_up_with_cpu_count(
     guest_cpu_count: usize,
 ) -> Result<HvfAarch64Engine, TrapError> {
     let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
+    bring_up_with_topology(image, guest_cpu_count, topology)
+}
+
+fn bring_up_with_topology(
+    image: &AddressSpace,
+    guest_cpu_count: usize,
+    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
+) -> Result<HvfAarch64Engine, TrapError> {
     if guest_cpu_count != usize::from(topology.cpu_count().get().get()) {
         return Err(TrapError::Hypervisor(
             "installed scheduling policy differs from measured carrier topology".into(),
@@ -551,6 +563,7 @@ pub fn bring_up_with_cpu_count(
     let vmm = HvfAarch64Vmm {
         state,
         carrier_capabilities: Some(capabilities),
+        topology,
         host_writes: Default::default(),
     };
     Ok(Aarch64EngineCore::from_parts(
@@ -1282,6 +1295,7 @@ impl Aarch64Vcpu for HvfAarch64Vcpu {
 pub struct HvfAarch64Vmm {
     pub(crate) state: HvfVmState,
     carrier_capabilities: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
     // Executor-local scratch. A HostWriteGuard closes every admission before
     // dispatch returns, so no raw destination survives a task switch.
     host_writes: crate::trap::host_writes::HostWrites,
@@ -1291,6 +1305,7 @@ pub struct HvfAarch64Vmm {
 pub struct HvpatchPersistentExecutorFactoryAuthority {
     spec: PersistentExecutorSpec,
     carrier_capabilities: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
+    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
 }
 unsafe impl Sync for HvpatchPersistentExecutorFactoryAuthority {}
 
@@ -1361,6 +1376,7 @@ impl carrick_aarch64::persistent::Aarch64ExecutorFactory<HvfAarch64Vmm>
             HvfAarch64Vmm {
                 state,
                 carrier_capabilities: self.carrier_capabilities,
+                topology: self.topology,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
@@ -1375,6 +1391,7 @@ impl HvfAarch64Vmm {
         Ok(HvpatchPersistentExecutorFactoryAuthority {
             spec: self.state.take_persistent_executor_spec()?,
             carrier_capabilities: self.carrier_capabilities,
+            topology: self.topology,
         })
     }
 
@@ -2265,11 +2282,10 @@ impl Aarch64Vmm for HvfAarch64Vmm {
             let capabilities = self.carrier_capabilities.ok_or_else(|| {
                 TrapError::Hypervisor("carrier capabilities missing before ARM exec".into())
             })?;
-            let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
             publish_el1_carrier_capabilities(
                 &self.state,
                 new_image,
-                &topology,
+                &self.topology,
                 capabilities.counter_frequency(),
                 Some(capabilities),
             )?;
