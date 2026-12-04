@@ -987,6 +987,14 @@ where
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
+    let capabilities = crate::facade::soft_carrier_capabilities()
+        .map_err(|e| format!("soft carrier capabilities: {e}"))?;
+    // Publish the soft carrier's CPU count before creating the root thread so
+    // Thread::new, /proc/cpuinfo, /sys/devices/system/cpu, and EL1's
+    // ZoneTables::carrier_cpu_count() all agree on one topology truth (#3627).
+    carrick_kernel::kernel::scheduler::publish_guest_cpu_count(usize::from(
+        capabilities.cpu_count().get().get(),
+    ));
     // The root boots in its own PID namespace, as a `carrick run` root does
     // by default (`PidMode::Private`), so it is PID 1 there (#3339).
     let container = Arc::new(carrick_kernel::kernel::Container::new(
