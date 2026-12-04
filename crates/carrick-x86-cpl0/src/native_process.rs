@@ -649,33 +649,40 @@ impl Service {
             Ok(cow) => cow,
             Err(e) => return Err(free(child_space, refused(NativeForkStage::Prepare, e))),
         };
-        let plan = match owner.prepare_loaned_fork(loan.request, scratch, live, cow, self.worker())
-        {
-            Ok(plan) => plan,
-            Err(carrick_core::mm::transaction::MmError::CowUnsettled) => {
-                let refusal = free(child_space, NativeProcessError::Busy);
-                return Err(self.settle_parent_cow(owner, cow, loan.request, refusal));
-            }
-            Err(e) => return Err(free(child_space, refused(NativeForkStage::Prepare, e))),
-        };
         let mut custody = Vec::new();
-        // Kernel memory, not an admission limit: ENOMEM (#3085).
-        if custody.try_reserve_exact(plan.custody().len()).is_err() {
+        // Kernel memory, not an admission limit: ENOMEM (#3085). Reserved
+        // before prepare_and_publish_loaned_fork so the parent's editor is
+        // never released between prepare and publish (#3079).
+        if custody.try_reserve_exact(count.custody).is_err() {
             return Err(free(
                 child_space,
                 refused(NativeForkStage::Custody, NativeForkCause::KernelMemory),
             ));
         }
-        custody.extend(plan.custody().iter().copied().map(PortalForkCustody::words));
         // Sampled before publish locks the roots: a node bank demand names
         // the capacity it found too small (#3085).
         let nodes = owner.roots.node_capacity();
-        let mut child = match owner.publish_fork(plan, live, self.worker()) {
+        let mut child = match owner.prepare_and_publish_loaned_fork(
+            loan.request,
+            scratch,
+            live,
+            cow,
+            self.worker(),
+        ) {
             Ok(child) => {
                 let _ = child_space.keep();
                 child
             }
-            Err(e) => {
+            Err(carrick_el1_linux::mm_portal::LoanedForkError::Prepare(
+                carrick_core::mm::transaction::MmError::CowUnsettled,
+            )) => {
+                let refusal = free(child_space, NativeProcessError::Busy);
+                return Err(self.settle_parent_cow(owner, cow, loan.request, refusal));
+            }
+            Err(carrick_el1_linux::mm_portal::LoanedForkError::Prepare(e)) => {
+                return Err(free(child_space, refused(NativeForkStage::Prepare, e)));
+            }
+            Err(carrick_el1_linux::mm_portal::LoanedForkError::Publish(e)) => {
                 child_space.release();
                 // A refused publish may have stored into the loaned tables;
                 // it rolled its parent edits back, so they are unlinked and
@@ -713,6 +720,13 @@ impl Service {
                 });
             }
         };
+        custody.extend(
+            child
+                .custody()
+                .iter()
+                .copied()
+                .map(PortalForkCustody::words),
+        );
         let abort_published = |child: &mut UnpublishedEl1Child<X86Mmu>, err: NativeProcessError| {
             abort_child(owner, self.worker(), child, live, &loan)
                 .map_or(NativeProcessError::Quarantined, |()| err)
