@@ -21,6 +21,7 @@ pub(crate) struct SettledPrivateGrant<'a, M: crate::carrier_memory::CarrierMemor
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PeerActivity(bool);
 impl PeerActivity {
+    #[cfg(test)]
     pub(crate) fn observe(actual_run: &AtomicU32) -> Self {
         Self(actual_run.load(Ordering::Acquire) != 0)
     }
