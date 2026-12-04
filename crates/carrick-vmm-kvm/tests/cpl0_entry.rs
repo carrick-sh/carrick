@@ -12,6 +12,7 @@ use carrick_guest_arch::{AddressContext, ContextGeneration, FrameGpa, MmGenerati
 use carrick_mmu_core::x86::descriptor_txn::Access;
 use carrick_sched_core::{ParkedContextWords, SlotId, ThreadIdentity, ZoneTables};
 use carrick_vmm_kvm::cpl0_boot::Cpl0Carrier;
+use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
 #[path = "common/kvm_pool_fixture.rs"]
 mod kvm_pool_fixture;
 use carrick_x86::cpl0_entry::{
@@ -192,6 +193,11 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
         carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
     assert_eq!(capabilities.cpu_count(), topology.cpu_count());
     assert_eq!(capabilities.vcpu_budget(), topology.vcpu_budget());
+    assert_eq!(
+        capabilities.cpu_count().get().get() as usize,
+        Cpl0BootCarrier::cpu_count(&carrier),
+        "stamped CPUs must equal the production carrier's live vCPUs"
+    );
     {
         use carrick_core_abi::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
