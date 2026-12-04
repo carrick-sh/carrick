@@ -913,6 +913,23 @@ fn macro_tokens_contain_ident(tokens: TokenStream, sought: &str) -> bool {
     })
 }
 
+fn macro_tokens_call_from_raw(tokens: TokenStream) -> bool {
+    let tokens: Vec<_> = tokens.into_iter().collect();
+    tokens.iter().enumerate().any(|(index, token)| {
+        if let TokenTree::Group(group) = token
+            && macro_tokens_call_from_raw(group.stream())
+        {
+            return true;
+        }
+        matches!(token, TokenTree::Ident(name) if name.unraw() == "from_raw")
+            && ((index > 0
+                && matches!(&tokens[index - 1], TokenTree::Punct(p) if p.as_char() == '.'))
+                || (index > 1
+                    && matches!(&tokens[index - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                    && matches!(&tokens[index - 2], TokenTree::Punct(p) if p.as_char() == ':')))
+    })
+}
+
 fn macro_tokens_contain_impl(tokens: TokenStream) -> bool {
     tokens.into_iter().any(|token| match token {
         TokenTree::Ident(name) => name == "impl",
@@ -3386,7 +3403,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 // call `from_raw` in its body. The definition has no slot
                 // spelling to resolve, and the invocation has no method
                 // spelling, so reject this opaque mint shape at its source.
-                || macro_tokens_contain_ident(item.mac.tokens.clone(), "from_raw"))
+                || macro_tokens_call_from_raw(item.mac.tokens.clone()))
         {
             self.census.unknown_apis.push(format!(
                 "authority macro {owner} has no compiler-resolved call owner"
